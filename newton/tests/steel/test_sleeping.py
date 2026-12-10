@@ -3,11 +3,10 @@
 
 """Experimental passive-island sleeping of SolverSteel."""
 
-import functools
+import contextlib
 import inspect
 import sys
 import unittest
-import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -240,29 +239,6 @@ def test_sleeping_body_keeps_its_parent_wrench(test, device):
     _assert_resting_wrench(test, model, asleep)
 
 
-def test_sleeping_body_keeps_its_legacy_parent_wrench(test, device):
-    """Freeze the deprecated State.body_parent_f output of a sleeping body as well."""
-    model, pipeline = _parent_wrench_scene(device)
-    with test.assertWarns(DeprecationWarning):
-        model.request_state_attributes("body_parent_f")
-    solver = SolverSteel(
-        model,
-        enable_sleeping=True,
-        sleep_quiet_time=0.05,
-        friction_anchor_beta=0.0,
-        articulation_constraint_max=128,
-    )
-    states = [model.state(), model.state()]
-    test.assertIsNotNone(states[0].body_parent_f)
-    control = model.control()
-    _advance_boxes(pipeline, solver, states, control, 120)
-    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0, 0, 0])
-    asleep = states[0].body_parent_f.numpy().copy()
-    _advance_boxes(pipeline, solver, states, control, 10)
-    np.testing.assert_array_equal(states[0].body_parent_f.numpy(), asleep)
-    np.testing.assert_array_equal(states[1].body_parent_f.numpy(), asleep)
-
-
 def _sleeping_wrench_solvers(model):
     solver = SolverSteel(
         model,
@@ -408,22 +384,6 @@ def test_unrequested_parent_wrench_history_skips_moving_articulations(test, devi
     np.testing.assert_allclose(observables.body_parent_f.numpy(), 0.5 * resting, rtol=0.0, atol=1.0e-3)
 
 
-def test_sleeping_parent_wrench_from_legacy_to_observable(test, device):
-    """Report the same frozen wrench in an observable after sleeping with only the legacy output."""
-    model, pipeline = _parent_wrench_scene(device)
-    with test.assertWarns(DeprecationWarning):
-        model.request_state_attributes("body_parent_f")
-    solver, _reference = _sleeping_wrench_solvers(model)
-    states, control = [model.state(), model.state()], model.control()
-    _advance_boxes(pipeline, solver, states, control, 120)
-    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0, 0, 0])
-    legacy = states[0].body_parent_f.numpy().copy()
-    observables = solver.observables({newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F})
-    _advance_boxes(pipeline, solver, states, control, 1, observables=observables)
-    np.testing.assert_array_equal(observables.body_parent_f.numpy(), legacy)
-    np.testing.assert_array_equal(states[0].body_parent_f.numpy(), legacy)
-
-
 devices = get_cuda_test_devices()
 
 
@@ -442,11 +402,9 @@ for _name in (
     "test_stack_wakes_together",
     "test_cuda_graph_sleep_and_wake",
     "test_sleeping_body_keeps_its_parent_wrench",
-    "test_sleeping_body_keeps_its_legacy_parent_wrench",
     "test_sleeping_parent_wrench_is_independent_of_the_output",
     "test_parent_wrench_first_requested_after_sleep",
     "test_unrequested_parent_wrench_history_skips_moving_articulations",
-    "test_sleeping_parent_wrench_from_legacy_to_observable",
 ):
     add_function_test(TestSteelSleeping, _name, globals()[_name], devices=devices)
 
@@ -1392,8 +1350,8 @@ def test_solver_body_attribute_notification_wakes_its_island(test, device):
 
 def test_mimic_articulation_stays_awake(test, device):
     """Keep an articulation with mimic rows awake while an independent box sleeps."""
-    for legacy in (False, True):
-        with test.subTest(legacy_constraint_mimic=legacy):
+    for equality in (False, True):
+        with test.subTest(joint_equality=equality):
             builder = newton.ModelBuilder()
             builder.add_ground_plane()
             base = builder.add_link(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
@@ -1410,13 +1368,8 @@ def test_mimic_articulation_stays_awake(test, device):
                     )
                 )
             builder.add_articulation(joints)
-            if legacy:
-                _expect_one_warning(
-                    test,
-                    newton.NewtonDeprecationWarning,
-                    r"add_constraint_mimic\(\) is deprecated",
-                    functools.partial(builder.add_constraint_mimic, joint0=joints[2], joint1=joints[1]),
-                )
+            if equality:
+                newton.solvers.mujoco.add_equality_joint(builder, joints[2], joints[1])
             else:
                 builder.set_joint_mimic(joints[2], joints[1])
             box = builder.add_body(xform=wp.transform((2.0, 0.0, 0.1), wp.quat_identity()))
@@ -1438,7 +1391,7 @@ def _two_world_boxes(device):
     builder.add_ground_plane()
     builder.replicate(box, 2)
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, **PROFILE)
     return model, pipeline, solver, [model.state(), model.state()]
 
@@ -1460,8 +1413,14 @@ def test_stiffness_without_a_spring_lets_articulations_sleep(test, device):
             )
         builder.joint_stiffness = [stiffness] * builder.joint_dof_count
         model = builder.finalize(device=device)
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
-        solver = newton.solvers.SolverSteel(model, **PROFILE)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        # Construction warns that the FREE and BALL stiffness is ignored.
+        with (
+            test.assertWarnsRegex(newton.NewtonWarning, "stiffness on 18 DOF")
+            if stiffness
+            else contextlib.nullcontext()
+        ):
+            solver = newton.solvers.SolverSteel(model, **PROFILE)
         states = [model.state(), model.state()]
         _advance(pipeline, solver, states, model.control(), 400)
         np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0, 0, 0])
@@ -1491,7 +1450,7 @@ def _add_fixed_support(builder):
 def _expect_support_move_wakes(builder, support, sleepers, world_mask, device):
     """Let ``sleepers`` sleep on ``support``, slide it, reset with ``world_mask``, and require them awake a step later."""
     model = builder.finalize(device=device)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, **PROFILE)
     states = [model.state(), model.state()]
     for state in states:
@@ -1515,17 +1474,6 @@ def _expect_support_move_wakes(builder, support, sleepers, world_mask, device):
 
 
 _HISTORY = ("last_q", "last_qd", "last_body_q", "last_body_qd")
-
-
-def _expect_one_warning(test, category, pattern, call):
-    """Return ``call()``, requiring it to emit exactly one warning, of ``category`` and matching ``pattern``."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        result = call()
-    test.assertEqual(len(caught), 1, [f"{w.category.__name__}: {w.message}" for w in caught])
-    test.assertIs(caught[0].category, category)
-    test.assertRegex(str(caught[0].message), pattern)
-    return result
 
 
 class TestSteelSleepingProduction(unittest.TestCase):
@@ -1736,23 +1684,6 @@ def test_aliased_states_are_rejected(test, device):
             np.testing.assert_array_equal(state_in.joint_q.numpy(), before)
 
 
-def test_extended_state_outputs_are_accepted(test, device):
-    """Sleep with requested acceleration and joint-wrench outputs, which Steel leaves untouched."""
-    model = _boxes(1, device)
-    with test.assertWarns(DeprecationWarning):
-        model.request_state_attributes("body_qdd", "body_parent_f")
-    pipeline, solver, state_in, state_out, control = _runtime(model)
-    test.assertIsNotNone(state_in.body_parent_f)
-    contacts = pipeline.contacts()
-    states = [state_in, state_out]
-    for _ in range(400):
-        states[0].clear_forces()
-        pipeline.collide(states[0], contacts)
-        solver.step(states[0], states[1], control, contacts, 0.005)
-        states.reverse()
-    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0])
-
-
 def test_invalid_timestep_is_rejected(test, device):
     """Reject nonpositive and nonfinite timesteps before changing physical state."""
     model = _boxes(1, device)
@@ -1851,7 +1782,6 @@ for _name in (
     "test_wake_crosses_alternating_old_and_current_islands",
     "test_nonfinite_trial_output_is_not_hidden",
     "test_aliased_states_are_rejected",
-    "test_extended_state_outputs_are_accepted",
     "test_invalid_timestep_is_rejected",
     "test_reduction_overflow_cannot_authorize_sleep",
     "test_notifications_reset_quiet_age_and_preserve_state",
@@ -2807,7 +2737,7 @@ class _Heap:
         # Tests that compare joint wrenches set this to the solver's observables.
         self.observables = None
         self.pipeline = newton.CollisionPipeline(
-            self.model, rigid_contact_max=self.model.rigid_contact_max, deterministic=True
+            self.model, rigid_contact_max=self.model.rigid_contact_max, deterministic=wp.DeterministicMode.RUN_TO_RUN
         )
         self.contacts = self.pipeline.contacts()
         self.compliance_stiffness = compliance_stiffness

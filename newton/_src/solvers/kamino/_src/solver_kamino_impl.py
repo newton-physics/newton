@@ -23,6 +23,7 @@ from ...solver import SolverBase
 from ..solver_kamino import SolverKamino
 from .core.bodies import update_body_inertias, update_body_wrenches
 from .core.control import ControlKamino
+from .core.conversions import gather_joint_multipliers, scatter_joint_multipliers
 from .core.data import DataKamino
 from .core.joints import JointCorrectionMode
 from .core.model import ModelKamino
@@ -32,10 +33,10 @@ from .dynamics.dual import DualProblem
 from .dynamics.wrenches import (
     compute_constraint_body_wrenches,
     compute_joint_dof_body_wrenches,
+    compute_joint_parent_wrenches,
 )
 from .geometry.contacts import ContactsKamino
-from .geometry.detector import CollisionDetector
-from .integrators import IntegratorEuler, IntegratorMoreauJean
+from .integrators import ContactDetector, IntegratorEuler, IntegratorMoreauJean
 from .kinematics.constraints import (
     make_unilateral_constraints_info,
     unpack_constraint_solutions,
@@ -44,7 +45,9 @@ from .kinematics.constraints import (
 from .kinematics.jacobians import DenseSystemJacobians, SparseSystemJacobians
 from .kinematics.joints import (
     compute_joints_data,
+    compute_joints_dynamics,
     extract_actuators_state_from_joints,
+    extract_joints_state_from_actuators,
 )
 from .kinematics.limits import LimitsKamino
 from .kinematics.resets import (
@@ -107,11 +110,21 @@ class SolverKaminoImpl(SolverBase):
     StepCallbackType = Callable[["SolverKaminoImpl", StateKamino, StateKamino, ControlKamino, ContactsKamino], None]
     """Defines the type signature for step callback functions."""
 
+    REDETECTION_FLAGS = (
+        ModelFlags.BODY_PROPERTIES
+        | ModelFlags.BODY_INERTIAL_PROPERTIES
+        | ModelFlags.JOINT_PROPERTIES
+        | ModelFlags.JOINT_DOF_PROPERTIES
+    )
+    """Model changes after which the redundant kinematic joint constraints detected once are detected again."""
+
     def __init__(
         self,
         model: ModelKamino,
         contacts: ContactsKamino | None = None,
         config: SolverKaminoImpl.Config | None = None,
+        *,
+        midpoint_detection: bool = False,
     ):
         """
         Initializes the Kamino physics solver for the given set of multi-body systems
@@ -124,6 +137,8 @@ class SolverKaminoImpl(SolverBase):
             model: The multi-body systems model to simulate.
             contacts: The contact data container for the simulation.
             config: Optional solver config.
+            midpoint_detection: Whether a detector is passed to :meth:`step`,
+                allowing the ``"moreau"`` integrator.
         """
         # Ensure the input containers are valid
         if not isinstance(model, ModelKamino):
@@ -222,14 +237,14 @@ class SolverKaminoImpl(SolverBase):
         if self._config.integrator == "euler":
             self._integrator = IntegratorEuler(model=self._model, integrate_singular_bodies=integrate_singular_bodies)
         elif self._config.integrator == "moreau":
-            if self._config.use_collision_detector:
+            if midpoint_detection:
                 self._integrator = IntegratorMoreauJean(
                     model=self._model, integrate_singular_bodies=integrate_singular_bodies
                 )
             else:
                 logger.warning(
                     "Falling back to the 'euler' integrator: 'moreau' requires "
-                    "`use_collision_detector=True` to generate contacts at the mid-point."
+                    "a solver-owned collision pipeline to generate contacts at the mid-point."
                 )
                 self._integrator = IntegratorEuler(
                     model=self._model, integrate_singular_bodies=integrate_singular_bodies
@@ -276,6 +291,7 @@ class SolverKaminoImpl(SolverBase):
             )
 
         # Allocate the dual problem data on the device
+        uses_dense_scc = self._config.dynamics_solver == "scc" and not self._config.sparse_dynamics
         self._problem_fd: DualProblem | None = None
         if not uses_lox or (self._config.compute_solution_metrics and self._model.size.sum_of_max_total_cts > 0):
             self._problem_fd = DualProblem(
@@ -285,10 +301,10 @@ class SolverKaminoImpl(SolverBase):
                 contacts=contacts,
                 jacobians=self._jacobians,
                 config=problem_fd_config,
-                solver=None if uses_lox else linear_solver_type,
-                solver_kwargs=None if uses_lox else linear_solver_kwargs,
+                solver=None if uses_lox or uses_dense_scc else linear_solver_type,
+                solver_kwargs=None if uses_lox or uses_dense_scc else linear_solver_kwargs,
                 sparse=self._config.sparse_dynamics,
-                decouple_joint_dynamics=self._config.dynamics_solver == "padmm",
+                decouple_joint_dynamics=self._config.dynamics_solver in ("padmm", "scc"),
             )
 
         # Allocate the impulses that act on the bodies, and the impulses of the original rows,
@@ -316,6 +332,7 @@ class SolverKaminoImpl(SolverBase):
         elif self._config.dynamics_solver == "padmm":
             self._solver_fd = PADMMSolver(
                 model=self._model,
+                problem=self._problem_fd,
                 config=self._config.padmm,
                 warmstart=self._warmstart_mode,
                 use_acceleration=self._config.padmm.use_acceleration,
@@ -349,8 +366,11 @@ class SolverKaminoImpl(SolverBase):
             self._base_q = wp.zeros(shape=(self._model.size.num_worlds,), dtype=wp.transformf)
             self._base_u = wp.zeros(shape=(self._model.size.num_worlds,), dtype=wp.spatial_vectorf)
             self._bodies_u_zeros = wp.zeros(shape=(self._model.size.sum_of_num_bodies,), dtype=wp.spatial_vectorf)
-            self._actuators_q = wp.zeros(shape=(self._model.size.sum_of_num_actuated_joint_coords,), dtype=wp.float32)
-            self._actuators_u = wp.zeros(shape=(self._model.size.sum_of_num_actuated_joint_dofs,), dtype=wp.float32)
+            self._actuators_q = wp.zeros(
+                shape=(self._model.size.sum_of_num_fk_actuated_joint_coords,), dtype=wp.float32
+            )
+            self._actuators_u = wp.zeros(shape=(self._model.size.sum_of_num_fk_actuated_joint_dofs,), dtype=wp.float32)
+            self._reset_joint_q_ref = wp.empty_like(self._model.joints.q_j_0)
 
         # Allocate the contacts warmstarter if enabled
         self._ws_limits: WarmstarterLimits | None = None
@@ -373,6 +393,9 @@ class SolverKaminoImpl(SolverBase):
         self._pre_step_cb: SolverKaminoImpl.StepCallbackType | None = None
         self._mid_step_cb: SolverKaminoImpl.StepCallbackType | None = None
         self._post_step_cb: SolverKaminoImpl.StepCallbackType | None = None
+
+        # Output of the parent wrenches, if requested for the current step
+        self._body_parent_f: wp.array[wp.spatial_vectorf] | None = None
 
         if self._config.dynamics_solver == "lox":
             self._forward_dynamics = self._solver_fd.solve_forward_dynamics
@@ -451,13 +474,13 @@ class SolverKaminoImpl(SolverBase):
         return self._metrics
 
     @property
-    def cull_speculative_contacts(self) -> bool:
+    def cull_unreachable_contacts(self) -> bool:
         """
-        Returns whether external contacts with a positive gap are culled before the dynamics solve.
+        Returns whether the speculative contacts that cannot close their gap within the step are culled.
 
         LOX keeps them, since its contact law lets a separated contact close its gap within the step.
         """
-        return self._config.dynamics_solver != "lox" and self._config.dynamics.cull_speculative_contacts
+        return self._config.dynamics_solver != "lox" and self._config.dynamics.cull_unreachable_contacts
 
     ###
     # Configurations
@@ -478,6 +501,9 @@ class SolverKaminoImpl(SolverBase):
     def set_pre_step_callback(self, callback: StepCallbackType):
         """
         Sets a callback to be called before forward dynamics solve.
+
+        The callback runs after limit and contact detection and the Jacobian update, and before
+        the control inputs are read, so control changes made by the callback apply to the same step.
         """
         self._pre_step_cb = callback
 
@@ -622,15 +648,30 @@ class SolverKaminoImpl(SolverBase):
             actuator_q = config.body_poses.actuator_q
         if isinstance(config.body_velocities, SolverKamino.ResetConfig.FromActuatorU):
             actuator_u = config.body_velocities.actuator_u
-        if joint_q is not None or joint_u is not None:
+        use_actuator_q_ref = (
+            self._solver_fk is not None
+            and self._solver_fk.has_actuated_d6_or_gimbal
+            and joint_q is None
+            and actuator_q is None
+            and (joint_u is not None or actuator_u is not None)
+        )
+        if joint_q is not None or joint_u is not None or use_actuator_q_ref:
+            if self._solver_fk is None:
+                quantity = "coordinates" if joint_q is not None else "velocities"
+                raise RuntimeError(f"The FK solver must be enabled to use resets from joint {quantity}.")
+            source_q = joint_q if joint_q is not None else state.q_j
+            if use_actuator_q_ref and isinstance(config.body_poses, SolverKamino.ResetConfig.ToDefault):
+                source_q = self._model.joints.q_j_0
             # Extract joint state into pre-allocated actuator state buffers
             extract_actuators_state_from_joints(
                 model=self._model,
-                joint_q=joint_q if joint_q is not None else state.q_j,
+                joint_q=source_q,
                 joint_u=joint_u if joint_u is not None else state.dq_j,
                 actuator_q=self._actuators_q,
                 actuator_u=self._actuators_u,
                 world_mask=world_mask,
+                actuated_coords_offset=self._solver_fk.source_actuated_coords_offset,
+                actuated_dofs_offset=self._solver_fk.source_actuated_dofs_offset,
             )
             actuator_q = self._actuators_q if joint_q is not None else actuator_q
             actuator_u = self._actuators_u if joint_u is not None else actuator_u
@@ -657,11 +698,10 @@ class SolverKaminoImpl(SolverBase):
                 base_q = self._base_q
         elif isinstance(config.base_pose, SolverKamino.ResetConfig.FromJointQ):
             # Extract base pose from provided joint_q (defaulting to extraction from body_q_0 if no base joint)
-            joint_q = config.base_pose.joint_q
-            joint_q = state.q_j if joint_q is None else joint_q
+            base_joint_q = config.base_pose.joint_q
             get_base_q_from_joint_q_and_body_q(
                 model=self._model,
-                joint_q=joint_q,
+                joint_q=state.q_j if base_joint_q is None else base_joint_q,
                 body_q=self._model.bodies.q_i_0,
                 base_q=self._base_q,
                 world_mask=world_mask,
@@ -734,6 +774,7 @@ class SolverKaminoImpl(SolverBase):
                 base_u=base_u,
                 target_rel_transforms=None,
                 world_mask=world_mask,
+                actuator_q_ref=self._actuators_q if use_actuator_q_ref else None,
             )
         elif isinstance(config.body_velocities, SolverKamino.ResetConfig.ToDefault):
             reset_body_velocities(self._model, state, world_mask)
@@ -752,8 +793,34 @@ class SolverKaminoImpl(SolverBase):
                 relative_base_u=relative_base_u,
             )
 
-        # Fill/reset remaining state components based on body poses and velocities
-        reset_joints_state_from_bodies_state(self._model, state, world_mask)
+        # Snapshot the pose reference before reconstructing joint coordinates in place.
+        joint_q_ref = joint_q
+        if isinstance(config.body_poses, SolverKamino.ResetConfig.Preserve):
+            joint_q_ref = state.q_j
+        if joint_q_ref is not None:
+            wp.copy(self._reset_joint_q_ref, joint_q_ref)
+            joint_q_ref = self._reset_joint_q_ref
+        elif isinstance(config.body_poses, SolverKamino.ResetConfig.FromActuatorQ):
+            joint_q_ref = self._reset_joint_q_ref
+            wp.copy(joint_q_ref, self._model.joints.q_j_0)
+            extract_joints_state_from_actuators(
+                model=self._model,
+                world_mask=world_mask,
+                actuator_q=config.body_poses.actuator_q,
+                actuator_u=None,
+                joint_q=joint_q_ref,
+                joint_u=None,
+                actuated_coords_offset=self._solver_fk.source_actuated_coords_offset,
+            )
+
+        # Fill/reset remaining state components based on body poses and velocities.
+        reset_joints_state_from_bodies_state(
+            self._model,
+            state,
+            world_mask,
+            rotation_correction=self._rotation_correction,
+            angular_q_ref=joint_q_ref,
+        )
         reset_body_wrenches(self._model, state, world_mask)
 
         # Reset solver internals
@@ -779,8 +846,9 @@ class SolverKaminoImpl(SolverBase):
         state_out: StateKamino,
         control: ControlKamino,
         contacts: ContactsKamino | None = None,
-        detector: CollisionDetector | None = None,
+        detector: ContactDetector | None = None,
         dt: float | None = None,
+        body_parent_f: wp.array[wp.spatial_vectorf] | None = None,
     ):
         """
         Progresses the simulation by a single time-step `dt` given the current
@@ -792,13 +860,17 @@ class SolverKaminoImpl(SolverBase):
             state_out: The output next state after time integration.
             control: The input controls applied to the system.
             contacts: The set of active contacts.
-            detector: An optional collision detector to use for generating contacts at the current state.
+            detector: An optional contact detector to use for generating contacts at the current state.
                 If `None`, the `contacts` data will be used as the current set of active contacts.
             dt: A uniform time-step to apply uniformly to all worlds of the simulation.
+            body_parent_f: An optional output for the wrenches applied on each body by its incoming joints,
+                computed from the control inputs and constraint reactions of the dynamics solve.
+                Only supported by the PADMM and SCC dynamics solvers.
         """
         # If specified, configure the internal per-world solver time-step uniformly from the input argument
         if dt is not None:
             self._model.time.set_uniform_timestep(dt)
+        self._body_parent_f = body_parent_f
 
         # Copy the new input state and control to the internal solver data
         self._read_step_inputs(state_in=state_in, control_in=control)
@@ -844,6 +916,14 @@ class SolverKaminoImpl(SolverBase):
         if self._solver_fk is not None:
             self._solver_fk.notify_model_changed(flags)
         self._solver_fd.notify_model_changed(flags)
+
+        # Detect the redundant kinematic joint constraints again if the default pose or the joint frames changed
+        # NOTE: This overwrites the internal state data, which the next step reads again from its input state,
+        # so notifications must not be issued during a step, e.g. from the step callbacks
+        if flags & self.REDETECTION_FLAGS and self._detects_redundant_kinematics_once():
+            with wp.ScopedDevice(self._model.device):
+                self._reset_to_default_state()
+                self._detect_redundant_kinematics()
 
     def validate_model_changed(self, flags: ModelFlags | int) -> None:
         """Validate solver-specific structural invariants before model updates."""
@@ -928,9 +1008,7 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(self._data.joints.q_j_p, state_in.q_j_p)
         wp.copy(self._data.joints.dq_j, state_in.dq_j)
         wp.copy(self._data.joints.lambda_kin_j, state_in.lambda_kin_j)
-        wp.copy(self._data.joints.lambda_dyn_j, state_in.lambda_dyn_j)
-        wp.copy(self._data.joints.lambda_f_j, state_in.lambda_f_j)
-        wp.copy(self._data.joints.lambda_tau_j, state_in.lambda_tau_j)
+        gather_joint_multipliers(self._model, state_in, self._data.joints)
         # Alias read-only control inputs
         self._data.joints.tau_j = control_in.tau_j
         self._data.joints.q_j_ref = control_in.q_j_ref
@@ -946,14 +1024,12 @@ class SolverKaminoImpl(SolverBase):
         wp.copy(state_out.q_i, self._data.bodies.q_i)
         wp.copy(state_out.u_i, self._data.bodies.u_i)
         wp.copy(state_out.w_i, self._data.bodies.w_i)
-        wp.copy(state_out.w_i_e, self._data.bodies.w_e_i)
+        # External wrenches (w_i_e) are a step input and are never written to the output state.
         wp.copy(state_out.q_j, self._data.joints.q_j)
         wp.copy(state_out.q_j_p, self._data.joints.q_j_p)
         wp.copy(state_out.dq_j, self._data.joints.dq_j)
         wp.copy(state_out.lambda_kin_j, self._data.joints.lambda_kin_j)
-        wp.copy(state_out.lambda_dyn_j, self._data.joints.lambda_dyn_j)
-        wp.copy(state_out.lambda_f_j, self._data.joints.lambda_f_j)
-        wp.copy(state_out.lambda_tau_j, self._data.joints.lambda_tau_j)
+        scatter_joint_multipliers(self._model, self._data.joints, state_out)
 
     ###
     # Internals - Reset Operations
@@ -966,23 +1042,9 @@ class SolverKaminoImpl(SolverBase):
         # Reset internal time-keeping data
         self._data.time.reset()
 
-        # Reset all bodies to their model default states
-        self._data.bodies.clear_all_wrenches()
-        wp.copy(self._data.bodies.q_i, self._model.bodies.q_i_0)
-        wp.copy(self._data.bodies.u_i, self._model.bodies.u_i_0)
-        update_body_inertias(model=self._model.bodies, data=self._data.bodies)
-
-        # Reset all joints to their model default states
-        self._data.joints.reset_state(q_j_0=self._model.joints.q_j_0)
-        self._data.joints.clear_all()
-
-        # Reset the joint-limits interface
-        self._limits.reset()
-
-        # Initialize the constraint state info
-        self._data.info.num_limits.zero_()
-        self._data.info.num_contacts.zero_()
-        update_constraints_info(model=self._model, data=self._data)
+        # Reset the bodies, joints and constraints to their model default states
+        self._reset_to_default_state()
+        self._data.joints.clear_actuation_forces()
 
         # Initialize the system Jacobians so that they may be available after reset
         # NOTE: This is not strictly necessary, but serves advanced users who may
@@ -995,8 +1057,57 @@ class SolverKaminoImpl(SolverBase):
             reset_to_zero=True,
         )
 
+        # Detect the redundant kinematic joint constraints at the default state, if only detected once
+        if self._detects_redundant_kinematics_once():
+            self._detect_redundant_kinematics()
+
         # Reset the forward dynamics solver
         self._solver_fd.reset()
+
+    def _reset_to_default_state(self):
+        """
+        Resets the bodies, joints and constraint info of the internal data to the model default states.
+
+        The joint actuation forces are kept, since they alias the control inputs of the last step.
+        """
+        # Reset all bodies to their model default states
+        self._data.bodies.clear_all_wrenches()
+        wp.copy(self._data.bodies.q_i, self._model.bodies.q_i_0)
+        wp.copy(self._data.bodies.u_i, self._model.bodies.u_i_0)
+        update_body_inertias(model=self._model.bodies, data=self._data.bodies)
+
+        # Reset all joints to their model default states
+        self._data.joints.reset_state(q_j_0=self._model.joints.q_j_0)
+        self._data.joints.clear_residuals()
+        self._data.joints.clear_constraint_reactions()
+
+        # Reset the joint-limits interface
+        self._limits.reset()
+
+        # Initialize the constraint state info
+        self._data.info.num_limits.zero_()
+        self._data.info.num_contacts.zero_()
+        update_constraints_info(model=self._model, data=self._data)
+
+    def _detects_redundant_kinematics_once(self) -> bool:
+        """
+        Returns whether the forward dynamics solver detects the redundant kinematic joint constraints once.
+        """
+        solver_fd = self._solver_fd
+        return isinstance(solver_fd, (PADMMSolver, SCCSolver)) and solver_fd.detects_redundant_kinematics_once
+
+    def _detect_redundant_kinematics(self):
+        """
+        Detects the redundant kinematic joint constraints, with the internal data at the model default state.
+        """
+        self._update_joints_data()
+        self._update_jacobians(contacts=None)
+        self._update_dynamics(contacts=None)
+        num_dropped = self._solver_fd.detect_redundant_kinematics(self._problem_fd)
+        logger.debug(
+            f"Dropped {num_dropped.min()} to {num_dropped.max()} redundant kinematic joint constraints "
+            "per world at the default state of the model."
+        )
 
     def _reset_solver_data(self, world_mask: wp.array[wp.bool] | None = None):
         """
@@ -1028,9 +1139,10 @@ class SolverKaminoImpl(SolverBase):
     # Internals - Step Operations
     ###
 
-    def _update_joints_data(self, q_j_p: wp.array[wp.float32] | None = None):
+    def _update_joints_data(self, q_j_p: wp.array[wp.float32] | None = None, dynamics: bool = True):
         """
-        Updates the joint states based on the current body states.
+        Updates the joint states based on the current body states, and
+        optionally the joint dynamics based on the current control inputs.
         """
         # Use the provided previous joint states if given,
         # otherwise use the internal cached joint states
@@ -1048,13 +1160,15 @@ class SolverKaminoImpl(SolverBase):
             data=self._data,
             q_j_p=_q_j_p,
             correction=self._rotation_correction,
+            dynamics=dynamics,
         )
 
-    def _update_intermediates(self, state_in: StateKamino):
+    def _update_intermediates(self, state_in: StateKamino, dynamics: bool = True):
         """
-        Updates intermediate quantities required for the forward dynamics solve.
+        Updates the intermediate quantities required for the forward dynamics solve,
+        optionally including the joint dynamics based on the current control inputs.
         """
-        self._update_joints_data(q_j_p=state_in.q_j_p)
+        self._update_joints_data(q_j_p=state_in.q_j_p, dynamics=dynamics)
         update_body_inertias(model=self._model.bodies, data=self._data.bodies)
 
     def _update_limits(self):
@@ -1085,11 +1199,36 @@ class SolverKaminoImpl(SolverBase):
             reset_to_zero=True,
         )
 
+    def _update_joint_dynamics(self):
+        """
+        Updates the joint dynamics intermediates based on the current control inputs.
+        """
+        compute_joints_dynamics(model=self._model, data=self._data)
+
     def _update_actuation_wrenches(self):
         """
         Updates the actuation wrenches based on the current control inputs.
         """
         compute_joint_dof_body_wrenches(self._model, self._data, self._jacobians)
+
+    def _update_parent_wrenches(self):
+        """
+        Computes the wrenches applied on each body by its incoming joints, from the
+        control inputs and constraint reactions of the last dynamics solve.
+        """
+        # Use the same impulses as the body wrenches of the dynamics
+        lambdas = self._solver_fd.data.solution.lambdas
+        if self._problem_fd.joint_decoupling is not None:
+            lambdas = self._body_lambdas
+        compute_joint_parent_wrenches(
+            model=self._model,
+            data=self._data,
+            jacobians=self._jacobians,
+            lambdas_offsets=self._problem_fd.data.vio,
+            lambdas_data=lambdas,
+            body_parent_f=self._body_parent_f,
+            limits=self._limits,
+        )
 
     def _update_dynamics(self, contacts: ContactsKamino | None = None):
         """
@@ -1211,7 +1350,7 @@ class SolverKaminoImpl(SolverBase):
         control: ControlKamino,
         limits: LimitsKamino | None = None,
         contacts: ContactsKamino | None = None,
-        detector: CollisionDetector | None = None,
+        detector: ContactDetector | None = None,
     ):
         """
         Solves the forward dynamics sub-problem to compute constraint reactions
@@ -1224,9 +1363,8 @@ class SolverKaminoImpl(SolverBase):
             limits: Optional container for joint limits.
                 If `None`, joint limit handling is skipped.
             contacts: Optional container of active contacts.
-                If `None`, the solver will use the internal collision detector
-                if the model admits contacts, or skip contact handling if not.
-            detector: Optional collision detector.
+                If `None`, contact handling is skipped.
+            detector: Optional contact detector.
                 If `None`, collision detection is skipped.
         """
         # Update intermediate quantities of the bodies and joints
@@ -1238,9 +1376,12 @@ class SolverKaminoImpl(SolverBase):
         # then used to perform limit and contact detection, as well
         # as to evaluate kinematics and dynamics quantities such as
         # the system Jacobians and generalized mass matrix.
-        self._update_intermediates(state_in=state_in)
+        # NOTE: The joint dynamics are deferred until after the
+        # pre-step callback, which may modify the control inputs.
+        defer_joint_dynamics = self._pre_step_cb is not None
+        self._update_intermediates(state_in=state_in, dynamics=not defer_joint_dynamics)
 
-        # If a collision detector is provided, use it to generate
+        # If a contact detector is provided, use it to generate
         # update the set of active contacts at the current state
         if detector is not None:
             detector.collide(data=self._data, contacts=contacts)
@@ -1256,14 +1397,21 @@ class SolverKaminoImpl(SolverBase):
         # Update the differential forward kinematics to compute system Jacobians
         self._update_jacobians(contacts=contacts)
 
-        # Compute the body actuation wrenches based on the current control inputs
-        self._update_actuation_wrenches()
-
         # Run the pre-step callback if it has been set
+        # NOTE: This must precede all reads of the control inputs
         self._run_prestep_callback(state_in, state_out, control, contacts)
+
+        # Compute the joint dynamics, if deferred, and body actuation wrenches based on the current control inputs
+        if defer_joint_dynamics:
+            self._update_joint_dynamics()
+        self._update_actuation_wrenches()
 
         # Solve the forward dynamics sub-problem to compute constraint reactions and body wrenches
         self._forward(contacts=contacts)
+
+        # Compute the requested parent wrenches before the callbacks can modify the control inputs
+        if self._body_parent_f is not None:
+            self._update_parent_wrenches()
 
         # Run the mid-step callback if it has been set
         self._run_midstep_callback(state_in, state_out, control, contacts)

@@ -43,6 +43,15 @@ Revolute ``mjc:ref`` and ``mjc:springref`` instead follow the PhysicsScene's
 ``mjc:compiler:angle`` setting (degrees by default). The importer converts these
 values to radians or radians/s.
 
+**USD visual materials:** Newton imports material appearance from
+`USD Preview Surface <https://openusd.org/release/spec_usdpreviewsurface.html>`__
+shaders and from ``primvars:displayColor`` / ``primvars:displayOpacity``.
+Proprietary shading systems such as MDL and OmniPBR are not supported, so their
+properties may not survive import. A visible shape with no supported material
+or display color is shown in mid-grey, the USD Preview Surface default
+``diffuseColor``. Author materials with USD Preview Surface to import them
+reliably.
+
 **USD joint direction:** Newton imports ``physics:body0`` as the parent body and
 ``physics:body1`` as the child body. UsdPhysics measures the joint position from
 the ``physics:body0`` joint frame to the ``physics:body1`` joint frame. If
@@ -59,8 +68,8 @@ The importer reverses a swapped D6 joint, or single-axis joints merged into one
 D6 joint, the same way when the joint has no rotational axis, or one rotational
 axis with every translational axis parallel to it. Negating three translational
 axes flips their handedness, so a swapped D6 joint with X, Y, and Z translational
-axes gets a left-handed axis set, which :class:`~newton.solvers.SolverKamino`
-rejects. Newton cannot reverse any other swapped D6 or merged joint. It keeps
+axes gets a left-handed axis set.
+Newton cannot reverse any other swapped D6 or merged joint. It keeps
 the authored axes and emits a :class:`~newton.NewtonWarning`, because
 any limits, drives, or initial state may act in the mirrored direction. Author
 the joint with the rigid body as ``physics:body1`` to avoid this. A swapped spherical joint keeps its axes, so its ``joint_q`` holds the
@@ -112,9 +121,18 @@ The importer uses standard point and material representations:
 
 One import call currently accepts one MPM owner scene. The result's
 ``path_particle_map`` maps every imported Points path to its half-open
-particle range, and ``particle_scene_path`` contains the governing
-``UsdPhysics.Scene`` prim path. Solver configuration remains an explicit
-solver-specific step.
+particle range in the importing builder, and ``particle_scene_path`` contains
+the governing ``UsdPhysics.Scene`` prim path. Solver configuration remains an
+explicit solver-specific step.
+
+Each imported Points prim is also recorded as a
+:ref:`point set <deformable-objects>` labeled with its prim path. Unlike
+``path_particle_map``, point sets follow
+:meth:`~newton.ModelBuilder.add_builder` and
+:meth:`~newton.ModelBuilder.replicate`, so use
+:attr:`~newton.Model.point_set_label` or
+:class:`~newton.selection.DeformablePointSetView` to find a Points prim's
+particles in a composed model.
 
 .. code-block:: python
 
@@ -169,7 +187,7 @@ Deformable Bodies
    compatibility fallbacks for proposal names Newton has already released; using one emits
    a ``DeprecationWarning`` that names its replacement.
 
-   The packaged ``newton-usd-schemas`` 0.6.x dependency registers Newton's extension schemas,
+   The packaged ``newton-usd-schemas`` 0.9.x dependency registers Newton's extension schemas,
    but not these proposed core deformable APIs. Until AOUSD publishes them, the importer
    discovers their applied-schema tokens and attributes directly; no package upgrade is needed
    for this proposal revision.
@@ -190,6 +208,9 @@ across three families:
 * **Surface / cloth** -- a ``UsdGeom.Mesh`` with ``PhysicsSurfaceDeformableSimAPI`` becomes
   cloth: particles with triangle elements and bending edges. Polygonal faces (such as quads) are
   fan-triangulated on import as a Newton extension to the proposal's triangle-only input.
+  Display color and opacity come from the bound material, and ``displayColor``/``displayOpacity``
+  fill what it leaves unset. A ``uniform`` primvar with one value per face applies to that face's
+  triangles; other interpolations use the first value for the whole cloth.
 * **Volume** -- a ``UsdGeom.TetMesh`` with ``PhysicsVolumeDeformableSimAPI`` becomes a soft
   body. Under a ``PhysicsDeformableBodyAPI`` ancestor exactly one simulation TetMesh is
   selected; other TetMeshes in that hierarchy are graphics/collision geometry and are not
@@ -204,10 +225,9 @@ That is the full extent of the vendor support -- the resolver does not translate
 OmniPhysics/PhysX applied schemas (such as ``PhysxDeformableSurfaceAPI``), renamed attributes,
 concrete attachment prims, pose purposes, or hierarchy conventions. A native Omni/PhysX
 deformable asset that does not apply the AOUSD simulation APIs is not recognized as a
-deformable and imports as ordinary (static) geometry. One temporary exception: a TetMesh
-material that authors its values only under the vendor namespaces is still read without a
-resolver, with a ``DeprecationWarning``, so existing assets keep their stiffness and density
-during the deprecation window.
+deformable and imports as ordinary (static) geometry. A TetMesh material that authors its
+values only under the vendor namespaces is not read without a resolver; ``add_usd()`` warns
+about it when the material does not apply ``PhysicsVolumeDeformableMaterialAPI``.
 
 Supported subset
 ~~~~~~~~~~~~~~~~
@@ -728,6 +748,17 @@ they are loaded. Display/sRGB textures stay display-encoded, as do untagged
 textures, whose ``sourceColorSpace`` is ``auto`` or unset and whose file
 attribute has no color-space metadata or ``auto``.
 
+For a mesh whose transformed UVs use a contiguous span of UDIM tiles in the
+first row (1001 through 1010), Newton packs that span into one horizontal
+base-color texture, shared by meshes using the same UDIM texture and color
+space in a USD import. It composes the atlas mapping with the authored
+``UsdTransform2d`` and preserves the mesh UVs. Each atlas side is limited to
+4096 pixels, and tiles that differ in size from the first loaded tile are
+resampled to its size with a warning. Texture filtering can blend adjacent
+tiles at their edges.
+A mesh that requires another row or a missing tile imports without the texture
+and keeps its material color, or the mid-grey default if it has none.
+
 Gaussian splat spherical-harmonics radiance uses the color space of its
 coefficient attribute only (``radiance:sphericalHarmonicsCoefficients``, or its
 half-precision ``h`` variant), without ``UsdColorSpaceAPI`` inheritance.
@@ -1116,7 +1147,7 @@ Custom Attributes from USD
 USD assets can define custom attributes that become part of the model/state/control attributes, see :ref:`custom_attributes` for more information.
 Besides the programmatic way of defining custom attributes through the :meth:`newton.ModelBuilder.add_custom_attribute` method, Newton's USD importer also supports declaring custom attributes from within a USD stage.
 
-Custom values at ``CURVE``, ``SURFACE``, or ``VOLUME`` frequency are not imported
+Custom values at ``CURVE``, ``SURFACE``, ``VOLUME``, or ``POINT_SET`` frequency are not imported
 automatically yet. See :ref:`usd_deformable_custom_values` for a builder
 assignment example after import.
 

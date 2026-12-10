@@ -15,16 +15,17 @@ import newton._src.solvers.kamino.config as kamino_config
 from newton._src.solvers.kamino._src.linalg.factorize.llt_blocked_rcm import make_llt_blocked_rcm_solve_kernel
 from newton._src.solvers.kamino._src.solvers.scc.response import make_response_kernel
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.solver_configs import (
     KAMINO_CONFIGS,
     PADMM_CONFIG_NAMES,
-    PADMM_CONFIGS,
     make_padmm_dense_config,
     make_padmm_sparse_config,
     make_padmm_sparse_fused_config,
     make_single_iteration_config,
+    solve_variants,
 )
+from newton.tests.unittest_utils import NewtonTestCase
 
 _BODY_MASS = 1.0
 _BODY_PRINCIPAL_INERTIA = 1.0
@@ -112,15 +113,41 @@ def _rollout(
     dt: float,
     control: newton.Control | None = None,
     joint_force: float | None = None,
+    wrench_step: int | None = None,
+    wrench_rtol: float = 2.0e-3,
+    wrench_atol: float = 5.0e-4,
 ) -> tuple[newton.State, np.ndarray, np.ndarray, np.ndarray]:
-    """Advance a model and record its revolute coordinate, velocity, and friction torque."""
+    """Advance a model and record its revolute coordinate, velocity, and friction torque.
+
+    The parent wrench of step ``wrench_step``, by default the last, is checked against the
+    change in angular momentum over that step. The bodies must have isotropic inertia.
+    """
+    wrench_step = steps - 1 if wrench_step is None else wrench_step
     state_out = model.state()
     if joint_force is not None:
         control = model.control() if control is None else control
         control.joint_f.assign([joint_force])
+    observables = solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
     trajectory = wp.empty((steps, model.joint_count), dtype=wp.vec3, device=model.device)
     for step in range(steps):
-        solver.step(state_in, state_out, control=control, contacts=None, dt=dt)
+        solver.step(
+            state_in,
+            state_out,
+            control=control,
+            contacts=None,
+            dt=dt,
+            observables=observables if step == wrench_step else None,
+        )
+        if step == wrench_step:
+            # The joint is the only source of torque about the center of mass.
+            inertia = model.body_inertia.numpy()[:, 0, 0]
+            acceleration = (state_out.body_qd.numpy()[:, 3:6] - state_in.body_qd.numpy()[:, 3:6]) / dt
+            np.testing.assert_allclose(
+                observables.body_parent_f.numpy()[:, 3:6],
+                inertia[:, None] * acceleration,
+                rtol=wrench_rtol,
+                atol=wrench_atol,
+            )
         state_in, state_out = state_out, state_in
         wp.launch(
             _record_joint_friction,
@@ -225,9 +252,10 @@ def _run_hold_and_breakaway_test(
                     test_case.assertTrue(np.all(direction * velocities[1:, world] > 0.0))
 
 
-class TestSolverKaminoJointFriction(unittest.TestCase):
+class TestSolverKaminoJointFriction(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -334,7 +362,6 @@ class TestSolverKaminoJointFriction(unittest.TestCase):
             dynamics_solver="scc",
             sparse_dynamics=True,
             sparse_jacobian=True,
-            use_collision_detector=False,
             use_fk_solver=False,
             scc=kamino_config.SCCSolverConfig(
                 tolerance=1.0e-6 if omega < 1.0 else 1.0e-5,
@@ -458,9 +485,10 @@ class TestSolverKaminoJointFriction(unittest.TestCase):
         np.testing.assert_array_equal(sparse_jacobians._J_cts.bsm.dims.numpy()[:, 0], expected_rows)
 
 
-class TestSolverKaminoJointFrictionWarmstart(unittest.TestCase):
+class TestSolverKaminoJointFrictionWarmstart(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -512,9 +540,10 @@ class TestSolverKaminoJointFrictionWarmstart(unittest.TestCase):
                             self.assertLess(warm_residual, cold_residual)
 
 
-class TestSolverKaminoJointFrictionHoldAndBreakaway(unittest.TestCase):
+class TestSolverKaminoJointFrictionHoldAndBreakaway(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -531,12 +560,15 @@ class TestSolverKaminoJointFrictionHoldAndBreakaway(unittest.TestCase):
                 config = config_factory()
                 if config.padmm is not None:
                     config.padmm.use_acceleration = use_acceleration
+                    # Converge well below the velocity tolerance of the sticking checks
+                    config.padmm.dual_tolerance = 1.0e-7
                 _run_hold_and_breakaway_test(self, config_name, config)
 
 
-class TestSolverKaminoJointFrictionLimitStopsMotion(unittest.TestCase):
+class TestSolverKaminoJointFrictionLimitStopsMotion(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -613,9 +645,10 @@ class TestSolverKaminoJointFrictionLimitStopsMotion(unittest.TestCase):
                 )
 
 
-class TestSolverKaminoJointFrictionSpinDown(unittest.TestCase):
+class TestSolverKaminoJointFrictionSpinDown(NewtonTestCase):
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
@@ -632,10 +665,12 @@ class TestSolverKaminoJointFrictionSpinDown(unittest.TestCase):
                 config = config_factory()
                 if config.padmm is not None:
                     config.padmm.use_acceleration = use_acceleration
+                    # Converge well below the velocity tolerance of the sticking checks
+                    config.padmm.dual_tolerance = 1.0e-7
                 _run_spin_down_test(self, config_name, config)
 
 
-class TestSolverKaminoJointFrictionDominantArmature(unittest.TestCase):
+class TestSolverKaminoJointFrictionDominantArmature(NewtonTestCase):
     """
     Friction and armature act on the same joint DoF. With ``armature / I = 1e5`` the body-space
     friction and armature impulses nearly cancel, so a small relative error in either produces a
@@ -644,12 +679,13 @@ class TestSolverKaminoJointFrictionDominantArmature(unittest.TestCase):
 
     def setUp(self):
         """Initialize the shared public Kamino test context."""
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
 
     def test_spin_down_with_dominant_armature(self):
         """Spin down without adding energy when the armature dwarfs the body inertia."""
-        self._check_spin_down(PADMM_CONFIGS)
+        self._check_spin_down(KAMINO_CONFIGS)
 
     def test_spin_down_with_dominant_armature_fused_cr(self):
         """Spin down with the fused conjugate residual solver, see the test above."""
@@ -663,8 +699,8 @@ class TestSolverKaminoJointFrictionDominantArmature(unittest.TestCase):
         stop_steps = int(round(w0 / decrement))
         steps = stop_steps + 10
         for config_name, config_factory in configs:
-            for use_acceleration in (True, False):
-                with self.subTest(config=config_name, use_acceleration=use_acceleration):
+            for variant, config in solve_variants(config_factory):
+                with self.subTest(config=config_name, **variant):
                     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
                     body = builder.add_link(mass=0.01, inertia=wp.mat33(np.eye(3) * inertia), lock_inertia=True)
                     joint = builder.add_joint_revolute(
@@ -672,11 +708,20 @@ class TestSolverKaminoJointFrictionDominantArmature(unittest.TestCase):
                     )
                     builder.add_articulation([joint])
                     model = builder.finalize(device=test_context.device)
-                    config = config_factory()
-                    config.padmm.use_acceleration = use_acceleration
                     solver = SolverKamino(model, config)
                     state = _initialize_state(model, qd=w0)
-                    _, _, velocities, _ = _rollout(solver, model, state, steps=steps, dt=dt)
+                    # Check the parent wrench while the joint is still moving. The tolerance must resolve
+                    # the cancellation error of summing the friction and armature impulses.
+                    _, _, velocities, _ = _rollout(
+                        solver,
+                        model,
+                        state,
+                        steps=steps,
+                        dt=dt,
+                        wrench_step=stop_steps // 2,
+                        wrench_rtol=1.0e-4,
+                        wrench_atol=0.0,
+                    )
                     velocities = np.concatenate(([w0], velocities[:, 0]))
                     np.testing.assert_array_less(np.diff(np.abs(velocities)), 1.0e-2 * decrement)
                     np.testing.assert_allclose(-np.diff(velocities[:stop_steps]), decrement, rtol=3.0e-2, atol=0.0)

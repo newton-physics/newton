@@ -29,6 +29,7 @@ from pxr import Usd, UsdGeom
 import newton
 import newton.examples
 from newton import ParticleFlags
+from newton.examples.vbd._viewer import set_bag_view
 
 PARAMS = {
     "shape_names": [
@@ -359,14 +360,15 @@ class Example:
         self.contacts = self.pipeline.contacts()
 
         self.viewer.set_model(self.model)
-        if hasattr(self.viewer, "renderer"):
-            self.viewer.renderer.draw_wireframe = True
+        set_bag_view(self.viewer)
         self.viewer.set_camera(wp.vec3(0.41, -0.72, 0.54), -5.3, 121.5)
 
     def simulate(self):
         dz = 0.0
         if self.frame > self.params["settle_frames"]:
-            dz = self.params["lift_speed"] * (self.frame - self.params["settle_frames"]) * self.frame_dt
+            # Hold the bag at its endpoint once the lift sequence completes.
+            lift_frame = min(self.frame, self.total_frames) - self.params["settle_frames"]
+            dz = self.params["lift_speed"] * lift_frame * self.frame_dt
 
         for _ in range(self.sim_substeps):
             wp.launch(

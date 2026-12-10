@@ -11,8 +11,6 @@ Depending on the particular solver implementation, both inter- and
 intra-system parallelism may be exploited.
 """
 
-from __future__ import annotations
-
 import math
 from abc import ABC, abstractmethod
 from typing import Any, Generic
@@ -21,14 +19,11 @@ import numpy as np
 import warp as wp
 
 from .....core.types import override
+from .....utils.deprecation import warn_deprecation
 from . import conjugate, factorize
+from .blas import zero_dense_blocks
 from .conjugate_fused import MAX_BLOCKS_PER_ROW, build_row_index, build_transpose_index, make_fused_cr_kernel
-from .core import DenseLinearOperatorData, DenseSquareMultiLinearInfo, make_dtype_tolerance
-from .sparse_matrix import (
-    BlockSparseMatrices,
-    allocate_block_sparse_from_dense,
-    dense_to_block_sparse_copy_values,
-)
+from .core import DenseLinearOperatorData, DenseSquareMultiLinearInfo, make_dtype_tolerance, validate_dense_matrix_shape
 from .sparse_operator import BlockSparseLinearOperators
 from .types import IndexType, ScalarType
 
@@ -51,6 +46,25 @@ __all__ = [
 ###
 # Interfaces
 ###
+
+
+def _matrix_storage_shape(A: DenseLinearOperatorData) -> tuple[int, int]:
+    if A.mat is not None:
+        return max(A.info.num_blocks, A.mat.shape[0]), max(A.info.max_dimension**2, A.mat.shape[1])
+    return A.info.matrix_shape
+
+
+_REMOVED_SPARSE_KWARGS = ("discover_sparse", "sparse_block_size", "sparse_threshold")
+
+
+def _pop_removed_sparse_kwargs(kwargs: dict[str, Any]) -> None:
+    for key in _REMOVED_SPARSE_KWARGS:
+        if key in kwargs:
+            kwargs.pop(key)
+            warn_deprecation(
+                f"Iterative linear solver option '{key}' is deprecated in Newton 1.9, has no effect, "
+                "and will be removed. Use sparse_dynamics=True with sparse_jacobian=True instead."
+            )
 
 
 class LinearSolver(ABC, Generic[ScalarType, IndexType]):
@@ -166,21 +180,21 @@ class LinearSolver(ABC, Generic[ScalarType, IndexType]):
     def compute(self, A: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
         """Ingest matrix data and pre-compute any rhs-independent intermediate data."""
         if not self._operator.info.is_matrix_compatible(A):
-            raise ValueError("The provided flat matrix data array does not have enough memory!")
+            raise ValueError("The provided matrix data array has an incompatible dtype, shape or element stride.")
         self._compute_impl(A=A, **kwargs)
 
     def solve(self, b: wp.array[ScalarType], x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
         """Solves the multi-linear systems `A @ x = b`."""
         if not self._operator.info.is_rhs_compatible(b):
-            raise ValueError("The provided flat rhs vector data array does not have enough memory!")
+            raise ValueError("The provided rhs vector data array has an incompatible dtype, size or element stride.")
         if not self._operator.info.is_input_compatible(x):
-            raise ValueError("The provided flat input vector data array does not have enough memory!")
+            raise ValueError("The provided input vector data array has an incompatible dtype, size or element stride.")
         self._solve_impl(b=b, x=x, **kwargs)
 
     def solve_inplace(self, x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
         """Solves the multi-linear systems `A @ x = b` in-place, where `x` is initialized with rhs data."""
         if not self._operator.info.is_input_compatible(x):
-            raise ValueError("The provided flat input vector data array does not have enough memory!")
+            raise ValueError("The provided input vector data array has an incompatible dtype, size or element stride.")
         self._solve_inplace_impl(x=x, **kwargs)
 
 
@@ -301,14 +315,7 @@ class IterativeSolver(LinearSolver[ScalarType, IndexType]):
         self._batched_operator: conjugate.BatchedLinearOperator[ScalarType, IndexType] | None = None
         self._use_graph_conditionals: bool = kwargs.pop("use_graph_conditionals", True)
         self.loop_granularity = loop_granularity
-
-        # Sparse discovery settings (via kwargs)
-        self._discover_sparse: bool = kwargs.pop("discover_sparse", False)
-        self._sparse_block_size: int = kwargs.pop("sparse_block_size", 4)
-        self._sparse_threshold: float = kwargs.pop("sparse_threshold", 0.5)
-        self._sparse_bsm: BlockSparseMatrices[ScalarType, IndexType, Any] | None = None
-        self._sparse_operator: conjugate.BatchedLinearOperator[ScalarType, IndexType] | None = None
-        self._sparse_solver: Any = None  # Set by concrete classes
+        _pop_removed_sparse_kwargs(kwargs)
 
         super().__init__(
             operator=operator,
@@ -354,18 +361,11 @@ class IterativeSolver(LinearSolver[ScalarType, IndexType]):
         """
         Ingest a linear operator and allocate any necessary internal memory.
 
-        Accepts BatchedLinearOperator, DenseLinearOperatorData, or BlockSparseMatrices.
+        Accepts BatchedLinearOperator, DenseLinearOperatorData, or BlockSparseLinearOperators.
         """
         if operator is None:
             raise ValueError("A valid linear operator must be provided!")
-
-        # Update sparse settings from kwargs if provided
-        if "discover_sparse" in kwargs:
-            self._discover_sparse = kwargs.pop("discover_sparse")
-        if "sparse_block_size" in kwargs:
-            self._sparse_block_size = kwargs.pop("sparse_block_size")
-        if "sparse_threshold" in kwargs:
-            self._sparse_threshold = kwargs.pop("sparse_threshold")
+        _pop_removed_sparse_kwargs(kwargs)
 
         self._batched_operator = self._to_batched_operator(operator)
 
@@ -401,21 +401,6 @@ class IterativeSolver(LinearSolver[ScalarType, IndexType]):
             elif not isinstance(self._maxiter, wp.array):
                 raise ValueError("The provided maxiter is not a valid wp.array or int!")
 
-        # Allocate block-sparse matrix if sparse discovery is enabled
-        if self._discover_sparse:
-            if not isinstance(operator, DenseLinearOperatorData):
-                raise ValueError("discover_sparse requires a DenseLinearOperatorData operator.")
-            self._sparse_bsm = allocate_block_sparse_from_dense(
-                dense_op=operator,
-                block_size=self._sparse_block_size,
-                sparsity_threshold=self._sparse_threshold,
-                device=self._device,
-            )
-            # Create sparse operator (will be populated at compute time)
-            self._sparse_operator = conjugate.BatchedLinearOperator.from_block_sparse(
-                self._sparse_bsm, self._batched_operator.active_dims
-            )
-
         self._allocate_impl(operator, **kwargs)
 
     @override
@@ -425,9 +410,13 @@ class IterativeSolver(LinearSolver[ScalarType, IndexType]):
         """Solves the multi-linear systems `A @ x = b`."""
         if self._operator is not None:
             if not self._operator.info.is_rhs_compatible(b):
-                raise ValueError("The provided flat rhs vector data array does not have enough memory!")
+                raise ValueError(
+                    "The provided rhs vector data array has an incompatible dtype, size or element stride."
+                )
             if not self._operator.info.is_input_compatible(x):
-                raise ValueError("The provided flat input vector data array does not have enough memory!")
+                raise ValueError(
+                    "The provided input vector data array has an incompatible dtype, size or element stride."
+                )
         if zero_x:
             x.zero_()
         self._solve_impl(b=b, x=x, **kwargs)
@@ -441,15 +430,6 @@ class IterativeSolver(LinearSolver[ScalarType, IndexType]):
         Raw-Jacobian solvers override this to rebuild their per-step index structures outside the
         captured loop. The default is a no-op so callers can invoke it unconditionally.
         """
-
-    def _update_sparse_bsm(self) -> None:
-        """Updates the block-sparse matrix from the dense operator. Called during compute()."""
-        if self._discover_sparse and self._sparse_bsm is not None and self._operator is not None:
-            dense_to_block_sparse_copy_values(
-                dense_op=self._operator,
-                bsm=self._sparse_bsm,
-                block_size=self._sparse_block_size,
-            )
 
 
 ###
@@ -475,8 +455,8 @@ class LLTSequentialSolver(DirectSolver[ScalarType, IndexType]):
         **kwargs: dict[str, Any],
     ):
         # Declare LLT-specific internal data
-        self._L: wp.array[ScalarType] | None = None
-        """A flat array containing the Cholesky factorization of each matrix block."""
+        self._L: wp.array2d[ScalarType] | None = None
+        """Cholesky factors, each stored in its own row."""
         self._y: wp.array[ScalarType] | None = None
         """A flat array containing the intermediate results for the solve operation."""
 
@@ -496,7 +476,7 @@ class LLTSequentialSolver(DirectSolver[ScalarType, IndexType]):
     ###
 
     @property
-    def L(self) -> wp.array[ScalarType]:
+    def L(self) -> wp.array2d[ScalarType]:
         if self._L is None:
             raise ValueError("The factorization array has not been allocated!")
         return self._L
@@ -523,37 +503,40 @@ class LLTSequentialSolver(DirectSolver[ScalarType, IndexType]):
 
         # Allocate the Cholesky factorization matrix and the
         # intermediate result buffer on the specified device
+        matrix_shape = _matrix_storage_shape(A)
         with wp.ScopedDevice(self._device):
-            self._L = wp.zeros(shape=(self._operator.info.total_mat_size,), dtype=self._dtype)
+            validate_dense_matrix_shape(matrix_shape, self._dtype)
+            self._L = wp.zeros(matrix_shape, dtype=self._dtype)
             self._y = wp.zeros(shape=(self._operator.info.total_vec_size,), dtype=self._dtype)
 
     @override
     def _reset_impl(self) -> None:
-        self._L.zero_()
+        info = self._operator.info
+        zero_dense_blocks(self._L, info.dim, info.dim, info.max_dimension**2)
         self._y.zero_()
         self._has_factors = False
 
     @override
-    def _factorize_impl(self, A: wp.array[ScalarType]) -> None:
+    def _factorize_impl(self, A: wp.array2d[ScalarType]) -> None:
         factorize.llt_sequential_factorize(
             num_blocks=self._operator.info.num_blocks,
             dim=self._operator.info.dim,
-            mio=self._operator.info.mio,
             A=A,
             L=self._L,
         )
 
     @override
-    def _reconstruct_impl(self, A: wp.array[ScalarType]) -> None:
+    def _reconstruct_impl(self, A: wp.array2d[ScalarType]) -> None:
         raise NotImplementedError("LLT matrix reconstruction is not yet implemented.")
 
     @override
-    def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType]) -> None:
-        # Solve the system L * y = b and L^T * x = y
+    def _solve_impl(
+        self, b: wp.array[ScalarType], x: wp.array[ScalarType], active_dim: wp.array[wp.int32] | None = None
+    ) -> None:
+        # Solve the system L * y = b and L^T * x = y, skipping the blocks with a zero active dimension
         factorize.llt_sequential_solve(
             num_blocks=self._operator.info.num_blocks,
-            dim=self._operator.info.dim,
-            mio=self._operator.info.mio,
+            dim=self._operator.info.dim if active_dim is None else active_dim,
             vio=self._operator.info.vio,
             L=self._L,
             b=b,
@@ -567,7 +550,6 @@ class LLTSequentialSolver(DirectSolver[ScalarType, IndexType]):
         factorize.llt_sequential_solve_inplace(
             num_blocks=self._operator.info.num_blocks,
             dim=self._operator.info.dim,
-            mio=self._operator.info.mio,
             vio=self._operator.info.vio,
             L=self._L,
             x=x,
@@ -626,8 +608,8 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
             **kwargs: Additional arguments forwarded to :class:`DirectSolver`.
         """
         # Declare LLT-specific internal data
-        self._L: wp.array[ScalarType] | None = None
-        """A flat array containing the Cholesky factorization of each matrix block."""
+        self._L: wp.array2d[ScalarType] | None = None
+        """Cholesky factors, each stored in its own row."""
         self._y: wp.array[ScalarType] | None = None
         """A flat array containing the intermediate results for the solve operation."""
         self._retry_dim: wp.array[wp.int32] | None = None
@@ -662,7 +644,7 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
     ###
 
     @property
-    def L(self) -> wp.array[ScalarType]:
+    def L(self) -> wp.array2d[ScalarType]:
         if self._L is None:
             raise ValueError("The factorization array has not been allocated!")
         return self._L
@@ -689,25 +671,27 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
 
         # Allocate the Cholesky factorization matrix and the
         # intermediate result buffer on the specified device
+        matrix_shape = _matrix_storage_shape(A)
         with wp.ScopedDevice(self._device):
-            self._L = wp.zeros(shape=(self._operator.info.total_mat_size,), dtype=self._dtype)
+            validate_dense_matrix_shape(matrix_shape, self._dtype)
+            self._L = wp.zeros(matrix_shape, dtype=self._dtype)
             self._y = wp.zeros(shape=(self._operator.info.total_vec_size,), dtype=self._dtype)
             self._retry_dim = wp.zeros(shape=(self._operator.info.num_blocks,), dtype=wp.int32)
 
     @override
     def _reset_impl(self) -> None:
-        self._L.zero_()
+        info = self._operator.info
+        zero_dense_blocks(self._L, info.dim, info.dim, info.max_dimension**2)
         self._y.zero_()
         self._has_factors = False
 
     @override
-    def _factorize_impl(self, A: wp.array[ScalarType]) -> None:
+    def _factorize_impl(self, A: wp.array2d[ScalarType]) -> None:
         factorize.llt_blocked_factorize(
             kernel=self._factorize_kernel,
             num_blocks=self._operator.info.num_blocks,
             block_dim=self._factorize_block_dim,
             dim=self._operator.info.dim,
-            mio=self._operator.info.mio,
             A=A,
             L=self._L,
         )
@@ -720,13 +704,13 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
             wp.launch(
                 factorize.flag_failed_llt_factors,
                 dim=retry_shape,
-                inputs=[info.dim, info.dim, info.mio, self._L, self._retry_dim],
+                inputs=[info.dim, info.dim, self._L, self._retry_dim],
                 device=self._device,
             )
             wp.launch(
                 factorize.shift_failed_llt_factors,
                 dim=retry_shape,
-                inputs=[info.dim, info.mio, self._retry_dim, self._failed_pivot_shift, A],
+                inputs=[info.dim, self._retry_dim, self._failed_pivot_shift, A],
                 device=self._device,
             )
             factorize.llt_blocked_factorize(
@@ -734,7 +718,6 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
                 num_blocks=info.num_blocks,
                 block_dim=self._factorize_block_dim,
                 dim=self._retry_dim,
-                mio=info.mio,
                 A=A,
                 L=self._L,
             )
@@ -742,23 +725,24 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
             wp.launch(
                 factorize.shift_failed_llt_factors,
                 dim=retry_shape,
-                inputs=[info.dim, info.mio, self._retry_dim, -self._failed_pivot_shift, A],
+                inputs=[info.dim, self._retry_dim, -self._failed_pivot_shift, A],
                 device=self._device,
             )
 
     @override
-    def _reconstruct_impl(self, A: wp.array[ScalarType]) -> None:
+    def _reconstruct_impl(self, A: wp.array2d[ScalarType]) -> None:
         raise NotImplementedError("LLT matrix reconstruction is not yet implemented.")
 
     @override
-    def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType]) -> None:
-        # Solve the system L * y = b and L^T * x = y
+    def _solve_impl(
+        self, b: wp.array[ScalarType], x: wp.array[ScalarType], active_dim: wp.array[wp.int32] | None = None
+    ) -> None:
+        # Solve the system L * y = b and L^T * x = y, skipping the blocks with a zero active dimension
         factorize.llt_blocked_solve(
             kernel=self._solve_kernel,
             num_blocks=self._operator.info.num_blocks,
             block_dim=self._solve_block_dim,
-            dim=self._operator.info.dim,
-            mio=self._operator.info.mio,
+            dim=self._operator.info.dim if active_dim is None else active_dim,
             vio=self._operator.info.vio,
             L=self._L,
             b=b,
@@ -774,7 +758,6 @@ class LLTBlockedSolver(DirectSolver[ScalarType, IndexType]):
             num_blocks=self._operator.info.num_blocks,
             block_dim=self._solve_block_dim,
             dim=self._operator.info.dim,
-            mio=self._operator.info.mio,
             vio=self._operator.info.vio,
             L=self._L,
             y=self._y,
@@ -838,20 +821,6 @@ class ConjugateGradientSolver(IterativeSolver[ScalarType, IndexType]):
             loop_granularity=self.loop_granularity,
         )
 
-        if self._discover_sparse and self._sparse_operator is not None:
-            self._sparse_solver = conjugate.CGSolver(
-                A=self._sparse_operator,
-                world_active=self._world_active,
-                atol=self.atol,
-                rtol=self.rtol,
-                maxiter=self._maxiter,
-                Mi=self._Mi,
-                callback=None,
-                use_graph=True,
-                use_graph_conditionals=self._use_graph_conditionals,
-                loop_granularity=self.loop_granularity,
-            )
-
     @override
     def _reset_impl(self, A: wp.array[ScalarType] | None = None, **kwargs: dict[str, Any]) -> None:
         if self._jacobi_preconditioner is not None:
@@ -865,7 +834,6 @@ class ConjugateGradientSolver(IterativeSolver[ScalarType, IndexType]):
             raise ValueError(f"{self.__class__.__name__} cannot be re-used with a different matrix.")
         if self._Mi is not None:
             self._update_preconditioner()
-        self._update_sparse_bsm()
 
     @override
     def _solve_inplace_impl(self, x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
@@ -873,11 +841,10 @@ class ConjugateGradientSolver(IterativeSolver[ScalarType, IndexType]):
 
     @override
     def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
-        solver = self._sparse_solver or self.solver
-        if solver is None:
+        if self.solver is None:
             raise ValueError("ConjugateGradientSolver.allocate() must be called before solve().")
 
-        self._solve_iterations, self._solve_residual_norm, _ = solver.solve(
+        self._solve_iterations, self._solve_residual_norm, _ = self.solver.solve(
             b=b,
             x=x,
         )
@@ -892,7 +859,6 @@ class ConjugateGradientSolver(IterativeSolver[ScalarType, IndexType]):
                 self._operator.mat,
                 self._batched_operator.active_dims,
                 self._operator.info.maxdim,
-                self._operator.info.mio,
                 self._operator.info.vio,
             ],
             outputs=[self._jacobi_preconditioner],
@@ -950,20 +916,6 @@ class ConjugateResidualSolver(IterativeSolver[ScalarType, IndexType]):
             loop_granularity=self.loop_granularity,
         )
 
-        if self._discover_sparse and self._sparse_operator is not None:
-            self._sparse_solver = conjugate.CRSolver(
-                A=self._sparse_operator,
-                world_active=self._world_active,
-                atol=self.atol,
-                rtol=self.rtol,
-                maxiter=self._maxiter,
-                Mi=self._Mi,
-                callback=None,
-                use_graph=True,
-                use_graph_conditionals=self._use_graph_conditionals,
-                loop_granularity=self.loop_granularity,
-            )
-
     @override
     def _reset_impl(self, A: wp.array[ScalarType] | None = None, **kwargs: dict[str, Any]) -> None:
         if self._jacobi_preconditioner is not None:
@@ -977,7 +929,6 @@ class ConjugateResidualSolver(IterativeSolver[ScalarType, IndexType]):
             raise ValueError(f"{self.__class__.__name__} cannot be re-used with a different matrix.")
         if self._Mi is not None:
             self._update_preconditioner()
-        self._update_sparse_bsm()
 
     @override
     def _solve_inplace_impl(self, x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
@@ -985,11 +936,10 @@ class ConjugateResidualSolver(IterativeSolver[ScalarType, IndexType]):
 
     @override
     def _solve_impl(self, b: wp.array[ScalarType], x: wp.array[ScalarType], **kwargs: dict[str, Any]) -> None:
-        solver = self._sparse_solver or self.solver
-        if solver is None:
+        if self.solver is None:
             raise ValueError("ConjugateResidualSolver.allocate() must be called before solve().")
 
-        self._solve_iterations, self._solve_residual_norm, _ = solver.solve(
+        self._solve_iterations, self._solve_residual_norm, _ = self.solver.solve(
             b=b,
             x=x,
         )
@@ -1004,7 +954,6 @@ class ConjugateResidualSolver(IterativeSolver[ScalarType, IndexType]):
                 self._operator.mat,
                 self._batched_operator.active_dims,
                 self._operator.info.maxdim,
-                self._operator.info.mio,
                 self._operator.info.vio,
             ],
             outputs=[self._jacobi_preconditioner],

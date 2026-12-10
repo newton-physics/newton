@@ -820,6 +820,11 @@ GUARDS = (
     ("incline_guard", (-5.6, -3.0075, 0.6757), -15.0, 5.0, (0.1, 0.5, GUARD_HALF_THICKNESS)),
     ("crossover_guard", (-3.08, 11.2349, 0.8514), 0.0, 0.0, (2.53, 0.1, GUARD_HALF_THICKNESS)),
     ("decline_guard", (0.5, 9.3094, 0.746), -5.0, 3.305, (0.1, 1.5, GUARD_HALF_THICKNESS)),
+    # Boxes join the decline from its -x side, and one stopped behind a box ahead at the junction can
+    # land overhanging that edge. Below the crossover, this guard funnels such a box back onto the
+    # belt: its inner face starts 0.2 m outside the edge, clear of the overhang, and meets the edge
+    # at the bottom of the decline.
+    ("decline_inner_guard", (-0.7, 7.095, 0.6181), 2.862, 3.305, (0.1, 2.0025, GUARD_HALF_THICKNESS)),
 )
 
 # Transported boxes: (label, center [m], half extents [m], mass [kg])

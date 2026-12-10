@@ -3,8 +3,11 @@
 
 """Unit tests for the Proximal-ADMM Solver."""
 
+import itertools
 import logging
 import unittest
+import unittest.mock
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -12,25 +15,36 @@ import warp as wp
 
 import newton
 from newton import ModelBuilder
+from newton._src.sim import BodyFlags
+from newton._src.solvers.coupled.model_view import ModelView
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.dynamics.dual import DualProblem
 from newton._src.solvers.kamino._src.kinematics.constraints import unpack_constraint_solutions
-from newton._src.solvers.kamino._src.linalg import ConjugateResidualSolver, LLTBlockedSolver
+from newton._src.solvers.kamino._src.linalg import (
+    ConjugateResidualSolver,
+    ConjugateResidualSolverFused,
+    LDLBlockSparseSolver,
+    LLTBlockedRCMSolver,
+    LLTBlockedSolver,
+    LLTSequentialSolver,
+)
 from newton._src.solvers.kamino._src.linalg.utils.matrix import SquareSymmetricMatrixProperties
 from newton._src.solvers.kamino._src.linalg.utils.range import in_range_via_gaussian_elimination
+from newton._src.solvers.kamino._src.solvers.common import check_uniform_redundancy_config
 from newton._src.solvers.kamino._src.solvers.padmm import PADMMSolver, PADMMWarmStartMode
 from newton._src.solvers.kamino._src.solvers.padmm.math import (
     project_to_coulomb_cone,
     project_to_coulomb_dual_cone,
 )
-from newton._src.solvers.kamino._src.utils.logger import reset_log_level, set_log_level
-from newton.tests.kamino import setup_tests, test_context
+from newton._src.solvers.kamino.solver_kamino import SolverKamino
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.extract import (
     extract_delassus,
     extract_info_vectors,
     extract_problem_vector,
 )
 from newton.tests.kamino.utils.make import make_containers, update_containers
+from newton.tests.unittest_utils import NewtonTestCase, missing_modules
 from newton.tests.utils import basics
 
 logger = logging.getLogger(__name__)
@@ -49,9 +63,12 @@ class TestSetup:
         gravity: bool = True,
         device: wp.DeviceLike = None,
         sparse: bool = False,
+        linear_solver=None,
+        linear_solver_kwargs=None,
         **kwargs,
     ):
         # Cache the max contacts allocated for the test problem
+        """Build a PADMM problem with the requested topology, device, and linear solver."""
         self.max_world_contacts = max_world_contacts
 
         # Construct the model description using model builders for different systems
@@ -81,7 +98,8 @@ class TestSetup:
             limits=self.limits,
             contacts=self.contacts,
             jacobians=self.jacobians,
-            solver=ConjugateResidualSolver if sparse else LLTBlockedSolver,
+            solver=linear_solver or (ConjugateResidualSolver if sparse else LLTBlockedSolver),
+            solver_kwargs=linear_solver_kwargs,
             sparse=sparse,
         )
 
@@ -139,6 +157,8 @@ def check_padmm_solution(test: unittest.TestCase, model: ModelKamino, problem: D
     lambdas_wp_np = extract_problem_vector(
         problem.delassus, solver.data.solution.lambdas.numpy(), only_active_dims=only_active_dims
     )
+    x_wp_np = extract_problem_vector(problem.delassus, solver.data.state.x.numpy(), only_active_dims=only_active_dims)
+    y_wp_np = extract_problem_vector(problem.delassus, solver.data.state.y.numpy(), only_active_dims=only_active_dims)
 
     # Check solution
     status = solver.data.status.numpy()
@@ -163,7 +183,6 @@ def check_padmm_solution(test: unittest.TestCase, model: ModelKamino, problem: D
         iterations = status[w]["iterations"]
         r_p = status[w]["r_p"]
         r_d = status[w]["r_d"]
-        r_c = status[w]["r_c"]
 
         # Optionally print relevant solver data
         if logger.isEnabledFor(logging.DEBUG):
@@ -176,7 +195,6 @@ def check_padmm_solution(test: unittest.TestCase, model: ModelKamino, problem: D
                 "\n---------"
                 "\nr_p: %s"
                 "\nr_d: %s"
-                "\nr_c: %s"
                 "\n---------"
                 "\nerror_dual_abs_l2: %s"
                 "\nerror_dual_abs_inf: %s"
@@ -188,7 +206,6 @@ def check_padmm_solution(test: unittest.TestCase, model: ModelKamino, problem: D
                 iterations,
                 r_p,
                 r_d,
-                r_c,
                 error_dual_abs_l2,
                 error_dual_abs_inf,
                 lambdas_wp_np[w],
@@ -200,11 +217,13 @@ def check_padmm_solution(test: unittest.TestCase, model: ModelKamino, problem: D
         test.assertLessEqual(iterations, solver.config[w].max_iterations)
         test.assertLessEqual(r_p, solver.config[w].primal_tolerance)
         test.assertLessEqual(r_d, solver.config[w].dual_tolerance)
-        test.assertLessEqual(r_c, solver.config[w].compl_tolerance)
         # Using expanded tolerance for true dual error due to potential numerical inaccuracies
-        # between in-solver residual and true residual.
-        test.assertLessEqual(error_dual_abs_l2, solver.config[w].dual_tolerance * 4.0)
-        test.assertLessEqual(error_dual_abs_inf, solver.config[w].dual_tolerance * 4.0)
+        # between in-solver residual and true residual. The impulses come from the projected
+        # iterate and the velocities from the unprojected one, which differ by the primal residual.
+        primal_gap = np.max(np.abs(P_wp_np[w] * (x_wp_np[w] - y_wp_np[w])), initial=0.0)
+        error_dual_tolerance = solver.config[w].dual_tolerance * 4.0 + np.linalg.norm(D_true, ord=np.inf) * primal_gap
+        test.assertLessEqual(error_dual_abs_l2, error_dual_tolerance)
+        test.assertLessEqual(error_dual_abs_inf, error_dual_tolerance)
 
 
 def solve_apadmm_bilateral_reference(
@@ -328,11 +347,10 @@ def solve_apadmm_bilateral_reference(
 
 
 def save_solver_info(solver: PADMMSolver, path: str | None = None):
-    # Attempt to import matplotlib for plotting
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return  # matplotlib is not available so we skip plotting
+    # Skip plotting if matplotlib is not available
+    if missing_modules(["matplotlib"]):
+        return
+    import matplotlib.pyplot as plt
 
     solver_has_acceleration = solver._use_acceleration
 
@@ -352,7 +370,6 @@ def save_solver_info(solver: PADMMSolver, path: str | None = None):
     r_dz_np = extract_info_vectors(offsets_np, solver.data.info.r_dz.numpy(), iterations)
     r_primal_np = extract_info_vectors(offsets_np, solver.data.info.r_primal.numpy(), iterations)
     r_dual_np = extract_info_vectors(offsets_np, solver.data.info.r_dual.numpy(), iterations)
-    r_compl_np = extract_info_vectors(offsets_np, solver.data.info.r_compl.numpy(), iterations)
     r_pd_np = extract_info_vectors(offsets_np, solver.data.info.r_pd.numpy(), iterations)
     r_dp_np = extract_info_vectors(offsets_np, solver.data.info.r_dp.numpy(), iterations)
     r_ncp_primal_np = extract_info_vectors(offsets_np, solver.data.info.r_ncp_primal.numpy(), iterations)
@@ -382,7 +399,6 @@ def save_solver_info(solver: PADMMSolver, path: str | None = None):
             logger.debug("solver.info.r_dz: %s", r_dz_np[w])
             logger.debug("solver.info.r_primal: %s", r_primal_np[w])
             logger.debug("solver.info.r_dual: %s", r_dual_np[w])
-            logger.debug("solver.info.r_compl: %s", r_compl_np[w])
             logger.debug("solver.info.r_pd: %s", r_pd_np[w])
             logger.debug("solver.info.r_dp: %s", r_dp_np[w])
             logger.debug("solver.info.r_ncp_primal: %s", r_ncp_primal_np[w])
@@ -409,7 +425,6 @@ def save_solver_info(solver: PADMMSolver, path: str | None = None):
         ("r_dz", r_dz_np),
         ("r_primal", r_primal_np),
         ("r_dual", r_dual_np),
-        ("r_compl", r_compl_np),
         ("r_pd", r_pd_np),
         ("r_dp", r_dp_np),
         ("r_ncp_primal", r_ncp_primal_np),
@@ -455,30 +470,21 @@ def save_solver_info(solver: PADMMSolver, path: str | None = None):
 ###
 
 
-class TestPADMMSolver(unittest.TestCase):
+class TestPADMMSolver(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.verbose = test_context.verbose  # Set to True for detailed output
+
+        setup_test_output(self, verbose=self.verbose)
+
         self.savefig = test_context.verbose  # Set to True to generate solver info plots
         self.default_device = wp.get_device(test_context.device)
-        self.output_path = test_context.output_path / "test_solvers_padmm"
+        self.output_path = Path(__file__).parent / "output" / "test_solvers_padmm"
 
         # Create output directory if saving figures
         if self.savefig:
             self.output_path.mkdir(parents=True, exist_ok=True)
-
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            set_log_level(logging.DEBUG)
-            logger.debug("\n")  # Add newline before test output for better readability
-        else:
-            reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            reset_log_level()
 
     def test_00_make_padmm_default(self):
         """
@@ -508,8 +514,9 @@ class TestPADMMSolver(unittest.TestCase):
         # should result in a solver without any memory allocation.
         solver = PADMMSolver()
 
-        # Finalize the solver with a model
-        solver.finalize(test.model)
+        # Finalize the solver with a model and a problem, which is required
+        self.assertRaises(ValueError, solver.finalize, test.model)
+        solver.finalize(test.model, test.problem)
 
         # Check that the solver has been properly allocated
         self.assertIsNotNone(solver._size)
@@ -523,45 +530,59 @@ class TestPADMMSolver(unittest.TestCase):
         """
         Tests the Proximal-ADMM (PADMM) solver with default config on the reference problem.
         """
-        # Create the test problem
-        test = TestSetup(builder_fn=basics.build_box_on_plane, max_world_contacts=8, device=self.default_device)
+        for linear_solver, ordering in (
+            (LLTBlockedSolver, None),
+            (LDLBlockSparseSolver, "meca"),
+            (LDLBlockSparseSolver, "rcm"),
+        ):
+            with self.subTest(linear_solver=linear_solver.__name__, ordering=ordering):
+                # Create the test problem
+                test = TestSetup(
+                    builder_fn=basics.build_box_on_plane,
+                    max_world_contacts=8,
+                    device=self.default_device,
+                    linear_solver=linear_solver,
+                    linear_solver_kwargs={"ordering": ordering} if ordering else {},
+                )
+                if ordering:
+                    self.assertEqual(test.problem.delassus.solver.ordering, ordering)
 
-        # Define solver config
-        # NOTE: These are all equal to their default values
-        # but are defined here explicitly for the purposes
-        # of experimentation and testing.
-        config = PADMMSolver.Config()
-        config.primal_tolerance = 1e-6
-        config.dual_tolerance = 1e-6
-        config.compl_tolerance = 1e-6
-        config.eta = 1e-5
-        config.rho_0 = 1.0
-        config.max_iterations = 200
+                # Define solver config
+                # NOTE: These are all equal to their default values
+                # but are defined here explicitly for the purposes
+                # of experimentation and testing.
+                config = PADMMSolver.Config()
+                config.primal_tolerance = 1e-6
+                config.dual_tolerance = 1e-6
+                config.eta = 1e-5
+                config.rho_0 = 1.0
+                config.max_iterations = 200
 
-        # Create the PADMM solver
-        solver = PADMMSolver(
-            model=test.model,
-            config=config,
-            warmstart=PADMMWarmStartMode.NONE,
-            use_acceleration=False,
-            collect_info=self.savefig,
-        )
+                # Create the PADMM solver
+                solver = PADMMSolver(
+                    model=test.model,
+                    problem=test.problem,
+                    config=config,
+                    warmstart=PADMMWarmStartMode.NONE,
+                    use_acceleration=False,
+                    collect_info=self.savefig,
+                )
 
-        # Solve the test problem
-        test.build()
-        solver.reset()
-        solver.coldstart()
-        solver.solve(problem=test.problem)
-        # check_padmm_solution(self, test.model, test.problem, solver)
+                # Solve the test problem
+                test.build()
+                solver.reset()
+                solver.coldstart()
+                solver.solve(problem=test.problem)
+                # check_padmm_solution(self, test.model, test.problem, solver)
 
-        # Extract solver info
-        if self.savefig:
-            logger.info("Generating solver info plots...")
-            path = self.output_path / "test_02_padmm_solve.pdf"
-            save_solver_info(solver=solver, path=str(path))
+                # Extract solver info
+                if self.savefig:
+                    logger.info("Generating solver info plots...")
+                    path = self.output_path / "test_02_padmm_solve.pdf"
+                    save_solver_info(solver=solver, path=str(path))
 
-        # Check solution
-        check_padmm_solution(self, test.model, test.problem, solver)
+                # Check solution
+                check_padmm_solution(self, test.model, test.problem, solver)
 
     def test_03_padmm_solve_with_acceleration(self):
         """
@@ -577,7 +598,6 @@ class TestPADMMSolver(unittest.TestCase):
         config = PADMMSolver.Config()
         config.primal_tolerance = 1e-6
         config.dual_tolerance = 1e-6
-        config.compl_tolerance = 1e-6
         config.restart_tolerance = 0.999
         config.eta = 1e-5
         config.rho_0 = 1.0
@@ -586,6 +606,7 @@ class TestPADMMSolver(unittest.TestCase):
         # Create the PADMM solver
         solver = PADMMSolver(
             model=test.model,
+            problem=test.problem,
             config=config,
             warmstart=PADMMWarmStartMode.NONE,
             use_acceleration=True,
@@ -608,6 +629,42 @@ class TestPADMMSolver(unittest.TestCase):
         # Check solution
         check_padmm_solution(self, test.model, test.problem, solver)
 
+    def test_03b_padmm_solve_with_contact_primal_relative_tolerance(self):
+        """
+        Tests that the relative contact primal tolerance lets PADMM converge below the
+        float32 floor of the absolute primal residual, with and without acceleration.
+        """
+        test = TestSetup(builder_fn=basics.build_box_on_plane, max_world_contacts=8, device=self.default_device)
+
+        for use_acceleration in (False, True):
+            for relative_tolerance in (0.0, 3e-7):
+                with self.subTest(use_acceleration=use_acceleration, relative_tolerance=relative_tolerance):
+                    # Solve each configuration from a freshly assembled problem
+                    test.build()
+
+                    # Use an absolute primal tolerance below the float32 resolution of the contact impulses
+                    config = PADMMSolver.Config()
+                    config.primal_tolerance = 1e-12
+                    config.dual_tolerance = 1e-5
+                    config.contact_primal_relative_tolerance = relative_tolerance
+                    config.max_iterations = 500
+                    solver = PADMMSolver(
+                        model=test.model,
+                        problem=test.problem,
+                        config=config,
+                        warmstart=PADMMWarmStartMode.NONE,
+                        use_acceleration=use_acceleration,
+                    )
+                    solver.reset()
+                    solver.coldstart()
+                    solver.solve(problem=test.problem)
+
+                    # Only the relative tolerance accounts for the float32 floor of the contact rows
+                    status = solver.data.status.numpy()[0]
+                    self.assertEqual(bool(status["converged"]), relative_tolerance > 0.0, str(status))
+                    if relative_tolerance > 0.0:
+                        self.assertLess(int(status["iterations"]), config.max_iterations)
+
     def test_04_padmm_solve_with_internal_warmstart(self):
         """
         Tests the Proximal-ADMM (PADMM) solver on the reference problem with internal warmstarting.
@@ -622,7 +679,6 @@ class TestPADMMSolver(unittest.TestCase):
         config = PADMMSolver.Config()
         config.primal_tolerance = 1e-6
         config.dual_tolerance = 1e-6
-        config.compl_tolerance = 1e-6
         config.eta = 1e-5
         config.rho_0 = 1.0
         config.max_iterations = 200
@@ -630,6 +686,7 @@ class TestPADMMSolver(unittest.TestCase):
         # Create the ADMM solver
         solver = PADMMSolver(
             model=test.model,
+            problem=test.problem,
             config=config,
             warmstart=PADMMWarmStartMode.INTERNAL,
             use_acceleration=False,
@@ -672,7 +729,6 @@ class TestPADMMSolver(unittest.TestCase):
         config = PADMMSolver.Config()
         config.primal_tolerance = 1e-6
         config.dual_tolerance = 1e-6
-        config.compl_tolerance = 1e-6
         config.eta = 1e-5
         config.rho_0 = 1.0
         config.max_iterations = 200
@@ -680,6 +736,7 @@ class TestPADMMSolver(unittest.TestCase):
         # Create the ADMM solver
         solver = PADMMSolver(
             model=test.model,
+            problem=test.problem,
             config=config,
             warmstart=PADMMWarmStartMode.CONTAINERS,
             use_acceleration=False,
@@ -720,7 +777,6 @@ class TestPADMMSolver(unittest.TestCase):
         config = PADMMSolver.Config()
         config.primal_tolerance = 1e-5
         config.dual_tolerance = 1e-5
-        config.compl_tolerance = 1e-5
         config.restart_tolerance = 0.999
         config.eta = 1e-5
         config.rho_0 = 1.0
@@ -729,6 +785,7 @@ class TestPADMMSolver(unittest.TestCase):
         # Create the ADMM solver
         solver = PADMMSolver(
             model=test.model,
+            problem=test.problem,
             config=config,
             warmstart=PADMMWarmStartMode.INTERNAL,
             use_acceleration=True,
@@ -768,7 +825,6 @@ class TestPADMMSolver(unittest.TestCase):
         config = PADMMSolver.Config()
         config.primal_tolerance = 1e-5
         config.dual_tolerance = 1e-5
-        config.compl_tolerance = 1e-5
         config.restart_tolerance = 0.999
         config.eta = 1e-5
         config.rho_0 = 1.0
@@ -777,6 +833,7 @@ class TestPADMMSolver(unittest.TestCase):
         # Create the ADMM solver
         solver = PADMMSolver(
             model=test.model,
+            problem=test.problem,
             config=config,
             warmstart=PADMMWarmStartMode.CONTAINERS,
             use_acceleration=True,
@@ -812,7 +869,7 @@ class TestPADMMSolver(unittest.TestCase):
         test = TestSetup(builder_fn=basics.build_sphere_on_plane, max_world_contacts=1, device=self.default_device)
 
         # Create the PADMM solver
-        solver = PADMMSolver(model=test.model, collect_info=self.savefig)
+        solver = PADMMSolver(model=test.model, problem=test.problem, collect_info=self.savefig)
 
         # Solve the test problem
         test.build()
@@ -841,10 +898,10 @@ class TestPADMMSolver(unittest.TestCase):
                 )
                 solver = PADMMSolver(
                     model=test.model,
+                    problem=test.problem,
                     config=PADMMSolver.Config(
                         primal_tolerance=1.0e3,
                         dual_tolerance=1.0e3,
-                        compl_tolerance=1.0e3,
                         max_iterations=8,
                     ),
                     warmstart=PADMMWarmStartMode.NONE,
@@ -890,18 +947,32 @@ class TestPADMMSolver(unittest.TestCase):
         combined-residual formula, the restart bookkeeping, and the rule that a restart
         rewinds only the extrapolation while keeping the current iterate.
         """
+        for linear_solver, ordering in (
+            (LLTBlockedSolver, None),
+            (LDLBlockSparseSolver, "meca"),
+            (LDLBlockSparseSolver, "rcm"),
+        ):
+            with self.subTest(linear_solver=linear_solver.__name__, ordering=ordering):
+                self._check_apadmm_restart_reference(linear_solver, ordering)
+
+    def _check_apadmm_restart_reference(self, linear_solver, ordering):
+        """Compare accelerated PADMM restart state against the reference with the selected factorization."""
         test = TestSetup(
             builder_fn=basics.build_box_pendulum,
             max_world_contacts=1,
             device=self.default_device,
             ground=False,
+            linear_solver=linear_solver,
+            linear_solver_kwargs={"ordering": ordering} if ordering else {},
         )
+        if ordering:
+            self.assertEqual(test.problem.delassus.solver.ordering, ordering)
         config = PADMMSolver.Config(
             primal_tolerance=0.0,
             dual_tolerance=0.0,
-            compl_tolerance=0.0,
             restart_tolerance=1.0e-6,
             max_iterations=6,
+            unpenalized_bilateral_rows=False,
         )
 
         test.build()
@@ -920,6 +991,7 @@ class TestPADMMSolver(unittest.TestCase):
 
         solver = PADMMSolver(
             model=test.model,
+            problem=test.problem,
             config=config,
             warmstart=PADMMWarmStartMode.NONE,
             use_acceleration=True,
@@ -930,15 +1002,15 @@ class TestPADMMSolver(unittest.TestCase):
         solver.solve(problem=test.problem)
 
         status = solver.data.status.numpy()[0]
-        self.assertEqual(int(status[11]), reference["restart"])
-        self.assertEqual(int(status[12]), reference["num_restarts"])
+        self.assertEqual(int(status["restart"]), reference["restart"])
+        self.assertEqual(int(status["num_restarts"]), reference["num_restarts"])
 
         # The tight restart tolerance makes the solve alternate between accepted and
         # restarted steps, so both writeback branches run and the run ends on a restart.
         self.assertEqual(reference["restart"], 1)
         self.assertEqual(reference["num_restarts"], 3)
 
-        iterations = int(status[1])
+        iterations = int(status["iterations"])
         reference_history = reference["history"]
         solver_history = {
             "a": solver.data.info.a.numpy()[:iterations],
@@ -953,7 +1025,10 @@ class TestPADMMSolver(unittest.TestCase):
             "num_restarts": solver.data.info.num_restarts.numpy()[:iterations],
         }
         for name, values in solver_history.items():
-            np.testing.assert_allclose(values, reference_history[name], rtol=1e-5, atol=1e-6, err_msg=name)
+            # Subtracting nearly identical float32 iterates exposes a few ulps
+            # of backend-dependent solve roundoff in the tiny x increment.
+            atol = 3e-6 if name == "r_dx" else 1e-6
+            np.testing.assert_allclose(values, reference_history[name], rtol=1e-5, atol=atol, err_msg=name)
 
         ncts = D.shape[0]
         np.testing.assert_allclose(solver.data.state.x_p.numpy()[:ncts], reference["x_p"], rtol=1e-5, atol=1e-6)
@@ -991,7 +1066,6 @@ class TestPADMMSolver(unittest.TestCase):
         config = PADMMSolver.Config(
             primal_tolerance=1.0e3,
             dual_tolerance=1.0e3,
-            compl_tolerance=1.0e3,
             restart_tolerance=1.0e-6,
             max_iterations=8,
         )
@@ -999,6 +1073,7 @@ class TestPADMMSolver(unittest.TestCase):
         test.build()
         solver = PADMMSolver(
             model=test.model,
+            problem=test.problem,
             config=config,
             warmstart=PADMMWarmStartMode.NONE,
             use_acceleration=True,
@@ -1008,13 +1083,13 @@ class TestPADMMSolver(unittest.TestCase):
         solver.solve(problem=test.problem)
 
         status = solver.data.status.numpy()[0]
-        self.assertEqual(int(status[0]), 1)
+        self.assertEqual(int(status["converged"]), 1)
         # Convergence is gated on having completed more than one iteration.
-        self.assertEqual(int(status[1]), 2)
-        self.assertEqual(int(status[11]), 0)
-        self.assertEqual(int(status[12]), 0)
+        self.assertEqual(int(status["iterations"]), 2)
+        self.assertEqual(int(status["restart"]), 0)
+        self.assertEqual(int(status["num_restarts"]), 0)
 
-    def test_11_apadmm_honors_per_world_iteration_budgets(self):
+    def test_11_padmm_honors_per_world_iteration_budgets(self):
         """Give each world exactly its own iteration budget when the budgets differ.
 
         A world that exhausts its budget must stop advancing rather than keep stepping on
@@ -1024,8 +1099,8 @@ class TestPADMMSolver(unittest.TestCase):
         budgets = [3, 8]
         modes = [False, True] if self.default_device.is_cuda else [False]
 
-        for use_graph_conditionals in modes:
-            with self.subTest(use_graph_conditionals=use_graph_conditionals):
+        for use_acceleration, use_graph_conditionals in itertools.product((False, True), modes):
+            with self.subTest(use_acceleration=use_acceleration, use_graph_conditionals=use_graph_conditionals):
 
                 def builder_fn():
                     builder = ModelBuilder()
@@ -1041,8 +1116,8 @@ class TestPADMMSolver(unittest.TestCase):
                     PADMMSolver.Config(
                         primal_tolerance=0.0,
                         dual_tolerance=0.0,
-                        compl_tolerance=0.0,
                         max_iterations=budget,
+                        unpenalized_bilateral_rows=False,
                     )
                     for budget in budgets
                 ]
@@ -1050,9 +1125,10 @@ class TestPADMMSolver(unittest.TestCase):
                 test.build()
                 solver = PADMMSolver(
                     model=test.model,
+                    problem=test.problem,
                     config=configs,
                     warmstart=PADMMWarmStartMode.NONE,
-                    use_acceleration=True,
+                    use_acceleration=use_acceleration,
                     use_graph_conditionals=use_graph_conditionals,
                 )
                 solver.coldstart()
@@ -1060,6 +1136,47 @@ class TestPADMMSolver(unittest.TestCase):
 
                 status = solver.data.status.numpy()
                 self.assertEqual([int(status[w][1]) for w in range(len(budgets))], budgets)
+
+    def test_11b_padmm_stops_linear_solves_of_converged_worlds(self):
+        """Run the direct linear solves of a world until it converges, while the other worlds continue."""
+        budget = 40  # the unrolled loop runs past the convergence of both worlds
+
+        def builder_fn():
+            builder = ModelBuilder()
+            builder.replicate(basics.build_box_pendulum(ground=False), copy_count=2)
+            return builder
+
+        for use_acceleration in (False, True):
+            with self.subTest(use_acceleration=use_acceleration):
+                test = TestSetup(builder_fn=builder_fn, max_world_contacts=1, device=self.default_device)
+                test.build()
+                # The first world converges before the second one
+                options = {"max_iterations": budget, "unpenalized_bilateral_rows": False}
+                configs = [PADMMSolver.Config(primal_tolerance=t, dual_tolerance=t, **options) for t in (1e-3, 0.0)]
+                solver = PADMMSolver(
+                    model=test.model,
+                    problem=test.problem,
+                    config=configs,
+                    use_acceleration=use_acceleration,
+                    use_graph_conditionals=False,
+                )
+
+                # Count the linear solves that each world takes part in
+                linear_solver = test.problem.delassus.solver
+                solves = np.zeros(2, dtype=np.int64)
+
+                def counting_solve(b, x, active_dim, solve=linear_solver.solve, solves=solves):
+                    solves[:] += active_dim.numpy() > 0
+                    solve(b=b, x=x, active_dim=active_dim)
+
+                linear_solver.solve = counting_solve
+                solver.coldstart()
+                solver.solve(problem=test.problem)
+
+                iterations = solver.data.status.numpy()["iterations"].tolist()
+                self.assertLess(iterations[0], iterations[1])
+                self.assertLess(iterations[1], budget)
+                self.assertEqual(solves.tolist(), iterations)
 
     def assert_coulomb_cone_projection(self, cone: str, case: str, mu: float, x: list[float], expected: list[float]):
         """Assert one primal or dual Coulomb cone projection."""
@@ -1107,6 +1224,510 @@ class TestPADMMSolver(unittest.TestCase):
             self.assert_coulomb_cone_projection(cone, "interior", mu, [1.0, 0.0, 2.0 * mu], [1.0, 0.0, 2.0 * mu])
             self.assert_coulomb_cone_projection(cone, "polar", mu, [1.0, 0.0, -2.0 / mu], [0.0, 0.0, 0.0])
             self.assert_coulomb_cone_projection(cone, "projection", mu, [1.0, 0.0, 0.0], [1.0 / den, 0.0, mu / den])
+
+
+def make_redundant_fourbar(device: wp.DeviceLike, sparse: bool, linear_solver: type | None = None) -> TestSetup:
+    """Creates a fixed-base four-bar linkage, whose closed loop makes the bilateral constraints redundant."""
+    return TestSetup(
+        builder_fn=basics.build_boxes_fourbar,
+        max_world_contacts=8,
+        device=device,
+        sparse=sparse,
+        linear_solver=linear_solver,
+        fixedbase=True,
+        limits=False,
+        ground=False,
+    )
+
+
+def fourbar_dual_tolerance(sparse: bool) -> float:
+    """Returns the dual tolerance that the PADMM solves of the four-bar linkage reliably reach."""
+    # NOTE: The float32 iterative linear solves of the sparse problems, warm-started from the previous
+    # iterate, change the Delassus product by up to about 1e-5 between iterations
+    return 1e-5 if sparse else 1e-6
+
+
+def delassus_null_bases(problem: DualProblem, rel_tol: float = 1e-6) -> list[np.ndarray]:
+    """Returns orthonormal bases of the numerical null spaces of the per-world (preconditioned) Delassus matrices."""
+    bases = []
+    for D in extract_delassus(problem.delassus, only_active_dims=True):
+        eigvals, eigvecs = np.linalg.eigh(D.astype(np.float64))
+        bases.append(eigvecs[:, eigvals < rel_tol * eigvals.max()])
+    return bases
+
+
+def add_null_components(
+    problem: DualProblem, vector: wp.array[wp.float32], bases: list[np.ndarray], scale: float
+) -> np.ndarray:
+    """Adds null-space components of norm ``scale`` to each world block of ``vector`` and returns the result."""
+    rng = np.random.default_rng(0)
+    vector_np = vector.numpy()
+    vio = problem.data.vio.numpy()
+    for w, basis in enumerate(bases):
+        coeffs = rng.standard_normal(basis.shape[1])
+        vector_np[vio[w] : vio[w] + basis.shape[0]] += scale * basis @ (coeffs / np.linalg.norm(coeffs))
+    vector.assign(vector_np)
+    return vector_np
+
+
+class TestPADMMNullspaceRobustness(NewtonTestCase):
+    def setUp(self):
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.default_device = wp.get_device(test_context.device)
+
+        setup_test_output(self)
+
+        # Test the handling of redundant constraints with iterative linear solvers too
+        patcher = unittest.mock.patch.object(PADMMSolver, "_redundancy_handling_with_iterative_solvers", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_00_delassus_dual_residual(self):
+        """
+        Check that the Delassus-weighted dual residual matches `P^{-1} D (x - x_p)` between consecutive iterates,
+        with zeros on the dropped redundant rows.
+        """
+        builders = {
+            "fourbar": lambda sparse: make_redundant_fourbar(self.default_device, sparse),
+            "box_on_plane": lambda sparse: TestSetup(
+                builder_fn=basics.build_box_on_plane, max_world_contacts=8, device=self.default_device, sparse=sparse
+            ),
+        }
+        # NOTE: The unpenalized four-bar converges in three iterations, so only its first change of iterates is
+        # compared, and only with the deterministic dense solves
+        cases = [
+            (name, sparse, use_acceleration, penalty, unpenalized, False, 2 if unpenalized else 5)
+            for name in builders
+            for sparse in (False, True)
+            for use_acceleration in (False, True)
+            for penalty in ("fixed", "balanced")
+            for unpenalized in ((False, True) if name == "fourbar" and not sparse else (False,))
+        ]
+
+        # Drop the redundant rows, which the residual excludes, and whose product would otherwise dominate the
+        # maximum after several accelerated iterations
+        cases += [("fourbar", sparse, False, "fixed", False, True, 5) for sparse in (False, True)]
+        cases += [("fourbar", False, True, "fixed", False, True, 30)]
+
+        setups = {}
+        for name, sparse, use_acceleration, penalty, unpenalized, detect, num_iterations in cases:
+            # Build each model once, with the bare Delassus matrices that the solves regularize
+            if (name, sparse) not in setups:
+                test = builders[name](sparse)
+                test.build()
+                D = [D.astype(np.float64) for D in extract_delassus(test.problem.delassus, only_active_dims=True)]
+                P = extract_problem_vector(test.problem.delassus, test.problem.data.P.numpy(), only_active_dims=True)
+                setups[name, sparse] = (test, D, P, delassus_null_bases(test.problem))
+            test, D, P, bases = setups[name, sparse]
+            with self.subTest(
+                model=name,
+                sparse=sparse,
+                use_acceleration=use_acceleration,
+                penalty=penalty,
+                unpenalized=unpenalized,
+                detect=detect,
+            ):
+                # Run the solver for two consecutive iteration counts from the same cold start
+                x, r_d, r_dual = [], [], []
+                for max_iterations in (num_iterations - 1, num_iterations):
+                    config = PADMMSolver.Config(
+                        dual_residual_mode="delassus",
+                        detect_redundant_kinematics=detect,
+                        unpenalized_bilateral_rows=unpenalized,
+                        max_iterations=max_iterations,
+                        penalty_update_method=penalty,
+                        penalty_update_freq=1,
+                    )
+                    solver = PADMMSolver(
+                        model=test.model, problem=test.problem, config=config, use_acceleration=use_acceleration
+                    )
+                    test.build()
+
+                    # Load the dropped rows with impulses by a null-space bias
+                    if detect:
+                        add_null_components(test.problem, test.problem.data.v_f, bases, 1e-2)
+                    solver.coldstart()
+                    solver.solve(problem=test.problem)
+                    np.testing.assert_array_equal(solver.data.status.numpy()["iterations"], max_iterations)
+                    dropped = [np.zeros(len(D_w), dtype=bool) for D_w in D]
+                    if detect:
+                        shifted = solver._redundant_joints.shifted.numpy().astype(bool)
+                        offsets = solver._kinematic_cts_offset.numpy()
+                        counts = solver._num_kinematic_cts.numpy()
+                        for w in range(len(D)):
+                            dropped[w][offsets[w] : offsets[w] + counts[w]] = shifted[w, : counts[w]]
+                        self.assertGreater(sum(int(mask.sum()) for mask in dropped), 0)
+                    x.append(
+                        extract_problem_vector(
+                            test.problem.delassus, solver.data.state.x.numpy(), only_active_dims=True
+                        )
+                    )
+                    r_d.append(solver.data.status.numpy()["r_d"])
+                    r_dual.append(
+                        extract_problem_vector(
+                            test.problem.delassus, solver.data.residuals.r_dual.numpy(), only_active_dims=True
+                        )
+                    )
+
+                # Compare with the explicit Delassus product of the last change of preconditioned iterates
+                # NOTE: The product is recovered from the linear system with the float32 rounding of `D x`
+                for w in range(len(D)):
+                    dx = (x[1][w].astype(np.float64) - x[0][w]) / P[w]
+                    r_dual_ref = np.where(dropped[w], 0.0, (D[w] @ dx) / P[w])
+                    atol = max(1e-6, 4e-6 * np.abs(D[w] @ (x[1][w] / P[w]) / P[w]).max())
+                    np.testing.assert_allclose(r_d[1][w], np.abs(r_dual_ref).max(), rtol=1e-2, atol=atol)
+
+                    # Compare each row, which the non-accelerated solve stores, with zeros on the dropped rows
+                    if detect and not use_acceleration:
+                        np.testing.assert_array_equal(r_dual[1][w][dropped[w]], 0.0)
+                        atol = 1e-4 * np.abs(r_dual_ref).max()
+                        np.testing.assert_allclose(r_dual[1][w], r_dual_ref, rtol=1e-2, atol=atol)
+
+    def test_00_standard_dual_residual_of_dropped_rows(self):
+        """Check that the standard dual residual keeps its ADMM definition on the dropped redundant rows."""
+        test = make_redundant_fourbar(self.default_device, False)
+        test.build()
+        config = PADMMSolver.Config(dual_residual_mode="standard", max_iterations=5, penalty_update_method="fixed")
+        solver = PADMMSolver(model=test.model, problem=test.problem, config=config, use_acceleration=False)
+        test.build()
+
+        # Load the dropped rows with impulses by a null-space bias
+        add_null_components(test.problem, test.problem.data.v_f, delassus_null_bases(test.problem), 1e-2)
+        solver.coldstart()
+        solver.solve(problem=test.problem)
+
+        # Check that the dropped rows report a non-zero residual
+        shifted = solver._redundant_joints.shifted.numpy()[0].astype(bool)
+        self.assertGreater(int(shifted.sum()), 0)
+        offset = int(solver._kinematic_cts_offset.numpy()[0])
+        count = int(solver._num_kinematic_cts.numpy()[0])
+        r_dual = extract_problem_vector(
+            test.problem.delassus, solver.data.residuals.r_dual.numpy(), only_active_dims=True
+        )[0]
+        dropped = r_dual[offset : offset + count][shifted[:count]]
+        self.assertTrue(np.all(np.abs(dropped) > 0.0))
+
+    def test_01_delassus_dual_residual_converges_with_null_leakage(self):
+        """Check that the Delassus-weighted dual residual converges with a free velocity leaking into the null space."""
+        for sparse in (False, True):
+            for use_acceleration in (False, True):
+                with self.subTest(sparse=sparse, use_acceleration=use_acceleration):
+                    status = {}
+                    for mode in ("standard", "delassus"):
+                        test = make_redundant_fourbar(self.default_device, sparse)
+                        config = PADMMSolver.Config(
+                            dual_residual_mode=mode,
+                            detect_redundant_kinematics=False,
+                            unpenalized_bilateral_rows=False,
+                            max_iterations=500,
+                            dual_tolerance=fourbar_dual_tolerance(sparse),
+                        )
+                        solver = PADMMSolver(
+                            model=test.model, problem=test.problem, config=config, use_acceleration=use_acceleration
+                        )
+                        test.build()
+                        bases = delassus_null_bases(test.problem)
+                        add_null_components(test.problem, test.problem.data.v_f, bases, 1e-4)
+                        solver.coldstart()
+                        solver.solve(problem=test.problem)
+                        status[mode] = solver.data.status.numpy()[0]
+                    self.assertTrue(bool(status["delassus"]["converged"]))
+                    if not sparse:
+                        self.assertFalse(bool(status["standard"]["converged"]))
+
+    def test_02_redundant_joint_shift(self):
+        """Check that dropping the redundant joint rows leaves no impulse on them and keeps the solution velocities."""
+        for sparse in (False, True):
+            with self.subTest(sparse=sparse):
+                v_plus, lambdas = [], []
+                for detect in (False, True):
+                    test = make_redundant_fourbar(self.default_device, sparse)
+                    config = PADMMSolver.Config(
+                        detect_redundant_kinematics=detect,
+                        unpenalized_bilateral_rows=False,
+                        max_iterations=500,
+                        dual_tolerance=fourbar_dual_tolerance(sparse),
+                    )
+                    solver = PADMMSolver(model=test.model, problem=test.problem, config=config)
+
+                    # Remove the null-space components of the free velocity
+                    test.build()
+                    bases = delassus_null_bases(test.problem)
+                    v_f = test.problem.data.v_f.numpy()
+                    vio = test.problem.data.vio.numpy()
+                    for w, basis in enumerate(bases):
+                        block = v_f[vio[w] : vio[w] + basis.shape[0]]
+                        block -= basis @ (basis.T @ block)
+                    test.problem.data.v_f.assign(v_f)
+
+                    solver.coldstart()
+                    solver.solve(problem=test.problem)
+                    self.assertTrue(bool(solver.data.status.numpy()[0]["converged"]))
+                    v_plus.append(solver.data.solution.v_plus.numpy())
+                    lambdas.append(solver.data.solution.lambdas.numpy())
+
+                # Check that exactly the redundant rows are shifted and carry no impulse
+                shifted = solver._redundant_joints.shifted.numpy()
+                offset = test.model.info.joint_kinematic_cts_group_offset.numpy()
+                for w, basis in enumerate(bases):
+                    rows = vio[w] + offset[w] + np.flatnonzero(shifted[w])
+                    self.assertEqual(len(rows), basis.shape[1])
+                    np.testing.assert_allclose(lambdas[1][rows], 0.0, atol=1e-4 * np.abs(lambdas[1]).max())
+                np.testing.assert_allclose(v_plus[1], v_plus[0], rtol=0.0, atol=1e-3 * np.abs(v_plus[0]).max())
+
+    def test_03_redundant_joint_sparse_block(self):
+        """Check that the kinematic joint block assembled from the sparse Jacobian matches the dense Delassus matrix."""
+        blocks, shifts = [], []
+        for sparse in (False, True):
+            test = make_redundant_fourbar(self.default_device, sparse)
+            config = PADMMSolver.Config(max_iterations=1)
+            solver = PADMMSolver(model=test.model, problem=test.problem, config=config)
+            test.build()
+            D = [D.copy() for D in extract_delassus(test.problem.delassus, only_active_dims=True)]
+            solver.coldstart()
+            solver.solve(problem=test.problem)
+            detection = solver._redundant_joints
+            offset = test.model.info.joint_kinematic_cts_group_offset.numpy()
+            num_rows = test.model.info.num_joint_kinematic_cts.numpy()
+            rows = detection.max_rows
+            for w in range(len(D)):
+                kinematic = slice(offset[w], offset[w] + num_rows[w])
+                if sparse:
+                    block = detection._block.numpy()[w].reshape(rows, rows)
+                    blocks.append(np.tril(block[: num_rows[w], : num_rows[w]]))
+                else:
+                    blocks.append(np.tril(D[w][kinematic, kinematic]))
+            shifts.append(detection.shifts.numpy())
+        # Check that both blocks match, and that both shift as many rows, keeping a basis of the rows
+        # NOTE: The rows of the symmetric linkage are tied, so the roundoff may shift different ones
+        num_worlds = len(blocks) // 2
+        for w in range(num_worlds):
+            dense, assembled = blocks[w], blocks[num_worlds + w]
+            np.testing.assert_allclose(assembled, dense, rtol=1e-5, atol=1e-6 * np.abs(dense).max())
+            B = (dense + np.tril(dense, -1).T).astype(np.float64)
+            rank = np.linalg.matrix_rank(B, tol=1e-6 * np.abs(B).max())
+            for shift in shifts:
+                kept = shift[w, : len(B)] == 0
+                self.assertEqual(int(kept.sum()), rank)
+                self.assertEqual(np.linalg.matrix_rank(B[np.ix_(kept, kept)], tol=1e-6 * np.abs(B).max()), rank)
+
+    def test_04_unpenalized_bilateral_rows(self):
+        """Check that removing the penalty of the bilateral joint rows keeps the solution and speeds up convergence."""
+        for use_acceleration in (False, True):
+            with self.subTest(use_acceleration=use_acceleration):
+                status, v_plus, lambdas = {}, {}, {}
+                for unpenalized in (False, True):
+                    test = make_redundant_fourbar(self.default_device, sparse=False)
+                    config = PADMMSolver.Config(unpenalized_bilateral_rows=unpenalized, max_iterations=500)
+                    solver = PADMMSolver(
+                        model=test.model, problem=test.problem, config=config, use_acceleration=use_acceleration
+                    )
+                    test.build()
+                    solver.coldstart()
+                    solver.solve(problem=test.problem)
+                    status[unpenalized] = solver.data.status.numpy()[0]
+                    v_plus[unpenalized] = solver.data.solution.v_plus.numpy()
+                    lambdas[unpenalized] = solver.data.solution.lambdas.numpy()
+
+                # Check that both converge to the same solution, the unpenalized one in fewer iterations
+                self.assertTrue(bool(status[False]["converged"]))
+                self.assertTrue(bool(status[True]["converged"]))
+                self.assertLess(status[True]["iterations"], status[False]["iterations"])
+                np.testing.assert_allclose(
+                    v_plus[True], v_plus[False], rtol=0.0, atol=1e-3 * np.abs(v_plus[False]).max()
+                )
+                np.testing.assert_allclose(
+                    lambdas[True], lambdas[False], rtol=0.0, atol=1e-3 * np.abs(lambdas[False]).max()
+                )
+
+    def test_05_redundant_kinematics_update(self):
+        """Check that reusing the dropped rows gives the solution of the detection at every step."""
+        for sparse, linear_solver in (
+            (False, LLTBlockedSolver),
+            (False, LLTBlockedRCMSolver),
+            (False, LLTSequentialSolver),
+            (False, LDLBlockSparseSolver),
+            (False, ConjugateResidualSolver),
+            (True, ConjugateResidualSolver),
+            (True, ConjugateResidualSolverFused),
+        ):
+            if linear_solver is ConjugateResidualSolverFused and not self.default_device.is_cuda:
+                continue
+            with self.subTest(sparse=sparse, linear_solver=linear_solver.__name__):
+                status, v_plus, lambdas, shifted = {}, {}, {}, {}
+                for update in ("always", "checked", "once"):
+                    test = make_redundant_fourbar(self.default_device, sparse, linear_solver=linear_solver)
+                    config = PADMMSolver.Config(
+                        redundant_kinematics_update=update,
+                        max_iterations=500,
+                        dual_tolerance=fourbar_dual_tolerance(sparse),
+                    )
+                    solver = PADMMSolver(model=test.model, problem=test.problem, config=config)
+                    detection = solver._redundant_joints
+
+                    # Check that the checks use the buffers of a blocked Cholesky Delassus factorization
+                    if update == "checked" and not sparse:
+                        delassus = test.problem.delassus.solver
+                        shares_factor = linear_solver in (LLTBlockedSolver, LLTBlockedRCMSolver)
+                        shares_block = linear_solver is LLTBlockedRCMSolver
+                        self.assertEqual(detection._factor is getattr(delassus, "L", None), shares_factor)
+                        self.assertEqual(detection._ordered_block is getattr(delassus, "A_hat", None), shares_block)
+
+                    # Detect the redundant rows before or at the first solve, and reuse them at the second one
+                    if update == "once":
+                        test.build()
+                        D = test.problem.data.D.numpy().copy() if not sparse else None
+                        num_dropped = solver.detect_redundant_kinematics(test.problem)
+                        np.testing.assert_array_equal(num_dropped, detection.shifted.numpy().sum(axis=1))
+
+                        # Check that the detection leaves a dense Delassus matrix unshifted for the next solve
+                        if not sparse:
+                            np.testing.assert_array_equal(test.problem.data.D.numpy(), D)
+                    for _ in range(2):
+                        test.build()
+                        solver.coldstart()
+                        solver.solve(problem=test.problem)
+                    status[update] = solver.data.status.numpy()[0].copy()
+                    v_plus[update] = solver.data.solution.v_plus.numpy().copy()
+                    lambdas[update] = solver.data.solution.lambdas.numpy().copy()
+                    shifted[update] = detection.shifted.numpy().copy()
+                    if update == "checked":
+                        self.assertEqual(int(detection.pivot_rows.numpy().sum()), 0)
+
+                    # Check that a reset detects the redundant rows again, unless they are detected once
+                    if update != "always":
+                        detection.pivot_rows.zero_()
+                        solver.reset()
+                        test.build()
+                        solver.coldstart()
+                        solver.solve(problem=test.problem)
+                        detected = int(detection.pivot_rows.numpy().sum()) > 0
+                        self.assertEqual(detected, update == "checked")
+                        np.testing.assert_array_equal(detection.shifted.numpy(), shifted[update])
+
+                # Check that all detect the same rows and converge to the same solution
+                self.assertGreater(int(shifted["always"].sum()), 0)
+                for update in ("always", "checked", "once"):
+                    self.assertTrue(bool(status[update]["converged"]))
+                    np.testing.assert_array_equal(shifted[update], shifted["always"])
+                    np.testing.assert_allclose(
+                        v_plus[update], v_plus["always"], rtol=0.0, atol=1e-4 * np.abs(v_plus["always"]).max()
+                    )
+                    np.testing.assert_allclose(
+                        lambdas[update], lambdas["always"], rtol=0.0, atol=1e-4 * np.abs(lambdas["always"]).max()
+                    )
+
+    def test_05a_redundant_kinematics_config_is_uniform(self):
+        """Check that the redundant kinematics settings must be the same in all worlds."""
+        uniform = [PADMMSolver.Config(), PADMMSolver.Config()]
+        check_uniform_redundancy_config(uniform, "PADMM")
+        for name, value in (
+            ("detect_redundant_kinematics", False),
+            ("redundant_kinematics_pivot_threshold", 1e-4),
+            ("redundant_kinematics_update", "once"),
+        ):
+            with self.subTest(option=name), self.assertRaises(ValueError):
+                check_uniform_redundancy_config([PADMMSolver.Config(), PADMMSolver.Config(**{name: value})], "PADMM")
+
+    def test_06_redundant_kinematics_detection_requires_loops(self):
+        """Check that the redundant kinematics detection is only allocated for models with closed loops."""
+        for name, builder_fn, kwargs, has_loops in (
+            ("fourbar_fixed", basics.build_boxes_fourbar, {"fixedbase": True, "limits": False}, True),
+            ("fourbar_floating", basics.build_boxes_fourbar, {"fixedbase": False, "limits": False}, True),
+            ("nunchaku", basics.build_boxes_nunchaku, {}, False),
+            ("cartpole", basics.build_cartpole, {"limits": False}, False),
+        ):
+            with self.subTest(model=name):
+                test = TestSetup(
+                    builder_fn=builder_fn, max_world_contacts=8, device=self.default_device, ground=False, **kwargs
+                )
+                solver = PADMMSolver(model=test.model, problem=test.problem, config=PADMMSolver.Config())
+                self.assertEqual(solver._redundant_joints is not None, has_loops)
+
+        # A chain between two immovable bodies closes a loop through the world
+        with self.subTest(model="anchored_chain"):
+            builder = ModelBuilder(up_axis=newton.Axis.Z)
+            SolverKamino.register_custom_attributes(builder)
+            bodies = []
+            for z in (2.0, 1.6, 1.2):
+                body = builder.add_link(xform=wp.transformf(wp.vec3f(0.0, 0.0, z), wp.quat_identity(dtype=wp.float32)))
+                builder.add_shape_box(body=body, hx=0.1, hy=0.1, hz=0.2)
+                bodies.append(body)
+            joints = [
+                builder.add_joint_revolute(
+                    parent=parent,
+                    child=child,
+                    axis=newton.Axis.X,
+                    parent_xform=wp.transformf(wp.vec3f(0.0, 0.0, -0.2), wp.quat_identity(dtype=wp.float32)),
+                    child_xform=wp.transformf(wp.vec3f(0.0, 0.0, 0.2), wp.quat_identity(dtype=wp.float32)),
+                )
+                for parent, child in itertools.pairwise(bodies)
+            ]
+            builder.add_articulation(joints)
+            model = builder.finalize(device=self.default_device)
+
+            # Flag both ends as kinematic, which the builder only allows on roots
+            view = ModelView(model, "anchored_chain")
+            flags = model.body_flags.numpy().copy()
+            flags[[bodies[0], bodies[-1]]] = int(BodyFlags.KINEMATIC)
+            view.body_flags = wp.array(flags, dtype=wp.int32, device=model.device)
+
+            # The two parallel hinges of the middle body have 10 rows of rank 6
+            solver = SolverKamino(view, config=SolverKamino.Config())
+            detection = solver._solver_kamino.solver_fd._redundant_joints
+            self.assertIsNotNone(detection)
+            state_in, state_out = view.state(), view.state()
+            newton.eval_fk(view, view.joint_q, view.joint_qd, state_in)
+            solver.step(state_in, state_out, control=None, contacts=None, dt=1.0e-3)
+            self.assertEqual(int(detection.shifted.numpy().sum()), 4)
+            self.assertTrue(np.all(np.isfinite(state_out.body_q.numpy())))
+
+    def test_07_dense_metrics_exclude_redundant_row_shifts(self):
+        """Check that the dense Delassus matrix after the solve, and the solver info, exclude the dropped row shifts."""
+        test = make_redundant_fourbar(self.default_device, sparse=False)
+        config = PADMMSolver.Config(max_iterations=50)
+        solver = PADMMSolver(model=test.model, problem=test.problem, config=config, collect_info=True)
+        test.build()
+
+        # Add a null-space bias, which loads the dropped rows with impulses
+        add_null_components(test.problem, test.problem.data.v_f, delassus_null_bases(test.problem), 1e-2)
+        D = [D.astype(np.float64) for D in extract_delassus(test.problem.delassus, only_active_dims=True)]
+        solver.coldstart()
+        solver.solve(problem=test.problem)
+        self.assertGreater(int(solver._redundant_joints.shifted.numpy().sum()), 0)
+
+        # Compare with the bare matrix plus the uniform regularization
+        D_solved = extract_delassus(test.problem.delassus, only_active_dims=True)
+        sigma = solver.data.state.sigma.numpy()[:, 0]
+        P = extract_problem_vector(test.problem.delassus, test.problem.data.P.numpy(), only_active_dims=True)
+        v_f = extract_problem_vector(test.problem.delassus, test.problem.data.v_f.numpy(), only_active_dims=True)
+        lambdas = extract_problem_vector(test.problem.delassus, solver.data.info.lambdas.numpy(), only_active_dims=True)
+        v_plus = extract_problem_vector(test.problem.delassus, solver.data.info.v_plus.numpy(), only_active_dims=True)
+        for w in range(len(D)):
+            expected = D[w] + sigma[w] * np.eye(len(D[w]))
+            np.testing.assert_allclose(D_solved[w], expected, rtol=1e-5, atol=1e-5 * np.abs(expected).max())
+            v_plus_ref = (D[w] @ (lambdas[w] / P[w]) + v_f[w]) / P[w]
+            self.assertTrue(np.all(np.isfinite(lambdas[w])) and np.all(np.isfinite(v_plus[w])))
+            np.testing.assert_allclose(v_plus[w], v_plus_ref, rtol=0.0, atol=1e-4 * np.abs(v_plus_ref).max())
+
+    def test_08_iterative_solvers_keep_standard_handling(self):
+        """Check that iterative linear solvers turn off the handling of redundant constraints."""
+        cases = (
+            (False, LLTBlockedSolver, False),
+            (False, ConjugateResidualSolver, True),
+            (True, ConjugateResidualSolver, True),
+        )
+        with unittest.mock.patch.object(PADMMSolver, "_redundancy_handling_with_iterative_solvers", False):
+            for sparse, linear_solver, iterative in cases:
+                with self.subTest(sparse=sparse, linear_solver=linear_solver.__name__):
+                    test = make_redundant_fourbar(self.default_device, sparse, linear_solver=linear_solver)
+                    config = PADMMSolver.Config()
+                    solver = PADMMSolver(model=test.model, problem=test.problem, config=config)
+                    self.assertEqual(solver._redundant_joints is None, iterative)
+                    self.assertEqual(solver._scale_joint_rho, not iterative)
+                    self.assertEqual(solver._config[0].dual_residual_mode, "standard" if iterative else "delassus")
+                    self.assertEqual(config.dual_residual_mode, "delassus")
 
 
 ###

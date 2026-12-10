@@ -1,11 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Raw-pointer helpers for byte-level offsets into Warp arrays.
-
-These helpers are stored in their own, separate module without ``from __future__ import annotations``,
-as this would break the @wp.func_native due to the wp.array[dtype] annotation otherwise.
-"""
+"""Raw-pointer helpers for byte-level offsets into Warp arrays."""
 
 from ctypes import sizeof
 

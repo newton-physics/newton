@@ -3,17 +3,16 @@
 
 from __future__ import annotations
 
-import warnings
-
 import warp as wp
 
 from ...core.types import override
-from ...exceptions import NewtonDeprecationWarning
+from ...geometry.materials import MaterialPairProperties, resolve_contact_material_pairs
+from ...geometry.sdf_planar_recovery import empty_mesh_recovery
 from ...sim import Contacts, Control, JointType, Model, ModelFlags, State, StateFlags
 from ...sim.joint_mimic import has_supported_joint_mimics
+from ..contact_gather import sort_contact_sides_by_body
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
-from ..tendon_kernels import solve_tendon_material, update_tendon_attachments
 from ..tendon_state import TendonStateMixin
 from . import kernels, restitution_kernels, tendon_kernels
 from .kernels import (
@@ -27,15 +26,16 @@ from .kernels import (
     convert_contact_impulse_to_force,
     convert_joint_impulse_to_parent_f,
     copy_kinematic_body_state_kernel,
+    gather_body_contact_deltas,
     solve_body_contact_positions,
+    solve_body_contact_positions_per_contact,
     solve_body_joints,
     solve_joint_mimics,
     solve_particle_particle_contacts,
     solve_particle_shape_contacts,
-    # solve_simple_body_joints,
     solve_springs,
     solve_tetrahedra,
-    update_body_velocities,
+    update_particle_inv_mass_effective,
 )
 from .restitution_kernels import (
     RESTITUTION_MANIFOLD_MAX_CONTACTS,
@@ -46,12 +46,6 @@ from .restitution_kernels import (
     solve_manifold_restitution,
 )
 from .tendon_kernels import solve_tendon_slip, solve_tendon_stretch, update_tendon_diagnostics
-
-_COMPUTE_BODY_VELOCITY_DEPRECATION_MSG = (
-    "SolverXPBD.compute_body_velocity_from_position_delta is deprecated in Newton 1.6 and will be removed in 1.7 "
-    "or later. Leave it at False because XPBD now updates rigid-body velocities incrementally after every position "
-    "correction."
-)
 
 
 class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
@@ -107,7 +101,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_effort_limit`, :attr:`~newton.Model.joint_velocity_limit`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
         - Joint-owned mimic relationships are supported for PRISMATIC, REVOLUTE, and D6 joints.
-          Equality constraints and the deprecated sparse mimic constraints are not supported.
+          Equality constraints are not supported.
 
         See :ref:`Joint feature support` for the full comparison across solvers.
 
@@ -129,6 +123,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         {
             SolverBase.ObservableKind.BODY_PARENT_F,
             SolverBase.ObservableKind.CONTACT_F,
+            *TendonStateMixin._TENDON_OBSERVABLES,
         }
     )
 
@@ -152,6 +147,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         tendon_settle_tol: float = 1.0e-3,
         tendon_settle_atol: float = 1.0e-6,
         tendon_activation_tol: float = 2.0e-3,
+        tendon_material_direct: bool = False,
         deterministic: wp.DeterministicMode | None = None,
     ):
         """Initialize the XPBD solver.
@@ -181,14 +177,24 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 active contacts. Defaults to ``True``.
             angular_damping: Rigid-body angular velocity damping coefficient [1/s]. Defaults to 0.0.
             enable_restitution: Whether to apply restitution to rigid and particle-shape contacts after the
-                positional solve. Defaults to ``False``.
+                positional solve. Deep thin-wall recovery contacts suppress restitution while they
+                guide the shapes apart. Defaults to ``False``.
             tendon_max_sweeps: Maximum capstan material-relaxation sweeps per solver iteration.
-            tendon_settle_tol: Relative final capstan-force residual tolerance [dimensionless].
+            tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
+                Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
-            tendon_settle_atol: Absolute final capstan-force residual tolerance [N].
+            tendon_settle_atol: Absolute projected capstan-force residual tolerance [N].
                 Combined with the relative tolerance; must be finite and nonnegative.
-                Ignored when ``tendon_settle_tol`` is zero.
             tendon_activation_tol: Relative radius gap that inactive dynamic rollers must cross before activation.
+            tendon_material_direct: Select the linear finite-friction material projection.
+
+                .. experimental::
+                    The direct material solver option may change.
+
+                Tendons outside its size or compliance range, or without a verified direct result,
+                use sweeps with the configured count and stopping tolerances.
+                Call :meth:`check_tendon_material` on the output State after stepping or CUDA graph replay.
+                Not differentiable.
             deterministic: Opt-in determinism for this solver's atomic-emitting
                 kernel module. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit the current
@@ -206,12 +212,16 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._set_module_options(module_options, module=kernels)
         self._set_module_options(module_options, module=tendon_kernels)
         self._restitution_module_options = module_options
+        # Deterministic mode would record and sort every contact's body updates in every iteration.
+        # Gathering them per body in contact order is deterministic without recorded atomics.
+        self._gather_contact_deltas = effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
 
         self.iterations = iterations
         self.tendon_max_sweeps = tendon_max_sweeps
         self.tendon_settle_tol = tendon_settle_tol
         self.tendon_settle_atol = tendon_settle_atol
         self.tendon_activation_tol = tendon_activation_tol
+        self.tendon_material_direct = tendon_material_direct
 
         self.soft_body_relaxation = soft_body_relaxation
         self.soft_contact_relaxation = soft_contact_relaxation
@@ -234,13 +244,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.enable_restitution = enable_restitution
         self._rigid_restitution_enabled = False
         self._refresh_rigid_restitution_enabled()
-        self._compute_body_velocity_from_position_delta = False
 
         self._has_joint_mimics = has_supported_joint_mimics(model, "SolverXPBD")
         if self._has_joint_mimics:
             self._set_module_options(module_options, module=solve_joint_mimics.module)
 
         self._init_kinematic_state()
+        self._particle_inv_mass_eff = wp.empty_like(model.particle_inv_mass) if model.particle_count else None
 
         # helper variables to track constraint resolution vars
         self._particle_delta_counter = 0
@@ -253,23 +263,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             # reserve space for the particle hash grid
             with wp.ScopedDevice(model.device):
                 model.particle_grid.reserve(model.particle_count)
-
-    @property
-    def compute_body_velocity_from_position_delta(self) -> bool:
-        """Whether to reconstruct rigid-body velocities after position projection.
-
-        .. deprecated:: 1.6
-            Leave this setting at ``False`` because XPBD now maintains rigid-body
-            velocities incrementally. ``True`` temporarily retains the legacy
-            full-step velocity reconstruction for compatibility.
-        """
-        warnings.warn(_COMPUTE_BODY_VELOCITY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        return self._compute_body_velocity_from_position_delta
-
-    @compute_body_velocity_from_position_delta.setter
-    def compute_body_velocity_from_position_delta(self, value: bool) -> None:
-        warnings.warn(_COMPUTE_BODY_VELOCITY_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
-        self._compute_body_velocity_from_position_delta = value
+        self._empty_mesh_recovery = empty_mesh_recovery(model.device.alias)
 
     @override
     def reset(
@@ -310,6 +304,11 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         if self.enable_restitution and flags & ModelFlags.SHAPE_PROPERTIES:
             self._refresh_rigid_restitution_enabled()
 
+    @override
+    def _non_graphable_model_flags(self) -> int:
+        # The tendon refresh validates on the host and rebuilds the tendon reset state.
+        return int(ModelFlags.TENDON_PROPERTIES) if self.model.tendon_count > 0 else 0
+
     def _refresh_rigid_restitution_enabled(self) -> None:
         restitution = self.model.shape_material_restitution
         self._rigid_restitution_enabled = restitution is not None and restitution.size > 0
@@ -347,6 +346,19 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             outputs=[state_out.body_q, state_out.body_qd],
             device=model.device,
         )
+
+    def _particle_inv_mass_effective(self, requires_grad: bool) -> wp.array[float]:
+        """Return per-step inverse particle masses with kinematic particles zeroed."""
+        model = self.model
+        inv_mass_eff = wp.empty_like(model.particle_inv_mass) if requires_grad else self._particle_inv_mass_eff
+        wp.launch(
+            kernel=update_particle_inv_mass_effective,
+            dim=model.particle_count,
+            inputs=[model.particle_flags, model.particle_inv_mass],
+            outputs=[inv_mass_eff],
+            device=model.device,
+        )
+        return inv_mass_eff
 
     def _apply_particle_deltas(
         self,
@@ -477,6 +489,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._apply_module_options()
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
+        self._validate_tendon_material_states(state_in, state_out)
         requires_grad = state_in.requires_grad
         self._particle_delta_counter = 0
         self._body_delta_counter = 0
@@ -487,8 +500,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
             else None
         )
-        if body_parent_f is None:
-            body_parent_f = state_out.body_parent_f
         contact_f = (
             observables.contact_f
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.CONTACT_F)
@@ -501,12 +512,15 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         body_q = None
         body_qd = None
-        body_q_step_start = None
         body_q_pre_solve = None
         body_qd_pre_solve = None
         body_deltas = None
 
+        contact_recovery = self._empty_mesh_recovery
+        if contacts is not None and contacts._mesh_recovery_contacts is not None:
+            contact_recovery = contacts._mesh_recovery_contacts
         rigid_contact_inv_weight = None
+        contact_pairs = None
         restitution_contact_active = None
         restitution_manifold_key = None
         restitution_manifold_size = None
@@ -523,8 +537,34 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         contact_impulse = None
         contact_impulse_iter = None
+        contact_sides = None
+        contact_delta = None
+        contact_active = None
 
         if contacts:
+            # Contact shape pairs stay fixed over the position iterations.
+            pair_table = model._material_pair_table
+            if (
+                model.body_count
+                and contacts.rigid_contact_max
+                and pair_table.keys is not None
+                and model.shape_material_id is not None
+            ):
+                contact_pairs = wp.empty(contacts.rigid_contact_max, dtype=MaterialPairProperties, device=model.device)
+                wp.launch(
+                    kernel=resolve_contact_material_pairs,
+                    dim=contacts.rigid_contact_max,
+                    inputs=[
+                        pair_table,
+                        model.shape_material_id,
+                        model.shape_world,
+                        contacts.rigid_contact_count,
+                        contacts.rigid_contact_shape0,
+                        contacts.rigid_contact_shape1,
+                    ],
+                    outputs=[contact_pairs],
+                    device=model.device,
+                )
             if self.rigid_contact_con_weighting:
                 rigid_contact_inv_weight = wp.zeros(model.body_count, dtype=float, device=model.device)
             if self.enable_restitution and self._rigid_restitution_enabled and model.body_count:
@@ -553,11 +593,23 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                     contacts.rigid_contact_max, dtype=wp.vec4, device=model.device
                 )
 
-            if contacts.force is not None or contact_f is not None:
+            if contact_f is not None:
                 contact_impulse = wp.zeros(contacts.rigid_contact_max, dtype=wp.spatial_vector, device=model.device)
-                contact_impulse_iter = wp.zeros(
+                # The contact solve writes every slot in each iteration.
+                contact_impulse_iter = wp.empty(
                     contacts.rigid_contact_max, dtype=wp.spatial_vector, device=model.device
                 )
+
+            if self._gather_contact_deltas and model.body_count and contacts.rigid_contact_max:
+                contact_sides = sort_contact_sides_by_body(model, contacts)
+                # Per-iteration reallocations under autodiff inherit requires_grad via empty_like.
+                contact_delta = wp.empty(
+                    2 * contacts.rigid_contact_max,
+                    dtype=wp.spatial_vector,
+                    device=model.device,
+                    requires_grad=requires_grad,
+                )
+                contact_active = wp.empty(contacts.rigid_contact_max, dtype=wp.int32, device=model.device)
 
         # Optional per-joint accumulated child-side spatial impulse, used to
         # populate ``body_parent_f`` after the iteration loop.
@@ -576,7 +628,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.particle_q_init = wp.clone(state_in.particle_q)
                 particle_deltas = wp.empty_like(state_out.particle_qd)
 
-                self.integrate_particles(model, state_in, state_out, dt)
+                self.integrate_particles(model, state_in, state_out, dt, control=control)
+                particle_inv_mass = self._particle_inv_mass_effective(requires_grad)
                 if self.enable_restitution:
                     self.particle_qd_init = wp.clone(state_out.particle_qd)
 
@@ -591,9 +644,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 body_q = state_out.body_q
                 body_qd = state_out.body_qd
 
-                if self._compute_body_velocity_from_position_delta and not requires_grad:
-                    body_q_step_start = wp.clone(state_in.body_q)
-
                 body_deltas = wp.empty_like(state_out.body_qd)
 
                 body_f_tmp = state_in.body_f
@@ -606,7 +656,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                     # contribution added by :func:`solve_body_joints` inside
                     # the iteration loop.  Together they recover the total
                     # wrench transmitted to the child body, matching the
-                    # :attr:`State.body_parent_f` convention.
+                    # ``Observables.body_parent_f`` convention.
                     wp.launch(
                         kernel=apply_joint_forces,
                         dim=model.joint_count,
@@ -629,13 +679,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         device=model.device,
                     )
 
-                if body_f_tmp is state_in.body_f:
-                    self.integrate_bodies(model, state_in, state_out, dt, self.angular_damping)
-                else:
-                    body_f_prev = state_in.body_f
-                    state_in.body_f = body_f_tmp
-                    self.integrate_bodies(model, state_in, state_out, dt, self.angular_damping)
-                    state_in.body_f = body_f_prev
+                self.integrate_bodies(model, state_in, state_out, dt, self.angular_damping, body_f=body_f_tmp)
 
                 if self.enable_restitution:
                     body_q_pre_solve = wp.clone(state_out.body_q)
@@ -662,6 +706,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self._update_tendon_guide_active(model, state_in.body_q)
                 self._prepare_tendon_route(model, state_in.body_q)
                 self._rebaseline_tendon_geometry(state_in.body_q)
+                self._snapshot_tendon_extension(state_in.body_q, state_in.body_qd, dt)
                 self.tendon_segment_lambda.zero_()
                 self._tendon_guide_spin_impulse.zero_()
                 self.tendon_segment_material_tension.zero_()
@@ -689,7 +734,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 inputs=[
                                     particle_q,
                                     particle_qd,
-                                    model.particle_inv_mass,
+                                    particle_inv_mass,
                                     model.particle_radius,
                                     model.particle_flags,
                                     body_q,
@@ -700,6 +745,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                     model.body_flags,
                                     model.shape_body,
                                     model.shape_material_mu,
+                                    model.shape_material_friction_mode,
                                     model.soft_contact_mu,
                                     model.particle_adhesion,
                                     contacts.soft_contact_count,
@@ -727,7 +773,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                     model.particle_grid.id,
                                     particle_q,
                                     particle_qd,
-                                    model.particle_inv_mass,
+                                    particle_inv_mass,
                                     model.particle_radius,
                                     model.particle_flags,
                                     model.particle_mu,
@@ -751,7 +797,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 inputs=[
                                     particle_q,
                                     particle_qd,
-                                    model.particle_inv_mass,
+                                    particle_inv_mass,
                                     model.spring_indices,
                                     model.spring_rest_length,
                                     model.spring_stiffness,
@@ -775,7 +821,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 inputs=[
                                     particle_q,
                                     particle_qd,
-                                    model.particle_inv_mass,
+                                    particle_inv_mass,
                                     model.edge_indices,
                                     model.edge_rest_angle,
                                     model.edge_bending_properties,
@@ -798,7 +844,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 inputs=[
                                     particle_q,
                                     particle_qd,
-                                    model.particle_inv_mass,
+                                    particle_inv_mass,
                                     model.tet_indices,
                                     model.tet_poses,
                                     control.tet_activations,
@@ -824,9 +870,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         if self.rigid_contact_con_weighting:
                             rigid_contact_inv_weight.zero_()
 
-                        if contact_impulse_iter is not None:
-                            contact_impulse_iter.zero_()
-
                         if restitution_contact_active is not None:
                             wp.launch(
                                 kernel=mark_restitution_contacts,
@@ -842,46 +885,74 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                     contacts.rigid_contact_margin1,
                                     contacts.rigid_contact_shape0,
                                     contacts.rigid_contact_shape1,
+                                    contact_recovery,
+                                    contacts.contact_generation,
                                 ],
                                 outputs=[restitution_contact_active],
                                 device=model.device,
                             )
 
-                        wp.launch(
-                            kernel=solve_body_contact_positions,
-                            dim=contacts.rigid_contact_max,
-                            inputs=[
-                                body_q,
-                                body_qd,
-                                model.body_flags,
-                                model.body_com,
-                                self.body_inv_mass_effective,
-                                self.body_inv_inertia_effective,
-                                model.shape_body,
-                                contacts.rigid_contact_count,
-                                contacts.rigid_contact_point0,
-                                contacts.rigid_contact_point1,
-                                contacts.rigid_contact_surface_velocity,
-                                contacts.rigid_contact_offset0,
-                                contacts.rigid_contact_offset1,
-                                contacts.rigid_contact_normal,
-                                contacts.rigid_contact_margin0,
-                                contacts.rigid_contact_margin1,
-                                contacts.rigid_contact_shape0,
-                                contacts.rigid_contact_shape1,
-                                model.shape_material_mu,
-                                model.shape_material_mu_torsional,
-                                model.shape_material_mu_rolling,
-                                self.rigid_contact_relaxation,
-                                dt,
-                            ],
-                            outputs=[
-                                body_deltas,
-                                rigid_contact_inv_weight,
-                                contact_impulse_iter,
-                            ],
-                            device=model.device,
-                        )
+                        contact_inputs = [
+                            body_q,
+                            body_qd,
+                            model.body_flags,
+                            model.body_com,
+                            self.body_inv_mass_effective,
+                            self.body_inv_inertia_effective,
+                            model.shape_body,
+                            contacts.rigid_contact_count,
+                            contacts.rigid_contact_point0,
+                            contacts.rigid_contact_point1,
+                            contacts.rigid_contact_surface_velocity,
+                            contacts.rigid_contact_offset0,
+                            contacts.rigid_contact_offset1,
+                            contacts.rigid_contact_normal,
+                            contacts.rigid_contact_margin0,
+                            contacts.rigid_contact_margin1,
+                            contacts.rigid_contact_shape0,
+                            contacts.rigid_contact_shape1,
+                            model.shape_material_mu,
+                            model.shape_material_mu_torsional,
+                            model.shape_material_mu_rolling,
+                            model.shape_material_friction_mode,
+                            contact_pairs,
+                            self.rigid_contact_relaxation,
+                            dt,
+                            contact_recovery,
+                            contacts.contact_generation,
+                        ]
+                        if contact_delta is None:
+                            wp.launch(
+                                kernel=solve_body_contact_positions,
+                                dim=contacts.rigid_contact_max,
+                                inputs=contact_inputs,
+                                outputs=[body_deltas, rigid_contact_inv_weight, contact_impulse_iter],
+                                device=model.device,
+                            )
+                        else:
+                            if requires_grad and i > 0:
+                                contact_delta = wp.empty_like(contact_delta)
+                                contact_active = wp.empty_like(contact_active)
+                            wp.launch(
+                                kernel=solve_body_contact_positions_per_contact,
+                                dim=contacts.rigid_contact_max,
+                                inputs=contact_inputs,
+                                outputs=[contact_delta, contact_active, contact_impulse_iter],
+                                device=model.device,
+                            )
+                            wp.launch(
+                                kernel=gather_body_contact_deltas,
+                                dim=model.body_count,
+                                inputs=[
+                                    contact_sides.body_start,
+                                    contact_sides.body_end,
+                                    contact_sides.sides,
+                                    contact_delta,
+                                    contact_active,
+                                ],
+                                outputs=[body_deltas, rigid_contact_inv_weight],
+                                device=model.device,
+                            )
 
                         if contact_impulse_iter is not None:
                             wp.launch(
@@ -898,15 +969,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 outputs=[contact_impulse],
                                 device=model.device,
                             )
-
-                        # if model.rigid_contact_count.numpy()[0] > 0:
-                        #     print("rigid_contact_count:", model.rigid_contact_count.numpy().flatten())
-                        #     # print("rigid_active_contact_distance:", rigid_active_contact_distance.numpy().flatten())
-                        #     # print("rigid_active_contact_point0:", rigid_active_contact_point0.numpy().flatten())
-                        #     # print("rigid_active_contact_point1:", rigid_active_contact_point1.numpy().flatten())
-                        #     print("body_deltas:", body_deltas.numpy().flatten())
-
-                        # print(rigid_active_contact_distance.numpy().flatten())
 
                         body_q, body_qd = self._apply_body_deltas(
                             model, state_in, state_out, body_deltas, dt, rigid_contact_inv_weight
@@ -984,93 +1046,17 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         body_q, body_qd = self._apply_body_deltas(model, state_in, state_out, body_deltas, dt)
 
                     if model.tendon_segment_count > 0:
-                        wp.launch(
-                            kernel=update_tendon_attachments,
-                            dim=model.tendon_segment_count,
-                            inputs=[
-                                body_q,
-                                model.tendon_start,
-                                self.tendon_guide_tendon,
-                                model.tendon_guide_body,
-                                model.tendon_guide_type,
-                                model.tendon_guide_flags,
-                                model.tendon_guide_radius,
-                                model.tendon_guide_orientation,
-                                model.tendon_guide_offset,
-                                model.tendon_guide_axis,
-                                self.tendon_segment_active,
-                                self.tendon_segment_active_guide_l,
-                                self.tendon_segment_active_guide_r,
-                                self.tendon_guide_active,
-                                self.tendon_guide_active_step,
-                                self.tendon_segment_attachment_l_local_step,
-                                self.tendon_segment_attachment_r_local_step,
-                                1,
-                            ],
-                            outputs=[
-                                self.tendon_segment_attachment_l,
-                                self.tendon_segment_attachment_r,
-                                self.tendon_segment_attachment_l_local,
-                                self.tendon_segment_attachment_r_local,
-                                self.tendon_segment_rolling_delta_l,
-                                self.tendon_segment_rolling_delta_r,
-                                self.tendon_segment_length,
-                            ],
-                            device=model.device,
-                        )
+                        self._update_tendon_attachments(model, body_q, 1)
 
                         self._update_tendon_cone_rows(model, body_q, False)
 
-                        wp.launch(
-                            kernel=solve_tendon_material,
-                            dim=model.tendon_count,
-                            inputs=[
-                                body_q,
-                                body_qd,
-                                body_q,
-                                model.body_com,
-                                model.tendon_start,
-                                model.tendon_guide_body,
-                                model.tendon_guide_type,
-                                model.tendon_guide_radius,
-                                model.tendon_guide_orientation,
-                                model.tendon_guide_offset,
-                                model.tendon_guide_axis,
-                                self.tendon_segment_rest_length,
-                                self.tendon_segment_rest_length_step,
-                                self.tendon_segment_route_rest_length,
-                                self.tendon_segment_stretch,
-                                self.tendon_segment_damping_tension,
-                                self.tendon_segment_active,
-                                self.tendon_segment_active_guide_l,
-                                self.tendon_segment_active_guide_r,
-                                self.tendon_segment_active_compliance,
-                                self.tendon_segment_active_damping,
-                                self.tendon_guide_active,
-                                self.tendon_guide_active_step,
-                                self.tendon_segment_attachment_l,
-                                self.tendon_segment_attachment_r,
-                                self.tendon_segment_length,
-                                self.tendon_segment_attachment_l_local,
-                                self.tendon_segment_attachment_r_local,
-                                self.tendon_segment_rolling_delta_l,
-                                self.tendon_segment_rolling_delta_r,
-                                self.tendon_guide_cone_seg_l,
-                                self.tendon_guide_cone_seg_r,
-                                self.tendon_guide_cap_ratio,
-                                self.tendon_cone_sweep_count,
-                                0,
-                                dt,
-                                1,
-                                1,
-                                1,
-                                self.tendon_max_sweeps,
-                                self.tendon_settle_tol,
-                                self.tendon_settle_atol,
-                                0,
-                                self._tendon_guide_material_transfer,
-                            ],
-                            device=model.device,
+                        self._solve_tendon_material(
+                            body_q,
+                            body_qd,
+                            body_q,
+                            dt,
+                            damping_from_pose_delta=False,
+                            accepted_pose=False,
                         )
 
                         if model.body_count:
@@ -1093,12 +1079,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 model.tendon_guide_offset,
                                 model.tendon_guide_axis,
                                 self.tendon_segment_rest_length,
+                                self.tendon_segment_length,
                                 self.tendon_segment_attachment_l,
                                 self.tendon_segment_attachment_r,
-                                self.tendon_segment_attachment_l_local,
-                                self.tendon_segment_attachment_r_local,
                                 self.tendon_segment_active_compliance,
                                 self.tendon_segment_active_damping,
+                                self._tendon_extension_start,
+                                self._tendon_other_rates,
                                 self.tendon_segment_lambda,
                                 self.tendon_segment_delta_lambda,
                                 self.tendon_segment_active,
@@ -1149,125 +1136,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         if model.body_count:
                             body_q, body_qd = self._apply_body_deltas(model, state_in, state_out, body_deltas, dt)
 
-            if model.tendon_segment_count > 0:
-                # The final tendon correction changes the accepted route after
-                # the last in-iteration geometry and tension evaluation.
-                wp.launch(
-                    kernel=update_tendon_attachments,
-                    dim=model.tendon_segment_count,
-                    inputs=[
-                        body_q,
-                        model.tendon_start,
-                        self.tendon_guide_tendon,
-                        model.tendon_guide_body,
-                        model.tendon_guide_type,
-                        model.tendon_guide_flags,
-                        model.tendon_guide_radius,
-                        model.tendon_guide_orientation,
-                        model.tendon_guide_offset,
-                        model.tendon_guide_axis,
-                        self.tendon_segment_active,
-                        self.tendon_segment_active_guide_l,
-                        self.tendon_segment_active_guide_r,
-                        self.tendon_guide_active,
-                        self.tendon_guide_active_step,
-                        self.tendon_segment_attachment_l_local_step,
-                        self.tendon_segment_attachment_r_local_step,
-                        1,
-                    ],
-                    outputs=[
-                        self.tendon_segment_attachment_l,
-                        self.tendon_segment_attachment_r,
-                        self.tendon_segment_attachment_l_local,
-                        self.tendon_segment_attachment_r_local,
-                        self.tendon_segment_rolling_delta_l,
-                        self.tendon_segment_rolling_delta_r,
-                        self.tendon_segment_length,
-                    ],
-                    device=model.device,
-                )
-                self._update_tendon_cone_rows(model, body_q, True)
-                wp.launch(
-                    kernel=solve_tendon_material,
-                    dim=model.tendon_count,
-                    inputs=[
-                        body_q,
-                        body_qd,
-                        body_q,
-                        model.body_com,
-                        model.tendon_start,
-                        model.tendon_guide_body,
-                        model.tendon_guide_type,
-                        model.tendon_guide_radius,
-                        model.tendon_guide_orientation,
-                        model.tendon_guide_offset,
-                        model.tendon_guide_axis,
-                        self.tendon_segment_rest_length,
-                        self.tendon_segment_rest_length_step,
-                        self.tendon_segment_route_rest_length,
-                        self.tendon_segment_stretch,
-                        self.tendon_segment_damping_tension,
-                        self.tendon_segment_active,
-                        self.tendon_segment_active_guide_l,
-                        self.tendon_segment_active_guide_r,
-                        self.tendon_segment_active_compliance,
-                        self.tendon_segment_active_damping,
-                        self.tendon_guide_active,
-                        self.tendon_guide_active_step,
-                        self.tendon_segment_attachment_l,
-                        self.tendon_segment_attachment_r,
-                        self.tendon_segment_length,
-                        self.tendon_segment_attachment_l_local,
-                        self.tendon_segment_attachment_r_local,
-                        self.tendon_segment_rolling_delta_l,
-                        self.tendon_segment_rolling_delta_r,
-                        self.tendon_guide_cone_seg_l,
-                        self.tendon_guide_cone_seg_r,
-                        self.tendon_guide_cap_ratio,
-                        self.tendon_cone_sweep_count,
-                        0,
-                        dt,
-                        1,
-                        1,
-                        1,
-                        self.tendon_max_sweeps,
-                        self.tendon_settle_tol,
-                        self.tendon_settle_atol,
-                        1,
-                        self._tendon_guide_material_transfer,
-                    ],
-                    device=model.device,
-                )
-                wp.launch(
-                    kernel=update_tendon_diagnostics,
-                    dim=model.tendon_segment_count,
-                    inputs=[
-                        body_q,
-                        body_qd,
-                        model.body_com,
-                        model.tendon_guide_body,
-                        model.tendon_guide_type,
-                        model.tendon_guide_offset,
-                        model.tendon_guide_axis,
-                        self.tendon_segment_rest_length,
-                        self.tendon_segment_attachment_l,
-                        self.tendon_segment_attachment_r,
-                        self.tendon_segment_active_compliance,
-                        self.tendon_segment_active_damping,
-                        self.tendon_segment_active,
-                        self.tendon_segment_active_guide_l,
-                        self.tendon_segment_active_guide_r,
-                    ],
-                    outputs=[self.tendon_segment_material_tension, self.tendon_segment_damping_tension],
-                    device=model.device,
-                )
-
-            self._save_tendon_history(state_out)
-
-            self._contact_impulse = contact_impulse
-            self._contact_impulse_capacity = contacts.rigid_contact_max if contacts is not None else 0
-            self._last_dt = dt
-
             if contact_f is not None:
                 contact_f.zero_()
                 if contact_impulse is not None and contacts is not None:
@@ -1282,8 +1150,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         outputs=[contact_f],
                         device=model.device,
                     )
-                if contacts is not None and contacts.force is not None and contacts.force.ptr != contact_f.ptr:
-                    wp.copy(contacts.force, contact_f, count=contacts.force.shape[0])
 
             # Populate optional ``body_parent_f`` (incoming joint
             # wrench per body) from the per-joint accumulated child-side
@@ -1305,8 +1171,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         outputs=[body_parent_f],
                         device=model.device,
                     )
-                if state_out.body_parent_f is not None and state_out.body_parent_f.ptr != body_parent_f.ptr:
-                    state_out.body_parent_f.assign(body_parent_f)
 
             if model.particle_count:
                 if particle_q.ptr != state_out.particle_q.ptr:
@@ -1317,16 +1181,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 if body_q.ptr != state_out.body_q.ptr:
                     state_out.body_q.assign(body_q)
                     state_out.body_qd.assign(body_qd)
-
-            if self._compute_body_velocity_from_position_delta and model.body_count and not requires_grad:
-                assert body_q_step_start is not None
-                wp.launch(
-                    kernel=update_body_velocities,
-                    dim=model.body_count,
-                    inputs=[state_out.body_q, body_q_step_start, model.body_com, dt],
-                    outputs=[state_out.body_qd],
-                    device=model.device,
-                )
 
             # Rigid integration and every positional correction update all
             # bodies' public COM-referenced velocities incrementally. Velocity
@@ -1398,6 +1252,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             contacts.rigid_contact_shape0,
                             contacts.rigid_contact_shape1,
                             model.shape_material_restitution,
+                            contact_pairs,
                             contacts.rigid_contact_point0,
                             contacts.rigid_contact_point1,
                             contacts.rigid_contact_offset0,
@@ -1497,70 +1352,46 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             if model.body_count:
                 self.copy_kinematic_body_state(model, state_in, state_out)
 
-    @override
-    def update_contacts(self, contacts: Contacts, state: State | None = None) -> None:
-        """Populate ``contacts.force`` from XPBD contact impulses accumulated during the last :meth:`step`.
+            if model.tendon_segment_count:
+                # Restitution can reverse the damping force at a guide. Accept the
+                # material split and sample tension from the same final state.
+                self._update_tendon_attachments(model, state_out.body_q, 1)
+                self._update_tendon_cone_rows(model, state_out.body_q, True)
+                self._solve_tendon_material(
+                    state_out.body_q,
+                    state_out.body_qd,
+                    state_out.body_q,
+                    dt,
+                    damping_from_pose_delta=False,
+                    accepted_pose=True,
+                )
+                wp.launch(
+                    kernel=update_tendon_diagnostics,
+                    dim=model.tendon_segment_count,
+                    inputs=[
+                        state_out.body_q,
+                        state_out.body_qd,
+                        model.body_com,
+                        model.tendon_guide_body,
+                        model.tendon_guide_type,
+                        model.tendon_guide_offset,
+                        model.tendon_guide_axis,
+                        self.tendon_segment_rest_length,
+                        self.tendon_segment_attachment_l,
+                        self.tendon_segment_attachment_r,
+                        self.tendon_segment_active_compliance,
+                        self.tendon_segment_active_damping,
+                        self.tendon_segment_lambda,
+                        self._tendon_extension_start,
+                        self._tendon_other_rates,
+                        self.tendon_segment_active,
+                        self.tendon_segment_active_guide_l,
+                        self.tendon_segment_active_guide_r,
+                        dt,
+                    ],
+                    outputs=[self.tendon_segment_material_tension, self.tendon_segment_damping_tension],
+                    device=model.device,
+                )
 
-        .. deprecated:: 1.7
-            Request :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` and
-            pass the resulting container to :meth:`step` instead.
-
-        Both force [N] and torque [N·m] components are written.  The torque
-        includes torsional and rolling friction contributions that cannot be
-        reconstructed from the linear force alone.
-
-        When ``rigid_contact_con_weighting`` is enabled, the raw per-contact
-        impulse is scaled to reflect the ``1/N`` correction that
-        ``apply_body_deltas`` applies.  For contacts between a dynamic and a
-        kinematic body, ``N`` is the dynamic body's contact count.  For
-        contacts between two dynamic bodies, the harmonic mean
-        ``2/(N_a + N_b)`` is used so that the reported force is symmetric with
-        respect to body ordering.  This is an approximation -- the solver
-        applies ``1/N_a`` and ``1/N_b`` independently to each side, so no
-        single scalar can exactly represent both.
-
-        Args:
-            contacts: :class:`Contacts` object whose :attr:`~Contacts.force` buffer will be written.
-                Must have been created with ``"force"`` in its requested attributes and must
-                match the :class:`Contacts` instance (same ``rigid_contact_max``) passed to
-                the preceding :meth:`step`.
-            state: Unused (accepted for API compatibility with :class:`SolverBase`).
-
-        Raises:
-            ValueError: If ``contacts.force`` is ``None`` (not requested), if no step has been run yet,
-                or if the contacts capacity does not match the one used in the last :meth:`step`.
-        """
-        warnings.warn(
-            "SolverXPBD.update_contacts() is deprecated in Newton 1.7; request SolverBase.ObservableKind.CONTACT_F and pass "
-            "SolverBase.Observables to step().",
-            NewtonDeprecationWarning,
-            stacklevel=2,
-        )
-        self._apply_module_options()
-        if contacts.force is None:
-            raise ValueError(
-                "The deprecated contacts.force compatibility buffer is not allocated. "
-                "Prefer SolverBase.ObservableKind.CONTACT_F; legacy callers must request 'force' before creating Contacts."
-            )
-        if not hasattr(self, "_contact_impulse") or self._contact_impulse is None:
-            raise ValueError("No contact impulse data available. Call step() before update_contacts().")
-        if contacts.rigid_contact_max != self._contact_impulse_capacity:
-            raise ValueError(
-                f"Contacts capacity mismatch: update_contacts() received rigid_contact_max="
-                f"{contacts.rigid_contact_max}, but step() used {self._contact_impulse_capacity}. "
-                f"Pass the same Contacts instance to both step() and update_contacts()."
-            )
-
-        contacts.force.zero_()
-
-        wp.launch(
-            kernel=convert_contact_impulse_to_force,
-            dim=contacts.rigid_contact_max,
-            inputs=[
-                contacts.rigid_contact_count,
-                self._contact_impulse,
-                self._last_dt,
-            ],
-            outputs=[contacts.force],
-            device=self.model.device,
-        )
+            self._save_tendon_history(state_out)
+            self._export_tendon_observables(observables)

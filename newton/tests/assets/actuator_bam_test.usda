@@ -25,13 +25,6 @@ def Xform "World"
             float physics:mass = 1.0
         }
 
-        def Xform "Shin" (
-            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
-        )
-        {
-            float physics:mass = 1.0
-        }
-
         def Xform "Foot" (
             prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
         )
@@ -58,19 +51,9 @@ def Xform "World"
             uniform token physics:axis = "Z"
         }
 
-        # Passive hinge in series with the knee servo, read by its encoder
-        def PhysicsRevoluteJoint "knee_backlash"
-        {
-            rel physics:body0 = </World/Robot/Thigh>
-            rel physics:body1 = </World/Robot/Shin>
-            uniform token physics:axis = "Z"
-            float physics:lowerLimit = -1.0
-            float physics:upperLimit = 1.0
-        }
-
         def PhysicsRevoluteJoint "ankle"
         {
-            rel physics:body0 = </World/Robot/Shin>
+            rel physics:body0 = </World/Robot/Thigh>
             rel physics:body1 = </World/Robot/Foot>
             uniform token physics:axis = "Z"
         }
@@ -82,30 +65,27 @@ def Xform "World"
             uniform token physics:axis = "Z"
         }
 
-        # Knee servo: duty PD + current/duty limits + DC motor + delay + encoder, on the battery
+        # Knee servo: duty PD + current/duty limits + DC motor + delay, on PowerSupply
         def NewtonActuator "knee_actuator" (
             prepend apiSchemas = [
                 "NewtonPDControlAPI",
                 "NewtonCurrentDutyClampingAPI",
                 "NewtonDCMotorAPI",
                 "NewtonActuatorDelayAPI",
-                "NewtonActuatorEncoderAPI",
             ]
         )
         {
             rel newton:targets = </World/Robot/knee>
-            rel newton:outputJoint = </World/Robot/knee_backlash>
-            rel newton:battery = </World/Robot/Battery>
+            rel newton:powerSupply = </World/Robot/PowerSupply>
             uniform token newton:outputSpace = "duty"
             float newton:kp = 0.5
             float newton:kt = 0.6
             float newton:resistance = 2.0
-            float newton:vin = 6.0
             float newton:maxCurrent = 1.0
             int newton:delaySteps = 2
         }
 
-        # Ankle servo: duty PD + current/duty limits + DC motor + delay, on the battery
+        # Ankle servo: like the knee, on PowerSupply
         def NewtonActuator "ankle_actuator" (
             prepend apiSchemas = [
                 "NewtonPDControlAPI",
@@ -116,17 +96,16 @@ def Xform "World"
         )
         {
             rel newton:targets = </World/Robot/ankle>
-            rel newton:battery = </World/Robot/Battery>
+            rel newton:powerSupply = </World/Robot/PowerSupply>
             uniform token newton:outputSpace = "duty"
             float newton:kp = 0.5
             float newton:kt = 0.6
             float newton:resistance = 2.0
-            float newton:vin = 6.0
             float newton:maxCurrent = 1.0
             int newton:delaySteps = 2
         }
 
-        # Toe servo: duty PD + current/duty limits with firmware estimates off the motor + DC motor + delay, fixed supply vin
+        # Toe servo: fixed supply voltage, firmware estimates that differ from the motor
         def NewtonActuator "toe_actuator" (
             prepend apiSchemas = [
                 "NewtonPDControlAPI",
@@ -139,29 +118,37 @@ def Xform "World"
             rel newton:targets = </World/Robot/toe>
             uniform token newton:outputSpace = "duty"
             float newton:kp = 0.5
-            uniform token newton:inputSpace = "duty"
-            float newton:maxDuty = 0.5
+            float newton:maxCurrent = 1.0
+            float newton:maxDuty = 0.3
             float newton:ktEstimate = 0.8
             float newton:resistanceEstimate = 3.0
+            uniform token newton:voltageSource = "nominal"
+            float newton:voltageEstimate = 12.0
+            float newton:minVoltageEstimate = 0.5
             float newton:kt = 0.6
             float newton:resistance = 2.0
-            float newton:vin = 5.0
-            float newton:maxCurrent = 1.0
+            float newton:supplyVoltage = 5.0
             int newton:delaySteps = 2
         }
 
-        # Battery without newton:minVoltage, which falls back to 0
-        def NewtonConstantResistanceBattery "Battery"
+        # DC source of the knee and ankle servos, without newton:busTimeConstant, which falls back to 0
+        def NewtonDCSource "PowerSupply"
         {
             float newton:nominalVoltage = 6.0
             float newton:resistance = 0.5
         }
 
         # Battery no actuator draws from, which is not imported
-        def NewtonConstantResistanceBattery "SpareBattery"
+        def NewtonBattery "SpareBattery"
         {
-            float newton:nominalVoltage = 12.0
+            float newton:capacity = 7200
+            float[] newton:openCircuitVoltage = [18.0, 22.2, 25.2]
+            float[] newton:stateOfChargeBreakpoints = [0.0, 0.2, 1.0]
             float newton:resistance = 0.1
+            float[] newton:polarizationResistance = [0.02]
+            float[] newton:polarizationTimeConstant = [30.0]
+            float newton:minVoltage = 18.0
+            float newton:initialStateOfCharge = 0.8
         }
     }
 }

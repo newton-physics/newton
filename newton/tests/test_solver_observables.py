@@ -491,7 +491,9 @@ class TestSolverObservables(unittest.TestCase):
         contacts = pipeline.contacts()
         with patch("newton._src.sim.collide.ContactSorter", side_effect=RuntimeError("sorter allocation failed")):
             with self.assertRaisesRegex(RuntimeError, "sorter allocation failed"):
-                newton.CollisionPipeline(self.model, rigid_contact_max=6, soft_contact_max=4, deterministic=True)
+                newton.CollisionPipeline(
+                    self.model, rigid_contact_max=6, soft_contact_max=4, deterministic=wp.DeterministicMode.RUN_TO_RUN
+                )
         self.assertEqual((self.model.rigid_contact_max, self.model.soft_contact_max), (5, 3))
         self.assertEqual(self.solver.observables(contacts=contacts, kinds=self.kinds).contact_f.shape, (8,))
 
@@ -567,28 +569,18 @@ class TestSolverObservables(unittest.TestCase):
         mujoco.use_mujoco_cpu = False
         mujoco.mjw_model = SimpleNamespace(opt=SimpleNamespace(run_collision_detection=True))
         mujoco.mjw_data = SimpleNamespace(naconmax=3)
-        kamino = object.__new__(newton.solvers.SolverKamino)
-        newton.solvers.SolverBase.__init__(kamino, self.model)
-        kamino._config = newton.solvers.SolverKamino.Config()
-        kamino._contact_observable_state = None
-        kamino._collision_detector_kamino = object()
-        kamino._contacts_kamino = SimpleNamespace(model_max_contacts_host=3)
-        for solver in (mujoco, kamino):
-            with self.subTest(solver=type(solver).__name__):
-                with self.assertRaisesRegex(ValueError, "exceeds Contacts capacity"):
-                    solver.observables(contacts=contacts, kinds=self.kinds)
+        with self.assertRaisesRegex(ValueError, "exceeds Contacts capacity"):
+            mujoco.observables(contacts=contacts, kinds=self.kinds)
         # A larger buffer from another pipeline satisfies the budget.
         pipeline = newton.CollisionPipeline(self.model, rigid_contact_max=3, soft_contact_max=0)
         large = pipeline.contacts()
-        for solver in (mujoco, kamino):
-            with self.subTest(solver=type(solver).__name__):
-                observables = solver.observables(contacts=large, kinds=self.kinds)
-                self.assertEqual(observables.contact_f.shape, (3,))
-                # Steps reject a smaller buffer before launching work or recording it.
-                with self.assertRaisesRegex(ValueError, "exceeds Contacts capacity"):
-                    solver.validate_observables(observables, contacts)
-                self.assertIs(observables.contacts, large)
-                solver.validate_observables(observables.select(set()), contacts)
+        observables = mujoco.observables(contacts=large, kinds=self.kinds)
+        self.assertEqual(observables.contact_f.shape, (3,))
+        # Steps reject a smaller buffer before launching work or recording it.
+        with self.assertRaisesRegex(ValueError, "exceeds Contacts capacity"):
+            mujoco.validate_observables(observables, contacts)
+        self.assertIs(observables.contacts, large)
+        mujoco.validate_observables(observables.select(set()), contacts)
 
     def test_graph_reuses_preallocated_output(self):
         """Reuse a preallocated output across CUDA graph replays."""
@@ -708,7 +700,7 @@ def test_alternating_contacts_production_and_consumption(test, device):
     observables = solver.observables({kinds.CONTACT_F, kinds.BODY_PARENT_F}, contacts=contacts_large)
     force = observables.select({kinds.CONTACT_F})
     body = observables.select({kinds.BODY_PARENT_F})
-    sensor = SensorContact(model, sensing_shapes="box", request_contact_attributes=False)
+    sensor = SensorContact(model, sensing_shapes="box")
     viewer = ViewerNull()
     viewer.set_model(model)
     viewer.show_contacts = True
@@ -740,27 +732,6 @@ def test_alternating_contacts_production_and_consumption(test, device):
             with test.assertRaisesRegex(ValueError, "different Contacts"):
                 viewer.log_contacts(other, state_0, observables=force)
             state_0, state_1 = state_1, state_0
-
-
-def test_oversized_observables_fill_legacy_force(test, device):
-    """Copy only the step contacts' rows into the deprecated force array."""
-    kinds = newton.solvers.SolverBase.ObservableKind
-    model = _make_resting_box(device)
-    contacts_large = newton.CollisionPipeline(model, rigid_contact_max=64, soft_contact_max=0).contacts()
-    with test.assertWarns(DeprecationWarning):
-        model.request_contact_attributes("force")
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=16, soft_contact_max=0)
-    contacts = pipeline.contacts()
-    test.assertEqual(contacts.force.shape, (16,))
-    solver = newton.solvers.SolverXPBD(model)
-    observables = solver.observables({kinds.CONTACT_F}, contacts=contacts_large)
-    state_0, state_1 = model.state(), model.state()
-    pipeline.collide(state_0, contacts)
-    solver.step(state_0, state_1, None, contacts, 1.0 / 240.0, observables=observables)
-    rows = observables.contact_f.numpy()
-    test.assertGreater(np.abs(rows).sum(), 0.0)
-    np.testing.assert_array_equal(contacts.force.numpy(), rows[:16])
-    np.testing.assert_array_equal(rows[16:], 0.0)
 
 
 def test_owned_and_external_pipelines(test, device):
@@ -816,13 +787,11 @@ def test_native_solvers_follow_step_contacts(test, device):
     builder.add_ground_plane()
     builder.end_world()
     model = builder.finalize(device=device)
-    sensor = SensorContact(model, sensing_shapes="ball", request_contact_attributes=False)
-    kamino_native = newton.solvers.SolverKamino.Config(use_collision_detector=True)
+    sensor = SensorContact(model, sensing_shapes="ball")
     for native, make_solver in (
         (False, lambda: newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False)),
         (True, lambda: newton.solvers.SolverMuJoCo(model)),
         (False, lambda: newton.solvers.SolverKamino(model)),
-        (True, lambda: newton.solvers.SolverKamino(model, config=kamino_native)),
     ):
         solver = make_solver()
         with test.subTest(solver=type(solver).__name__, native=native):
@@ -849,7 +818,6 @@ devices = get_test_devices()
 for _name, _func in (
     ("test_external_and_private_admm_pipelines", test_external_and_private_admm_pipelines),
     ("test_alternating_contacts_production_and_consumption", test_alternating_contacts_production_and_consumption),
-    ("test_oversized_observables_fill_legacy_force", test_oversized_observables_fill_legacy_force),
     ("test_owned_and_external_pipelines", test_owned_and_external_pipelines),
     ("test_native_solvers_follow_step_contacts", test_native_solvers_follow_step_contacts),
 ):

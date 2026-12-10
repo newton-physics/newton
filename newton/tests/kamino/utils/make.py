@@ -12,14 +12,13 @@ from collections.abc import Callable
 import numpy as np
 import warp as wp
 
-from newton import ModelBuilder
-from newton._src.solvers.kamino._src.core.bodies import update_body_inertias
+from newton import CollisionPipeline, ModelBuilder
+from newton._src.solvers.kamino._src.core.bodies import convert_body_com_to_origin, update_body_inertias
 from newton._src.solvers.kamino._src.core.data import DataKamino
 from newton._src.solvers.kamino._src.core.math import quat_exp
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.core.state import StateKamino
-from newton._src.solvers.kamino._src.geometry.contacts import ContactsKamino
-from newton._src.solvers.kamino._src.geometry.detector import CollisionDetector
+from newton._src.solvers.kamino._src.geometry.contacts import ContactsKamino, convert_contacts_newton_to_kamino
 from newton._src.solvers.kamino._src.kinematics.constraints import (
     make_unilateral_constraints_info,
     update_constraints_info,
@@ -31,6 +30,7 @@ from newton._src.solvers.kamino._src.kinematics.jacobians import (
 )
 from newton._src.solvers.kamino._src.kinematics.joints import compute_joints_data
 from newton._src.solvers.kamino._src.kinematics.limits import LimitsKamino
+from newton._src.solvers.kamino._src.linalg.core import DenseSquareMultiLinearInfo
 from newton.tests.utils.basics import build_boxes_fourbar, make_basics_heterogeneous_builder
 
 from .print import (
@@ -45,9 +45,12 @@ logger = logging.getLogger(__name__)
 ###
 
 __all__ = [
+    "NewtonContactDetector",
     "make_containers",
+    "make_dense_matrix_storage",
     "make_generalized_mass_matrices",
     "make_inverse_generalized_mass_matrices",
+    "make_row_storage",
     "make_test_problem",
     "make_test_problem_fourbar",
     "update_containers",
@@ -59,6 +62,25 @@ __all__ = [
 ###
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+
+
+def make_dense_matrix_storage(
+    info: DenseSquareMultiLinearInfo, matrices: list[np.ndarray], fill_value: float = 0.0
+) -> np.ndarray:
+    """Pack each active matrix into its padded storage row."""
+    storage = np.full(info.matrix_shape, fill_value, dtype=np.float32)
+    for block, matrix in enumerate(matrices):
+        storage[block, : matrix.size] = matrix.ravel()
+    return storage
+
+
+def make_row_storage(flat: np.ndarray, offsets: list[int] | np.ndarray, sizes: list[int] | np.ndarray) -> np.ndarray:
+    """Copy flat per-block matrix data into one zero-padded row per block."""
+    sizes = np.asarray(sizes, dtype=np.int64)
+    rows = np.zeros((sizes.size, max(1, int(sizes.max(initial=0)))), dtype=np.asarray(flat).dtype)
+    for block, (offset, size) in enumerate(zip(offsets, sizes, strict=True)):
+        rows[block, :size] = flat[offset : offset + size]
+    return rows
 
 
 ###
@@ -121,12 +143,51 @@ def make_inverse_generalized_mass_matrices(model: ModelKamino, data: DataKamino)
 ###
 
 
+class NewtonContactDetector:
+    """Detects Kamino contacts with a Newton :class:`CollisionPipeline` at the body poses of a :class:`DataKamino`.
+
+    Args:
+        model: The Kamino model, converted from a Newton model.
+        max_world_contacts: Per-world contact capacity. If ``0``, it is estimated from the geometry.
+            If the model admits no contacts, :attr:`contacts` is ``None``.
+    """
+
+    def __init__(self, model: ModelKamino, max_world_contacts: int = 0):
+        self.model = model
+        self._state = model._model.state()
+
+        # Allocate the Kamino contacts
+        if max_world_contacts > 0:
+            world_max_contacts = [max_world_contacts] * model.size.num_worlds
+        else:
+            world_max_contacts = list(model.geoms.world_minimum_contacts)
+        self.contacts = None
+        self.pipeline = None
+        if sum(world_max_contacts) == 0:
+            return
+        self.contacts = ContactsKamino(capacity=world_max_contacts, device=model.device)
+
+        # Allocate the Newton pipeline to match the Kamino capacity
+        self.pipeline = CollisionPipeline(model._model, rigid_contact_max=sum(world_max_contacts))
+        self.contacts_newton = self.pipeline.contacts()
+
+    def collide(self, data: DataKamino, contacts: ContactsKamino | None = None):
+        if self.pipeline is None:
+            return
+        contacts = self.contacts if contacts is None else contacts
+        convert_body_com_to_origin(
+            body_com=self.model.bodies.i_r_com_i, body_q_com=data.bodies.q_i, body_q=self._state.body_q
+        )
+        self.pipeline.collide(self._state, self.contacts_newton)
+        convert_contacts_newton_to_kamino(self.model._model, self._state, self.contacts_newton, contacts)
+
+
 def make_containers(
     model: ModelKamino,
     max_world_contacts: int = 0,
     sparse: bool = True,
     dt: float = 0.001,
-) -> tuple[ModelKamino, DataKamino, StateKamino, LimitsKamino, CollisionDetector, SystemJacobiansType]:
+) -> tuple[ModelKamino, DataKamino, StateKamino, LimitsKamino, NewtonContactDetector, SystemJacobiansType]:
     # Configure model time-steps
     model.time.dt.fill_(wp.float32(dt))
     model.time.inv_dt.fill_(wp.float32(1.0 / dt))
@@ -139,8 +200,7 @@ def make_containers(
     limits = LimitsKamino(model=model)
 
     # Create the collision detector
-    config = CollisionDetector.Config(max_contacts_per_world=max_world_contacts, pipeline="unified")
-    detector = CollisionDetector(model=model, config=config)
+    detector = NewtonContactDetector(model=model, max_world_contacts=max_world_contacts)
 
     # Construct the unilateral constraints members in the model info
     make_unilateral_constraints_info(model, data, limits, detector.contacts)
@@ -160,7 +220,7 @@ def update_containers(
     data: DataKamino,
     state: StateKamino,
     limits: LimitsKamino | None = None,
-    detector: CollisionDetector | None = None,
+    detector: NewtonContactDetector | None = None,
     jacobians: SystemJacobiansType | None = None,
 ):
     # Update body inertias according to the current state of the bodies
@@ -188,7 +248,7 @@ def update_containers(
     # Build the dense system Jacobians
     if jacobians is not None:
         ldata = limits.data if limits is not None else None
-        cdata = detector.contacts.data if detector is not None else None
+        cdata = detector.contacts.data if detector is not None and detector.contacts is not None else None
         jacobians.build(model=model, data=data, limits=ldata, contacts=cdata)
         wp.synchronize()
 
@@ -217,8 +277,7 @@ def make_test_problem(
     # Create the collision detector
     contacts = None
     if with_contacts:
-        config = CollisionDetector.Config(max_contacts_per_world=max_world_contacts, pipeline="unified")
-        detector = CollisionDetector(model=model, config=config)
+        detector = NewtonContactDetector(model=model, max_world_contacts=max_world_contacts)
         contacts = detector.contacts
 
     # Create the constraints info

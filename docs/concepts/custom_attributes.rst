@@ -229,7 +229,7 @@ Before loading assets, register solver-specific attributes:
 
    model_mujoco = builder_mujoco.finalize()
    assert hasattr(model_mujoco, "mujoco")
-   assert hasattr(model_mujoco.mujoco, "condim")
+   assert hasattr(model_mujoco.mujoco, "geom_priority")
 
 MuJoCo boolean custom attributes use a ``parse_bool`` transformer (registered by :meth:`~newton.solvers.SolverMuJoCo.register_custom_attributes`) that handles strings (``"true"``/``"false"``), integers, and native booleans.
 
@@ -473,8 +473,9 @@ For more information about USD integration and the schema resolver system, see :
 Values per deformable object
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-USD imports record curves, surfaces, and volumes, but do not yet read custom
-values at ``CURVE``, ``SURFACE``, or ``VOLUME`` frequency. Unassigned rows keep
+USD imports record curves, surfaces, volumes, and point sets, but do not yet
+read custom values at ``CURVE``, ``SURFACE``, ``VOLUME``, or ``POINT_SET``
+frequency. Unassigned rows keep
 the registered attribute's default. This limitation does not affect ordinary
 deformable material parsing or the supported per-particle, per-tetrahedron,
 and per-triangle custom arrays on a ``TetMesh``.
@@ -996,9 +997,10 @@ or articulation IDs, default references for existing rows follow the same remap
 as explicit values. References to removed objects become ``-1``. These operations
 do not change the declared default for rows added later.
 
-Use ``Model.AttributeFrequency.CURVE``, ``SURFACE``, or ``VOLUME`` to reference
-built-in deformable objects. The strings ``"curve"``, ``"surface"``, and
-``"volume"`` refer to custom frequencies, regardless of registration order.
+Use ``Model.AttributeFrequency.CURVE``, ``SURFACE``, ``VOLUME``, or
+``POINT_SET`` to reference built-in deformable objects. The strings
+``"curve"``, ``"surface"``, ``"volume"``, and ``"point_set"`` refer to custom
+frequencies, regardless of registration order.
 Existing built-in strings such as ``"body"`` and ``"world"`` remain supported.
 Registering an attribute does not rewrite its ``references`` field. Finalized
 model metadata uses enum values for built-in references and strings for custom
@@ -1059,7 +1061,7 @@ Use :meth:`~newton.Model.get_custom_frequency_count` to get the count for a cust
    pair_count = model.custom_frequency_counts.get("mujoco:pair", 0)
 
 .. note::
-   When querying, use the full frequency key with namespace prefix (e.g., ``"mujoco:pair"``). This matches how attribute keys work: ``model.get_attribute_frequency("mujoco:condim")`` for a namespaced attribute.
+   When querying, use the full frequency key with namespace prefix (e.g., ``"mujoco:pair"``). This matches how attribute keys work: ``model.get_attribute_frequency("mujoco:geom_priority")`` for a namespaced attribute.
 
 ArticulationView Limitations
 ----------------------------

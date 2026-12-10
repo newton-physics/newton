@@ -22,12 +22,14 @@ import warp as wp
 
 import newton
 import newton.examples
+from newton.examples.kamino.utils.ldl import add_ldl_arguments, configure_ldl
 from newton.tests import get_kamino_basics_asset
 from newton.tests.utils import basics
 
 
 class Example:
     def __init__(self, viewer: newton.viewer.ViewerBase, args=None):
+        """Build the Kamino heterogeneous-world simulation with the requested solver options."""
         # Set simulation run-time configurations
         self.fps = 50
         self.sim_dt = 0.0025
@@ -78,18 +80,12 @@ class Example:
         # Create the model from the builder
         self.model = builder.finalize(skip_validation_joints=True)
 
-        # Create and configure settings for SolverKamino and the collision detector
+        # Create and configure settings for SolverKamino
         solver_config = newton.solvers.SolverKamino.Config.from_model(self.model)
-        solver_config.use_collision_detector = True
         solver_config.use_fk_solver = True
-        # The USD assets use box platforms, which the primitive pipeline supports. The manually built
-        # models use ground planes, which only the unified pipeline supports.
-        solver_config.collision_detector.pipeline = "primitive" if self.from_usd else "unified"
-        solver_config.collision_detector.max_contacts = 32 * self.model.world_count
         solver_config.dynamics.preconditioning = True
         solver_config.padmm.primal_tolerance = 1e-4
         solver_config.padmm.dual_tolerance = 1e-4
-        solver_config.padmm.compl_tolerance = 1e-4
         solver_config.padmm.max_iterations = 200
         solver_config.padmm.rho_0 = 0.1
         solver_config.padmm.use_acceleration = True
@@ -97,6 +93,7 @@ class Example:
         solver_config.padmm.contact_warmstart_method = "geom_pair_net_force"
 
         # Create the Kamino solver for the given model
+        configure_ldl(solver_config, args)
         self.solver = newton.solvers.SolverKamino(model=self.model, config=solver_config)
 
         # Create state, control, and contacts data containers
@@ -140,6 +137,7 @@ class Example:
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
+            self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(
                 self.state_0,
                 self.state_1,
@@ -168,6 +166,8 @@ class Example:
         self.viewer.end_frame()
 
     def test_final(self):
+        """Check finite states and the example's motion and constraint criteria."""
+        assert np.isfinite(self.state_0.body_qd.numpy()).all(), "Body velocities must remain finite"
         body_q = self.state_0.body_q.numpy()
         assert np.isfinite(body_q).all(), "Non-finite body poses"
         # Every platform's top face lies at z = 0. Bodies resting on or jointed above it must stay on
@@ -197,7 +197,9 @@ class Example:
 
     @staticmethod
     def create_parser():
+        """Create simulation arguments, including optional Kamino LDL backend and ordering selection."""
         parser = newton.examples.create_parser()
+        add_ldl_arguments(parser)
         parser.add_argument(
             "--from-usd",
             action=argparse.BooleanOptionalAction,

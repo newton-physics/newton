@@ -60,8 +60,6 @@ Typical usage example:
     delassus.solve(b=rhs, x=solution)
 """
 
-from __future__ import annotations
-
 import copy
 import functools
 from typing import Any
@@ -70,16 +68,23 @@ import numpy as np
 import warp as wp
 
 from ..core.data import DataKamino
+from ..core.joints import JOINT_MIN_RELATIVE_INERTIA
 from ..core.model import ModelKamino
 from ..core.size import SizeKamino
-from ..core.types import FloatType, to_warp_int32_array, vec6f
-from ..dynamics.joint_decoupling import DecoupledJointDof, DynamicJointDecoupling, compute_body_share
+from ..core.types import FloatType, vec6f
+from ..dynamics.joint_decoupling import (
+    DecoupledJointDof,
+    DynamicJointDecoupling,
+    compute_body_share,
+    compute_coupling_coef,
+)
 from ..geometry.contacts import ContactsKamino
 from ..kinematics.constraints import get_max_constraints_per_world
 from ..kinematics.jacobians import ColMajorSparseConstraintJacobians, DenseSystemJacobians, SparseSystemJacobians
 from ..kinematics.limits import LimitsKamino
-from ..linalg import DenseLinearOperatorData, DenseSquareMultiLinearInfo, LinearSolverType, prefix_offsets
-from ..linalg.blas import _make_masked_zero_kernel_1d
+from ..linalg import DenseLinearOperatorData, DenseSquareMultiLinearInfo, LinearSolverType
+from ..linalg.blas import _make_masked_zero_kernel_1d, zero_dense_blocks
+from ..linalg.core import dense_matrix_layout, validate_dense_matrix_shape
 from ..linalg.linear import IterativeSolver
 from ..linalg.sparse_matrix import BlockDType, BlockSparseMatrices
 from ..linalg.sparse_operator import BlockSparseLinearOperators
@@ -159,15 +164,15 @@ def _build_delassus_elementwise_dense(
     model_info_bodies_offset: wp.array[wp.int32],
     model_bodies_inv_m_i: wp.array[wp.float32],
     data_bodies_inv_I_i: wp.array[wp.mat33f],
-    jacobians_cts_offset: wp.array[wp.int32],
-    jacobians_cts_data: wp.array[wp.float32],
+    jacobians_cts_data_storage: wp.array2d[wp.float32],
     delassus_dim: wp.array[wp.int32],
-    delassus_mio: wp.array[wp.int32],
     # Outputs:
-    delassus_D: wp.array[wp.float32],
+    delassus_D_storage: wp.array2d[wp.float32],
 ):
     # Retrieve the thread index as the world index and upper-triangle element index
     wid, tid = wp.tid()
+    delassus_D = delassus_D_storage[wid]
+    jacobians_cts_data = jacobians_cts_data_storage[wid]
 
     # Retrieve the world dimensions
     bio = model_info_bodies_offset[wid]
@@ -185,10 +190,6 @@ def _build_delassus_elementwise_dense(
     i, j = upper_triangular_indices_from_index(tid, ncts)
     if i < 0 or i >= ncts or j < i or j >= ncts:
         return
-
-    # Retrieve the world's matrix offsets
-    dmio = delassus_mio[wid]
-    cjmio = jacobians_cts_offset[wid]
 
     # Compute the number of body DoFs of the world
     nbd = 6 * nb
@@ -209,8 +210,8 @@ def _build_delassus_elementwise_dense(
         # NOTE: Equivalent to the column index in the matrix-form of the Jacobian matrix
         dio_k = 6 * k
         # Jacobian index offsets
-        jio_ik = cjmio + nbd * i + dio_k
-        jio_jk = cjmio + nbd * j + dio_k
+        jio_ik = nbd * i + dio_k
+        jio_jk = nbd * j + dio_k
 
         # Load the Jacobian blocks of body k
         for d in range(3):
@@ -228,9 +229,9 @@ def _build_delassus_elementwise_dense(
         D_ij += inv_m_k * wp.dot(Jv_i, Jv_j) + wp.dot(Jw_i, inv_I_k @ Jw_j)
 
     # Write upper triangle and mirror to lower
-    delassus_D[dmio + ncts * i + j] = D_ij
+    delassus_D[ncts * i + j] = D_ij
     if i != j:
-        delassus_D[dmio + ncts * j + i] = D_ij
+        delassus_D[ncts * j + i] = D_ij
 
 
 @wp.kernel
@@ -244,12 +245,12 @@ def _build_delassus_elementwise_sparse(
     jacobian_cts_nzb_coords: wp.array2d[wp.int32],
     jacobian_cts_nzb_values: wp.array[vec6f],
     delassus_dim: wp.array[wp.int32],
-    delassus_mio: wp.array[wp.int32],
     # Outputs:
-    delassus_D: wp.array[wp.float32],
+    delassus_D_storage: wp.array2d[wp.float32],
 ):
     # Retrieve the thread index as the world index and Jacobian block index pair
     wid, tid = wp.tid()
+    delassus_D = delassus_D_storage[wid]
 
     # Retrieve the problem dimensions
     ncts = delassus_dim[wid]
@@ -293,9 +294,6 @@ def _build_delassus_elementwise_sparse(
     block_i = jacobian_cts_nzb_values[global_block_id_i]
     block_j = jacobian_cts_nzb_values[global_block_id_j]
 
-    # Retrieve the world's matrix offsets
-    dmio = delassus_mio[wid]
-
     # Load the Jacobian blocks components for body
     Jv_i = wp.vec3f(block_i[0], block_i[1], block_i[2])
     Jv_j = wp.vec3f(block_j[0], block_j[1], block_j[2])
@@ -309,9 +307,9 @@ def _build_delassus_elementwise_sparse(
     D_ij = inv_m_k * wp.dot(Jv_i, Jv_j) + wp.dot(Jw_i, inv_I_k @ Jw_j)
 
     # Write upper triangle and mirror to lower
-    wp.atomic_add(delassus_D, dmio + ncts * ct_i + ct_j, D_ij)
+    wp.atomic_add(delassus_D, ncts * ct_i + ct_j, D_ij)
     if ct_i != ct_j:
-        wp.atomic_add(delassus_D, dmio + ncts * ct_j + ct_i, D_ij)
+        wp.atomic_add(delassus_D, ncts * ct_j + ct_i, D_ij)
 
 
 @wp.kernel
@@ -321,12 +319,12 @@ def _add_joint_armature_diagonal_regularization_dense(
     model_info_joint_dynamic_cts_offset: wp.array[wp.int32],
     model_joint_inv_m_j: wp.array[wp.float32],
     delassus_dim: wp.array[wp.int32],
-    delassus_mio: wp.array[wp.int32],
     # Outputs:
-    delassus_D: wp.array[wp.float32],
+    delassus_D_storage: wp.array2d[wp.float32],
 ):
     # Retrieve the thread index as the world index and Delassus element index
     wid, tid = wp.tid()
+    delassus_D = delassus_D_storage[wid]
 
     # Retrieve the world dimensions
     num_joint_dyn_cts = model_info_num_joint_dynamic_cts[wid]
@@ -335,9 +333,7 @@ def _add_joint_armature_diagonal_regularization_dense(
     if num_joint_dyn_cts == 0 or tid >= num_joint_dyn_cts:
         return
 
-    # Retrieve the world's Delassus matrix dimension and offset
     ncts = delassus_dim[wid]
-    dmio = delassus_mio[wid]
 
     # Retrieve the dynamic constraint index offset of the world
     world_joint_dynamic_cts_offset = model_info_joint_dynamic_cts_offset[wid]
@@ -346,7 +342,7 @@ def _add_joint_armature_diagonal_regularization_dense(
     inv_m_j = model_joint_inv_m_j[world_joint_dynamic_cts_offset + tid]
 
     # Add the armature regularization to the diagonal element of the Delassus matrix
-    delassus_D[dmio + ncts * tid + tid] += inv_m_j
+    delassus_D[ncts * tid + tid] += inv_m_j
 
 
 @wp.kernel
@@ -358,22 +354,212 @@ def _add_joint_effort_diagonal_regularization_dense(
     model_info_num_friction_cts: wp.array[wp.int32],
     model_joint_inv_m_a: wp.array[wp.float32],
     delassus_dim: wp.array[wp.int32],
-    delassus_mio: wp.array[wp.int32],
     # Outputs:
-    delassus_D: wp.array[wp.float32],
+    delassus_D_storage: wp.array2d[wp.float32],
 ):
     wid, tid = wp.tid()
+    delassus_D = delassus_D_storage[wid]
 
     num_effort_cts = model_info_num_effort_cts[wid]
     if num_effort_cts == 0 or tid >= num_effort_cts:
         return
 
     ncts = delassus_dim[wid]
-    dmio = delassus_mio[wid]
     world_effort_cts_offset = model_info_joint_effort_cts_offset[wid]
     row = model_info_bounded_cts_group_offset[wid] + model_info_num_friction_cts[wid] + tid
     inv_m_a = model_joint_inv_m_a[world_effort_cts_offset + tid]
-    delassus_D[dmio + ncts * row + row] += inv_m_a
+    delassus_D[ncts * row + row] += inv_m_a
+
+
+@wp.func
+def _bound_joint_row_compliance(
+    ct: wp.int32,
+    d: wp.float32,
+    velocity: wp.float32,
+    # Inputs:
+    m: wp.array[wp.float32],
+    h: wp.array[wp.float32],
+    # Outputs:
+    inv_m: wp.array[wp.float32],
+    dq_b: wp.array[wp.float32],
+):
+    """
+    Bound the compliance ``r = 1 / m`` of the joint dynamic or effort row ``ct`` by
+    ``d / JOINT_MIN_RELATIVE_INERTIA``, where ``d`` is the body-space Delassus diagonal of the row
+    and ``velocity`` its pre-step constraint velocity ``J @ u^-``.
+    """
+    r = 1.0 / m[ct]
+    h_ct = h[ct]
+
+    # Bound the compliance, giving the extra inertia the momentum of the pre-step velocity
+    # so that it does not damp the joint
+    r_max = d / JOINT_MIN_RELATIVE_INERTIA
+    if d > 0.0 and r > r_max:
+        h_ct += (1.0 / r_max - m[ct]) * velocity
+        r = r_max
+
+    inv_m[ct] = r
+    dq_b[ct] = r * h_ct
+
+
+@wp.func
+def _dense_jacobian_row_velocity(
+    J_cts: wp.array[wp.float32],
+    row: wp.int32,
+    num_body_dofs: wp.int32,
+    bid_B: wp.int32,
+    bid_F: wp.int32,
+    bodies_offset: wp.int32,
+    data_bodies_u_i: wp.array[wp.spatial_vectorf],
+) -> wp.float32:
+    """Return the velocity ``J @ u`` of a joint row of a dense constraint Jacobian."""
+    velocity = wp.float32(0.0)
+    row_start = row * num_body_dofs
+    u_F = data_bodies_u_i[bid_F]
+    col_F = row_start + 6 * (bid_F - bodies_offset)
+    for d in range(6):
+        velocity += J_cts[col_F + d] * u_F[d]
+    if bid_B >= 0:
+        u_B = data_bodies_u_i[bid_B]
+        col_B = row_start + 6 * (bid_B - bodies_offset)
+        for d in range(6):
+            velocity += J_cts[col_B + d] * u_B[d]
+    return velocity
+
+
+@wp.kernel
+def _bound_joint_compliance_dense(
+    # Inputs:
+    model_info_bodies_offset: wp.array[wp.int32],
+    model_joints_wid: wp.array[wp.int32],
+    model_joints_bid_B: wp.array[wp.int32],
+    model_joints_bid_F: wp.array[wp.int32],
+    model_joints_dynamic_cts_offset: wp.array[wp.int32],
+    model_joints_dynamic_cts_offset_total_cts: wp.array[wp.int32],
+    model_joints_effort_cts_offset: wp.array[wp.int32],
+    model_joints_effort_cts_offset_total_cts: wp.array[wp.int32],
+    data_bodies_u_i: wp.array[wp.spatial_vectorf],
+    data_joints_m_j: wp.array[wp.float32],
+    data_joints_h_j: wp.array[wp.float32],
+    data_joints_m_a: wp.array[wp.float32],
+    data_joints_h_a: wp.array[wp.float32],
+    jacobians_J_cts_data_storage: wp.array2d[wp.float32],  # `None` for sparse Jacobians
+    jacobian_velocity: wp.array[wp.float32],  # `None` for dense Jacobians
+    delassus_dim: wp.array[wp.int32],
+    delassus_vio: wp.array[wp.int32],
+    delassus_D_storage: wp.array2d[wp.float32],
+    # Outputs:
+    data_joints_inv_m_j: wp.array[wp.float32],
+    data_joints_dq_b_j: wp.array[wp.float32],
+    data_joints_inv_m_a: wp.array[wp.float32],
+    data_joints_dq_b_a: wp.array[wp.float32],
+):
+    """
+    Bound the compliance of the dynamic and effort rows of each joint by the diagonal of the dense Delassus matrix.
+
+    The pre-step row velocities are read from ``jacobian_velocity`` if given, and otherwise computed
+    from the dense Jacobian.
+    """
+    jid = wp.tid()
+    wid = model_joints_wid[jid]
+    bid_B = model_joints_bid_B[jid]
+    bid_F = model_joints_bid_F[jid]
+    bio = model_info_bodies_offset[wid]
+    nbd = 6 * (model_info_bodies_offset[wid + 1] - bio)
+    vio = delassus_vio[wid]
+    stride = delassus_dim[wid] + 1
+    delassus_D = delassus_D_storage[wid]
+
+    dyn_start = model_joints_dynamic_cts_offset[jid]
+    dyn_row = model_joints_dynamic_cts_offset_total_cts[jid] - vio
+    for k in range(model_joints_dynamic_cts_offset[jid + 1] - dyn_start):
+        row = dyn_row + k
+        velocity = wp.float32(0.0)
+        if jacobian_velocity:
+            velocity = jacobian_velocity[vio + row]
+        else:
+            velocity = _dense_jacobian_row_velocity(
+                jacobians_J_cts_data_storage[wid], row, nbd, bid_B, bid_F, bio, data_bodies_u_i
+            )
+        _bound_joint_row_compliance(
+            dyn_start + k,
+            delassus_D[stride * row],
+            velocity,
+            data_joints_m_j,
+            data_joints_h_j,
+            data_joints_inv_m_j,
+            data_joints_dq_b_j,
+        )
+
+    effort_start = model_joints_effort_cts_offset[jid]
+    effort_row = model_joints_effort_cts_offset_total_cts[jid] - vio
+    for k in range(model_joints_effort_cts_offset[jid + 1] - effort_start):
+        row = effort_row + k
+        velocity = wp.float32(0.0)
+        if jacobian_velocity:
+            velocity = jacobian_velocity[vio + row]
+        else:
+            velocity = _dense_jacobian_row_velocity(
+                jacobians_J_cts_data_storage[wid], row, nbd, bid_B, bid_F, bio, data_bodies_u_i
+            )
+        _bound_joint_row_compliance(
+            effort_start + k,
+            delassus_D[stride * row],
+            velocity,
+            data_joints_m_a,
+            data_joints_h_a,
+            data_joints_inv_m_a,
+            data_joints_dq_b_a,
+        )
+
+
+@wp.kernel
+def _bound_joint_compliance_sparse(
+    # Inputs:
+    model_joints_dynamic_cts_offset: wp.array[wp.int32],
+    model_joints_dynamic_cts_offset_total_cts: wp.array[wp.int32],
+    model_joints_effort_cts_offset: wp.array[wp.int32],
+    model_joints_effort_cts_offset_total_cts: wp.array[wp.int32],
+    data_joints_m_j: wp.array[wp.float32],
+    data_joints_h_j: wp.array[wp.float32],
+    data_joints_m_a: wp.array[wp.float32],
+    data_joints_h_a: wp.array[wp.float32],
+    jacobian_diag: wp.array[wp.float32],
+    jacobian_velocity: wp.array[wp.float32],
+    # Outputs:
+    data_joints_inv_m_j: wp.array[wp.float32],
+    data_joints_dq_b_j: wp.array[wp.float32],
+    data_joints_inv_m_a: wp.array[wp.float32],
+    data_joints_dq_b_a: wp.array[wp.float32],
+):
+    """Bound the compliance of the dynamic and effort rows of each joint by the body-space Delassus diagonal."""
+    jid = wp.tid()
+
+    dyn_start = model_joints_dynamic_cts_offset[jid]
+    dyn_row = model_joints_dynamic_cts_offset_total_cts[jid]
+    for k in range(model_joints_dynamic_cts_offset[jid + 1] - dyn_start):
+        _bound_joint_row_compliance(
+            dyn_start + k,
+            jacobian_diag[dyn_row + k],
+            jacobian_velocity[dyn_row + k],
+            data_joints_m_j,
+            data_joints_h_j,
+            data_joints_inv_m_j,
+            data_joints_dq_b_j,
+        )
+
+    effort_start = model_joints_effort_cts_offset[jid]
+    effort_row = model_joints_effort_cts_offset_total_cts[jid]
+    for k in range(model_joints_effort_cts_offset[jid + 1] - effort_start):
+        _bound_joint_row_compliance(
+            effort_start + k,
+            jacobian_diag[effort_row + k],
+            jacobian_velocity[effort_row + k],
+            data_joints_m_a,
+            data_joints_h_a,
+            data_joints_inv_m_a,
+            data_joints_dq_b_a,
+        )
 
 
 @wp.kernel
@@ -381,25 +567,23 @@ def _regularize_delassus_diagonal_dense(
     # Inputs:
     delassus_dim: wp.array[wp.int32],
     delassus_vio: wp.array[wp.int32],
-    delassus_mio: wp.array[wp.int32],
     eta: wp.array[wp.float32],
     # Outputs:
-    delassus_D: wp.array[wp.float32],
+    delassus_D_storage: wp.array2d[wp.float32],
 ):
     # Retrieve the thread index
     wid, tid = wp.tid()
+    delassus_D = delassus_D_storage[wid]
 
-    # Retrieve the problem dimensions and matrix block index offset
     dim = delassus_dim[wid]
     vio = delassus_vio[wid]
-    mio = delassus_mio[wid]
 
     # Skip if row index exceed the problem size
     if tid >= dim:
         return
 
     # Regularize the diagonal element
-    delassus_D[mio + dim * tid + tid] += eta[vio + tid]
+    delassus_D[dim * tid + tid] += eta[vio + tid]
 
 
 @wp.kernel
@@ -507,8 +691,7 @@ def _make_merge_preconditioner_kernel(block_type: BlockDType):
 
         global_block_idx = nzb_start[mat_id] + block_idx
         block_coord = nzb_coords[global_block_idx]
-        # Referenced in the body so Warp can resolve the deferred annotation.
-        block = block_warp_type(nzb_values[global_block_idx])
+        block = nzb_values[global_block_idx]
 
         if wp.static(n_block_rows == 1):
             vec_coord = block_coord[0] + row_start[mat_id]
@@ -710,6 +893,31 @@ def _compute_block_sparse_delassus_diagonal(
 
 
 @wp.kernel
+def _compute_block_sparse_constraint_velocity(
+    # Inputs:
+    model_info_bodies_offset: wp.array[wp.int32],
+    data_bodies_u_i: wp.array[wp.spatial_vectorf],
+    bsm_nzb_start: wp.array[wp.int32],
+    bsm_num_nzb: wp.array[wp.int32],
+    bsm_nzb_coords: wp.array2d[wp.int32],
+    bsm_nzb_values: wp.array[vec6f],
+    vec_start: wp.array[wp.int32],
+    # Outputs:
+    velocity: wp.array[wp.float32],
+):
+    """Accumulates the constraint velocities ``J @ u`` of the body twists, one non-zero Jacobian block per thread."""
+    world_id, block_idx_local = wp.tid()
+    if block_idx_local >= bsm_num_nzb[world_id]:
+        return
+    block_idx = bsm_nzb_start[world_id] + block_idx_local
+    row = bsm_nzb_coords[block_idx, 0]
+    body_idx_global = model_info_bodies_offset[world_id] + bsm_nzb_coords[block_idx, 1] // 6
+    wp.atomic_add(
+        velocity, vec_start[world_id] + row, wp.dot(bsm_nzb_values[block_idx], data_bodies_u_i[body_idx_global])
+    )
+
+
+@wp.kernel
 def _add_matrix_diag_product(
     model_data_num_total_cts: wp.array[wp.int32],
     row_start: wp.array[wp.int32],
@@ -850,12 +1058,16 @@ def _compute_body_share_sparse(
     jacobian_diag: wp.array[wp.float32],
     # Outputs:
     body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
 ):
-    """Compute the body share of each decoupled DoF from the body-space Delassus diagonal."""
+    """Compute the body share and coupling coefficient of each decoupled DoF from the body-space Delassus diagonal."""
     tid = wp.tid()
     dof = dofs[tid]
     row = wp.where(dof.friction_row >= 0, dof.friction_row, dof.effort_row)
-    body_share[tid] = compute_body_share(jacobian_diag[row], inv_m_j[dof.dynamic_cts])
+    d = jacobian_diag[row]
+    r = inv_m_j[dof.dynamic_cts]
+    body_share[tid] = compute_body_share(d, r)
+    coupling_coef[tid] = compute_coupling_coef(d, r)
 
 
 @wp.kernel
@@ -897,7 +1109,7 @@ def _add_decoupled_regularization_row(
 def _add_decoupled_regularization(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
-    body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     inv_m_j: wp.array[wp.float32],
     preconditioner: wp.array[wp.float32],
     # Outputs:
@@ -906,7 +1118,7 @@ def _add_decoupled_regularization(
     """Add the joint-space compliance ``c^2 r`` of the friction and effort rows of each decoupled DoF."""
     tid = wp.tid()
     dof = dofs[tid]
-    c = body_share[tid] - 1.0
+    c = coupling_coef[tid]
     compliance = c * c * inv_m_j[dof.dynamic_cts]
     _add_decoupled_regularization_row(dof.friction_row, compliance, preconditioner, combined_regularization)
     _add_decoupled_regularization_row(dof.effort_row, compliance, preconditioner, combined_regularization)
@@ -917,6 +1129,7 @@ def _set_decoupled_diagonal(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
     body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     inv_m_j: wp.array[wp.float32],
     # Outputs:
     diag: wp.array[wp.float32],
@@ -925,7 +1138,7 @@ def _set_decoupled_diagonal(
     tid = wp.tid()
     dof = dofs[tid]
     s = body_share[tid]
-    c = s - 1.0
+    c = coupling_coef[tid]
     compliance = c * c * inv_m_j[dof.dynamic_cts]
     if dof.friction_row >= 0:
         diag[dof.friction_row] = s * s * diag[dof.friction_row] + compliance
@@ -946,6 +1159,7 @@ def _set_decoupled_coupled_rows(
     # Inputs:
     dofs: wp.array[DecoupledJointDof],
     body_share: wp.array[wp.float32],
+    coupling_coef: wp.array[wp.float32],
     inv_m_j: wp.array[wp.float32],
     vio: wp.array[wp.int32],
     preconditioner: wp.array[wp.float32],
@@ -969,7 +1183,7 @@ def _set_decoupled_coupled_rows(
     dof = dofs[tid]
     offset = vio[dof.wid]
     s = body_share[tid]
-    c = s - 1.0
+    c = coupling_coef[tid]
     coupling = c * inv_m_j[dof.dynamic_cts]
     inv_s = wp.where(s > 0.0, 1.0 / s, 0.0)
     row_q = dof.dynamic_row
@@ -1042,6 +1256,9 @@ class DelassusOperator:
         self._world_maxsize: list[int] = []
         self._max_of_max_total_D_size: int = 0
 
+        # Pre-step constraint velocities ``J @ u^-``, used to bound the joint compliance with sparse Jacobians
+        self._jacobian_velocity: wp.array[wp.float32] | None = None
+
         # Declare the device cache
         self._device: wp.DeviceLike = None
 
@@ -1069,7 +1286,7 @@ class DelassusOperator:
     def num_worlds(self) -> int:
         """
         Returns the number of worlds represented by the Delassus operator.
-        This is equal to the number of matrix blocks contained in the flat array.
+        This is equal to the number of matrix rows in the allocation.
         """
         return self._num_worlds
 
@@ -1084,15 +1301,14 @@ class DelassusOperator:
     @property
     def num_maxsize(self) -> int:
         """
-        Returns the maximum size of the Delassus matrix across all worlds.
-        This is the sum over the sizes of all matrix blocks.
+        Returns the reserved matrix elements before per-world row padding.
         """
         return self._model_maxsize
 
     @property
     def operator(self) -> DenseLinearOperatorData[wp.float32, wp.int32]:
         """
-        Returns a reference to the flat Delassus matrix array.
+        Returns the Delassus operator and its per-world matrix storage.
         """
         return self._operator
 
@@ -1107,14 +1323,14 @@ class DelassusOperator:
     @property
     def info(self) -> DenseSquareMultiLinearInfo[wp.float32, wp.int32]:
         """
-        Returns a reference to the flat Delassus matrix array.
+        Returns the dimensions and offsets of the Delassus matrix blocks.
         """
         return self._operator.info
 
     @property
-    def D(self) -> wp.array[wp.float32]:
+    def D(self) -> wp.array2d[wp.float32]:
         """
-        Returns a reference to the flat Delassus matrix array.
+        Returns the Delassus matrix blocks in per-world rows.
         """
         return self._operator.mat
 
@@ -1179,13 +1395,8 @@ class DelassusOperator:
         self._model_maxsize = sum(self._world_maxsize)
         self._max_of_max_total_D_size = max(self._world_maxsize) if self._world_maxsize else 0
 
-        if self._model_maxsize > np.iinfo(np.int32).max:
-            raise OverflowError(
-                f"Kamino dense Delassus buffer requires {self._model_maxsize} elements across "
-                f"{self._num_worlds} worlds, exceeding the int32 indexing limit of {np.iinfo(np.int32).max}. "
-                "Reduce the number of worlds or max_contacts_per_world, or use sparse_dynamics=True "
-                "and sparse_jacobian=True with an iterative linear solver."
-            )
+        matrix_shape = dense_matrix_layout(self._world_maxsize)
+        validate_dense_matrix_shape(matrix_shape, wp.float32)
 
         # Use the model's device
         self._device = model.device
@@ -1193,19 +1404,21 @@ class DelassusOperator:
         # Construct the Delassus operator data structure
         self._operator = DenseLinearOperatorData[wp.float32, wp.int32]()
         self._operator.info = DenseSquareMultiLinearInfo[wp.float32, wp.int32]()
-        self._operator.mat = wp.zeros(shape=(self._model_maxsize,), dtype=wp.float32, device=self._device)
+        self._operator.mat = wp.zeros(shape=matrix_shape, dtype=wp.float32, device=self._device)
         if (model.info is not None) and (data.info is not None):
-            mat_offsets = prefix_offsets(self._world_maxsize)
             self._operator.info.assign(
                 maxdim=model.info.max_total_cts,
                 dim=data.info.num_total_cts,
                 vio=model.info.total_cts_offset,
-                mio=to_warp_int32_array(mat_offsets[: self._num_worlds], device=self._device),
                 dtype=wp.float32,
                 device=self._device,
             )
         else:
             self._operator.info.finalize(dimensions=maxdims, dtype=wp.float32, itype=wp.int32, device=self._device)
+
+        self._jacobian_velocity = None
+        if model.size.sum_of_num_dynamic_joint_cts > 0 or model.size.sum_of_num_effort_joint_cts > 0:
+            self._jacobian_velocity = wp.zeros(self._model_maxdims, dtype=wp.float32, device=self._device)
 
         # Optionally initialize the linear system solver if one is specified
         if solver is not None:
@@ -1231,11 +1444,15 @@ class DelassusOperator:
         """
         Builds the Delassus matrix using the provided ModelKamino, DataKamino, and constraint Jacobians.
 
+        Also bounds the compliance of the joint dynamic and effort rows relative to the body-space
+        diagonal, and writes it to ``inv_m_j``, ``dq_b_j``, ``inv_m_a`` and ``dq_b_a`` of ``data.joints``
+        (see :data:`JOINT_MIN_RELATIVE_INERTIA`). These must thus be read only after the build.
+
         Args:
             model: The model for which the Delassus operator is built.
             data: The current data of the model.
             jacobians: The current Jacobians of the model.
-            reset_to_zero: If True (default), resets the Delassus matrix to zero before building.
+            reset_to_zero: Clear active entries before sparse assembly; dense assembly overwrites them.
 
         Raises:
             ValueError: If the model, data, or Jacobians are not valid.
@@ -1262,9 +1479,10 @@ class DelassusOperator:
         if self._operator.mat is None:
             raise ValueError("Delassus matrix is not allocated. Call finalize() first.")
 
-        # Initialize the Delassus matrix to zero
-        if reset_to_zero:
-            self.zero()
+        # Dense assembly overwrites every active entry; sparse assembly accumulates.
+        if reset_to_zero and not isinstance(jacobians, DenseSystemJacobians):
+            info = self._operator.info
+            zero_dense_blocks(self._operator.mat, info.dim, info.dim, self._max_of_max_total_D_size)
 
         # Build the Delassus matrix parallelized over the upper triangle. Warp's
         # CUDA kernels use 32-thread warps, so pad the work count to keep the
@@ -1283,10 +1501,8 @@ class DelassusOperator:
                     model.info.bodies_offset,
                     model.bodies.inv_m_i,
                     data.bodies.inv_I_i,
-                    jacobians.data.J_cts_offsets,
                     jacobians.data.J_cts_data,
                     self._operator.info.dim,
-                    self._operator.info.mio,
                     # Outputs:
                     self._operator.mat,
                 ],
@@ -1310,9 +1526,64 @@ class DelassusOperator:
                     jacobian_cts.nzb_coords,
                     jacobian_cts.nzb_values,
                     self._operator.info.dim,
-                    self._operator.info.mio,
                     # Outputs:
                     self._operator.mat,
+                ],
+                device=self._device,
+            )
+
+        # Bound the compliance of joint dynamic and effort rows relative to the body-space diagonal
+        if model.size.sum_of_num_dynamic_joint_cts > 0 or model.size.sum_of_num_effort_joint_cts > 0:
+            J_cts_data, jacobian_velocity = None, None
+            if isinstance(jacobians, DenseSystemJacobians):
+                J_cts_data = jacobians.data.J_cts_data
+            else:
+                jacobian_velocity = self._jacobian_velocity
+                jacobian_velocity.zero_()
+                jacobian_cts = jacobians._J_cts.bsm
+                wp.launch(
+                    kernel=_compute_block_sparse_constraint_velocity,
+                    dim=(self._size.num_worlds, jacobian_cts.max_of_num_nzb),
+                    inputs=[
+                        model.info.bodies_offset,
+                        data.bodies.u_i,
+                        jacobian_cts.nzb_start,
+                        jacobian_cts.num_nzb,
+                        jacobian_cts.nzb_coords,
+                        jacobian_cts.nzb_values,
+                        self._operator.info.vio,
+                    ],
+                    outputs=[jacobian_velocity],
+                    device=self._device,
+                )
+            wp.launch(
+                kernel=_bound_joint_compliance_dense,
+                dim=model.size.sum_of_num_joints,
+                inputs=[
+                    # Inputs:
+                    model.info.bodies_offset,
+                    model.joints.wid,
+                    model.joints.bid_B,
+                    model.joints.bid_F,
+                    model.joints.dynamic_cts_offset,
+                    model.joints.dynamic_cts_offset_total_cts,
+                    model.joints.effort_cts_offset,
+                    model.joints.effort_cts_offset_total_cts,
+                    data.bodies.u_i,
+                    data.joints.m_j,
+                    data.joints.h_j,
+                    data.joints.m_a,
+                    data.joints.h_a,
+                    J_cts_data,
+                    jacobian_velocity,
+                    self._operator.info.dim,
+                    self._operator.info.vio,
+                    self._operator.mat,
+                    # Outputs:
+                    data.joints.inv_m_j,
+                    data.joints.dq_b_j,
+                    data.joints.inv_m_a,
+                    data.joints.dq_b_a,
                 ],
                 device=self._device,
             )
@@ -1328,7 +1599,6 @@ class DelassusOperator:
                     model.info.joint_dynamic_cts_offset,
                     data.joints.inv_m_j,
                     self._operator.info.dim,
-                    self._operator.info.mio,
                     # Outputs:
                     self._operator.mat,
                 ],
@@ -1345,7 +1615,6 @@ class DelassusOperator:
                     model.info.num_joint_friction_cts,
                     data.joints.inv_m_a,
                     self._operator.info.dim,
-                    self._operator.info.mio,
                     self._operator.mat,
                 ],
                 device=self._device,
@@ -1363,7 +1632,7 @@ class DelassusOperator:
         wp.launch(
             kernel=_regularize_delassus_diagonal_dense,
             dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
-            inputs=[self._operator.info.dim, self._operator.info.vio, self._operator.info.mio, eta, self._operator.mat],
+            inputs=[self._operator.info.dim, self._operator.info.vio, eta, self._operator.mat],
             device=self._device,
         )
 
@@ -1393,13 +1662,15 @@ class DelassusOperator:
         # Perform the Cholesky factorization
         self._solver.compute(A=self._operator.mat)
 
-    def solve(self, v: wp.array[wp.float32], x: wp.array[wp.float32]):
+    def solve(self, v: wp.array[wp.float32], x: wp.array[wp.float32], active_dim: wp.array[wp.int32] | None = None):
         """
         Solves the linear system D * x = v using the Cholesky factorization.
 
         Args:
             v: The right-hand side vector of the linear system.
             x: The array to hold the solution.
+            active_dim: Optional per-world dimensions, for direct solvers. A world with a zero entry
+                is skipped and keeps its ``x``; otherwise the entry must equal the world's ``info.dim``.
 
         Raises:
             ValueError: If the Delassus matrix is not allocated or the factorizer is not available.
@@ -1414,6 +1685,8 @@ class DelassusOperator:
             raise ValueError("A linear system solver is not available. Allocate with solver=LINEAR_SOLVER_TYPE.")
 
         # Solve the linear system using the factorized matrix
+        if active_dim is not None:
+            return self._solver.solve(b=v, x=x, active_dim=active_dim)
         return self._solver.solve(b=v, x=x)
 
     def solve_inplace(self, x: wp.array[wp.float32]):
@@ -1462,12 +1735,12 @@ def _raw_joint_transpose(
     # Match jacobians.py: dynamic, kinematic, friction, then effort blocks,
     # with body A rows before body B rows in each group. Adapt this traversal
     # if the sparse joint Jacobian block ordering changes.
-    joint, slot = wp.tid()
+    # One thread per joint side accumulates all six body components, so each
+    # row block, preconditioner and impulse is loaded once.
+    joint, side = wp.tid()
     world = joint_world[joint]
     if not mask[world]:
         return
-    side = slot / 6
-    component = slot % 6
     binary = bid_B[joint] >= 0
     if side == 1 and not binary:
         return
@@ -1483,15 +1756,20 @@ def _raw_joint_transpose(
             count = effort[joint]
         if count > 0:
             source = base + side * count
-            value = wp.float32(0.0)
+            value = vec6f(0.0)
             for row in range(count):
                 nzb = source + row
                 index = row_start[world] + coords[nzb, 0]
-                coefficient = values[nzb][component]
-                if P:
-                    coefficient *= P[index]
-                value += coefficient * lambdas[index]
-            wp.atomic_add(output, col_start[world] + coords[source, 1] + component, value)
+                block = values[nzb]
+                impulse = lambdas[index]
+                for component in range(6):
+                    coefficient = block[component]
+                    if P:
+                        coefficient *= P[index]
+                    value[component] += coefficient * impulse
+            column = col_start[world] + coords[source, 1]
+            for component in range(6):
+                wp.atomic_add(output, column + component, value[component])
         base += count * advance
 
 
@@ -1513,26 +1791,29 @@ def _raw_dynamic_transpose(
     rows: wp.int32,
 ):
     """Accumulate limit or contact transpose products from their row blocks."""
-    constraint, slot = wp.tid()
+    constraint, side = wp.tid()
     if constraint >= wp.min(active_count[0], capacity):
         return
     world = worlds[constraint]
     if not mask[world]:
         return
-    side = slot / 6
-    component = slot % 6
     if side == 1 and body_ids[constraint][0] < 0:
         return
     source = offsets[constraint] + side * rows
-    value = wp.float32(0.0)
+    value = vec6f(0.0)
     for row in range(rows):
         nzb = source + row
         index = row_start[world] + coords[nzb, 0]
-        coefficient = values[nzb][component]
-        if P:
-            coefficient *= P[index]
-        value += coefficient * lambdas[index]
-    wp.atomic_add(output, col_start[world] + coords[source, 1] + component, value)
+        block = values[nzb]
+        impulse = lambdas[index]
+        for component in range(6):
+            coefficient = block[component]
+            if P:
+                coefficient *= P[index]
+            value[component] += coefficient * impulse
+    column = col_start[world] + coords[source, 1]
+    for component in range(6):
+        wp.atomic_add(output, column + component, value[component])
 
 
 class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float32, wp.int32]):
@@ -1573,6 +1854,10 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
 
         # Create a Delassus operator from the model data and Jacobians
         delassus = BlockSparseMatrixFreeDelassusOperator(model, data, jacobians)
+
+        # Bound the joint compliance from the current Jacobians and body inertias,
+        # again after each update of the joint kinematics, Jacobians or body inertias
+        delassus.bound_joint_compliance()
 
         # Add diagonal regularization to the Delassus operator
         eta = ...
@@ -1681,6 +1966,8 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         # effort rows scaled by their body share, and the body-space diagonal used to compute it
         self._jacobian_row_scale: wp.array[wp.float32] | None = None
         self._jacobian_diag: wp.array[wp.float32] | None = None
+        # Pre-step constraint velocities ``J @ u^-``, used to bound the joint compliance
+        self._jacobian_velocity: wp.array[wp.float32] | None = None
         # Per-row table of joint-space couplings, applied with the regularization of the products
         self._decoupled_coupled_row: wp.array2d[wp.int32] | None = None
         self._decoupled_coupled_coef: wp.array2d[wp.float32] | None = None
@@ -1762,7 +2049,6 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
                 maxdim=model.info.max_total_cts,
                 dim=data.info.num_total_cts,
                 vio=model.info.total_cts_offset,
-                mio=wp.empty((self.num_matrices,), dtype=wp.int32, device=self._device),
                 dtype=wp.float32,
                 device=self._device,
             )
@@ -1790,11 +2076,16 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             wp.ones((1,), dtype=wp.float32, device=self._device),
         )
 
-        # Initialize memory for combined regularization, if necessary
+        # Initialize memory for combined regularization and the body-space diagonal, if necessary
+        self._jacobian_diag = None
+        self._jacobian_velocity = None
+        self._jacobian_diag_is_current = False
         if self._model.size.max_of_num_dynamic_joint_cts > 0 or self._model.size.max_of_num_effort_joint_cts > 0:
             self._combined_regularization = wp.empty(
                 (self._model.size.sum_of_max_total_cts,), dtype=wp.float32, device=self._device
             )
+            self._jacobian_diag = wp.zeros_like(self._combined_regularization)
+            self._jacobian_velocity = wp.zeros_like(self._combined_regularization)
 
         # Assign Jacobian
         self._jacobians = jacobians
@@ -1855,7 +2146,8 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         self._joint_decoupling = decoupling
         num_rows = self._model.size.sum_of_max_total_cts
         self._jacobian_row_scale = wp.ones((num_rows,), dtype=wp.float32, device=self._device)
-        self._jacobian_diag = wp.zeros_like(self._jacobian_row_scale)
+        if self._jacobian_diag is None:
+            self._jacobian_diag = wp.zeros_like(self._jacobian_row_scale)
         self._decoupled_coupled_row = wp.full((num_rows, 2), -1, dtype=wp.int32, device=self._device)
         self._decoupled_coupled_coef = wp.zeros((num_rows, 2), dtype=wp.float32, device=self._device)
         # Joint rows come first in each world's constraint rows, so only the leading bilateral
@@ -1864,26 +2156,97 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         self._num_coupled_rows = size.max_of_num_bilateral_joint_cts + size.max_of_num_bounded_joint_cts
         self.set_needs_update()
 
-    def update_joint_decoupling(self):
+    def bound_joint_compliance(self):
+        """
+        Bounds the compliance of the joint dynamic and effort rows relative to the body-space
+        diagonal of the current Jacobian and body inertias (see :data:`JOINT_MIN_RELATIVE_INERTIA`),
+        and writes it to ``inv_m_j``, ``dq_b_j``, ``inv_m_a`` and ``dq_b_a`` of the joints data.
+
+        Must be called after each update of the joint kinematics, Jacobians or body inertias, and
+        before the products or :meth:`diagonal` of the operator, which otherwise use the compliance
+        of the previous call. :meth:`DualProblem.build` calls it.
+        """
+        if self._jacobian_velocity is None:
+            return
+        self._update_jacobian_diagonal()
+
+        # Compute the pre-step constraint velocities
+        model, joints = self._model, self._data.joints
+        jacobian = self.constraint_jacobian
+        self._jacobian_velocity.zero_()
+        wp.launch(
+            kernel=_compute_block_sparse_constraint_velocity,
+            dim=(model.size.num_worlds, jacobian.max_of_num_nzb),
+            inputs=[
+                model.info.bodies_offset,
+                self._data.bodies.u_i,
+                jacobian.nzb_start,
+                jacobian.num_nzb,
+                jacobian.nzb_coords,
+                jacobian.nzb_values,
+                jacobian.row_start,
+            ],
+            outputs=[self._jacobian_velocity],
+            device=self._device,
+        )
+
+        # Bound the compliance
+        wp.launch(
+            _bound_joint_compliance_sparse,
+            dim=model.size.sum_of_num_joints,
+            inputs=[
+                # Inputs:
+                model.joints.dynamic_cts_offset,
+                model.joints.dynamic_cts_offset_total_cts,
+                model.joints.effort_cts_offset,
+                model.joints.effort_cts_offset_total_cts,
+                joints.m_j,
+                joints.h_j,
+                joints.m_a,
+                joints.h_a,
+                self._jacobian_diag,
+                self._jacobian_velocity,
+                # Outputs:
+                joints.inv_m_j,
+                joints.dq_b_j,
+                joints.inv_m_a,
+                joints.dq_b_a,
+            ],
+            device=self._device,
+        )
+        self.set_regularization_needs_update()
+
+    def update_joint_decoupling(self, reuse_diagonal: bool = False):
         """
         Updates the body share of each decoupled DoF from the current Jacobian and body inertias
         (see :meth:`set_joint_decoupling`).
+
+        Args:
+            reuse_diagonal: Reuse the body-space diagonal computed by :meth:`bound_joint_compliance`,
+                which requires that the Jacobian and body inertias have not changed since.
         """
         decoupling = self._joint_decoupling
         if decoupling is None:
             return
-        self._jacobian_diag.zero_()
-        self._compute_jacobian_diagonal(self._jacobian_diag)
-        # The dual problem builds its preconditioner from `diagonal` right after this update
-        self._jacobian_diag_is_current = True
+        self.set_needs_update()
+        if reuse_diagonal:
+            self._jacobian_diag_is_current = True
+        else:
+            self._update_jacobian_diagonal()
         wp.launch(
             _compute_body_share_sparse,
             dim=decoupling.num_dofs,
             inputs=[decoupling.dofs, self._data.joints.inv_m_j, self._jacobian_diag],
-            outputs=[decoupling.body_share],
+            outputs=[decoupling.body_share, decoupling.coupling_coef],
             device=self._device,
         )
-        self.set_needs_update()
+
+    def _update_jacobian_diagonal(self):
+        """Computes the body-space diagonal of the current Jacobian into ``_jacobian_diag``."""
+        self._jacobian_diag.zero_()
+        self._compute_jacobian_diagonal(self._jacobian_diag)
+        # The dual problem builds its preconditioner from `diagonal` right after this update
+        self._jacobian_diag_is_current = True
 
     def update_decoupled_coupled_rows(self) -> tuple[wp.array2d[wp.int32], wp.array2d[wp.float32]] | None:
         """
@@ -1910,6 +2273,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             inputs=[
                 decoupling.dofs,
                 decoupling.body_share,
+                decoupling.coupling_coef,
                 self._data.joints.inv_m_j,
                 self._info.vio,
                 self._preconditioner,
@@ -1954,6 +2318,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         """
         self._needs_update = True
         self._raw_jacobian_needs_update = True
+        self._jacobian_diag_is_current = False
 
     def set_regularization_needs_update(self):
         """Flag that the diagonal regularization (eta) changed, but not the Jacobian structure.
@@ -2120,7 +2485,12 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
                 wp.launch(
                     kernel=_add_decoupled_regularization,
                     dim=decoupling.num_dofs,
-                    inputs=[decoupling.dofs, decoupling.body_share, self._data.joints.inv_m_j, self._preconditioner],
+                    inputs=[
+                        decoupling.dofs,
+                        decoupling.coupling_coef,
+                        self._data.joints.inv_m_j,
+                        self._preconditioner,
+                    ],
                     outputs=[self._combined_regularization],
                     device=self._device,
                 )
@@ -2211,7 +2581,8 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             Returns the diagonal of the physical Delassus matrix. Armature,
             effort and material compliance terms, and the change of variables of
             decoupled joint friction and effort rows, are included; proximal
-            regularization (``eta``) and preconditioning are not.
+            regularization (``eta``) and preconditioning are not. The armature and
+            effort terms are those of the last :meth:`bound_joint_compliance` call.
 
         Args:
             diag: Output vector for the Delassus matrix diagonal entries.
@@ -2222,7 +2593,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         if self._jacobians is None:
             raise RuntimeError("Jacobian must be assigned before computing diagonal.")
 
-        # Reuse the body-space diagonal of `update_joint_decoupling` once, since the Jacobian
+        # Reuse the body-space diagonal of `bound_joint_compliance` once, since the Jacobian
         # may change before any later call
         if self._jacobian_diag_is_current:
             wp.copy(diag, self._jacobian_diag)
@@ -2238,7 +2609,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             wp.launch(
                 kernel=_set_decoupled_diagonal,
                 dim=decoupling.num_dofs,
-                inputs=[decoupling.dofs, decoupling.body_share, self._data.joints.inv_m_j],
+                inputs=[decoupling.dofs, decoupling.body_share, decoupling.coupling_coef, self._data.joints.inv_m_j],
                 outputs=[diag],
                 device=self._device,
             )
@@ -2476,7 +2847,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             joints = self._model.joints
             wp.launch(
                 _raw_joint_transpose,
-                dim=(self._model.size.sum_of_num_joints, 12),
+                dim=(self._model.size.sum_of_num_joints, 2),
                 inputs=[
                     joints.wid,
                     joints.bid_B,
@@ -2493,7 +2864,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         if limits is not None and limits.model_max_limits_host > 0:
             wp.launch(
                 _raw_dynamic_transpose,
-                dim=(limits.model_max_limits_host, 12),
+                dim=(limits.model_max_limits_host, 2),
                 inputs=[
                     limits.model_active_limits,
                     limits.model_max_limits_host,
@@ -2509,7 +2880,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         if contacts is not None and contacts.model_max_contacts_host > 0:
             wp.launch(
                 _raw_dynamic_transpose,
-                dim=(contacts.model_max_contacts_host, 12),
+                dim=(contacts.model_max_contacts_host, 2),
                 inputs=[
                     contacts.model_active_contacts,
                     contacts.model_max_contacts_host,

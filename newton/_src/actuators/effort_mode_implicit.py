@@ -12,7 +12,7 @@ predicted end-of-step state:
 
     ``q(p) = q + h qd(p)``
 
-Here ``h`` is the timestep, ``g`` is the drive force law with clamping,
+Here ``h`` is the timestep, ``g`` is the control force law with clamping,
 and ``A`` is the coupled inverse-mass response supplied by
 :class:`JointSpaceResponse`. Options: :class:`ImplicitOptions`.
 
@@ -34,7 +34,7 @@ import numpy as np
 import warp as wp
 
 from ..sim import JointType
-from .drives.base import DriveBase
+from .controls.base import ActuatorControlBase
 from .joint_space_response import JointSpaceResponse
 
 __all__ = ["ImplicitOptions", "JointSpaceResponse"]
@@ -709,16 +709,16 @@ class _EffortModeImplicit:
 
     Groups actuator DOFs by articulation and solves each group using the
     response provided by :class:`JointSpaceResponse`. The generated kernel
-    combines the drive force law, drive parameters, and clamps.
+    combines the control force law, control parameters, and clamps.
 
-    Before each solve, :meth:`compute_force` calls the drive's
-    :meth:`~DriveBase.prepare_implicit` hook to update state-dependent drive
+    Before each solve, :meth:`compute_force` calls the control's
+    :meth:`~ActuatorControlBase.prepare_implicit` hook to update state-dependent control
     parameters.
     """
 
     def __init__(
         self,
-        drive,
+        control,
         clamping,
         response: JointSpaceResponse,
         options: ImplicitOptions | None,
@@ -745,30 +745,30 @@ class _EffortModeImplicit:
                 "build one with newton.actuators.JointSpaceResponse(model)."
             )
         self._response = response
-        self._drive = drive
-        # Set for drives that require per-step preparation ahead of the implicit
+        self._control = control
+        # Set for controls that require per-step preparation ahead of the implicit
         # solve, such as advancing an integral term or relinearizing a network.
-        self._needs_prepare = type(drive).prepare_implicit is not DriveBase.prepare_implicit
-        self._init_solver(drive, clamping)
+        self._needs_prepare = type(control).prepare_implicit is not ActuatorControlBase.prepare_implicit
+        self._init_solver(control, clamping)
         # Up front: this reads to host and allocates, both illegal during graph capture.
         self._build_groups(vel_indices)
 
-    def _resolve_force_law(self, drive):
-        """Validate the drive's in-kernel force law and adopt its params.
+    def _resolve_force_law(self, control):
+        """Validate the control's in-kernel force law and adopt its params.
 
-        ``bind_params`` builds the pack and re-points the drive's
+        ``bind_params`` builds the pack and re-points the control's
         parameter attributes to views into it, so later writes stay live.
         """
-        # Check first: bind_params() re-points the drive's parameter arrays.
-        if drive.evaluate_force is None:
+        # Check first: bind_params() re-points the control's parameter arrays.
+        if control.evaluate_force is None:
             raise NotImplementedError(
-                f"{type(drive).__name__} does not support implicit actuation (DriveBase.evaluate_force unavailable)"
+                f"{type(control).__name__} does not support implicit actuation (ActuatorControlBase.evaluate_force unavailable)"
             )
-        params = drive.bind_params()
+        params = control.bind_params()
         if params is None:
             raise NotImplementedError(
-                f"{type(drive).__name__} does not support implicit actuation "
-                "in this configuration (DriveBase.bind_params() returned None)"
+                f"{type(control).__name__} does not support implicit actuation "
+                "in this configuration (ActuatorControlBase.bind_params() returned None)"
             )
         self._params = params
 
@@ -806,12 +806,12 @@ class _EffortModeImplicit:
             clamp._bound_owner = clamping
         return _compose_clamps(tuple(entries)), tuple(entries)
 
-    def _init_solver(self, drive, clamping) -> None:
-        """Build the coupled in-kernel solve from the drive and clamps."""
-        self._resolve_force_law(drive)
+    def _init_solver(self, control, clamping) -> None:
+        """Build the coupled in-kernel solve from the control and clamps."""
+        self._resolve_force_law(control)
         chain, entries = self._pack_clamps(clamping)
-        key = (drive.evaluate_force, entries)
-        self._kernel = _build_coupled_solve_kernel(drive.evaluate_force, chain, key)
+        key = (control.evaluate_force, entries)
+        self._kernel = _build_coupled_solve_kernel(control.evaluate_force, chain, key)
         self._kernel_key = key
         self._clamp_chain = chain
 
@@ -915,7 +915,7 @@ class _EffortModeImplicit:
             self._block_tile = tile
             self._group_response = wp.zeros((num_groups, tile, tile), dtype=float, device=device)
             self._block_kernel = _build_block_solve_kernel(
-                self._drive.evaluate_force, self._clamp_chain, tile, self._kernel_key
+                self._control.evaluate_force, self._clamp_chain, tile, self._kernel_key
             )
         else:
             self._pbuf = wp.zeros((num_groups, max_ng), dtype=wp.float64, device=device)
@@ -925,7 +925,7 @@ class _EffortModeImplicit:
             self._jbuf = wp.zeros((num_groups, max_ng, max_ng), dtype=wp.float64, device=device)
 
     def is_graphable(self) -> bool:
-        return self._drive.is_graphable()
+        return self._control.is_graphable()
 
     def compute_force(
         self,
@@ -941,23 +941,26 @@ class _EffortModeImplicit:
         target_vel_indices: wp.array[wp.uint32],
         computed_forces: wp.array[float],
         applied_forces: wp.array[float],
-        drive_state: Any,
+        control_state: Any,
         dt: float | None,
         custom_inputs: dict[str, Any] | None = None,
         bias_force: wp.array[float] | None = None,
         supply_voltage: wp.array[float] | None = None,
         supply_current: wp.array[float] | None = None,
         actuator_indices: wp.array[wp.uint32] | None = None,
+        motor_velocities: wp.array[float] | None = None,
+        motor_vel_indices: wp.array[wp.uint32] | None = None,
+        supply_conductance: wp.array[float] | None = None,
     ) -> wp.array[float]:
         """Solve implicit effort and return the applied-effort buffer.
 
-        The drive law at the final predicted state is written to
+        The control law at the final predicted state is written to
         *computed_forces*. Clamps are enforced inside the solve against that
         state, and the solved effort is written to *applied_forces*.
 
-        *custom_inputs* holds the arrays the drive named in
-        :attr:`~newton.actuators.DriveBase.custom_inputs`, and is forwarded to
-        :meth:`~newton.actuators.DriveBase.prepare_implicit` so the
+        *custom_inputs* holds the arrays the control named in
+        :attr:`~newton.actuators.ActuatorControlBase.custom_inputs`, and is forwarded to
+        :meth:`~newton.actuators.ActuatorControlBase.prepare_implicit` so the
         linearization sees the same extra arrays the explicit path does.
 
         *bias_force* is a per-DOF force indexed like ``joint_qd`` [N or N·m],
@@ -965,8 +968,10 @@ class _EffortModeImplicit:
         predicted end-of-step velocity is ``qd + A (p - h bias_force)`` instead
         of ``qd + A p``.
 
-        *supply_voltage*, *supply_current* and *actuator_indices* are ignored,
-        since implicit actuation does not support motors.
+        *supply_voltage*, *supply_current*, *actuator_indices*,
+        *supply_conductance*, *motor_velocities* and *motor_vel_indices* are
+        ignored, since implicit actuation does not support motors or
+        transmissions other than :class:`~newton.actuators.TransmissionDirect`.
         """
         if dt is None:
             raise ValueError("Implicit actuation requires dt")
@@ -984,9 +989,9 @@ class _EffortModeImplicit:
                 "inv_mass": self._slot_response,
                 "device": self._device,
             }
-            if self._drive.custom_inputs:
+            if self._control.custom_inputs:
                 prepare_kwargs["custom_inputs"] = custom_inputs
-            self._drive.prepare_implicit(
+            self._control.prepare_implicit(
                 positions,
                 velocities,
                 target_pos,
@@ -995,7 +1000,7 @@ class _EffortModeImplicit:
                 vel_indices,
                 target_pos_indices,
                 target_vel_indices,
-                drive_state,
+                control_state,
                 float(dt),
                 **prepare_kwargs,
             )

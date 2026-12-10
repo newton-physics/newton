@@ -25,8 +25,8 @@ class CollisionPipelineSetup:
             else:
                 world.add_shape_box(body, hx=0.15, hy=0.15, hz=0.3)
         builder = newton.ModelBuilder()
-        builder.replicate(world, world_count)
         builder.add_ground_plane()
+        builder.replicate(world, world_count)
         self.model = builder.finalize()
         # Warm up without keeping the pipeline, so the timed call does not release it.
         newton.CollisionPipeline(self.model, broad_phase=broad_phase)

@@ -28,14 +28,14 @@ and configuration details. Runnable workflows are available in the
 Body acceleration
 -----------------
 
-Kamino populates :attr:`~newton.State.body_qdd` when the extended state
-attribute is requested. Values are center-of-mass spatial accelerations in the
-world frame, with linear acceleration followed by angular acceleration. For a
-step of duration ``dt``, Kamino reports the discrete step average
-``(body_qd_out - body_qd_in) / dt``. Consequently, a contact impact reports its
-velocity impulse divided by ``dt`` rather than a continuous midpoint
-acceleration. Resetting a state clears the requested acceleration in each reset
-world.
+Kamino populates :attr:`~newton.solvers.SolverBase.Observables.body_qdd` when
+:attr:`~newton.solvers.SolverBase.ObservableKind.BODY_QDD` is requested
+through :meth:`~newton.solvers.SolverBase.observables`. Values are
+center-of-mass spatial accelerations in the world frame, with linear
+acceleration followed by angular acceleration. For a step of duration ``dt``,
+Kamino reports the discrete step average ``(body_qd_out - body_qd_in) / dt``.
+Consequently, a contact impact reports its velocity impulse divided by ``dt``
+rather than a continuous midpoint acceleration.
 
 Choosing a dynamics solver
 --------------------------
@@ -45,9 +45,9 @@ Kamino provides three forward-dynamics backends:
 * ``"padmm"`` (default): proximal ADMM, dense Jacobians/dynamics, and the Euler
   integrator. It is the slower, more robust option because it solves equality
   and inequality constraints together.
-* ``"scc"`` (opt-in): Split Constraint Coupling (SCC), formerly known as DVI, with projected dual
-  iterations, sparse Jacobians, dense dynamics
-  with the RCM-reordered blocked LLT solver, and the Euler integrator. It is
+* ``"scc"`` (opt-in): Split Constraint Coupling (SCC), formerly known as DVI,
+  with projected dual iterations, sparse Jacobians, dense dynamics, dense
+  blocked Cholesky bilateral solves, and the Euler integrator. It is
   generally faster, but approximates the coupled problem by alternating between
   a direct solve for equality constraints and projected iterations for
   inequality constraints. As a rule of thumb, SCC solves inequality constraints
@@ -79,11 +79,40 @@ Set ``sparse_jacobian=False`` for fully dense SCC, or set
 ``sparse_dynamics=True`` to use sparse dynamics with the Conjugate Residual
 solver.
 
-For large bilateral systems, opt into RCM-reordered factorization explicitly:
+Python SCC configurations default to ``"LLTBRCM"`` for the bilateral joint
+solve. Select ``"LDL"`` explicitly to use the block-sparse factorization of the reordered matrix
+as :math:`L D L^T`, storing unit-lower :math:`L` separately from the scalar
+diagonal :math:`D`. It stores only joint
+blocks and symbolic fill, supports CPU and CUDA execution, and reuses its
+factorization across unilateral iterations. Numeric factorization uses no
+square roots or numerical pivoting and requires positive-definite systems.
+It applies to both dense and sparse SCC dynamics.
+
+Solves apply :math:`L^{-1}`, :math:`D^{-1}`, and :math:`L^{-T}` in sequence.
+Compact Schur responses use :math:`D^{-1/2} L^{-1}` so that their Gram product
+continues to represent the inverse bilateral operator.
+
+LDL supports the source DVI solver's two block reorderings:
+
+* **MECA** (default) selects the pivot creating the fewest new fill edges.
+* **RCM** applies Reverse Cuthill-McKee to the block graph.
+
+Both preserve each joint's row group. Ordering, exact symbolic fill, and
+allocation happen during setup and are reused by subsequent numeric solves.
+To select RCM while retaining the LDL factorization:
 
 .. code-block:: python
 
-   config.scc.bilateral_solver_type = "LLTBRCM"
+   config.scc.bilateral_solver_type = "LDL"
+   config.scc.bilateral_solver_kwargs = {"ordering": "rcm"}  # or "meca"
+
+``"LLTB"`` remains available for dense blocked Cholesky, and ``"LLTBRCM"``
+selects its existing RCM-reordered semi-sparse Cholesky variant.
+For large sparse systems, the latter can cache its permutation and run
+parallel factorization:
+
+.. code-block:: python
+
    config.scc.bilateral_solver_kwargs = {
        "block_size": 32,
        "reuse_permutation": True,
@@ -92,7 +121,99 @@ For large bilateral systems, opt into RCM-reordered factorization explicitly:
 
 The cached permutation remains mathematically valid when matrix values or
 sparsity change and is recomputed automatically if the active dimension
-changes. Keep the default ``"LLTB"`` solver for small systems.
+changes. To factor dense tiles without reordering, set
+``config.scc.bilateral_solver_type = "LLTB"``.
+
+The level-scheduled sparse backend can incur more launch overhead on small
+systems or long chains, so benchmark representative workloads when choosing
+between these backends.
+
+Dense PADMM can also select the backend and ordering:
+
+.. code-block:: python
+
+   config.dynamics.linear_solver_type = "LDL"
+   config.dynamics.linear_solver_kwargs = {"ordering": "rcm"}  # or "meca"
+
+Its changing contact rows use an implicit complete block pattern and dense
+factor storage, so this mode does not provide the joint topology's
+sparse-storage savings. Symbolic metadata is linear in the number of worlds,
+and numeric factorization visits active rows rather than reserved contact
+capacity. Sparse PADMM continues to require an
+iterative linear solver; ``"LDL"`` is not supported with sparse PADMM.
+
+All six Kamino examples accept ``--ldl --ldl-ordering meca`` and
+``--ldl --ldl-ordering rcm``. This selects LDL for the SCC bilateral solver or
+the dense PADMM linear solver. An explicit ``--ldl-ordering`` also selects LDL;
+``--ldl`` alone uses MECA.
+The DR Legs and earworm SCC examples retain their LLTBRCM defaults. The
+shared H1 and G1 robot examples also accept these options with
+``--solver kamino``, retain their LLTBRCM defaults, and expose
+``--bilateral-solver-type {LDL,LLTB,LLTBRCM}`` for comparisons. For example:
+
+.. code-block:: console
+
+   uv run -m newton.examples kamino_robot_dr_legs --dynamics-solver scc --ldl --ldl-ordering rcm --viewer null --num-frames 120 --test
+   uv run -m newton.examples kamino_basic_fourbar --ldl --ldl-ordering meca --viewer null --num-frames 120 --test
+   uv run -m newton.examples robot_h1 --solver kamino --ldl-ordering rcm --viewer null --num-frames 500 --test
+
+The shared pendulum, joints, URDF, ANYmal D, and Allegro hand examples also
+accept these options with ``--solver kamino`` and retain their LLTBRCM
+defaults. LDL options raise an error with another physics solver, sparse
+PADMM, or an explicitly selected LLT backend. Selecting an ordering never
+silently overrides an explicit ``--bilateral-solver-type LLTBRCM`` or
+``--linear-solver-type LLTB``.
+
+Closed kinematic loops
+^^^^^^^^^^^^^^^^^^^^^^
+
+Closed kinematic loops make some joint constraints redundant, which makes the
+Delassus matrix singular. The internal stress of the loops can then grow
+without bound, and PADMM can fail to converge. To avoid this, PADMM and SCC
+can drop the redundant kinematic joint rows of models with closed loops, by a
+pivoted Cholesky elimination of the joint block, with
+``detect_redundant_kinematics`` in ``config.padmm`` or ``config.scc``. The
+internal stress of a loop is then carried by the kept rows rather than split
+with minimum norm, so reported joint reactions can change when the dropped
+rows change at a singular configuration; the motion does not.
+
+``redundant_kinematics_update`` selects when the detection runs:
+
+* ``"once"`` detects the dropped rows at the default state of the model when
+  the solver is created, and again when the joints or the default pose change
+  in the model. Steps don't repeat the detection, but the default state must
+  not be singular, e.g. with a straightened loop, and the dropped rows can be
+  wrong near singular configurations.
+* ``"checked"`` checks the dropped rows at every step, and repeats the
+  detection in the worlds where the check fails, at an extra cost per step.
+* ``"always"`` repeats the detection at every step, mostly for debugging.
+
+PADMM enables the detection by default with ``"checked"``, together with two
+other settings of ``config.padmm``:
+
+* ``unpenalized_bilateral_rows`` removes the ALM penalty from the bilateral
+  joint rows.
+* ``dual_residual_mode="delassus"`` measures the dual residual as the change of
+  constraint velocity, which ignores impulse drift along the null space of the
+  Delassus matrix (see `Inspecting terminal status`_).
+
+With the iterative linear solvers ``"CR"`` and ``"CRF"`` of
+``config.dynamics.linear_solver_type``, which sparse dynamics always uses, the
+three settings are turned off
+and PADMM keeps its standard handling of redundant constraints. These solvers
+never factorize the singular Delassus matrix, and are more accurate without them.
+
+SCC disables the detection by default, and uses ``"once"`` when it is enabled.
+The kinematic joint rows then also skip the small diagonal floor of the
+bilateral block, which reduces the joint drift.
+
+The detection has been tested on several practical robotic systems, e.g.
+legged robots with closed-loop linkages, but has known limitations for very
+complex mechanisms that pass through singular configurations. It runs on one
+thread block per world, which is slow for a single world with thousands of
+kinematic joint rows. Such models can set
+``detect_redundant_kinematics = False``, together with
+``unpenalized_bilateral_rows = False`` with PADMM if their joints are redundant.
 
 SCC unilateral subsolvers
 ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -109,6 +230,27 @@ SCC offers two subsolvers for bounded joint rows, limits, and contacts:
 Both support dense and sparse operators and bilateral Schur elimination.
 See the :class:`~newton.solvers.SolverKamino` configuration reference for
 subsolver selection and iteration controls.
+
+Configuring Kamino from USD
+---------------------------
+
+SCC scene settings require ``newton-usd-schemas`` 0.8.0 or newer.
+
+Call :meth:`~newton.solvers.SolverKamino.register_custom_attributes` on the
+:class:`~newton.ModelBuilder` before :meth:`~newton.ModelBuilder.add_usd` to read
+the ``NewtonKaminoSceneAPI`` and ``NewtonKaminoSccSceneAPI`` settings from a USD
+``PhysicsScene``. ``SolverKamino(model)`` and ``SolverKamino.Config.from_model()``
+apply them: an authored value takes precedence over the keyword fallbacks passed
+to ``from_model()``, and a config passed to the solver is used unchanged. SCC
+tuning is read only when SCC is selected. SCC ignores the scene's
+preconditioning setting.
+
+Applying ``NewtonKaminoSccSceneAPI`` alone selects SCC and supplies the
+``"lltb"`` bilateral factorization fallback. An authored bilateral solver
+token takes precedence, followed by the factorization in any Python ``scc``
+configuration passed to ``from_model()``. Author
+``newton:kamino:scc:bilateral:numericalSolver = "lltbrcm"`` to select the
+same factorization as the Python default.
 
 Constraint recovery and material compliance
 -------------------------------------------
@@ -160,9 +302,9 @@ remaining pose update spans :math:`h/2`. For compliant rows the coefficients are
 
 The impulse still spans the full timestep :math:`h`. These coefficients enforce
 the spring-damper law at the end of the step using the linearized constraint
-position. Moreau requires ``use_collision_detector=True`` so contacts are
-evaluated at the midpoint. The existing fallback to Euler for external contacts
-also uses Euler compliance coefficients. Hard-row recovery retains its existing
+position. Moreau requires a solver-owned collision pipeline,
+``SolverKamino(model, collision_pipeline=...)``, so contacts are evaluated at the
+midpoint; without one, the solver raises a ``ValueError``. Hard-row recovery retains its existing
 full-step coefficients under either integrator.
 
 The solver adds :math:`E` to the physical constraint operator and adds the
@@ -177,8 +319,7 @@ Contact stiffness/damping come from positive
 :attr:`~newton.Contacts.rigid_contact_stiffness` and the corresponding
 :attr:`~newton.Contacts.rigid_contact_damping` when supplied. Otherwise, they
 are the arithmetic means of :attr:`~newton.Model.shape_material_ke` and
-:attr:`~newton.Model.shape_material_kd` of the two shapes. This fallback also
-works with Kamino's internal collision pipeline. Only the contact normal
+:attr:`~newton.Model.shape_material_kd` of the two shapes. Only the contact normal
 receives compliance; tangential rows retain the Coulomb friction law.
 The normal spring impulse contributes fully to the friction load, including in
 SCC's PGS solver. Its hard-contact stabilization exclusion does not apply to
@@ -215,9 +356,6 @@ This conversion preserves rigid-row recovery. Enabling finite stiffness can
 introduce elastic deflection or bounce, so material gains must suit the intended
 motion rather than reproduce rigid-contact trajectories exactly.
 
-The new settings are configured through Python. USD schema and importer
-extensions for these settings are deferred to a separate change.
-
 The shared recovery/compliance settings currently support PADMM and SCC.
 LOX rejects non-default values for these new settings and retains its existing
 ``config.lox.contact_compliance`` option and recovery controls.
@@ -245,7 +383,7 @@ also keeps the bodies welded to the world at their pose.
 
 LOX keeps speculative contacts, whose shapes are still separated, and lets each
 close its gap within the step. It ignores
-``config.dynamics.cull_speculative_contacts``.
+``config.dynamics.cull_unreachable_contacts``.
 
 LOX bounds joint drift with ``config.lox.joint_max_correction``,
 ``config.lox.position_tolerance`` and ``config.lox.rotation_tolerance``, so it
@@ -268,19 +406,35 @@ fully parallel Jacobi sweep, and larger values process up to that many
 approximate constraint colors sequentially. ``config.lox.projection_acceleration``
 optionally accelerates the resulting map:
 
-* ``"none"`` (default) runs plain sweeps.
-* ``"apgd"`` applies restarted Nesterov extrapolation and requires
-  ``gauss_seidel_max_colors=1``.
+* ``"none"`` runs plain sweeps.
+* ``"nesterov"`` (default) applies restarted Nesterov extrapolation after every
+  sweep but the last, for either the Jacobi or the colored map.
 * ``"anderson"`` applies one safeguarded Anderson direction
-  after every sweep, for either the Jacobi or the colored map. Set
-  ``projection_anderson_recycle=False`` to discard the direction between
-  splitting iterations.
+  after every sweep, for either the Jacobi or the colored map.
+
+Both carry their state, the Nesterov momentum and reaction history or the
+Anderson direction, across the splitting iterations of one step. Nesterov applies
+the extrapolation of the last sweep of a splitting iteration at the start of
+the next projection, so that each projection still returns a sweep output. Set
+``projection_acceleration_recycle=False`` to restart it at every splitting
+iteration.
+
+LOX regularizes the local contact solves with
+``config.lox.contact_proximal_regularization`` (default ``0.01``), scaling their
+Delassus diagonals by one plus this value. The contact law retains its mechanical
+response, so converged solutions retain the hard-contact fixed point. For rigid
+contacts without spatial friction, the first splitting iterations
+(``contact_proximal_warmstart_window``) center the proximal term on
+``contact_proximal_warmstart_scale`` (default ``0.9``) times the warm-start
+reaction. Later iterations center it on the current reaction. Set
+``contact_proximal_regularization=0.0`` to disable both terms.
 
 LOX contact extensions
 ----------------------
 
 Enable these features through ``config.lox`` after selecting
-``dynamics_solver="lox"``. They are disabled by default.
+``dynamics_solver="lox"``. They are disabled by default, except spatial
+friction, which follows the shapes' friction modes.
 
 * ``contact_compliance=True`` turns contacts with a positive per-contact
   stiffness ``k`` [N/m] (:attr:`newton.Contacts.rigid_contact_stiffness`) into
@@ -289,38 +443,137 @@ Enable these features through ``config.lox`` after selecting
   ``1 / (dt (k dt + d))`` to the normal contact operator and recover the fraction
   ``k dt / (k dt + d)`` of existing penetration per step. Their bounce comes from
   the spring-damper, so they ignore restitution. Contacts without a positive
-  stiffness, and contacts detected by Kamino's own collision pipelines, remain
-  hard. :class:`newton.CollisionPipeline` provides per-contact stiffness only for
-  hydroelastic contacts.
+  stiffness remain hard. :class:`newton.CollisionPipeline` provides per-contact
+  stiffness only for hydroelastic contacts.
 * ``contact_implicit_restitution=True`` decides the restitution of speculative
   impacts inside each local contact update, from its current reaction-free normal
   velocity, which better preserves energy in speculative impacts. Restitution
   applies either way: by default, the bounce target is fixed at the beginning of
   the step.
-* ``contact_spatial_friction=True`` accounts for the shape ``mu_torsional`` and
-  ``mu_rolling`` coefficients, both in metres. Sliding, torsion, and rolling
-  share one elliptic friction budget. Contacts with zero angular coefficients
-  retain the classical 3D contact solve. Kamino's primitive collision pipeline
-  provides no angular coefficients.
+* Spatial friction applies the shape ``mu_torsional`` and ``mu_rolling``
+  coefficients, both in metres, on contacts whose
+  :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode` enables torsional or
+  rolling friction. It is enabled automatically when any shape uses such a
+  mode. Sliding, torsion, and rolling share one elliptic friction budget.
+  Contacts with zero angular coefficients retain the classical 3D contact
+  solve. The ``contact_spatial_friction`` option, which enabled spatial
+  friction on every contact, is deprecated.
+
+Heterogeneous worlds
+--------------------
+
+Kamino supports solving, in a single batch, worlds in a model that differ in
+bodies, joints, and contact capacity. While arbitrarily different worlds
+are supported, Kamino targets worlds that are small variations of the same
+problem, for example the same robot with different payloads, terrain, or
+optional parts. As world dimensions diverge, memory and throughput resources
+are increasingly wasted.
+
+More specifically, dense quantities (constraint Jacobians, Delassus matrices,
+and their factorizations) are stored with one row per world, sized for the
+largest world, and per-world kernels are launched over grids sized by the
+largest world. This design has the following consequences:
+
+* **Memory:** every world reserves dense storage for the largest world.
+  Delassus matrices and their factors grow quadratically with the number of
+  constraints, so a few large worlds among many small ones can multiply the
+  dense memory footprint.
+* **Throughput:** threads assigned to the unused part of a smaller world
+  stay idle, so a single large world slows down the whole batch.
+
+If worlds differ substantially, for example a few large mechanisms among many
+small ones, consider simulating each group with its own model and solver.
+
+The dense storage row of each world is limited to 2\ :sup:`31` bytes by the
+32-bit array strides of Warp, which bounds a single world's dense Delassus
+matrix to about 23,000 constraints. Larger worlds raise an error during
+solver construction; for these, consider sparse Jacobians and dynamics
+(``sparse_jacobian=True`` and ``sparse_dynamics=True``).
+
+.. _kamino-d6-joints:
+
+D6 joints
+---------
+
+SCC, LOX, and PADMM support D6 joints authored with
+:meth:`newton.ModelBuilder.add_joint_d6` or imported from USD. A D6 joint
+has zero to three linear axes and zero to three angular axes. Each family
+must consist of unit-length, mutually orthogonal axes. Both families must
+use the same orthonormal frame, so every linear axis must be parallel or
+perpendicular to every angular axis. Either direction along a frame axis
+is allowed. Omitted degrees of freedom are locked.
+On models with D6 joints, issue ``ModelFlags.JOINT_PROPERTIES`` notifications
+outside CUDA graph capture so Kamino can validate axis updates.
+
+Coordinates and rates follow the authored order, with linear components
+first (meters and meters per second), then angular components (radians and
+radians per second). Angular coordinates are intrinsic angles applied in
+order about successive rotated axes. Two angular axes give universal-joint
+rotation and three give gimbal rotation.
+
+Each active axis supports position limits, direct effort, implicit drives,
+effort limits, armature, damping, and Coulomb friction. Kamino's optional
+forward kinematics solver also supports D6 joints in closed loops.
+
+The rotational motion of a gimbal joint is the same as that of a ball joint
+in dynamics and forward kinematics. A gimbal joint uses Euler angles for its
+coordinates, while a ball joint uses a quaternion. To model a physical gimbal
+whose motion is affected by gimbal lock, use three revolute joints in series.
+
+When a reset reconstructs joint coordinates from body poses, Kamino uses the
+requested joint or actuator coordinates to select equivalent angle sets and
+quaternion signs.
+When preserving body poses, it uses ``state.joint_q``. Joints without a
+supplied reference use the model's initial coordinates. General D6 joints
+use the angle reference when ``rotation_correction`` is ``"twopi"`` or
+``"continuous"``. At gimbal lock, Kamino adjusts the outer-angle split when
+needed to represent the body angular velocity and uses the minimum-norm split
+for the indeterminate Euler rates.
+
+.. _kamino-rod-joints:
+
+Rod joints
+----------
+
+All dynamics backends support ``JointType.ROD`` joints between rigid bodies,
+as built by :meth:`newton.ModelBuilder.add_joint_rod`. Each
+rod DOF with nonzero stiffness or damping adds an implicit dynamic constraint on
+one rod strain: shear and stretch along the axes of the joint frame on the
+parent body, then bend and twist. The rest pose
+of each rod is its structural rest, :attr:`newton.Model.joint_rest_q`: its
+translation sets the rest shear and stretch, and its rotation sets the rest bend
+and twist. Builders store zero translation, so the anchors coincide at rest
+unless ``joint_rest_q`` is edited. The constraints are linearized at the beginning
+of each time step. LOX additionally adds the rotational stiffness of the rod tension
+acting at each segment's lever arm, which keeps light segments under high tension
+stable at large time steps. Rod joints require zero armature, joint damping, and joint
+friction, unbounded joint limits, no target mode, and ``use_fk_solver=False``.
 
 Inspecting terminal status
 --------------------------
 
 After each step, :attr:`~newton.solvers.SolverKamino.status` provides one
 device-resident terminal status record per world. PADMM and SCC both provide
-``converged``, ``iterations``, ``r_p``, ``r_d``, and ``r_c`` fields. Their
-residual definitions are backend-specific:
+``converged``, ``iterations``, ``r_p``, and ``r_d`` fields, and SCC also
+provides ``r_c``. Their residual definitions are backend-specific:
 
 * **PADMM:** Let ``x`` and ``y`` be the current preconditioned impulse iterates,
   ``x_prev`` and ``y_prev`` their previous values, ``P`` the diagonal dual
   preconditioner, and ``eta`` and ``rho`` the proximal and penalty parameters.
   ``r_p = ||P (x - y)||_inf`` is the primal consensus residual
   [N·s or N·m·s].
-  ``r_d = ||P^-1 (eta (x - x_prev) + rho (y - y_prev))||_inf`` is the ADMM dual
-  residual [m/s or rad/s]. ``r_c`` is the maximum absolute impulse-velocity
-  inner product over inequality blocks [J]. The ``P`` factors
-  convert the first two residuals from solver scaling to physical constraint
-  units.
+  ``r_d = ||P^-1 D (x - x_prev)||_inf`` is the change of constraint velocity
+  between iterates [m/s or rad/s], with ``D`` the preconditioned Delassus
+  matrix, over all rows except the joint rows dropped as redundant, whose
+  velocity follows from the kept rows. With ``dual_residual_mode="standard"`` or an iterative linear solver,
+  it is instead the ADMM dual
+  residual ``r_d = ||P^-1 (eta (x - x_prev) + rho_i (y - y_prev))||_inf``, with
+  ``rho_i`` the penalty of each row, which is zero on unpenalized bilateral
+  joint rows. The ``P`` factors convert both residuals from solver scaling to
+  physical constraint units. The ``r_p`` entries of contact rows are scaled
+  down by the contact's dual variable, as described in
+  ``config.padmm.contact_primal_relative_tolerance``, so that PADMM converges
+  when ``r_p <= primal_tolerance`` and ``r_d <= dual_tolerance``.
 * **SCC:** With physical impulse ``lambda`` and augmented constraint velocity
   ``v``, ``r_p`` is the maximum infinity-norm projection distance of unilateral
   impulses from the nonnegative limit cone or Coulomb contact cone
@@ -371,11 +624,29 @@ passive armature, damping, and Coulomb friction are likewise configured per
 DoF. Implicit-PD target modes require a non-zero applicable gain: velocity
 mode requires derivative gain, while position-based modes require proportional
 or derivative gain. Coulomb friction supports all non-free joint types, while
-joint dynamics and implicit PD currently support revolute, prismatic, and
-gimbal joint types only.
+joint dynamics and implicit PD support revolute, prismatic, and D6 joints.
 
 The forward-kinematics solver still partitions each joint as entirely passive
 or entirely actuated. Different non-passive target modes are allowed within a
 joint, but mixing passive and actuated DoFs within one joint is not yet
 supported. The ``fk_actuation_flag`` model attribute provides an explicit
 joint-level override for this FK partition.
+
+Joint constraint forces
+-----------------------
+
+:meth:`~newton.solvers.SolverKamino.register_custom_attributes` registers
+state attributes that receive the joint constraint forces [N or N·m] of
+each step. Kamino reads them back as the warm start of the next step:
+
+- ``joint_lambdas``: kinematic joint constraints, one entry per joint
+  constraint.
+- ``joint_lambdas_dyn``: implicit joint dynamics (armature, damping, and
+  implicit PD), one entry per joint DoF.
+- ``joint_lambdas_f``: Coulomb joint friction, one entry per joint DoF.
+- ``joint_lambdas_tau``: effort-limited implicit PD, one entry per joint DoF.
+
+A DoF without a constraint of the given kind reads zero. Register the
+attributes before finalizing the model so :meth:`~newton.Model.state`
+allocates them; otherwise the first step or reset allocates them, which is not
+safe during CUDA graph capture.

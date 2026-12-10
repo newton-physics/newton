@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 import warp as wp
 
-from newton._src.geometry.utils import compute_inertia_obb, compute_pca_obb
+from newton._src.geometry.utils import compute_inertia_obb
 from newton.tests.unittest_utils import assert_np_equal, requires
 
 
@@ -15,12 +15,6 @@ class TestOBB(unittest.TestCase):
         """Test OBB computation with empty vertices."""
         vertices = np.array([], dtype=np.float32).reshape(0, 3)
 
-        # Test PCA method
-        tf_pca, extents_pca = compute_pca_obb(vertices)
-        assert_np_equal(np.array(tf_pca[0:3]), np.zeros(3), tol=1e-6)
-        assert_np_equal(np.array(extents_pca), np.zeros(3), tol=1e-6)
-
-        # Test inertia method
         tf_inertia, extents_inertia = compute_inertia_obb(vertices)
         assert_np_equal(np.array(tf_inertia[0:3]), np.zeros(3), tol=1e-6)
         assert_np_equal(np.array(extents_inertia), np.zeros(3), tol=1e-6)
@@ -29,12 +23,6 @@ class TestOBB(unittest.TestCase):
         """Test OBB computation with a single vertex."""
         vertices = np.array([[1.0, 2.0, 3.0]], dtype=np.float32)
 
-        # Test PCA method
-        tf_pca, extents_pca = compute_pca_obb(vertices)
-        assert_np_equal(np.array(tf_pca[0:3]), vertices[0], tol=1e-6)
-        assert_np_equal(np.array(extents_pca), np.zeros(3), tol=1e-6)
-
-        # Test inertia method
         tf_inertia, extents_inertia = compute_inertia_obb(vertices)
         assert_np_equal(np.array(tf_inertia[0:3]), vertices[0], tol=1e-6)
         assert_np_equal(np.array(extents_inertia), np.zeros(3), tol=1e-6)
@@ -57,17 +45,10 @@ class TestOBB(unittest.TestCase):
             dtype=np.float32,
         )
 
-        # Test PCA method
-        tf_pca, extents_pca = compute_pca_obb(vertices)
-        assert_np_equal(np.array(tf_pca[0:3]), np.zeros(3), tol=1e-6)
-        # Check extents (half-dimensions)
-        expected_extents = np.array([1.0, 1.5, 2.0])
-        # Sort extents for comparison as order might vary
-        assert_np_equal(np.sort(np.array(extents_pca)), np.sort(expected_extents), tol=1e-4)
-
-        # Test inertia method
         tf_inertia, extents_inertia = compute_inertia_obb(vertices)
         assert_np_equal(np.array(tf_inertia[0:3]), np.zeros(3), tol=1e-4)
+        # Half-extents; sorted because the axis order may vary.
+        expected_extents = np.array([1.0, 1.5, 2.0])
         assert_np_equal(np.sort(np.array(extents_inertia)), np.sort(expected_extents), tol=1e-4)
 
     @requires("scipy")
@@ -96,28 +77,17 @@ class TestOBB(unittest.TestCase):
         # Rotate vertices
         vertices = (rotation @ box_vertices.T).T
 
-        # Test both methods
-        tf_pca, extents_pca = compute_pca_obb(vertices)
         tf_inertia, extents_inertia = compute_inertia_obb(vertices)
-
-        # Convert to numpy
-        extents_pca_np = np.array(extents_pca)
         extents_inertia_np = np.array(extents_inertia)
-
-        # Both methods should find reasonable OBBs
-        volume_pca = 8.0 * extents_pca_np[0] * extents_pca_np[1] * extents_pca_np[2]
         volume_inertia = 8.0 * extents_inertia_np[0] * extents_inertia_np[1] * extents_inertia_np[2]
 
-        # Volumes should be positive
-        self.assertGreater(volume_pca, 0)
         self.assertGreater(volume_inertia, 0)
 
         # Inertia method might find a different orientation, but volume shouldn't be
         # drastically larger than the original box volume (24.0)
         self.assertLess(volume_inertia, 100.0)  # Reasonable upper bound
 
-        # Centers should be at origin
-        assert_np_equal(np.array(tf_pca[0:3]), np.zeros(3), tol=1e-4)
+        # Center should be at origin
         assert_np_equal(np.array(tf_inertia[0:3]), np.zeros(3), tol=1e-4)
 
         # Test orientation: verify OBB axes are orthogonal and properly aligned
@@ -160,43 +130,25 @@ class TestOBB(unittest.TestCase):
         self.assertEqual(num_xy_at_45deg, 2, "Exactly two OBB axes should be in XY plane at 45° angle")
 
     @requires("scipy")
-    def test_comparable_volumes(self):
-        """Test that both methods produce reasonable OBB volumes."""
-        # Create a slightly skewed point cloud
-        rng = np.random.default_rng(42)
-        points = []
-
-        # Generate points in a rotated box pattern
-        for _ in range(20):
-            # Create points that form a roughly box-like shape
-            x = rng.uniform(-1, 1)
-            y = rng.uniform(-2, 2)
-            z = rng.uniform(-0.5, 0.5)
-            # Apply a rotation to make it non-axis-aligned
-            angle = 0.3
-            x_rot = x * np.cos(angle) - y * np.sin(angle)
-            y_rot = x * np.sin(angle) + y * np.cos(angle)
-            points.append([x_rot, y_rot, z])
-
-        vertices = np.array(points, dtype=np.float32)
-
-        # Compute OBBs
-        _, extents_pca = compute_pca_obb(vertices)
-        _, extents_inertia = compute_inertia_obb(vertices, num_angle_steps=180)
-
-        # Convert to numpy arrays for computation
-        extents_pca_np = np.array(extents_pca)
-        extents_inertia_np = np.array(extents_inertia)
-
-        # Compute volumes
-        volume_pca = 8.0 * extents_pca_np[0] * extents_pca_np[1] * extents_pca_np[2]
-        volume_inertia = 8.0 * extents_inertia_np[0] * extents_inertia_np[1] * extents_inertia_np[2]
-
-        # Both methods should produce reasonable volumes that aren't drastically different
-        # The inertia method operates on the convex hull, so it may differ from PCA
-        # Check that volumes are in the same ballpark (within 2x of each other)
-        ratio = max(volume_pca, volume_inertia) / min(volume_pca, volume_inertia)
-        self.assertLess(ratio, 2.0)
+    def test_rotated_square_plate(self):
+        """Search rotations about the principal axes when two principal moments are equal."""
+        # A square plate leaves the in-plane principal axes arbitrary, so the tight
+        # box is only found by rotating about the plate normal in the principal frame.
+        plate = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-0.1, 0.1)])
+        rotations = [
+            wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7),
+            wp.quat_from_axis_angle(wp.normalize(wp.vec3(-0.4, 1.0, 0.2)), 2.1),
+            wp.quat_from_axis_angle(wp.normalize(wp.vec3(0.3, -0.5, 1.0)), 1.3),
+        ]
+        for rotation in rotations:
+            with self.subTest(rotation=rotation):
+                vertices = np.array([wp.quat_rotate(rotation, wp.vec3(*p)) for p in plate], dtype=np.float32)
+                tf, extents = compute_inertia_obb(vertices)
+                extents_np = np.array(extents)
+                # 1 degree steps leave at most a few percent above the exact 0.8.
+                self.assertLess(8.0 * np.prod(extents_np), 0.82)
+                local = np.array([wp.transform_point(wp.transform_inverse(tf), wp.vec3(*p)) for p in vertices])
+                self.assertTrue(np.all(np.abs(local) <= extents_np + 1.0e-4))
 
     @requires("scipy")
     def test_concave_mesh(self):
@@ -216,61 +168,32 @@ class TestOBB(unittest.TestCase):
 
         vertices = np.array(vertices, dtype=np.float32)
 
-        # Both methods should work, though they may produce different results
-        _tf_pca, extents_pca = compute_pca_obb(vertices)
         _tf_inertia, extents_inertia = compute_inertia_obb(vertices)
-
-        # Convert to numpy arrays
-        extents_pca_np = np.array(extents_pca)
         extents_inertia_np = np.array(extents_inertia)
 
-        # Basic sanity checks - extents should be positive
-        self.assertTrue(np.all(extents_pca_np > 0))
+        # Basic sanity check - extents should be positive
         self.assertTrue(np.all(extents_inertia_np > 0))
 
-        # The bounding box should encompass the L shape
-        # So at least two dimensions should be >= 4 (the length of the L arms)
-        max_extents_pca = np.max(extents_pca_np) * 2  # Convert half-extent to full
-        max_extents_inertia = np.max(extents_inertia_np) * 2
-        self.assertGreaterEqual(max_extents_pca, 3.9)
+        # The bounding box should encompass the L shape, whose arms are 4 long
+        max_extents_inertia = np.max(extents_inertia_np) * 2  # Convert half-extent to full
         self.assertGreaterEqual(max_extents_inertia, 3.9)
 
     @requires("scipy")
     def test_symmetric_shape(self):
-        """Test OBB computation on highly symmetric shapes where PCA might be unstable."""
+        """Test OBB computation on a highly symmetric shape with equal variance on all axes."""
         # Create vertices of a regular octahedron (all axes have equal variance)
         vertices = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], dtype=np.float32)
 
         # Add some copies to increase point density
         vertices = np.vstack([vertices] * 10)
 
-        # Both methods should handle this
-        tf_pca, extents_pca = compute_pca_obb(vertices)
         tf_inertia, extents_inertia = compute_inertia_obb(vertices)
 
         # Center should be at origin
-        assert_np_equal(np.array(tf_pca[0:3]), np.zeros(3), tol=1e-6)
         assert_np_equal(np.array(tf_inertia[0:3]), np.zeros(3), tol=1e-6)
 
-        # Convert to numpy arrays
-        extents_pca_np = np.array(extents_pca)
+        # The octahedron has many valid OBB orientations, so only check that the box is non-degenerate
         extents_inertia_np = np.array(extents_inertia)
-
-        # For a regular octahedron, both methods should find valid OBBs
-        volume_pca = 8.0 * extents_pca_np[0] * extents_pca_np[1] * extents_pca_np[2]
-        volume_inertia = 8.0 * extents_inertia_np[0] * extents_inertia_np[1] * extents_inertia_np[2]
-
-        # Volumes should be positive and reasonable
-        self.assertGreater(volume_pca, 0)
-        self.assertGreater(volume_inertia, 0)
-
-        # The octahedron has many valid OBB orientations, so we just check
-        # that the volumes are within a reasonable range of each other
-        ratio = max(volume_pca, volume_inertia) / min(volume_pca, volume_inertia)
-        self.assertLess(ratio, 3.0)  # Volume ratio shouldn't be too extreme
-
-        # All extents should be positive
-        self.assertTrue(np.all(extents_pca_np > 0))
         self.assertTrue(np.all(extents_inertia_np > 0))
 
     @requires("scipy")

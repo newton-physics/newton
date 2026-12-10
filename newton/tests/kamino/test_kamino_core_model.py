@@ -16,22 +16,18 @@ import newton.tests.kamino.utils.checks as test_util_checks
 from newton import Control, Model, ModelBuilder, State
 from newton._src.solvers.kamino._src.core import ControlKamino, ModelKamino, StateKamino
 from newton._src.solvers.kamino._src.core.bodies import convert_body_com_to_origin, convert_body_origin_to_com
-from newton._src.solvers.kamino._src.core.conversions import (
-    compute_material_first_shape,
-    convert_model_materials,
-)
+from newton._src.solvers.kamino._src.core.conversions import gather_joint_multipliers, scatter_joint_multipliers
 from newton._src.solvers.kamino._src.core.joints import (
     JOINT_TAUMAX,
     DofActuationPath,
     JointActuationType,
 )
 from newton._src.solvers.kamino._src.core.model import ModelKamino
-from newton._src.solvers.kamino._src.utils.logger import reset_log_level, set_log_level
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
 from newton.tests import get_kamino_basics_asset
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils import print as print_utils
-from newton.tests.unittest_utils import requires
+from newton.tests.unittest_utils import NewtonTestCase, requires
 from newton.tests.utils.basics import (
     build_box_pendulum,
     build_boxes_fourbar,
@@ -47,24 +43,14 @@ logger = logging.getLogger(__name__)
 ###
 
 
-class TestModel(unittest.TestCase):
+class TestModel(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
         self.verbose = test_context.verbose  # Set to True for verbose output
 
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            set_log_level(logging.DEBUG)
-            logger.debug("\n")  # Add newline before test output for better readability
-        else:
-            reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            reset_log_level()
+        setup_test_output(self, verbose=self.verbose)
 
     def test_01_single_model(self):
         # Create a model builder
@@ -161,24 +147,14 @@ class TestModel(unittest.TestCase):
         self.assertEqual(model.info.num_worlds, num_worlds)
 
 
-class TestModelConversions(unittest.TestCase):
+class TestModelConversions(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
         self.verbose = test_context.verbose  # Set to True to enable verbose output
 
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            set_log_level(logging.DEBUG)
-            logger.debug("\n")  # Add newline before test output for better readability
-        else:
-            reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            reset_log_level()
+        setup_test_output(self, verbose=self.verbose)
 
     def test_01_model_conversions_consistency_fourbar_from_builder(self):
         """
@@ -215,7 +191,7 @@ class TestModelConversions(unittest.TestCase):
         """
         Test that the Newton to Kamino model conversion of a fourbar model with
         distinct per-shape friction/restitution overrides is consistent,
-        exercising the materials dedup path.
+        exercising per-shape contact properties.
         """
         builder_newton: ModelBuilder = ModelBuilder()
         SolverKamino.register_custom_attributes(builder_newton)
@@ -281,7 +257,7 @@ class TestModelConversions(unittest.TestCase):
         """
         Test that the Newton to Kamino model conversion of a box-on-plane model
         with distinct per-shape materials loaded from USD is consistent,
-        exercising both multi-world duplication and the materials dedup path.
+        exercising both multi-world duplication and per-shape contact properties.
         """
         asset_file = get_kamino_basics_asset("box_on_plane.usda")
 
@@ -961,138 +937,15 @@ class TestModelConversions(unittest.TestCase):
                 else:
                     np.testing.assert_array_equal(kamino.joints.friction_cts_axis.numpy(), [])
 
-    def test_40_model_conversions_materials_dedup_from_shared_and_distinct_shape_properties(self):
-        """
-        Test that Newton->Kamino conversion deduplicates materials by
-        (static_friction, restitution): shapes sharing identical values collapse
-        onto the same Kamino material, while shapes with distinct values register
-        separate materials.
-        """
-        builder_newton: ModelBuilder = ModelBuilder()
-        SolverKamino.register_custom_attributes(builder_newton)
 
-        builder_newton.begin_world()
-        bid = builder_newton.add_link(
-            label="body0",
-            mass=1.0,
-            inertia=wp.mat33f(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
-            lock_inertia=True,
-        )
-        # Two shapes sharing the same material properties
-        builder_newton.add_shape_box(
-            label="shapeA0",
-            body=bid,
-            hx=0.05,
-            hy=0.05,
-            hz=0.05,
-            cfg=newton.ModelBuilder.ShapeConfig(mu=0.3, restitution=0.1),
-        )
-        builder_newton.add_shape_box(
-            label="shapeA1",
-            body=bid,
-            hx=0.05,
-            hy=0.05,
-            hz=0.05,
-            xform=wp.transformf(wp.vec3f(0.2, 0.0, 0.0), wp.quat_identity(dtype=wp.float32)),
-            cfg=newton.ModelBuilder.ShapeConfig(mu=0.3, restitution=0.1),
-        )
-        # A third shape with distinct material properties
-        builder_newton.add_shape_box(
-            label="shapeB",
-            body=bid,
-            hx=0.05,
-            hy=0.05,
-            hz=0.05,
-            xform=wp.transformf(wp.vec3f(0.4, 0.0, 0.0), wp.quat_identity(dtype=wp.float32)),
-            cfg=newton.ModelBuilder.ShapeConfig(mu=0.6, restitution=0.25),
-        )
-        builder_newton.add_joint_fixed(parent=-1, child=bid)
-        builder_newton.end_world()
-
-        model_newton: Model = builder_newton.finalize(skip_validation_joints=True, device=self.default_device)
-        model_kamino: ModelKamino = ModelKamino.from_newton(model_newton)
-
-        # Default material (index 0) plus 2 distinct registered materials
-        self.assertEqual(model_kamino.size.sum_of_num_materials, 3)
-
-        geom_material = model_kamino.geoms.material.numpy()
-        # The two shapes sharing properties must resolve to the same material id
-        self.assertEqual(geom_material[0], geom_material[1])
-        # The shape with distinct properties must resolve to a different material id
-        self.assertNotEqual(geom_material[0], geom_material[2])
-        # Neither matches Kamino's own default material properties
-        self.assertNotEqual(geom_material[0], 0)
-        self.assertNotEqual(geom_material[2], 0)
-
-        static_friction = model_kamino.materials.static_friction.numpy()
-        restitution = model_kamino.materials.restitution.numpy()
-        np.testing.assert_allclose(static_friction[geom_material[0]], 0.3, atol=1e-6)
-        np.testing.assert_allclose(restitution[geom_material[0]], 0.1, atol=1e-6)
-        np.testing.assert_allclose(static_friction[geom_material[2]], 0.6, atol=1e-6)
-        np.testing.assert_allclose(restitution[geom_material[2]], 0.25, atol=1e-6)
-
-    def test_41_model_conversions_noncollidable_shape_has_no_material(self):
-        """
-        Test that a shape without shape collision enabled converts to a Kamino
-        geom with no material assigned (material index -1), even when it shares
-        material properties with a collidable shape.
-        """
-        builder_newton: ModelBuilder = ModelBuilder()
-        SolverKamino.register_custom_attributes(builder_newton)
-
-        builder_newton.begin_world()
-        bid = builder_newton.add_link(
-            label="body0",
-            mass=1.0,
-            inertia=wp.mat33f(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
-            lock_inertia=True,
-        )
-        builder_newton.add_shape_box(
-            label="collidable",
-            body=bid,
-            hx=0.05,
-            hy=0.05,
-            hz=0.05,
-            cfg=newton.ModelBuilder.ShapeConfig(mu=0.4, restitution=0.2, has_shape_collision=True),
-        )
-        builder_newton.add_shape_box(
-            label="visual_only",
-            body=bid,
-            hx=0.05,
-            hy=0.05,
-            hz=0.05,
-            xform=wp.transformf(wp.vec3f(0.2, 0.0, 0.0), wp.quat_identity(dtype=wp.float32)),
-            cfg=newton.ModelBuilder.ShapeConfig(mu=0.4, restitution=0.2, has_shape_collision=False),
-        )
-        builder_newton.add_joint_fixed(parent=-1, child=bid)
-        builder_newton.end_world()
-
-        model_newton: Model = builder_newton.finalize(skip_validation_joints=True, device=self.default_device)
-        model_kamino: ModelKamino = ModelKamino.from_newton(model_newton)
-
-        geom_material = model_kamino.geoms.material.numpy()
-        self.assertNotEqual(geom_material[0], -1)
-        self.assertEqual(geom_material[1], -1)
-
-
-class TestStateControlConversions(unittest.TestCase):
+class TestStateControlConversions(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.default_device = wp.get_device(test_context.device)
         self.verbose = test_context.verbose  # Set to True to enable verbose output
 
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            set_log_level(logging.DEBUG)
-            logger.debug("\n")  # Add newline before test output for better readability
-        else:
-            reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            reset_log_level()
+        setup_test_output(self, verbose=self.verbose)
 
     def test_01_state_conversions(self):
         """
@@ -1148,7 +1001,9 @@ class TestStateControlConversions(unittest.TestCase):
         self.assertIs(state_kamino.dq_j, state_newton.joint_qd)
         self.assertIs(state_kamino.q_j_p, state_newton.joint_q_prev)
         self.assertIs(state_kamino.lambda_kin_j, state_newton.joint_lambdas)
-        self.assertIsNot(state_kamino.lambda_dyn_j, state_newton.joint_lambdas)
+        self.assertIs(state_kamino.lambda_dyn_j, state_newton.joint_lambdas_dyn)
+        self.assertIs(state_kamino.lambda_f_j, state_newton.joint_lambdas_f)
+        self.assertIs(state_kamino.lambda_tau_j, state_newton.joint_lambdas_tau)
 
         state_newton_converted: State = StateKamino.to_newton(model_newton, state_kamino)
         self.assertIsInstance(state_newton_converted.body_q, wp.array)
@@ -1166,6 +1021,78 @@ class TestStateControlConversions(unittest.TestCase):
         self.assertIs(state_newton_converted.joint_lambdas_dyn, state_kamino.lambda_dyn_j)
         self.assertIs(state_newton_converted.joint_lambdas_f, state_kamino.lambda_f_j)
         self.assertIs(state_newton_converted.joint_lambdas_tau, state_kamino.lambda_tau_j)
+
+    def test_02_joint_multiplier_dof_layout(self):
+        """
+        Test that per-DoF Newton multipliers map to the Kamino constraint rows of the matching DoF.
+        """
+        # Two worlds with two revolute joints each. Effort-limit rows sit on DoFs 0 and 3,
+        # friction rows on DoFs 1 and 3, so the rows of world 1 are not its leading DoFs.
+        builder = ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        # (effort-limited actuator, friction) per joint, per world
+        worlds = (((True, False), (False, True)), ((False, False), (True, True)))
+        for world_joints in worlds:
+            builder.begin_world()
+            parent, joints = -1, []
+            for actuated, has_friction in world_joints:
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-2), lock_inertia=True)
+                drive = {"effort_limit": 0.5, "target_ke": 10.0, "target_kd": 1.0} if actuated else {}
+                joints.append(
+                    builder.add_joint_revolute(
+                        parent,
+                        body,
+                        axis=newton.Axis.Y,
+                        armature=0.01,
+                        friction=0.01 if has_friction else 0.0,
+                        actuator_mode=newton.JointTargetMode.POSITION if actuated else None,
+                        **drive,
+                    )
+                )
+                parent = body
+            builder.add_articulation(joints)
+            builder.end_world()
+        model_newton: Model = builder.finalize(device=self.default_device)
+        model_kamino: ModelKamino = ModelKamino.from_newton(model_newton)
+        self.assertEqual(model_newton.joint_dof_count, 4)
+        self.assertEqual(model_kamino.size.sum_of_num_effort_joint_cts, 2)
+        self.assertEqual(model_kamino.size.sum_of_num_friction_joint_cts, 2)
+
+        state_newton: State = model_newton.state()
+        values = {
+            name: np.arange(4, dtype=np.float32) + offset
+            for name, offset in (("joint_lambdas_dyn", 10.0), ("joint_lambdas_f", 20.0), ("joint_lambdas_tau", 30.0))
+        }
+        for name, array in values.items():
+            getattr(state_newton, name).assign(array)
+
+        # Gather: each row takes the value of its own DoF.
+        state_kamino = StateKamino.from_newton(model_kamino.size, model_newton, state_newton)
+        rows = model_kamino.data().joints
+        gather_joint_multipliers(model_kamino, state_kamino, rows)
+        np.testing.assert_array_equal(rows.lambda_tau_j.numpy(), values["joint_lambdas_tau"][[0, 3]])
+        np.testing.assert_array_equal(rows.lambda_f_j.numpy(), values["joint_lambdas_f"][[1, 3]])
+
+        # Scatter: each DoF gets its row's value, or zero without a row.
+        for name in values:
+            getattr(state_newton, name).fill_(-1.0)
+        scatter_joint_multipliers(model_kamino, rows, state_kamino)
+        np.testing.assert_array_equal(state_newton.joint_lambdas_tau.numpy(), [30.0, 0.0, 0.0, 33.0])
+        np.testing.assert_array_equal(state_newton.joint_lambdas_f.numpy(), [0.0, 21.0, 0.0, 23.0])
+        dyn = state_newton.joint_lambdas_dyn.numpy()
+        self.assertTrue(np.all((dyn == 0.0) | (dyn == values["joint_lambdas_dyn"])))
+        self.assertEqual(np.count_nonzero(dyn), model_kamino.size.sum_of_num_dynamic_joint_cts)
+
+        # A solver step reports saturated actuator efforts on the actuated DoFs of both worlds.
+        model_newton.set_gravity((0.0, 0.0, 0.0))
+        solver = SolverKamino(model_newton, SolverKamino.Config())
+        state_0, state_1 = model_newton.state(), model_newton.state()
+        control = model_newton.control()
+        control.joint_target_q.assign([2.0, 0.0, 0.0, 2.0])
+        solver.step(state_0, state_1, control, None, 0.002)
+        efforts = state_1.joint_lambdas_tau.numpy()
+        np.testing.assert_array_equal(efforts[[1, 2]], [0.0, 0.0])
+        self.assertTrue(np.all(np.abs(efforts[[0, 3]]) > 0.0))
 
     def test_10_control_conversions(self):
         """
@@ -1235,110 +1162,6 @@ class TestStateControlConversions(unittest.TestCase):
             control_newton,
             attributes=["joint_f", "joint_target_q", "joint_target_qd"],
         )
-
-
-class TestConvertModelMaterials(unittest.TestCase):
-    def setUp(self):
-        if not test_context.setup_done:
-            setup_tests(clear_cache=False)
-        self.default_device = wp.get_device(test_context.device)
-
-    def tearDown(self):
-        self.default_device = None
-
-    def _build_two_material_model(self) -> tuple[Model, ModelKamino]:
-        """Build a model with 2 shapes sharing a material and 1 shape with a distinct one."""
-        builder = ModelBuilder()
-        SolverKamino.register_custom_attributes(builder)
-
-        builder.begin_world()
-        bid = builder.add_link(
-            label="body0",
-            mass=1.0,
-            inertia=wp.mat33f(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
-            lock_inertia=True,
-        )
-        builder.add_shape_box(
-            label="shapeA0",
-            body=bid,
-            hx=0.05,
-            hy=0.05,
-            hz=0.05,
-            cfg=newton.ModelBuilder.ShapeConfig(mu=0.3, restitution=0.1),
-        )
-        builder.add_shape_box(
-            label="shapeA1",
-            body=bid,
-            hx=0.05,
-            hy=0.05,
-            hz=0.05,
-            xform=wp.transformf(wp.vec3f(0.2, 0.0, 0.0), wp.quat_identity(dtype=wp.float32)),
-            cfg=newton.ModelBuilder.ShapeConfig(mu=0.3, restitution=0.1),
-        )
-        builder.add_shape_box(
-            label="shapeB",
-            body=bid,
-            hx=0.05,
-            hy=0.05,
-            hz=0.05,
-            xform=wp.transformf(wp.vec3f(0.4, 0.0, 0.0), wp.quat_identity(dtype=wp.float32)),
-            cfg=newton.ModelBuilder.ShapeConfig(mu=0.6, restitution=0.25),
-        )
-        builder.add_joint_fixed(parent=-1, child=bid)
-        builder.end_world()
-
-        model = builder.finalize(skip_validation_joints=True, device=self.default_device)
-        model_kamino = ModelKamino.from_newton(model)
-        return model, model_kamino
-
-    def test_00_updates_material_properties_in_place_from_first_shape(self):
-        """Non-conflicting per-shape updates propagate to the material and pair tables."""
-        model, model_kamino = self._build_two_material_model()
-        geom_material = model_kamino.geoms.material.numpy()
-        mat_a, mat_b = int(geom_material[0]), int(geom_material[2])
-        self.assertEqual(int(geom_material[1]), mat_a)
-        self.assertNotEqual(mat_a, mat_b)
-
-        first_shape = compute_material_first_shape(model_kamino.geoms.material, model_kamino.materials.num_materials)
-        conflict = wp.empty(1, dtype=wp.int32, device=self.default_device)
-
-        # Consistently update both shapes sharing material A, and the shape with material B.
-        mu_np = model.shape_material_mu.numpy()
-        restitution_np = model.shape_material_restitution.numpy()
-        mu_np[0] = mu_np[1] = 0.55
-        restitution_np[0] = restitution_np[1] = 0.35
-        mu_np[2] = 0.8
-        restitution_np[2] = 0.9
-        model.shape_material_mu.assign(mu_np)
-        model.shape_material_mu_static.assign(mu_np)
-        model.shape_material_restitution.assign(restitution_np)
-
-        convert_model_materials(model, model_kamino, first_shape, conflict)
-
-        static_friction = model_kamino.materials.static_friction.numpy()
-        dynamic_friction = model_kamino.materials.dynamic_friction.numpy()
-        restitution = model_kamino.materials.restitution.numpy()
-        np.testing.assert_allclose(static_friction[mat_a], 0.55, atol=1e-6)
-        np.testing.assert_allclose(dynamic_friction[mat_a], 0.55, atol=1e-6)
-        np.testing.assert_allclose(restitution[mat_a], 0.35, atol=1e-6)
-        np.testing.assert_allclose(static_friction[mat_b], 0.8, atol=1e-6)
-        np.testing.assert_allclose(restitution[mat_b], 0.9, atol=1e-6)
-
-    def test_01_conflicting_shape_update_raises(self):
-        """Splitting a material across two shapes that no longer agree must raise."""
-        model, model_kamino = self._build_two_material_model()
-
-        first_shape = compute_material_first_shape(model_kamino.geoms.material, model_kamino.materials.num_materials)
-        conflict = wp.empty(1, dtype=wp.int32, device=self.default_device)
-
-        # Shapes 0 and 1 share a material; give them conflicting friction values.
-        mu_np = model.shape_material_mu.numpy()
-        mu_np[0] = 0.55
-        mu_np[1] = 0.65
-        model.shape_material_mu.assign(mu_np)
-
-        with self.assertRaises(RuntimeError):
-            convert_model_materials(model, model_kamino, first_shape, conflict)
 
 
 ###

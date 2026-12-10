@@ -12,10 +12,15 @@ import warp as wp
 import newton
 from newton._src.solvers.kamino.config import ConstrainedDynamicsConfig, ConstraintStabilizationConfig
 from newton.solvers import SolverKamino
+from newton.tests.kamino import setup_test_output, setup_tests
+from newton.tests.unittest_utils import NewtonTestCase, requires
 
 
-class TestKaminoConstraintCompliance(unittest.TestCase):
+class TestKaminoConstraintCompliance(NewtonTestCase):
     """Compare small physical systems with analytical implicit updates."""
+
+    def setUp(self):
+        setup_test_output(self)
 
     @classmethod
     def setUpClass(cls):
@@ -61,8 +66,7 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
         preconditioning=False,
         unilateral_solver="pgs",
         linear_solver=None,
-        speculative=False,
-        internal=False,
+        owned=False,
         collect_solver_info=False,
         compute_solution_metrics=True,
         schur=None,
@@ -78,11 +82,9 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
             dynamics=ConstrainedDynamicsConfig(
                 preconditioning=preconditioning,
                 linear_solver_type=linear_solver or ("CR" if sparse else "LLTB"),
-                cull_speculative_contacts=not speculative,
             ),
             compute_solution_metrics=compute_solution_metrics,
             collect_solver_info=collect_solver_info,
-            use_collision_detector=internal,
         )
         config.scc.unilateral_solver = unilateral_solver
         config.scc.use_schur_complement = schur
@@ -92,15 +94,15 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
         config.padmm.max_iterations = 300
         config.padmm.primal_tolerance = 1.0e-7
         config.padmm.dual_tolerance = 1.0e-7
-        config.padmm.compl_tolerance = 1.0e-7
-        return SolverKamino(model, config=config)
+        pipeline = newton.CollisionPipeline(model) if owned else None
+        return SolverKamino(model, config=config, collision_pipeline=pipeline)
 
     def _step(self, model, solver, *, dt=0.01, state_in=None, contacts=None):
         """Advance one step and check finite velocities and the constraint residual."""
         state_in = model.state() if state_in is None else state_in
         state_out = model.state()
-        pipeline = newton.CollisionPipeline(model)
-        if contacts is None:
+        if contacts is None and solver.collision_pipeline is None:
+            pipeline = newton.CollisionPipeline(model)
             contacts = pipeline.contacts()
             pipeline.collide(state_in, contacts)
         solver.step(state_in, state_out, model.control(), contacts, dt=dt)
@@ -114,15 +116,15 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
         """Match the end-step spring-damper law with Euler and midpoint contact evaluation."""
         dt, stiffness, damping, gap, velocity, gravity = 0.01, 5000.0, 20.0, -0.02, -0.3, -10.0
         model = self._sphere(stiffness=stiffness, damping=damping, gap=gap, velocity=velocity, gravity=gravity)
-        for backend, (integrator, internal) in product(
-            ("scc", "padmm"), (("euler", False), ("moreau", True), ("moreau", False))
+        for backend, (integrator, owned) in product(
+            ("scc", "padmm"), (("euler", False), ("euler", True), ("moreau", True))
         ):
             for sparse in (False, True):
                 for preconditioning in (False, True) if backend == "padmm" else (False,):
                     with self.subTest(
                         backend=backend,
                         integrator=integrator,
-                        internal=internal,
+                        owned=owned,
                         sparse=sparse,
                         preconditioning=preconditioning,
                     ):
@@ -134,10 +136,10 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
                             sparse=sparse,
                             preconditioning=preconditioning,
                             integrator=integrator,
-                            internal=internal,
+                            owned=owned,
                         )
                         state = self._step(model, solver, dt=dt)
-                        position_dt = dt * (0.5 if integrator == "moreau" and internal else 1.0)
+                        position_dt = dt * (0.5 if integrator == "moreau" and owned else 1.0)
                         evaluated_gap = gap + (dt - position_dt) * velocity
                         expected = (velocity + dt * gravity - dt * stiffness * evaluated_gap) / (
                             1.0 + dt * (stiffness * position_dt + damping)
@@ -167,7 +169,7 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
                     delta=0.0,
                 )
                 solver = self._solver(
-                    model, constraints, sparse=True, integrator=integrator, internal=integrator == "moreau"
+                    model, constraints, sparse=True, integrator=integrator, owned=integrator == "moreau"
                 )
                 state = self._step(model, solver, dt=dt)
                 position_dt = dt * (0.5 if integrator == "moreau" else 1.0)
@@ -256,7 +258,7 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
                         backend=backend,
                         sparse=sparse,
                         integrator=integrator,
-                        internal=integrator == "moreau",
+                        owned=integrator == "moreau",
                     )
                     state_in = model.state()
                     newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
@@ -293,7 +295,7 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
         """Keep gap closing and hard-contact restitution independent of the positional speed cap."""
         constraints = ConstraintStabilizationConfig(contact_recovery_time=0.1, contact_recovery_speed=0.0, delta=0.0)
         model = self._sphere(gap=0.005, gravity=0.0, velocity=-0.2)
-        solver = self._solver(model, constraints, speculative=True)
+        solver = self._solver(model, constraints)
         state = self._step(model, solver)
         # The body can close the gap without an impulse; damping or capping the
         # positive gap would stop it prematurely.
@@ -309,6 +311,16 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
                 else:
                     expected = 0.5
                 self.assertAlmostEqual(float(state.body_qd.numpy()[0, 2]), expected, delta=2.0e-5)
+
+        # Separated contacts rebound fully once they close within the step, and not before
+        constraints.contact_compliance = False
+        for backend in ("scc", "padmm"):
+            for gap, restitution, expected in ((0.015, 1.0, -1.0), (0.005, 0.5, 0.5), (0.005, 1.0, 1.0)):
+                with self.subTest(backend=backend, gap=gap, restitution=restitution):
+                    model = self._sphere(gap=gap, gravity=0.0, velocity=-1.0, restitution=restitution)
+                    solver = self._solver(model, constraints, backend=backend)
+                    state = self._step(model, solver)
+                    self.assertAlmostEqual(float(state.body_qd.numpy()[0, 2]), expected, delta=2.0e-5)
 
     def test_material_refresh_and_contact_removal(self):
         """Refresh material compliance and clear retired contact rows in reused solver storage."""
@@ -412,13 +424,6 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
                     wp.capture_launch(capture.graph)
                     self.assertAlmostEqual(float(state_out.body_qd.numpy()[0, 2]), -0.08, delta=2.0e-5)
 
-    def test_internal_collision_materials(self):
-        """Resolve shape materials for contacts generated by Kamino's internal pipeline."""
-        model = self._sphere()
-        solver = self._solver(model, ConstraintStabilizationConfig(contact_compliance=True, delta=0.0), internal=True)
-        state = self._step(model, solver)
-        self.assertAlmostEqual(float(state.body_qd.numpy()[0, 2]), -0.08, delta=2.0e-5)
-
     def test_legacy_model_configuration(self):
         """Preserve legacy model recovery fractions when Python supplies new recovery settings."""
         model = self._sphere(gap=-0.02, gravity=0.0, register_attributes=True)
@@ -441,6 +446,69 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
         state = self._step(model, solver)
         expected = 0.25 * 0.02 / 0.01
         self.assertAlmostEqual(float(state.body_qd.numpy()[0, 2]), expected, delta=2.0e-5)
+
+    @requires("pxr.Usd", "newton_usd_schemas")
+    def test_usd_compliant_contact_response(self):
+        """Match an imported compliant contact response with the builder-created equivalent."""
+        from pxr import Sdf, Usd
+
+        layer = Sdf.Layer.CreateAnonymous(".usda")
+        self.assertTrue(
+            layer.ImportFromString("""
+#usda 1.0
+(
+    upAxis = "Z"
+    metersPerUnit = 1
+    kilogramsPerUnit = 1
+)
+def PhysicsScene "Scene" (prepend apiSchemas = ["NewtonKaminoSceneAPI"])
+{
+    vector3f physics:gravityDirection = (0, 0, -1)
+    float physics:gravityMagnitude = 10
+    uniform token newton:kamino:dynamicsSolver = "scc"
+    uniform bool newton:kamino:constraints:contactCompliance = true
+}
+def Material "Contact" (prepend apiSchemas = ["PhysicsMaterialAPI", "NewtonMaterialAPI"])
+{
+    float physics:staticFriction = 0
+    float physics:dynamicFriction = 0
+    float newton:contactStiffness = 500
+    float newton:contactDamping = 20
+}
+def Sphere "Ball" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsCollisionAPI", "MaterialBindingAPI"]
+)
+{
+    double radius = 0.1
+    float physics:mass = 1
+    double3 xformOp:translate = (0, 0, 0.1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    rel material:binding:physics = </Contact>
+}
+def Cube "Ground" (prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"])
+{
+    double size = 2
+    double3 xformOp:translate = (0, 0, -0.05)
+    double3 xformOp:scale = (1, 1, 0.05)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    rel material:binding:physics = </Contact>
+}
+""")
+        )
+        builder = newton.ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_usd(Usd.Stage.Open(layer), load_visual_shapes=False)
+        imported = builder.finalize(device="cpu")
+        solver = SolverKamino(imported)
+        self.assertEqual(solver._config.dynamics_solver, "scc")
+
+        with wp.ScopedDevice("cpu"):
+            reference = self._sphere()
+        reference_solver = self._solver(reference, ConstraintStabilizationConfig(contact_compliance=True))
+        actual = self._step(imported, solver)
+        expected = self._step(reference, reference_solver)
+        self.assertAlmostEqual(float(expected.body_qd.numpy()[0, 2]), -0.08, delta=2.0e-5)
+        np.testing.assert_allclose(actual.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5)
 
     def test_heterogeneous_worlds(self):
         """Keep different material laws and an empty world isolated in packed constraint storage."""
@@ -567,7 +635,7 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
                     unilateral_solver=subsolver,
                     schur=True,
                     integrator=integrator,
-                    internal=integrator == "moreau",
+                    owned=integrator == "moreau",
                 )
                 state_in = model.state()
                 newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
@@ -583,4 +651,5 @@ class TestKaminoConstraintCompliance(unittest.TestCase):
 
 if __name__ == "__main__":
     newton.utils.setup_console_logging()
+    setup_tests()
     unittest.main()
