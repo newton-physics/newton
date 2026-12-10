@@ -6824,6 +6824,24 @@ def Xform "Articulation" (
         self.assertIsNone(builder.shape_source[result["path_shape_map"][shape_path]].texture)
 
     @requires("pxr.Usd")
+    def test_udim_texture_with_resolved_pattern(self):
+        """Detect a UDIM texture from its authored path when the resolver also resolves the pattern."""
+        from pxr import Sdf, Usd, UsdShade
+
+        stage = Usd.Stage.CreateInMemory()
+        albedo = UsdShade.Shader.Define(stage, "/Material/Albedo")
+        file_attr = albedo.CreateInput("file", Sdf.ValueTypeNames.Asset).GetAttr()
+        # Kit's resolver returns the whole pattern as one percent-encoded URL instead of leaving it unresolved.
+        resolved = "https://example.com/albedo.%3CUDIM%3E.png"
+        for authored in ("albedo.<UDIM>.png", "https://example.com/albedo.<UDIM>.png"):
+            with self.subTest(authored=authored):
+                file_attr.Set(Sdf.AssetPath(authored))
+                asset = Sdf.AssetPath(authored, resolved)
+                texture = usd_utils._resolve_color_texture_asset(asset, albedo.GetPrim(), file_attr)
+                self.assertIsInstance(texture, _UdimTexture)
+                self.assertTrue(texture.path.endswith("albedo.<UDIM>.png"))
+
+    @requires("pxr.Usd")
     def test_uvless_textured_visual_mesh_disables_uv_sampling(self):
         """Verify a full visual mesh retains its texture when UVs are unavailable."""
         stage, shape_path = self._build_uvless_textured_visual_mesh_stage(material_subset=False)

@@ -1871,7 +1871,9 @@ def _resolve_asset_path(
             return resolved_attr_path
 
     if isinstance(asset, Sdf.AssetPath):
-        if asset.resolvedPath:
+        # A resolver may resolve a UDIM pattern itself, and Kit's resolver percent-encodes ``<UDIM>``. Detect UDIM
+        # from the authored path instead, as UsdImaging does.
+        if asset.resolvedPath and not UsdShade.UdimUtils.IsUdimIdentifier(asset.path):
             return asset.resolvedPath
         asset_path = asset.path
     elif isinstance(asset, os.PathLike):
