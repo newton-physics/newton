@@ -3516,6 +3516,36 @@ def _body_body_contact_damping_stops_thin_plate(test, device):
     test.assertLess(abs(float(state_0.body_qd.numpy()[body, 2])), 0.05)
 
 
+def _body_particle_contact_damping_lands_particle(test, device):
+    """Land a light particle with the default contact damping at any iteration count.
+
+    The damper must stroke only over the penetration gained after touching. Stroking over the free
+    flight that closes a step-start gap makes it exceed the stopping force, and an even iteration
+    count then ends the step deep in the ground, from where the particle is ejected.
+    """
+    radius = 0.001
+    for iterations in (1, 2):
+        with test.subTest(iterations=iterations):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+            builder.add_ground_plane()
+            builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.006), vel=wp.vec3(0.0, 0.0, -1.0), mass=5.0e-6, radius=radius)
+            builder.color()
+            model = builder.finalize(device=device)
+            solver = newton.solvers.SolverVBD(model, iterations=iterations, particle_enable_self_contact=False)
+            pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.005)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            heights = []
+            for _ in range(8):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, 0.002)
+                state_0, state_1 = state_1, state_0
+                heights.append(float(state_0.particle_q.numpy()[0, 2]))
+            test.assertGreater(min(heights), 0.5 * radius)
+            test.assertAlmostEqual(heights[-1], radius, delta=0.05 * radius)
+
+
 def _spring_damping_is_axial(test, device):
     """Spring damping damps length change, not tangential rigid rotation."""
     with wp.ScopedDevice(device):
@@ -7982,6 +8012,12 @@ add_function_test(
     TestSolverVBD,
     "test_body_body_contact_damping_stops_thin_plate",
     _body_body_contact_damping_stops_thin_plate,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_body_particle_contact_damping_lands_particle",
+    _body_particle_contact_damping_lands_particle,
     devices=devices,
 )
 add_function_test(

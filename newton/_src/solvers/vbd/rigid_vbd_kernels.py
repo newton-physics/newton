@@ -2154,17 +2154,23 @@ def _compute_body_particle_contact_force(
 
     All geometry and kinematics (distance, contact radius, normal, relative displacement) are
     resolved by the caller.  This function only computes the contact force and
-    Hessian from those scalar/vector inputs. Damping acts only while the gap closes.
+    Hessian from those scalar/vector inputs. Damping acts only while the gap closes, and only over
+    the penetration gained in this step: a contact separated at the step start is damped from the
+    moment it touches, not over the free flight before it (see
+    :func:`_evaluate_rigid_contact_for_body`).
     """
     dE_dD, d2E_dDdD = _evaluate_rigid_soft_contact_force_norm(distance, collision_radius, ke, use_log_barrier)
     f_n = -dE_dD
     force = n * f_n
     hessian = d2E_dDdD * wp.outer(n, n)
 
-    if wp.dot(n, relative_translation) < 0.0:
+    # Normal stroke since touching; the step-start penetration is (collision_radius - distance) + approach.
+    approach = wp.dot(n, relative_translation)
+    approach += wp.max(-(collision_radius - distance + approach), 0.0)
+    if approach < 0.0:
         damping_hessian = (kd / dt) * wp.outer(n, n)
         hessian = hessian + damping_hessian
-        force = force - damping_hessian * relative_translation
+        force = force - (kd / dt) * approach * n
 
     eps_u = friction_epsilon * dt
     friction_force, friction_hessian = compute_projected_isotropic_friction(mu, f_n, n, relative_translation, eps_u)
