@@ -21,25 +21,25 @@ Newton is a [Linux Foundation](https://www.linuxfoundation.org/) project that is
 
 ## Solvers
 
-Newton includes these solvers in [`newton.solvers`](https://newton-physics.github.io/newton/latest/api/newton_solvers.html):
+Newton includes these solvers in [`newton.solvers`](https://newton-physics.github.io/newton/1.9.0/api/newton_solvers.html):
 
 | Solver | What it simulates | Docs |
 | --- | --- | --- |
-| **MuJoCo** | Rigid bodies and articulated robots in generalized coordinates, with MJCF workflows. Runs on the GPU through [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp) or on the CPU through the [MuJoCo](https://github.com/google-deepmind/mujoco) C backend. | [Guide](https://newton-physics.github.io/newton/latest/solvers/mujoco.html), [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverMuJoCo.html) |
-| **Kamino** | Constrained rigid mechanisms in maximal coordinates, with kinematic loops, hard frictional contacts, and impacts. Developed by Disney Research. | [Guide](https://newton-physics.github.io/newton/latest/solvers/kamino.html), [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverKamino.html) |
-| **Steel** | Skild AI's rigid-body solver for articulated robots in generalized coordinates, with a guide for porting PhysX scenes. | [Guide](https://newton-physics.github.io/newton/latest/solvers/steel.html), [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverSteel.html), [steel.skild.ai](https://steel.skild.ai/) |
-| **VBD** | Cloth, soft bodies, rigid bodies, and their interactions in one Vertex Block Descent solve. | [Guide](https://newton-physics.github.io/newton/latest/solvers/vbd.html), [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverVBD.html) |
-| **Implicit MPM** | Granular, elasto-plastic, and viscous materials such as sand and snow, with the implicit material point method. | [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverImplicitMPM.html) |
-| **Style3D** | Cloth with projective dynamics. Developed by [Style3D](https://www.style3d.com/). | [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverStyle3D.html) |
-| **Featherstone** | Articulated rigid bodies in generalized coordinates, plus particles and soft bodies. Differentiable. | [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverFeatherstone.html) |
-| **XPBD** | Rigid bodies, joints, particles, and cloth with extended position-based dynamics in maximal coordinates. | [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverXPBD.html) |
-| **Semi-Implicit** | Rigid bodies, particles, cloth, and soft bodies with semi-implicit Euler integration in maximal coordinates. Differentiable. | [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverSemiImplicit.html) |
+| **MuJoCo** | Rigid bodies and articulated robots in generalized coordinates, with MJCF workflows. Runs on the GPU through [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp) or on the CPU through the [MuJoCo](https://github.com/google-deepmind/mujoco) C backend. | [Guide](https://newton-physics.github.io/newton/1.9.0/solvers/mujoco.html), [API](https://newton-physics.github.io/newton/1.9.0/api/_generated/newton.solvers.SolverMuJoCo.html) |
+| **Kamino** | Constrained rigid mechanisms in maximal coordinates, with kinematic loops, hard frictional contacts, and impacts. Developed by Disney Research. | [Guide](https://newton-physics.github.io/newton/1.9.0/solvers/kamino.html), [API](https://newton-physics.github.io/newton/1.9.0/api/_generated/newton.solvers.SolverKamino.html) |
+| **Steel** | Skild AI's rigid-body solver for articulated robots in generalized coordinates, with a guide for porting PhysX scenes. | [Guide](https://newton-physics.github.io/newton/1.9.0/solvers/steel.html), [API](https://newton-physics.github.io/newton/1.9.0/api/_generated/newton.solvers.SolverSteel.html), [steel.skild.ai](https://steel.skild.ai/) |
+| **VBD** | Cloth, soft bodies, rigid bodies, and their interactions in one Vertex Block Descent solve. | [Guide](https://newton-physics.github.io/newton/1.9.0/solvers/vbd.html), [API](https://newton-physics.github.io/newton/1.9.0/api/_generated/newton.solvers.SolverVBD.html) |
+| **Implicit MPM** | Granular, elasto-plastic, and viscous materials such as sand and snow, with the implicit material point method. | [API](https://newton-physics.github.io/newton/1.9.0/api/_generated/newton.solvers.SolverImplicitMPM.html) |
+| **Style3D** | Cloth with projective dynamics. Developed by [Style3D](https://www.style3d.com/). | [API](https://newton-physics.github.io/newton/1.9.0/api/_generated/newton.solvers.SolverStyle3D.html) |
+| **Featherstone** | Articulated rigid bodies in generalized coordinates, plus particles and soft bodies. Differentiable. | [API](https://newton-physics.github.io/newton/1.9.0/api/_generated/newton.solvers.SolverFeatherstone.html) |
+| **XPBD** | Rigid bodies, joints, particles, and cloth with extended position-based dynamics in maximal coordinates. | [API](https://newton-physics.github.io/newton/1.9.0/api/_generated/newton.solvers.SolverXPBD.html) |
+| **Semi-Implicit** | Rigid bodies, particles, cloth, and soft bodies with semi-implicit Euler integration in maximal coordinates. Differentiable. | [API](https://newton-physics.github.io/newton/1.9.0/api/_generated/newton.solvers.SolverSemiImplicit.html) |
 
 **Coupled solvers.** Newton can split one simulation step across several solvers. Each solver owns part of the scene, and the solvers exchange forces, poses, and constraints through a shared `Model`. This lets each material be handled by the solver best suited to it: a MuJoCo or Kamino robot interacting with VBD cloth and soft bodies, rigid bodies or soft bodies falling into MPM granular material, or a closed linkage split between Kamino and MuJoCo.
 
-See the [coupling guide](https://newton-physics.github.io/newton/latest/concepts/coupling.html) and the [multiphysics examples](https://github.com/newton-physics/newton/tree/main/newton/examples/multiphysics) to get started. The coupling framework is available in [`newton.solvers.experimental.coupled`](https://newton-physics.github.io/newton/latest/api/newton_solvers_experimental_coupled.html).
+See the [coupling guide](https://newton-physics.github.io/newton/1.9.0/concepts/coupling.html) and the [multiphysics examples](https://github.com/newton-physics/newton/tree/main/newton/examples/multiphysics) to get started. The coupling framework is available in [`newton.solvers.experimental.coupled`](https://newton-physics.github.io/newton/1.9.0/api/newton_solvers_experimental_coupled.html).
 
-To compare solver features, contact-material support, joint support, and differentiability, see the [solvers guide](https://newton-physics.github.io/newton/latest/solvers/index.html). Each solver's examples are listed [below](https://github.com/newton-physics/newton#examples), and community-maintained solvers are listed under [Community Projects](https://github.com/newton-physics/newton#community-projects).
+To compare solver features, contact-material support, joint support, and differentiability, see the [solvers guide](https://newton-physics.github.io/newton/1.9.0/solvers/index.html). Each solver's examples are listed [below](https://github.com/newton-physics/newton#examples), and community-maintained solvers are listed under [Community Projects](https://github.com/newton-physics/newton#community-projects).
 
 ## Requirements
 
@@ -47,7 +47,7 @@ To compare solver features, contact-material support, joint support, and differe
 - **OS:** Linux (x86-64, aarch64), Windows (x86-64), or macOS (CPU only)
 - **GPU:** NVIDIA GPU (Turing or newer), driver R580 or newer (CUDA 13). No local CUDA Toolkit installation required. macOS runs on CPU.
 
-For detailed system requirements, see the [installation guide](https://newton-physics.github.io/newton/latest/guide/installation.html). For tested configurations and Newton's versioning and deprecation policies, see the [compatibility guide](https://newton-physics.github.io/newton/latest/guide/compatibility.html).
+For detailed system requirements, see the [installation guide](https://newton-physics.github.io/newton/1.9.0/guide/installation.html). For tested configurations and Newton's versioning and deprecation policies, see the [compatibility guide](https://newton-physics.github.io/newton/1.9.0/guide/compatibility.html).
 
 ## Quickstart
 
@@ -56,7 +56,7 @@ pip install "newton[examples]"
 python -m newton.examples
 ```
 
-To install from source with [uv](https://docs.astral.sh/uv/), see the [installation guide](https://newton-physics.github.io/newton/latest/guide/installation.html).
+To install from source with [uv](https://docs.astral.sh/uv/), see the [installation guide](https://newton-physics.github.io/newton/1.9.0/guide/installation.html).
 
 ## Community Projects
 
@@ -1284,11 +1284,11 @@ See [PUBLICATIONS.md](https://github.com/newton-physics/newton/blob/main/PUBLICA
 
 ## Contributing and Development
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for ways to contribute and the pull-request process. The [governance contribution guidelines](https://github.com/newton-physics/newton-governance/blob/main/CONTRIBUTING.md) cover legal requirements, project roles, and approval authority. Use the [development guide](https://newton-physics.github.io/newton/latest/guide/development.html) for environment setup and development workflows. Code and public API changes must follow the [source code guidelines](CODING_GUIDELINES.rst); reviewers may use the suggested [review guidelines](REVIEW_GUIDELINES.rst).
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for ways to contribute and the pull-request process. The [governance contribution guidelines](https://github.com/newton-physics/newton-governance/blob/main/CONTRIBUTING.md) cover legal requirements, project roles, and approval authority. Use the [development guide](https://newton-physics.github.io/newton/1.9.0/guide/development.html) for environment setup and development workflows. Code and public API changes must follow the [source code guidelines](CODING_GUIDELINES.rst); reviewers may use the suggested [review guidelines](REVIEW_GUIDELINES.rst).
 
 ## Support and Community Discussion
 
-For questions, please consult the [Newton documentation](https://newton-physics.github.io/newton/latest/guide/overview.html) first before creating [a discussion in the main repository](https://github.com/newton-physics/newton/discussions).
+For questions, please consult the [Newton documentation](https://newton-physics.github.io/newton/1.9.0/guide/overview.html) first before creating [a discussion in the main repository](https://github.com/newton-physics/newton/discussions).
 
 ## Code of Conduct
 
