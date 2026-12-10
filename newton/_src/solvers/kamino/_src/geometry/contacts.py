@@ -23,8 +23,6 @@ supporting both a Z-up and X-up convention.
   as well as a cache of contact data to warm-start physics solvers.
 """
 
-from __future__ import annotations
-
 import functools
 import logging
 from dataclasses import dataclass, field

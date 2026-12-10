@@ -3,8 +3,6 @@
 
 """Data containers for the Kamino SCC solver."""
 
-from __future__ import annotations
-
 import warp as wp
 
 from ....config import SCCSolverConfig

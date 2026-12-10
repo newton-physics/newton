@@ -137,7 +137,8 @@ def contact_params(
     geom_priority: wp.array[int],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
-    geom_friction: wp.array2d[wp.vec3],
+    friction_a: wp.vec3,
+    friction_b: wp.vec3,
     geom_margin: wp.array2d[float],
     geom_gap: wp.array2d[float],
     geoms: wp.vec2i,
@@ -157,16 +158,16 @@ def contact_params(
     if p1 > p2:
         mix = 1.0
         condim = condim1
-        resolved_friction = geom_friction[worldid, g1]
+        resolved_friction = friction_a
     elif p2 > p1:
         mix = 0.0
         condim = condim2
-        resolved_friction = geom_friction[worldid, g2]
+        resolved_friction = friction_b
     else:
         # MuJoCo 4.1 averages equal-priority parameters (option solmix="average").
         mix = 0.5
         condim = wp.max(condim1, condim2)
-        resolved_friction = wp.max(geom_friction[worldid, g1], geom_friction[worldid, g2])
+        resolved_friction = wp.max(friction_a, friction_b)
 
     # Sum margins for consistency with thickness summing
     margin = geom_margin[worldid, g1] + geom_margin[worldid, g2]
@@ -799,12 +800,27 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if body_a < 0:
             worldid = body_b // bodies_per_world
 
+        friction_a = geom_friction[worldid, geom_a]
+        friction_b = geom_friction[worldid, geom_b]
+        friction_mode_a = int(ShapeFrictionMode.NONE)
+        friction_mode_b = int(ShapeFrictionMode.NONE)
+        if shape_material_friction_mode:
+            friction_mode_a = shape_material_friction_mode[shape_a]
+            friction_mode_b = shape_material_friction_mode[shape_b]
+            # Rolling-only geoms store the floor for their disabled torsional row. Restore
+            # zero before mixing so the placeholder is distinct from positive friction.
+            if friction_mode_a == int(ShapeFrictionMode.SLIDING_ROLLING):
+                friction_a[1] = 0.0
+            if friction_mode_b == int(ShapeFrictionMode.SLIDING_ROLLING):
+                friction_b[1] = 0.0
+
         margin, _gap, condim, resolved_friction, solref, solreffriction, solimp, mix = contact_params(
             geom_condim,
             geom_priority,
             geom_solref,
             geom_solimp,
-            geom_friction,
+            friction_a,
+            friction_b,
             geom_margin,
             geom_gap,
             geoms,
@@ -823,8 +839,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
 
         # Only SLIDING_ROLLING shapes give condim 6 to a contact in which no shape enables torsional friction.
         if shape_material_friction_mode and condim == 6:
-            friction_mode = shape_material_friction_mode[shape_a] | shape_material_friction_mode[shape_b]
-            if (friction_mode & FRICTION_TORSIONAL_BIT) == 0:
+            if ((friction_mode_a | friction_mode_b) & FRICTION_TORSIONAL_BIT) == 0:
                 resolved_friction[1] = 0.0
 
         friction_scale = 1.0
@@ -2842,7 +2857,6 @@ def update_geom_properties_kernel(
     shape_mu_torsional: wp.array[float],
     shape_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
-    use_mujoco_contacts: bool,
     shape_geom_solimp: wp.array[vec5],
     shape_mjc_solref: wp.array[wp.vec2f],
     shape_mjc_solref_mode: wp.array[wp.int32],
@@ -2883,10 +2897,9 @@ def update_geom_properties_kernel(
     torsional = shape_mu_torsional[shape_idx]
     rolling = shape_mu_rolling[shape_idx]
     if shape_material_friction_mode:
-        # Native detection uses the floor for the unused torsional row. Newton contact conversion
-        # needs the zero to distinguish this row from small positive torsional coefficients.
+        # condim 6 without torsional friction
         if shape_material_friction_mode[shape_idx] == int(ShapeFrictionMode.SLIDING_ROLLING):
-            torsional = MJ_MINMU if use_mujoco_contacts else 0.0
+            torsional = MJ_MINMU
     geom_friction[world, geom_idx] = wp.vec3f(mu, torsional, rolling)
 
     # geom_solref per shape_mjc_solref_mode. See docs/solvers/mujoco.rst

@@ -259,7 +259,11 @@ class TestSolverKaminoRods(NewtonTestCase):
                     body_poses=SolverKamino.ResetConfig.Preserve(),
                     body_velocities=SolverKamino.ResetConfig.Preserve(),
                 )
+                reference_q = state_previous.joint_q.numpy()
+                reference_q[3:7] *= -1.0
+                state_previous.joint_q.assign(reference_q)
                 solver.reset(state_previous, config=reset_config)
+                np.testing.assert_allclose(state_previous.joint_q.numpy()[3:7], reference_q[3:7], atol=1.0e-6)
                 newton.eval_ik(model, state_previous, joint_q, joint_qd)
                 np.testing.assert_allclose(state_previous.joint_qd.numpy(), joint_qd.numpy(), atol=1.0e-5)
 

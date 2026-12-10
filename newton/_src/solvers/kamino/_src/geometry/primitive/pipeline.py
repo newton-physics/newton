@@ -8,8 +8,6 @@ This pipeline uses an `explicit` broad-phase operating on pre-computed
 geometry pairs and a narrow-phase based on the primitive colliders of Newton.
 """
 
-from __future__ import annotations
-
 from typing import Literal
 
 import numpy as np

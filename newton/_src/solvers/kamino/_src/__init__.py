@@ -18,6 +18,7 @@ from .core.conversions import (
     StructuralUpdateViolation,
     convert_model_joint_actuation,
     convert_model_joint_transforms,
+    d6_axis_frame_error,
     refresh_masked_body_inertia,
     validate_model_structural_updates,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "convert_geom_offset_origin_to_com",
     "convert_model_joint_actuation",
     "convert_model_joint_transforms",
+    "d6_axis_frame_error",
     "rebase_contacts_newton",
     "refresh_masked_body_inertia",
     "reset_body_acceleration",

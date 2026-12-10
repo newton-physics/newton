@@ -6,8 +6,6 @@ Provides an implementation of a Semi-Implicit Moreau-Jean
 mid-point integration scheme for non-smooth dynamical systems.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 
 import warp as wp

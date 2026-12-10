@@ -738,7 +738,9 @@ class SolverKamino(SolverBase, CouplingInterface):
             Reset option, to set body poses from actuator coordinates and/or base joint coordinates.
             Extracts relevant data from joint coordinates, and applies position-level Forward Kinematics
             and/or a global transformation at the base.
-            Note: angles outside the [-2pi, 2pi] range around initial coordinates will be remapped automatically.
+            For body poses, the supplied coordinates are the reference for selecting equivalent angle sets
+            and quaternion signs.
+            General D6 angles follow the solver's rotation correction mode.
             """
 
             joint_q: wp.array[wp.float32] | None = None
@@ -759,7 +761,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         class FromActuatorQ:
             """
             Reset option, to set body poses from actuator coordinates, using position-level Forward Kinematics.
-            Note: angles outside the [-2pi, 2pi] range around initial coordinates will be remapped automatically.
+            The supplied coordinates are the reference for angle sets and quaternion signs of actuated joints.
+            Passive joints use the model's initial coordinates as the reference. General D6 angles follow
+            the solver's rotation correction mode.
             """
 
             actuator_q: wp.array[wp.float32]
@@ -982,8 +986,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             include_shape_contact_pairs=include_shape_contact_pairs,
             kinematic_only_immovable=config.dynamics_solver == "lox",
         )
-        if config.use_fk_solver and self._model_kamino.joints.d6_axes.size:
-            raise ValueError("General D6 joints require use_fk_solver=False.")
 
         geom_friction_mode = self._model_kamino.geoms.friction_mode
         if legacy_spatial_friction and geom_friction_mode is not None:
@@ -1427,6 +1429,11 @@ class SolverKamino(SolverBase, CouplingInterface):
             # The output acceleration buffer is preallocated and can safely hold
             # the input twist until integration completes, including in-place steps.
             wp.copy(body_qdd, state_in.body_qd)
+        body_parent_f = (
+            observables.body_parent_f
+            if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
+            else None
+        )
 
         # Step the physics solver, restoring the input body-frame poses if it raises
         try:
@@ -1437,6 +1444,7 @@ class SolverKamino(SolverBase, CouplingInterface):
                 contacts=self._contacts_kamino,
                 detector=midpoint_detector or self._detector,
                 dt=dt,
+                body_parent_f=body_parent_f,
             )
         except BaseException:
             self._kamino.convert_body_com_to_origin(
@@ -1447,9 +1455,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             raise
         if midpoint_detector is not None:
             midpoint_detector.rebase_to_input()
-
-        if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F):
-            self._solver_kamino.write_parent_wrenches(observables.body_parent_f)
 
         if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_RESIDUAL):
             self._solver_kamino.solver_fd.write_world_residual(observables.solver_residual)
@@ -2047,12 +2052,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             )
 
         if d6_axis_frame_joint != sentinel:
-            joint = int(d6_axis_frame_joint)
-            raise ValueError(
-                f"Invalid joint configuration for SolverKamino:\n"
-                f"  - joint {joint} ({self.model.joint_label[joint]!r}): "
-                "D6 linear and angular axes must use the same orthonormal frame."
-            )
+            raise ValueError(self._kamino.d6_axis_frame_error(self.model, int(d6_axis_frame_joint)))
 
         if gimbal_handedness_joint != sentinel:
             joint = int(gimbal_handedness_joint)

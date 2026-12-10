@@ -1522,9 +1522,24 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if prim is None:
                 return None
             solref_attr = prim.GetAttribute("mjc:solref")
-            if solref_attr is not None and solref_attr.HasAuthoredValue():
-                return SOLREF_MODE_RAW
-            return SOLREF_MODE_MJCF_DEFAULT
+            has_solref = bool(solref_attr and solref_attr.HasAuthoredValue())
+            mode_attr = prim.GetAttribute("newton:mujoco:solref_mode")
+            if not mode_attr or not mode_attr.HasAuthoredValue():
+                return SOLREF_MODE_RAW if has_solref else SOLREF_MODE_MJCF_DEFAULT
+
+            mode = mode_attr.Get()
+            if mode_attr.GetTypeName() != "int" or mode not in (
+                SOLREF_MODE_FORCE_SPACE,
+                SOLREF_MODE_RAW,
+                SOLREF_MODE_MJCF_DEFAULT,
+            ):
+                raise ValueError(
+                    f"{mode_attr.GetPath()} must be an int selecting force-space (0), raw (1), "
+                    f"or MJCF default (2), got {mode!r} ({mode_attr.GetTypeName()})."
+                )
+            if mode == SOLREF_MODE_RAW and not has_solref:
+                raise ValueError(f"{mode_attr.GetPath()} selects raw mode (1), which requires an authored mjc:solref.")
+            return mode
 
         def parse_joint_angle_usd(value: Any, context: dict[str, Any]) -> float:
             """Convert a revolute MuJoCo joint coordinate to radians.
@@ -11621,7 +11636,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.model.shape_material_mu_torsional,
                 self.model.shape_material_mu_rolling,
                 self.model.shape_material_friction_mode,
-                self._use_mujoco_contacts or self.use_mujoco_cpu,
                 shape_geom_solimp,
                 shape_mjc_solref,
                 shape_mjc_solref_mode,

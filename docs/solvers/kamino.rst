@@ -516,17 +516,23 @@ order about successive rotated axes. Two angular axes give universal-joint
 rotation and three give gimbal rotation.
 
 Each active axis supports position limits, direct effort, implicit drives,
-effort limits, armature, damping, and Coulomb friction. With three angular
-axes, individual Euler rates become indeterminate at gimbal lock. Kamino
-uses the minimum-norm rate split at float32 rank loss and the exact coordinate
-derivative at regular poses.
+effort limits, armature, damping, and Coulomb friction. Kamino's optional
+forward kinematics solver also supports D6 joints in closed loops.
 
-Use ``use_fk_solver=False`` (the default) for general D6 layouts. The
-optional Kamino forward-kinematics solver supports D6 layouts that map to
-its specialized joints: fixed, prismatic, revolute, same-axis cylindrical,
-universal, right-handed Cartesian, and three-axis gimbal. Newton's
-:func:`newton.eval_fk` can initialize articulated D6 body states for any
-supported D6 layout.
+The rotational motion of a gimbal joint is the same as that of a ball joint
+in dynamics and forward kinematics. A gimbal joint uses Euler angles for its
+coordinates, while a ball joint uses a quaternion. To model a physical gimbal
+whose motion is affected by gimbal lock, use three revolute joints in series.
+
+When a reset reconstructs joint coordinates from body poses, Kamino uses the
+requested joint or actuator coordinates to select equivalent angle sets and
+quaternion signs.
+When preserving body poses, it uses ``state.joint_q``. Joints without a
+supplied reference use the model's initial coordinates. General D6 joints
+use the angle reference when ``rotation_correction`` is ``"twopi"`` or
+``"continuous"``. At gimbal lock, Kamino adjusts the outer-angle split when
+needed to represent the body angular velocity and uses the minimum-norm split
+for the indeterminate Euler rates.
 
 .. _kamino-rod-joints:
 
