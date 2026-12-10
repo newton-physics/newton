@@ -929,8 +929,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
     Implements an implicit Material Point Method (MPM) algorithm roughly
     following [1], extended with a GPU-friendly rheology solver supporting
-    pressure-dependent yield (Drucker-Prager), viscosity, dilatancy, and
-    isotropic hardening/softening.
+    pressure-dependent yield (Drucker-Prager), viscosity, dilatancy,
+    isotropic hardening/softening, and friction and dilatancy that follow the
+    solid fraction of granular material (experimental; see
+    :meth:`register_custom_attributes`).
 
     This variant is particularly well-suited for very stiff materials and
     the fully inelastic limit. It is less versatile than traditional explicit
@@ -983,7 +985,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     Raises:
         ValueError: If an isolated multi-world model contains global MPM
             particles, particle world IDs outside ``[-1, model.world_count)``,
-            or particles that are not stored contiguously by world.
+            or particles that are not stored contiguously by world; or if a
+            particle has a negative or non-finite ``mpm:solid_fraction_slope``,
+            or a positive one with ``mpm:solid_fraction`` or
+            ``mpm:solid_fraction_critical`` outside ``(0, 1]``.
     """
 
     @_deprecate_config_positional_arguments
@@ -1570,6 +1575,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             - ``mpm:softening_rate``: Softening rate for plasticity
             - ``mpm:dilatancy``: Dilatancy factor for plasticity
             - ``mpm:viscosity``: Viscosity for plasticity [Pa·s]
+            - ``mpm:solid_fraction``: Solid fraction ``phi_0`` of the solid-fraction law, the grain
+              volume over the bulk volume at ``mpm:particle_Jp = 1``
+            - ``mpm:solid_fraction_critical``: Critical-state solid fraction ``phi_c`` of the
+              solid-fraction law
+            - ``mpm:solid_fraction_slope``: Slope ``k`` of the solid-fraction law; zero (default)
+              disables the law
 
         Attributes registered on Model (per-shape):
             - ``mpm:collider_adhesion``: Collider adhesion in Pa, used when the shape is a collider
@@ -1583,6 +1594,24 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             - ``mpm:particle_Jp``: Determinant of plastic deformation gradient
             - ``mpm:particle_stress``: Cauchy stress tensor [Pa]
             - ``mpm:particle_transform``: Overall deformation gradient for rendering
+
+        The solid-fraction law makes the friction and dilatancy of granular material depend on
+        how densely it is packed. With ``mpm:solid_fraction_slope`` ``k > 0``, a particle's solid
+        fraction is ``phi = phi_0 / mpm:particle_Jp``, at most one and at least the smaller of
+        ``phi_0`` and ``phi_c``. Its friction is ``mpm:friction + k * (phi - phi_c)``, floored at
+        zero, so ``mpm:friction`` is the critical-state friction, and its dilatancy angle is
+        ``tan(psi) = k * max(phi - phi_c, 0)``, which replaces ``mpm:dilatancy``. Dense material
+        (``phi > phi_c``) has a friction peak and dilates as it flows, which lowers ``phi`` and the
+        friction towards their critical values; loose material has less friction and does not
+        dilate. The lower bound keeps material that separates from losing its friction: dense
+        material keeps the critical friction and loose material its initial one.
+        ``mpm:hardening_rate`` and ``mpm:softening_rate`` scale how ``mpm:particle_Jp`` follows
+        plastic compaction and dilation. The solver validates these attributes when it is
+        constructed, not when they change later.
+
+        .. experimental::
+
+            The solid-fraction law and its attributes may change without prior notice.
         """
         # Per-particle material parameters
         builder.add_custom_attribute(
@@ -1709,6 +1738,39 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="viscosity",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                frequency=newton.Model.AttributeFrequency.PARTICLE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="mpm",
+            )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="solid_fraction",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                frequency=newton.Model.AttributeFrequency.PARTICLE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="mpm",
+            )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="solid_fraction_critical",
+                notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
+                frequency=newton.Model.AttributeFrequency.PARTICLE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="mpm",
+            )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="solid_fraction_slope",
                 notify_flags=newton.ModelFlags.PARTICLE_PROPERTIES,
                 frequency=newton.Model.AttributeFrequency.PARTICLE,
                 assignment=newton.Model.AttributeAssignment.MODEL,
@@ -4809,7 +4871,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 dim=node_count,
                 inputs=[M_diag, scratch.elastic_strain_delta_field.dof_values],
             )
-        # The plastic strain feeds the hardening law, which any particle may enable at runtime.
+        # The plastic strain feeds the hardening and solid-fraction laws, which any particle may enable at runtime.
         wp.launch(
             inverse_scale_sym_tensor,
             dim=node_count,
@@ -4959,7 +5021,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         model = self.model
         mpm_model = self._mpm_model
 
-        # Particle strains always evolve: the hardening law and the stress warm start read them,
+        # Particle strains always evolve: the hardening and solid-fraction laws and the stress warm start read them,
         # and the material parameters that select them may change at runtime.
         with self._timer("Particle strain update"):
             # Update particle elastic strain from grid strain delta

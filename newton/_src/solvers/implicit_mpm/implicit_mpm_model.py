@@ -59,6 +59,24 @@ def _particle_parameter(
         return wp.full(num_particles, model_value, dtype=float) if model_scale is None else model_value * model_scale
 
 
+def _validate_solid_fraction_law(mpm) -> None:
+    """Raise :class:`ValueError` for invalid solid-fraction law inputs in the ``model.mpm`` namespace ``mpm``."""
+    slope = mpm.solid_fraction_slope.numpy()
+    invalid = np.flatnonzero(~(np.isfinite(slope) & (slope >= 0.0)))
+    if invalid.size:
+        i = int(invalid[0])
+        raise ValueError(f"mpm:solid_fraction_slope must be finite and nonnegative; particle {i} has {slope[i]}.")
+    enabled = slope > 0.0
+    for name in ("solid_fraction", "solid_fraction_critical"):
+        values = getattr(mpm, name).numpy()
+        invalid = np.flatnonzero(enabled & ~((values > 0.0) & (values <= 1.0)))
+        if invalid.size:
+            i = int(invalid[0])
+            raise ValueError(
+                f"mpm:{name} must be in (0, 1] where mpm:solid_fraction_slope is positive; particle {i} has {values[i]}."
+            )
+
+
 def _merge_meshes(
     points: list[np.array] = (),
     indices: list[np.array] = (),
@@ -359,6 +377,13 @@ class MaterialParameters:
     dilatancy: wp.array[float]
     """Dilatancy for the material."""
 
+    solid_fraction: wp.array[float]
+    """Solid fraction of the material at a plastic volume ratio of one."""
+    solid_fraction_critical: wp.array[float]
+    """Critical-state solid fraction of the material."""
+    solid_fraction_slope: wp.array[float]
+    """Slope of friction and dilatancy in the solid fraction; zero disables the solid-fraction law."""
+
 
 class ImplicitMPMModel:
     """Wrapper augmenting a ``newton.Model`` with implicit MPM data and setup.
@@ -406,6 +431,7 @@ class ImplicitMPMModel:
         self.enable_compliance = bool(options.enable_compliance)
         """Whether the elasticity system is built, see ``SolverImplicitMPM.Config.enable_compliance``."""
 
+        _validate_solid_fraction_law(model.mpm)
         self.notify_particle_material_changed()
         self.setup_collider()
 
@@ -443,6 +469,9 @@ class ImplicitMPMModel:
         self.material_parameters.softening_rate = model.mpm.softening_rate
         self.material_parameters.dilatancy = model.mpm.dilatancy
         self.material_parameters.viscosity = model.mpm.viscosity
+        self.material_parameters.solid_fraction = model.mpm.solid_fraction
+        self.material_parameters.solid_fraction_critical = model.mpm.solid_fraction_critical
+        self.material_parameters.solid_fraction_slope = model.mpm.solid_fraction_slope
 
         # Recompute particle volume and density from available particle data.
         # Assume that particles represent a cuboid volume of space, i.e., V = 8 r**3
