@@ -26,6 +26,8 @@ from .constants import (
     DEFAULT_LIMIT_SOLREF_TIMECONST,
     FLOAT64_EPS,
     HINGE_CONNECT_HALF_SPAN,
+    MJ_MAXIMP,
+    MJ_MINIMP,
     MJ_MINMU,
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
@@ -494,6 +496,62 @@ def eval_mujoco_coupling_effective_mass_block_kernel(
     out_inertia[tid] = inertia
 
 
+@wp.struct
+class ConvertedContactSet:
+    """Contact set and timestep of the last contact conversion.
+
+    Tracked only while the hydroelastic patch response is enabled.
+    """
+
+    buffer_id: wp.int64
+    """Identity of the converted :class:`~newton.Contacts` buffer."""
+    generation: wp.int32
+    """Contact generation of that buffer."""
+    timestep: float
+    """Timestep [s] of the converted contact parameters."""
+
+
+@wp.func
+def _contact_conversion_mode(
+    generation: int,
+    last_generation: int,
+    contact_buffer_id: wp.int64,
+    converted_set: wp.array[ConvertedContactSet],
+    timestep: float,
+    recovery: MeshRecoveryData,
+    compact_stale: bool,
+):
+    """Return whether to convert every contact field and whether the contact set is new."""
+    # An expired recovery row must release its slot even when the detection
+    # generation is held. Actuators also consume the packed table directly.
+    full = generation != last_generation or (compact_stale and has_recovery_contacts(recovery, generation))
+    new_set = False
+    if converted_set:
+        last = converted_set[0]
+        new_set = last.buffer_id != contact_buffer_id or last.generation != generation
+        # Pressure contact parameters depend on the timestep.
+        full = full or new_set or last.timestep != timestep
+    return full, new_set
+
+
+@wp.func
+def _hydroelastic_solref(stiffness: float, damping: float, invweight: float, timestep: float, is_discrete: bool):
+    """Map an implicit spring-damper through native MuJoCo contact parameters."""
+    damping = wp.max(damping, 0.0)
+    imp = float(MJ_MINIMP)
+    # Discrete integration already makes the spring and damper implicit.
+    if not is_discrete:
+        damping += timestep * stiffness
+        scaled_weight = invweight * timestep * damping
+        # Reciprocal form avoids inf / inf for very stiff contacts.
+        imp = wp.clamp(1.0 / (1.0 + 1.0 / wp.max(scaled_weight, FLOAT64_EPS)), MJ_MINIMP, MJ_MAXIMP)
+    factor = invweight * (1.0 - imp)
+    if not is_discrete:
+        # Do not amplify the reference acceleration at the upper impedance bound.
+        factor = wp.min(factor, imp / (timestep * damping))
+    return wp.vec2(-stiffness * factor, -damping * factor), vec5(imp, imp, 0.001, 1.0, 0.5)
+
+
 @wp.func
 def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) -> wp.vec2:
     """Limit the positional recovery target independently of the contact distance."""
@@ -502,6 +560,46 @@ def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) ->
     damping = 1.0 / dt
     stiffness = damping * target_speed / depth * imp_max
     return wp.vec2(-stiffness, -damping * imp_max)
+
+
+@wp.func
+def kinematic_point_velocity(
+    body_rootid: wp.array[int],
+    body_mocapid: wp.array[int],
+    mocap_pos: wp.array2d[wp.vec3],
+    mocap_twist: wp.array2d[wp.spatial_vector],
+    worldid: int,
+    mj_body: int,
+    point: wp.vec3,
+):
+    """Velocity at ``point`` and angular velocity that the mocap root above ``mj_body`` prescribes."""
+    mocap = body_mocapid[body_rootid[mj_body]]
+    if mocap < 0:
+        return wp.vec3(0.0), wp.vec3(0.0)
+    twist = mocap_twist[worldid, mocap]
+    angular = wp.spatial_bottom(twist)
+    return wp.spatial_top(twist) + wp.cross(angular, point - mocap_pos[worldid, mocap]), angular
+
+
+@wp.func
+def kinematic_surface_velocity(
+    geom_bodyid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_mocapid: wp.array[int],
+    mocap_pos: wp.array2d[wp.vec3],
+    mocap_twist: wp.array2d[wp.spatial_vector],
+    worldid: int,
+    geoms: wp.vec2i,
+    point: wp.vec3,
+):
+    """Velocity and angular velocity of the second geom relative to the first from their mocap roots."""
+    linear_a, angular_a = kinematic_point_velocity(
+        body_rootid, body_mocapid, mocap_pos, mocap_twist, worldid, geom_bodyid[geoms[0]], point
+    )
+    linear_b, angular_b = kinematic_point_velocity(
+        body_rootid, body_mocapid, mocap_pos, mocap_twist, worldid, geom_bodyid[geoms[1]], point
+    )
+    return linear_b - linear_a, angular_b - angular_a
 
 
 # Kernel functions
@@ -567,10 +665,20 @@ def convert_newton_contacts_to_mjwarp_kernel(
     contact_type_out: wp.array[int],
     constraint_contact_type: int,
     contact_surfacevel_out: wp.array[wp.vec3],
+    # Mocap roots whose velocity contacts must see
+    body_rootid: wp.array[int],
+    body_mocapid: wp.array[int],
+    mocap_pos: wp.array2d[wp.vec3],
+    mocap_twist: wp.array2d[wp.spatial_vector],
     # Fast-path generation tracking
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
     tid_to_cid: wp.array[wp.int32],
+    contact_buffer_id: wp.int64,
+    converted_set: wp.array[ConvertedContactSet],
+    hydroelastic_shape_enabled: wp.array[bool],
+    hydroelastic_pressure: wp.array[bool],
+    is_discrete: bool,
     recovery: MeshRecoveryData,
     world_timestep: wp.array[float],
     refsafe: bool,
@@ -580,7 +688,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
     # reset by _sync_nacon_count after each pass.
     #
     # When the contact set hasn't changed since the last full pass
-    # (contact_generation == last_contact_generation), the kernel takes a
+    # (see _contact_conversion_mode), the kernel takes a
     # fast path that only recomputes the body-q-dependent fields (dist, pos)
     # and resets efc_address.  All other MJWarp contact fields (frame,
     # friction, solref, solimp, condim, geom, worldid, includemargin) are
@@ -593,13 +701,25 @@ def convert_newton_contacts_to_mjwarp_kernel(
         return
 
     gen = contact_generation[0]
-    last_gen = last_contact_generation[0]
-    # An expired recovery row must release its slot even when the detection
-    # generation is held. Actuators also consume the packed table directly.
-    if gen != last_gen or (compact_stale and has_recovery_contacts(recovery, gen)):
+    # step() sets one timestep for every world.
+    needs_full, new_contact_set = _contact_conversion_mode(
+        gen,
+        last_contact_generation[0],
+        contact_buffer_id,
+        converted_set,
+        world_timestep[0],
+        recovery,
+        compact_stale,
+    )
+
+    if needs_full:
         # ── FULL PATH ────────────────────────────────────────────────────
-        # Runs on the first substep after collision detection.  Identical to
-        # the original kernel plus recording the tid→cid mapping.
+        # Runs when _contact_conversion_mode asks for it, normally on the first
+        # substep after collision detection.  Records the tid→cid mapping.
+
+        if new_contact_set:
+            # A row that is skipped below stays an ordinary contact while this set is held.
+            hydroelastic_pressure[tid] = False
 
         if tid == 0 and not compact_stale and count > naconmax:
             wp.printf(
@@ -699,6 +819,16 @@ def convert_newton_contacts_to_mjwarp_kernel(
             worldid,
         )
 
+        is_pressure = False
+        if hydroelastic_shape_enabled:
+            if new_contact_set:
+                # A speculative row carries an activation stiffness, not a pressure stiffness, and
+                # keeps it after it closes. Classify each row once, when its set is first converted.
+                hydroelastic_pressure[tid] = (
+                    hydroelastic_shape_enabled[shape_a] and hydroelastic_shape_enabled[shape_b] and dist < margin
+                )
+            is_pressure = hydroelastic_pressure[tid]
+
         # Only SLIDING_ROLLING shapes give condim 6 to a contact in which no shape enables torsional friction.
         if shape_material_friction_mode and condim == 6:
             friction_mode = shape_material_friction_mode[shape_a] | shape_material_friction_mode[shape_b]
@@ -786,7 +916,17 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if rigid_contact_stiffness:
             contact_ke = rigid_contact_stiffness[tid]
             invweight = body_invweight0[worldid, mj_body_a][0] + body_invweight0[worldid, mj_body_b][0]
-            if contact_ke > 0.0 and invweight > 0.0 and solimp[1] < 1.0:
+            if is_pressure and contact_ke > 0.0 and invweight > 0.0:
+                h = world_timestep[worldid % world_timestep.shape[0]]
+                solref, solimp = _hydroelastic_solref(contact_ke, rigid_contact_damping[tid], invweight, h, is_discrete)
+                if condim > 1:
+                    # Match normal damping even when impedance reaches its lower bound.
+                    rate = -solref[1] / solimp[1]
+                    if is_discrete:
+                        # Compensate discrete's b / (1 + h*b), to the impedance-floor accuracy.
+                        rate = 1.0 / (h * MJ_MINIMP)
+                    solreffriction = wp.vec2(0.0, -rate * solimp[1])
+            elif contact_ke > 0.0 and invweight > 0.0 and solimp[1] < 1.0:
                 imp = solimp[1]
                 factor = _normal_contact_gain_factor(
                     invweight,
@@ -851,10 +991,20 @@ def convert_newton_contacts_to_mjwarp_kernel(
             contact_worldid_out=contact_worldid_out,
         )
 
-        if rigid_contact_surface_velocity:
-            # Newton contacts carry a linear surface velocity only, so the spin stays zero.
-            velocity = rigid_contact_surface_velocity[tid]
-            contact_surfacevel_out[cid] = wp.vec3(wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), 0.0)
+        if rigid_contact_surface_velocity or mocap_twist:
+            # Newton contacts carry a linear surface velocity only; mocap roots add their twist.
+            velocity = wp.vec3(0.0)
+            spin = wp.vec3(0.0)
+            if rigid_contact_surface_velocity:
+                velocity = rigid_contact_surface_velocity[tid]
+            if mocap_twist:
+                linear, spin = kinematic_surface_velocity(
+                    geom_bodyid, body_rootid, body_mocapid, mocap_pos, mocap_twist, worldid, geoms, pos
+                )
+                velocity += linear
+            contact_surfacevel_out[cid] = wp.vec3(
+                wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
+            )
     else:
         # ── FAST PATH ────────────────────────────────────────────────────
         # Subsequent substeps with the same contact set.  Only dist, pos,
@@ -906,7 +1056,26 @@ def convert_newton_contacts_to_mjwarp_kernel(
             rigid_contact_margin1[tid] - shape_margin[shape_b],
         )
         contact_dist_out[cid] = dist
-        contact_pos_out[cid] = 0.5 * (point_a + point_b)
+        pos = 0.5 * (point_a + point_b)
+        contact_pos_out[cid] = pos
+        if mocap_twist:
+            # The twist and the contact point change between substeps.
+            velocity, spin = kinematic_surface_velocity(
+                geom_bodyid,
+                body_rootid,
+                body_mocapid,
+                mocap_pos,
+                mocap_twist,
+                contact_worldid_out[cid],
+                contact_geom_out[cid],
+                pos,
+            )
+            if rigid_contact_surface_velocity:
+                velocity += rigid_contact_surface_velocity[tid]
+            frame = contact_frame_out[cid]
+            contact_surfacevel_out[cid] = wp.vec3(
+                wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
+            )
         if recovery.keys.shape[0]:
             slot = active_recovery_contact(recovery, gen, shape_a, shape_b, X_wb_a, X_wb_b, n)
             if slot != -1:
@@ -931,13 +1100,31 @@ def _sync_nacon_count(
     last_nacon_count: wp.array[wp.int32],
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
+    contact_buffer_id: wp.int64,
+    converted_set: wp.array[ConvertedContactSet],
+    world_timestep: wp.array[float],
     recovery: MeshRecoveryData,
     compact_stale: bool,
     naconmax: int,
 ):
     """Publish the compacted count and reset scratch storage for the next pass."""
     gen = contact_generation[0]
-    if gen != last_contact_generation[0] or (compact_stale and has_recovery_contacts(recovery, gen)):
+    needs_full, _new_contact_set = _contact_conversion_mode(
+        gen,
+        last_contact_generation[0],
+        contact_buffer_id,
+        converted_set,
+        world_timestep[0],
+        recovery,
+        compact_stale,
+    )
+    if converted_set:
+        converted = ConvertedContactSet()
+        converted.buffer_id = contact_buffer_id
+        converted.generation = gen
+        converted.timestep = world_timestep[0]
+        converted_set[0] = converted
+    if needs_full:
         last_nacon_count[0] = contact_count[0]
         last_contact_generation[0] = gen
         if compact_stale and contact_count[0] > naconmax:
@@ -1110,6 +1297,7 @@ def convert_warp_coords_to_mj_kernel(
     mocap_pos: wp.array2d[wp.vec3],
     mocap_quat: wp.array2d[wp.quat],
     mocap_root_moved: wp.array[wp.bool],
+    mocap_twist: wp.array2d[wp.spatial_vector],
 ):
     """Push Newton joint coordinates to MuJoCo and pose the mocap roots driven by Newton joints.
 
@@ -1117,7 +1305,8 @@ def convert_warp_coords_to_mj_kernel(
     if none): fixed roots and massless kinematic roots. With ``write_state``
     False, as after a joint-frame notification without a state, only fixed-root
     poses are written. ``mocap_root_moved`` flags worlds whose mocap roots moved,
-    since MuJoCo does not wake trees resting on a moving mocap body.
+    since MuJoCo does not wake trees resting on a moving mocap body. ``mocap_twist``
+    receives each mocap root's world twist at its origin, which MuJoCo does not hold.
     """
     worldid, jntid = wp.tid()
 
@@ -1132,7 +1321,7 @@ def convert_warp_coords_to_mj_kernel(
         mocap = jnt_mocap[jntid]
 
     if mocap >= 0:
-        X_j, _v_j = eval_joint_motion(
+        X_j, v_j = eval_joint_motion(
             joint_type[joint_id],
             joint_q_start[joint_id],
             joint_qd_start[joint_id],
@@ -1154,6 +1343,16 @@ def convert_warp_coords_to_mj_kernel(
                 mocap_root_moved[worldid] = True
         mocap_pos[worldid, mocap] = pose.p
         mocap_quat[worldid, mocap] = quat
+        if mocap_twist:
+            # World twist at the body origin, as eval_joint_child_state derives it.
+            linear = wp.transform_vector(joint_X_p[joint_id], wp.spatial_top(v_j))
+            angular = wp.transform_vector(joint_X_p[joint_id], wp.spatial_bottom(v_j))
+            root_type = joint_type[joint_id]
+            if root_type == JointType.FREE or root_type == JointType.DISTANCE or root_type == JointType.ROD:
+                linear -= wp.cross(angular, wp.quat_rotate(pose.q, body_com[joint_child[joint_id]]))
+            else:
+                linear += wp.cross(angular, pose.p - wp.transform_get_translation(X_wj))
+            mocap_twist[worldid, mocap] = wp.spatial_vector(linear, angular)
 
     if not write_state:
         return
@@ -2361,6 +2560,45 @@ def update_kinematic_weld_active_kernel(
     """Activate each kinematic weld exactly when its root body is kinematic."""
     world, weld = wp.tid()
     eq_active[world, weld_eq[weld]] = (body_flags[joint_child[weld_jnt[world, weld]]] & BodyFlags.KINEMATIC) != 0
+
+
+@wp.kernel
+def update_mocap_geom_surfacevel_kernel(
+    mocap_geom: wp.array[int],
+    geom_bodyid: wp.array[int],
+    body_parentid: wp.array[int],
+    body_mocapid: wp.array[int],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    geom_pos: wp.array2d[wp.vec3],
+    geom_quat: wp.array2d[wp.quat],
+    mocap_quat: wp.array2d[wp.quat],
+    mocap_twist: wp.array2d[wp.spatial_vector],
+    geom_surfacevel: wp.array2d[wp.spatial_vector],
+):
+    """Give MuJoCo's own contacts each mocap root's twist as the surface velocity of the geoms fixed to it.
+
+    MuJoCo reads ``geom_surfacevel`` in the geom frame, about the geom origin.
+    """
+    worldid, i = wp.tid()
+    geom = mocap_geom[i]
+    # Pose of the geom in the frame of its mocap root.
+    pos = geom_pos[worldid, geom]
+    quat = quat_wxyz_to_xyzw(geom_quat[worldid, geom])
+    body = geom_bodyid[geom]
+    while body_mocapid[body] < 0:
+        rot = quat_wxyz_to_xyzw(body_quat[worldid, body])
+        pos = body_pos[worldid, body] + wp.quat_rotate(rot, pos)
+        quat = rot * quat
+        body = body_parentid[body]
+    mocap = body_mocapid[body]
+    twist = mocap_twist[worldid, mocap]
+    root_quat = quat_wxyz_to_xyzw(mocap_quat[worldid, mocap])
+    angular = wp.quat_rotate_inv(root_quat, wp.spatial_bottom(twist))
+    linear = wp.quat_rotate_inv(root_quat, wp.spatial_top(twist)) + wp.cross(angular, pos)
+    geom_surfacevel[worldid, geom] = wp.spatial_vector(
+        wp.quat_rotate_inv(quat, linear), wp.quat_rotate_inv(quat, angular)
+    )
 
 
 @wp.kernel

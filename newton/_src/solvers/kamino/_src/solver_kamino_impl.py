@@ -33,6 +33,7 @@ from .dynamics.dual import DualProblem
 from .dynamics.wrenches import (
     compute_constraint_body_wrenches,
     compute_joint_dof_body_wrenches,
+    compute_joint_parent_wrenches,
 )
 from .geometry.contacts import ContactsKamino
 from .geometry.detector import CollisionDetector
@@ -857,6 +858,22 @@ class SolverKaminoImpl(SolverBase):
         # Copy the updated internal solver state to the output state
         self._write_step_output(state_out=state_out)
 
+    def write_parent_wrenches(self, body_parent_f: wp.array[wp.spatial_vectorf]) -> None:
+        """Export solved incoming joint wrenches using the Jacobians of the last dynamics solve."""
+        # Use the same stable impulses as the dynamics, before recoupling the reported joint forces.
+        lambdas = self._solver_fd.data.solution.lambdas
+        if self._problem_fd.joint_decoupling is not None:
+            lambdas = self._body_lambdas
+        compute_joint_parent_wrenches(
+            model=self._model,
+            data=self._data,
+            jacobians=self._jacobians,
+            lambdas_offsets=self._problem_fd.data.vio,
+            lambdas_data=lambdas,
+            body_parent_f=body_parent_f,
+            limits=self._limits,
+        )
+
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
         if self._solver_fk is not None:
@@ -1026,7 +1043,6 @@ class SolverKaminoImpl(SolverBase):
         self._data.joints.reset_state(q_j_0=self._model.joints.q_j_0)
         self._data.joints.clear_residuals()
         self._data.joints.clear_constraint_reactions()
-        self._data.joints.clear_wrenches()
 
         # Reset the joint-limits interface
         self._limits.reset()
