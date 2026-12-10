@@ -3,7 +3,18 @@
 
 """Cooperative stick/slip projection for taut tendon components on CUDA."""
 
+import numpy as np
 import warp as wp
+
+
+def _direct_parallel_ids(ids, segments, sm_count):
+    """Reserve cooperative warps for chains without enough peers to saturate scalar CUDA."""
+    lengths = segments[ids]
+    # Count equal or longer chains together: many short tendons needn't displace a few long ones.
+    peers = len(ids) - np.searchsorted(np.sort(lengths), lengths)
+    # Loaded reversal crossover on A40: ~1k, 2k, and 2.5-3k tendons at 7, 16, and 32+ segments.
+    budget = sm_count * np.minimum(32, (3 * lengths + 1) // 2)
+    return ids[peers <= budget]
 
 
 @wp.func_native(r"""
@@ -13,7 +24,7 @@ constexpr unsigned mask = 0xffffffffu;
 const int lane = threadIdx.x, a = starts.data[t], base = a - t, n = ends.data[t] - a - 1;
 if (lane == 0)
     ok.data[t] = 0;
-if (n < 7 || n > capacity || compliance.data[t] <= 0.f)
+if (n < 5 || n > capacity || compliance.data[t] <= 0.f)
     return;
 __shared__ double geom[capacity], trial_material[capacity], initial_strain[capacity], cap[capacity],
     force_at_cell[capacity], cell_material[capacity], tangent[capacity], forward_slip[capacity],

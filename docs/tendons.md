@@ -221,8 +221,11 @@ Warp 1.20 or newer avoids zero-initializing the direct solver's scratch arrays o
 The ordinary rigid-wrap direct path uses sweeps for inextensible tendons or more
 than 32 segments between successive anchors. The elastic-wrap path allocates its
 workspace for the expanded route, including the arc pieces on the rollers. On CUDA,
-moderately sized taut routes can use a cooperative stick/slip solve based on
-[Kan et al.](https://doi.org/10.1016/j.ymssp.2020.107021). Both paths solve for
+taut pinhole chains of 5–32 segments and expanded elastic-wrap routes of 7–256
+segments can use a cooperative stick/slip solve based on
+[Kan et al.](https://doi.org/10.1016/j.ymssp.2020.107021). Newton chooses the
+path at solver construction: short routes in a large batch can use scalar threads
+while longer routes in the same batch use Kan. Both paths solve for
 material transfer along the entire route between anchors.
 If the direct result fails its numerical or material-length checks, that tendon retries
 with sweeps from the same material allocation. Newton checks the tension balance

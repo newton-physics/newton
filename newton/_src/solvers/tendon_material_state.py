@@ -35,6 +35,8 @@ _PUBLISHED_TENSION_RTOL = wp.constant(8.0 * float(np.finfo(np.float32).eps))
 
 @wp.struct
 class _TendonMaterialWorkspace:
+    kan_ok: wp.array[int]
+    kan_flow: wp.array[wp.float64]
     rigidity_damping: wp.array[wp.vec4]
     previous_rest: wp.array[float]
     trial: wp.array[float]
@@ -559,19 +561,52 @@ def _project_prepared_material(
             seg_rest_length[seg] = workspace.previous_rest[seg]
             seg_stretch[seg] = seg_length[seg] - seg_rest_length[seg]
         return False
-    for seg in range(segment_start, segment_end):
-        if seg_active[seg] != 0:
-            seg_rest_length[seg] = wp.max(seg_length[seg] - seg_stretch[seg], 1.0e-6)
+    _publish_material(
+        segment_start,
+        segment_end,
+        seg_active,
+        seg_length,
+        seg_stretch,
+        seg_rest_length,
+        seg_damping_tension,
+        extension_start,
+        seg_active_damping,
+        other_rates,
+        dt,
+        viscosity,
+        damped,
+    )
+    return True
+
+
+@wp.func
+def _publish_material(
+    first: int,
+    end: int,
+    active: wp.array[int],
+    length: wp.array[float],
+    stretch: wp.array[float],
+    rest: wp.array[float],
+    force: wp.array[float],
+    initial: wp.array[float],
+    damping: wp.array[float],
+    others: wp.array[wp.vec2],
+    dt: float,
+    viscosity: float,
+    damped: bool,
+):
+    for seg in range(first, end):
+        if active[seg] != 0:
+            rest[seg] = wp.max(length[seg] - stretch[seg], 1.0e-6)
             if damped:
-                seg_damping_tension[seg] = tendon_damping_tension(
-                    wp.min(seg_stretch[seg], seg_length[seg] - 1.0e-6),
-                    extension_start[seg],
-                    tendon_damping_bounds(seg_damping_tension[seg], seg_active_damping[seg], other_rates[seg]),
-                    seg_active_damping[seg] / dt,
-                    seg_rest_length[seg],
+                force[seg] = tendon_damping_tension(
+                    wp.min(stretch[seg], length[seg] - 1.0e-6),
+                    initial[seg],
+                    tendon_damping_bounds(force[seg], damping[seg], others[seg]),
+                    damping[seg] / dt,
+                    rest[seg],
                     viscosity / dt,
                 )
-    return True
 
 
 @wp.kernel(enable_backward=False)
@@ -625,6 +660,7 @@ def solve_tendon_material_direct(
     elasticity: TendonElasticity,
     compliance_floor: float,
     tendon_ids: wp.array[int],
+    phase: int,
 ):
     """Project material and latch failure only on accepted poses."""
     tendon_id = tendon_ids[wp.tid()] if tendon_ids else wp.tid()
@@ -640,9 +676,61 @@ def solve_tendon_material_direct(
     law.length = seg_length
     law.damping = workspace.rigidity_damping
     for seg in range(segment_start, segment_end):
-        workspace.previous_rest[seg] = seg_rest_length[seg]
+        if phase != 2:
+            workspace.previous_rest[seg] = seg_rest_length[seg]
         if seg_active[seg] != 0 and seg_active_damping[seg] != 0.0:
             damped = True
+    if phase == 2 and workspace.kan_ok[tendon_id] == 1:
+        for seg in range(segment_start, segment_end):
+            before = workspace.kan_flow[seg - 1] if seg > segment_start else wp.float64(0.0)
+            after = workspace.kan_flow[seg]
+            workspace.output[seg] = seg_stretch[seg]
+            seg_stretch[seg] = float(wp.float64(seg_stretch[seg]) + before - after)
+            guide = seg + tendon_id + 1
+            workspace.next_guide[seg] = guide if seg + 1 < segment_end else -1
+            if seg + 1 < segment_end:
+                guide_material_transfer[guide] = float(after)
+        if _accept_material_candidate(
+            workspace,
+            tendon_id,
+            guide_start,
+            guide_end,
+            law,
+            seg_active,
+            seg_stretch,
+            workspace.output,
+            seg_damping_tension,
+            extension_start,
+            other_rates,
+            seg_active_damping,
+            tendon_guide_cap_ratio,
+            tendon_guide_cone_seg_l,
+            tendon_guide_cone_seg_r,
+            guide_material_transfer,
+            dt,
+            settle_tol,
+            settle_atol,
+            viscosity,
+        ):
+            workspace.status[segment_start] = int(TendonMaterialStatus.COLD)
+            workspace.failed_component[tendon_id] = -1
+            _publish_material(
+                segment_start,
+                segment_end,
+                seg_active,
+                seg_length,
+                seg_stretch,
+                seg_rest_length,
+                seg_damping_tension,
+                extension_start,
+                seg_active_damping,
+                other_rates,
+                dt,
+                viscosity,
+                damped,
+            )
+            return
+        workspace.kan_ok[tendon_id] = -3
     material_added = _initialize_tendon_material(
         tendon_id,
         body_q,
@@ -681,6 +769,8 @@ def solve_tendon_material_direct(
         1,
         guide_material_transfer,
     )
+    if phase == 1:
+        return
     solved = _project_prepared_material(
         tendon_id,
         guide_start,

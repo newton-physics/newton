@@ -7,7 +7,12 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.tendon_wrap_material import _accept_parallel, _Mesh, _rolling_boundary_material
+from newton._src.solvers.tendon_material_parallel import _direct_parallel_ids
+from newton._src.solvers.tendon_wrap_material import (
+    _accept_parallel,
+    _Mesh,
+    _rolling_boundary_material,
+)
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -921,7 +926,10 @@ def test_cooperative_material_batch(test, device):
         for direct in (False, True):
             with test.subTest(eligible=eligible, direct=direct):
                 solver = newton.solvers.SolverXPBD(model, tendon_material_direct=direct)
-                expected = eligible if direct or eligible == 256 else 0
+                if direct:
+                    expected = eligible if eligible <= 11 * model.device.sm_count else 0
+                else:
+                    expected = eligible if eligible == 256 else 0
                 test.assertEqual(solver._wrap_material.parallel_count, expected)
 
 
@@ -930,7 +938,7 @@ def test_warp_material_projection(test, device):
     b = newton.ModelBuilder(gravity=(0, 0, 0))
     end = b.add_body(xform=wp.transform(p=(0.5, 0, 0.1)), is_kinematic=True)
     # Mix a rigid wrap with both short and warp-sized elastic routes.
-    for cells in (0, 30, 5):
+    for cells in (0, 30, 2, 5):
         b.add_tendon(
             [
                 newton.TendonGuide(body=-1, offset=(-0.1, 0, -0.35)),
@@ -1006,7 +1014,7 @@ def test_warp_material_projection(test, device):
             s.check_tendon_material(out)
             if parallel:
                 # The first route is rigid; the last exceeds the cooperative sweep limit.
-                np.testing.assert_array_equal(s._wrap_material.mesh.ok.numpy(), [0, 1, 1, int(direct)])
+                np.testing.assert_array_equal(s._wrap_material.mesh.ok.numpy(), [0, 1, 0, 1, int(direct)])
             forces.append(obs.tendon_segment_tension.numpy().copy())
             prefix.append(out._tendon_wrap_material_prefix.numpy().copy())
             counts.append(s.tendon_cone_sweep_count.numpy()[1])
@@ -1289,8 +1297,49 @@ def test_refinement_at_capacity_preserves_stuck_strain(test, device):
             test.assertEqual(actual_n, 32)
 
 
+def test_pinhole_parallel_transfer(test, device):
+    """Publish slip through every pinhole, including when a neighbouring slack route falls back."""
+    builder = newton.ModelBuilder(gravity=(0, 0, 0))
+    body = builder.add_body(is_kinematic=True)
+    authored = [0.076, 0.088, 0.082, 0.094, 0.09]
+    for row, material in enumerate((authored, [0.12] * 5)):
+        guides = [
+            newton.TendonGuide(
+                body=body,
+                offset=(0.1 * i, float(row), 0),
+                material_length=material[i - 1] if i else -1.0,
+                guide_type=newton.TendonGuideType.ANCHOR if i in (0, 5) else newton.TendonGuideType.PINHOLE,
+            )
+            for i in range(6)
+        ]
+        builder.add_tendon(guides, compliance=0.01, damping=0.1)
+    builder.color()
+    model = builder.finalize(device=device)
+    for cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        solver = cls(model, iterations=1, tendon_material_direct=True)
+        a, z = model.state(), model.state()
+        solver.step(a, z, model.control(), None, 1.0 / 120)
+        solver.check_tendon_material(z)
+        lengths = z.tendon_segment_material_length.numpy().reshape(2, 5)
+        np.testing.assert_allclose(lengths[0], np.mean(authored), atol=1e-6, rtol=0)
+        np.testing.assert_allclose(
+            np.cumsum(lengths[0] - authored)[:-1],
+            solver._tendon_guide_material_transfer.numpy()[1:5],
+            atol=1e-6,
+            rtol=0,
+        )
+        np.testing.assert_allclose(lengths[1], 0.12, atol=1e-6, rtol=0)
+        test.assertEqual(int(solver._tendon_material_workspace.kan_ok.numpy()[0]), 1)
+
+
 class TestElasticWrap(unittest.TestCase):
-    pass
+    def test_direct_batch_selection(self):
+        """Keep sparse long routes cooperative in a crowded batch of short routes."""
+        sizes = np.full(40, 7)
+        sizes[[3, 38]] = 64
+        ids = np.arange(1, 40)
+        np.testing.assert_array_equal(_direct_parallel_ids(ids, sizes, 1), [3, 38])
+        np.testing.assert_array_equal(_direct_parallel_ids(ids, sizes, 4), ids)
 
 
 class TestHangingWrap(unittest.TestCase):
@@ -1332,6 +1381,9 @@ add_function_test(
 )
 
 
+add_function_test(
+    TestElasticWrap, "test_pinhole_parallel_transfer", test_pinhole_parallel_transfer, devices=get_cuda_test_devices()
+)
 add_function_test(
     TestElasticWrap, "test_cooperative_material_batch", test_cooperative_material_batch, devices=get_cuda_test_devices()
 )

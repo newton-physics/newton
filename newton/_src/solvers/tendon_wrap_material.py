@@ -21,7 +21,7 @@ from .tendon_kernels import (
     tendon_segment_length_rate_from_poses,
 )
 from .tendon_material import TendonMaterialStatus
-from .tendon_material_parallel import project_parallel
+from .tendon_material_parallel import _direct_parallel_ids, project_parallel
 from .tendon_material_rigidity import RigidityLaw
 from .tendon_material_state import (
     _PUBLISHED_TENSION_RTOL,
@@ -104,7 +104,6 @@ def _load_wrap_material(
 
 @wp.struct
 class _Mesh:
-    tendon_ids: wp.array[int]
     start: wp.array[int]
     end: wp.array[int]
     edge: wp.array[int]
@@ -419,6 +418,7 @@ def _elastic_wrap_material(
     rtol: float,
     atol: float,
     floor: float,
+    tendon_ids: wp.array[int],
     phase: int,
     lane_count: int,
 ):
@@ -428,7 +428,7 @@ def _elastic_wrap_material(
         lane = index % 32
         index = index // 32
     stride = int(lane_count)
-    t = mesh.tendon_ids[index] if mesh.tendon_ids else index
+    t = tendon_ids[index] if tendon_ids else index
     ga = start[t]
     gb = start[t + 1]
     a = mesh.start[t]
@@ -896,7 +896,7 @@ class WrapMaterial:
         starts = np.r_[edges[physical_starts[:-1]], len(cells) + cells.sum()]
         self.count = int(np.count_nonzero(resolved))
         self.ordinary = array(np.flatnonzero(~resolved), int) if not resolved.all() else None
-        mesh.tendon_ids = array(np.flatnonzero(resolved), int) if self.ordinary is not None else None
+        self.tendon_ids = array(np.flatnonzero(resolved), int) if self.ordinary is not None else None
         self.segment_mask = (
             array(np.repeat(resolved, np.diff(physical_starts) - 1), bool) if self.ordinary is not None else None
         )
@@ -947,13 +947,25 @@ class WrapMaterial:
                 np.where(self.auto.numpy() & (cells > 0), cells - 1, 0), physical_starts[:-1]
             )
         parallel_ids = np.flatnonzero(resolved & (sizes >= min_size) & (smallest <= max_size))
+        if self.direct_parallel and model.device.is_cuda:
+            # Adaptive wraps reserve space for future splits; use the initial resolution for dispatch.
+            initial_sizes = sizes
+            if self.auto is not None:
+                initial_sizes = sizes - np.add.reduceat(cells - initial, physical_starts[:-1])
+            parallel_ids = _direct_parallel_ids(parallel_ids, initial_sizes, model.device.sm_count)
         self.parallel_count = len(parallel_ids) if model.device.is_cuda else 0
         if not self.direct_parallel and self.parallel_count > _MAX_COOPERATIVE_SWEEP_TENDONS:
             self.parallel_count = 0
         self.parallel = self.parallel_count > 0
         self.parallel_ids = (
-            array(parallel_ids, int) if self.parallel and self.parallel_count < self.count else mesh.tendon_ids
+            array(parallel_ids, int) if self.parallel and self.parallel_count < self.count else self.tendon_ids
         )
+        self.scalar_count = self.count - self.parallel_count
+        self.scalar_ids = None
+        if self.direct_parallel and self.parallel and self.scalar_count:
+            scalar = resolved.copy()
+            scalar[parallel_ids] = False
+            self.scalar_ids = array(np.flatnonzero(scalar), int)
         mesh.flow = wp.zeros(
             len(ids) if self.parallel and self.direct_parallel else 0, dtype=wp.float64, device=model.device
         )
@@ -1072,13 +1084,24 @@ class WrapMaterial:
             s.tendon_settle_atol,
             s._tendon_compliance_floor,
         ]
-        width = 32 if self.parallel and self.direct_parallel else 1
-        launch = {"dim": self.count * width, "device": m.device}
+        if not self.parallel:
+            wp.launch(_elastic_wrap_material, dim=self.count, inputs=[*args, self.tendon_ids, 0, 1], device=m.device)
+            return
+        width = 32 if self.direct_parallel else 1
+        group = self.parallel_ids if self.direct_parallel else self.tendon_ids
+        group_count = self.parallel_count if self.direct_parallel else self.count
+        launch = {"dim": group_count * width, "device": m.device}
         if width == 32:
             launch["block_dim"] = width
-        if self.parallel:
-            wp.launch(_elastic_wrap_material, inputs=[*args, 1, width], **launch)
-        if self.parallel and not self.direct_parallel:
+            if self.scalar_count:
+                wp.launch(
+                    _elastic_wrap_material,
+                    dim=self.scalar_count,
+                    inputs=[*args, self.scalar_ids, 0, 1],
+                    device=m.device,
+                )
+        wp.launch(_elastic_wrap_material, inputs=[*args, group, 1, width], **launch)
+        if not self.direct_parallel:
             wp.launch(
                 _sweep_wrap_chain,
                 dim=self.parallel_count * 32,
@@ -1095,7 +1118,7 @@ class WrapMaterial:
                 ],
                 device=m.device,
             )
-        if self.parallel and self.direct_parallel:
+        else:
             mesh = self.mesh
             wp.launch(
                 project_parallel,
@@ -1126,7 +1149,7 @@ class WrapMaterial:
                 ],
                 device=m.device,
             )
-        wp.launch(_elastic_wrap_material, inputs=[*args, 2 if self.parallel else 0, width], **launch)
+        wp.launch(_elastic_wrap_material, inputs=[*args, group, 2, width], **launch)
 
     def save(self, state):
         if self.auto is None:

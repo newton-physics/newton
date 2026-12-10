@@ -38,6 +38,7 @@ from .tendon_kernels import (
     update_tendon_guide_active,
 )
 from .tendon_material import TendonMaterialStatus
+from .tendon_material_parallel import _direct_parallel_ids, project_parallel
 from .tendon_material_state import _create_tendon_material_workspace, solve_tendon_material_direct
 from .tendon_wrap_material import WrapMaterial
 
@@ -300,7 +301,51 @@ class TendonStateMixin:
                     self._tendon_compliance_floor,
                 ]
             )
+        if self._native_kan_ids is not None:
+            if self._native_scalar_ids is not None:
+                wp.launch(
+                    kernel,
+                    dim=self._native_scalar_ids.size,
+                    inputs=[*inputs, self._native_scalar_ids, 0],
+                    device=model.device,
+                )
+            ids = self._native_kan_ids
+            ws = self._tendon_material_workspace
+            wp.launch(kernel, dim=ids.size, inputs=[*inputs, ids, 1], device=model.device)
+            wp.launch(
+                project_parallel,
+                dim=32 * ids.size,
+                block_dim=32,
+                device=model.device,
+                inputs=[
+                    dt,
+                    self._tendon_compliance_floor,
+                    ids,
+                    model.tendon_start,
+                    self._native_kan_ends,
+                    self._native_kan_roots,
+                    self.tendon_segment_active,
+                    self.tendon_guide_cone_seg_l,
+                    self.tendon_guide_cone_seg_r,
+                    self.tendon_segment_length,
+                    self.tendon_segment_stretch,
+                    self._tendon_extension_start,
+                    self.tendon_guide_cap_ratio,
+                    model.tendon_compliance,
+                    model.tendon_damping,
+                    self.tendon_segment_damping_tension,
+                    self.tendon_segment_active_damping,
+                    self._tendon_other_rates,
+                    ws.kan_flow,
+                    self._native_kan_warm,
+                    ws.kan_ok,
+                ],
+            )
+            wp.launch(kernel, dim=ids.size, inputs=[*inputs, ids, 2], device=model.device)
+            return
         inputs.append(ordinary)
+        if self.tendon_material_direct:
+            inputs.append(0)
         wp.launch(
             kernel,
             dim=ordinary.size if ordinary is not None else model.tendon_count,
@@ -407,6 +452,8 @@ class TendonStateMixin:
         )
         if self._wrap_material is not None:
             self._wrap_material.load(state, self)
+        if self._native_kan_ids is not None:
+            self._native_kan_warm.zero_()
         if self._wrap_material is not None and self.tendon_material_direct:
             self._wrap_material.workspace.valid.zero_()
         wp.copy(self._tendon_pose_rebaseline_mask, state._tendon_rebaseline)
@@ -516,6 +563,7 @@ class TendonStateMixin:
         self._has_dynamic_tendon_guides = False
         self._tendon_initial_state = {}
         self._wrap_material = None
+        self._native_kan_ids = None
         self._wrap_configured = None
         self._wrap_resolved = None
         self._wrap_layout = ""
@@ -1168,6 +1216,36 @@ class TendonStateMixin:
                 self._tendon_elasticity.solved_length = self.tendon_segment_length
                 self._tendon_elasticity.solved_stretch = self.tendon_segment_stretch
                 self._tendon_elasticity.resolved = self._wrap_material.segment_mask
+
+        if self.tendon_material_direct and model.device.is_cuda:
+            kinds = self._tendon_fixed_model_values["tendon_guide_type"]
+            sizes = np.diff(tendon_start) - 1
+            # The native preparation has no rolling displacement or anchor boundary inside a pinhole chain.
+            pinholes = np.add.reduceat(kinds == int(TendonGuideType.PINHOLE), tendon_start[:-1])
+            anchors = kinds == int(TendonGuideType.ANCHOR)
+            eligible = np.flatnonzero(
+                anchors[tendon_start[:-1]]
+                & anchors[tendon_start[1:] - 1]
+                & (pinholes == sizes - 1)
+                & (sizes >= 5)
+                & (sizes <= 32)
+            )
+            ids = _direct_parallel_ids(eligible, sizes, model.device.sm_count)
+            if ids.size:
+                self._native_kan_ids = wp.array(ids, dtype=int, device=model.device)
+                ordinary = (
+                    np.ones(model.tendon_count, dtype=bool) if self._wrap_resolved is None else ~self._wrap_resolved
+                )
+                ordinary[ids] = False
+                others = np.flatnonzero(ordinary)
+                self._native_scalar_ids = wp.array(others, dtype=int, device=model.device) if others.size else None
+                self._native_kan_ends = model.tendon_start[1:]
+                self._native_kan_roots = wp.array(np.arange(model.tendon_segment_count), dtype=int, device=model.device)
+                self._native_kan_warm = wp.zeros(model.tendon_count, dtype=int, device=model.device)
+                self._tendon_material_workspace.kan_ok = wp.zeros_like(self._native_kan_warm)
+                self._tendon_material_workspace.kan_flow = wp.zeros(
+                    model.tendon_segment_count, dtype=wp.float64, device=model.device
+                )
 
         for field in (*_TENDON_SEGMENT_STATE_FIELDS, *_TENDON_GUIDE_STATE_FIELDS, *_TENDON_STATE_FIELDS):
             self._tendon_initial_state[field] = wp.clone(getattr(self, field))
