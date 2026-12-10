@@ -279,6 +279,12 @@ def _remap_actuator_trnid(values: list[Any], context: dict[str, Any]) -> list[An
             targets[2 * i] = resolved_sites[row]
             trntype = int(trn_type.SITE)
         primary_offset, secondary_offset = offsets_by_trntype.get(trntype, (0, 0))
+        if trntype == int(trn_type.JOINT) and targets[2 * i] < 0:
+            reference = targets[2 * i + 1]
+            if 0 <= reference < len(source.shape_flags) and source.shape_flags[reference] & ShapeFlags.SITE:
+                # The target may be added after this copy, but its reference
+                # already identifies a source-builder shape.
+                secondary_offset = shape_offsets[1]
         if primary_offset and targets[2 * i] >= 0:
             targets[2 * i] += primary_offset
         if secondary_offset and targets[2 * i + 1] >= 0:
@@ -2822,7 +2828,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Resolve against the importing builder; the transformer may have been
             # copied from another builder by add_builder().
             prim = context["prim"]
-            trntype, _target_idx, target_path = resolve_actuator_target(prim, context["builder"])
+            importing_builder = context["builder"]
+            trntype, _target_idx, target_path = resolve_actuator_target(prim, importing_builder)
             if trntype < 0:
                 # The target may be outside this import but still exist on the
                 # stage, and a refSite relationship also identifies a site drive.
@@ -2830,11 +2837,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
                 target_prim = prim.GetStage().GetPrimAtPath(target_path)
                 refsite = prim.GetRelationship("mjc:refSite")
-                if (refsite and refsite.GetTargets()) or (
-                    target_prim
-                    and (
-                        usd.has_applied_api_schema(target_prim, "NewtonSiteAPI")
-                        or usd.has_applied_api_schema(target_prim, "MjcSiteAPI")
+                authored_attr = prim.GetAttribute("newton:mujoco:actuator_trnid")
+                authored = authored_attr.Get() if authored_attr and authored_attr.HasAuthoredValue() else None
+                reference = -1 if authored is None or int(authored[0]) >= 0 else int(authored[1])
+                authored_ref_is_site = (
+                    0 <= reference < len(importing_builder.shape_flags)
+                    and importing_builder.shape_flags[reference] & ShapeFlags.SITE
+                )
+                if (
+                    (refsite and refsite.GetTargets())
+                    or authored_ref_is_site
+                    or (
+                        target_prim
+                        and (
+                            usd.has_applied_api_schema(target_prim, "NewtonSiteAPI")
+                            or usd.has_applied_api_schema(target_prim, "MjcSiteAPI")
+                        )
                     )
                 ):
                     return int(SolverMuJoCo.TrnType.SITE)
@@ -8426,15 +8444,32 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 slidercrank_mask = template_mask & (act_trntype_np == int(SolverMuJoCo.TrnType.SLIDERCRANK))
                 trnid_targets = act_trnid_np[slidercrank_mask]
                 actuator_required_shapes.update(trnid_targets[trnid_targets >= 0].tolist())
-                # Vectorized: USD-deferred actuators reference sites by label.
-                # Intersect template-world target labels with the site label
-                # dict instead of iterating over every actuator.
+                # USD-deferred targets may resolve by label only. Retain their
+                # reference too when the type is still the default JOINT.
                 if isinstance(_act_target_label, list) and site_shape_by_label:
                     template_indices = np.flatnonzero(template_mask).tolist()
-                    label_count = len(_act_target_label)
-                    template_target_labels = {_act_target_label[ai] for ai in template_indices if ai < label_count}
-                    for label in template_target_labels & site_shape_by_label.keys():
-                        actuator_required_shapes.add(site_shape_by_label[label])
+                    non_site_labels = None
+                    for ai in template_indices:
+                        if ai >= len(_act_target_label):
+                            continue
+                        label = _act_target_label[ai]
+                        target_shape = site_shape_by_label.get(label)
+                        if target_shape is None:
+                            continue
+                        actuator_required_shapes.add(target_shape)
+                        if act_trntype_np[ai] != int(SolverMuJoCo.TrnType.JOINT) or act_trnid_np[ai, 0] >= 0:
+                            continue
+                        reference = int(act_trnid_np[ai, 1])
+                        if reference not in selected_shapes_set or not shape_flags[reference] & ShapeFlags.SITE:
+                            continue
+                        if non_site_labels is None:
+                            non_site_labels = set()
+                            for name in ("joint_dof_label", "tendon_label"):
+                                labels = getattr(mujoco_attrs, name, None)
+                                if isinstance(labels, list):
+                                    non_site_labels.update(labels)
+                        if label not in non_site_labels:
+                            actuator_required_shapes.add(reference)
 
         # Shapes that collide only with particles are still needed as flex colliders.
         flex_collider_shapes: set[int] = set()
