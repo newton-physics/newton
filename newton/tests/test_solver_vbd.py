@@ -507,6 +507,7 @@ def _eval_compliant_sliding_contact_metric_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0, 0.0, 1.0),
         0.01,
+        0.01,
         100.0,
         1000.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -901,6 +902,7 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         normal,
         0.06,
+        0.06,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -933,6 +935,7 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         normal,
+        0.06,
         0.06,
         100.0,
         100.0,
@@ -1209,6 +1212,7 @@ def _eval_rigid_contact_rigid_motion_kernel(
         wp.vec3(0.0),
         contact_normal[sample],
         0.06,
+        0.06,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -1241,6 +1245,7 @@ def _eval_rigid_contact_rigid_motion_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         contact_normal[sample],
+        0.06,
         0.06,
         100.0,
         100.0,
@@ -3494,26 +3499,38 @@ def _body_body_contact_damping_stops_thin_plate(test, device):
     builder.color()
     model = builder.finalize(device=device)
 
-    solver = newton.solvers.SolverVBD(model, iterations=10)
-    pipeline = newton.CollisionPipeline(model)
-    contacts = pipeline.contacts()
-    state_0, state_1 = model.state(), model.state()
-    control = model.control()
-    body_qd = state_0.body_qd.numpy()
-    body_qd[body, 2] = -5.0
-    state_0.body_qd.assign(body_qd)
+    # The stabilized contact (deprecated ``rigid_avbd_contact_alpha``) offsets the constraint value,
+    # so it checks that damping starts at geometric touch, not at the offset value.
+    for alpha, iterations in ((None, 10), (1.0, 2)):
+        with test.subTest(alpha=alpha, iterations=iterations):
+            if alpha is None:
+                solver = newton.solvers.SolverVBD(model, iterations=iterations)
+            else:
+                with test.assertWarns(newton.NewtonDeprecationWarning):
+                    solver = newton.solvers.SolverVBD(model, iterations=iterations, rigid_avbd_contact_alpha=alpha)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            body_qd = state_0.body_qd.numpy()
+            body_qd[body, 2] = -5.0
+            state_0.body_qd.assign(body_qd)
 
-    lowest = np.inf
-    for _ in range(25):
-        pipeline.collide(state_0, contacts)
-        solver.step(state_0, state_1, control, contacts, 0.002)
-        state_0, state_1 = state_1, state_0
-        lowest = min(lowest, float(state_0.body_q.numpy()[body, 2]))
+            lowest = np.inf
+            for _ in range(25):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, 0.002)
+                state_0, state_1 = state_1, state_0
+                lowest = min(lowest, float(state_0.body_q.numpy()[body, 2]))
 
-    # Penetration stays far below the plate thickness, and the plate comes to rest on top.
-    test.assertGreater(lowest, support_top + half_thickness - 0.5e-3)
-    test.assertAlmostEqual(float(state_0.body_q.numpy()[body, 2]), support_top + half_thickness, delta=0.1e-3)
-    test.assertLess(abs(float(state_0.body_qd.numpy()[body, 2])), 0.05)
+            # Penetration stays far below the plate thickness, and the plate comes to rest on top.
+            test.assertGreater(lowest, support_top + half_thickness - 0.5e-3)
+            test.assertLess(abs(float(state_0.body_qd.numpy()[body, 2])), 0.05)
+            if alpha is None:
+                # Full stabilization keeps the step-start penetration, so only the default resolves it.
+                test.assertAlmostEqual(
+                    float(state_0.body_q.numpy()[body, 2]), support_top + half_thickness, delta=0.1e-3
+                )
 
 
 def _body_particle_contact_damping_lands_particle(test, device):
