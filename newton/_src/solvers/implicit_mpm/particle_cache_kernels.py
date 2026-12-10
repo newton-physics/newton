@@ -81,19 +81,19 @@ def update_patch_center(
     p = wp.transform_get_translation(body_q[tracked_bodies[i, j]])
     o = world_origin[i]
     center = surface_center[i]
-    allowed_patch_center_half = (surface_size[i] - pool_size) * 0.5
+    offset_center_half = (surface_size[i] - pool_size) * 0.5
     x = wp.floor((p[0] - o[0]) / tile_size + 0.5) * tile_size
     y = wp.floor((p[1] - o[1]) / tile_size + 0.5) * tile_size
     patch_center[i, j] = wp.vec2(
         wp.clamp(
             o[0] + x,
-            center[0] - allowed_patch_center_half[0],
-            center[0] + allowed_patch_center_half[0],
+            center[0] - offset_center_half[0],
+            center[0] + offset_center_half[0],
         ),
         wp.clamp(
             o[1] + y,
-            center[1] - allowed_patch_center_half[1],
-            center[1] + allowed_patch_center_half[1],
+            center[1] - offset_center_half[1],
+            center[1] + offset_center_half[1],
         ),
     )
 
