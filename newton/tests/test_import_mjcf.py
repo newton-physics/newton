@@ -866,6 +866,32 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertFalse(pair("pad_geom", "other_geom"))
         self.assertFalse(pair("pad_geom", "floor"))
 
+    def test_fixed_base_joint_without_parent_filter_keeps_roots_separate(self):
+        """Roots attached by fixed joints that opt out of parent filtering do not form one weld body."""
+        mjcf = """<mujoco><worldbody>
+  <body name="a"><geom name="a_geom" type="box" size="0.01 0.01 0.01"/></body>
+  <body name="b" pos="0.015 0 0"><geom name="b_geom" type="box" size="0.01 0.01 0.01"/></body>
+</worldbody></mujoco>"""
+        builder = newton.ModelBuilder()
+        base = builder.add_link(label="base")
+        builder.add_shape_box(base, hx=0.05, hy=0.05, hz=0.05, label="base_geom")
+        builder.add_articulation([builder.add_joint_free(base)])
+        builder.add_mjcf(
+            mjcf,
+            parent_body=base,
+            base_joint={"joint_type": newton.JointType.FIXED, "collision_filter_parent": False},
+        )
+        model = builder.finalize(device="cpu")
+        index = {label.rsplit("/", 1)[-1]: i for i, label in enumerate(model.shape_label)}
+        pairs = model.shape_collision_filter_pairs
+
+        def pair(a, b):
+            i, j = index[a], index[b]
+            return (min(i, j), max(i, j)) in pairs
+
+        self.assertFalse(pair("a_geom", "b_geom"))
+        self.assertFalse(pair("a_geom", "base_geom"))
+
     @requires("PIL", "scipy", *MUJOCO_MODULES)
     def test_mujoco_binary_msh_mesh(self):
         """Preserve MSH geometry, normals, and UVs with authored or convex-hull faces."""

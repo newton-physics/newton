@@ -534,7 +534,12 @@ def _add_weld_group_filters(builder: ModelBuilder, joint_indices: list[int], sta
     joint_of: dict[int, int] = {builder.joint_child[joint]: joint for joint in joint_indices}
 
     def weld_of(body: int) -> int:
-        while body in joint_of and builder.joint_type[joint_of[body]] == JointType.FIXED:
+        # A fixed joint that opts out of parent filtering does not join its child to the parent's weld group.
+        while (
+            body in joint_of
+            and builder.joint_type[joint_of[body]] == JointType.FIXED
+            and builder.joint_collision_filter_parent[joint_of[body]]
+        ):
             body = builder.joint_parent[joint_of[body]]
         return body
 
