@@ -6,6 +6,7 @@ import gc
 import warp as wp
 
 import newton
+from newton._src.geometry.tri_mesh_collision import TriMeshCollisionDetector
 
 
 class CollisionPipelineSetup:
@@ -51,8 +52,6 @@ class TriMeshFilterSetup:
     repeat = 3
 
     def setup(self, world_count, threshold):
-        from newton._src.geometry.tri_mesh_collision import TriMeshCollisionDetector  # noqa: PLC0415
-
         self._detector_cls = TriMeshCollisionDetector
         world = newton.ModelBuilder()
         world.add_cloth_grid(

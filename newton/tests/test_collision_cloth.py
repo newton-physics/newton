@@ -1901,6 +1901,7 @@ class TestCollision(unittest.TestCase):
         from newton._src.geometry.tri_mesh_collision import (  # noqa: PLC0415
             _as_numpy,
             _broadcast_replicated_csr,
+            _compute_vertex_n_ring_sets,
             build_edge_n_ring_edge_collision_filter,
             build_vertex_n_ring_tris_collision_filter,
             one_ring_vertices,
@@ -2054,6 +2055,32 @@ class TestCollision(unittest.TestCase):
         ref_vt_het, ref_ee_het = ref_filters(m_het, 2)
         assert_matches_ref(det_het, ref_vt_het, ref_ee_het)
 
+        # 3b. Equal-size heterogeneous multi-world fallback (same counts, flipped interior diagonal)
+        b_eq = newton.ModelBuilder()
+        verts_sq = [
+            wp.vec3(0.0, 0.0, 0.5),
+            wp.vec3(0.1, 0.0, 0.5),
+            wp.vec3(0.1, 0.1, 0.5),
+            wp.vec3(0.0, 0.1, 0.5),
+        ]
+        for tri_indices in ([0, 1, 2, 0, 2, 3], [0, 1, 3, 1, 2, 3]):
+            w = newton.ModelBuilder()
+            w.add_cloth_mesh(
+                pos=wp.vec3(0.0),
+                rot=wp.quat_identity(),
+                scale=1.0,
+                vel=wp.vec3(0.0),
+                vertices=verts_sq,
+                indices=tri_indices,
+                density=1.0,
+            )
+            b_eq.add_world(w)
+        m_eq = b_eq.finalize(device="cpu")
+        det_eq, fast_eq = build_and_record_fast_path(m_eq, topological_contact_filter_threshold=2)
+        self.assertEqual(fast_eq, (False, False))
+        ref_vt_eq, ref_ee_eq = ref_filters(m_eq, 2)
+        assert_matches_ref(det_eq, ref_vt_eq, ref_ee_eq)
+
         # 4. External filter maps (both sides and one-side-only) on replicated worlds
         ext_vt = {0: {m_rep.tri_count - 1}}
         ext_ee = {0: {m_rep.edge_count - 1}}
@@ -2073,15 +2100,36 @@ class TestCollision(unittest.TestCase):
                 ref_vt_ext, ref_ee_ext = ref_filters(m_rep, 2, ext_vt=vt_map, ext_ee=ee_map)
                 assert_matches_ref(det_ext, ref_vt_ext, ref_ee_ext)
 
-        # 5. int32 capacity guard in replicated CSR broadcast
-        with self.assertRaises(ValueError):
-            _broadcast_replicated_csr(
-                np.array([0, 1, 2, 3], dtype=np.int32),
-                np.array([0, 2, 4], dtype=np.int32),
-                n_worlds=4,
-                id_stride=4,
+        # 5. Edge case n=0 for _compute_vertex_n_ring_sets and configured capacity-limit checks
+        self.assertEqual(_compute_vertex_n_ring_sets(0, [{1}, {0}]), [set(), set()])
+        with self.subTest(case="capacity_total_entries_exceeded"):
+            with self.assertRaisesRegex(ValueError, r"entries across .* exceeding int32 capacity"):
+                _broadcast_replicated_csr(
+                    np.array([0, 1, 0, 1], dtype=np.int32),
+                    np.array([0, 2, 4], dtype=np.int32),
+                    n_worlds=3,
+                    id_stride=2,
+                    max_entries=10,
+                )
+        with self.subTest(case="capacity_shifted_id_exceeded"):
+            with self.assertRaisesRegex(ValueError, r"index exceeds int32 capacity"):
+                _broadcast_replicated_csr(
+                    np.array([0, 2], dtype=np.int32),
+                    np.array([0, 1, 2], dtype=np.int32),
+                    n_worlds=3,
+                    id_stride=5,
+                    max_entries=10,
+                )
+        with self.subTest(case="capacity_exact_limit_succeeds"):
+            vals_ok, offs_ok = _broadcast_replicated_csr(
+                np.array([0, 1, 2, 3, 4], dtype=np.int32),
+                np.array([0, 2, 5], dtype=np.int32),
+                n_worlds=2,
+                id_stride=5,
                 max_entries=10,
             )
+            np.testing.assert_array_equal(vals_ok, np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], dtype=np.int32))
+            np.testing.assert_array_equal(offs_ok, np.array([0, 2, 5, 7, 10], dtype=np.int32))
 
 
 add_function_test(TestCollision, "test_vertex_triangle_collision", test_vertex_triangle_collision, devices=devices)

@@ -247,7 +247,9 @@ def _build_vertex_endpoint_adjacency(
 
 def _compute_vertex_n_ring_sets(n: int, v_1ring: list[set[int]]) -> list[set[int]]:
     """Return vertices within ``n`` edge rings of each vertex (excluding the vertex itself)."""
-    if n <= 1:
+    if n <= 0:
+        return [set() for _ in range(len(v_1ring))]
+    if n == 1:
         return v_1ring
     ring_sets: list[set[int]] = []
     for vertex in range(len(v_1ring)):
