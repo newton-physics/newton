@@ -322,6 +322,19 @@ class TestSimulationBenchmarks(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "bodies per world for kitchen"):
             benchmark._validate_workload(incomplete_kitchen_workload, world_count)
 
+    def test_random_init_stays_in_limits_and_matches_targets(self):
+        """Keep randomized poses from saturating the joint drives."""
+        world_count, root_coords, root_dofs = 3, 7, 6
+        builder = MuJoCoExample.create_model_builder("humanoid", world_count, randomize=True, seed=123)
+        joint_q = np.array(builder.joint_q).reshape(world_count, -1)[:, root_coords:]
+        target_q = np.array(builder.joint_target_q).reshape(world_count, -1)[:, root_coords:]
+        lower = np.array(builder.joint_limit_lower).reshape(world_count, -1)[:, root_dofs:]
+        upper = np.array(builder.joint_limit_upper).reshape(world_count, -1)[:, root_dofs:]
+
+        self.assertTrue(np.all(joint_q >= lower) and np.all(joint_q <= upper))
+        np.testing.assert_array_equal(target_q, joint_q)
+        self.assertFalse(np.array_equal(joint_q[0], joint_q[1]))
+
     def test_mujoco_step_falls_back_when_cuda_graph_is_unavailable(self):
         """Fall back to eager MuJoCo stepping without a captured graph."""
         example = MuJoCoExample.__new__(MuJoCoExample)
