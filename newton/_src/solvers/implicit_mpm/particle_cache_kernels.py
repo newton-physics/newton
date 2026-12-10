@@ -54,8 +54,8 @@ def update_patch_center(
     body_q: wp.array[wp.transform],
     tracked_bodies: wp.array2d[int],
     world_origin: wp.array[wp.vec3],
-    bounds_center: wp.array[wp.vec2],
-    bounds_size: wp.array[wp.vec2],
+    surface_center: wp.array[wp.vec2],
+    surface_size: wp.array[wp.vec2],
     pool_size: wp.vec2,
     tile_size: float,
     patch_center: wp.array2d[wp.vec2],
@@ -67,8 +67,9 @@ def update_patch_center(
         tracked_bodies: Body index of each world's tracked bodies, shape ``(world_count, tracked bodies)``;
             -1 marks an unused entry.
         world_origin: Origin of each world [m], from which the tile grid is measured.
-        bounds_center: Center [m] of the rectangle on the ground in which each world's pool may lie.
-        bounds_size: Size [m] of that rectangle.
+        surface_center: Center [m] of the rectangle on the ground in which each world's pool may lie: the XY
+            extent of the world's surface, or the world's ``world_bounds`` rectangle when one was given.
+        surface_size: Size [m] of that rectangle.
         pool_size: Footprint of a pool [m]: the patch plus its margin on both sides.
         tile_size: Side of a tile [m]; the patch moves by whole tiles.
         patch_center: Output patch centers [m]; an unused entry is placed far away.
@@ -79,8 +80,8 @@ def update_patch_center(
         return
     p = wp.transform_get_translation(body_q[tracked_bodies[i, j]])
     o = world_origin[i]
-    center = bounds_center[i]
-    allowed_patch_center_half = (bounds_size[i] - pool_size) * 0.5
+    center = surface_center[i]
+    allowed_patch_center_half = (surface_size[i] - pool_size) * 0.5
     x = wp.floor((p[0] - o[0]) / tile_size + 0.5) * tile_size
     y = wp.floor((p[1] - o[1]) / tile_size + 0.5) * tile_size
     patch_center[i, j] = wp.vec2(

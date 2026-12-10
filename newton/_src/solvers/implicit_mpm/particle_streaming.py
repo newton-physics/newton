@@ -688,8 +688,8 @@ class CachedParticleStreaming:
             limits = np.asarray(world_bounds, dtype=np.float32)
             if limits.shape != (world_count, 4) or np.any(limits[:, 2:] - limits[:, :2] < np.asarray(self.pool_size)):
                 raise ValueError("World bounds need one rectangle per world that is at least as large as the pool.")
-        self.bounds_center = wp.array(0.5 * (limits[:, :2] + limits[:, 2:]), dtype=wp.vec2, device=device)
-        self.bounds_size = wp.array(limits[:, 2:] - limits[:, :2], dtype=wp.vec2, device=device)
+        self.surface_center = wp.array(0.5 * (limits[:, :2] + limits[:, 2:]), dtype=wp.vec2, device=device)
+        self.surface_size = wp.array(limits[:, 2:] - limits[:, :2], dtype=wp.vec2, device=device)
         self.tile_template = np.asarray(tile_template, dtype=np.float32)
         self.tile_radius = float(tile_radius)
         self.particle_cache = ParticleStateCache(
@@ -778,8 +778,8 @@ class CachedParticleStreaming:
                 state.body_q,
                 self.tracked_bodies,
                 self.origins,
-                self.bounds_center,
-                self.bounds_size,
+                self.surface_center,
+                self.surface_size,
                 wp.vec2(*self.pool_size),
                 self.tile_size,
             ],
