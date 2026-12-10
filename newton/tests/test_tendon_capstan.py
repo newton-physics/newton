@@ -1943,9 +1943,9 @@ def test_fixed_negative_wrap_keeps_unsigned_reference(test, device):
             test.assertLess(angle, 0.0)
             material = float(solver.tendon_segment_rest_length.numpy().sum()) + 0.1 * abs(angle)
             test.assertAlmostEqual(float(solver.tendon_total_cable.numpy()[0]), material, delta=1.0e-6)
-            test.assertAlmostEqual(
-                float(get_tendon_total_lengths(solver, model, model.state())[0]), material, delta=1.0e-6
-            )
+            initial = model.state()
+            solver.reset(initial)
+            test.assertAlmostEqual(float(get_tendon_total_lengths(solver, model, initial)[0]), material, delta=1.0e-6)
             capture = StdOutCapture()
             capture.begin()
             try:
@@ -2023,8 +2023,9 @@ def test_dynamic_roller_wind_release_reengage(test, device):
                     (370, True),
                 )
                 saved = model.state()
-                fresh = model.state()
-                fresh_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, fresh)]
+                initial = model.state()
+                solver.reset(initial)
+                initial_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, initial)]
                 for degrees, engaged in schedule:
                     poses = state.body_q.numpy()
                     poses[1, 3:] = wp.quat_from_axis_angle(
@@ -2052,7 +2053,10 @@ def test_dynamic_roller_wind_release_reengage(test, device):
                         saved.assign(state)
                         saved_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, saved)]
                     elif degrees == 10 or not engaged:
-                        for checkpoint, wrap, expected_lines in ((saved, 190, saved_lines), (fresh, 370, fresh_lines)):
+                        for checkpoint, wrap, expected_lines in (
+                            (saved, 190, saved_lines),
+                            (initial, 370, initial_lines),
+                        ):
                             test.assertAlmostEqual(
                                 get_tendon_total_lengths(solver, model, checkpoint)[0],
                                 4.0 + 0.1 * np.deg2rad(wrap),
@@ -2252,14 +2256,15 @@ def test_fixed_roller_initial_long_arc(test, device):
                     solver = solver_type(model, iterations=1)
                     test.assertAlmostEqual(np.rad2deg(solver.tendon_guide_wrap_angle.numpy()[1]), expected, places=3)
                     if turns is not None:
-                        start, end = get_tendon_cable_lines(solver, model, model.state())
+                        state, out = model.state(), model.state()
+                        solver.reset(state)
+                        start, end = get_tendon_cable_lines(solver, model, state)
                         chords = end.numpy()[2:] - start.numpy()[2:]
                         # The renderer only draws overlapping complete turns once.
                         visible = 359.8 if turns == 0 else 719.8
                         test.assertAlmostEqual(
                             np.linalg.norm(chords, axis=1).sum(), 0.1 * np.deg2rad(visible), delta=0.004
                         )
-                        state, out = model.state(), model.state()
                         solver.step(state, out, None, None, 1.0 / 240.0)
                         test.assertAlmostEqual(np.rad2deg(out.tendon_guide_wrap_angle.numpy()[1]), expected, places=3)
                         test.assertAlmostEqual(
@@ -2476,8 +2481,10 @@ def _check_fixed_half_turn(test, device, world_attached, winding, radius, height
             test.assertAlmostEqual(
                 float(solver.tendon_total_cable.numpy()[0]), 2.0 * height + np.pi * radius, delta=1.0e-6
             )
+            initial = model.state()
+            solver.reset(initial)
             test.assertAlmostEqual(
-                float(get_tendon_total_lengths(solver, model, model.state())[0]),
+                float(get_tendon_total_lengths(solver, model, initial)[0]),
                 2.0 * height + np.pi * radius,
                 delta=1.0e-6,
             )

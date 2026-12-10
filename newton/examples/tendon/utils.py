@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared utilities for massless tendon examples."""
+"""Shared utilities for massless tendon examples.
+
+Call ``solver.reset(state)`` before drawing or measuring a state that has never been stepped.
+"""
 
 import numpy as np
 import warp as wp
@@ -10,24 +13,11 @@ import newton
 
 
 def _tendon_geometry(solver, model, state):
-    """Read route geometry from the trajectory, using the authored route for uninitialized tendons."""
-    initialized = state._tendon_initialized.numpy()
-    counts = np.diff(model.tendon_start.numpy())
-
-    def history(name, rows):
-        if initialized.all():
-            return getattr(state, name).numpy()
-        initial = solver._tendon_initial_state[name].numpy()
-        if not initialized.any():
-            return initial
-        value = getattr(state, name).numpy()
-        ready = np.repeat(initialized, rows)
-        return np.where(ready if value.ndim == 1 else ready[:, None], value, initial)
-
-    guide_active = history("tendon_guide_active", counts)
-    wrap = history("tendon_guide_wrap_angle", counts)
-    local_l = history("tendon_segment_attachment_l_local", counts - 1)
-    local_r = history("tendon_segment_attachment_r_local", counts - 1)
+    """Read the route and local attachments from the supplied state."""
+    guide_active = state.tendon_guide_active.numpy()
+    wrap = state.tendon_guide_wrap_angle.numpy()
+    local_l = state.tendon_segment_attachment_l_local.numpy()
+    local_r = state.tendon_segment_attachment_r_local.numpy()
     seg_guide_l = solver.tendon_segment_guide_l.numpy()
     seg_guide_r = seg_guide_l + 1
     # A bypass skips one isolated dynamic guide and leaves its outgoing segment unused.
