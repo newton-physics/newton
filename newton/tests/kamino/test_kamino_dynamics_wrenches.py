@@ -195,17 +195,19 @@ def compute_and_compare_dense_sparse_jacobian_wrenches(
             J_cts_e = J_cts_dense[w][effort_cts_start_w:effort_cts_end_w, :]
             w_a_i_ref_np[w][:, :] += inv_dt_np[w] * (J_cts_e.T @ lambdas_e).reshape(num_bodies_np[w], 6)
         w_j_i_ref_np[w][:, :] = inv_dt_np[w] * (J_cts_j.T @ lambdas_j).reshape(num_bodies_np[w], 6)
+        # Two float32 reductions of the same n products differ by at most about n * eps
+        # times the sum of their magnitudes; two more roundings cover the inv_dt scaling.
+        rows_per_component = np.count_nonzero(J_cts_j, axis=0) + 2
         joint_wrench_magnitudes.append(
-            inv_dt_np[w] * (np.abs(J_cts_j).T @ np.abs(lambdas_j)).reshape(num_bodies_np[w], 6)
+            inv_dt_np[w] * (rows_per_component * (np.abs(J_cts_j).T @ np.abs(lambdas_j))).reshape(num_bodies_np[w], 6)
         )
         w_f_i_ref_np[w][:, :] = inv_dt_np[w] * (J_cts_f.T @ lambdas_f).reshape(num_bodies_np[w], 6)
         w_l_i_ref_np[w][:, :] = inv_dt_np[w] * (J_cts_l.T @ lambdas_l).reshape(num_bodies_np[w], 6)
         w_c_i_ref_np[w][:, :] = inv_dt_np[w] * (J_cts_c.T @ lambdas_c).reshape(num_bodies_np[w], 6)
     w_a_i_ref_np = wp.array(np.concatenate(w_a_i_ref_np, axis=0), device="cpu")
     w_j_i_ref_np = np.concatenate(w_j_i_ref_np, axis=0)
-    # Dense, sparse and NumPy reductions can round differently when large
-    # contributions cancel. Bound this error using the componentwise sum of magnitudes.
-    joint_wrench_roundoff = 4.0 * np.finfo(np.float32).eps * np.concatenate(joint_wrench_magnitudes, axis=0)
+    # Dense, sparse and NumPy reductions can round differently when large contributions cancel.
+    joint_wrench_roundoff = np.finfo(np.float32).eps * np.concatenate(joint_wrench_magnitudes, axis=0)
     w_f_i_ref_np = wp.array(np.concatenate(w_f_i_ref_np, axis=0), device="cpu")
     w_l_i_ref_np = wp.array(np.concatenate(w_l_i_ref_np, axis=0), device="cpu")
     w_c_i_ref_np = wp.array(np.concatenate(w_c_i_ref_np, axis=0), device="cpu")
