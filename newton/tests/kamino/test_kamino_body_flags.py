@@ -15,8 +15,6 @@ bodies like any other body. This module exercises the resulting behavior end-to-
 - piles resting on PROXY bodies coupled from MuJoCo, with the SCC and LOX backends.
 """
 
-from __future__ import annotations
-
 import unittest
 
 import numpy as np

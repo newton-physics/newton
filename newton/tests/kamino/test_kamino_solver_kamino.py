@@ -1472,6 +1472,71 @@ class TestSolverKaminoScratchStateReset(NewtonTestCase):
                 self._assert_step_resets_scratch_state("scc", warmstart_mode)
 
 
+class TestSolverKaminoStepCallbacks(NewtonTestCase):
+    """Check that joint forces written by the step callbacks are applied and exported consistently."""
+
+    def setUp(self):
+        """Configure the default Warp device for step-callback tests."""
+        setup_test_output(self)
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.default_device = wp.get_device(test_context.device)
+
+    def _step_with_callback(
+        self, stage: Literal["pre", "post"] | None, armature: float, tau_control: float, tau_callback: float = 0.0
+    ) -> tuple[float, float]:
+        """Step a unit-inertia body on a revolute joint once, with an optional callback overwriting the joint force.
+
+        Returns the angular acceleration of the body and the exported torque of its parent joint.
+        """
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), lock_inertia=True)
+        joint = builder.add_joint_revolute(-1, body, axis=newton.Axis.Y, armature=armature)
+        builder.add_articulation([joint])
+        model = builder.finalize(device=self.default_device)
+        solver = SolverKamino(model)
+
+        def callback(solver_impl, state_in, state_out, control, contacts):
+            control.tau_j.fill_(tau_callback)
+
+        if stage is not None:
+            getattr(solver._solver_kamino, f"set_{stage}_step_callback")(callback)
+
+        state_in, state_out, control = model.state(), model.state(), model.control()
+        control.joint_f.fill_(tau_control)
+        observables = solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
+        solver.step(state_in, state_out, control, None, SIM_DT, observables=observables)
+
+        alpha = (state_out.body_qd.numpy()[0, 4] - state_in.body_qd.numpy()[0, 4]) / SIM_DT
+        return alpha, observables.body_parent_f.numpy()[0, 4]
+
+    def test_step_without_callback_applies_joint_force(self):
+        """Verify that a joint force drives the step and its export when the joint dynamics are not deferred."""
+        for armature in (0.0, 1.0):
+            with self.subTest(armature=armature):
+                with mock.patch.object(SolverKaminoImpl, "_update_joint_dynamics") as deferred_dynamics:
+                    alpha, torque = self._step_with_callback(None, armature, tau_control=1.0)
+                deferred_dynamics.assert_not_called()
+                self.assertAlmostEqual(alpha, 1.0 / (1.0 + armature), places=4)
+                self.assertAlmostEqual(torque, alpha, places=4)
+
+    def test_prestep_callback_applies_joint_force_in_same_step(self):
+        """Verify that a joint force written by the pre-step callback drives the same step and its export."""
+        for armature in (0.0, 1.0):
+            with self.subTest(armature=armature):
+                alpha, torque = self._step_with_callback("pre", armature, tau_control=0.0, tau_callback=1.0)
+                self.assertAlmostEqual(alpha, 1.0 / (1.0 + armature), places=4)
+                self.assertAlmostEqual(torque, alpha, places=4)
+
+    def test_poststep_callback_does_not_alter_exported_parent_wrench(self):
+        """Verify that a joint force written by the post-step callback is not mixed into the export."""
+        for armature in (0.0, 1.0):
+            with self.subTest(armature=armature):
+                alpha, torque = self._step_with_callback("post", armature, tau_control=1.0, tau_callback=2.0)
+                self.assertAlmostEqual(alpha, 1.0 / (1.0 + armature), places=4)
+                self.assertAlmostEqual(torque, alpha, places=4)
+
+
 class TestSolverKaminoImpl(NewtonTestCase):
     def setUp(self):
         if not test_context.setup_done:

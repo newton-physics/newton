@@ -5,8 +5,6 @@
 KAMINO: Dynamics: Wrenches
 """
 
-from __future__ import annotations
-
 import warp as wp
 
 from ..core.data import DataKamino

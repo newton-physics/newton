@@ -46,6 +46,7 @@ from .kinematics.constraints import (
 from .kinematics.jacobians import DenseSystemJacobians, SparseSystemJacobians
 from .kinematics.joints import (
     compute_joints_data,
+    compute_joints_dynamics,
     extract_actuators_state_from_joints,
 )
 from .kinematics.limits import LimitsKamino
@@ -391,6 +392,9 @@ class SolverKaminoImpl(SolverBase):
         self._mid_step_cb: SolverKaminoImpl.StepCallbackType | None = None
         self._post_step_cb: SolverKaminoImpl.StepCallbackType | None = None
 
+        # Output of the parent wrenches, if requested for the current step
+        self._body_parent_f: wp.array[wp.spatial_vectorf] | None = None
+
         if self._config.dynamics_solver == "lox":
             self._forward_dynamics = self._solver_fd.solve_forward_dynamics
         else:
@@ -495,6 +499,9 @@ class SolverKaminoImpl(SolverBase):
     def set_pre_step_callback(self, callback: StepCallbackType):
         """
         Sets a callback to be called before forward dynamics solve.
+
+        The callback runs after limit and contact detection and the Jacobian update, and before
+        the control inputs are read, so control changes made by the callback apply to the same step.
         """
         self._pre_step_cb = callback
 
@@ -800,6 +807,7 @@ class SolverKaminoImpl(SolverBase):
         contacts: ContactsKamino | None = None,
         detector: CollisionDetector | None = None,
         dt: float | None = None,
+        body_parent_f: wp.array[wp.spatial_vectorf] | None = None,
     ):
         """
         Progresses the simulation by a single time-step `dt` given the current
@@ -814,10 +822,14 @@ class SolverKaminoImpl(SolverBase):
             detector: An optional collision detector to use for generating contacts at the current state.
                 If `None`, the `contacts` data will be used as the current set of active contacts.
             dt: A uniform time-step to apply uniformly to all worlds of the simulation.
+            body_parent_f: An optional output for the wrenches applied on each body by its incoming joints,
+                computed from the control inputs and constraint reactions of the dynamics solve.
+                Only supported by the PADMM and SCC dynamics solvers.
         """
         # If specified, configure the internal per-world solver time-step uniformly from the input argument
         if dt is not None:
             self._model.time.set_uniform_timestep(dt)
+        self._body_parent_f = body_parent_f
 
         # Copy the new input state and control to the internal solver data
         self._read_step_inputs(state_in=state_in, control_in=control)
@@ -857,22 +869,6 @@ class SolverKaminoImpl(SolverBase):
 
         # Copy the updated internal solver state to the output state
         self._write_step_output(state_out=state_out)
-
-    def write_parent_wrenches(self, body_parent_f: wp.array[wp.spatial_vectorf]) -> None:
-        """Export solved incoming joint wrenches using the Jacobians of the last dynamics solve."""
-        # Use the same stable impulses as the dynamics, before recoupling the reported joint forces.
-        lambdas = self._solver_fd.data.solution.lambdas
-        if self._problem_fd.joint_decoupling is not None:
-            lambdas = self._body_lambdas
-        compute_joint_parent_wrenches(
-            model=self._model,
-            data=self._data,
-            jacobians=self._jacobians,
-            lambdas_offsets=self._problem_fd.data.vio,
-            lambdas_data=lambdas,
-            body_parent_f=body_parent_f,
-            limits=self._limits,
-        )
 
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
@@ -1102,9 +1098,10 @@ class SolverKaminoImpl(SolverBase):
     # Internals - Step Operations
     ###
 
-    def _update_joints_data(self, q_j_p: wp.array[wp.float32] | None = None):
+    def _update_joints_data(self, q_j_p: wp.array[wp.float32] | None = None, dynamics: bool = True):
         """
-        Updates the joint states based on the current body states.
+        Updates the joint states based on the current body states, and
+        optionally the joint dynamics based on the current control inputs.
         """
         # Use the provided previous joint states if given,
         # otherwise use the internal cached joint states
@@ -1122,13 +1119,15 @@ class SolverKaminoImpl(SolverBase):
             data=self._data,
             q_j_p=_q_j_p,
             correction=self._rotation_correction,
+            dynamics=dynamics,
         )
 
-    def _update_intermediates(self, state_in: StateKamino):
+    def _update_intermediates(self, state_in: StateKamino, dynamics: bool = True):
         """
-        Updates intermediate quantities required for the forward dynamics solve.
+        Updates the intermediate quantities required for the forward dynamics solve,
+        optionally including the joint dynamics based on the current control inputs.
         """
-        self._update_joints_data(q_j_p=state_in.q_j_p)
+        self._update_joints_data(q_j_p=state_in.q_j_p, dynamics=dynamics)
         update_body_inertias(model=self._model.bodies, data=self._data.bodies)
 
     def _update_limits(self):
@@ -1159,11 +1158,36 @@ class SolverKaminoImpl(SolverBase):
             reset_to_zero=True,
         )
 
+    def _update_joint_dynamics(self):
+        """
+        Updates the joint dynamics intermediates based on the current control inputs.
+        """
+        compute_joints_dynamics(model=self._model, data=self._data)
+
     def _update_actuation_wrenches(self):
         """
         Updates the actuation wrenches based on the current control inputs.
         """
         compute_joint_dof_body_wrenches(self._model, self._data, self._jacobians)
+
+    def _update_parent_wrenches(self):
+        """
+        Computes the wrenches applied on each body by its incoming joints, from the
+        control inputs and constraint reactions of the last dynamics solve.
+        """
+        # Use the same impulses as the body wrenches of the dynamics
+        lambdas = self._solver_fd.data.solution.lambdas
+        if self._problem_fd.joint_decoupling is not None:
+            lambdas = self._body_lambdas
+        compute_joint_parent_wrenches(
+            model=self._model,
+            data=self._data,
+            jacobians=self._jacobians,
+            lambdas_offsets=self._problem_fd.data.vio,
+            lambdas_data=lambdas,
+            body_parent_f=self._body_parent_f,
+            limits=self._limits,
+        )
 
     def _update_dynamics(self, contacts: ContactsKamino | None = None):
         """
@@ -1312,7 +1336,10 @@ class SolverKaminoImpl(SolverBase):
         # then used to perform limit and contact detection, as well
         # as to evaluate kinematics and dynamics quantities such as
         # the system Jacobians and generalized mass matrix.
-        self._update_intermediates(state_in=state_in)
+        # NOTE: The joint dynamics are deferred until after the
+        # pre-step callback, which may modify the control inputs.
+        defer_joint_dynamics = self._pre_step_cb is not None
+        self._update_intermediates(state_in=state_in, dynamics=not defer_joint_dynamics)
 
         # If a collision detector is provided, use it to generate
         # update the set of active contacts at the current state
@@ -1330,14 +1357,21 @@ class SolverKaminoImpl(SolverBase):
         # Update the differential forward kinematics to compute system Jacobians
         self._update_jacobians(contacts=contacts)
 
-        # Compute the body actuation wrenches based on the current control inputs
-        self._update_actuation_wrenches()
-
         # Run the pre-step callback if it has been set
+        # NOTE: This must precede all reads of the control inputs
         self._run_prestep_callback(state_in, state_out, control, contacts)
+
+        # Compute the joint dynamics, if deferred, and body actuation wrenches based on the current control inputs
+        if defer_joint_dynamics:
+            self._update_joint_dynamics()
+        self._update_actuation_wrenches()
 
         # Solve the forward dynamics sub-problem to compute constraint reactions and body wrenches
         self._forward(contacts=contacts)
+
+        # Compute the requested parent wrenches before the callbacks can modify the control inputs
+        if self._body_parent_f is not None:
+            self._update_parent_wrenches()
 
         # Run the mid-step callback if it has been set
         self._run_midstep_callback(state_in, state_out, control, contacts)
