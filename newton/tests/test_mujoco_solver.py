@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import inspect
 import itertools
+import json
 import math
 import os
 import tempfile
 import time
+import tracemalloc
 import unittest
 import warnings
 import xml.etree.ElementTree as ET
@@ -38,7 +41,11 @@ from newton._src.solvers.mujoco.enums import (
     _JointType,
 )
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
-from newton._src.solvers.mujoco.geometry import build_shape_layout, compile_layout_collision_masks
+from newton._src.solvers.mujoco.geometry import (
+    build_shape_layout,
+    compile_layout_collision_masks,
+    compile_static_collision_exceptions,
+)
 from newton._src.solvers.mujoco.kernels import (
     convert_solref,
     quat_rotate_inv_normalized,
@@ -85,47 +92,6 @@ class TestMuJoCoSolver(unittest.TestCase):
             {member.name: int(member) for member in _JointType},
             {name.removeprefix("mjJNT_"): int(member) for name, member in mujoco.mjtJoint.__members__.items()},
         )
-
-    def test_collision_coloring_uses_all_32_mujoco_mask_bits(self):
-        """Verify that graph-color fallback uses bits 0 through 31 before degrading to MuJoCo defaults."""
-        clique_size = 33
-        isolated_shape_count = 24
-        shape_count = clique_size + isolated_shape_count
-        builder = newton.ModelBuilder()
-        for i in range(shape_count - 1):
-            body = builder.add_link(label=f"body_{i}")
-            builder.add_shape_sphere(body, radius=0.1, label=f"shape_{i}")
-            joint = builder.add_joint_free(body)
-            builder.add_articulation([joint])
-        builder.add_shape_sphere(-1, radius=0.1, label=f"shape_{shape_count - 1}")
-
-        # The 33-shape clique requires 33 colors. Isolating another 24 shapes
-        # creates more than 1,024 sparse exclusions, which also forces the
-        # legacy fallback when the bounded mask compiler from #3714 is used.
-        # Body excludes cannot carry the filters of the static shape, which
-        # rules out group-only masks as well.
-        colliding_pairs = set(itertools.combinations(range(clique_size), 2))
-        for pair in itertools.combinations(range(shape_count), 2):
-            if pair not in colliding_pairs:
-                builder.add_shape_collision_filter_pair(*pair)
-
-        model = builder.finalize(device="cpu")
-        colors = SolverMuJoCo._color_collision_shapes(model, np.arange(model.shape_count))
-        np.testing.assert_array_equal(np.sort(np.unique(colors)), np.arange(33))
-
-        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
-        expected_masks = {SolverMuJoCo._collision_color_masks(color) for color in range(33)}
-        actual_masks = {
-            (int(contype), int(conaffinity))
-            for contype, conaffinity in zip(
-                solver.mj_model.geom_contype,
-                solver.mj_model.geom_conaffinity,
-                strict=True,
-            )
-        }
-        self.assertEqual(actual_masks, expected_masks)
-        self.assertIn((-2147483648, 2147483647), actual_masks)
-        self.assertIn((1, 1), actual_masks)
 
     def test_tolerance_options(self):
         """Test that tolerance and ls_tolerance options are properly set on the MuJoCo Warp model."""
@@ -3963,6 +3929,8 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             warnings.filterwarnings("error", message=r"The selected Newton collision graph.*")
             solver = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_contacts=True)
         self.assertEqual(solver.mj_model.ngeom, 66)
+        self.assertEqual(SolverMuJoCo._collision_color_masks(31), (-2147483648, 2147483647))
+        self.assertEqual(SolverMuJoCo._collision_color_masks(32), (1, 1))
 
     @requires(*MUJOCO_MODULES)
     def test_large_graph_keeps_collision_groups_exact(self):
@@ -4001,6 +3969,1478 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
         self.assertIsNone(
             SolverMuJoCo._compile_group_collision_masks(model, np.arange(model.shape_count), body_filters=[(0, 1)])
         )
+
+        # A large replicated graph with no effective static exception must not
+        # unpack every world's filters, even with a colliding global shape.
+        template = newton.ModelBuilder()
+        body_a, body_b = template.add_body(), template.add_body()
+        shapes_a = [
+            template.add_shape_sphere(
+                body_a,
+                xform=wp.transform(
+                    (0.15 if i == 64 else 0.0, 0.0, 0.0) if i in (0, 64) else (float(i), 10.0, 0.0),
+                    wp.quat_identity(),
+                ),
+                radius=0.1,
+            )
+            for i in range(128)
+        ]
+        shapes_b = [
+            template.add_shape_sphere(
+                body_b,
+                xform=wp.transform(
+                    (0.0, 0.0, 0.1) if i == 0 else (float(i), 20.0, 0.0),
+                    wp.quat_identity(),
+                ),
+                radius=0.1,
+            )
+            for i in range(129)
+        ]
+        for group in (shapes_a[:64] + shapes_b, shapes_a[64:]):
+            for shape_a, shape_b in itertools.combinations(group, 2):
+                template.add_shape_collision_filter_pair(shape_a, shape_b)
+
+        contact_properties = {}
+        for mode in ("visual", "unfiltered", "ineligible"):
+            with self.subTest(world_shape=mode):
+                builder = newton.ModelBuilder()
+                world_shape = builder.add_shape_sphere(
+                    -1,
+                    xform=wp.transform((0.0, 0.0, -10.0), wp.quat_identity()),
+                    radius=0.1,
+                    cfg=newton.ModelBuilder.ShapeConfig(
+                        has_shape_collision=mode != "visual", collision_group=0 if mode == "ineligible" else 1
+                    ),
+                )
+                builder.replicate(template, 3)
+                if mode == "ineligible":
+                    world_shapes = np.flatnonzero(np.asarray(builder.shape_world) == 1)
+                    builder.add_shape_collision_filter_pair(world_shape, int(world_shapes[shapes_a[64]]))
+                model = builder.finalize(device="cpu")
+                self.assertGreater(len(model.shape_collision_filter_pairs), 257 * 256 // 2)
+                with patch.object(
+                    model,
+                    "shape_collision_filter_pairs_array",
+                    side_effect=AssertionError("expanded all worlds' filters"),
+                ):
+                    solver = SolverMuJoCo(model, use_mujoco_contacts=True, skip_visual_only_geoms=False)
+
+                mjm = solver.mj_model
+                mapping = solver.mjc_geom_to_newton_shape.numpy()
+                geom_a, geom_b = np.triu_indices(mjm.ngeom, k=1)
+                body_a, body_b = mjm.geom_bodyid[geom_a], mjm.geom_bodyid[geom_b]
+                different_bodies = body_a != body_b
+                contype, conaffinity = mjm.geom_contype, mjm.geom_conaffinity
+                actual = ((contype[geom_a] & conaffinity[geom_b]) | (contype[geom_b] & conaffinity[geom_a])) != 0
+                actual &= ~np.isin(
+                    (np.minimum(body_a, body_b) << 16) + np.maximum(body_a, body_b), mjm.exclude_signature
+                )
+                shape_world = model.shape_world.numpy()
+                for shape in mapping:
+                    expected = np.ones(len(geom_a), dtype=bool)
+                    if mode != "unfiltered":
+                        expected &= (shape[geom_a] != world_shape) & (shape[geom_b] != world_shape)
+                    expected &= ~model.shape_collision_filter_mask(np.stack((shape[geom_a], shape[geom_b]), axis=1))
+                    np.testing.assert_array_equal(actual[different_bodies], expected[different_bodies])
+
+                solver.step(model.state(), model.state(), model.control(), None, 0.002)
+                count = int(solver.mjw_data.nacon.numpy()[0])
+                self.assertEqual(count, 3)
+                contact = solver.mjw_data.contact
+                worlds = contact.worldid.numpy()[:count]
+                geoms = contact.geom.numpy()[:count]
+                fields = {
+                    name: getattr(contact, name).numpy() for name in ("dim", "friction", "solref", "solimp", "dist")
+                }
+                for world in range(3):
+                    world_shapes = np.flatnonzero(shape_world == world)
+                    expected = {tuple(sorted((int(world_shapes[shapes_a[64]]), int(world_shapes[shapes_b[0]]))))}
+                    rows = np.flatnonzero(worlds == world)
+                    actual = {tuple(sorted(map(int, mapping[world, geoms[i]]))) for i in rows}
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(len(rows), 1)
+                    properties = {name: values[rows[0]] for name, values in fields.items()}
+                    if mode == "visual":
+                        contact_properties[world] = properties
+                    else:
+                        for name, values in properties.items():
+                            np.testing.assert_allclose(values, contact_properties[world][name], rtol=1e-6, atol=1e-7)
+
+    def test_large_static_exception_layout_bounds_memory(self):
+        """Compile a large static layout without a quadratic slot-pair allocation."""
+        builder = newton.ModelBuilder()
+        body_a, body_b = builder.add_body(), builder.add_body()
+        allowed_a = builder.add_shape_sphere(body_a, radius=0.1)
+        denied_a = builder.add_shape_sphere(body_a, radius=0.1)
+        first_b = builder.add_shape_sphere(body_b, radius=0.1)
+        second_b = builder.add_shape_sphere(body_b, radius=0.1)
+        static = builder.add_shape_sphere(-1, radius=0.1, cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1))
+        disabled = newton.ModelBuilder.ShapeConfig(collision_group=0)
+        disabled_shapes = [builder.add_shape_sphere(-1, radius=0.01, cfg=disabled) for _ in range(2048)]
+        builder.add_shape_collision_filter_pair(static, denied_a)
+        builder.add_shape_collision_filter_pair(denied_a, first_b)
+        builder.add_shape_collision_filter_pair(disabled_shapes[0], allowed_a)
+        model = builder.finalize(device="cpu")
+        layout = build_shape_layout(
+            model, skip_visual_only_geoms=True, include_sites=False, required_shapes=set(), match_collision_flags=True
+        )
+
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            with patch("newton._src.solvers.mujoco.geometry._PAIR_CHUNK_SIZE", 1024):
+                _contype, _affinity, body_filters, static_filters, restored = compile_static_collision_exceptions(
+                    model, layout
+                )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+
+        self.assertLess(peak - baseline, 16 * 1024 * 1024)
+        self.assertEqual(body_filters, [(body_a, body_b)])
+        self.assertEqual(static_filters, [(static, body_a)])
+        self.assertEqual(
+            {frozenset(pair) for pair in restored},
+            {
+                frozenset((static, allowed_a)),
+                frozenset((allowed_a, first_b)),
+                frozenset((allowed_a, second_b)),
+                frozenset((denied_a, second_b)),
+            },
+        )
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_filter_rejects_world_mismatches(self):
+        """Detect static and body filter mismatches, including later-world exceptions."""
+        for mismatch in ("first_static", "later_static", "body", "body_ineligible", "groups"):
+            with self.subTest(mismatch=mismatch):
+                builder = newton.ModelBuilder()
+                for world_index in range(2):
+                    world = newton.ModelBuilder()
+                    filler = world.add_body(xform=wp.transform((100.0, 0.0, 0.5), wp.quat_identity()))
+                    for group in range(1, 34):
+                        cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+                        for _ in range(2):
+                            world.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+                    body = world.add_body()
+                    allowed = world.add_shape_sphere(body, radius=0.1)
+                    denied = world.add_shape_sphere(body, radius=0.1)
+                    other = world.add_shape_sphere(world.add_body(), radius=0.1)
+                    static = world.add_shape_box(
+                        -1, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1)
+                    )
+                    if mismatch not in ("first_static", "later_static") or world_index == (mismatch == "later_static"):
+                        world.add_shape_collision_filter_pair(static, denied)
+                    if mismatch == "body_ineligible":
+                        world.shape_collision_group[other] = 0
+                    if mismatch in ("body", "body_ineligible") and world_index == 1:
+                        world.add_shape_collision_filter_pair(allowed, other)
+                    if mismatch == "groups" and world_index == 1:
+                        world.shape_collision_group[allowed] = 2
+                    builder.add_world(world, xform=wp.transform((4.0 * world_index, 0.0, 0.0), wp.quat_identity()))
+                model = builder.finalize(device="cpu")
+                message = "collision groups must match" if mismatch == "groups" else "collision filters differ in world"
+                with (
+                    patch.object(
+                        model,
+                        "shape_collision_filter_pairs_array",
+                        side_effect=AssertionError("expanded all worlds' filters"),
+                    ),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    SolverMuJoCo(model, use_mujoco_contacts=True)
+
+    @requires(*MUJOCO_MODULES)
+    def test_large_graph_static_filter_preserves_contacts_and_material(self):
+        """A filter on one world geom must not suppress its other contacts."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        for i in range(33):
+            body = builder.add_body(xform=wp.transform((100.0 + i, 0.0, 0.5), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=0.1)
+
+        moving_cfg = newton.ModelBuilder.ShapeConfig(mu=0.2, ke=3000.0, kd=60.0, margin=0.004, gap=0.002)
+        static_cfg = newton.ModelBuilder.ShapeConfig(
+            mu=0.35,
+            ke=5000.0,
+            kd=80.0,
+            margin=0.003,
+            gap=0.001,
+            friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING,
+        )
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+        allowed = builder.add_shape_sphere(body, radius=0.1, cfg=moving_cfg)
+        denied = builder.add_shape_sphere(body, radius=0.1, cfg=moving_cfg)
+        control_body = builder.add_body(xform=wp.transform((2.0, 0.0, 0.5), wp.quat_identity()))
+        control = builder.add_shape_sphere(control_body, radius=0.1, cfg=moving_cfg)
+        static = builder.add_shape_box(
+            -1, xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=static_cfg
+        )
+        control_static = builder.add_shape_box(
+            -1, xform=wp.transform((2.0, 0.0, 0.5), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=static_cfg
+        )
+        builder.add_shape_collision_filter_pair(static, denied)
+        disabled = newton.ModelBuilder.ShapeConfig(collision_group=0)
+        for i in range(220):
+            builder.add_shape_sphere(
+                -1, xform=wp.transform((300.0 + i, 0.0, 0.0), wp.quat_identity()), radius=0.01, cfg=disabled
+            )
+
+        model = builder.finalize(device="cpu")
+        with tempfile.TemporaryDirectory() as directory:
+            for use_mujoco_cpu in (False, True):
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                    path = os.path.join(directory, "static_filter.xml")
+                    solver = SolverMuJoCo(
+                        model, use_mujoco_contacts=True, use_mujoco_cpu=use_mujoco_cpu, save_to_mjcf=path
+                    )
+                    loaded = mujoco.MjModel.from_xml_path(path)
+                    mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+                    static_geom = int(np.flatnonzero(mapping == static)[0])
+                    static_name = mujoco.mj_id2name(solver.mj_model, mujoco.mjtObj.mjOBJ_GEOM, static_geom)
+                    allowed_geom = int(np.flatnonzero(mapping == allowed)[0])
+                    allowed_name = mujoco.mj_id2name(solver.mj_model, mujoco.mjtObj.mjOBJ_GEOM, allowed_geom)
+                    loaded_geom = mujoco.mj_name2id(loaded, mujoco.mjtObj.mjOBJ_GEOM, static_name)
+                    for mj_model, geom in ((solver.mj_model, static_geom), (loaded, loaded_geom)):
+                        owner = mj_model.geom_bodyid[geom]
+                        self.assertNotEqual(owner, 0)
+                        self.assertEqual(mj_model.body_mass[owner], 0.0)
+                        np.testing.assert_array_equal(mj_model.body_ipos[owner], 0.0)
+                        np.testing.assert_array_equal(mj_model.body_pos[owner], 0.0)
+                    generated_ids = solver._generated_pair_ids.numpy()
+                    self.assertGreater(len(generated_ids), 0)
+                    target_pair_seen = False
+                    for pair_id in generated_ids:
+                        ga, gb = solver.mj_model.pair_geom1[pair_id], solver.mj_model.pair_geom2[pair_id]
+                        names = {
+                            mujoco.mj_id2name(solver.mj_model, mujoco.mjtObj.mjOBJ_GEOM, int(ga)),
+                            mujoco.mj_id2name(solver.mj_model, mujoco.mjtObj.mjOBJ_GEOM, int(gb)),
+                        }
+                        if names == {static_name, allowed_name}:
+                            target_pair_seen = True
+                            self.assertEqual(solver.mj_model.pair_dim[pair_id], 6)
+                        loaded_pair = next(
+                            i
+                            for i in range(loaded.npair)
+                            if {
+                                mujoco.mj_id2name(loaded, mujoco.mjtObj.mjOBJ_GEOM, loaded.pair_geom1[i]),
+                                mujoco.mj_id2name(loaded, mujoco.mjtObj.mjOBJ_GEOM, loaded.pair_geom2[i]),
+                            }
+                            == names
+                        )
+                        self.assertEqual(loaded.pair_dim[loaded_pair], solver.mj_model.pair_dim[pair_id])
+                        for field in ("solref", "solreffriction", "solimp", "friction", "margin", "gap", "adhesion"):
+                            expected = getattr(solver.mjw_model, f"pair_{field}").numpy()[0, pair_id]
+                            actual = getattr(loaded, f"pair_{field}")[loaded_pair]
+                            np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-7, err_msg=field)
+                    self.assertTrue(target_pair_seen)
+        mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+        expected = {tuple(sorted(pair)) for pair in ((static, allowed), (control_static, control))}
+
+        def contacts():
+            data = mujoco.MjData(solver.mj_model)
+            mujoco.mj_forward(solver.mj_model, data)
+            result = {
+                tuple(sorted((int(mapping[c.geom1]), int(mapping[c.geom2])))): c for c in data.contact[: data.ncon]
+            }
+            self.assertEqual(set(result), expected)
+            self.assertEqual(len(result), data.ncon)
+            return result, data
+
+        def check_material():
+            rows, _data = contacts()
+            restored = rows[tuple(sorted((static, allowed)))]
+            automatic = rows[tuple(sorted((control_static, control)))]
+            for field in ("dim", "friction", "solref", "solreffriction", "solimp", "includemargin"):
+                np.testing.assert_allclose(getattr(restored, field), getattr(automatic, field), rtol=1e-5, atol=1e-7)
+            return float(automatic.friction[0])
+
+        self.assertAlmostEqual(check_material(), 0.35, places=6)
+        mu = model.shape_material_mu.numpy()
+        mu[[allowed, control]] = 0.8
+        model.shape_material_mu.assign(mu)
+        solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+        self.assertAlmostEqual(check_material(), 0.8, places=6)
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_filter_mjcf_roundtrip(self):
+        """Keep filtered and restored terrain contacts after a saved MJCF is re-imported."""
+        import mujoco
+
+        fields = ("dim", "friction", "solref", "solreffriction", "solimp", "includemargin")
+        for terrain_type in ("plane", "heightfield"):
+            for fallback in (False, True):
+                with self.subTest(terrain=terrain_type, fallback=fallback), tempfile.TemporaryDirectory() as directory:
+                    builder = newton.ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    labels = {
+                        "allowed": "allowed ]]> value",
+                        "denied": "denied",
+                        "authored": "authored",
+                        "control": "control",
+                        "terrain": "terrain",
+                        "moving_allowed": "moving_allowed",
+                        "moving_denied": "moving_denied",
+                        "moving_other": "moving_other",
+                    }
+                    if fallback:
+                        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 10.0), wp.quat_identity()))
+                        for group in range(1, 34):
+                            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+                            for _ in range(2):
+                                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+                    moving_cfg = newton.ModelBuilder.ShapeConfig(mu=0.2, ke=3000.0, kd=60.0, margin=0.004, gap=0.002)
+                    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+                    shapes = {
+                        name: builder.add_shape_sphere(
+                            body,
+                            xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+                            radius=0.1,
+                            cfg=moving_cfg,
+                            label=labels[name],
+                        )
+                        for name, x in (("allowed", -0.4), ("denied", 0.4), ("authored", 0.9))
+                    }
+                    control_body = builder.add_body(xform=wp.transform((1.5, 0.0, 0.05), wp.quat_identity()))
+                    shapes["control"] = builder.add_shape_sphere(
+                        control_body, radius=0.1, cfg=moving_cfg, label="control"
+                    )
+                    cfg = newton.ModelBuilder.ShapeConfig(
+                        collision_group=-1,
+                        mu=0.35,
+                        ke=5000.0,
+                        kd=80.0,
+                        margin=0.003,
+                        gap=0.001,
+                        friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING,
+                    )
+                    if terrain_type == "plane":
+                        shapes["terrain"] = builder.add_shape_plane(width=0.0, length=0.0, cfg=cfg, label="terrain")
+                    else:
+                        terrain = newton.Heightfield(
+                            data=np.array([[0.0, 0.08], [0.04, 0.02]]), nrow=2, ncol=2, hx=2.0, hy=2.0
+                        )
+                        shapes["terrain"] = builder.add_shape_heightfield(heightfield=terrain, cfg=cfg, label="terrain")
+                    builder.add_shape_collision_filter_pair(shapes["terrain"], shapes["denied"])
+                    builder.add_shape_collision_filter_pair(shapes["terrain"], shapes["authored"])
+                    moving = builder.add_body(xform=wp.transform((-4.0, 0.0, 5.0), wp.quat_identity()))
+                    for name, x in (("moving_allowed", -0.075), ("moving_denied", 0.075)):
+                        shapes[name] = builder.add_shape_sphere(
+                            moving,
+                            xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+                            radius=0.1,
+                            cfg=moving_cfg,
+                            label=name,
+                        )
+                    other = builder.add_body(xform=wp.transform((-4.0, 0.0, 5.0), wp.quat_identity()))
+                    shapes["moving_other"] = builder.add_shape_sphere(
+                        other, radius=0.1, cfg=moving_cfg, label="moving_other"
+                    )
+                    builder.add_shape_collision_filter_pair(shapes["moving_denied"], shapes["moving_other"])
+                    builder.add_custom_values(
+                        **{
+                            "mujoco:pair_world": -1,
+                            "mujoco:pair_geom1": shapes["terrain"],
+                            "mujoco:pair_geom2": shapes["authored"],
+                            "mujoco:pair_friction": vec5(0.35, 0.35, 0.005, 0.0001, 0.0001),
+                        }
+                    )
+                    model = builder.finalize(device="cpu")
+                    path = os.path.join(directory, "terrain.xml")
+                    source = SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=path)
+
+                    def native_contacts(mj_model, shape_mapping, shape_names):
+                        data = mujoco.MjData(mj_model)
+                        mujoco.mj_forward(mj_model, data)
+                        pairs = {}
+                        for contact in data.contact[: data.ncon]:
+                            pair = {shape_names.get(int(shape_mapping[g])) for g in (contact.geom1, contact.geom2)}
+                            if None not in pair:
+                                pairs[frozenset(pair)] = {field: np.array(getattr(contact, field)) for field in fields}
+                        return pairs
+
+                    def assert_same_materials(actual, reference):
+                        self.assertEqual(set(actual), set(reference))
+                        for pair in reference:
+                            for field in fields:
+                                np.testing.assert_allclose(
+                                    actual[pair][field], reference[pair][field], rtol=1e-5, atol=1e-7, err_msg=field
+                                )
+
+                    authored_pair = frozenset(("terrain", "authored"))
+                    expected = {
+                        frozenset(("terrain", "allowed")),
+                        frozenset(("terrain", "control")),
+                        frozenset(("moving_allowed", "moving_other")),
+                        authored_pair,
+                    }
+                    original_names = {shape: name for name, shape in shapes.items()}
+                    source_mapping = source.mjc_geom_to_newton_shape.numpy()[0]
+                    source_contacts = native_contacts(source.mj_model, source_mapping, original_names)
+                    self.assertEqual(set(source_contacts), expected)
+                    saved = mujoco.MjModel.from_xml_path(path)
+                    assert_same_materials(native_contacts(saved, source_mapping, original_names), source_contacts)
+                    np.testing.assert_array_equal(saved.hfield_data, source.mj_model.hfield_data)
+                    self.assertEqual(source.mj_model.npair > 1, fallback)
+
+                    imported_builder = newton.ModelBuilder()
+                    xform = wp.transform((0.3, -0.2, 0.4), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.4))
+                    imported_builder.add_mjcf(path, xform=xform)
+                    imported = imported_builder.finalize(device="cpu")
+                    imported_names = {
+                        next(
+                            i
+                            for i, label in enumerate(imported.shape_label)
+                            if label.endswith(f"/{labels[name]}_{shape}")
+                        ): name
+                        for name, shape in shapes.items()
+                    }
+                    terrain_id = next(i for i, name in imported_names.items() if name == "terrain")
+                    second_path = os.path.join(directory, "terrain_second.xml")
+                    restored = SolverMuJoCo(imported, use_mujoco_cpu=True, save_to_mjcf=second_path)
+                    self.assertEqual(int(imported.shape_body.numpy()[terrain_id]), -1)
+                    np.testing.assert_allclose(imported.shape_transform.numpy()[terrain_id], np.array(xform), atol=1e-6)
+                    restored_mapping = restored.mjc_geom_to_newton_shape.numpy()[0]
+                    assert_same_materials(
+                        native_contacts(restored.mj_model, restored_mapping, imported_names), source_contacts
+                    )
+                    np.testing.assert_array_equal(restored.mj_model.hfield_data, source.mj_model.hfield_data)
+                    np.testing.assert_allclose(restored.mj_model.hfield_size, source.mj_model.hfield_size, atol=1e-7)
+                    second_builder = newton.ModelBuilder()
+                    second_builder.add_mjcf(second_path)
+                    second_model = second_builder.finalize(device="cpu")
+                    second_names = {
+                        next(
+                            i
+                            for i, label in enumerate(second_model.shape_label)
+                            if label.endswith(f"/{imported.shape_label[shape]}_{shape}")
+                        ): name
+                        for shape, name in imported_names.items()
+                    }
+                    second_solver = SolverMuJoCo(second_model, use_mujoco_cpu=True)
+                    second_mapping = second_solver.mjc_geom_to_newton_shape.numpy()[0]
+                    assert_same_materials(
+                        native_contacts(second_solver.mj_model, second_mapping, second_names), source_contacts
+                    )
+                    mu = imported.shape_material_mu.numpy()
+                    mu[
+                        [
+                            shape
+                            for shape, name in imported_names.items()
+                            if name in ("allowed", "control", "moving_allowed", "moving_other")
+                        ]
+                    ] = 1.5
+                    imported.shape_material_mu.assign(mu)
+                    restored.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+                    rows = native_contacts(restored.mj_model, restored_mapping, imported_names)
+                    for pair in expected - {authored_pair}:
+                        self.assertAlmostEqual(rows[pair]["friction"][0], 1.5, places=6)
+                    self.assertAlmostEqual(rows[authored_pair]["friction"][0], 0.35, places=6)
+
+                    pipeline = newton.CollisionPipeline(imported)
+                    contacts = pipeline.contacts()
+                    pipeline.collide(imported.state(), contacts)
+                    count = int(contacts.rigid_contact_count.numpy()[0])
+                    pairs = {
+                        frozenset((imported_names.get(int(a)), imported_names.get(int(b))))
+                        for a, b in zip(
+                            contacts.rigid_contact_shape0.numpy()[:count],
+                            contacts.rigid_contact_shape1.numpy()[:count],
+                            strict=True,
+                        )
+                        if int(a) in imported_names and int(b) in imported_names
+                    }
+                    self.assertEqual(pairs, expected - {authored_pair})
+
+    @requires(*MUJOCO_MODULES)
+    def test_generated_pair_edits_and_authored_eligibility_roundtrip(self):
+        """Reject generated edits and preserve authored eligibility through MJCF."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 10.0), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.2)
+        shapes = {
+            name: builder.add_shape_sphere(
+                body,
+                xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+                radius=0.1,
+                cfg=cfg,
+                label=name,
+            )
+            for name, x in (
+                ("edited", -0.6),
+                ("formatted", 0.0),
+                ("denied", 0.6),
+                ("authored", 1.2),
+                ("authored_allowed", 1.8),
+            )
+        }
+        terrain_cfg = newton.ModelBuilder.ShapeConfig(
+            collision_group=-1, mu=0.35, friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING
+        )
+        shapes["terrain"] = builder.add_shape_plane(cfg=terrain_cfg, label="terrain")
+        for name in ("denied", "authored"):
+            builder.add_shape_collision_filter_pair(shapes["terrain"], shapes[name])
+        for name, mu in (("authored", 0.61), ("authored_allowed", 0.47)):
+            builder.add_custom_values(
+                **{
+                    "mujoco:pair_world": -1,
+                    "mujoco:pair_geom1": shapes["terrain"],
+                    "mujoco:pair_geom2": shapes[name],
+                    "mujoco:pair_friction": vec5(mu, mu, 0.005, 0.0001, 0.0001),
+                }
+            )
+
+        def geom_names(solver, shape_ids):
+            mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+            return {
+                name: mujoco.mj_id2name(
+                    solver.mj_model, mujoco.mjtObj.mjOBJ_GEOM, int(np.flatnonzero(mapping == shape)[0])
+                )
+                for name, shape in shape_ids.items()
+            }
+
+        fields = ("dim", "friction", "solref", "solreffriction", "solimp", "includemargin", "adhesion")
+
+        def native_contacts(solver, shape_ids):
+            mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+            names = {shape: name for name, shape in shape_ids.items()}
+            data = mujoco.MjData(solver.mj_model)
+            mujoco.mj_forward(solver.mj_model, data)
+            rows = {}
+            for contact in data.contact[: data.ncon]:
+                if not all(int(mapping[g]) in names for g in (contact.geom1, contact.geom2)):
+                    continue
+                pair = frozenset(names[int(mapping[g])] for g in (contact.geom1, contact.geom2))
+                self.assertNotIn(pair, rows, f"duplicate contact for {pair}")
+                rows[pair] = {field: np.array(getattr(contact, field)) for field in fields}
+            return rows
+
+        def newton_contacts(model, shape_ids):
+            names = {shape: name for name, shape in shape_ids.items()}
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            return {
+                frozenset((names[int(a)], names[int(b)]))
+                for a, b in zip(
+                    contacts.rigid_contact_shape0.numpy()[:count],
+                    contacts.rigid_contact_shape1.numpy()[:count],
+                    strict=True,
+                )
+                if int(a) in names and int(b) in names
+            }
+
+        def imported_names(model, exported_names):
+            return {
+                name: next(i for i, label in enumerate(model.shape_label) if label.endswith(f"/{exported_name}"))
+                for name, exported_name in exported_names.items()
+            }
+
+        expected_native = {
+            frozenset(("terrain", name)) for name in ("edited", "formatted", "authored", "authored_allowed")
+        }
+        expected_newton = expected_native - {frozenset(("terrain", "authored"))}
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "scene.xml")
+            original = builder.finalize(device="cpu")
+            source = SolverMuJoCo(original, use_mujoco_cpu=True, save_to_mjcf=path)
+            original_contacts = native_contacts(source, shapes)
+            self.assertEqual(set(original_contacts), expected_native)
+            self.assertEqual(newton_contacts(original, shapes), expected_newton)
+            names = geom_names(source, shapes)
+            xml = ET.parse(path)
+            pair_elements = {
+                frozenset((pair.get("geom1"), pair.get("geom2"))): pair for pair in xml.findall("./contact/pair")
+            }
+            edited = pair_elements[frozenset((names["terrain"], names["edited"]))]
+            formatted = pair_elements[frozenset((names["terrain"], names["formatted"]))]
+            generated_name = edited.get("name")
+
+            # Equivalent formatting and inherited vector components must still mix.
+            formatted_values = formatted.get("friction").split()
+            defaults = xml.getroot().find("default")
+            if defaults is None:
+                defaults = ET.Element("default")
+                xml.getroot().insert(0, defaults)
+            pair_defaults = ET.SubElement(defaults, "default", {"class": "pair_formatting"})
+            ET.SubElement(pair_defaults, "pair", friction=" ".join(formatted_values))
+            formatted.set("class", "pair_formatting")
+            formatted.set("friction", f"{float(formatted_values[0]):.16e}")
+            xml.write(path)
+
+            # The named top-level main class is also the default for an
+            # unclassed pair. Equivalent inheritance must not look like an edit.
+            inherited = deepcopy(xml)
+            inherited_default = inherited.getroot().find("default")
+            inherited_default.set("class", "main")
+            ET.SubElement(inherited_default, "pair", friction=" ".join(formatted_values))
+            inherited_child = ET.SubElement(inherited_default, "default", {"class": "inherited_child"})
+            ET.SubElement(inherited_child, "pair", friction=formatted_values[0])
+            inherited_pair = next(
+                pair for pair in inherited.findall("./contact/pair") if pair.get("name") == formatted.get("name")
+            )
+            inherited_pair.attrib.pop("class")
+            inherited_pair.attrib.pop("friction")
+            inherited_path = os.path.join(directory, "inherited.xml")
+            inherited.write(inherited_path)
+            inherited_native = mujoco.MjModel.from_xml_path(inherited_path)
+            inherited_pair_id = mujoco.mj_name2id(
+                inherited_native, mujoco.mjtObj.mjOBJ_PAIR, inherited_pair.get("name")
+            )
+            np.testing.assert_allclose(
+                inherited_native.pair_friction[inherited_pair_id], list(map(float, formatted_values))
+            )
+            inherited_builder = newton.ModelBuilder()
+            inherited_builder.add_mjcf(inherited_path)
+            inherited_model = inherited_builder.finalize(device="cpu")
+            inherited_solver = SolverMuJoCo(inherited_model, use_mujoco_cpu=True)
+            inherited_ids = imported_names(inherited_model, names)
+            self.assertEqual(newton_contacts(inherited_model, inherited_ids), expected_newton)
+            inherited_contacts = native_contacts(inherited_solver, inherited_ids)
+            np.testing.assert_allclose(
+                inherited_contacts[frozenset(("terrain", "formatted"))]["friction"],
+                original_contacts[frozenset(("terrain", "formatted"))]["friction"],
+            )
+            for inherited_class in ("main", "inherited_child"):
+                with self.subTest(inherited_class=inherited_class):
+                    inherited_pair.set("class", inherited_class)
+                    inherited.write(inherited_path)
+                    inherited_builder = newton.ModelBuilder()
+                    inherited_builder.add_mjcf(inherited_path)
+                    inherited_model = inherited_builder.finalize(device="cpu")
+                    inherited_ids = imported_names(inherited_model, names)
+                    self.assertEqual(newton_contacts(inherited_model, inherited_ids), expected_newton)
+            inherited_default.find("pair").set("friction", "0.73 0.73 0.016 0.012 0.008")
+            inherited.write(inherited_path)
+            with self.assertRaisesRegex(ValueError, r"Generated contact pair .* was edited"):
+                newton.ModelBuilder().add_mjcf(inherited_path)
+
+            endpoint_attr = "geom1" if edited.get("geom1") == names["edited"] else "geom2"
+            friction_values = edited.get("friction").split()
+            friction_values[0] = f"{float(friction_values[0]) + 1e-7:.8f}"
+            changes = (
+                ("friction", "0.73 0.73 0.016 0.012 0.008"),
+                ("friction", " ".join(friction_values)),
+                ("adhesion", "0.17"),
+                (endpoint_attr, names["denied"]),
+                (endpoint_attr, "unknown_geom"),
+            )
+            for attribute, value in changes:
+                with self.subTest(attribute=attribute, value=value):
+                    changed = deepcopy(xml)
+                    changed_pair = next(
+                        pair for pair in changed.findall("./contact/pair") if pair.get("name") == generated_name
+                    )
+                    changed_pair.set(attribute, value)
+                    changed_path = os.path.join(directory, "changed.xml")
+                    changed.write(changed_path)
+                    with self.assertRaisesRegex(
+                        ValueError, r"Generated contact pair .* was edited.*geom materials.*'pairs' to 'restored'"
+                    ) as error:
+                        newton.ModelBuilder().add_mjcf(changed_path)
+                    self.assertIn(generated_name, str(error.exception))
+
+            changed = deepcopy(xml)
+            changed_pair = next(
+                pair for pair in changed.findall("./contact/pair") if pair.get("name") == generated_name
+            )
+            changed_pair.set("name", "renamed_pair")
+            changed_pair.set(endpoint_attr, names["denied"])
+            changed_path = os.path.join(directory, "renamed.xml")
+            changed.write(changed_path)
+            with self.assertRaisesRegex(ValueError, r"Generated contact pair.*missing.*'pairs' to 'restored'"):
+                newton.ModelBuilder().add_mjcf(changed_path)
+
+            baseline_builder = newton.ModelBuilder()
+            baseline_builder.add_mjcf(path)
+            baseline = baseline_builder.finalize(device="cpu")
+            baseline_ids = imported_names(baseline, names)
+            baseline_solver = SolverMuJoCo(baseline, use_mujoco_cpu=True)
+            baseline_contacts = native_contacts(baseline_solver, baseline_ids)
+            self.assertEqual(set(baseline_contacts), expected_native)
+            self.assertEqual(newton_contacts(baseline, baseline_ids), expected_newton)
+            for pair in expected_native:
+                for field in fields:
+                    np.testing.assert_allclose(
+                        baseline_contacts[pair][field], original_contacts[pair][field], rtol=1e-5, atol=1e-7
+                    )
+            mu = baseline.shape_material_mu.numpy()
+            mu[[baseline_ids["edited"], baseline_ids["formatted"]]] = 1.5
+            baseline.shape_material_mu.assign(mu)
+            baseline_solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+            baseline_contacts = native_contacts(baseline_solver, baseline_ids)
+            for name in ("edited", "formatted"):
+                self.assertAlmostEqual(baseline_contacts[frozenset(("terrain", name))]["friction"][0], 1.5, places=6)
+
+            # The documented conversion keeps this pair eligible while making
+            # its supported material values an explicit native override.
+            authored = deepcopy(xml)
+            authored_pair = next(
+                pair for pair in authored.findall("./contact/pair") if pair.get("name") == generated_name
+            )
+            authored_pair.set("friction", "0.73 0.73 0.016 0.012 0.008")
+            metadata_text = next(
+                item
+                for item in authored.findall("./custom/text")
+                if item.get("name") == "newton:static_collision_proxy_v1"
+            )
+            metadata = json.loads(base64.b64decode(metadata_text.get("data")))
+            marker = next(pair for pair in metadata["pairs"] if pair["name"] == generated_name)
+            metadata["pairs"].remove(marker)
+            metadata["restored"].append({"name": marker["name"], "geoms": marker["geoms"]})
+            metadata_text.set("data", base64.b64encode(json.dumps(metadata).encode()).decode())
+            authored_path = os.path.join(directory, "authored.xml")
+            authored.write(authored_path)
+
+            unsupported = deepcopy(authored)
+            unsupported_pair = next(
+                pair for pair in unsupported.findall("./contact/pair") if pair.get("name") == generated_name
+            )
+            unsupported_pair.set("adhesion", "0.17")
+            unsupported_path = os.path.join(directory, "unsupported.xml")
+            unsupported.write(unsupported_path)
+            with self.assertRaisesRegex(ValueError, r"Restored contact pair .* nonzero adhesion"):
+                newton.ModelBuilder().add_mjcf(unsupported_path)
+
+            for endpoint in (names["denied"], "unknown_geom"):
+                with self.subTest(restored_endpoint=endpoint):
+                    edited_endpoints = deepcopy(authored)
+                    endpoint_pair = next(
+                        pair
+                        for pair in edited_endpoints.findall("./contact/pair")
+                        if pair.get("name") == generated_name
+                    )
+                    endpoint_pair.set(endpoint_attr, endpoint)
+                    endpoint_path = os.path.join(directory, "edited_endpoints.xml")
+                    edited_endpoints.write(endpoint_path)
+                    with self.assertRaisesRegex(ValueError, r"Restored contact pair .* edited endpoints"):
+                        newton.ModelBuilder().add_mjcf(endpoint_path)
+
+            saved = mujoco.MjModel.from_xml_path(authored_path)
+            saved_data = mujoco.MjData(saved)
+            mujoco.mj_forward(saved, saved_data)
+            saved_rows = {}
+            for contact in saved_data.contact[: saved_data.ncon]:
+                pair = frozenset(
+                    mujoco.mj_id2name(saved, mujoco.mjtObj.mjOBJ_GEOM, geom) for geom in (contact.geom1, contact.geom2)
+                )
+                self.assertNotIn(pair, saved_rows, f"duplicate saved contact for {pair}")
+                saved_rows[pair] = {field: np.array(getattr(contact, field)) for field in fields}
+            expected = {
+                frozenset((names["terrain"], names[name])): name
+                for name in ("edited", "formatted", "authored", "authored_allowed")
+            }
+            self.assertEqual(set(saved_rows), set(expected))
+
+            second_path = os.path.join(directory, "second.xml")
+            imported_builder = newton.ModelBuilder()
+            imported_builder.add_mjcf(authored_path)
+            imported = imported_builder.finalize(device="cpu")
+            ids = imported_names(imported, names)
+            restored = SolverMuJoCo(imported, use_mujoco_cpu=True, save_to_mjcf=second_path)
+            second_builder = newton.ModelBuilder()
+            second_builder.add_mjcf(second_path)
+            second = second_builder.finalize(device="cpu")
+            second_ids = imported_names(second, geom_names(restored, ids))
+            second_solver = SolverMuJoCo(second, use_mujoco_cpu=True)
+
+            for model, solver, shape_ids in ((imported, restored, ids), (second, second_solver, second_ids)):
+                rows = native_contacts(solver, shape_ids)
+                self.assertEqual(set(rows), expected_native)
+                self.assertEqual(newton_contacts(model, shape_ids), expected_newton)
+                for saved_pair, name in expected.items():
+                    for field in fields:
+                        np.testing.assert_allclose(
+                            rows[frozenset(("terrain", name))][field],
+                            saved_rows[saved_pair][field],
+                            rtol=1e-5,
+                            atol=1e-7,
+                            err_msg=f"{name}: {field}",
+                        )
+                mu = model.shape_material_mu.numpy()
+                mu[[shape_ids["edited"], shape_ids["formatted"]]] = 1.5
+                model.shape_material_mu.assign(mu)
+                solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+                rows = native_contacts(solver, shape_ids)
+                self.assertAlmostEqual(rows[frozenset(("terrain", "edited"))]["friction"][0], 0.73, places=6)
+                self.assertAlmostEqual(rows[frozenset(("terrain", "formatted"))]["friction"][0], 1.5, places=6)
+                self.assertAlmostEqual(rows[frozenset(("terrain", "authored"))]["friction"][0], 0.61, places=6)
+                self.assertAlmostEqual(rows[frozenset(("terrain", "authored_allowed"))]["friction"][0], 0.47, places=6)
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_filter_roundtrip_without_restored_pairs(self):
+        """Keep a world exclusion when the fallback needs no generated pairs."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 10.0), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+        cfg = newton.ModelBuilder.ShapeConfig(collision_group=34)
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+        ball = builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
+        plane = builder.add_shape_plane(cfg=cfg)
+        builder.add_shape_collision_filter_pair(ball, plane)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "excluded.xml")
+            source = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True, save_to_mjcf=path)
+            self.assertEqual(source.mj_model.npair, 0)
+            self.assertGreater(source.mj_model.nexclude, 0)
+            imported_builder = newton.ModelBuilder()
+            imported_builder.add_mjcf(path)
+            imported = imported_builder.finalize(device="cpu")
+            restored = SolverMuJoCo(imported, use_mujoco_cpu=True)
+            data = mujoco.MjData(restored.mj_model)
+            mujoco.mj_forward(restored.mj_model, data)
+            self.assertEqual(data.ncon, 0)
+            pipeline = newton.CollisionPipeline(imported)
+            contacts = pipeline.contacts()
+            pipeline.collide(imported.state(), contacts)
+            self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_proxy_childclass_defaults_roundtrip(self):
+        """Preserve inherited proxy materials and automatic contact mixing after MJCF import."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 10.0), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+        allowed = builder.add_shape_sphere(body, radius=0.1, label="allowed")
+        denied = builder.add_shape_sphere(
+            body, xform=wp.transform((0.6, 0.0, 0.0), wp.quat_identity()), radius=0.1, label="denied"
+        )
+        terrain = builder.add_shape_plane(cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1), label="terrain")
+        builder.add_shape_collision_filter_pair(terrain, denied)
+
+        main_values = {
+            "friction": "0.8 0.04 0.006",
+            "margin": "0.011",
+            "gap": "0.003",
+            "solref": "0.04 1.2",
+            "solimp": "0.8 0.9 0.004 0.4 3",
+            "condim": "6",
+            "priority": "2",
+        }
+        parent_values = {
+            "friction": "1.7 0.07 0.02",
+            "margin": "0.03",
+            "gap": "0.007",
+            "solref": "0.06 0.8",
+            "solimp": "0.75 0.95 0.009 0.3 4",
+            "condim": "6",
+            "priority": "4",
+        }
+        inherited_values = {**parent_values, "friction": "1.6 0.07 0.02", "margin": "0.025", "gap": "0.005"}
+        explicit_values = {
+            "friction": "1.2 0.03 0.01",
+            "margin": "0.018",
+            "gap": "0.002",
+            "solref": "0.05 0.9",
+            "solimp": "0.7 0.85 0.003 0.35 2",
+            "condim": "4",
+            "priority": "3",
+        }
+        fields = ("dim", "friction", "solref", "solimp", "includemargin")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "source.xml")
+            source = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True, save_to_mjcf=path)
+            self.assertGreater(source.mj_model.npair, 0)
+            mapping = source.mjc_geom_to_newton_shape.numpy()[0]
+            names = {
+                name: mujoco.mj_id2name(
+                    source.mj_model, mujoco.mjtObj.mjOBJ_GEOM, int(np.flatnonzero(mapping == shape)[0])
+                )
+                for name, shape in (("terrain", terrain), ("allowed", allowed), ("denied", denied))
+            }
+            xml = ET.parse(path)
+            metadata_text = next(
+                item for item in xml.findall("./custom/text") if item.get("name") == "newton:static_collision_proxy_v1"
+            )
+            proxy_name = json.loads(base64.b64decode(metadata_text.get("data")))["bodies"][0]
+            root = xml.getroot()
+            defaults = root.find("default")
+            if defaults is None:
+                defaults = ET.Element("default")
+                root.insert(0, defaults)
+            default_geom = defaults.find("geom")
+            if default_geom is None:
+                default_geom = ET.SubElement(defaults, "geom")
+            default_geom.attrib.update(main_values)
+            parent = ET.SubElement(defaults, "default", {"class": "proxy_parent"})
+            ET.SubElement(parent, "geom", parent_values)
+            child = ET.SubElement(parent, "default", {"class": "proxy_child"})
+            ET.SubElement(child, "geom", {"friction": "1.6", "margin": "0.025"})
+            explicit = ET.SubElement(defaults, "default", {"class": "proxy_explicit"})
+            ET.SubElement(explicit, "geom", explicit_values)
+
+            for childclass, geom_class, expected in (
+                ("main", None, main_values),
+                ("proxy_child", None, inherited_values),
+                ("proxy_child", "proxy_explicit", explicit_values),
+            ):
+                with self.subTest(childclass=childclass, geom_class=geom_class):
+                    inherited = deepcopy(xml)
+                    proxy = inherited.find(f"./worldbody/body[@name='{proxy_name}']")
+                    proxy.set("childclass", childclass)
+                    geom = proxy.find("geom")
+                    for attribute in main_values:
+                        geom.attrib.pop(attribute, None)
+                    if childclass == "proxy_child" and geom_class is None:
+                        geom.set("gap", "0.005")
+                    if geom_class is not None:
+                        geom.set("class", geom_class)
+                    inherited_path = os.path.join(directory, "inherited.xml")
+                    inherited.write(inherited_path)
+
+                    inline = deepcopy(inherited)
+                    inline_proxy = inline.find(f"./worldbody/body[@name='{proxy_name}']")
+                    inline_proxy.attrib.pop("childclass")
+                    inline_geom = inline_proxy.find("geom")
+                    inline_geom.attrib.pop("class", None)
+                    inline_geom.attrib.update(expected)
+                    inline_path = os.path.join(directory, "inline.xml")
+                    inline.write(inline_path)
+
+                    inherited_native = mujoco.MjModel.from_xml_path(inherited_path)
+                    inline_native = mujoco.MjModel.from_xml_path(inline_path)
+                    for attribute, value in expected.items():
+                        wanted = np.array([float(part) for part in value.split()])
+                        for native in (inherited_native, inline_native):
+                            actual = np.atleast_1d(getattr(native.geom(names["terrain"]), attribute))
+                            np.testing.assert_allclose(actual, wanted, rtol=1e-6, atol=1e-8, err_msg=attribute)
+
+                    # Build an independent automatic-mixing oracle from the saved
+                    # geometry, without the generated pairs or body exclusions.
+                    oracle = deepcopy(inherited)
+                    oracle_root = oracle.getroot()
+                    world = oracle_root.find("worldbody")
+                    proxy = world.find(f"body[@name='{proxy_name}']")
+                    oracle_geom = proxy.find("geom")
+                    oracle_geom.set("class", geom_class or childclass)
+                    oracle_geom.set("contype", "1")
+                    oracle_geom.set("conaffinity", "1")
+                    world.remove(proxy)
+                    world.append(oracle_geom)
+                    for candidate in list(world.findall("body")):
+                        ball = candidate.find(f"geom[@name='{names['allowed']}']")
+                        if ball is None:
+                            world.remove(candidate)
+                        else:
+                            ball.set("contype", "1")
+                            ball.set("conaffinity", "1")
+                            for other in list(candidate.findall("geom")):
+                                if other is not ball:
+                                    candidate.remove(other)
+                    for contact in list(oracle_root.findall("contact")):
+                        oracle_root.remove(contact)
+                    oracle_native = mujoco.MjModel.from_xml_string(ET.tostring(oracle_root, encoding="unicode"))
+                    oracle_data = mujoco.MjData(oracle_native)
+                    mujoco.mj_forward(oracle_native, oracle_data)
+                    self.assertEqual(oracle_data.ncon, 1)
+                    expected_contact = {field: np.array(getattr(oracle_data.contact[0], field)) for field in fields}
+
+                    for edited_path in (inline_path, inherited_path):
+                        imported_builder = newton.ModelBuilder()
+                        imported_builder.add_mjcf(edited_path)
+                        imported = imported_builder.finalize(device="cpu")
+                        imported_names = names
+                        generations = 2 if edited_path == inherited_path else 1
+                        for generation in range(generations):
+                            shape_ids = {
+                                name: next(
+                                    i for i, label in enumerate(imported.shape_label) if label.endswith(f"/{geom}")
+                                )
+                                for name, geom in imported_names.items()
+                            }
+                            self.assertEqual(int(imported.shape_body.numpy()[shape_ids["terrain"]]), -1)
+                            self.assertTrue(
+                                imported.shape_collision_filter_contains(shape_ids["terrain"], shape_ids["denied"])
+                            )
+                            self.assertFalse(
+                                imported.shape_collision_filter_contains(shape_ids["terrain"], shape_ids["allowed"])
+                            )
+                            roundtrip_path = os.path.join(directory, "roundtrip.xml")
+                            solver = SolverMuJoCo(
+                                imported,
+                                use_mujoco_cpu=True,
+                                save_to_mjcf=roundtrip_path if generation + 1 < generations else None,
+                            )
+                            geom_mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+                            data = mujoco.MjData(solver.mj_model)
+                            mujoco.mj_forward(solver.mj_model, data)
+                            contact = next(
+                                contact
+                                for contact in data.contact[: data.ncon]
+                                if {int(geom_mapping[contact.geom1]), int(geom_mapping[contact.geom2])}
+                                == {shape_ids["terrain"], shape_ids["allowed"]}
+                            )
+                            for field in fields:
+                                np.testing.assert_allclose(
+                                    getattr(contact, field),
+                                    expected_contact[field],
+                                    rtol=1e-5,
+                                    atol=1e-7,
+                                    err_msg=field,
+                                )
+                            if generation + 1 < generations:
+                                imported_names = {
+                                    name: mujoco.mj_id2name(
+                                        solver.mj_model,
+                                        mujoco.mjtObj.mjOBJ_GEOM,
+                                        int(np.flatnonzero(geom_mapping == shape)[0]),
+                                    )
+                                    for name, shape in shape_ids.items()
+                                }
+                                next_builder = newton.ModelBuilder()
+                                next_builder.add_mjcf(roundtrip_path)
+                                imported = next_builder.finalize(device="cpu")
+
+                    if childclass == "proxy_child" and geom_class is None:
+                        ignored = newton.ModelBuilder()
+                        ignored.add_mjcf(inherited_path, ignore_classes=("proxy_child",))
+                        self.assertFalse(any(label.endswith(f"/{names['terrain']}") for label in ignored.shape_label))
+                        self.assertTrue(any(label.endswith(f"/{names['allowed']}") for label in ignored.shape_label))
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_proxy_names_do_not_alias_authored_bodies(self):
+        """Keep authored names and exact exclude endpoints distinct from a generated proxy."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        shapes = {
+            "terrain": builder.add_shape_plane(cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1), label="terrain")
+        }
+        labels = (
+            "__newton_static_shape_0",
+            "__newton_static_shape_0_2",
+            "--newton-static-shape-0_",
+            "duplicate",
+            "duplicate",
+            "duplicate_2",
+        )
+        for i, label in enumerate(labels):
+            body = builder.add_body(xform=wp.transform((0.7 * i, 0.0, 0.05), wp.quat_identity()), label=label)
+            shapes[f"allowed_{i}"] = builder.add_shape_sphere(body, radius=0.1, label=f"allowed_{i}")
+            if i in (0, 2):
+                shapes[f"denied_{i}"] = builder.add_shape_sphere(
+                    body,
+                    xform=wp.transform((0.0, 1.0, 0.0), wp.quat_identity()),
+                    radius=0.1,
+                    label=f"denied_{i}",
+                )
+                builder.add_shape_collision_filter_pair(shapes["terrain"], shapes[f"denied_{i}"])
+        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 10.0), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+
+        def newton_contacts(model, shape_ids):
+            names = {shape: name for name, shape in shape_ids.items()}
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            return {
+                frozenset((names[int(a)], names[int(b)]))
+                for a, b in zip(
+                    contacts.rigid_contact_shape0.numpy()[:count],
+                    contacts.rigid_contact_shape1.numpy()[:count],
+                    strict=True,
+                )
+                if int(a) in names and int(b) in names
+            }
+
+        expected = {frozenset(("terrain", f"allowed_{i}")) for i in range(len(labels))}
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "proxy.xml")
+            original = builder.finalize(device="cpu")
+            source = SolverMuJoCo(original, use_mujoco_cpu=True, save_to_mjcf=path)
+            saved = mujoco.MjModel.from_xml_path(path)
+            for label in (labels[0], labels[1], labels[2], "duplicate", "duplicate_2", "duplicate_2_2"):
+                self.assertGreater(mujoco.mj_name2id(saved, mujoco.mjtObj.mjOBJ_BODY, label), 0)
+            metadata_text = next(
+                item
+                for item in ET.parse(path).findall("./custom/text")
+                if item.get("name") == "newton:static_collision_proxy_v1"
+            )
+            metadata = json.loads(base64.b64decode(metadata_text.get("data")))
+            self.assertEqual(metadata["bodies"], ["__newton_static_shape_0_"])
+            mapping = source.mjc_geom_to_newton_shape.numpy()[0]
+            exported = {
+                name: mujoco.mj_id2name(
+                    source.mj_model, mujoco.mjtObj.mjOBJ_GEOM, int(np.flatnonzero(mapping == shape)[0])
+                )
+                for name, shape in shapes.items()
+            }
+            imported_builder = newton.ModelBuilder()
+            imported_builder.add_mjcf(path)
+            imported = imported_builder.finalize(device="cpu")
+            imported_shapes = {
+                name: next(i for i, label in enumerate(imported.shape_label) if label.endswith(f"/{geom}"))
+                for name, geom in exported.items()
+            }
+            self.assertEqual(int(imported.shape_body.numpy()[imported_shapes["terrain"]]), -1)
+            lookalike_body = int(imported.shape_body.numpy()[imported_shapes["allowed_2"]])
+            self.assertGreaterEqual(lookalike_body, 0)
+            self.assertEqual(int(imported.shape_body.numpy()[imported_shapes["denied_2"]]), lookalike_body)
+            free_children = imported.joint_child.numpy()[imported.joint_type.numpy() == int(JointType.FREE)]
+            self.assertIn(lookalike_body, free_children)
+            self.assertEqual(newton_contacts(original, shapes), expected)
+            self.assertEqual(newton_contacts(imported, imported_shapes), expected)
+            for name in ("denied_0", "denied_2"):
+                self.assertTrue(
+                    imported.shape_collision_filter_contains(imported_shapes["terrain"], imported_shapes[name])
+                )
+            restored = SolverMuJoCo(imported, use_mujoco_cpu=True)
+            data = mujoco.MjData(restored.mj_model)
+            mujoco.mj_forward(restored.mj_model, data)
+            restored_mapping = restored.mjc_geom_to_newton_shape.numpy()[0]
+            reverse = {shape: name for name, shape in imported_shapes.items()}
+            actual = {
+                frozenset(reverse[int(restored_mapping[g])] for g in (contact.geom1, contact.geom2))
+                for contact in data.contact[: data.ncon]
+                if all(int(restored_mapping[g]) in reverse for g in (contact.geom1, contact.geom2))
+            }
+            self.assertEqual(actual, expected)
+
+    def test_unmarked_static_proxy_name_is_an_ordinary_body(self):
+        """Do not reinterpret an authored body just because its name resembles a proxy."""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(
+            '<mujoco><worldbody><body name="__newton_static_shape_0">'
+            '<geom type="sphere" size="0.1"/></body></worldbody></mujoco>'
+        )
+        self.assertEqual(builder.shape_body[0], 0)
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_filter_does_not_create_mocap_world_contacts(self):
+        """Automatic MuJoCo collision filtering does not collide two DOF-less weld roots."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 0.0), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+        body = builder.add_body(is_kinematic=True)
+        cfg = newton.ModelBuilder.ShapeConfig(density=0.0)
+        allowed = builder.add_shape_sphere(body, radius=0.1, cfg=cfg, label="mocap_allowed")
+        denied = builder.add_shape_sphere(body, radius=0.1, cfg=cfg, label="mocap_denied")
+        static = builder.add_shape_sphere(
+            -1,
+            xform=wp.transform((0.0, 0.0, 0.15), wp.quat_identity()),
+            radius=0.1,
+            cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1),
+            label="mocap_static",
+        )
+        builder.add_shape_collision_filter_pair(static, denied)
+        model = builder.finalize(device="cpu")
+        shape_ids = {"static": static, "allowed": allowed, "denied": denied}
+        expected = {frozenset(("static", "allowed"))}
+        with tempfile.TemporaryDirectory() as directory:
+            for generation in range(3):
+                path = os.path.join(directory, f"mocap_{generation}.xml")
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=path)
+                mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+                geom_ids = {name: int(np.flatnonzero(mapping == shape)[0]) for name, shape in shape_ids.items()}
+                if generation == 0:
+                    self.assertGreater(
+                        solver.mj_model.body_mocapid[solver.mj_model.geom_bodyid[geom_ids["allowed"]]], -1
+                    )
+                self.assertFalse(
+                    any(
+                        {a, b} == {geom_ids["static"], geom_ids["allowed"]}
+                        for a, b in zip(solver.mj_model.pair_geom1, solver.mj_model.pair_geom2, strict=True)
+                    )
+                )
+                for mj_model in (solver.mj_model, mujoco.MjModel.from_xml_path(path)):
+                    data = mujoco.MjData(mj_model)
+                    mujoco.mj_forward(mj_model, data)
+                    self.assertEqual(data.ncon, 0)
+                self.assertFalse(model.shape_collision_filter_contains(shape_ids["static"], shape_ids["allowed"]))
+                self.assertTrue(model.shape_collision_filter_contains(shape_ids["static"], shape_ids["denied"]))
+                pipeline = newton.CollisionPipeline(model)
+                contacts = pipeline.contacts()
+                pipeline.collide(model.state(), contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                reverse = {shape: name for name, shape in shape_ids.items()}
+                pairs = {
+                    frozenset((reverse[int(a)], reverse[int(b)]))
+                    for a, b in zip(
+                        contacts.rigid_contact_shape0.numpy()[:count],
+                        contacts.rigid_contact_shape1.numpy()[:count],
+                        strict=True,
+                    )
+                    if int(a) in reverse and int(b) in reverse
+                }
+                self.assertEqual(pairs, expected)
+                exported = {
+                    name: mujoco.mj_id2name(solver.mj_model, mujoco.mjtObj.mjOBJ_GEOM, geom)
+                    for name, geom in geom_ids.items()
+                }
+                if generation == 0:
+                    first_exported = exported
+                imported_builder = newton.ModelBuilder()
+                imported_builder.add_mjcf(path)
+                model = imported_builder.finalize(device="cpu")
+                shape_ids = {
+                    name: next(i for i, label in enumerate(model.shape_label) if label.endswith(f"/{geom}"))
+                    for name, geom in exported.items()
+                }
+
+            for options, allowed_contact in (({"floating": False}, True), ({"enable_self_collisions": False}, False)):
+                with self.subTest(import_options=options):
+                    imported_builder = newton.ModelBuilder()
+                    imported_builder.add_mjcf(os.path.join(directory, "mocap_0.xml"), **options)
+                    imported = imported_builder.finalize(device="cpu")
+                    ids = {
+                        name: next(i for i, label in enumerate(imported.shape_label) if label.endswith(f"/{geom}"))
+                        for name, geom in first_exported.items()
+                    }
+                    self.assertEqual(
+                        imported.shape_collision_filter_contains(ids["static"], ids["allowed"]), not allowed_contact
+                    )
+                    self.assertTrue(imported.shape_collision_filter_contains(ids["static"], ids["denied"]))
+                    pipeline = newton.CollisionPipeline(imported)
+                    contacts = pipeline.contacts()
+                    pipeline.collide(imported.state(), contacts)
+                    count = int(contacts.rigid_contact_count.numpy()[0])
+                    pairs = {
+                        frozenset((int(a), int(b)))
+                        for a, b in zip(
+                            contacts.rigid_contact_shape0.numpy()[:count],
+                            contacts.rigid_contact_shape1.numpy()[:count],
+                            strict=True,
+                        )
+                    }
+                    self.assertEqual(frozenset((ids["static"], ids["allowed"])) in pairs, allowed_contact)
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_filter_same_weld_preserves_newton_eligibility(self):
+        """A restored Newton pair need not become an explicit same-weld MuJoCo pair."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 0.0), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+        body = builder.add_link()
+        builder.add_joint_fixed(-1, body, collision_filter_parent=False)
+        allowed = builder.add_shape_sphere(body, radius=0.1, label="weld_allowed")
+        denied = builder.add_shape_sphere(body, radius=0.1, label="weld_denied")
+        static = builder.add_shape_sphere(
+            -1,
+            xform=wp.transform((0.0, 0.0, 0.15), wp.quat_identity()),
+            radius=0.1,
+            cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1),
+            label="weld_static",
+        )
+        builder.add_shape_collision_filter_pair(static, denied)
+
+        def check(model, solver, shape_ids, *, same_weld=False):
+            mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+            geom_ids = {name: int(np.flatnonzero(mapping == shape)[0]) for name, shape in shape_ids.items()}
+            native = solver.mj_model
+            if same_weld:
+                self.assertEqual(
+                    native.body_weldid[native.geom_bodyid[geom_ids["static"]]],
+                    native.body_weldid[native.geom_bodyid[geom_ids["allowed"]]],
+                )
+            self.assertFalse(
+                any(
+                    {a, b} == {geom_ids["static"], geom_ids["allowed"]}
+                    for a, b in zip(native.pair_geom1, native.pair_geom2, strict=True)
+                )
+            )
+            data = mujoco.MjData(native)
+            mujoco.mj_forward(native, data)
+            self.assertEqual(data.ncon, 0)
+            self.assertFalse(model.shape_collision_filter_contains(shape_ids["static"], shape_ids["allowed"]))
+            self.assertTrue(model.shape_collision_filter_contains(shape_ids["static"], shape_ids["denied"]))
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            pairs = {
+                frozenset((int(a), int(b)))
+                for a, b in zip(
+                    contacts.rigid_contact_shape0.numpy()[:count],
+                    contacts.rigid_contact_shape1.numpy()[:count],
+                    strict=True,
+                )
+                if int(a) in shape_ids.values() and int(b) in shape_ids.values()
+            }
+            self.assertEqual(pairs, {frozenset((shape_ids["static"], shape_ids["allowed"]))})
+            return {name: mujoco.mj_id2name(native, mujoco.mjtObj.mjOBJ_GEOM, geom) for name, geom in geom_ids.items()}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "weld.xml")
+            model = builder.finalize(device="cpu")
+            with self.assertWarnsRegex(newton.NewtonWarning, "outside articulations as standalone world roots"):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, save_to_mjcf=path)
+            exported = check(model, solver, {"static": static, "allowed": allowed, "denied": denied}, same_weld=True)
+            imported_builder = newton.ModelBuilder()
+            imported_builder.add_mjcf(path)
+            imported = imported_builder.finalize(device="cpu")
+            imported_shapes = {
+                name: next(i for i, label in enumerate(imported.shape_label) if label.endswith(f"/{geom}"))
+                for name, geom in exported.items()
+            }
+            check(imported, SolverMuJoCo(imported, use_mujoco_cpu=True), imported_shapes)
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_filter_with_many_groups_keeps_authored_pairs(self):
+        """Preserve priority mixing and authored overrides when groups exceed 32 bits."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        filler = builder.add_body(xform=wp.transform((100.0, 0.0, 0.5), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                builder.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+        moving_cfg = newton.ModelBuilder.ShapeConfig(mu=0.2)
+        static_cfg = newton.ModelBuilder.ShapeConfig(mu=0.7, collision_group=-1)
+        body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+        priority = {"mujoco:geom_priority": 1}
+        allowed = builder.add_shape_sphere(body, radius=0.1, cfg=moving_cfg, custom_attributes=priority)
+        denied = builder.add_shape_sphere(body, radius=0.1, cfg=moving_cfg)
+        authored = builder.add_shape_sphere(body, radius=0.1, cfg=moving_cfg)
+        control_body = builder.add_body(xform=wp.transform((2.0, 0.0, 0.5), wp.quat_identity()))
+        control = builder.add_shape_sphere(control_body, radius=0.1, cfg=moving_cfg, custom_attributes=priority)
+        static = builder.add_shape_box(
+            -1, xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=static_cfg
+        )
+        control_static = builder.add_shape_box(
+            -1, xform=wp.transform((2.0, 0.0, 0.5), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=static_cfg
+        )
+        builder.add_shape_collision_filter_pair(static, denied)
+        builder.add_shape_collision_filter_pair(static, authored)
+        builder.add_custom_values(
+            **{
+                "mujoco:pair_world": -1,
+                "mujoco:pair_geom1": static,
+                "mujoco:pair_geom2": authored,
+                "mujoco:pair_friction": vec5(0.9, 0.9, 0.005, 0.0001, 0.0001),
+            }
+        )
+
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+        mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+        generated_key = tuple(sorted((static, allowed)))
+        control_key = tuple(sorted((control_static, control)))
+        authored_key = tuple(sorted((static, authored)))
+
+        def check_contacts(expected_mu):
+            data = mujoco.MjData(solver.mj_model)
+            mujoco.mj_forward(solver.mj_model, data)
+            rows = {tuple(sorted((int(mapping[c.geom1]), int(mapping[c.geom2])))): c for c in data.contact[: data.ncon]}
+            self.assertEqual(set(rows), {generated_key, control_key, authored_key})
+            self.assertEqual(len(rows), data.ncon)
+            for field in ("dim", "friction", "solref", "solreffriction", "solimp", "includemargin"):
+                np.testing.assert_allclose(
+                    getattr(rows[generated_key], field), getattr(rows[control_key], field), rtol=1e-5, atol=1e-7
+                )
+            self.assertAlmostEqual(float(rows[generated_key].friction[0]), expected_mu, places=6)
+            self.assertAlmostEqual(float(rows[authored_key].friction[0]), 0.9, places=6)
+
+        check_contacts(0.2)
+        mu = model.shape_material_mu.numpy()
+        mu[[allowed, control]] = 0.8
+        model.shape_material_mu.assign(mu)
+        solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+        check_contacts(0.8)
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_filter_preserves_world_origins_and_materials(self):
+        """Keep restored contacts and per-world material updates in replicated worlds."""
+        template = newton.ModelBuilder()
+        filler = template.add_body(xform=wp.transform((100.0, 0.0, 0.5), wp.quat_identity()))
+        for group in range(1, 34):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            for _ in range(2):
+                template.add_shape_sphere(filler, radius=0.1, cfg=cfg)
+        moving_cfg = newton.ModelBuilder.ShapeConfig(mu=0.2)
+        static_cfg = newton.ModelBuilder.ShapeConfig(mu=0.1, collision_group=-1)
+        body = template.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+        allowed = template.add_shape_sphere(body, radius=0.1, cfg=moving_cfg)
+        denied = template.add_shape_sphere(body, radius=0.1, cfg=moving_cfg)
+        control_body = template.add_body(xform=wp.transform((2.0, 0.0, 0.5), wp.quat_identity()))
+        control = template.add_shape_sphere(control_body, radius=0.1, cfg=moving_cfg)
+        static = template.add_shape_box(
+            -1, xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=static_cfg
+        )
+        control_static = template.add_shape_box(
+            -1, xform=wp.transform((2.0, 0.0, 0.5), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, cfg=static_cfg
+        )
+        template.add_shape_collision_filter_pair(static, denied)
+        builder = newton.ModelBuilder()
+        for offset in (0.0, 4.0):
+            builder.add_world(template, xform=wp.transform((offset, 0.0, 0.0), wp.quat_identity()))
+        model = builder.finalize(device="cpu")
+        with patch.object(
+            model, "shape_collision_filter_pairs_array", side_effect=AssertionError("expanded all worlds' filters")
+        ):
+            solver = SolverMuJoCo(model, use_mujoco_contacts=True)
+        mapping = solver.mjc_geom_to_newton_shape.numpy()
+        shape_world = model.shape_world.numpy()
+        shapes = [np.flatnonzero(shape_world == world) for world in range(2)]
+        mu = model.shape_material_mu.numpy()
+        for world, value in enumerate((0.4, 0.8)):
+            mu[shapes[world][[allowed, control]]] = value
+        model.shape_material_mu.assign(mu)
+        solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+
+        state = model.state()
+        solver.step(state, model.state(), model.control(), None, 0.002)
+        static_geom = int(np.flatnonzero(mapping[0] == shapes[0][static])[0])
+        static_body = solver.mj_model.geom_bodyid[static_geom]
+        np.testing.assert_array_equal(solver.mjw_model.body_pos.numpy()[:, static_body], 0.0)
+        np.testing.assert_array_equal(solver.mjw_model.body_ipos.numpy()[:, static_body], 0.0)
+        np.testing.assert_array_equal(solver.mjw_data.xipos.numpy()[:, static_body], 0.0)
+        np.testing.assert_allclose(
+            solver.mjw_data.geom_xpos.numpy()[:, static_geom], [[0.0, 0.0, 0.5], [4.0, 0.0, 0.5]], atol=1e-6
+        )
+        count = int(solver.mjw_data.nacon.numpy()[0])
+        self.assertEqual(count, 4)
+        worlds = solver.mjw_data.contact.worldid.numpy()[:count]
+        geoms = solver.mjw_data.contact.geom.numpy()[:count]
+        friction = solver.mjw_data.contact.friction.numpy()[:count]
+        for world, expected_mu in enumerate((0.4, 0.8)):
+            rows = {tuple(sorted(map(int, mapping[world, geoms[i]]))): i for i in np.flatnonzero(worlds == world)}
+            generated = tuple(sorted((int(shapes[world][static]), int(shapes[world][allowed]))))
+            automatic = tuple(sorted((int(shapes[world][control_static]), int(shapes[world][control]))))
+            self.assertEqual(set(rows), {generated, automatic})
+            np.testing.assert_allclose(friction[[rows[generated], rows[automatic]], 0], expected_mu, atol=1e-6)
 
 
 class TestMuJoCoSolverGeomProperties(unittest.TestCase):
@@ -6773,6 +8213,47 @@ class TestMuJoCoContactForce(unittest.TestCase):
 
     BOX_MASS = 8.0  # density=1000 kg/m³ * volume=(0.2*0.2*0.2) m³
     GRAVITY = 9.81
+
+    def test_static_filter_world_wrench_uses_world_origin(self):
+        """World-shape force and contact points stay world-referenced on both backends."""
+        builder = newton.ModelBuilder()
+        body = builder.add_body(xform=wp.transform((2.0, 0.0, 0.19), wp.quat_identity()))
+        allowed = builder.add_shape_sphere(body, radius=0.1)
+        denied = builder.add_shape_sphere(body, xform=wp.transform((10.0, 0.0, 0.0), wp.quat_identity()), radius=0.1)
+        static = builder.add_shape_sphere(-1, xform=wp.transform((2.0, 0.0, 0.0), wp.quat_identity()), radius=0.1)
+        builder.add_shape_collision_filter_pair(static, denied)
+        disabled = newton.ModelBuilder.ShapeConfig(collision_group=0)
+        for i in range(254):
+            builder.add_shape_sphere(
+                -1, xform=wp.transform((100.0 + i, 0.0, 0.0), wp.quat_identity()), radius=0.01, cfg=disabled
+            )
+        model = builder.finalize(device="cpu")
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=use_mujoco_cpu)
+                contacts = newton.Contacts(solver.get_max_contact_count(), 0, device="cpu")
+                observables = solver.observables(
+                    contacts=contacts, kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F}
+                )
+                state = model.state()
+                solver.step(state, model.state(), model.control(), contacts, 0.002, observables=observables)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                self.assertEqual(count, 1)
+                self.assertEqual(int(contacts.rigid_contact_shape0.numpy()[0]), static)
+                self.assertEqual(int(contacts.rigid_contact_shape1.numpy()[0]), allowed)
+                wrench = observables.contact_f.numpy()[0]
+                self.assertGreater(np.linalg.norm(wrench[:3]), 1.0)
+                if use_mujoco_cpu:
+                    position = solver.mj_data.contact.pos[0]
+                    distance = solver.mj_data.contact.dist[0]
+                else:
+                    position = solver.mjw_data.contact.pos.numpy()[0]
+                    distance = solver.mjw_data.contact.dist.numpy()[0]
+                np.testing.assert_allclose(wrench[3:], np.cross(position, wrench[:3]), rtol=1e-5, atol=1e-5)
+                expected_point = position - 0.5 * distance * contacts.rigid_contact_normal.numpy()[0]
+                np.testing.assert_allclose(
+                    contacts.rigid_contact_point0.numpy()[0], expected_point, rtol=1e-5, atol=1e-5
+                )
 
     def test_geometry_export(self):
         """Keep geometry-only contact export available without a deprecation warning."""
@@ -16830,6 +18311,39 @@ class TestMuJoCoPerWorldMeshLayout(unittest.TestCase):
         model = builder.finalize()
         with self.assertRaisesRegex(ValueError, "collision filters differ in world"):
             SolverMuJoCo(model)
+
+    @requires(*MUJOCO_MODULES)
+    def test_static_filter_on_mesh_absent_from_other_world(self):
+        """Keep restored pairs when an excluded mesh slot exists in only one world."""
+        builder = newton.ModelBuilder()
+        for count in (2, 5):
+            world = _build_hull_world(count)
+            ground = world.add_ground_plane()
+            if count == 5:
+                world.add_shape_collision_filter_pair(4, ground)
+            builder.add_world(world)
+        model = builder.finalize(device="cpu")
+        layout = build_shape_layout(
+            model, skip_visual_only_geoms=True, include_sites=False, required_shapes=set(), match_collision_flags=True
+        )
+        with patch("newton._src.solvers.mujoco.geometry._PAIR_CHUNK_SIZE", 3):
+            _contype, _affinity, _body_filters, static_filters, restored = compile_static_collision_exceptions(
+                model, layout
+            )
+
+        slots = {int(shape): slot for slot, shape in enumerate(layout.representative_shapes)}
+        shape_world = model.shape_world.numpy()
+        self.assertEqual(len(static_filters), 1)
+        for world, count in enumerate((2, 5)):
+            shapes = np.flatnonzero(shape_world == world)
+            ground = int(shapes[count + 1])
+            expected = {frozenset((ground, int(shapes[hull]))) for hull in range(count - (world == 1))}
+            actual = set()
+            for pair in restored:
+                pair_shapes = layout.world_shapes[world, [slots[shape] for shape in pair]]
+                if np.all(pair_shapes >= 0):
+                    actual.add(frozenset(map(int, pair_shapes)))
+            self.assertEqual(actual, expected)
 
     @requires(*MUJOCO_MODULES)
     def test_mixed_mesh_and_cone_asset_names(self):
