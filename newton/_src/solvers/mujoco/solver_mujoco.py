@@ -2745,14 +2745,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             return resolve_actuator_target_path(context["prim"])
 
         def resolve_actuator_transmission_ids(_: str, context: dict[str, Any]) -> wp.vec2i | None:
-            """Resolve the optional reference site of a USD site transmission."""
+            """Resolve site transmission endpoints in the current USD import."""
             prim = context["prim"]
             authored_attr = prim.GetAttribute("newton:mujoco:actuator_trnid")
             authored = authored_attr.Get() if authored_attr and authored_attr.HasAuthoredValue() else None
+            target = -1 if authored is None else int(authored[0])
+            reference = -1 if authored is None else int(authored[1])
+            importing_builder = context["builder"]
+            shape_map = context["result"]["path_shape_map"]
+            target_shape = shape_map.get(resolve_actuator_target_path(prim))
+            if (
+                target < 0
+                and target_shape is not None
+                and importing_builder.shape_flags[target_shape] & ShapeFlags.SITE
+            ):
+                target = target_shape
             rel = prim.GetRelationship("mjc:refSite")
             reference_paths = rel.GetTargets() if rel else []
             if not reference_paths:
-                return None if authored is None else wp.vec2i(int(authored[0]), int(authored[1]))
+                return wp.vec2i(target, reference) if target >= 0 or authored is not None else None
             if len(reference_paths) != 1:
                 raise ValueError(
                     f"MjcActuator {prim.GetPath()} has unsupported number of reference sites: {len(reference_paths)}"
@@ -2760,16 +2771,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             reference_path = str(reference_paths[0])
             # Resolve against the importing builder and this import's prims (see
             # resolve_actuator_transmission_type).
-            importing_builder = context["builder"]
-            shape = context["result"]["path_shape_map"].get(reference_path)
+            shape = shape_map.get(reference_path)
             if shape is None or not importing_builder.shape_flags[shape] & ShapeFlags.SITE:
                 logger.warning(
                     "MjcActuator %s references site '%s', which was not imported as a site; ignoring mjc:refSite.",
                     prim.GetPath(),
                     reference_path,
                 )
-                return None if authored is None else wp.vec2i(int(authored[0]), int(authored[1]))
-            return wp.vec2i(-1 if authored is None else int(authored[0]), shape)
+                return wp.vec2i(target, reference) if target >= 0 or authored is not None else None
+            return wp.vec2i(target, shape)
 
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
@@ -4633,14 +4643,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         )
                     continue
             elif trntype == int(SolverMuJoCo.TrnType.SITE):
-                # Resolve site target: prefer label when available (USD path),
-                # then fall back to index-based lookup (MJCF/direct trnid path).
-                # Label-first avoids sentinel target_idx=0 colliding with a real site.
-                site_name = None
-                if target_label:
+                # An import-local site ID disambiguates repeated USD prim paths.
+                site_name = site_mapping.get(target_idx)
+                if site_name is None and target_label:
                     site_name = site_label_to_name.get(target_label)
-                if site_name is None:
-                    site_name = site_mapping.get(target_idx)
                 if site_name is None:
                     if wp.config.log_level <= wp.LOG_DEBUG:
                         logger.warning(
