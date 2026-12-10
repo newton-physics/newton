@@ -1906,18 +1906,43 @@ def parse_mjcf(
                     scaling = np.asarray(mesh_assets[mesh_name]["scale"]) * scale
                     maxhullvert = mesh_assets[mesh_name].get("maxhullvert", mesh_maxhullvert)
 
-                    # The AABB fit uses the geometry; the inertia-box fit uses the mode's mass properties.
                     m_meshes = load_mesh_asset_geometry(mesh_name, scaling, maxhullvert)
                     # Combine all sub-meshes into one vertex array for fitting.
                     all_vertices, all_faces = _combine_meshes(m_meshes)
 
                     fitscale = parse_float(geom_attrib, "fitscale", 1.0)
 
+                    # Both fits work in the mesh's principal-axis frame from the mode's mass
+                    # properties, as mjCMesh::FitGeom does on the mesh MuJoCo has moved to it.
+                    properties = mesh_inertia(mesh_name, scaling, maxhullvert, m_meshes)
+                    if properties is None:
+                        # MuJoCo rejects the mesh (mesh_inertia() warns); keep the exact volume's box.
+                        com, half_extents, principal_rot = compute_inertia_box_mesh(all_vertices, all_faces.flatten())
+                    else:
+                        com, half_extents, principal_rot = compute_inertia_box(*properties)
+                    # Sort half-extents so the largest is last (Z), matching MuJoCo's
+                    # convention where capsule/cylinder axis aligns with Z.
+                    he_arr = np.array([*half_extents])
+                    sort_order = np.argsort(he_arr)
+                    he = he_arr[sort_order]
+
+                    # The columns of rot_mat are the principal axes in the mesh frame, in
+                    # eigenvalue order; reorder them to match the sorted half-extents,
+                    # so the axis with the largest half-extent becomes the geom's Z.
+                    rot_mat = np.array(wp.quat_to_matrix(principal_rot)).reshape(3, 3)
+                    sorted_mat = rot_mat[:, sort_order]
+                    if np.linalg.det(sorted_mat) < 0:
+                        sorted_mat[:, 0] = -sorted_mat[:, 0]
+                    fit_rot = wp.quat_from_matrix(wp.mat33(*sorted_mat.flatten().tolist()))
+                    com = np.array([*com], dtype=np.float64)
+                    center = com
+
                     if fitaabb:
-                        # AABB mode: compute axis-aligned bounding box.
-                        aabb_min, aabb_max = compute_aabb(all_vertices)
-                        center = (aabb_min + aabb_max) / 2.0
+                        # AABB mode: compute the bounding box in the principal-axis frame.
+                        principal_vertices = (np.asarray(all_vertices, dtype=np.float64) - com) @ sorted_mat
+                        aabb_min, aabb_max = compute_aabb(principal_vertices)
                         half_sizes = (aabb_max - aabb_min) / 2.0
+                        center = com + sorted_mat @ ((aabb_min + aabb_max) / 2.0)
 
                         if geom_type == "sphere":
                             geom_size = np.array([np.max(half_sizes)]) * fitscale
@@ -1933,28 +1958,9 @@ def parse_mjcf(
                             if verbose:
                                 logger.warning("unsupported fit type %s for %s", geom_type, geom_name)
                             fit_to_mesh = False
-
-                        if fit_to_mesh:
-                            # Shift the geom origin to the AABB center.
-                            center_offset = wp.vec3(*center)
-                            tf = tf * wp.transform(center_offset, wp.quat_identity())
                     else:
                         # Equivalent inertia box mode (default): compute the box whose inertia tensor
-                        # matches the mesh's in its inertia mode, as mjCMesh::FitGeom does.
-                        properties = mesh_inertia(mesh_name, scaling, maxhullvert, m_meshes)
-                        if properties is None:
-                            # MuJoCo rejects the mesh (mesh_inertia() warns); keep the exact volume's box.
-                            com, half_extents, principal_rot = compute_inertia_box_mesh(
-                                all_vertices, all_faces.flatten()
-                            )
-                        else:
-                            com, half_extents, principal_rot = compute_inertia_box(*properties)
-                        # Sort half-extents so the largest is last (Z), matching MuJoCo's
-                        # convention where capsule/cylinder axis aligns with Z.
-                        he_arr = np.array([*half_extents])
-                        sort_order = np.argsort(he_arr)
-                        he = he_arr[sort_order]
-
+                        # matches the mesh's in its inertia mode.
                         if geom_type == "sphere":
                             geom_size = np.array([np.mean(he)]) * fitscale
                         elif geom_type in {"capsule", "cylinder"}:
@@ -1971,21 +1977,10 @@ def parse_mjcf(
                                 logger.warning("unsupported fit type %s for %s", geom_type, geom_name)
                             fit_to_mesh = False
 
-                        if fit_to_mesh:
-                            # Rotate the geom so that its axes are the principal axes. The
-                            # columns of rot_mat are the principal axes in the mesh frame, in
-                            # eigenvalue order; reorder them to match the sorted half-extents,
-                            # so the axis with the largest half-extent becomes the geom's Z.
-                            rot_mat = np.array(wp.quat_to_matrix(principal_rot)).reshape(3, 3)
-                            sorted_mat = rot_mat[:, sort_order]
-                            if np.linalg.det(sorted_mat) < 0:
-                                sorted_mat[:, 0] = -sorted_mat[:, 0]
-                            fit_rot = wp.quat_from_matrix(wp.mat33(*sorted_mat.flatten().tolist()))
-
-                            # Shift the geom origin to the mesh COM and rotate to
-                            # the principal-axis frame.
-                            center_offset = wp.vec3(*com)
-                            tf = tf * wp.transform(center_offset, fit_rot)
+                    if fit_to_mesh:
+                        # Shift the geom origin to the fitted center and rotate to the
+                        # principal-axis frame.
+                        tf = tf * wp.transform(wp.vec3(*center), fit_rot)
 
             geom_shape_start = len(shapes)
             if geom_type == "sphere":
