@@ -524,12 +524,15 @@ in dynamics and forward kinematics. A gimbal joint uses Euler angles for its
 coordinates, while a ball joint uses a quaternion. To model a physical gimbal
 whose motion is affected by gimbal lock, use three revolute joints in series.
 
-When a reset reconstructs angles from body poses, Kamino uses the requested
-joint or actuator coordinates as the reference for equivalent angle sets.
+When a reset reconstructs joint coordinates from body poses, Kamino uses the
+requested joint or actuator coordinates to select equivalent angle sets and
+quaternion signs.
 When preserving body poses, it uses ``state.joint_q``. Joints without a
-supplied reference use the model's initial coordinates. At gimbal lock,
-Kamino adjusts the outer-angle split when needed to represent the body angular
-velocity and uses the minimum-norm split for the indeterminate Euler rates.
+supplied reference use the model's initial coordinates. General D6 joints
+use the angle reference when ``rotation_correction`` is ``"twopi"`` or
+``"continuous"``. At gimbal lock, Kamino adjusts the outer-angle split when
+needed to represent the body angular velocity and uses the minimum-norm split
+for the indeterminate Euler rates.
 
 .. _kamino-rod-joints:
 

@@ -359,16 +359,7 @@ def _reset_joints_state_from_bodies_state(
         u_j = rod_joint_relative_twist(T_B, T_F, u_B, u_F, wp.transform_get_rotation(p_j))
 
     # Evaluate joint coordinates/velocity from relative motion
-    reference_q = joint_q_0
-    if angular_q_ref and (
-        dof_type == JointDoFType.REVOLUTE
-        or dof_type == JointDoFType.CYLINDRICAL
-        or dof_type == JointDoFType.UNIVERSAL
-        or dof_type == JointDoFType.GIMBAL
-        or dof_type == JointDoFType.GIMBAL_LEFT_HANDED
-        or dof_type == JointDoFType.D6
-    ):
-        reference_q = angular_q_ref
+    reference_q = angular_q_ref if angular_q_ref else joint_q_0
     if dof_type == JointDoFType.D6:
         write_d6_joint_motion(
             joint_d6_axes[jid],
@@ -803,7 +794,8 @@ def reset_joints_state_from_bodies_state(
         state: Kamino state.
         world_mask: Per-world boolean mask. If provided, indicates in which worlds to perform the operation.
         rotation_correction: Angular coordinate correction mode for general D6 joints.
-        angular_q_ref: Joint coordinates used to select equivalent angles. Defaults to the model coordinates.
+        angular_q_ref: Joint coordinates used to select equivalent angles and quaternion signs.
+            Defaults to the model coordinates.
     """
     wp.launch(
         _reset_joints_state_from_bodies_state,

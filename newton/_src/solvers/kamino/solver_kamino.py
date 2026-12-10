@@ -732,7 +732,8 @@ class SolverKamino(SolverBase, CouplingInterface):
             Reset option, to set body poses from actuator coordinates and/or base joint coordinates.
             Extracts relevant data from joint coordinates, and applies position-level Forward Kinematics
             and/or a global transformation at the base.
-            For body poses, the supplied angles are the reference for selecting equivalent joint coordinates.
+            For body poses, the supplied coordinates are the reference for selecting equivalent angle sets
+            and quaternion signs.
             General D6 angles follow the solver's rotation correction mode.
             """
 
@@ -754,8 +755,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         class FromActuatorQ:
             """
             Reset option, to set body poses from actuator coordinates, using position-level Forward Kinematics.
-            The supplied angles are the reference for actuated joints. Passive joints use the model's initial
-            coordinates as the reference. General D6 angles follow the solver's rotation correction mode.
+            The supplied coordinates are the reference for angle sets and quaternion signs of actuated joints.
+            Passive joints use the model's initial coordinates as the reference. General D6 angles follow
+            the solver's rotation correction mode.
             """
 
             actuator_q: wp.array[wp.float32]
