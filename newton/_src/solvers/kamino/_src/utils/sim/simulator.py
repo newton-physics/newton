@@ -15,7 +15,6 @@ import newton
 
 from ....solver_kamino import (
     SolverKamino,
-    _contact_pair_model,
     _validate_max_contacts_per_world,
     _world_contact_capacity,
 )
@@ -252,7 +251,7 @@ class Simulator:
         self._detector = _NewtonContactDetector(model=self.model, config=self._config.solver, dt=dt)
         pipeline = self._detector.pipeline
         world_max_contacts = _world_contact_capacity(
-            _contact_pair_model(model, pipeline), self._config.max_contacts_per_world, pipeline.rigid_contact_max
+            model, pipeline, self._config.max_contacts_per_world, pipeline.rigid_contact_max
         )
         self._contacts = None
         if sum(world_max_contacts) > 0:
@@ -436,6 +435,8 @@ class Simulator:
             world_mask=world_mask,
             config=config,
         )
+        if self._contacts is not None:
+            self._contacts.clear_contacts_dropped(world_mask)
 
         # Cache the current state as the previous state for the next step
         self._data.cache_state()

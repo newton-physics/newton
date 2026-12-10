@@ -34,6 +34,7 @@ from newton._src.solvers.kamino._src.linalg import LDLBlockSparseSolver, LLTBloc
 from newton._src.solvers.kamino._src.solver_kamino_impl import SolverKaminoImpl
 from newton._src.solvers.kamino._src.solvers import PADMMSolver
 from newton._src.solvers.kamino._src.solvers.common import tolerance_scaled_residual
+from newton._src.solvers.kamino._src.utils.sim.simulator import Simulator
 from newton._src.solvers.kamino.examples import print_progress_bar
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
 from newton.tests.kamino import expect_contact_capacity_warning, setup_test_output, setup_tests, test_context
@@ -649,7 +650,7 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         self.assertEqual(capacities[str([2**80, 7])], [rigid_contact_max, 7])
 
         # Reject invalid settings
-        for setting in ("bound", -1, [1, -1], False, [True, 1]):
+        for setting in ("bound", -1, [1, -1], False, [True, 1], {0: 8, 1: 16}, {8, 16}):
             with self.subTest(setting=setting), self.assertRaises(ValueError):
                 SolverKamino.Config(max_contacts_per_world=setting)
         with self.assertRaisesRegex(ValueError, "3 entries"):
@@ -681,6 +682,39 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         model.shape_contact_pairs = None
         solver = SolverKamino(model)
         self.assertEqual(solver.world_contact_capacity, estimate)
+
+    def test_explicit_capacity_skips_pair_enumeration(self):
+        """Resolve explicit capacities without enumerating the pairs that the collision pipeline emits."""
+        model = self._make_heterogeneous_model()
+        model.shape_contact_pairs = None
+        pipeline = newton.CollisionPipeline(model, broad_phase="sap", rigid_contact_max=16)
+        config = SolverKamino.Config(max_contacts_per_world=8)
+        with mock.patch.object(
+            _ShapeContactPairs, "build_pairs", autospec=True, side_effect=AssertionError("Enumerated pairs")
+        ):
+            solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+        self.assertEqual(solver.world_contact_capacity, [8, 8])
+
+    def test_cross_world_pairs_are_skipped(self):
+        """Skip the contacts of an explicit pair between two worlds, which no world can solve."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+        SolverKamino.register_custom_attributes(builder)
+        for _ in range(2):
+            builder.begin_world()
+            body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+            builder.add_shape_sphere(body, radius=0.1)
+            builder.end_world()
+        model = builder.finalize(device=self.default_device)
+
+        # The pair lists the world-0 sphere first, but sizing credits it to world 1
+        pairs = wp.array([[0, 1]], dtype=wp.vec2i, device=self.default_device)
+        solver = SolverKamino(model, collision_pipeline=newton.CollisionPipeline(model, shape_pairs_filtered=pairs))
+        self.assertEqual(solver.world_contact_capacity[0], 0)
+        state_in, state_out = model.state(), model.state()
+        solver.step(state_in, state_out, None, None, SIM_DT)
+        self.assertGreater(int(solver.contacts.rigid_contact_count.numpy()[0]), 0)
+        np.testing.assert_array_equal(solver._contacts_kamino.world_active_contacts.numpy(), [0, 0])
+        np.testing.assert_array_equal(solver.contacts_dropped.numpy(), [0, 0])
 
     def test_zero_capacity_world(self):
         """Step worlds without any constraint next to worlds with contacts."""
@@ -714,9 +748,8 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
                 self.assertEqual(dropped[1], 0)
                 self.assertTrue(np.all(dropped[[0, 2]] > 0))
 
-    def test_dropped_contacts_are_counted_and_reported(self):
-        """Latch the contacts dropped by full worlds, report them on the host, and clear them on reset."""
-        expect_contact_capacity_warning(self)
+    def _make_two_box_model(self) -> newton.Model:
+        """Two worlds, each with a box touching a shared ground plane."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         SolverKamino.register_custom_attributes(builder)
         builder.add_ground_plane()
@@ -725,7 +758,12 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
             body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.099), wp.quat_identity()))
             builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
             builder.end_world()
-        model = builder.finalize(device=self.default_device)
+        return builder.finalize(device=self.default_device)
+
+    def test_dropped_contacts_are_counted_and_reported(self):
+        """Latch the contacts dropped by full worlds, report them on the host, and clear them on reset."""
+        expect_contact_capacity_warning(self)
+        model = self._make_two_box_model()
         solver = SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=[1, 8]))
         pipeline = newton.CollisionPipeline(model)
         contacts = pipeline.contacts()
@@ -763,6 +801,22 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         solver.reset(state_in, world_mask=wp.array([True, False, False], dtype=wp.bool, device=self.default_device))
         np.testing.assert_array_equal(solver.contacts_dropped.numpy(), [0, 0])
         solver.check_contact_capacity()
+
+    def test_simulator_reset_clears_dropped_contacts(self):
+        """Clear the dropped-contact counters of the worlds that the Simulator resets."""
+        expect_contact_capacity_warning(self)
+        model = self._make_two_box_model()
+        sim = Simulator(model, config=Simulator.Config(dt=SIM_DT, max_contacts_per_world=[1, 8]))
+        sim.step()
+        dropped = sim.contacts.world_contacts_dropped.numpy()
+        self.assertGreater(dropped[0], 0)
+        self.assertEqual(dropped[1], 0)
+
+        # Clear the counters of the reset worlds only
+        sim.reset(world_mask=wp.array([False, True], dtype=wp.bool, device=self.default_device))
+        self.assertGreater(sim.contacts.world_contacts_dropped.numpy()[0], 0)
+        sim.reset(world_mask=wp.array([True, False], dtype=wp.bool, device=self.default_device))
+        np.testing.assert_array_equal(sim.contacts.world_contacts_dropped.numpy(), [0, 0])
 
     def test_contact_observables_bind_at_allocation(self):
         """Allocate from the supplied contacts and populate them with Kamino geometry."""
@@ -968,19 +1022,28 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
 
     def test_moreau_detects_without_kamino_capacity(self):
         """Keep the mid-point detection of an owned pipeline when no world has a contact capacity."""
+        # Start the sphere surface 0.3 m above the zero-gap ground plane.
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         SolverKamino.register_custom_attributes(builder)
-        basics.build_sphere_on_plane(builder=builder, z_offset=-0.01)
+        basics.build_sphere_on_plane(builder=builder, z_offset=0.3)
         model = builder.finalize(device=self.default_device, skip_validation_joints=True)
         config = SolverKamino.Config(integrator="moreau", max_contacts_per_world=0)
-        solver = SolverKamino(model, config=config, collision_pipeline=newton.CollisionPipeline(model))
+        pipeline = newton.CollisionPipeline(model)
+        solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
         self.assertIsNone(solver._contacts_kamino)
         self.assertEqual(type(solver._solver_kamino._integrator).__name__, "IntegratorMoreauJean")
-
-        # Detect the Newton contacts at the mid-point, without solving them
         state_in, state_out = model.state(), model.state()
-        solver.step(state_in, state_out, None, None, SIM_DT)
+        assert state_in.body_qd is not None
+        pipeline.collide(state_in, solver.contacts)
+        self.assertEqual(int(solver.contacts.rigid_contact_count.numpy()[0]), 0)
+
+        # Detect the Newton contacts at the mid-point, without solving them, and report zero forces
+        observables = solver.observables(kinds={SolverKamino.ObservableKind.CONTACT_F}, contacts=solver.contacts)
+        observables.contact_f.fill_(1.0)
+        state_in.body_qd.assign(np.array([[0.0, 0.0, -7.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+        solver.step(state_in, state_out, None, None, dt=0.1, observables=observables)
         self.assertGreater(int(solver.contacts.rigid_contact_count.numpy()[0]), 0)
+        np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
 
         # Mid-point detection cannot be skipped
         solver_base = newton.solvers.SolverBase

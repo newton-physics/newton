@@ -163,7 +163,7 @@ class NewtonContactDetector:
             world_max_contacts = [max_world_contacts] * model.size.num_worlds
         else:
             world_max_contacts = _world_contact_capacity(
-                model._model, "estimate", _estimate_rigid_contact_max(model._model)
+                model._model, None, "estimate", _estimate_rigid_contact_max(model._model)
             )
         self.contacts = None
         self.pipeline = None

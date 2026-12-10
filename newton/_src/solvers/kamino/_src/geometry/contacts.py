@@ -1059,6 +1059,9 @@ def make_convert_contacts_newton_to_kamino(
 
         # Determine the world index.  Global shapes (shape_world == -1) can
         # collide with shapes from any world, so fall back to the other shape.
+        # Skip contacts between two worlds, which no world can solve.
+        if wid_0 >= 0 and wid_1 >= 0 and wid_0 != wid_1:
+            return
         wid = wid_0
         if wid_0 < 0:
             wid = wid_1
@@ -1628,8 +1631,8 @@ def convert_contacts_kamino_to_newton(
             ``contacts_out``, such as :attr:`~newton.solvers.SolverBase.Observables.contact_f`.
             When ``None``, the call is a no-op.
     """
-    # Skip conversion if there are no contacts to convert, no capacity to store them, or no forces requested.
-    if contacts_in.model_max_contacts_host == 0 or contacts_out.rigid_contact_max == 0 or contact_f is None:
+    # Skip conversion if there is no capacity to store contacts, or no forces requested.
+    if contacts_out.rigid_contact_max == 0 or contact_f is None:
         return
 
     # Ensure that the model, state, contacts_in and
@@ -1647,6 +1650,14 @@ def convert_contacts_kamino_to_newton(
             f"contacts_out.device={contacts_out.device}"
         )
 
+    # Speculative-contact culling (and capacity truncation) can leave active
+    # Newton contacts without a matching Kamino contact, so the kernel below
+    # never writes their wrench. Zero the rigid force region first so those
+    # slots report zero instead of stale prior-frame data.
+    contact_f[: contacts_out.rigid_contact_max].zero_()
+    if contacts_in.model_max_contacts_host == 0:
+        return
+
     # Recovering Newton's original body0/point0/shape0, and whether an A<->B
     # swap occurred at N->K time, requires the ``ContactsKamino.remap`` array.
     if contacts_in.remap is None:
@@ -1658,12 +1669,6 @@ def convert_contacts_kamino_to_newton(
     # NOTE: To reduce overhead, the total thread count is set to the smallest of the
     # number of contacts detected and the maximum capacity of the output contacts.
     max_converted_contacts = min(contacts_in.model_max_contacts_host, contacts_out.rigid_contact_max)
-
-    # Speculative-contact culling (and capacity truncation) can leave active
-    # Newton contacts without a matching Kamino contact, so the kernel below
-    # never writes their wrench. Zero the rigid force region first so those
-    # slots report zero instead of stale prior-frame data.
-    contact_f[: contacts_out.rigid_contact_max].zero_()
 
     # Write the converted wrench of each Kamino contact at its source Newton contact
     wp.launch(

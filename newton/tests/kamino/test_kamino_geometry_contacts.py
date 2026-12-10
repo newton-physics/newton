@@ -1179,7 +1179,11 @@ class TestGeometryContactConversions(NewtonTestCase):
         )
 
         # K->N without wrenches is a no-op and does not raise.
+        shapes = [contacts_no_force.rigid_contact_shape0.numpy(), contacts_no_force.rigid_contact_shape1.numpy()]
         convert_contacts_kamino_to_newton(model, state, kamino, contacts_no_force)
+        self.assertEqual(int(contacts_no_force.rigid_contact_count.numpy()[0]), nc)
+        np.testing.assert_array_equal(contacts_no_force.rigid_contact_shape0.numpy(), shapes[0])
+        np.testing.assert_array_equal(contacts_no_force.rigid_contact_shape1.numpy(), shapes[1])
 
     ###
     # Edge cases

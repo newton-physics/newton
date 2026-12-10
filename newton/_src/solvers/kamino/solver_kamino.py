@@ -81,16 +81,22 @@ def _validate_max_contacts_per_world(setting: int | Sequence[int] | str) -> None
     elif _is_integer(setting):
         if setting < 0:
             raise ValueError(f"max_contacts_per_world must be non-negative, got {setting}.")
+    elif not isinstance(setting, (Sequence, np.ndarray)):
+        raise ValueError(f"max_contacts_per_world must be a sequence with one entry per world, got {type(setting)}.")
     elif not all(_is_integer(c) and c >= 0 for c in setting):
         raise ValueError("max_contacts_per_world must contain non-negative integers only.")
 
 
 def _world_contact_capacity(
-    model: Model | ModelView, setting: int | Sequence[int] | str, rigid_contact_max: int
+    model: Model,
+    collision_pipeline: CollisionPipeline | None,
+    setting: int | Sequence[int] | str,
+    rigid_contact_max: int,
 ) -> list[int]:
     """Resolve :attr:`SolverKamino.Config.max_contacts_per_world` into one capacity per world."""
     world_count = model.world_count
     if isinstance(setting, str):
+        model = _contact_pair_model(model, collision_pipeline)
         # Global pairs count toward every world, as in SolverMuJoCo's constraint sizing
         upper_bound = _estimate_rigid_contact_upper_bound_per_world(model, fold_globals=True)
         if setting == "estimate" and model.shape_contact_pair_count > 0:
@@ -389,6 +395,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         - ``"upper_bound"``: each world's capacity is set based on a conservative estimate,
           mirroring :attr:`~newton.CollisionPipeline.rigid_contact_max`. It uses more memory
           and computation per world, since the constraint matrices grow with the capacity.
+          Like the pipeline's capacity, it assumes that only a limited number of shapes
+          overlap at once, so it may still drop contacts of densely packed shapes; set an
+          explicit capacity, and a large enough pipeline capacity, for those.
         - An integer for every world, or a sequence with one entry per world.
 
         No capacity exceeds the rigid-contact capacity of the collision pipeline.
@@ -1043,7 +1052,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         else:
             rigid_contact_max = _estimate_rigid_contact_max(model)
         world_max_contacts = _world_contact_capacity(
-            _contact_pair_model(model, collision_pipeline), config.max_contacts_per_world, rigid_contact_max
+            model, collision_pipeline, config.max_contacts_per_world, rigid_contact_max
         )
         self._contacts_kamino = None
         if sum(world_max_contacts) > 0:
@@ -1633,8 +1642,10 @@ class SolverKamino(SolverBase, CouplingInterface):
         elif not isinstance(state, State):
             raise TypeError(f"state must be of type State, got {type(state)}")
 
-        # Skip the conversion if contacts have not been allocated
+        # Report zero forces if no world can solve contacts
         if self._contacts_kamino is None:
+            if contact_f is not None:
+                contact_f[: contacts.rigid_contact_max].zero_()
             return
 
         # If all checks pass, proceed to convert contacts from Kamino to Newton format
