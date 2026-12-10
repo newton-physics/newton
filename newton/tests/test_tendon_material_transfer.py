@@ -347,6 +347,30 @@ def test_uniform_material_notification(test, device):
         setattr(model, name, original)
 
 
+def test_large_segment_compliance(test, device):
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    tip = builder.add_body(xform=wp.transform(p=(20.0, 0.0, 0.0)), mass=1.0, inertia=wp.mat33(np.eye(3)))
+    builder.add_tendon(
+        [newton.TendonGuide(body=-1), newton.TendonGuide(body=tip, material_length=4.0)], compliance=1e38
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    for cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        model.tendon_compliance.fill_(1e38)
+        with test.assertRaisesRegex(ValueError, "available material length"):
+            cls(model)
+        model.tendon_compliance.fill_(4e37)
+        solver = cls(model, iterations=2)
+        state = model.state()
+        solver.step(model.state(), state, None, None, 1 / 60)
+        test.assertTrue(np.isfinite(state.body_q.numpy()).all())
+        # A 16 m extension on 4 m of material has strain 4, so T = 4 / (4e37).
+        np.testing.assert_allclose(solver.tendon_segment_material_tension.numpy(), 1e-37, atol=1e-42, rtol=0)
+        model.tendon_compliance.fill_(1e38)
+        with test.assertRaisesRegex(ValueError, "available material length"):
+            solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
+
+
 def test_uniform_zero_compliance(test, device):
     """Implicit and explicit zero compliance give the same inextensible constraint."""
 
@@ -1729,6 +1753,7 @@ for function in (
     test_xpbd_material_numerical_limits,
     test_uniform_tendon_pull_and_slide,
     test_uniform_material_notification,
+    test_large_segment_compliance,
     test_uniform_zero_compliance,
     test_high_friction_matches_sweeps_without_retry,
     test_checked_sweep_fallback,

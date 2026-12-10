@@ -610,12 +610,14 @@ def test_rolling_trial_precedes_friction_projection(test, device):
 def test_damped_net_slip(test, device):
     """Project net slip using total tension, including the damping term."""
     rho = np.array([1.4, 1.0004])
+    undamped, _, _, _ = solve_material_case(device, [9, 1, 9], rho, tendon_material=(0.01, 0.0))
     for speeds in (np.array([-0.5, 0.2, -0.3]), np.array([0.5, -0.2, 0.3])):
         with test.subTest(speeds=speeds):
             tension, rest, initial, _ = solve_material_case(
                 device, [9, 1, 9], rho, length_rates=speeds, tendon_material=(0.01, 1.0)
             )
             np.testing.assert_allclose(tension[[0, 2]], rho * tension[1], atol=2e-5)
+            test.assertGreater(np.max(np.abs(tension - undamped)), 0.01)
             test.assertTrue(np.all(rest[[0, 2]] > initial[[0, 2]]))
             np.testing.assert_allclose(rest.sum(), initial.sum(), atol=3e-7, rtol=0)
 

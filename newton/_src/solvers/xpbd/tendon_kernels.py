@@ -239,11 +239,8 @@ def solve_tendon_stretch(
         denom += wp.dot(rot_ang_r, I_inv_r * rot_ang_r)
 
     lambda_prev = seg_lambda[seg]
-    alpha = compliance * compliance_lambda_scale
     viscosity = _material_damping(elasticity, seg)
-    gamma = compliance * tendon_damping_tangent(
-        err, extension_start[seg], derr, other_rates[seg], dt, damping, rest, viscosity
-    )
+    tangent = tendon_damping_tangent(err, extension_start[seg], derr, other_rates[seg], dt, damping, rest, viscosity)
     viscous = tendon_damping_tension(
         err,
         extension_start[seg],
@@ -252,8 +249,14 @@ def solve_tendon_stretch(
         rest,
         viscosity / dt,
     )
-    d_lambda = -(err + alpha * lambda_prev + compliance * viscous)
-    linear_denom = (dt + gamma) * denom + compliance / dt
+    if compliance > 1.0:
+        # Divide the row by compliance before scaling by inverse dt on very soft tendons.
+        d_lambda = -(err / compliance + compliance_lambda_scale * lambda_prev + viscous)
+        linear_denom = (dt / compliance + tangent) * denom + 1.0 / dt
+    else:
+        alpha = compliance * compliance_lambda_scale
+        d_lambda = -(err + alpha * lambda_prev + compliance * viscous)
+        linear_denom = (dt + compliance * tangent) * denom + compliance / dt
     if linear_denom > 0.0:
         d_lambda = d_lambda / linear_denom
 
