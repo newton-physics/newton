@@ -2862,10 +2862,13 @@ The reduction packs a 22-bit score, the 22-bit fingerprint and a 20-bit contact
 buffer index into one 64-bit value.  A contact buffer of more than 1,048,575
 contacts (``max_triangle_pairs``, for example 1024 worlds at 2000 contacts
 each) widens the index by one bit per doubling and drops as many low bits of
-the score, so scores closer than about ``2**-12`` relative (21 bits) to
-``2**-9`` (24 bits) count as ties and the fingerprint picks the winner.
-Results stay bitwise repeatable; buffers of up to 1,048,575 contacts keep the
-original packing.  The largest deterministic buffer is 16,777,215 contacts.
+the score. The relative quantization step for depth and voxel scores grows
+from about ``2**-12`` with 21-bit indices to ``2**-9`` with 24-bit indices.
+Prioritized spatial scores reserve one more bit for inner/outer priority, so
+their step grows from about ``2**-11`` to ``2**-8`` over the same range.
+The fingerprint breaks ties when scores quantize to the same value.
+Buffers of up to 1,048,575 contacts use the original packing. The largest
+deterministic buffer is 16,777,215 contacts.
 
 The key keeps bit 63 clear, so the two shape indices and the sub-key share 63
 bits.  Models with only primitive and convex shapes use a 3-bit sub-key, which

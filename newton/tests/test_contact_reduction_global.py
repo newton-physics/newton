@@ -756,7 +756,7 @@ def test_export_reduced_contacts_kernel(test, device):
     # One block must reuse its shared duplicate-bit tile for every active entry.
     total_blocks = 1
 
-    def launch_and_verify(deterministic=0):
+    def launch_export(reducer, packing):
         wp.launch_tiled(
             export_kernel,
             dim=total_blocks,
@@ -775,19 +775,22 @@ def test_export_reduced_contacts_kernel(test, device):
                 writer_data,
                 total_blocks,
                 int(not device.is_cpu),
-                deterministic,
+                packing,
             ],
             device=device,
             block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
         )
-        if deterministic:
+        if packing:
+            total_threads = 128
             wp.launch(
                 export_marked_kernel,
-                dim=total_blocks,
-                inputs=[reducer_data, shape_types, shape_data, shape_gap, writer_data, total_blocks],
+                dim=total_threads,
+                inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, total_threads],
                 device=device,
             )
 
+    def launch_and_verify(deterministic=0):
+        launch_export(reducer, deterministic)
         # ID zero is skipped, leaving five distinct pairs plus one representative
         # from the numerically equivalent winner pair and all seven geometrically
         # distinct contacts from one hashtable entry.
@@ -809,6 +812,38 @@ def test_export_reduced_contacts_kernel(test, device):
         contact_count_out.zero_()
         # Small contact IDs unpack the same way from fast and deterministic values.
         launch_and_verify(deterministic=i % 2)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def store_outer_contact_kernel(data: GlobalContactReducerData):
+        position = wp.vec3(0.25, 0.0, 0.5)
+        export_and_reduce_contact_centered_two_spatial_depths(
+            shape_a=2,
+            shape_b=102,
+            position=position,
+            normal=wp.vec3(0.0, 1.0, 0.0),
+            depth=0.01,
+            fingerprint=2,
+            centered_position=position,
+            inner_spatial_depth=0.0,
+            outer_spatial_depth=0.02,
+            position_local=position,
+            aabb_lower_voxel=wp.vec3(-1.0),
+            aabb_upper_voxel=wp.vec3(1.0),
+            voxel_res=wp.vec3i(4),
+            reducer_data=data,
+        )
+
+    # Reserve the low IDs without populating them so a truncated ID cannot
+    # accidentally identify the right contact. Only prioritized slots can win.
+    first_wide_id = 1 << 20
+    wide = GlobalContactReducer(capacity=first_wide_id, device=device, deterministic=True, hashtable_size_factor=0.001)
+    wide.contact_count.fill_(first_wide_id - 1)
+    contact_count_out.zero_()
+    wp.launch(store_outer_contact_kernel, dim=1, inputs=[wide.get_data_struct()], device=device)
+    launch_export(wide, wide.deterministic_packing)
+    test.assertEqual(int(contact_count_out.numpy()[0]), 1)
+    np.testing.assert_array_equal(contact_pair_out.numpy()[0], [2, 102])
+    np.testing.assert_array_equal(contact_position_out.numpy()[0], [0.25, 0.0, 0.5])
 
 
 def test_key_uniqueness(test, device):
@@ -1819,6 +1854,24 @@ def test_det_wide_pack_unpack_roundtrip(test, device):
             np.testing.assert_array_equal(unpacked, ids)
             # Same score and fingerprint: the ID only orders the low bits.
             test.assertTrue(np.all(np.diff(packed.astype(object)) > 0))
+
+            spatial = [wp.empty(n, dtype=wp.uint64, device=device) for _ in range(3)]
+            wp.launch(
+                _det_spatial_kernel,
+                dim=n,
+                inputs=[
+                    wp.array(scores, dtype=float, device=device),
+                    wp.array(fps, dtype=int, device=device),
+                    wp.array(ids, dtype=int, device=device),
+                    contact_id_bits,
+                    *spatial,
+                ],
+                device=device,
+            )
+            inner, outer, spatial_probe = (values.numpy() for values in spatial)
+            np.testing.assert_array_equal(outer & np.uint64(max_id), ids)
+            np.testing.assert_array_equal(inner, outer | np.uint64(1 << 63))
+            np.testing.assert_array_equal(spatial_probe, outer | np.uint64(max_id))
 
             # Score dominates the largest fingerprint and ID; fingerprint dominates the largest ID.
             scores = np.array([0.5, 0.5, 0.75, -0.01, -0.02], dtype=np.float32)
