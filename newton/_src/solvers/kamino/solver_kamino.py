@@ -1644,7 +1644,7 @@ class SolverKamino(SolverBase, CouplingInterface):
 
         # Report zero forces if no world can solve contacts
         if self._contacts_kamino is None:
-            if contact_f is not None:
+            if contact_f is not None and contacts.rigid_contact_max > 0:
                 contact_f[: contacts.rigid_contact_max].zero_()
             return
 

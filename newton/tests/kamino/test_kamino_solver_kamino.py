@@ -1018,7 +1018,9 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
                 self.assertIsNone(solver._contacts_kamino)
                 self.assertEqual(solver._model_kamino.size.sum_of_max_contacts, 0)
                 self.assertEqual(type(solver._solver_kamino._integrator).__name__, integrator_class)
-                solver.step(state_in, state_out, None, None, dt=1.0 / 60.0)
+                kinds = {SolverKamino.ObservableKind.CONTACT_F}
+                observables = solver.observables(kinds=kinds, contacts=solver.contacts)
+                solver.step(state_in, state_out, None, None, dt=1.0 / 60.0, observables=observables)
 
     def test_moreau_detects_without_kamino_capacity(self):
         """Keep the mid-point detection of an owned pipeline when no world has a contact capacity."""
