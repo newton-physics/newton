@@ -191,6 +191,15 @@ def test_rolling_trial_and_slide(test, device):
             test.assertAlmostEqual(float(transfer[1]), float(trial[0] - expected[0]), delta=1.0e-8)
             np.testing.assert_array_equal(transfer[[0, 2]], 0.0)
 
+    # Route activation already apportions the material for this roller.
+    fixture.solver.tendon_guide_active_step.assign([True, False, True])
+    fixture.set_extension([0.01, 0.01])
+    fixture.set_motion(0.008, 0.001)
+    fixture.launch()
+    test.assertTrue(fixture.accepted.numpy()[0])
+    np.testing.assert_allclose(fixture.solver.tendon_segment_stretch.numpy(), 0.01, atol=1.0e-8)
+    test.assertEqual(fixture.transfer.numpy()[1], 0.0)
+
 
 def test_damped_pinhole_and_disabled_connections(test, device):
     """Project total linear-law tension and honor disabled material connections."""
