@@ -18,7 +18,6 @@ import warp as wp
 import newton
 from newton._src.sim import Model, ModelBuilder, State
 from newton._src.sim.contacts import Contacts
-from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.geometry.contacts import (
     ContactMode,
     ContactsKamino,
@@ -1549,7 +1548,6 @@ class TestGeometryContactConversions(NewtonTestCase):
                 cfg=builder.ShapeConfig(mu=0.5, mu_torsional=0.06, mu_rolling=0.08),
             )
             model = builder.finalize(device=self.default_device)
-            ModelKamino.from_newton(model)
             contacts = ContactsKamino(capacity=[8], device=self.default_device, remappable=True)
             state = model.state()
             external_pipeline = newton.CollisionPipeline(model, rigid_contact_max=contacts.model_max_contacts_host)
@@ -1582,7 +1580,6 @@ class TestGeometryContactConversions(NewtonTestCase):
             builder.add_shape_sphere(body, radius=0.5)
             builder.add_shape_sphere(-1, xform=wp.transform(wp.vec3(0.0, 0.0, -0.5), wp.quat_identity()), radius=0.5)
             model = builder.finalize(device=self.default_device)
-            ModelKamino.from_newton(model)
             contacts = ContactsKamino(capacity=[8], device=self.default_device, remappable=True)
             state = model.state()
             external_pipeline = newton.CollisionPipeline(model, rigid_contact_max=contacts.model_max_contacts_host)

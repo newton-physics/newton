@@ -13,7 +13,12 @@ import warp as wp
 
 import newton
 
-from ....solver_kamino import SolverKamino, _validate_max_contacts_per_world, _world_contact_capacity
+from ....solver_kamino import (
+    SolverKamino,
+    _contact_pair_model,
+    _validate_max_contacts_per_world,
+    _world_contact_capacity,
+)
 from ...core.bodies import convert_body_com_to_origin
 from ...core.control import ControlKamino
 from ...core.data import DataKamino
@@ -245,8 +250,9 @@ class Simulator:
         # Allocate collision detection and Kamino contacts with the contact capacity of each world
         dt = self._config.dt if isinstance(self._config.dt, float) else None
         self._detector = _NewtonContactDetector(model=self.model, config=self._config.solver, dt=dt)
+        pipeline = self._detector.pipeline
         world_max_contacts = _world_contact_capacity(
-            model, self._config.max_contacts_per_world, self._detector.pipeline.rigid_contact_max
+            _contact_pair_model(model, pipeline), self._config.max_contacts_per_world, pipeline.rigid_contact_max
         )
         self._contacts = None
         if sum(world_max_contacts) > 0:
@@ -257,7 +263,7 @@ class Simulator:
             model=self.model,
             contacts=self.contacts,
             config=self._config.solver,
-            midpoint_detection=self._contacts is not None,
+            midpoint_detection=True,
         )
 
         # Initialize callbacks

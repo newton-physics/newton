@@ -3033,6 +3033,26 @@ class TestContactCountEstimator(unittest.TestCase):
         # The global minimum of the pipeline estimate is at least the sum of the per-world minima.
         self.assertLessEqual(int(bound.sum()), _estimate_rigid_contact_max(model))
 
+    def test_upper_bound_per_world_folds_globals(self):
+        """Folding the global shapes into each world keeps their locality budget for the world's pairs."""
+        builder = newton.ModelBuilder()
+        for i in range(13):
+            xform = wp.transform(wp.vec3(0.3 * float(i), 0.0, 0.0), wp.quat_identity())
+            builder.add_shape_box(body=-1, xform=xform, hx=0.1, hy=0.1, hz=0.1)
+        builder.begin_world()
+        b = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()))
+        builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+        builder.end_world()
+        model = builder.finalize(device="cpu")
+
+        # The local box's 13 pairs with the global boxes exceed its own locality budget of 20 // 2 neighbors.
+        pair_caps = 13 * _CONVEX_PAIR_MAX_CONTACTS
+        local_budget = _CONVEX_PAIR_MAX_CONTACTS * 20 // 2
+        np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(model), [0, local_budget])
+        np.testing.assert_array_equal(
+            _estimate_rigid_contact_upper_bound_per_world(model, fold_globals=True), [pair_caps]
+        )
+
 
 def _flat_mesh(cells: int = 2) -> newton.Mesh:
     xs, ys = np.meshgrid(np.linspace(-1.0, 1.0, cells + 1), np.linspace(-1.0, 1.0, cells + 1))

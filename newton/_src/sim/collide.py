@@ -1127,7 +1127,9 @@ def _estimate_rigid_contact_max_per_world(model: Model | ModelView, rigid_contac
     return min(rigid_contact_max, int(contacts[0] + np.max(contacts[1:], initial=0)))
 
 
-def _estimate_rigid_contact_upper_bound_per_world(model: Model | ModelView) -> np.ndarray:
+def _estimate_rigid_contact_upper_bound_per_world(
+    model: Model | ModelView, *, fold_globals: bool = False
+) -> np.ndarray:
     """Bound the contacts of the shape pairs of each world, global pairs (slot zero) first.
 
     Applies the per-pair caps and the spatial-locality budget of the automatic
@@ -1137,16 +1139,23 @@ def _estimate_rigid_contact_upper_bound_per_world(model: Model | ModelView) -> n
 
     Args:
         model: The simulation model.
+        fold_globals: Count the global pairs, and the locality budget of the
+            global shapes, toward every world. Each entry then covers the pairs
+            between its world and the global shapes, but the entries no longer
+            sum to at most the automatic capacity.
 
     Returns:
-        Contacts of the global pairs, then of each world, shape ``(world_count + 1,)``.
+        Contacts of the global pairs, then of each world, shape ``(world_count + 1,)``,
+        or of each world with ``fold_globals``, shape ``(world_count,)``.
     """
     world_count = int(getattr(model, "world_count", 0) or 0)
     if getattr(model, "shape_type", None) is None or model.shape_contact_pair_count == 0:
-        return np.zeros(world_count + 1, dtype=np.int64)
+        return np.zeros(world_count if fold_globals else world_count + 1, dtype=np.int64)
     shape_types = model.shape_type.numpy()
     colliding_mask = _shape_collide_mask(model, len(shape_types))
     caps = _rigid_contact_pair_caps(model, shape_types, _variant_options(model), colliding_mask)
+    if fold_globals:
+        return np.minimum(caps.contacts[0] + caps.contacts[1:], caps.locality[0] + caps.locality[1:])
     return np.minimum(caps.contacts, caps.locality)
 
 

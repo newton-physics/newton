@@ -37,8 +37,10 @@ from ...sim.collide import (
     _estimate_rigid_contacts_per_pair_world,
 )
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ...sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology, _shape_contact_pair_override
 from ...utils.deprecation import warn_deprecation
 from ..coupled.interface import CouplingInterface
+from ..coupled.model_view import ModelView
 from ..solver import SolverBase, warn_unsupported_friction_modes
 
 if TYPE_CHECKING:
@@ -62,6 +64,10 @@ logger = logging.getLogger(__name__)
 __all__ = ["SolverKamino"]
 
 
+def _is_integer(value: Any) -> bool:
+    return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+
+
 def _validate_max_contacts_per_world(setting: int | Sequence[int] | str) -> None:
     """Validate a :attr:`SolverKamino.Config.max_contacts_per_world` setting."""
     if isinstance(setting, str):
@@ -70,34 +76,60 @@ def _validate_max_contacts_per_world(setting: int | Sequence[int] | str) -> None
                 f"Invalid max_contacts_per_world: {setting!r}. Must be 'estimate', 'upper_bound', "
                 "a non-negative integer or a sequence of non-negative integers."
             )
-    elif isinstance(setting, (int, np.integer)):
+    elif isinstance(setting, bool):
+        raise ValueError(f"max_contacts_per_world must be an integer, got {setting}.")
+    elif _is_integer(setting):
         if setting < 0:
             raise ValueError(f"max_contacts_per_world must be non-negative, got {setting}.")
-    elif not all(isinstance(c, (int, np.integer)) and c >= 0 for c in setting):
+    elif not all(_is_integer(c) and c >= 0 for c in setting):
         raise ValueError("max_contacts_per_world must contain non-negative integers only.")
 
 
-def _world_contact_capacity(model: Model, setting: int | Sequence[int] | str, rigid_contact_max: int) -> list[int]:
+def _world_contact_capacity(
+    model: Model | ModelView, setting: int | Sequence[int] | str, rigid_contact_max: int
+) -> list[int]:
     """Resolve :attr:`SolverKamino.Config.max_contacts_per_world` into one capacity per world."""
     world_count = model.world_count
     if isinstance(setting, str):
         # Global pairs count toward every world, as in SolverMuJoCo's constraint sizing
-        upper_bound = _estimate_rigid_contact_upper_bound_per_world(model)
-        upper_bound = upper_bound[0] + upper_bound[1:]
+        upper_bound = _estimate_rigid_contact_upper_bound_per_world(model, fold_globals=True)
         if setting == "estimate" and model.shape_contact_pair_count > 0:
             typical = _estimate_rigid_contacts_per_pair_world(model)
             capacity = np.minimum(typical[0] + typical[1:], upper_bound)
         else:
             capacity = upper_bound
-    elif isinstance(setting, (int, np.integer)):
-        capacity = np.full(world_count, int(setting), dtype=np.int64)
+    elif _is_integer(setting):
+        capacity = [setting] * world_count
     else:
-        capacity = np.asarray(setting, dtype=np.int64)
-        if capacity.shape != (world_count,):
+        capacity = list(setting)
+        if len(capacity) != world_count:
             raise ValueError(
-                f"max_contacts_per_world has {capacity.size} entries, but the model has {world_count} worlds."
+                f"max_contacts_per_world has {len(capacity)} entries, but the model has {world_count} worlds."
             )
-    return np.minimum(capacity, rigid_contact_max).astype(int).tolist()
+    # Clamp with Python integers, which do not overflow
+    return [min(int(c), rigid_contact_max) for c in capacity]
+
+
+def _contact_pair_model(model: Model, collision_pipeline: CollisionPipeline | None) -> Model | ModelView:
+    """Return ``model``, or a view of it listing the shape pairs that the collision pipeline can emit.
+
+    An explicit broad phase emits its own pair array, while NXN and SAP enumerate the model's topology even when
+    ``model.shape_contact_pairs`` was assigned. Without an owned pipeline, an assigned empty pair list falls back
+    to the topology, since the external pipeline is unknown.
+    """
+    supplied, pairs = _shape_contact_pair_override(model)
+    if collision_pipeline is not None and collision_pipeline.broad_phase_mode == "explicit":
+        pipeline_pairs = collision_pipeline.shape_pairs_filtered
+        if pipeline_pairs is model.shape_contact_pairs:
+            return model
+    elif supplied and (collision_pipeline is not None or pairs is None or len(pairs) == 0):
+        topology_pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs()
+        pipeline_pairs = wp.array(topology_pairs, dtype=wp.vec2i, device=model.device)
+    else:
+        return model
+    view = ModelView(model, "kamino_contact_pairs")
+    view.shape_contact_pairs = pipeline_pairs
+    return view
 
 
 class _PipelineDetector:
@@ -129,9 +161,10 @@ class _PipelineDetector:
         if self._state.body_qd is not None:
             wp.copy(self._state.body_qd, data.bodies.u_i)
 
-        # Detect with Newton and convert to Kamino contacts
+        # Detect with Newton and convert to Kamino contacts, if any world has capacity
         solver._run_rigid_collision(self._state, self._horizon)
-        solver._convert_newton_contacts(self._state, solver.contacts, contacts, self._horizon)
+        if contacts is not None:
+            solver._convert_newton_contacts(self._state, solver.contacts, contacts, self._horizon)
 
     def rebase_to_input(self):
         """Express the contacts detected at the intermediate poses in the input body frames."""
@@ -1009,7 +1042,9 @@ class SolverKamino(SolverBase, CouplingInterface):
             rigid_contact_max = model.rigid_contact_max
         else:
             rigid_contact_max = _estimate_rigid_contact_max(model)
-        world_max_contacts = _world_contact_capacity(model, config.max_contacts_per_world, rigid_contact_max)
+        world_max_contacts = _world_contact_capacity(
+            _contact_pair_model(model, collision_pipeline), config.max_contacts_per_world, rigid_contact_max
+        )
         self._contacts_kamino = None
         if sum(world_max_contacts) > 0:
             self._contacts_kamino = self._kamino.ContactsKamino(
@@ -1021,7 +1056,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         # Run the owned pipeline at the mid-point when integrating with Moreau-Jean
         midpoint_detection = collision_pipeline is not None and config.integrator == "moreau" and model.body_count > 0
         self._pipeline_detector = None
-        if midpoint_detection and self._contacts_kamino is not None:
+        if midpoint_detection and rigid_contact_max > 0:
             self._pipeline_detector = _PipelineDetector(self)
 
         # Initialize the internal Kamino solver
@@ -1262,8 +1297,6 @@ class SolverKamino(SolverBase, CouplingInterface):
             world_mask=pose_world_mask,
             body_wid=self._model_kamino.bodies.wid,
         )
-        if self._contacts_kamino is not None:
-            self._contacts_kamino.clear_contacts_dropped(local_world_mask)
         try:
             self._solver_kamino.reset(
                 state=state_kamino,
@@ -1271,6 +1304,8 @@ class SolverKamino(SolverBase, CouplingInterface):
                 config=config,
                 success_mask=success_mask,
             )
+            if self._contacts_kamino is not None:
+                self._contacts_kamino.clear_contacts_dropped(local_world_mask)
         finally:
             self._kamino.convert_body_com_to_origin(
                 body_com=self._model_kamino.bodies.i_r_com_i,

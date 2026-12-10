@@ -542,7 +542,10 @@ class TestShapeContactPairs(unittest.TestCase):
                 with mock.patch.object(
                     _ShapeContactPairs, "build_pairs", side_effect=AssertionError("Enumerated pairs")
                 ):
-                    ModelKamino.from_newton(model)
+                    model_kamino = ModelKamino.from_newton(model)
+                    # Kamino moves the global shapes into the only world
+                    self.assertEqual(model_kamino.size.num_worlds, 1)
+                    np.testing.assert_array_equal(model_kamino.geoms.wid.numpy(), np.zeros(4, dtype=np.int32))
                     # Bin by the pair topology, which keeps the global shapes in slot 0
                     np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(model), expected)
                 self.assertIsNone(model._shape_contact_pairs)

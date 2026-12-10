@@ -870,6 +870,7 @@ class ContactsKamino:
         # Skip allocation if there are no contacts to allocate
         if model_max_contacts == 0:
             logger.debug("ContactsKamino: Skipping contact data allocations since total requested capacity was `0`.")
+            self._data = ContactsKaminoData()
             return
 
         # Allocate the contacts data on the specified device
