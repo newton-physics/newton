@@ -7928,7 +7928,11 @@ add_function_test(
 
 
 def test_full_surface_no_grad_uses_forward_only_kernels(test, device):
-    """Verify non-grad full-surface SDF passes dispatch forward-only kernels without tape warnings."""
+    """Verify non-grad full-surface SDF passes dispatch forward-only kernels without tape warnings.
+
+    Kept separate from ``test_edge_face_passes_box`` so forward-only box tests do not compile
+    both forward-only and adjoint module sets.
+    """
     from newton._src.geometry import soft_contacts_sdf as scs  # noqa: PLC0415
 
     # Reuse the box + cloth-grid geometry from test_edge_face_passes_box so both edge and face
@@ -7987,7 +7991,7 @@ def test_full_surface_no_grad_uses_forward_only_kernels(test, device):
     contacts_fwd = pipe_fwd.contacts()
     launched_no_grad = capture_launches(pipe_fwd, state_fwd, contacts_fwd)
 
-    # Assert on the kernels actually launched (behavior check rather than symbol-existence check).
+    # Assert on the kernels actually launched.
     edge_fwd = [(k, rt) for k, rt in launched_no_grad if k.func.__name__ == "soft_edge_contact_kernel"]
     face_fwd = [(k, rt) for k, rt in launched_no_grad if k.func.__name__ == "soft_face_contact_kernel"]
     test.assertEqual(len(edge_fwd), 1)
@@ -8011,10 +8015,17 @@ def test_full_surface_no_grad_uses_forward_only_kernels(test, device):
     contacts_grad = pipe_grad.contacts()
     with wp.Tape() as tape:
         launched_grad = capture_launches(pipe_grad, state_grad, contacts_grad)
-    # Snapshot forward outputs before tape.backward() replays kernels with atomic contact counters.
+    # Snapshot forward outputs before tape.backward() so the forward parity check is unaffected by replay.
     grad_rec = sorted_contacts(contacts_grad)
+    recorded_grad_kernels = [launch[0] for launch in tape.launches if not callable(launch)]
+    test.assertIn(scs.create_soft_edge_contacts, recorded_grad_kernels)
+    test.assertIn(scs.create_soft_face_contacts, recorded_grad_kernels)
+
     seed = wp.ones(contacts_grad.soft_contact_body_pos.shape, dtype=wp.vec3, device=device)
     tape.backward(grads={contacts_grad.soft_contact_body_pos: seed})
+    grad_q = state_grad.particle_q.grad.numpy()
+    test.assertTrue(np.all(np.isfinite(grad_q)))
+    test.assertGreater(float(np.linalg.norm(grad_q)), 0.0)
 
     edge_grad = [(k, rt) for k, rt in launched_grad if k is scs.create_soft_edge_contacts]
     face_grad = [(k, rt) for k, rt in launched_grad if k is scs.create_soft_face_contacts]
@@ -8024,10 +8035,6 @@ def test_full_surface_no_grad_uses_forward_only_kernels(test, device):
     test.assertIsNot(face_grad[0][0].options.get("enable_backward"), False)
     test.assertIs(edge_grad[0][1], True)
     test.assertIs(face_grad[0][1], True)
-
-    grad_q = state_grad.particle_q.grad.numpy()
-    test.assertTrue(np.all(np.isfinite(grad_q)))
-    test.assertGreater(float(np.linalg.norm(grad_q)), 0.0)
 
     # Sort before comparing because GPU atomic emission order is non-deterministic.
     fwd_rec = sorted_contacts(contacts_fwd)
@@ -8040,11 +8047,12 @@ def test_full_surface_no_grad_uses_forward_only_kernels(test, device):
     for arr_fwd, arr_grad in zip(fwd_rec[1:], grad_rec[1:], strict=True):
         np.testing.assert_array_equal(arr_fwd, arr_grad)
 
-    # Non-differentiable collide() inside an active wp.Tape with grad-enabled state must not warn on backward().
+    # Non-differentiable collide() inside an active wp.Tape with grad-enabled state must not record
+    # enable_backward=False kernels or trigger Warp's backward warning.
     state_tape = grad_model.state()
     contacts_tape = pipe_fwd.contacts()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=r".*enable_backward=False.*")
         with wp.Tape() as no_grad_tape:
             pipe_fwd.collide(state_tape, contacts_tape)
         no_grad_tape.backward()
@@ -8054,12 +8062,14 @@ def test_full_surface_no_grad_uses_forward_only_kernels(test, device):
         if not callable(launch) and launch[0].options.get("enable_backward") is False
     ]
     test.assertEqual(recorded_no_bwd, [])
-    backward_warnings = [str(w.message) for w in caught if "enable_backward=False" in str(w.message)]
-    test.assertEqual(backward_warnings, [])
 
 
 def test_full_surface_heightfield_task_kernel_no_grad(test, device):
-    """Verify the heightfield task kernel runs with enable_backward=False and record_tape=False."""
+    """Verify the heightfield task kernel runs with enable_backward=False and record_tape=False.
+
+    Kept separate from ``test_large_heightfield_task_contacts`` so the task-kernel dispatch
+    and tape-isolation checks are self-contained under ``TestFullSurfaceSoftContact``.
+    """
     from newton._src.geometry import soft_contacts_heightfield as sch  # noqa: PLC0415
 
     # Terrain > 256 cells (32x32 = 1024 cells) ensures the persistent task-scan kernel executes.
@@ -8100,15 +8110,22 @@ def test_full_surface_heightfield_task_kernel_no_grad(test, device):
     test.assertIs(task_launches[0][1], False)
     test.assertGreater(int(contacts.soft_contact_count.numpy()[0]), 0)
 
-    # Running the non-grad heightfield path inside a tape with grad-enabled state must emit no backward warning.
+    # Running the non-grad heightfield path inside a tape with grad-enabled state must not record
+    # the forward-only task kernel or emit Warp's enable_backward=False warning.
     grad_model = builder.finalize(device=device, requires_grad=True)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=r".*enable_backward=False.*")
         with wp.Tape() as tape:
             pipeline.collide(grad_model.state(), pipeline.contacts())
         tape.backward()
-    backward_warnings = [str(w.message) for w in caught if "enable_backward=False" in str(w.message)]
-    test.assertEqual(backward_warnings, [])
+    recorded_no_bwd = [
+        launch[0].key
+        for launch in tape.launches
+        if not callable(launch) and launch[0].options.get("enable_backward") is False
+    ]
+    test.assertEqual(recorded_no_bwd, [])
+    recorded_kernels = [launch[0] for launch in tape.launches if not callable(launch)]
+    test.assertNotIn(sch.find_heightfield_task_contacts, recorded_kernels)
 
 
 add_function_test(
