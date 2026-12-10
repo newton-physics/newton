@@ -59,6 +59,9 @@ DEFAULT_LIMIT_V3F = wp.vec3f(FLOAT32_MAX)
 DEFAULT_LIMIT_V4F = wp.vec4f(FLOAT32_MAX)
 DEFAULT_LIMIT_V7F = vec7f(FLOAT32_MAX)
 
+GIMBAL_RANK_LOSS_TOL = wp.constant(wp.float32(1.0e-6))
+"""Determinant below which a three-angle chart has lost float32 rank (gimbal lock)."""
+
 
 ###
 # Functions - Coordinate Correction
@@ -244,7 +247,28 @@ def correct_joint_coords_in_place(
 @wp.func
 def select_gimbal_coords(j_q_j: wp.quatf, reference: wp.vec3f, third_axis_sign: wp.float32) -> wp.vec3f:
     """Select the authored intrinsic-XYZ chart nearest to a reference triple."""
-    principal = wp.quat_to_euler(j_q_j, 2, 1, 0)
+    rotation = wp.quat_to_matrix(j_q_j)
+    sin_middle = rotation[0, 2]
+    cos_middle = wp.length(wp.vec2f(rotation[1, 2], rotation[2, 2]))
+    if cos_middle < GIMBAL_RANK_LOSS_TOL:
+        # Extract the observable combination directly. Rounding the Euler
+        # angle first can hide rank loss on some float32 math implementations.
+        side = wp.sign(sin_middle)
+        outer_sign = side * third_axis_sign
+        reference_sum = reference[0] + outer_sign * reference[2]
+        outer_sum = wp.atan2(rotation[2, 1], rotation[1, 1])
+        delta = 0.5 * (correct_rotational_coord(outer_sum, reference_sum) - reference_sum)
+        return wp.vec3f(
+            reference[0] + delta,
+            correct_rotational_coord(side * wp.pi * 0.5, reference[1]),
+            reference[2] + outer_sign * delta,
+        )
+
+    principal = wp.vec3f(
+        wp.atan2(-rotation[1, 2], rotation[2, 2]),
+        wp.atan2(sin_middle, cos_middle),
+        wp.atan2(-rotation[0, 1], rotation[0, 0]),
+    )
     alternative = wp.vec3f(principal[0] + wp.pi, wp.pi - principal[1], principal[2] + wp.pi)
     principal[2] *= third_axis_sign
     alternative[2] *= third_axis_sign
@@ -277,6 +301,23 @@ def gimbal_transported_axes(coords: wp.vec3f, third_axis_sign: wp.float32) -> wp
 
 
 @wp.func
+def align_locked_gimbal_coords_to_velocity(coords: wp.vec3f, omega: wp.vec3f, third_axis_sign: wp.float32) -> wp.vec3f:
+    """Choose a nearby chart at lock whose rate axes span the preserved angular velocity."""
+    axes = gimbal_transported_axes(coords, third_axis_sign)
+    if wp.abs(wp.determinant(axes)) < GIMBAL_RANK_LOSS_TOL:
+        outer = wp.vec3f(axes[:, 0])
+        middle = wp.vec3f(axes[:, 1])
+        transverse = wp.dot(wp.cross(outer, middle), omega)
+        if wp.abs(transverse) > 1.0e-6 * wp.length(omega):
+            # Either direction along the middle axis can represent the same velocity.
+            shift = wp.atan2(transverse, wp.dot(middle, omega))
+            shift -= wp.pi * wp.round(shift / wp.pi)
+            sign = wp.sign(wp.dot(outer, wp.vec3f(axes[:, 2])))
+            coords += wp.vec3f(shift, 0.0, -sign * shift)
+    return coords
+
+
+@wp.func
 def gimbal_reciprocal_axes(coords: wp.vec3f, third_axis_sign: wp.float32) -> wp.mat33f:
     """Return reciprocal angular axes ``E^-T`` for an authored gimbal chart."""
     a0, a1, a2 = transform_3d_rotational_axes(
@@ -288,7 +329,7 @@ def gimbal_reciprocal_axes(coords: wp.vec3f, third_axis_sign: wp.float32) -> wp.
     )
     c12 = wp.cross(a1, a2)
     det = wp.dot(a0, c12)
-    if wp.abs(det) < 1.0e-7:
+    if wp.abs(det) < GIMBAL_RANK_LOSS_TOL:
         # At float32 rank loss, use the minimum-norm rate split. Regular
         # charts retain their exact inverse, including near the singularity.
         sign = wp.sign(wp.dot(a0, a2))
@@ -363,9 +404,9 @@ def d6_angular_coordinates(
         covectors = wp.matrix_from_cols(twist_gradient, wp.vec3f(swing_gradient[1]), wp.vec3f(swing_gradient[2]))
         return wp.vec3f(angle, residual[1], residual[2]), axes.angular @ covectors
 
-    coords = wp.quat_to_euler(q, 2, 1, 0)
     if count == 2:
         # Keep the locked middle angle on its principal branch.
+        coords = wp.quat_to_euler(q, 2, 1, 0)
         covectors = axes.angular @ gimbal_reciprocal_axes(coords, 1.0)
         angles = wp.vec3f(coords[0], coords[2], coords[1])
         if use_reference:
@@ -374,9 +415,11 @@ def d6_angular_coordinates(
         return angles, wp.matrix_from_cols(
             wp.vec3f(covectors[:, 0]), wp.vec3f(covectors[:, 2]), wp.vec3f(covectors[:, 1])
         )
-    coords[2] *= axes.third_axis_sign
     if use_reference:
         coords = select_gimbal_coords(q, reference, axes.third_axis_sign)
+    else:
+        coords = wp.quat_to_euler(q, 2, 1, 0)
+        coords[2] *= axes.third_axis_sign
     return coords, axes.angular @ gimbal_reciprocal_axes(coords, axes.third_axis_sign)
 
 
@@ -400,12 +443,17 @@ def write_d6_joint_motion(
     reference_q: wp.array[wp.float32],
     joint_q: wp.array[wp.float32],
     joint_qd: wp.array[wp.float32],
+    align_locked_chart: bool = False,
 ) -> tuple[vec6f, vec6f]:
     """Write authored coordinates and rates and return the full six-axis measurement."""
     reference = d6_angular_reference(axes, coords_offset, reference_q)
     angles, angular_covectors = d6_angular_coordinates(
         axes, orientation, reference, correction != JointCorrectionMode.NONE
     )
+    if align_locked_chart and axes.angular_count == 3:
+        omega = wp.transpose(axes.angular) @ wp.spatial_bottom(twist)
+        angles = align_locked_gimbal_coords_to_velocity(angles, omega, axes.third_axis_sign)
+        angular_covectors = axes.angular @ gimbal_reciprocal_axes(angles, axes.third_axis_sign)
     linear_covectors_t = wp.transpose(axes.linear)
     translation = linear_covectors_t @ position
     linear_rates = linear_covectors_t @ wp.spatial_top(twist)
@@ -1578,7 +1626,6 @@ def _extract_actuators_state_from_joints(
     # Inputs:
     world_mask: wp.array[wp.bool],  # None also supported
     model_joint_wid: wp.array[wp.int32],
-    model_joint_act_type: wp.array[wp.int32],
     model_joint_coords_offset: wp.array[wp.int32],
     model_joint_dofs_offset: wp.array[wp.int32],
     model_joint_actuated_coords_offset: wp.array[wp.int32],
@@ -1592,28 +1639,19 @@ def _extract_actuators_state_from_joints(
     # Retrieve the joint index from the thread grid
     jid = wp.tid()
 
-    # Retrieve the world index and actuation type of the joint
+    # Skip joints in masked worlds.
     wid = model_joint_wid[jid]
-    act_type = model_joint_act_type[jid]
-
-    # Early exit the operation if the joint's world is flagged as skipped or if the joint is not actuated
-    if (world_mask and not world_mask[wid]) or act_type == JointActuationType.PASSIVE:
+    if world_mask and not world_mask[wid]:
         return
 
     # Retrieve the joint model data
     jq_start = model_joint_coords_offset[jid]
-    num_coords = model_joint_coords_offset[jid + 1] - jq_start
     jd_start = model_joint_dofs_offset[jid]
-    num_dofs = model_joint_dofs_offset[jid + 1] - jd_start
     aq_start = model_joint_actuated_coords_offset[jid]
     ad_start = model_joint_actuated_dofs_offset[jid]
-
-    # TODO: Change to use array slice assignment when supported in Warp
-    # # Store the actuated joint coordinates and velocities
-    # actuator_q[aq_start : aq_start + num_coords] = joint_q[jq_start : jq_start + num_coords]
-    # actuator_u[ad_start : ad_start + num_dofs] = joint_u[jd_start : jd_start + num_dofs]
-
-    # Store the actuated joint coordinates and velocities
+    # Passive joints have empty blocks in the packed FK layout.
+    num_coords = model_joint_actuated_coords_offset[jid + 1] - aq_start
+    num_dofs = model_joint_actuated_dofs_offset[jid + 1] - ad_start
     for j in range(num_coords):
         actuator_q[aq_start + j] = joint_q[jq_start + j]
     for j in range(num_dofs):
@@ -1625,7 +1663,6 @@ def _extract_joints_state_from_actuators(
     # Inputs:
     world_mask: wp.array[wp.bool],
     model_joint_wid: wp.array[wp.int32],
-    model_joint_act_type: wp.array[wp.int32],
     model_joint_coords_offset: wp.array[wp.int32],
     model_joint_dofs_offset: wp.array[wp.int32],
     model_joint_actuated_coords_offset: wp.array[wp.int32],
@@ -1639,32 +1676,22 @@ def _extract_joints_state_from_actuators(
     # Retrieve the joint index from the thread grid
     jid = wp.tid()
 
-    # Retrieve the world index and actuation type of the joint
     wid = model_joint_wid[jid]
-    act_type = model_joint_act_type[jid]
-
-    # Early exit the operation if the joint's world is flagged as skipped or if the joint is not actuated
-    if not world_mask[wid] or act_type == JointActuationType.PASSIVE:
+    if world_mask and not world_mask[wid]:
         return
 
-    # Retrieve the joint model data
     jq_start = model_joint_coords_offset[jid]
-    num_coords = model_joint_coords_offset[jid + 1] - jq_start
-    jd_start = model_joint_dofs_offset[jid]
-    num_dofs = model_joint_dofs_offset[jid + 1] - jd_start
     aq_start = model_joint_actuated_coords_offset[jid]
-    ad_start = model_joint_actuated_dofs_offset[jid]
-
-    # TODO: Change to use array slice assignment when supported in Warp
-    # # Store the actuated joint coordinates and velocities
-    # joint_q[jq_start : jq_start + num_coords] = actuator_q[aq_start : aq_start + num_coords]
-    # joint_u[jd_start : jd_start + num_dofs] = actuator_u[ad_start : ad_start + num_dofs]
-
-    # Store the actuated joint coordinates and velocities
+    # Passive joints have empty blocks in the packed layout.
+    num_coords = model_joint_actuated_coords_offset[jid + 1] - aq_start
     for j in range(num_coords):
         joint_q[jq_start + j] = actuator_q[aq_start + j]
-    for j in range(num_dofs):
-        joint_u[jd_start + j] = actuator_u[ad_start + j]
+    if joint_u:
+        jd_start = model_joint_dofs_offset[jid]
+        ad_start = model_joint_actuated_dofs_offset[jid]
+        num_dofs = model_joint_actuated_dofs_offset[jid + 1] - ad_start
+        for j in range(num_dofs):
+            joint_u[jd_start + j] = actuator_u[ad_start + j]
 
 
 ###
@@ -1813,6 +1840,9 @@ def extract_actuators_state_from_joints(
     actuator_q: wp.array[wp.float32],
     actuator_u: wp.array[wp.float32],
     world_mask: wp.array[wp.bool] | None = None,
+    *,
+    actuated_coords_offset: wp.array[wp.int32],
+    actuated_dofs_offset: wp.array[wp.int32],
 ):
     """
     Extracts the states of the actuated joints from the full joint state arrays.
@@ -1832,6 +1862,8 @@ def extract_actuators_state_from_joints(
             Shape of ``(sum_of_actuated_joint_dofs,)``.
         world_mask: Per-world boolean mask. If provided, indicates in which worlds to perform the operation.
             Shape of ``(num_worlds,)``.
+        actuated_coords_offset: Packed actuator-coordinate offsets including the terminal offset.
+        actuated_dofs_offset: Packed actuator-DoF offsets including the terminal offset.
     """
     wp.launch(
         _extract_actuators_state_from_joints,
@@ -1839,11 +1871,10 @@ def extract_actuators_state_from_joints(
         inputs=[
             world_mask,
             model.joints.wid,
-            model.joints.act_type,
             model.joints.coords_offset,
             model.joints.dofs_offset,
-            model.joints.actuated_coords_offset,
-            model.joints.actuated_dofs_offset,
+            actuated_coords_offset,
+            actuated_dofs_offset,
             joint_q,
             joint_u,
         ],
@@ -1857,14 +1888,17 @@ def extract_actuators_state_from_joints(
 
 def extract_joints_state_from_actuators(
     model: ModelKamino,
-    world_mask: wp.array[wp.bool],
+    world_mask: wp.array[wp.bool] | None,
     actuator_q: wp.array[wp.float32],
-    actuator_u: wp.array[wp.float32],
+    actuator_u: wp.array[wp.float32] | None,
     joint_q: wp.array[wp.float32],
-    joint_u: wp.array[wp.float32],
+    joint_u: wp.array[wp.float32] | None,
+    *,
+    actuated_coords_offset: wp.array[wp.int32] | None = None,
+    actuated_dofs_offset: wp.array[wp.int32] | None = None,
 ):
     """
-    Extracts the states of the actuated joints from the full joint state arrays.
+    Scatter packed actuator coordinates and optional velocities into joint state arrays.
 
     Only joints that are marked as actuated and belong to worlds
     that are not masked will have their states extracted.
@@ -1873,14 +1907,16 @@ def extract_joints_state_from_actuators(
         model: The model container holding the time-invariant data of the simulation.
         joint_q: The full array of joint coordinates.
             Shape of ``(sum_of_num_joint_coords,)``.
-        joint_u: The full array of joint velocities.
+        joint_u: The full array of joint velocities, or None to skip velocities.
             Shape of ``(sum_of_num_joint_dofs,)``.
         actuator_q: The output array to store the actuated joint coordinates.
             Shape of ``(sum_of_num_actuated_joint_coords,)``.
-        actuator_u: The output array to store the actuated joint velocities.
+        actuator_u: The packed actuator velocities, or None if joint_u is None.
             Shape of ``(sum_of_actuated_joint_dofs,)``.
         world_mask: An array indicating which worlds are active (True) or skipped (False).
             Shape of ``(num_worlds,)``.
+        actuated_coords_offset: Packed coordinate offsets. Defaults to the dynamics layout.
+        actuated_dofs_offset: Packed DoF offsets. Defaults to the dynamics layout.
     """
     wp.launch(
         _extract_joints_state_from_actuators,
@@ -1888,11 +1924,10 @@ def extract_joints_state_from_actuators(
         inputs=[
             world_mask,
             model.joints.wid,
-            model.joints.act_type,
             model.joints.coords_offset,
             model.joints.dofs_offset,
-            model.joints.actuated_coords_offset,
-            model.joints.actuated_dofs_offset,
+            model.joints.actuated_coords_offset if actuated_coords_offset is None else actuated_coords_offset,
+            model.joints.actuated_dofs_offset if actuated_dofs_offset is None else actuated_dofs_offset,
             actuator_q,
             actuator_u,
         ],
