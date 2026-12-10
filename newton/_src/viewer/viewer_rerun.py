@@ -19,7 +19,7 @@ from ..core.types import override
 from ..exceptions import NewtonWarning
 from ..utils.mesh import compute_vertex_normals
 from .utils import prepare_viewer_texture, promote_to_clamped_float_array, to_numpy
-from .viewer import ViewerBase, is_jupyter_notebook
+from .viewer import _DEFAULT_LAYER_ID, ViewerBase, is_jupyter_notebook
 
 try:
     import rerun as rr
@@ -225,6 +225,14 @@ class ViewerRerun(ViewerBase):
             rrb.TimePanel(timeline="time", state="collapsed"),
             collapse_panels=True,
         )
+
+    def _path_owner(self, name: str) -> str:
+        """Return the ID of the named layer whose namespace holds ``name``, else the active layer's ID."""
+        for layer_id, layer in self._layers.items():
+            prefix = layer.name_prefix
+            if layer_id != _DEFAULT_LAYER_ID and (name == prefix or name.startswith(prefix + "/")):
+                return layer_id
+        return self.layer.layer_id
 
     @override
     def clear_model(self):
@@ -525,7 +533,7 @@ class ViewerRerun(ViewerBase):
                 mesh_kwargs["albedo_texture"] = mesh_data["texture_image"]
 
             mesh_3d = self._call_rr_constructor(rr.Mesh3D, **mesh_kwargs)
-            self._entity_paths[name] = self.layer.layer_id
+            self._entity_paths[name] = self._path_owner(name)
             rr.log(name, mesh_3d)
 
             self._instances[name] = {
@@ -701,7 +709,7 @@ class ViewerRerun(ViewerBase):
             rr_kwargs["radii"] = width
 
         # Log to rerun
-        self._entity_paths[name] = self.layer.layer_id
+        self._entity_paths[name] = self._path_owner(name)
         rr.log(name, rr.LineStrips3D(line_strips, **rr_kwargs), static=not self.keep_historical_data)
 
     @override
@@ -718,7 +726,7 @@ class ViewerRerun(ViewerBase):
         if array is None:
             return
         array_np = to_numpy(array)
-        self._entity_paths[name] = self.layer.layer_id
+        self._entity_paths[name] = self._path_owner(name)
         rr.log(name, rr.Scalars(array_np), static=not self.keep_historical_data)
 
     @override
@@ -852,7 +860,7 @@ class ViewerRerun(ViewerBase):
             colors_val = np.full((n_points, 3), 1.0)
 
         # Log as points to rerun
-        self._entity_paths[name] = self.layer.layer_id
+        self._entity_paths[name] = self._path_owner(name)
         rr.log(
             name,
             rr.Points3D(

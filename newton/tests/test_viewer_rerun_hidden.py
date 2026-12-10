@@ -410,7 +410,8 @@ class TestViewerRerunHidden(unittest.TestCase):
         clears at time 2 and drop the entities from the viewer's caches, so
         only the clears that the layer removals log at time 1 hide the entities
         from a query at time 1.5. A layer removed at time 2 stays visible at
-        time 1.5, even after the default layer is cleared at time 1.
+        time 1.5, even after the default layer is cleared at time 1. Points that
+        solverC logs into solverD's namespace belong to solverD.
         """
         import rerun as rr
 
@@ -435,6 +436,9 @@ class TestViewerRerunHidden(unittest.TestCase):
                 viewer.log_points("my_points", points)
                 viewer.activate("solverC")
                 viewer.log_points("my_points", points)
+                viewer.activate("solverD")
+                viewer.activate("solverC")
+                viewer.log_points("/layers/solverD/my_points", points)
 
                 viewer.begin_frame(2.0)
                 viewer.activate("solverA")
@@ -448,6 +452,7 @@ class TestViewerRerunHidden(unittest.TestCase):
                 viewer.begin_frame(1.0)
                 viewer.remove_layer("solverA")
                 viewer.remove_layer("solverB")
+                viewer.remove_layer("solverD")
                 # The default layer must not clear the entities of the removed layer solverC.
                 viewer.clear_model()
 
@@ -458,6 +463,7 @@ class TestViewerRerunHidden(unittest.TestCase):
                     ("/layers/solverA/my_instance", "Mesh3D:vertex_positions"),
                     ("/layers/solverB/my_points", "Points3D:positions"),
                     ("/layers/solverC/my_points", "Points3D:positions"),
+                    ("/layers/solverD/my_points", "Points3D:positions"),
                 )
             }
 
@@ -467,6 +473,7 @@ class TestViewerRerunHidden(unittest.TestCase):
                 "/layers/solverA/my_instance": [True, False],
                 "/layers/solverB/my_points": [True, False],
                 "/layers/solverC/my_points": [True, True],
+                "/layers/solverD/my_points": [True, False],
             },
         )
 
