@@ -316,11 +316,24 @@ class Mesh:
         if idx_max >= vertex_count:
             raise ValueError(f"indices contains index {idx_max} which exceeds vertex count {vertex_count}.")
 
-    def _replace_geometry(self, vertices: Sequence[Vec3] | np.ndarray, indices: Sequence[int] | np.ndarray) -> None:
+    def _replace_geometry(
+        self,
+        vertices: Sequence[Vec3] | np.ndarray,
+        indices: Sequence[int] | np.ndarray,
+        *,
+        recompute_inertia: bool = False,
+    ) -> None:
         """Replace vertices and indices as one validated geometry update."""
         normalized_vertices = np.array(vertices, dtype=np.float32).reshape(-1, 3)
         normalized_indices = self._normalize_indices(indices)
         self._validate_indices(normalized_vertices, normalized_indices)
+        if recompute_inertia:
+            from .inertia import compute_inertia_mesh  # noqa: PLC0415
+
+            self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
+                1.0, normalized_vertices, normalized_indices, is_solid=self.is_solid
+            )
+            self.has_inertia = True
         self._vertices = normalized_vertices
         self._indices = normalized_indices
         self.invalidate_cache()
