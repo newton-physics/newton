@@ -2026,7 +2026,7 @@ class CollisionPipeline:
                 kinematic-kinematic pairs, which contacts cannot move. Set to ``False`` to filter
                 those pairs. Static-static pairs are always filtered. ``None`` (default) generates them.
 
-                .. deprecated:: 1.10
+                .. deprecated:: 1.9
                     Omitting the argument is deprecated for a model that has such pairs when the
                     pipeline is constructed: the default will change to ``False``. Pass ``True``
                     to keep their contacts.
@@ -2699,7 +2699,7 @@ class CollisionPipeline:
                 warn_deprecation(
                     "CollisionPipeline generates contacts for static-kinematic and kinematic-kinematic shape pairs "
                     f"({immovable_pair_count} in this model) because include_static_kinematic_pairs was omitted, "
-                    "which is deprecated in Newton 1.10: the default will change to False. Pass "
+                    "which is deprecated in Newton 1.9: the default will change to False. Pass "
                     "include_static_kinematic_pairs=True to keep these contacts, or False to filter them."
                 )
 
