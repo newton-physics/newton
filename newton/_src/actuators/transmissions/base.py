@@ -62,6 +62,16 @@ class TransmissionBase:
 
     SHARED_PARAMS: ClassVar[set[str]] = set()
 
+    custom_state_inputs: tuple[str, ...] = ()
+    """Names of the ``sim_state`` arrays :meth:`compute` needs to apply the effort, e.g. the body poses.
+
+    :class:`~newton.actuators.Actuator` reads them from ``sim_state`` in
+    every step, whatever its state attributes and feedback space, and
+    passes them to :meth:`compute` as the keyword argument
+    ``custom_state_inputs``, a dict keyed by name. They are indexed like
+    the positions in :meth:`compute_state`.
+    """
+
     @classmethod
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
         """Resolve user-provided arguments with defaults.
@@ -195,11 +205,13 @@ class TransmissionBase:
         ``state_vel_attr`` of :class:`~newton.actuators.Actuator`, so a
         transmission whose ratios depend on the pose can evaluate them where
         the effort acts. The positions are the simulation's, even with a
-        sensor.
+        sensor. State it always needs, whatever those attributes, it declares
+        in :attr:`custom_state_inputs`.
 
         Args:
             positions: Joint positions [m or rad], or ``None`` if the actuator
-                reads none.
+                reads none, e.g. with
+                :attr:`FeedbackSpace.ACTUATOR <newton.actuators.FeedbackSpace.ACTUATOR>`.
             velocities: Joint velocities [m/s or rad/s], or ``None`` if the
                 actuator reads none.
             pos_indices: Index of each joint of each actuator into

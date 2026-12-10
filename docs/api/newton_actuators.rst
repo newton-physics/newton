@@ -44,6 +44,7 @@ construction.
    CommandInterfaceBase
    CommandInterfaceDelay
    ComponentKind
+   FeedbackSpace
    JointSpaceResponse
    MotorDC
    OutputSpace

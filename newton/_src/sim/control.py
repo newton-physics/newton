@@ -114,7 +114,10 @@ class Control:
 
         This includes the per-actuator targets and feedforward
         (``actuator_target_pos``, ``actuator_target_vel`` and
-        ``actuator_feedforward``) of actuators with a transmission.
+        ``actuator_feedforward``) of actuators with a transmission, and the
+        per-actuator positions and velocities (``actuator_pos`` and
+        ``actuator_vel``) of actuators with
+        :attr:`FeedbackSpace.ACTUATOR <newton.actuators.FeedbackSpace.ACTUATOR>`.
 
         ``joint_target_q`` is special: zeroing it corrupts
         FREE/BALL/DISTANCE quaternion slots (``(0,0,0,0)`` is not a valid
@@ -150,7 +153,13 @@ class Control:
             self.joint_target_qd.zero_()
         if self.joint_act is not None:
             self.joint_act.zero_()
-        for name in ("actuator_target_pos", "actuator_target_vel", "actuator_feedforward"):
+        for name in (
+            "actuator_target_pos",
+            "actuator_target_vel",
+            "actuator_feedforward",
+            "actuator_pos",
+            "actuator_vel",
+        ):
             array = getattr(self, name, None)
             if isinstance(array, wp.array):
                 array.zero_()

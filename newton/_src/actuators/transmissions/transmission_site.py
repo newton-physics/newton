@@ -108,8 +108,11 @@ class TransmissionSite(TransmissionBase):
     The transmission reads and writes per-body arrays, indexed by the body
     indices the actuator gets as *indices*:
 
-    - *state_pos_attr*: body poses, ``wp.array[wp.transform]``, the body
-      frame in the world frame. :meth:`compute` needs them.
+    - *body_q_attr*: body poses, ``wp.array[wp.transform]``, the body
+      frame in the world frame, which :meth:`compute` reads from
+      ``sim_state`` as a custom state input in every step.
+    - *state_pos_attr*: the same body poses, which the transmission uses to
+      map the body velocities onto the actuator velocity.
     - *state_vel_attr*: body velocities, ``wp.array[wp.spatial_vector]``,
       ``(linear, angular)`` in the world frame with the linear velocity of
       the center of mass.
@@ -141,6 +144,7 @@ class TransmissionSite(TransmissionBase):
         pose: wp.array[wp.transform],
         gear: wp.array[wp.spatial_vector],
         body_com: wp.array[wp.vec3],
+        body_q_attr: str = "body_q",
     ):
         """Initialize a site transmission.
 
@@ -153,6 +157,7 @@ class TransmissionSite(TransmissionBase):
             body_com: Center of mass of every body in its body frame [m],
                 e.g. :attr:`Model.body_com <newton.Model.body_com>`. The
                 transmission keeps the reference, so it sees later changes.
+            body_q_attr: Attribute on ``sim_state`` holding the body poses.
 
         Raises:
             ValueError: *pose* or *gear* is not a 1-D array of the right dtype.
@@ -166,6 +171,9 @@ class TransmissionSite(TransmissionBase):
         """Force and moment per unit actuator effort in the site frame, shape ``(N,)``."""
         self.body_com = body_com
         """Center of mass of every body in its body frame [m]."""
+        self.body_q_attr = body_q_attr
+        """Attribute on ``sim_state`` holding the body poses."""
+        self.custom_state_inputs = (body_q_attr,)
 
     @classmethod
     def attribute_frequencies(cls) -> TransmissionBase.Frequencies:
@@ -193,12 +201,7 @@ class TransmissionSite(TransmissionBase):
         if site is None:
             raise ValueError(f"add_actuator: {name} requires 'site', a site index or label")
         if isinstance(site, str):
-            world = builder.current_world
-            matches = [
-                i
-                for i, label in enumerate(builder.shape_label)
-                if label == site and builder.shape_world[i] in (-1, world)
-            ]
+            matches = builder._find_label("shape_label", site, builder.shape_world, builder.current_world)
             if len(matches) != 1:
                 problem = "unknown" if not matches else f"ambiguous ({len(matches)} shapes with this)"
                 raise ValueError(f"add_actuator: {name} 'site' references {problem} label '{site}'")
@@ -276,14 +279,16 @@ class TransmissionSite(TransmissionBase):
         output: wp.array[wp.spatial_vector],
         computed_output: wp.array[wp.spatial_vector] | None,
         device: wp.Device | None = None,
+        custom_state_inputs: dict[str, Any] | None = None,
     ) -> None:
-        if positions is None:
-            raise ValueError("TransmissionSite reads the body poses; set state_pos_attr")
+        body_q = (custom_state_inputs or {}).get(self.body_q_attr)
+        if body_q is None:
+            raise ValueError(f"TransmissionSite reads the body poses; pass them in sim_state as {self.body_q_attr!r}")
         wp.launch(
             kernel=_transmission_site_kernel,
             dim=forces.shape[0],
             inputs=[
-                positions,
+                body_q,
                 self.body_com,
                 forces,
                 computed_forces,

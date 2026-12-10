@@ -364,22 +364,31 @@ Actuator state
 
 :attr:`Actuator.indices`, :attr:`Actuator.pos_indices` and
 :attr:`Actuator.effort_indices` always name the joints or bodies the
-transmission connects.  The actuator reads their state from
-``state_pos_attr`` and ``state_vel_attr``, and the transmission maps it onto
-the actuator position and velocity and uses it to map the effort, e.g. the
-body poses for :class:`TransmissionSite`.
+transmission connects.
 
-``actuator_pos_attr`` and ``actuator_vel_attr`` name arrays with one entry
-per actuator, read through ``actuator_indices``, that replace the mapped
-actuator position or velocity, e.g. a rotor speed the body state does not
-contain.  Targets and feedforward are then per actuator, as with any
-transmission other than :class:`TransmissionDirect`.  They do not combine
-with a sensor or with implicit mode.
+``feedback_space`` selects where the position and velocity of the control,
+clamps and motor come from:
 
-Setting ``state_pos_attr`` or ``state_vel_attr`` to ``None`` reads zero
-actuator positions or velocities, e.g. for an actuator driven by feedforward
-alone.  A transmission whose effort map depends on the pose, such as
-:class:`TransmissionSite`, still requires ``state_pos_attr``.
+* :attr:`FeedbackSpace.TRANSMISSION` (default): the actuator reads the joint
+  or body state from ``state_pos_attr`` and ``state_vel_attr`` in
+  ``sim_state``, and the transmission maps it onto the actuator position and
+  velocity.  Setting either attribute to ``None`` reads zero actuator
+  positions or velocities, e.g. for an actuator driven by feedforward alone.
+* :attr:`FeedbackSpace.ACTUATOR`: the actuator reads one position and
+  velocity per actuator from ``sim_control``, through ``actuator_indices``,
+  e.g. a measured rotor speed the body state does not contain.  Like the
+  targets, ``state_pos_attr`` and ``state_vel_attr`` then name
+  ``sim_control`` attributes, and ``joint_q`` and ``joint_qd`` become
+  ``actuator_pos`` and ``actuator_vel``.
+  :meth:`~newton.ModelBuilder.add_actuator` registers them on
+  :class:`~newton.Control`.  Targets and feedforward are then per actuator,
+  as with any transmission other than :class:`TransmissionDirect`.  It does
+  not combine with a sensor or with implicit mode.
+
+State a transmission needs to apply the effort, whatever the feedback space,
+it declares in :attr:`TransmissionBase.custom_state_inputs`, and the actuator
+reads it from ``sim_state`` in every step, e.g. the body poses for
+:class:`TransmissionSite`.
 
 
 .. _stateful-actuators:
@@ -992,8 +1001,10 @@ Transmissions
   site, a frame fixed to a body, scaled by a per-actuator ``gear`` of force
   and moment in the site frame.  It writes per-body wrenches about the
   center of mass, e.g. into :attr:`Control.body_f <newton.Control.body_f>`, so
-  zero ``body_f`` before stepping, as ``joint_f``.  It reads the body poses
-  and velocities through ``state_pos_attr`` and ``state_vel_attr``.  With
+  zero ``body_f`` before stepping, as ``joint_f``.  It always reads the body
+  poses as a custom state input, ``body_q`` by default, and maps the body
+  poses and velocities from ``state_pos_attr`` and ``state_vel_attr`` onto
+  the actuator position and velocity.  With
   :meth:`~newton.ModelBuilder.add_actuator`, pass the site instead of
   *index*, e.g.
   ``add_actuator(ActuatorControlPD, transmission=(TransmissionSite, {"site": "rotor", "gear": [0, 0, 1, 0, 0, 0.01]}))``;

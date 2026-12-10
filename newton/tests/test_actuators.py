@@ -3914,6 +3914,36 @@ class TestTransmissionSite(unittest.TestCase):
             )
         np.testing.assert_allclose(control.body_f.numpy(), expected.numpy(), rtol=1e-5, atol=1e-5)
 
+    def test_builder_feedback_space_actuator_registers_rotor_speed(self):
+        """Group rotors by feedback space and read the rotor speed from ``Control.actuator_vel``.
+
+        The rotor with ``feedback_space="actuator"`` gets its own actuator,
+        reads its speed from the registered ``Control.actuator_vel`` at its
+        actuator index 1, so its PD effort is ``u - kd · ω``.
+        """
+        kd, thrust, speed = 0.5, 2.0, 3.0
+        builder = newton.ModelBuilder()
+        body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        builder.add_site(body, label="rotor")
+        gear = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        for feedback_space in ("transmission", "actuator"):
+            builder.add_actuator(
+                ActuatorControlPD,
+                kp=0.0,
+                kd=kd,
+                transmission=(TransmissionSite, {"site": "rotor", "gear": gear}),
+                feedback_space=feedback_space,
+            )
+        model = builder.finalize()
+        _, rotor = model.actuators
+        self.assertIs(rotor.feedback_space, newton.actuators.FeedbackSpace.ACTUATOR)
+
+        state, control = model.state(), model.control()
+        control.actuator_feedforward.fill_(thrust)
+        control.actuator_vel.assign([0.0, speed])
+        rotor.step(state, control, dt=0.01)
+        np.testing.assert_allclose(control.body_f.numpy()[body], [0.0, 0.0, thrust - kd * speed, 0.0, 0.0, 0.0])
+
     def test_builder_site_follows_collapsed_fixed_joint(self):
         """Move a rotated site actuator to the body a rotated fixed joint welds its body to.
 
@@ -3950,34 +3980,42 @@ class TestTransmissionSite(unittest.TestCase):
         expected = np.concatenate([force, 2.0 * rot @ gear[3:] + np.cross(lever, force)])
         np.testing.assert_allclose(control.body_f.numpy()[base], expected, atol=1e-5)
 
-    def test_actuator_vel_attr_reads_rotor_speed(self):
-        """Read the rotor speeds per actuator instead of mapping the body velocity.
+    def test_feedback_space_actuator_reads_rotor_speed(self):
+        """Read the rotor speeds per actuator from the control instead of mapping the body velocity.
 
-        With ``actuator_vel_attr``, the actuators read ``actuator_vel`` and
-        their targets through ``actuator_indices`` ``[3, 1, 4, 0]`` and never
-        ``body_qd``, so the PD effort is ``u - kd · ω``. The transmission
-        still reads ``body_q``; without it, stepping is an error.
+        With ``FeedbackSpace.ACTUATOR``, the actuators read ``actuator_vel``
+        and their targets through ``actuator_indices`` ``[3, 1, 4, 0]`` and
+        never ``body_qd``, so the PD effort is ``u - kd · ω``. The
+        transmission still reads ``body_q``; without it, stepping is an error.
         """
         kd = 0.1
         body_com = wp.zeros(1, dtype=wp.vec3)
-        kwargs = {"state_vel_attr": None, "actuator_vel_attr": "actuator_vel"}
-        actuator = _quadrotor_actuator(body=0, body_com=body_com, kd=kd, actuator_indices=[3, 1, 4, 0], **kwargs)
-        self.assertEqual(set(actuator.sim_state().__slots__), {"body_q", "actuator_vel"})
-        with self.assertRaisesRegex(NotImplementedError, "actuator_vel_attr"):
+        indices = [3, 1, 4, 0]
+        actuator = _quadrotor_actuator(
+            body=0,
+            body_com=body_com,
+            kd=kd,
+            actuator_indices=indices,
+            feedback_space="actuator",
+            state_pos_attr="joint_q",
+            state_vel_attr="joint_qd",
+        )
+        self.assertEqual((actuator.state_pos_attr, actuator.state_vel_attr), ("actuator_pos", "actuator_vel"))
+        self.assertEqual(set(actuator.sim_state().__slots__), {"body_q"})
+        self.assertTrue({"actuator_pos", "actuator_vel"} <= set(actuator.sim_control().__slots__))
+        with self.assertRaisesRegex(NotImplementedError, "FeedbackSpace.ACTUATOR"):
             actuator.set_effort_mode_implicit(None)
-        with self.assertRaisesRegex(ValueError, "actuator_pos_attr and actuator_vel_attr replace"):
+        with self.assertRaisesRegex(ValueError, "FeedbackSpace.ACTUATOR does not read"):
             _quadrotor_actuator(
-                body=0, body_com=body_com, sensor=_DoubledBodyVelocitySensor(), actuator_vel_attr="actuator_vel"
+                body=0, body_com=body_com, sensor=_DoubledBodyVelocitySensor(), feedback_space="actuator"
             )
 
-        indices = [3, 1, 4, 0]
         speed = np.array([10.0, 20.0, 30.0, 40.0, 50.0])
         thrust = np.array([5.0, 6.0, 7.0, 8.0, 9.0])
-        state = {
-            "body_q": wp.array([wp.transform_identity()], dtype=wp.transform),
-            "actuator_vel": wp.array(speed, dtype=float),
-        }
+        state = {"body_q": wp.array([wp.transform_identity()], dtype=wp.transform)}
         control = {
+            "actuator_pos": wp.zeros(5, dtype=float),
+            "actuator_vel": wp.array(speed, dtype=float),
             "actuator_target_pos": wp.zeros(5, dtype=float),
             "actuator_target_vel": wp.zeros(5, dtype=float),
             "actuator_feedforward": wp.array(thrust, dtype=float),
@@ -3987,11 +4025,8 @@ class TestTransmissionSite(unittest.TestCase):
 
         expected = _quadrotor_wrench(np.eye(3), np.zeros(3), thrust[indices] - kd * speed[indices])
         np.testing.assert_allclose(control["body_f"].numpy()[0], expected, rtol=1e-5, atol=1e-5)
-        actuator = _quadrotor_actuator(
-            body=0, body_com=body_com, actuator_indices=indices, state_pos_attr=None, **kwargs
-        )
         with self.assertRaisesRegex(ValueError, "TransmissionSite reads the body poses"):
-            actuator.step(state, control, dt=0.01)
+            actuator.step({}, control, dt=0.01)
 
     def test_tilted_quadrotor_climbs_and_yaws(self):
         """Fly a tilted quadrotor whose mixer asks for hover thrust and a yaw torque.
@@ -4016,6 +4051,7 @@ class TestTransmissionSite(unittest.TestCase):
         actuator = _quadrotor_actuator(
             body=body,
             body_com=model.body_com,
+            state_pos_attr=None,
             state_vel_attr=None,
         )
         allocation = np.vstack([np.ones(4), _ROTOR_POSITIONS[:, 1], -_ROTOR_POSITIONS[:, 0], _ROTOR_DRAG * _ROTOR_SPIN])

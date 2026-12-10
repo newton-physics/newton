@@ -129,6 +129,7 @@ if TYPE_CHECKING:
     from ..actuators.motor_dc import MotorDC
     from ..actuators.power_supplies.base import PowerSupplyBase
     from ..actuators.sensors.base import ActuatorSensorBase
+    from ..actuators.space import FeedbackSpace
     from ..actuators.transmissions.base import TransmissionBase
     from ..geometry.types import TetMesh
 
@@ -1125,7 +1126,7 @@ class ModelBuilder:
         ``_builder_index_frequencies``: DOF and coordinate indices by default,
         site shape indices for :class:`~newton.actuators.TransmissionSite`.  The entry key is
         ``(control_class, command_interface_key, clamping_key, control_shared_key, motor_key,
-        sensor_key, transmission_key, joint_count)``
+        sensor_key, transmission_key, joint_count, feedback_space)``
         where shared params (e.g. ``model_path``, lookup tables) must
         be identical across all actuators in a group.  Per-actuator params
         such as delay step values may differ within a group.
@@ -1154,6 +1155,7 @@ class ModelBuilder:
         transmission_class: type | None = None  # Transmission class (e.g. TransmissionFixed), or None
         transmission_shared_kwargs: dict = field(default_factory=dict)  # Shared transmission kwargs
         transmission_args: list[dict[str, list]] = field(default_factory=list)  # Per-actuator per-joint params
+        feedback_space: str = "transmission"  # FeedbackSpace of the control's position and velocity
 
         def __init__(
             self,
@@ -1180,6 +1182,7 @@ class ModelBuilder:
             transmission_class: type | None = None,
             transmission_shared_kwargs: dict | None = None,
             transmission_args: list[dict[str, list]] | None = None,
+            feedback_space: str = "transmission",
             _internal: bool = False,
         ):
             """Initialize an actuator entry.
@@ -1227,6 +1230,7 @@ class ModelBuilder:
                 transmission_shared_kwargs if transmission_shared_kwargs is not None else {}
             )
             self.transmission_args = transmission_args if transmission_args is not None else []
+            self.feedback_space = feedback_space
             self.sensor_class = sensor_class
             self.sensor_shared_kwargs = sensor_shared_kwargs if sensor_shared_kwargs is not None else {}
             self.sensor_args = sensor_args if sensor_args is not None else []
@@ -2476,6 +2480,7 @@ class ModelBuilder:
         # shapes (each shape has an entry in these arrays)
         self.shape_label: list[str] = []
         """Shape labels accumulated for :attr:`Model.shape_label`."""
+        self._label_indices: dict[str, tuple[list[str], int, dict[tuple[str, int], list[int]]]] = {}
         self.shape_transform: list[Transform] = []
         """Shape-to-body transforms accumulated for :attr:`Model.shape_transform`."""
         self.shape_body: list[int] = []
@@ -3906,6 +3911,7 @@ class ModelBuilder:
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
         sensor: tuple[type[ActuatorSensorBase], dict[str, Any]] | None = None,
         transmission: tuple[type[TransmissionBase], dict[str, Any]] | None = None,
+        feedback_space: FeedbackSpace | str = "transmission",
         drive_class: type[ActuatorControlBase] | None = None,
         **kwargs: Any,
     ) -> int:
@@ -3969,6 +3975,11 @@ class ModelBuilder:
                 ``actuator_feedforward``, which :meth:`finalize` registers;
                 control gains, targets and clamp limits are then in actuator
                 units.
+            feedback_space: Space of the position and velocity the control
+                reads, see :class:`~newton.actuators.FeedbackSpace`. With
+                ``"actuator"``, :meth:`finalize` registers
+                ``Control.actuator_pos`` and ``actuator_vel``, one entry per
+                actuator, and the targets and feedforward are per actuator.
             drive_class: Deprecated in Newton 1.9; use *control_class* instead.
             **kwargs: Per-actuator control parameters (e.g. ``kp``, ``kd``).
 
@@ -4154,8 +4165,14 @@ class ModelBuilder:
             else ({}, {})
         )
 
-        from ..actuators.space import _validate_spaces  # noqa: PLC0415
+        from ..actuators.space import FeedbackSpace, _validate_spaces  # noqa: PLC0415
 
+        feedback_space = FeedbackSpace(feedback_space)
+        if feedback_space is FeedbackSpace.ACTUATOR and sensor is not None:
+            raise ValueError(
+                f"add_actuator: {sensor[0].__name__} measures the joint or body state, "
+                "which FeedbackSpace.ACTUATOR does not read"
+            )
         _validate_spaces(
             resolved_control.get("output_space", control_class.output_space),
             (cc.input_space for cc in clamping_classes),
@@ -4196,6 +4213,7 @@ class ModelBuilder:
             sensor_key,
             transmission_key,
             len(input_dofs),
+            feedback_space,
         )
 
         entry = self._actuator_entries.setdefault(
@@ -4217,6 +4235,7 @@ class ModelBuilder:
                 transmission_shared_kwargs=transmission_shared,
                 sensor_class=sensor_class,
                 sensor_shared_kwargs=sensor_shared,
+                feedback_space=feedback_space,
                 _internal=True,
             ),
         )
@@ -4342,6 +4361,34 @@ class ModelBuilder:
             return self.body_world[body] if body >= 0 else self.shape_world[index]
         return self.body_world[index]
 
+    def _find_label(self, labels_attr: str, label: str, worlds: list[int], world: int | None) -> list[int]:
+        """Return the indices whose label in ``self.<labels_attr>`` is *label*, of *world* or global.
+
+        Keeps an index of each label list by label and world, extended as
+        labels are appended, so repeated lookups do not scan the whole list.
+        A result other than one match is confirmed by a full scan.
+        """
+        labels = getattr(self, labels_attr)
+        cached = self._label_indices.get(labels_attr)
+        if cached is None or cached[0] is not labels or cached[1] > len(labels):
+            cached = (labels, 0, {})
+        positions = cached[2]
+        for i in range(cached[1], len(labels)):
+            positions.setdefault((labels[i], worlds[i]), []).append(i)
+        self._label_indices[labels_attr] = (labels, len(labels), positions)
+
+        def matches_label(i: int) -> bool:
+            return labels[i] == label and (world is None or worlds[i] in (-1, world))
+
+        if world is None:
+            matches = [i for i, candidate in enumerate(labels) if candidate == label]
+        else:
+            candidates = {i for key in {(label, -1), (label, world)} for i in positions.get(key, ())}
+            matches = sorted(i for i in candidates if matches_label(i))
+        if len(matches) != 1:
+            matches = [i for i in range(len(labels)) if matches_label(i)]
+        return matches
+
     def _resolve_actuator_joint(self, joint: int | str, owner: str, name: str, world: int | None = None) -> int:
         """Resolve a joint index or joint label to a single-DOF joint index.
 
@@ -4349,11 +4396,7 @@ class ModelBuilder:
         (world ``-1``), and a label is looked up among those joints only.
         """
         if isinstance(joint, str):
-            matches = [
-                i
-                for i, label in enumerate(self.joint_label)
-                if label == joint and (world is None or self.joint_world[i] in (-1, world))
-            ]
+            matches = self._find_label("joint_label", joint, self.joint_world, world)
             if len(matches) != 1:
                 problem = "unknown" if not matches else f"ambiguous ({len(matches)} joints with this)"
                 raise ValueError(f"{owner}: '{name}' references {problem} joint label '{joint}'")
@@ -7336,6 +7379,7 @@ class ModelBuilder:
                     transmission_shared_kwargs=sub_entry.transmission_shared_kwargs,
                     sensor_class=sub_entry.sensor_class,
                     sensor_shared_kwargs=sub_entry.sensor_shared_kwargs,
+                    feedback_space=sub_entry.feedback_space,
                     _internal=True,
                 ),
             )
@@ -10155,6 +10199,7 @@ class ModelBuilder:
         original_ = self.joint_world[:] if self.joint_world else []
 
         self.joint_label.clear()
+        self._label_indices.pop("joint_label", None)
         self.joint_type.clear()
         self.joint_parent.clear()
         self.joint_child.clear()
@@ -18254,6 +18299,9 @@ class ModelBuilder:
                     else (None, entry.indices, entry.pos_indices)
                 )
                 transmission_attrs = _actuator_body_attrs(entry.transmission_class)
+                if entry.feedback_space == "actuator":
+                    transmission_attrs.pop("state_pos_attr", None)
+                    transmission_attrs.pop("state_vel_attr", None)
                 indices = self._build_joint_index_array(entry_indices, device)
                 pos_indices_arg = None
                 if entry_pos_indices != entry_indices:
@@ -18348,6 +18396,7 @@ class ModelBuilder:
                     sensor=sensor_obj,
                     transmission=transmission_obj,
                     actuator_indices=self._build_index_array(entry.actuator_indices, device) if has_rows else None,
+                    feedback_space=entry.feedback_space,
                     **transmission_attrs,
                 )
 
