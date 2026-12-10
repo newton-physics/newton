@@ -850,6 +850,13 @@ def convert_newton_contacts_to_mjwarp_kernel(
                     friction[1] = wp.max(MJ_MINMU, friction[1])
 
         # Resolve frictionless rows before selecting the normal-gain factor.
+        # Zero friction coefficients are clamped to MJ_MINMU, which keeps friction rows that
+        # carry no friction; a pyramid built from them would also scale the normal gain by mu^2.
+        if condim > 1 and friction[0] <= MJ_MINMU:
+            if (condim < 4 or friction[2] <= MJ_MINMU) and (
+                condim < 6 or (friction[3] <= MJ_MINMU and friction[4] <= MJ_MINMU)
+            ):
+                condim = 1
         if shape_material_kf and is_elliptic:
             kf1 = shape_material_kf[shape_a]
             kf2 = shape_material_kf[shape_b]

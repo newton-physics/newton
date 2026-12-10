@@ -494,7 +494,8 @@ force-space contract. For pyramidal contacts with ``condim > 1``, the factor
 also includes ``mu**2 * (1 + mu**2) / (impratio * (condim - 1))`` to account
 for the summed pyramid-edge normal response. Here ``mu`` is the final sliding
 friction after contact overrides. Elliptic and frictionless contacts retain
-the inverse-weight factor alone. The same mapping applies to positive
+the inverse-weight factor alone; a contact whose friction coefficients are all
+zero is frictionless (``condim = 1``) on this path. The same mapping applies to positive
 per-contact stiffness and damping overrides, except for the hydroelastic patch
 response below; zero per-contact damping otherwise retains the critical-damping
 fallback.

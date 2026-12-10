@@ -15396,16 +15396,20 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         mode = np.full(model.shape_count, SOLREF_MODE_FORCE_SPACE, dtype=np.int32)
         model.mujoco.solref_mode.assign(mode)
 
-    def _build_box_on_plane(self, *, mass: float, ke: float, kd: float):
+    def _build_box_on_plane(self, *, mass: float, ke: float, kd: float, mu: float | None = None):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         SolverMuJoCo.register_custom_attributes(builder)
         builder.default_shape_cfg.ke = ke
         builder.default_shape_cfg.kd = kd
+        if mu is not None:
+            builder.default_shape_cfg.mu = mu
         builder.add_ground_plane()
         body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()), label="dyn")
         cfg = newton.ModelBuilder.ShapeConfig()
         cfg.ke = ke
         cfg.kd = kd
+        if mu is not None:
+            cfg.mu = mu
         cfg.density = mass / 0.008  # Box half-extents 0.1 → volume 0.008 m³.
         builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
         model = builder.finalize()
@@ -15455,6 +15459,26 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
 
         nacon = int(solver.mjw_data.nacon.numpy()[0])
         self.assertGreater(nacon, 0)
+        expected_ref, expected_damp = self._expected_force_space_solref(solver, 0, ke=ke, kd=kd)
+        actual_solref = solver.mjw_data.contact.solref.numpy()[0]
+        rel_tol = 1.0e-4
+        self.assertAlmostEqual(float(actual_solref[0]), expected_ref, delta=abs(expected_ref) * rel_tol)
+        self.assertAlmostEqual(float(actual_solref[1]), expected_damp, delta=abs(expected_damp) * rel_tol)
+
+    def test_force_space_zero_friction_pyramid_is_frictionless(self):
+        """A pyramidal contact with zero friction keeps only its normal row and the plain force-space gain.
+
+        Clamping zero friction to MuJoCo's minimum would keep a pyramid whose mu^2 factor scales the
+        normal stiffness down by ~1e-10, so the contact would ignore ``ke``.
+        """
+        ke, kd, mass = 1.0e4, 100.0, 5.0
+        model, _ = self._build_box_on_plane(mass=mass, ke=ke, kd=kd, mu=0.0)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, cone="pyramidal", njmax=20, nconmax=20, iterations=10)
+        self._run_to_first_contact(model, solver)
+
+        nacon = int(solver.mjw_data.nacon.numpy()[0])
+        self.assertGreater(nacon, 0)
+        np.testing.assert_array_equal(solver.mjw_data.contact.dim.numpy()[:nacon], 1)
         expected_ref, expected_damp = self._expected_force_space_solref(solver, 0, ke=ke, kd=kd)
         actual_solref = solver.mjw_data.contact.solref.numpy()[0]
         rel_tol = 1.0e-4
