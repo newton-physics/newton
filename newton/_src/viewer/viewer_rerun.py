@@ -209,7 +209,7 @@ class ViewerRerun(ViewerBase):
                 rr.spawn(port=grpc_port)
 
         # Make sure the timeline is set up
-        rr.set_time("time", timestamp=0.0)
+        rr.set_time("time", duration=0.0)
         self._rerun_initialized = True
 
     def _get_blueprint(self):
@@ -575,7 +575,7 @@ class ViewerRerun(ViewerBase):
         """
         self.time = time
         # Set the timeline for this frame
-        rr.set_time("time", timestamp=time)
+        rr.set_time("time", duration=time)
 
     @override
     def end_frame(self):
