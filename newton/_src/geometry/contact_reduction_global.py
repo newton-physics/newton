@@ -72,7 +72,12 @@ from .collision_core import (
     get_triangle_shape_from_mesh,
 )
 from .collision_primitive import collide_sphere_sphere
-from .contact_data import ContactData, compute_contact_approach_speed, contact_passes_speculative_gap_check
+from .contact_data import (
+    CONTACT_SORT_SUB_KEY_BITS,
+    ContactData,
+    compute_contact_approach_speed,
+    contact_passes_speculative_gap_check,
+)
 from .contact_reduction import (
     MAX_CONTACTS_PER_PAIR,
     NUM_NORMAL_BINS,
@@ -373,22 +378,27 @@ def make_contact_key(shape_a: int, shape_b: int, bin_id: int) -> wp.uint64:
 #
 # **Deterministic** — ``(float_flip(score)>>10 << 42) | (fp << 20) | (id & 0xFFFFF)``.
 #   22-bit score, 22-bit fingerprint tiebreaker, 20-bit contact_id.
-#   A reducer whose capacity needs more than 20 contact_id bits takes them
-#   from the low end of the score (see ``deterministic_contact_id_bits``).
+#   A reducer whose capacity needs more than 20 contact_id bits keeps a
+#   23-bit fingerprint and takes the extra bits from the low end of the
+#   score (see ``deterministic_contact_id_bits``).
 # ---------------------------------------------------------------------------
 
-# 22-bit fingerprint is wide enough to distinguish any two contacts that share
-# the same truncated score within a single reduction slot.  The remaining 20
-# bits for contact_id support up to 1,048,575 buffered contacts; larger
-# buffers widen contact_id up to MAX_CONTACT_ID_BITS, one score bit per bit.
+# The 22-bit fingerprint keeps the low 22 of the up to 23 fingerprint bits
+# that contact paths produce.  The remaining 20 bits for contact_id support
+# up to 1,048,575 buffered contacts.  Larger buffers widen contact_id up to
+# MAX_CONTACT_ID_BITS and keep all WIDE_FINGERPRINT_BITS fingerprint bits; the
+# score gives up one bit for the fingerprint and one per contact_id bit.
 FINGERPRINT_BITS = wp.constant(wp.uint64(22))
 CONTACT_ID_BITS = wp.constant(wp.uint64(20))
 FINGERPRINT_MASK = wp.constant(wp.uint64((1 << 22) - 1))
-# Plain Python int (not wp.constant) because it is used inside wp.static()
+# Plain Python ints (not wp.constant) because they are used inside wp.static()
 # which requires a Python-level value for compile-time evaluation.
 SCORE_SHIFT = 10
-# Widest contact_id field: 16,777,215 buffered contacts, leaving an 18-bit
-# score (9 mantissa bits, ~2e-3 relative precision).
+# Fingerprint width with more than 20 contact_id bits: the full width of the
+# contact sort sub-key that contact paths store as the fingerprint.
+WIDE_FINGERPRINT_BITS = CONTACT_SORT_SUB_KEY_BITS
+# Widest contact_id field: 16,777,215 buffered contacts, leaving a 17-bit
+# score (8 mantissa bits, ~4e-3 relative precision).
 MAX_CONTACT_ID_BITS = 24
 MAX_DETERMINISTIC_CONTACTS = (1 << MAX_CONTACT_ID_BITS) - 1
 
@@ -397,7 +407,8 @@ def deterministic_contact_id_bits(capacity: int) -> int:
     """Return the contact_id width of the deterministic packing for a contact buffer.
 
     Buffers of up to 1,048,575 contacts keep the 20-bit layout. A larger buffer
-    takes one more bit per doubling from the score field.
+    takes one more bit per doubling from the score field, and the score gives
+    one more bit to keep a 23-bit fingerprint.
 
     Args:
         capacity: Contact buffer capacity; contact IDs run from 1 to ``capacity``.
@@ -484,6 +495,29 @@ def _det_contact_id_bits(contact_id_bits: int) -> int:
 
 
 @wp.func
+def _det_fingerprint_bits(id_bits: int) -> int:
+    """Return the fingerprint width for a contact_id width of at least 20 bits."""
+    if id_bits > wp.static(int(CONTACT_ID_BITS)):
+        return wp.static(WIDE_FINGERPRINT_BITS)
+    return wp.static(int(FINGERPRINT_BITS))
+
+
+@wp.func
+def _det_score_and_fingerprint(score: float, fingerprint: int, id_bits: int, priority_bits: int) -> wp.uint64:
+    """Pack the score and fingerprint fields above a contact_id field of ``id_bits`` bits.
+
+    The score takes the bits that ``priority_bits``, the fingerprint and the
+    contact_id leave free. Values and pre-prune probes share this function,
+    so they always use the same shifts and masks.
+    """
+    fp_bits = _det_fingerprint_bits(id_bits)
+    score_shift = id_bits + fp_bits + priority_bits - 32
+    score_bits = wp.uint64(float_flip(score) >> wp.uint32(score_shift))
+    fp_mask = (wp.uint64(1) << wp.uint64(fp_bits)) - wp.uint64(1)
+    return (score_bits << wp.uint64(fp_bits + id_bits)) | ((wp.uint64(fingerprint) & fp_mask) << wp.uint64(id_bits))
+
+
+@wp.func
 def _make_contact_value_det(score: float, fingerprint: int, contact_id: int, contact_id_bits: int) -> wp.uint64:
     """Pack score, fingerprint, and contact_id into a uint64 for ``atomic_max``.
 
@@ -514,28 +548,33 @@ def _make_contact_value_det(score: float, fingerprint: int, contact_id: int, con
     derived from geometry (edge index | mode/source tag bits).  When two
     contacts have the same truncated score, the fingerprint breaks the tie
     so that ``atomic_max`` always picks the same winner regardless of
-    thread scheduling.  Effective limits depend on upstream bit consumption:
+    thread scheduling.  Only the low 22 bits are kept.  Contact paths
+    build fingerprints of up to 23 bits (the contact sort sub-key, see
+    :func:`~newton._src.geometry.contact_data.make_contact_sort_key`), so
+    two contacts that differ only in bit 22 tie here:
 
-    - Mesh-triangle contacts: ``(tri_idx << 1) | 1`` — 21 effective bits
-      for ``tri_idx`` (~2M triangles).
-    - SDF contacts: ``(edge_idx << 2) | (mode << 1)`` — 20 effective bits
-      for ``edge_idx`` (~1M edges).
+    - Mesh-triangle contacts: ``(tri_idx << 1) | 1``, shifted left by 3
+      more bits by the convex contact generators — 19 bits for
+      ``tri_idx`` (~524K triangles) in the 23-bit sub-key, 18 bits
+      (~262K triangles) in this field.
+    - SDF contacts: ``(edge_idx << 2) | (mode << 1)`` — 20 bits for
+      ``edge_idx`` (~1M edges) in this field.
 
-    Meshes exceeding these limits will overflow the fingerprint field,
-    causing non-deterministic tiebreaking for those contacts.
+    Contacts whose fingerprints are equal in the kept bits tie on the
+    fingerprint, and the contact_id then picks the winner.
 
     **Contact ID (bits 19-0, 20 bits)** — buffer slot assigned by
     ``atomic_add``.  20 bits supports up to 1,048,575 buffered contacts.
     Non-deterministic, but only matters when both score and fingerprint
-    are identical, which requires two geometrically identical contacts —
-    an impossible case.
+    are identical, which requires two geometrically identical contacts
+    or fingerprints that differ only in dropped bits.
 
     **Wider contact IDs** — a reducer with more than 1,048,575 buffered
     contacts passes ``contact_id_bits`` > 20 (see
-    :func:`deterministic_contact_id_bits`).  Each extra bit moves the
-    fingerprint up by one and drops one more low bit of the score, so the
-    fingerprint keeps its 22 bits and the score keeps ``42 - contact_id_bits``.
-    Scores that become equal are still ordered by fingerprint.
+    :func:`deterministic_contact_id_bits`).  The fingerprint then keeps all
+    23 bits of the sort sub-key, and the score keeps the remaining
+    ``41 - contact_id_bits`` bits: 20 bits at 21-bit IDs down to 17 bits at
+    24-bit IDs.  Scores that become equal are still ordered by fingerprint.
 
     The cascade ``score > fingerprint > contact_id`` means ``atomic_max``
     on this uint64 selects the contact with the best score, breaking ties
@@ -548,13 +587,8 @@ def _make_contact_value_det(score: float, fingerprint: int, contact_id: int, con
         contact_id_bits: Width of the contact_id field; values below 20 select 20.
     """
     id_bits = _det_contact_id_bits(contact_id_bits)
-    id_shift = wp.uint64(id_bits)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(id_bits - wp.static(int(CONTACT_ID_BITS) - SCORE_SHIFT)))
-    return (
-        (score_bits << (FINGERPRINT_BITS + id_shift))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << id_shift)
-        | (wp.uint64(contact_id) & ((wp.uint64(1) << id_shift) - wp.uint64(1)))
-    )
+    id_mask = (wp.uint64(1) << wp.uint64(id_bits)) - wp.uint64(1)
+    return _det_score_and_fingerprint(score, fingerprint, id_bits, 0) | (wp.uint64(contact_id) & id_mask)
 
 
 @wp.func
@@ -571,31 +605,29 @@ def _make_preprune_probe_det(score: float, fingerprint: int, contact_id_bits: in
     (score and fingerprint), never on the non-deterministic contact_id.
     """
     id_bits = _det_contact_id_bits(contact_id_bits)
-    id_shift = wp.uint64(id_bits)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(id_bits - wp.static(int(CONTACT_ID_BITS) - SCORE_SHIFT)))
-    return (
-        (score_bits << (FINGERPRINT_BITS + id_shift))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << id_shift)
-        | ((wp.uint64(1) << id_shift) - wp.uint64(1))
-    )
+    id_mask = (wp.uint64(1) << wp.uint64(id_bits)) - wp.uint64(1)
+    return _det_score_and_fingerprint(score, fingerprint, id_bits, 0) | id_mask
 
 
 @wp.func
 def _make_spatial_contact_value_det(
     score: float, is_inner: bool, fingerprint: int, contact_id: int, contact_id_bits: int
 ) -> wp.uint64:
-    """Pack inner/outer priority, spatial score, fingerprint, and contact id."""
+    """Pack inner/outer priority, spatial score, fingerprint, and contact id.
+
+    Bit 63 holds the priority, so the score has one bit fewer than in
+    :func:`_make_contact_value_det`: 21 bits at 20-bit IDs, then
+    ``40 - contact_id_bits`` bits with the 23-bit fingerprint of wider IDs.
+    """
     priority = wp.uint64(0)
     if is_inner:
         priority = wp.uint64(1)
     id_bits = _det_contact_id_bits(contact_id_bits)
-    id_shift = wp.uint64(id_bits)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(id_bits - wp.static(int(CONTACT_ID_BITS) - SCORE_SHIFT - 1)))
+    id_mask = (wp.uint64(1) << wp.uint64(id_bits)) - wp.uint64(1)
     return (
         (priority << wp.uint64(63))
-        | (score_bits << (FINGERPRINT_BITS + id_shift))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << id_shift)
-        | (wp.uint64(contact_id) & ((wp.uint64(1) << id_shift) - wp.uint64(1)))
+        | _det_score_and_fingerprint(score, fingerprint, id_bits, 1)
+        | (wp.uint64(contact_id) & id_mask)
     )
 
 
@@ -606,14 +638,8 @@ def _make_spatial_preprune_probe_det(score: float, is_inner: bool, fingerprint: 
     if is_inner:
         priority = wp.uint64(1)
     id_bits = _det_contact_id_bits(contact_id_bits)
-    id_shift = wp.uint64(id_bits)
-    score_bits = wp.uint64(float_flip(score) >> wp.uint32(id_bits - wp.static(int(CONTACT_ID_BITS) - SCORE_SHIFT - 1)))
-    return (
-        (priority << wp.uint64(63))
-        | (score_bits << (FINGERPRINT_BITS + id_shift))
-        | ((wp.uint64(fingerprint) & FINGERPRINT_MASK) << id_shift)
-        | ((wp.uint64(1) << id_shift) - wp.uint64(1))
-    )
+    id_mask = (wp.uint64(1) << wp.uint64(id_bits)) - wp.uint64(1)
+    return (priority << wp.uint64(63)) | _det_score_and_fingerprint(score, fingerprint, id_bits, 1) | id_mask
 
 
 @wp.func_native("""

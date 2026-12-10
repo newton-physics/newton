@@ -845,6 +845,66 @@ def test_export_reduced_contacts_kernel(test, device):
     np.testing.assert_array_equal(contact_pair_out.numpy()[0], [2, 102])
     np.testing.assert_array_equal(contact_position_out.numpy()[0], [0.25, 0.0, 0.5])
 
+    # Two separated contacts of one shape pair, as from triangles 0 and 262144
+    # of a mesh. A convex-triangle contact has the fingerprint
+    # ((tri_idx << 1) | 1) << 3, which needs bit 22 to tell these apart. Their
+    # scores differ only in bit 10 of float_flip, so they round to the same
+    # score once the contact ID is wider than 20 bits.
+    fingerprint_a = ((0 << 1) | 1) << 3
+    fingerprint_b = ((262144 << 1) | 1) << 3
+    score_lo = int(_float_flip_np(np.array([-0.01], dtype=np.float32))[0]) & ~0x7FF
+    depth_a, depth_b = -_ifloat_flip_np(np.array([score_lo | 0x400, score_lo], dtype=np.uint32))
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def store_tied_contacts_kernel(
+        data: GlobalContactReducerData, depths: wp.array[float], fingerprints: wp.array[int]
+    ):
+        # One thread inserts both contacts, so the insertion order is fixed.
+        for i in range(2):
+            export_and_reduce_contact_centered(
+                shape_a=3,
+                shape_b=103,
+                position=wp.vec3(0.25 + 0.05 * float(fingerprints[i] >> 22), 0.0, 0.0),
+                normal=wp.vec3(0.0, 1.0, 0.0),
+                depth=depths[i],
+                fingerprint=fingerprints[i],
+                centered_position=wp.vec3(0.0),
+                X_ws_voxel_shape=wp.transform_identity(),
+                aabb_lower_voxel=wp.vec3(-1.0),
+                aabb_upper_voxel=wp.vec3(1.0),
+                voxel_res=wp.vec3i(4),
+                reducer_data=data,
+            )
+
+    def export_tied_winner(capacity, depths, fingerprints):
+        tied = GlobalContactReducer(capacity=capacity, device=device, deterministic=True, hashtable_size_factor=0.001)
+        tied.contact_count.fill_(capacity - 2)
+        contact_count_out.zero_()
+        wp.launch(
+            store_tied_contacts_kernel,
+            dim=1,
+            inputs=[
+                tied.get_data_struct(),
+                wp.array(depths, dtype=float, device=device),
+                wp.array(fingerprints, dtype=int, device=device),
+            ],
+            device=device,
+        )
+        launch_export(tied, tied.deterministic_packing)
+        test.assertEqual(int(contact_count_out.numpy()[0]), 1)
+        np.testing.assert_array_equal(contact_pair_out.numpy()[0], [3, 103])
+        return float(contact_position_out.numpy()[0][0])
+
+    # With 20-bit IDs triangle 0 has the better score. With 21-bit IDs the
+    # scores tie and the larger fingerprint, triangle 262144, must win in
+    # either insertion order.
+    for capacity, winner_x in (((1 << 20) - 1, 0.25), (1 << 20, 0.3)):
+        for order in ((0, 1), (1, 0)):
+            with test.subTest(capacity=capacity, order=order):
+                depths = [(depth_a, depth_b)[i] for i in order]
+                fingerprints = [(fingerprint_a, fingerprint_b)[i] for i in order]
+                test.assertAlmostEqual(export_tied_winner(capacity, depths, fingerprints), winner_x, places=6)
+
 
 def test_key_uniqueness(test, device):
     """Test that different inputs produce different keys."""
@@ -1729,6 +1789,13 @@ def _float_flip_np(scores: np.ndarray) -> np.ndarray:
     return np.where(bits >> 31 != 0, ~bits, bits ^ np.uint32(0x80000000)).astype(np.uint64)
 
 
+def _ifloat_flip_np(flipped: np.ndarray) -> np.ndarray:
+    """NumPy inverse of ``float_flip``."""
+    flipped = np.asarray(flipped, dtype=np.uint32)
+    bits = np.where(flipped >> 31 != 0, flipped ^ np.uint32(0x80000000), ~flipped).astype(np.uint32)
+    return bits.view(np.float32)
+
+
 def _legacy_det_values(scores: np.ndarray, fps: np.ndarray, ids: np.ndarray) -> np.ndarray:
     """NumPy reference of the fixed 22-bit score / 22-bit fingerprint / 20-bit contact_id layout."""
     return (
@@ -1898,6 +1965,28 @@ def test_det_wide_pack_unpack_roundtrip(test, device):
                 device=device,
             )
             test.assertEqual(int(probe.numpy()[0]), int(packed[0]))
+
+
+def test_det_wide_packing_keeps_fingerprint_bit_22(test, device):
+    """Verify that contact_id widths above 20 bits keep all 23 fingerprint bits and a smaller score."""
+    for contact_id_bits in range(21, MAX_CONTACT_ID_BITS + 1):
+        with test.subTest(contact_id_bits=contact_id_bits):
+            max_id = (1 << contact_id_bits) - 1
+            # Fingerprints differ only in bit 22; the lower one has the larger ID.
+            scores = np.array([0.5, 0.5], dtype=np.float32)
+            fps = np.array([8, (1 << 22) | 8], dtype=np.int32)
+            ids = np.array([max_id, 1], dtype=np.int32)
+            packed, unpacked = _det_pack(device, scores, fps, ids, contact_id_bits)
+            np.testing.assert_array_equal(unpacked, ids)
+            test.assertLess(packed[0], packed[1], "Fingerprint bit 22 should beat a larger contact_id")
+
+            score_shift = contact_id_bits + 23 - 32
+            expected = (
+                (_float_flip_np(scores) >> np.uint64(score_shift)) << np.uint64(contact_id_bits + 23)
+                | (fps.astype(np.uint64) << np.uint64(contact_id_bits))
+                | ids.astype(np.uint64)
+            )
+            np.testing.assert_array_equal(packed, expected)
 
 
 def test_det_reduction_above_20_bit_capacity(test, device):
@@ -2199,6 +2288,12 @@ add_function_test(
     TestDeterministicPacking,
     "test_det_wide_pack_unpack_roundtrip",
     test_det_wide_pack_unpack_roundtrip,
+    devices=devices,
+)
+add_function_test(
+    TestDeterministicPacking,
+    "test_det_wide_packing_keeps_fingerprint_bit_22",
+    test_det_wide_packing_keeps_fingerprint_bit_22,
     devices=devices,
 )
 add_function_test(
