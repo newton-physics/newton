@@ -437,6 +437,7 @@ class TendonStateMixin:
         initial.tendon_settle_atol = self.tendon_settle_atol
         initial.tendon_activation_tol = self.tendon_activation_tol
         initial._init_tendon_state(model)
+        self._tendon_max_material = np.maximum(self._tendon_max_material, initial._tendon_max_material)
         for name, array in self._tendon_initial_state.items():
             wp.copy(array, initial._tendon_initial_state[name])
         wp.copy(self.tendon_guide_route_rest_length, initial.tendon_guide_route_rest_length)
@@ -457,8 +458,16 @@ class TendonStateMixin:
             raise ValueError("Tendon damping must be finite and non-negative [N·s]")
         if np.any((c == 0.0) & (d > 0.0)):
             raise ValueError("Positive tendon damping requires positive tendon compliance")
+        if hasattr(self, "_tendon_max_material"):
+            self._validate_tendon_compliance(c, self._tendon_max_material)
         self._tendon_elasticity.compliance = model.tendon_compliance
         self._tendon_elasticity.damping = model.tendon_damping
+
+    @staticmethod
+    def _validate_tendon_compliance(compliance: np.ndarray, material: np.ndarray) -> None:
+        # Slip may concentrate all available material in one segment.
+        if np.any(compliance.astype(np.float64) * material > np.finfo(np.float32).max):
+            raise ValueError("Tendon compliance times available material length exceeds the float32 range")
 
     def _init_tendon_state(self, model: Model) -> None:
         """Allocate mutable tendon state arrays and build segment/guide mappings."""
@@ -1114,6 +1123,8 @@ class TendonStateMixin:
             total_cable[t] = cable_len
             seg += num_guides - 1
 
+        self._tendon_max_material = total_cable
+        self._validate_tendon_compliance(model.tendon_compliance.numpy(), total_cable)
         self.tendon_total_cable = wp.array(total_cable, dtype=float, device=model.device)
 
     def _cache_tendon_initial_state(self, model: Model) -> None:

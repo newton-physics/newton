@@ -37,6 +37,7 @@ Zero requests an inextensible tendon.
 Damping is force per unit strain rate (N·s); a strain rate of 0.5/s adds 1 N
 before the tension and body-motion limits. For an inextensible tendon, damping must be zero.
 Segment compliance [m/N] equals tendon compliance [1/N] times the segment's current material length [m].
+The product of tendon compliance and total available material length must fit in a float32.
 For example, at `compliance=0.01` a segment with 0.5 m of material has compliance 0.005 m/N.
 The wrapped arcs remain inextensible.
 
