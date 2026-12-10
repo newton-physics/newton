@@ -206,6 +206,17 @@ formulation.
   :class:`~newton.solvers.SolverVBD`, :class:`~newton.solvers.SolverKamino`,
   :class:`~newton.solvers.SolverStyle3D`, and
   :class:`~newton.solvers.SolverImplicitMPM`.
+- :ref:`Material pair friction` (experimental): :class:`~newton.solvers.SolverKamino` and
+  :class:`~newton.solvers.SolverXPBD`. :class:`~newton.solvers.SolverMuJoCo`
+  does not consume this table. It uses explicit geometry pairs keyed by shape
+  and world, including ``mujoco:pair_friction``, ``mujoco:pair_solref``, and
+  ``mujoco:pair_condim``. Consuming the shared material table in MuJoCo is
+  follow-up work alongside the friction-randomization use case in
+  `issue #5079 <https://github.com/newton-physics/newton/issues/5079>`_.
+  That integration needs to define precedence with explicit geometry pairs
+  and support both collision pipelines. Solver-specific parameters remain
+  on geometry pairs; custom attributes on material pairs require a separate
+  API design.
 - ``ke`` / ``kd``: :class:`~newton.solvers.SolverFeatherstone`,
   :class:`~newton.solvers.SolverSemiImplicit`,
   :class:`~newton.solvers.SolverMuJoCo`,
@@ -246,10 +257,9 @@ formulation.
   the LOX backend of :class:`~newton.solvers.SolverKamino`, and the free-body
   contacts of :class:`~newton.solvers.SolverSteel` (larger of the two shapes),
   on contacts whose ``friction_mode`` enables them.
-- ``mu_static``: stored as :attr:`~newton.Model.shape_material_mu_static` and
-  carried into :class:`~newton.solvers.SolverKamino`'s material tables, but no
-  built-in solver distinguishes static from dynamic friction in its contact
-  model yet; all of them use ``mu``.
+- ``mu_static``: stored as :attr:`~newton.Model.shape_material_mu_static`. Built-in
+  solvers use ``mu`` for per-shape friction. :class:`~newton.solvers.SolverXPBD`
+  supports a separate static coefficient through :ref:`Material pair friction`.
 - ``kh``: consumed by hydroelastic contact generation for Newton-generated
   contacts used by :class:`~newton.solvers.SolverFeatherstone`,
   :class:`~newton.solvers.SolverSemiImplicit`, and
@@ -443,10 +453,11 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
 
 | :sup:`2` Not enforced for BALL joints in SemiImplicit.
 
-SemiImplicit angular springs use principal coordinates in [-pi, pi). Crossing
-that boundary produces a force jump of ``2*pi*stiffness`` and can destabilize
-motion near it. Use Featherstone or MuJoCo for boundary-crossing or multi-turn
-motion; see :ref:`passive-joint-springs` for details.
+SemiImplicit angular springs use the continuous hinge coordinate carried in
+``State.joint_q`` for REVOLUTE and one-axis D6 joints, so crossing the -pi/pi
+boundary no longer produces a force jump. After a body-only reset, call
+``solver.reset(state, world_mask)`` to re-anchor winding from the body poses.
+See :ref:`passive-joint-springs` for details.
 
 **Actuation and control**
 

@@ -63,7 +63,7 @@ def _warn_legacy_internal_attribute(
 ) -> None:
     """Warn at the caller without advertising internal data as a Config option."""
     warnings.warn(
-        f"SolverStyle3D.{name} is deprecated as of Newton 1.9. {guidance} "
+        f"SolverStyle3D.{name} is deprecated as of Newton 1.10. {guidance} "
         "This read-only compatibility alias will be removed in a future minor release.",
         NewtonDeprecationWarning,
         stacklevel=3,
@@ -300,7 +300,7 @@ class SolverStyle3D(SolverBase):
     def style3d(self) -> Any:
         """Read-only legacy access to Style3D model attributes.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Access material attributes through ``solver.model.style3d`` instead.
         """
         _warn_legacy_internal_attribute("style3d", "Use solver.model.style3d for material attributes instead.")
@@ -310,7 +310,7 @@ class SolverStyle3D(SolverBase):
     def linear_solver(self) -> PcgSolver:
         """Read-only legacy access to the internal PCG solver.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to the internal linear solver is being retired.
         """
         _warn_legacy_internal_attribute("linear_solver")
@@ -320,7 +320,7 @@ class SolverStyle3D(SolverBase):
     def pd_non_diags(self) -> SparseMatrixELL:
         """Read-only legacy access to the particle PD off-diagonal matrix.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("pd_non_diags")
@@ -333,7 +333,7 @@ class SolverStyle3D(SolverBase):
     def pd_diags(self) -> wp.array[float]:
         """Read-only legacy access to the particle PD diagonal.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("pd_diags")
@@ -343,7 +343,7 @@ class SolverStyle3D(SolverBase):
     def dx(self) -> wp.array[wp.vec3]:
         """Read-only legacy access to the particle increments.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("dx")
@@ -353,7 +353,7 @@ class SolverStyle3D(SolverBase):
     def rhs(self) -> wp.array[wp.vec3]:
         """Read-only legacy access to the particle right-hand side.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("rhs")
@@ -363,7 +363,7 @@ class SolverStyle3D(SolverBase):
     def x_prev(self) -> wp.array[wp.vec3]:
         """Read-only legacy access to the previous particle coordinates.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("x_prev")
@@ -373,7 +373,7 @@ class SolverStyle3D(SolverBase):
     def x_inertia(self) -> wp.array[wp.vec3]:
         """Read-only legacy access to the particle inertial target coordinates.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("x_inertia")
@@ -383,7 +383,7 @@ class SolverStyle3D(SolverBase):
     def static_A_diags(self) -> wp.array[float]:
         """Read-only legacy access to the particle base system diagonal.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("static_A_diags")
@@ -393,7 +393,7 @@ class SolverStyle3D(SolverBase):
     def inv_A_diags(self) -> wp.array[wp.mat33]:
         """Read-only legacy access to the particle inverse diagonal blocks.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("inv_A_diags")
@@ -403,7 +403,7 @@ class SolverStyle3D(SolverBase):
     def A_diags(self) -> wp.array[wp.mat33]:
         """Read-only legacy access to the particle system diagonal blocks.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("A_diags")
@@ -413,7 +413,7 @@ class SolverStyle3D(SolverBase):
     def drag_pos(self) -> wp.array[wp.vec3]:
         """Read-only legacy access to the drag target position.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal dragging buffers is being retired.
         """
         _warn_legacy_internal_attribute("drag_pos")
@@ -423,7 +423,7 @@ class SolverStyle3D(SolverBase):
     def drag_index(self) -> wp.array[int]:
         """Read-only legacy access to the dragged triangle index.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal dragging buffers is being retired.
         """
         _warn_legacy_internal_attribute("drag_index")
@@ -433,7 +433,7 @@ class SolverStyle3D(SolverBase):
     def drag_bary_coord(self) -> wp.array[wp.vec3]:
         """Read-only legacy access to the drag barycentric coordinates.
 
-        .. deprecated:: 1.9
+        .. deprecated:: 1.10
             Direct access to internal dragging buffers is being retired.
         """
         _warn_legacy_internal_attribute("drag_bary_coord")
