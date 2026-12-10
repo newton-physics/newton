@@ -351,13 +351,6 @@ def eval_drag_force_kernel(
         wp.atomic_add(forces, face[1], force * coord[1])
         wp.atomic_add(forces, face[2], force * coord[2])
 
-        # add hessian
-        # dir = wp.normalize(dir)
-        # hessian = wp.outer(dir, dir) * spring_stiff
-        # hessian_diags[face[0]] += hessian * coord[0]
-        # hessian_diags[face[1]] += hessian * coord[1]
-        # hessian_diags[face[2]] += hessian * coord[2]
-
 
 @wp.kernel
 def accumulate_dragging_pd_diag_kernel(

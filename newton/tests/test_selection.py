@@ -13,7 +13,7 @@ import warp as wp
 import newton
 import newton.examples
 from newton._src.utils.selection import FrequencyLayout
-from newton.actuators import Actuator, DrivePD
+from newton.actuators import Actuator, ActuatorControlPD
 from newton.selection import ArticulationView
 from newton.tests.unittest_utils import (
     add_function_test,
@@ -2394,7 +2394,7 @@ def _reversed_row_actuator(model, device):
     kp = np.arange(dof_count, dtype=np.float32) * 10.0 + 1.0
     actuator = Actuator(
         indices=wp.array(np.arange(dof_count)[::-1].copy(), dtype=wp.uint32, device=device),
-        drive=DrivePD(kp=wp.array(kp, device=device), kd=wp.zeros(dof_count, device=device)),
+        control=ActuatorControlPD(kp=wp.array(kp, device=device), kd=wp.zeros(dof_count, device=device)),
     )
     row_of_dof = np.empty(dof_count, dtype=np.int64)
     row_of_dof[np.arange(dof_count)[::-1]] = np.arange(dof_count)
@@ -2410,13 +2410,13 @@ def _check_actuator_rows(test, device, layouts):
             test.assertEqual(selected_dofs.shape, (3, 7))
 
             actuator, kp, row_of_dof = _reversed_row_actuator(model, device)
-            actual = view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy()
+            actual = view.get_actuator_parameter(actuator, actuator.control, "kp").numpy()
             assert_np_equal(actual, kp[row_of_dof[selected_dofs]])
 
             replacement = -(np.arange(actual.size, dtype=np.float32).reshape(actual.shape) + 1.0)
             view.set_actuator_parameter(
                 actuator,
-                actuator.drive,
+                actuator.control,
                 "kp",
                 replacement,
                 mask=wp.array([True, False, True], dtype=bool, device=device),
@@ -2424,7 +2424,7 @@ def _check_actuator_rows(test, device, layouts):
             expected = kp.copy()
             expected[row_of_dof[selected_dofs[0]]] = replacement[0]
             expected[row_of_dof[selected_dofs[2]]] = replacement[2]
-            assert_np_equal(actuator.drive.kp.numpy(), expected)
+            assert_np_equal(actuator.control.kp.numpy(), expected)
 
 
 def test_sparse_world_actuator_parameters_use_selected_rows(test, device):
@@ -2457,19 +2457,19 @@ def test_sparse_world_partial_actuator_parameters(test, device):
             kp = np.arange(len(actuated), dtype=np.float32) + 100.0
             actuator = Actuator(
                 indices=wp.array(actuated, dtype=wp.uint32, device=device),
-                drive=DrivePD(kp=wp.array(kp, device=device), kd=wp.zeros(len(actuated), device=device)),
+                control=ActuatorControlPD(kp=wp.array(kp, device=device), kd=wp.zeros(len(actuated), device=device)),
             )
             row_of_dof = {dof: row for row, dof in enumerate(actuated)}
             expected = np.array(
                 [[kp[row_of_dof[d]] if d in row_of_dof else 0.0 for d in world] for world in selected_dofs],
                 dtype=np.float32,
             )
-            assert_np_equal(view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy(), expected)
+            assert_np_equal(view.get_actuator_parameter(actuator, actuator.control, "kp").numpy(), expected)
 
-            view.set_actuator_parameter(actuator, actuator.drive, "kp", np.full(expected.shape, -1.0, np.float32))
+            view.set_actuator_parameter(actuator, actuator.control, "kp", np.full(expected.shape, -1.0, np.float32))
             written = {row_of_dof[d] for world in selected_dofs for d in world if d in row_of_dof}
             expected_kp = np.array([-1.0 if row in written else kp[row] for row in range(len(kp))], dtype=np.float32)
-            assert_np_equal(actuator.drive.kp.numpy(), expected_kp)
+            assert_np_equal(actuator.control.kp.numpy(), expected_kp)
 
 
 def test_actuator_mapping_built_once_and_cached(test, device):
@@ -2486,12 +2486,12 @@ def test_actuator_mapping_built_once_and_cached(test, device):
                 autospec=True,
                 side_effect=ArticulationView._create_actuator_dof_mapping,
             ) as create:
-                cold = view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy()
+                cold = view.get_actuator_parameter(actuator, actuator.control, "kp").numpy()
                 test.assertEqual(create.call_count, 1)
                 mapping = view._actuator_dof_mapping_cache[actuator]
-                warm = view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy()
-                view.set_actuator_parameter(actuator, actuator.drive, "kp", cold)
-                view.get_actuator_parameter(actuator, actuator.drive, "kd")
+                warm = view.get_actuator_parameter(actuator, actuator.control, "kp").numpy()
+                view.set_actuator_parameter(actuator, actuator.control, "kp", cold)
+                view.get_actuator_parameter(actuator, actuator.control, "kd")
                 test.assertEqual(create.call_count, 1)
                 test.assertIs(view._actuator_dof_mapping_cache[actuator], mapping)
             assert_np_equal(cold, kp[row_of_dof[selected_dofs]])
@@ -2504,7 +2504,7 @@ def _world_major_actuator(model, device):
     kp = np.arange(dof_count, dtype=np.float32) * 10.0 + 1.0
     actuator = Actuator(
         indices=wp.array(np.arange(dof_count), dtype=wp.uint32, device=device),
-        drive=DrivePD(kp=wp.array(kp, device=device), kd=wp.zeros(dof_count, device=device)),
+        control=ActuatorControlPD(kp=wp.array(kp, device=device), kd=wp.zeros(dof_count, device=device)),
     )
     return actuator, kp, np.arange(dof_count, dtype=np.int64)
 
@@ -2546,7 +2546,7 @@ def test_actuator_parameters_capture_cold(test, device):
             model = _make_sparse_robot_model(layout, device)
             warm_view = ArticulationView(model, "robot_a", homogeneous=layout == "dense", verbose=False)
             warm_actuator = make_actuator(model, device)[0]
-            warm_view.set_actuator_parameter(warm_actuator, warm_actuator.drive, "kp", np.zeros((3, 7), np.float32))
+            warm_view.set_actuator_parameter(warm_actuator, warm_actuator.control, "kp", np.zeros((3, 7), np.float32))
 
             view = ArticulationView(model, "robot_a", homogeneous=layout == "dense", verbose=False)
             actuator, kp, row_of_dof = make_actuator(model, device)
@@ -2558,20 +2558,20 @@ def test_actuator_parameters_capture_cold(test, device):
             mask = wp.array([False, True, False], dtype=bool, device=device)
             for cold in (True, False):
                 if not cold:
-                    view.get_actuator_parameter(actuator, actuator.drive, "kd")
+                    view.get_actuator_parameter(actuator, actuator.control, "kd")
                 with _no_host_transfers():
                     with wp.ScopedCapture(device) as capture:
-                        view.set_actuator_parameter(actuator, actuator.drive, "kp", values, mask=mask)
-                        wp.copy(gathered, view.get_actuator_parameter(actuator, actuator.drive, "kp"))
+                        view.set_actuator_parameter(actuator, actuator.control, "kp", values, mask=mask)
+                        wp.copy(gathered, view.get_actuator_parameter(actuator, actuator.control, "kp"))
                 test.assertEqual(len(view._actuator_dof_mapping_cache), 0 if cold else 1)
                 for replay in range(2):
-                    actuator.drive.kp.assign(kp)
+                    actuator.control.kp.assign(kp)
                     new_values = -(np.arange(21, dtype=np.float32).reshape(3, 7) + 1.0 + 100.0 * replay)
                     values.assign(new_values)
                     wp.capture_launch(capture.graph)
                     expected_kp = kp.copy()
                     expected_kp[row_of_dof[selected_dofs[1]]] = new_values[1]
-                    assert_np_equal(actuator.drive.kp.numpy(), expected_kp)
+                    assert_np_equal(actuator.control.kp.numpy(), expected_kp)
                     assert_np_equal(gathered.numpy(), expected_kp[row_of_dof[selected_dofs]])
 
 
@@ -2594,7 +2594,7 @@ def _check_actuator_access_after_capture(test, device, layout, scenario):
     model = _make_sparse_robot_model(layout, device)
     warm_view = ArticulationView(model, "robot_a", homogeneous=layout == "dense", verbose=False)
     warm_actuator = _reversed_row_actuator(model, device)[0]
-    warm_view.get_actuator_parameter(warm_actuator, warm_actuator.drive, "kp")  # compile the kernels
+    warm_view.get_actuator_parameter(warm_actuator, warm_actuator.control, "kp")  # compile the kernels
 
     view = ArticulationView(model, "robot_a", homogeneous=layout == "dense", verbose=False)
     actuator, kp, row_of_dof = _reversed_row_actuator(model, device)
@@ -2608,8 +2608,8 @@ def _check_actuator_access_after_capture(test, device, layout, scenario):
         values = wp.zeros((3, 7), dtype=float, device=device)
         gathered = wp.zeros((3, 7), dtype=float, device=device)
         with wp.ScopedCapture(device) as capture:
-            view.set_actuator_parameter(actuator, actuator.drive, "kp", values, mask=graph_mask)
-            wp.copy(gathered, view.get_actuator_parameter(actuator, actuator.drive, "kp"))
+            view.set_actuator_parameter(actuator, actuator.control, "kp", values, mask=graph_mask)
+            wp.copy(gathered, view.get_actuator_parameter(actuator, actuator.control, "kp"))
         return capture.graph, values, gathered
 
     def replay(graph, values, gathered, offset):
@@ -2617,23 +2617,23 @@ def _check_actuator_access_after_capture(test, device, layout, scenario):
         values.assign(new_values)
         wp.capture_launch(graph)
         expected_kp[rows[1]] = new_values[1]
-        assert_np_equal(actuator.drive.kp.numpy(), expected_kp)
+        assert_np_equal(actuator.control.kp.numpy(), expected_kp)
         assert_np_equal(gathered.numpy(), expected_kp[rows])
 
     def eager_access(offset):
-        assert_np_equal(view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy(), expected_kp[rows])
+        assert_np_equal(view.get_actuator_parameter(actuator, actuator.control, "kp").numpy(), expected_kp[rows])
         new_values = -(np.arange(21, dtype=np.float32).reshape(3, 7) + offset)
-        view.set_actuator_parameter(actuator, actuator.drive, "kp", new_values, mask=eager_mask)
+        view.set_actuator_parameter(actuator, actuator.control, "kp", new_values, mask=eager_mask)
         expected_kp[rows[0]] = new_values[0]
         expected_kp[rows[2]] = new_values[2]
-        assert_np_equal(actuator.drive.kp.numpy(), expected_kp)
+        assert_np_equal(actuator.control.kp.numpy(), expected_kp)
 
     graphs = []
     if scenario == "aborted":
         with test.assertRaisesRegex(RuntimeError, "abort capture"):
             with wp.ScopedCapture(device):
-                view.set_actuator_parameter(actuator, actuator.drive, "kp", np.zeros((3, 7), np.float32))
-                view.get_actuator_parameter(actuator, actuator.drive, "kp")
+                view.set_actuator_parameter(actuator, actuator.control, "kp", np.zeros((3, 7), np.float32))
+                view.get_actuator_parameter(actuator, actuator.control, "kp")
                 raise RuntimeError("abort capture")
     else:
         graphs.append(capture_access())
@@ -2655,7 +2655,7 @@ def _check_actuator_access_after_capture(test, device, layout, scenario):
 
     # a replaced parameter array is read and written through the cached mapping, eagerly and in a new graph
     expected_kp[:] = kp * 2.0
-    actuator.drive.kp = wp.array(expected_kp, dtype=float, device=device)
+    actuator.control.kp = wp.array(expected_kp, dtype=float, device=device)
     eager_access(offset=500.0)
     replay(*capture_access(), offset=600.0)
     test.assertIs(cache[actuator], mapping)
@@ -2666,18 +2666,18 @@ def test_actuator_capture_without_mempool_raises(test, device):
     model = _make_sparse_robot_model("dense", device)
     view = ArticulationView(model, "robot_a", verbose=False)
     actuator, kp, _row_of_dof = _world_major_actuator(model, device)
-    view.get_actuator_parameter(actuator, actuator.drive, "kd")  # compile the kernels
+    view.get_actuator_parameter(actuator, actuator.control, "kd")  # compile the kernels
     view._actuator_dof_mapping_cache.clear()
     was_enabled = wp.is_mempool_enabled(device)
     wp.set_mempool_enabled(device, False)
     try:
         with test.assertRaisesRegex(RuntimeError, "memory pool"):
             with wp.ScopedCapture(device):
-                view.get_actuator_parameter(actuator, actuator.drive, "kp")
+                view.get_actuator_parameter(actuator, actuator.control, "kp")
     finally:
         wp.set_mempool_enabled(device, was_enabled)
     test.assertEqual(len(view._actuator_dof_mapping_cache), 0)
-    assert_np_equal(view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy(), kp.reshape(3, 7))
+    assert_np_equal(view.get_actuator_parameter(actuator, actuator.control, "kp").numpy(), kp.reshape(3, 7))
 
 
 class _BorrowedActuatorView:
@@ -2723,7 +2723,7 @@ def test_borrowed_view_with_device_alias(test, device):
     kp = np.arange(1.0, 7.0, dtype=np.float32)
     actuator = Actuator(
         indices=wp.array(np.arange(6), dtype=wp.uint32, device=alias),
-        drive=DrivePD(kp=wp.array(kp, device=alias), kd=wp.zeros(6, device=alias)),
+        control=ActuatorControlPD(kp=wp.array(kp, device=alias), kd=wp.zeros(6, device=alias)),
     )
 
     if wp.get_device(alias).is_cuda:
@@ -2731,25 +2731,25 @@ def test_borrowed_view_with_device_alias(test, device):
             test.skipTest("CUDA graph capture of allocations requires the mempool")
         # compile the kernels on another view, then capture the target view's first access
         _BorrowedActuatorView(world_count=2, dof_count=3, device=alias).get_actuator_parameter(
-            actuator, actuator.drive, "kd"
+            actuator, actuator.control, "kd"
         )
         cold = wp.zeros((2, 3), dtype=float, device=alias)
         with _no_host_transfers():
             with wp.ScopedCapture(alias) as capture:
-                wp.copy(cold, view.get_actuator_parameter(actuator, actuator.drive, "kp"))
+                wp.copy(cold, view.get_actuator_parameter(actuator, actuator.control, "kp"))
         wp.capture_launch(capture.graph)
         assert_np_equal(cold.numpy(), kp.reshape(2, 3))
 
-    assert_np_equal(view.get_actuator_parameter(actuator, actuator.drive, "kp").numpy(), kp.reshape(2, 3))
+    assert_np_equal(view.get_actuator_parameter(actuator, actuator.control, "kp").numpy(), kp.reshape(2, 3))
     view.set_actuator_parameter(
         actuator,
-        actuator.drive,
+        actuator.control,
         "kp",
         np.array([[-1.0, -2.0, -3.0], [-4.0, -5.0, -6.0]], np.float32),
         mask=wp.array([False, True], dtype=bool, device=alias),
     )
     expected = np.array([1.0, 2.0, 3.0, -4.0, -5.0, -6.0], np.float32)
-    assert_np_equal(actuator.drive.kp.numpy(), expected)
+    assert_np_equal(actuator.control.kp.numpy(), expected)
 
     if not wp.get_device(alias).is_cuda:
         return
@@ -2759,12 +2759,12 @@ def test_borrowed_view_with_device_alias(test, device):
     mask = wp.array([True, False], dtype=bool, device=alias)
     with _no_host_transfers():
         with wp.ScopedCapture(alias) as capture:
-            view.set_actuator_parameter(actuator, actuator.drive, "kp", values, mask=mask)
-            wp.copy(gathered, view.get_actuator_parameter(actuator, actuator.drive, "kp"))
+            view.set_actuator_parameter(actuator, actuator.control, "kp", values, mask=mask)
+            wp.copy(gathered, view.get_actuator_parameter(actuator, actuator.control, "kp"))
     values.assign(np.array([[10.0, 20.0, 30.0], [0.0, 0.0, 0.0]], np.float32))
     wp.capture_launch(capture.graph)
     expected[:3] = (10.0, 20.0, 30.0)
-    assert_np_equal(actuator.drive.kp.numpy(), expected)
+    assert_np_equal(actuator.control.kp.numpy(), expected)
     assert_np_equal(gathered.numpy(), expected.reshape(2, 3))
 
 
@@ -2774,10 +2774,10 @@ def test_borrowed_view_without_dof_layout(test, device):
     view.frequency_layouts.clear()
     actuator = Actuator(
         indices=wp.array(np.arange(6), dtype=wp.uint32, device=device),
-        drive=DrivePD(kp=wp.ones(6, device=device), kd=wp.zeros(6, device=device)),
+        control=ActuatorControlPD(kp=wp.ones(6, device=device), kd=wp.zeros(6, device=device)),
     )
     with test.assertRaisesRegex(AttributeError, "unavailable: the view has no DOF layout"):
-        view.get_actuator_parameter(actuator, actuator.drive, "kp")
+        view.get_actuator_parameter(actuator, actuator.control, "kp")
 
 
 class TestSelectionActuatorMapping(unittest.TestCase):
