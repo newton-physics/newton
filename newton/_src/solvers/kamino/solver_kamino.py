@@ -551,10 +551,10 @@ class SolverKamino(SolverBase, CouplingInterface):
             if self.integrator not in supported_integrators:
                 raise ValueError(f"Invalid integrator: {self.integrator}. Must be one of {supported_integrators}.")
 
-            # Ensure the angular velocity damping factor is non-negative
-            if self.angular_velocity_damping < 0.0 or self.angular_velocity_damping > 1.0:
+            # Ensure the angular velocity damping factor is finite and within [0.0, 1.0]
+            if not 0.0 <= self.angular_velocity_damping <= 1.0:
                 raise ValueError(
-                    f"Invalid angular velocity damping factor: {self.angular_velocity_damping}. "
+                    f"Invalid angular velocity damping rate: {self.angular_velocity_damping}. "
                     "Must be in the range [0.0, 1.0]."
                 )
 

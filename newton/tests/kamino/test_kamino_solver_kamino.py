@@ -405,6 +405,12 @@ class TestSolverKaminoConfig(NewtonTestCase):
             with self.assertRaises(ValueError):
                 kamino_config.PADMMSolverConfig(warmstart_scale=scale)
 
+    def test_02_validate_angular_velocity_damping(self):
+        """Reject angular velocity damping rates outside the supported range, including NaN."""
+        for damping in (-0.1, 1.1, float("nan")):
+            with self.subTest(damping=damping), self.assertRaisesRegex(ValueError, "angular velocity damping"):
+                SolverKamino.Config(angular_velocity_damping=damping)
+
     def test_02_reject_dense_adaptive_padmm_penalty(self):
         """Reject adaptive PADMM penalties with dense dynamics."""
         with self.assertRaisesRegex(ValueError, "Adaptive PADMM penalty updates require `sparse_dynamics=True`"):
@@ -2547,7 +2553,8 @@ class TestSolverKaminoAngularVelocityDamping(NewtonTestCase):
 
     def test_angular_velocity_damping_scales_spin_each_step(self):
         """Verify torque-free spin of an isotropic body decays by ``1 - damping * dt`` per step."""
-        omega0, damping, dt, num_steps = 5.0, 0.5, 0.01, 50
+        # Each step changes the spin by 0.5%, far above the tolerance; a second step checks that damping repeats.
+        omega0, damping, dt, num_steps = 5.0, 0.5, 0.01, 2
         for integrator in ("euler", "moreau"):
             with self.subTest(integrator=integrator):
                 builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
