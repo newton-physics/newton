@@ -15396,18 +15396,22 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         mode = np.full(model.shape_count, SOLREF_MODE_FORCE_SPACE, dtype=np.int32)
         model.mujoco.solref_mode.assign(mode)
 
+    @staticmethod
+    def _add_force_space_box(builder, *, mass: float, ke: float, kd: float):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()), label="dyn")
+        cfg = newton.ModelBuilder.ShapeConfig(ke=ke, kd=kd, density=mass / 0.008)
+        builder.add_shape_box(
+            body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg, custom_attributes={"mujoco:solref_mode": SOLREF_MODE_FORCE_SPACE}
+        )
+        return body
+
     def _build_box_on_plane(self, *, mass: float, ke: float, kd: float):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         SolverMuJoCo.register_custom_attributes(builder)
         builder.default_shape_cfg.ke = ke
         builder.default_shape_cfg.kd = kd
         builder.add_ground_plane()
-        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()), label="dyn")
-        cfg = newton.ModelBuilder.ShapeConfig()
-        cfg.ke = ke
-        cfg.kd = kd
-        cfg.density = mass / 0.008  # Box half-extents 0.1 → volume 0.008 m³.
-        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+        body = self._add_force_space_box(builder, mass=mass, ke=ke, kd=kd)
         model = builder.finalize()
         self._make_force_space(model)
         return model, body
@@ -15460,6 +15464,60 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         rel_tol = 1.0e-4
         self.assertAlmostEqual(float(actual_solref[0]), expected_ref, delta=abs(expected_ref) * rel_tol)
         self.assertAlmostEqual(float(actual_solref[1]), expected_damp, delta=abs(expected_damp) * rel_tol)
+
+    @requires("pxr.Usd")
+    def test_force_space_contact_solref_from_usd(self):
+        """A USD plane with both a raw solref and Newton material gains matches builder authoring at contact."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
+
+        ke, kd = 6000.0, 75.0
+        cfg = newton.ModelBuilder.ShapeConfig(ke=ke, kd=kd)
+        raw_solref = [0.01, 0.5]  # Equivalent acceleration-space gains are 40000 and 200.
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        material = UsdShade.Material.Define(stage, "/Material")
+        prim = material.GetPrim()
+        UsdPhysics.MaterialAPI.Apply(prim).CreateDynamicFrictionAttr(cfg.mu)
+        prim.ApplyAPI("NewtonMaterialAPI")
+        prim.GetAttribute("newton:contactStiffness").Set(ke)
+        prim.GetAttribute("newton:contactDamping").Set(kd)
+        plane = UsdGeom.Plane.Define(stage, "/ForceOverRaw").GetPrim()
+        UsdPhysics.CollisionAPI.Apply(plane)
+        UsdShade.MaterialBindingAPI.Apply(plane).Bind(material, materialPurpose="physics")
+        plane.CreateAttribute("newton:mujoco:solref_mode", Sdf.ValueTypeNames.Int).Set(SOLREF_MODE_FORCE_SPACE)
+        plane.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set(raw_solref)
+
+        contact_solrefs = {}
+        for source in ("builder", "usd"):
+            builder = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(builder)
+            if source == "usd":
+                result = builder.add_usd(
+                    stage,
+                    load_visual_shapes=False,
+                    schema_resolvers=[newton.usd.SchemaResolverNewton(), newton.usd.SchemaResolverMjc()],
+                )
+                ground = result["path_shape_map"]["/ForceOverRaw"]
+            else:
+                ground = builder.add_shape_plane(
+                    width=0.0,
+                    length=0.0,
+                    cfg=cfg,
+                    custom_attributes={"mujoco:solref_mode": SOLREF_MODE_FORCE_SPACE, "mujoco:solref": raw_solref},
+                )
+            self._add_force_space_box(builder, mass=2.0, ke=ke, kd=kd)
+            model = builder.finalize()
+            np.testing.assert_array_equal(model.mujoco.solref_mode.numpy(), [SOLREF_MODE_FORCE_SPACE] * 2)
+            self.assertEqual(model.shape_material_ke.numpy()[ground], ke)
+            self.assertEqual(model.shape_material_kd.numpy()[ground], kd)
+            np.testing.assert_array_equal(model.mujoco.solref.numpy()[ground], np.float32(raw_solref))
+
+            solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
+            self._run_to_first_contact(model, solver)
+            contact_solrefs[source] = solver.mjw_data.contact.solref.numpy()[0]
+            expected = self._expected_force_space_solref(solver, 0, ke=ke, kd=kd)
+            np.testing.assert_allclose(contact_solrefs[source], expected, rtol=1e-4)
+        np.testing.assert_allclose(contact_solrefs["usd"], contact_solrefs["builder"], rtol=1e-4)
 
     def test_per_contact_force_gains_use_body_mass_and_impedance(self):
         """Convert per-contact gains and cap overdamped damping at the timestep floor."""

@@ -5269,7 +5269,7 @@ def Xform "Articulation" (
 
     @requires("pxr.Usd")
     def test_shape_solref_mode_from_usd(self):
-        """Compare explicit USD contact modes with builder authoring and preserve mode inference."""
+        """Explicit USD contact modes override inference without discarding the raw pair."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()
@@ -5293,17 +5293,14 @@ def Xform "Articulation" (
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
         shapes = builder.add_usd(stage, load_visual_shapes=False)["path_shape_map"]
-        builder_shape = builder.add_shape_box(
-            -1, custom_attributes={"mujoco:solref_mode": SOLREF_MODE_FORCE_SPACE, "mujoco:solref": raw_solref}
-        )
         model = builder.finalize(device="cpu")
         modes = model.mujoco.solref_mode.numpy()
         solrefs = model.mujoco.solref.numpy()
-        for path, _, _, expected in cases:
+        for path, _, has_raw, expected in cases:
             with self.subTest(path=path):
                 self.assertEqual(modes[shapes[path]], expected)
-        self.assertEqual(modes[shapes["/ForceOverRaw"]], modes[builder_shape])
-        np.testing.assert_array_equal(solrefs[shapes["/ForceOverRaw"]], solrefs[builder_shape])
+                if has_raw:
+                    np.testing.assert_array_equal(solrefs[shapes[path]], np.float32(raw_solref))
 
     @requires("pxr.Usd")
     def test_invalid_shape_solref_mode_from_usd(self):
