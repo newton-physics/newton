@@ -20,7 +20,7 @@ The route geometry follows Müller et al., *Cable Joints* (SCA 2018), and the
 Newton tendon model supports finite capstan friction at circular rollers and
 pinholes. Both {class}`~newton.solvers.SolverXPBD` and
 {class}`~newton.solvers.SolverVBD` consume the same tendon model and mutable
-routing state.
+routing state. Other built-in solvers do not simulate native tendons.
 
 ## Model construction
 
