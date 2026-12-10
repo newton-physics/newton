@@ -409,7 +409,8 @@ class TestViewerRerunHidden(unittest.TestCase):
         Record with the real Rerun SDK. Hiding and ``clear_model()`` log their
         clears at time 2 and drop the entities from the viewer's caches, so
         only the clears that the layer removals log at time 1 hide the entities
-        from a query at time 1.5.
+        from a query at time 1.5. A layer removed at time 2 stays visible at
+        time 1.5, even after the default layer is cleared at time 1.
         """
         import rerun as rr
 
@@ -432,6 +433,8 @@ class TestViewerRerunHidden(unittest.TestCase):
                 viewer.log_instances("my_instance", "my_mesh", xforms, scales=None, colors=None, materials=None)
                 viewer.activate("solverB")
                 viewer.log_points("my_points", points)
+                viewer.activate("solverC")
+                viewer.log_points("my_points", points)
 
                 viewer.begin_frame(2.0)
                 viewer.activate("solverA")
@@ -440,10 +443,13 @@ class TestViewerRerunHidden(unittest.TestCase):
                 )
                 viewer.activate("solverB")
                 viewer.clear_model()
+                viewer.remove_layer("solverC")
 
                 viewer.begin_frame(1.0)
                 viewer.remove_layer("solverA")
                 viewer.remove_layer("solverB")
+                # The default layer must not clear the entities of the removed layer solverC.
+                viewer.clear_model()
 
             chunks = rr.chunk.RrdReader(rrd_path).stream().to_chunks()
             is_visible = {
@@ -451,12 +457,17 @@ class TestViewerRerunHidden(unittest.TestCase):
                 for entity_path, component in (
                     ("/layers/solverA/my_instance", "Mesh3D:vertex_positions"),
                     ("/layers/solverB/my_points", "Points3D:positions"),
+                    ("/layers/solverC/my_points", "Points3D:positions"),
                 )
             }
 
         self.assertEqual(
             is_visible,
-            {"/layers/solverA/my_instance": [True, False], "/layers/solverB/my_points": [True, False]},
+            {
+                "/layers/solverA/my_instance": [True, False],
+                "/layers/solverB/my_points": [True, False],
+                "/layers/solverC/my_points": [True, True],
+            },
         )
 
     def test_log_instances_hidden_noop_when_not_created(self):

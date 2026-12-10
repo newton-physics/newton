@@ -176,10 +176,11 @@ class ViewerRerun(ViewerBase):
         # Store scalar data for logging
         self._scalars = {}
 
-        # Entity paths that clear_model() clears, in addition to the caches above.
-        # They are kept after hiding and clearing: when the time is set back,
-        # a later clear must reach them again.
-        self._entity_paths = set()
+        # Entity paths that clear_model() clears, in addition to the caches above,
+        # mapped to the ID of the layer that logged them. They are kept after
+        # hiding, clearing, and removing the layer: when the time is set back,
+        # a later clear of that layer must reach them again.
+        self._entity_paths = {}
 
         # Initialize rerun using a blueprint that only shows the 3D view and a collapsed time panel
         blueprint = self._get_blueprint()
@@ -232,8 +233,10 @@ class ViewerRerun(ViewerBase):
 
         if getattr(self, "_rerun_initialized", False):
             # Rerun 0.45 deprecates recursive clears, so clear each owned entity.
-            self._entity_paths.update(self._meshes, self._instances, self._scalars)
-            for name in sorted(filter(owns, self._entity_paths)):
+            layer_id = self.layer.layer_id
+            for name in filter(owns, [*self._meshes, *self._instances, *self._scalars]):
+                self._entity_paths[name] = layer_id
+            for name in sorted(name for name, owner in self._entity_paths.items() if owner == layer_id):
                 rr.log(name, rr.Clear(recursive=False))
 
         if hasattr(self, "_meshes"):
@@ -522,7 +525,7 @@ class ViewerRerun(ViewerBase):
                 mesh_kwargs["albedo_texture"] = mesh_data["texture_image"]
 
             mesh_3d = self._call_rr_constructor(rr.Mesh3D, **mesh_kwargs)
-            self._entity_paths.add(name)
+            self._entity_paths[name] = self.layer.layer_id
             rr.log(name, mesh_3d)
 
             self._instances[name] = {
@@ -698,7 +701,7 @@ class ViewerRerun(ViewerBase):
             rr_kwargs["radii"] = width
 
         # Log to rerun
-        self._entity_paths.add(name)
+        self._entity_paths[name] = self.layer.layer_id
         rr.log(name, rr.LineStrips3D(line_strips, **rr_kwargs), static=not self.keep_historical_data)
 
     @override
@@ -715,7 +718,7 @@ class ViewerRerun(ViewerBase):
         if array is None:
             return
         array_np = to_numpy(array)
-        self._entity_paths.add(name)
+        self._entity_paths[name] = self.layer.layer_id
         rr.log(name, rr.Scalars(array_np), static=not self.keep_historical_data)
 
     @override
@@ -849,7 +852,7 @@ class ViewerRerun(ViewerBase):
             colors_val = np.full((n_points, 3), 1.0)
 
         # Log as points to rerun
-        self._entity_paths.add(name)
+        self._entity_paths[name] = self.layer.layer_id
         rr.log(
             name,
             rr.Points3D(
