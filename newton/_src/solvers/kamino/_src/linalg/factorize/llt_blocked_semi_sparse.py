@@ -24,7 +24,9 @@ __all__ = ["SemiSparseBlockCholeskySolverBatched"]
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 def cuthill_mckee_ordering(M):
@@ -171,7 +173,14 @@ def symbolic_cholesky_dense(M, tile_size):
 
 @cache
 def create_blocked_cholesky_kernel(block_size: int):
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def blocked_cholesky_kernel(
         A_batched: wp.array3d[float],
         L_batched: wp.array3d[float],
@@ -304,7 +313,14 @@ def create_blocked_cholesky_kernel(block_size: int):
 
 @cache
 def create_blocked_cholesky_solve_kernel(block_size: int):
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def blocked_cholesky_solve_kernel(
         L_batched: wp.array3d[float],
         L_tile_pattern_batched: wp.array3d[int],

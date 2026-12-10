@@ -530,6 +530,42 @@ use the angle reference when ``rotation_correction`` is ``"twopi"`` or
 needed to represent the body angular velocity and uses the minimum-norm split
 for the indeterminate Euler rates.
 
+.. _kamino-determinism:
+
+Deterministic simulation
+------------------------
+
+Set ``SolverKamino.Config.deterministic=wp.DeterministicMode.RUN_TO_RUN``
+for run-to-run determinism as described
+in :ref:`determinism`. Supply contacts from a
+``CollisionPipeline(deterministic=wp.DeterministicMode.RUN_TO_RUN)``:
+
+.. code-block:: python
+
+   config = newton.solvers.SolverKamino.Config.from_model(
+       model, deterministic=wp.DeterministicMode.RUN_TO_RUN
+   )
+   solver = newton.solvers.SolverKamino(model, config=config)
+   collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+PADMM supports dense dynamics with either dense or sparse Jacobians. SCC,
+LOX, sparse dynamics (including the ``"CRF"`` linear solver, which enables
+them) and the ``rcm_max_bfs_iters`` linear solver option raise :class:`ValueError` for an explicit request, or
+warn and run ``NOT_GUARANTEED`` for an inherited request. The solver checks this when it is constructed.
+Explicit ``GPU_TO_GPU`` raises :class:`ValueError`; an inherited request warns
+and selects ``RUN_TO_RUN`` before checking configuration support.
+
+``Config.deterministic`` defaults to ``None``, which inherits
+``wp.config.deterministic`` when the solver is constructed. Set it to
+``NOT_GUARANTEED`` to disable determinism even when the global default is
+enabled. The read-only ``solver.deterministic`` property reports the effective
+mode. Construct a new solver to change it.
+
+Contacts keep their order within each world, and a full world or model keeps
+the first ones.
+Resets through the forward-kinematics solver (``use_fk_solver=True``) are
+outside the determinism guarantee.
+
 .. _kamino-rod-joints:
 
 Rod joints

@@ -112,7 +112,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###
@@ -655,23 +657,22 @@ def _atomic_update_metric_max(
     wid: wp.int32,
     value: wp.float32,
     argmax_key: Any,
+    select_argmax: wp.bool,
 ):
-    """Atomically updates a per-world metric maximum and its argmax key.
+    """Track world ``wid``'s maximum and its argmax without depending on thread order.
 
-    Generic over ``wp.int32`` and ``wp.int64`` argmax keys: ``metric_argmax`` and
-    ``argmax_key`` must use the same concrete type at each call site.
-
-    If ``value`` is NaN, marks ``metric[wid]`` as NaN and sets ``metric_argmax[wid]``
-    to ``-1``. Otherwise atomically stores the finite maximum and, when ``value`` is
-    at least the previous maximum, stores ``argmax_key``.
+    Call with ``select_argmax=False`` for every value first, then with ``True``: the second pass
+    keeps the largest ``argmax_key`` whose value equals the maximum. ``metric_argmax`` starts at ``-1``.
     """
-    if wp.isnan(value):
+    if select_argmax:
+        # A NaN maximum equals no value, which leaves the key at -1.
+        if value == metric[wid]:
+            wp.atomic_max(metric_argmax, wid, argmax_key)
+    elif wp.isnan(value):
         _atomic_mark_nan(metric, wid)
         wp.atomic_exch(metric_argmax, wid, type(argmax_key)(-1))
     else:
-        previous_max = _atomic_max_if_finite(metric, wid, value)
-        if value >= previous_max:
-            wp.atomic_exch(metric_argmax, wid, argmax_key)
+        _atomic_max_if_finite(metric, wid, value)
 
 
 @wp.func
@@ -728,6 +729,7 @@ def _compute_eom_residual(
     state_bodies_w_i: wp.array[wp.spatial_vectorf],
     state_bodies_u_i: wp.array[wp.spatial_vectorf],
     state_bodies_u_i_p: wp.array[wp.spatial_vectorf],
+    select_argmax: wp.bool,
     # Outputs
     metric_r_eom: wp.array[wp.float32],
     metric_r_eom_argmax: wp.array[wp.int64],
@@ -766,7 +768,7 @@ def _compute_eom_residual(
 
     # Update the per-world maximum residual and argmax index
     argmax_key = wp.int64(build_pair_key2(wp.uint32(bid), wp.uint32(r_eom_argmax_i)))
-    _atomic_update_metric_max(metric_r_eom, metric_r_eom_argmax, wid, r_eom_i, argmax_key)
+    _atomic_update_metric_max(metric_r_eom, metric_r_eom_argmax, wid, r_eom_i, argmax_key, select_argmax)
 
 
 @wp.kernel
@@ -782,6 +784,7 @@ def _compute_joint_kinematics_residual_dense(
     model_joint_bid_F: wp.array[wp.int32],
     data_bodies_u_i: wp.array[wp.spatial_vectorf],
     jacobian_cts_data_storage: wp.array2d[wp.float32],
+    select_argmax: wp.bool,
     # Outputs:
     metric_r_kinematics: wp.array[wp.float32],
     metric_r_kinematics_argmax: wp.array[wp.int64],
@@ -830,7 +833,9 @@ def _compute_joint_kinematics_residual_dense(
 
     # Update the per-world maximum residual and argmax index
     argmax_key = wp.int64(build_pair_key2(wp.uint32(jid), wp.uint32(cts_offset_j - kgo) + wp.uint32(kin_argmax_local)))
-    _atomic_update_metric_max(metric_r_kinematics, metric_r_kinematics_argmax, wid, r_kinematics_j, argmax_key)
+    _atomic_update_metric_max(
+        metric_r_kinematics, metric_r_kinematics_argmax, wid, r_kinematics_j, argmax_key, select_argmax
+    )
 
 
 @wp.kernel
@@ -846,6 +851,7 @@ def _compute_joint_kinematics_residual_sparse(
     data_bodies_u_i: wp.array[wp.spatial_vectorf],
     jac_nzb_values: wp.array[vec6f],
     jac_joint_nzb_offsets: wp.array[wp.int32],
+    select_argmax: wp.bool,
     # Outputs:
     metric_r_kinematics: wp.array[wp.float32],
     metric_r_kinematics_argmax: wp.array[wp.int64],
@@ -888,7 +894,9 @@ def _compute_joint_kinematics_residual_sparse(
 
     # Update the per-world maximum residual and argmax index
     argmax_key = wp.int64(build_pair_key2(wp.uint32(jid), wp.uint32(kin_cts_offset_j) + wp.uint32(kin_argmax_local)))
-    _atomic_update_metric_max(metric_r_kinematics, metric_r_kinematics_argmax, wid, r_kinematics_j, argmax_key)
+    _atomic_update_metric_max(
+        metric_r_kinematics, metric_r_kinematics_argmax, wid, r_kinematics_j, argmax_key, select_argmax
+    )
 
 
 @wp.kernel
@@ -899,6 +907,7 @@ def _compute_cts_joints_residual(
     model_joint_num_kinematic_cts: wp.array[wp.int32],
     model_joint_kinematic_cts_offset: wp.array[wp.int32],
     data_joints_r_j: wp.array[wp.float32],
+    select_argmax: wp.bool,
     # Outputs:
     metric_r_cts_joints: wp.array[wp.float32],
     metric_r_cts_joints_argmax: wp.array[wp.int64],
@@ -921,7 +930,9 @@ def _compute_cts_joints_residual(
 
     # Update the per-world maximum residual and argmax index
     argmax_key = wp.int64(build_pair_key2(wp.uint32(jid), wp.uint32(cio_j_loc + argmax_j)))
-    _atomic_update_metric_max(metric_r_cts_joints, metric_r_cts_joints_argmax, wid, r_cts_joints_j, argmax_key)
+    _atomic_update_metric_max(
+        metric_r_cts_joints, metric_r_cts_joints_argmax, wid, r_cts_joints_j, argmax_key, select_argmax
+    )
 
 
 @wp.kernel
@@ -932,6 +943,7 @@ def _compute_cts_limits_residual(
     limit_lid: wp.array[wp.int32],
     limit_dof: wp.array[wp.int32],
     limit_r_q: wp.array[wp.float32],
+    select_argmax: wp.bool,
     # Outputs:
     metric_r_cts_limits: wp.array[wp.float32],
     metric_r_cts_limits_argmax: wp.array[wp.int64],
@@ -956,7 +968,9 @@ def _compute_cts_limits_residual(
 
     # Update the per-world maximum residual
     argmax_key = wp.int64(build_pair_key2(wp.uint32(wlid), wp.uint32(dof)))
-    _atomic_update_metric_max(metric_r_cts_limits, metric_r_cts_limits_argmax, wid, r_cts_limits_l, argmax_key)
+    _atomic_update_metric_max(
+        metric_r_cts_limits, metric_r_cts_limits_argmax, wid, r_cts_limits_l, argmax_key, select_argmax
+    )
 
 
 @wp.kernel
@@ -966,6 +980,7 @@ def _compute_cts_contacts_residual(
     contact_wid: wp.array[wp.int32],
     contact_cid: wp.array[wp.int32],
     contact_gapfunc: wp.array[wp.vec4f],
+    select_argmax: wp.bool,
     # Outputs:
     metric_r_cts_contacts: wp.array[wp.float32],
     metric_r_cts_contacts_argmax: wp.array[wp.int32],
@@ -993,7 +1008,7 @@ def _compute_cts_contacts_residual(
         # Update the per-world maximum residual and argmax index
         argmax_key = wcid
         _atomic_update_metric_max(
-            metric_r_cts_contacts, metric_r_cts_contacts_argmax, wid, r_cts_contacts_k, argmax_key
+            metric_r_cts_contacts, metric_r_cts_contacts_argmax, wid, r_cts_contacts_k, argmax_key, select_argmax
         )
 
 
@@ -1548,59 +1563,65 @@ class SolutionMetrics:
 
         # Compute the largest configuration-level joint constraint residuals (i.e. violations)
         if model.size.sum_of_num_joints > 0:
-            wp.launch(
-                kernel=_compute_cts_joints_residual,
-                dim=model.size.sum_of_num_joints,
-                inputs=[
-                    # Inputs:
-                    model.info.joint_kinematic_cts_offset,
-                    model.joints.wid,
-                    model.joints.num_kinematic_cts,
-                    model.joints.kinematic_cts_offset,
-                    data.joints.r_j,
-                    # Outputs:
-                    self._data.r_cts_joints,
-                    self._data.r_cts_joints_argmax,
-                ],
-                device=model.device,
-            )
+            for select_argmax in (False, True):
+                wp.launch(
+                    kernel=_compute_cts_joints_residual,
+                    dim=model.size.sum_of_num_joints,
+                    inputs=[
+                        # Inputs:
+                        model.info.joint_kinematic_cts_offset,
+                        model.joints.wid,
+                        model.joints.num_kinematic_cts,
+                        model.joints.kinematic_cts_offset,
+                        data.joints.r_j,
+                        select_argmax,
+                        # Outputs:
+                        self._data.r_cts_joints,
+                        self._data.r_cts_joints_argmax,
+                    ],
+                    device=model.device,
+                )
 
         # Compute the largest joint-limit constraint residuals (i.e. penetrations)
         if limits is not None and limits.model_max_limits_host > 0:
-            wp.launch(
-                kernel=_compute_cts_limits_residual,
-                dim=limits.data.model_max_limits_host,
-                inputs=[
-                    # Inputs:
-                    limits.data.model_active_limits,
-                    limits.data.wid,
-                    limits.data.lid,
-                    limits.data.dof,
-                    limits.data.r_q,
-                    # Outputs:
-                    self._data.r_cts_limits,
-                    self._data.r_cts_limits_argmax,
-                ],
-                device=model.device,
-            )
+            for select_argmax in (False, True):
+                wp.launch(
+                    kernel=_compute_cts_limits_residual,
+                    dim=limits.data.model_max_limits_host,
+                    inputs=[
+                        # Inputs:
+                        limits.data.model_active_limits,
+                        limits.data.wid,
+                        limits.data.lid,
+                        limits.data.dof,
+                        limits.data.r_q,
+                        select_argmax,
+                        # Outputs:
+                        self._data.r_cts_limits,
+                        self._data.r_cts_limits_argmax,
+                    ],
+                    device=model.device,
+                )
 
         # Compute the largest contact constraint residuals (i.e. penetrations)
         if contacts is not None and contacts.model_max_contacts_host > 0:
-            wp.launch(
-                kernel=_compute_cts_contacts_residual,
-                dim=contacts.data.model_max_contacts_host,
-                inputs=[
-                    # Inputs:
-                    contacts.data.model_active_contacts,
-                    contacts.data.wid,
-                    contacts.data.cid,
-                    contacts.data.gapfunc,
-                    # Outputs:
-                    self._data.r_cts_contacts,
-                    self._data.r_cts_contacts_argmax,
-                ],
-                device=model.device,
-            )
+            for select_argmax in (False, True):
+                wp.launch(
+                    kernel=_compute_cts_contacts_residual,
+                    dim=contacts.data.model_max_contacts_host,
+                    inputs=[
+                        # Inputs:
+                        contacts.data.model_active_contacts,
+                        contacts.data.wid,
+                        contacts.data.cid,
+                        contacts.data.gapfunc,
+                        select_argmax,
+                        # Outputs:
+                        self._data.r_cts_contacts,
+                        self._data.r_cts_contacts_argmax,
+                    ],
+                    device=model.device,
+                )
 
     def _evaluate_primal_problem_perf(
         self,
@@ -1622,74 +1643,80 @@ class SolutionMetrics:
         self._assert_has_data()
 
         # Compute the equations-of-motion residuals
-        wp.launch(
-            kernel=_compute_eom_residual,
-            dim=model.size.sum_of_num_bodies,
-            inputs=[
-                # Inputs:
-                model.time.dt,
-                model.gravity,
-                model.bodies.wid,
-                model.bodies.m_i,
-                data.bodies.I_i,
-                data.bodies.w_i,
-                data.bodies.u_i,
-                state_p.u_i,
-                # Outputs:
-                self._data.r_eom,
-                self._data.r_eom_argmax,
-            ],
-            device=model.device,
-        )
+        for select_argmax in (False, True):
+            wp.launch(
+                kernel=_compute_eom_residual,
+                dim=model.size.sum_of_num_bodies,
+                inputs=[
+                    # Inputs:
+                    model.time.dt,
+                    model.gravity,
+                    model.bodies.wid,
+                    model.bodies.m_i,
+                    data.bodies.I_i,
+                    data.bodies.w_i,
+                    data.bodies.u_i,
+                    state_p.u_i,
+                    select_argmax,
+                    # Outputs:
+                    self._data.r_eom,
+                    self._data.r_eom_argmax,
+                ],
+                device=model.device,
+            )
 
         # Compute the kinematics constraint residuals,
         # i.e. velocity-level joint constraint equations
         if model.size.sum_of_num_joints > 0:
             if isinstance(jacobians, DenseSystemJacobians):
-                wp.launch(
-                    kernel=_compute_joint_kinematics_residual_dense,
-                    dim=model.size.sum_of_num_joints,
-                    inputs=[
-                        # Inputs:
-                        model.info.bodies_offset,
-                        model.info.total_cts_offset,
-                        model.info.joint_kinematic_cts_group_offset,
-                        model.joints.wid,
-                        model.joints.num_kinematic_cts,
-                        model.joints.kinematic_cts_offset_total_cts,
-                        model.joints.bid_B,
-                        model.joints.bid_F,
-                        data.bodies.u_i,
-                        jacobians.data.J_cts_data,
-                        # Outputs:
-                        self._data.r_kinematics,
-                        self._data.r_kinematics_argmax,
-                    ],
-                    device=model.device,
-                )
+                for select_argmax in (False, True):
+                    wp.launch(
+                        kernel=_compute_joint_kinematics_residual_dense,
+                        dim=model.size.sum_of_num_joints,
+                        inputs=[
+                            # Inputs:
+                            model.info.bodies_offset,
+                            model.info.total_cts_offset,
+                            model.info.joint_kinematic_cts_group_offset,
+                            model.joints.wid,
+                            model.joints.num_kinematic_cts,
+                            model.joints.kinematic_cts_offset_total_cts,
+                            model.joints.bid_B,
+                            model.joints.bid_F,
+                            data.bodies.u_i,
+                            jacobians.data.J_cts_data,
+                            select_argmax,
+                            # Outputs:
+                            self._data.r_kinematics,
+                            self._data.r_kinematics_argmax,
+                        ],
+                        device=model.device,
+                    )
             else:
                 J_cts = jacobians._J_cts.bsm
-                wp.launch(
-                    kernel=_compute_joint_kinematics_residual_sparse,
-                    dim=model.size.sum_of_num_joints,
-                    inputs=[
-                        # Inputs:
-                        model.info.joint_kinematic_cts_offset,
-                        model.joints.wid,
-                        model.joints.num_dynamic_cts,
-                        model.joints.num_kinematic_cts,
-                        model.joints.kinematic_cts_offset,
-                        model.joints.bid_B,
-                        model.joints.bid_F,
-                        data.bodies.u_i,
-                        J_cts.nzb_values,
-                        jacobians._J_cts_joint_nzb_offsets,
-                        # Outputs:
-                        self._data.r_kinematics,
-                        self._data.r_kinematics_argmax,
-                    ],
-                    device=model.device,
-                )
+                for select_argmax in (False, True):
+                    wp.launch(
+                        kernel=_compute_joint_kinematics_residual_sparse,
+                        dim=model.size.sum_of_num_joints,
+                        inputs=[
+                            # Inputs:
+                            model.info.joint_kinematic_cts_offset,
+                            model.joints.wid,
+                            model.joints.num_dynamic_cts,
+                            model.joints.num_kinematic_cts,
+                            model.joints.kinematic_cts_offset,
+                            model.joints.bid_B,
+                            model.joints.bid_F,
+                            data.bodies.u_i,
+                            J_cts.nzb_values,
+                            jacobians._J_cts_joint_nzb_offsets,
+                            select_argmax,
+                            # Outputs:
+                            self._data.r_kinematics,
+                            self._data.r_kinematics_argmax,
+                        ],
+                        device=model.device,
+                    )
 
     def _evaluate_dual_problem_perf(
         self,

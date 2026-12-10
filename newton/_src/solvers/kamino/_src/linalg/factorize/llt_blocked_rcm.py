@@ -67,7 +67,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 @wp.func_native("""
@@ -91,7 +93,14 @@ def make_llt_blocked_rcm_permute_vector_kernel(max_dim: int):
     """
     del max_dim
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def permute_vector_kernel(
         dim: wp.array[wp.int32],
         vio: wp.array[wp.int32],
@@ -133,7 +142,14 @@ def make_llt_blocked_rcm_fused_permute_and_tp_kernel(block_size: int, max_dim: i
     """
     del max_dim
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def fused_permute_and_tp_kernel(
         dim: wp.array[wp.int32],
         ld: wp.array[wp.int32],
@@ -211,7 +227,14 @@ def make_llt_blocked_rcm_symbolic_fill_in_kernel(max_n_tiles: int):
     mask_type = wp.uint32 if mask_capacity <= 32 else wp.uint64
     mask_vector = wp.types.vector(length=mask_capacity, dtype=mask_type)
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def symbolic_fill_in_kernel(
         dim: wp.array[wp.int32],
         tpo: wp.array[wp.int32],
@@ -284,7 +307,14 @@ def make_llt_blocked_rcm_factorize_kernel(block_size: int):
     is zero. Skipped output tiles are cleared for dense factor consumers.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_rcm_factorize_kernel(
         # Inputs:
         dim: wp.array[wp.int32],
@@ -418,7 +448,14 @@ def make_llt_blocked_rcm_parallel_factorize_kernels(block_size: int):
     """
 
     def make_kernel(diagonal_only: bool, fused: bool):
-        @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+        @wp.kernel(
+            module="unique",
+            module_options={
+                "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+                "enable_backward": False,
+                "default_grid_stride": False,
+            },
+        )
         def factorize_panel_kernel(
             tile_k: int,
             dim: wp.array[wp.int32],
@@ -545,7 +582,14 @@ def make_llt_blocked_rcm_solve_kernel(
     With ``backward_substitution=False``, only ``y`` is written.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_rcm_solve_kernel(
         # Inputs:
         dim: wp.array[wp.int32],
@@ -667,7 +711,14 @@ def make_llt_blocked_rcm_solve_inplace_kernel(block_size: int):
     writes ``y``, backward substitution reads ``y`` and writes ``x``.
     """
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_rcm_solve_inplace_kernel(
         # Inputs:
         dim: wp.array[wp.int32],

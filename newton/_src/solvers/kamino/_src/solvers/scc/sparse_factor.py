@@ -9,7 +9,7 @@ from ...core.math import FLOAT32_EPS
 from ...core.types import vec6f
 from .kernels import _compact_schur_fits, bilateral_diagonal_shift
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 def joint_block_pattern(model, capacities):

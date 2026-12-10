@@ -35,7 +35,9 @@ __all__ = [
 # Module configs
 ###
 
-wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+wp.set_module_options(
+    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False, "default_grid_stride": False}
+)
 
 
 ###
@@ -115,7 +117,14 @@ def shift_failed_llt_factors(
 
 @cache
 def make_llt_blocked_factorize_kernel(block_size: int):
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_factorize_kernel(
         # Inputs:
         dim: wp.array[wp.int32],
@@ -323,7 +332,14 @@ def make_llt_blocked_solve_func(block_size: int):
 def make_llt_blocked_solve_kernel(block_size: int):
     solve = make_llt_blocked_solve_func(block_size)
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_solve_kernel(
         # Inputs:
         dim: wp.array[wp.int32],
@@ -345,7 +361,14 @@ def make_llt_blocked_solve_kernel(block_size: int):
 def make_llt_blocked_solve_inplace_kernel(block_size: int):
     solve = make_llt_blocked_solve_func(block_size)
 
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "deterministic": wp.DeterministicMode.NOT_GUARANTEED,
+            "enable_backward": False,
+            "default_grid_stride": False,
+        },
+    )
     def llt_blocked_solve_inplace_kernel(
         # Inputs:
         dim: wp.array[wp.int32],

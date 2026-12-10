@@ -11,13 +11,14 @@ from __future__ import annotations
 import logging
 import warnings
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import warp as wp
 
 from ...core.types import MAXVAL, override
+from ...exceptions import NewtonWarning
 from ...sim import (
     Contacts,
     Control,
@@ -32,7 +33,7 @@ from ...sim import (
 )
 from ...sim.collide import CollisionPipeline, _estimate_rigid_contact_max
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
-from ...utils.deprecation import warn_deprecation
+from ...utils.deprecation import external_stacklevel, warn_deprecation
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase, warn_unsupported_friction_modes
 
@@ -356,6 +357,14 @@ class SolverKamino(SolverBase, CouplingInterface):
         Defaults to `False`.
         """
 
+        deterministic: wp.DeterministicMode | None = field(default=None, kw_only=True)
+        """
+        ``RUN_TO_RUN`` makes repeated runs on one device bitwise identical, given contacts in the same
+        order each run. ``NOT_GUARANTEED`` disables it. ``None`` (default) inherits
+        ``wp.config.deterministic``. Supported only with PADMM and dense dynamics; see
+        :ref:`kamino-determinism`.
+        """
+
         @staticmethod
         def register_custom_attributes(builder: ModelBuilder) -> None:
             """
@@ -556,6 +565,47 @@ class SolverKamino(SolverBase, CouplingInterface):
                     f"Invalid angular velocity damping factor: {self.angular_velocity_damping}. "
                     "Must be in the range [0.0, 1.0]."
                 )
+
+            # Only an explicit request fails here; the solver resolves an inherited one.
+            if (
+                self.deterministic is not None
+                and self._requested_deterministic_mode() != wp.DeterministicMode.NOT_GUARANTEED
+            ):
+                unsupported = self._deterministic_unsupported()
+                if unsupported is not None:
+                    raise ValueError(unsupported)
+
+        def _requested_deterministic_mode(self) -> wp.DeterministicMode:
+            """Return the configured mode, or the global default when unset, limited to the modes Kamino offers."""
+            inherited = self.deterministic is None
+            deterministic = wp.config.deterministic if inherited else self.deterministic
+            if not isinstance(deterministic, wp.DeterministicMode):
+                raise TypeError(f"deterministic must be a warp.DeterministicMode or None, got {deterministic!r}")
+            if deterministic == wp.DeterministicMode.GPU_TO_GPU:
+                if not inherited:
+                    raise ValueError("SolverKamino supports RUN_TO_RUN or NOT_GUARANTEED, not GPU_TO_GPU")
+                warnings.warn(
+                    "wp.config.deterministic is GPU_TO_GPU; SolverKamino runs RUN_TO_RUN instead.",
+                    NewtonWarning,
+                    stacklevel=3,
+                )
+                deterministic = wp.DeterministicMode.RUN_TO_RUN
+            return deterministic
+
+        def _deterministic_unsupported(self) -> str | None:
+            """Return why these settings cannot run ``RUN_TO_RUN``, or ``None`` if they can."""
+            unsupported = None
+            if self.dynamics_solver != "padmm":
+                unsupported = f'the "{self.dynamics_solver}" backend'
+            elif self.sparse_dynamics or self.dynamics.linear_solver_type == "CRF":
+                unsupported = "PADMM with sparse dynamics"
+                if self.dynamics.linear_solver_type == "CRF":
+                    unsupported += ', which the "CRF" linear solver enables'
+            elif self.dynamics.linear_solver_kwargs.get("rcm_max_bfs_iters") is not None:
+                unsupported = "the `rcm_max_bfs_iters` linear solver option"
+            if unsupported is None:
+                return None
+            return f"SolverKamino does not support deterministic=RUN_TO_RUN with {unsupported}"
 
         @override
         def __post_init__(self):
@@ -889,6 +939,10 @@ class SolverKamino(SolverBase, CouplingInterface):
             config.validate()
         config, legacy_spatial_friction = self._resolve_spatial_friction(model, config)
         self._config = config
+        self._deterministic = self._supported_deterministic_mode(
+            config, config._requested_deterministic_mode(), config.deterministic is None
+        )
+        self._configure_determinism()
         if config.integrator == "moreau" and collision_pipeline is None:
             raise ValueError(
                 "The 'moreau' integrator detects contacts at the mid-point of every step and requires a "
@@ -976,8 +1030,36 @@ class SolverKamino(SolverBase, CouplingInterface):
             midpoint_detection=midpoint_detection,
         )
 
+        if self._deterministic == wp.DeterministicMode.RUN_TO_RUN and self._contacts_kamino is not None:
+            from ._src.geometry.contacts import prepare_deterministic_contact_slots  # noqa: PLC0415
+
+            # Allocations in a captured first step would exist only once its graph runs.
+            prepare_deterministic_contact_slots(model, self._contacts_kamino, rigid_contact_max)
+
         # Initialize the internal Kamino control wrapper
         self._control_kamino = self._kamino.ControlKamino()
+
+    @property
+    def deterministic(self) -> wp.DeterministicMode:
+        """The effective determinism mode, fixed at construction."""
+        return self._deterministic
+
+    @staticmethod
+    def _supported_deterministic_mode(
+        config: Config, mode: wp.DeterministicMode, inherited: bool
+    ) -> wp.DeterministicMode:
+        """Return ``mode`` if ``config`` supports it. An explicit request raises; an inherited one falls back."""
+        if mode == wp.DeterministicMode.NOT_GUARANTEED:
+            return mode
+        unsupported = config._deterministic_unsupported()
+        if unsupported is None:
+            return mode
+        if not inherited:
+            raise ValueError(unsupported)
+        warnings.warn(
+            f"{unsupported}; the solver runs NOT_GUARANTEED.", NewtonWarning, stacklevel=external_stacklevel()
+        )
+        return wp.DeterministicMode.NOT_GUARANTEED
 
     @property
     def supported_observables(self) -> frozenset[str]:
@@ -1110,6 +1192,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         if state is None:
             raise ValueError("'state' argument is required.")
+        self._apply_module_options()
         world_mask = self._normalize_reset_world_mask(world_mask)
         local_world_mask = None if world_mask is None else world_mask[: self.model.world_count]
 
@@ -1195,6 +1278,18 @@ class SolverKamino(SolverBase, CouplingInterface):
                     self._contact_observable_state = state
             return observables
 
+    def _configure_determinism(self) -> None:
+        """Set Warp's deterministic mode on the kernel modules whose atomics depend on thread order."""
+        from ._src.dynamics import delassus, dual, wrenches  # noqa: PLC0415
+        from ._src.kinematics import jacobians, limits  # noqa: PLC0415
+
+        mode = self._deterministic
+        options = {"deterministic": mode, "deterministic_max_records": 0}
+        for module in (jacobians, wrenches, dual, delassus):
+            self._set_module_options(options, module=module)
+        # The limit kernel claims one slot per DoF of a joint, in a loop; Warp reserves one per call site.
+        self._set_module_options({**options, "deterministic_max_records": 6}, module=limits)
+
     @override
     def step(
         self,
@@ -1231,6 +1326,7 @@ class SolverKamino(SolverBase, CouplingInterface):
                 values about the input centers of mass. Consumers reconstructing
                 world-space contact points must retain these input poses.
         """
+        self._apply_module_options()
         contacts = self._resolve_step_contacts(contacts)
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
@@ -1363,6 +1459,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             geom_friction_mode=self._model_kamino.geoms.friction_mode,
             cull_unreachable_contacts=self._solver_kamino.cull_unreachable_contacts,
             dt=dt,
+            deterministic=self._deterministic == wp.DeterministicMode.RUN_TO_RUN,
         )
 
     @override

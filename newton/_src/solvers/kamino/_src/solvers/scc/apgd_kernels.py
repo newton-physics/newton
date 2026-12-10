@@ -13,7 +13,7 @@ import warp as wp
 from ..padmm.math import project_to_coulomb_cone
 from .types import SCCConfigStruct, SCCStatus
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 
 @wp.struct
