@@ -3,8 +3,6 @@
 
 """Provides a set of operations to reset the state of a physics simulation."""
 
-from __future__ import annotations
-
 import warp as wp
 
 from ..core.joints import D6JointAxes, JointCorrectionMode, JointDoFType

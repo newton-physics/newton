@@ -562,6 +562,46 @@ def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) ->
     return wp.vec2(-stiffness, -damping * imp_max)
 
 
+@wp.func
+def kinematic_point_velocity(
+    body_rootid: wp.array[int],
+    body_mocapid: wp.array[int],
+    mocap_pos: wp.array2d[wp.vec3],
+    mocap_twist: wp.array2d[wp.spatial_vector],
+    worldid: int,
+    mj_body: int,
+    point: wp.vec3,
+):
+    """Velocity at ``point`` and angular velocity that the mocap root above ``mj_body`` prescribes."""
+    mocap = body_mocapid[body_rootid[mj_body]]
+    if mocap < 0:
+        return wp.vec3(0.0), wp.vec3(0.0)
+    twist = mocap_twist[worldid, mocap]
+    angular = wp.spatial_bottom(twist)
+    return wp.spatial_top(twist) + wp.cross(angular, point - mocap_pos[worldid, mocap]), angular
+
+
+@wp.func
+def kinematic_surface_velocity(
+    geom_bodyid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_mocapid: wp.array[int],
+    mocap_pos: wp.array2d[wp.vec3],
+    mocap_twist: wp.array2d[wp.spatial_vector],
+    worldid: int,
+    geoms: wp.vec2i,
+    point: wp.vec3,
+):
+    """Velocity and angular velocity of the second geom relative to the first from their mocap roots."""
+    linear_a, angular_a = kinematic_point_velocity(
+        body_rootid, body_mocapid, mocap_pos, mocap_twist, worldid, geom_bodyid[geoms[0]], point
+    )
+    linear_b, angular_b = kinematic_point_velocity(
+        body_rootid, body_mocapid, mocap_pos, mocap_twist, worldid, geom_bodyid[geoms[1]], point
+    )
+    return linear_b - linear_a, angular_b - angular_a
+
+
 # Kernel functions
 # fast math only approximates div/sqrt here; keep transcendentals out of this kernel
 @wp.kernel(module="unique", module_options={"fast_math": True})
@@ -625,6 +665,11 @@ def convert_newton_contacts_to_mjwarp_kernel(
     contact_type_out: wp.array[int],
     constraint_contact_type: int,
     contact_surfacevel_out: wp.array[wp.vec3],
+    # Mocap roots whose velocity contacts must see
+    body_rootid: wp.array[int],
+    body_mocapid: wp.array[int],
+    mocap_pos: wp.array2d[wp.vec3],
+    mocap_twist: wp.array2d[wp.spatial_vector],
     # Fast-path generation tracking
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
@@ -946,10 +991,20 @@ def convert_newton_contacts_to_mjwarp_kernel(
             contact_worldid_out=contact_worldid_out,
         )
 
-        if rigid_contact_surface_velocity:
-            # Newton contacts carry a linear surface velocity only, so the spin stays zero.
-            velocity = rigid_contact_surface_velocity[tid]
-            contact_surfacevel_out[cid] = wp.vec3(wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), 0.0)
+        if rigid_contact_surface_velocity or mocap_twist:
+            # Newton contacts carry a linear surface velocity only; mocap roots add their twist.
+            velocity = wp.vec3(0.0)
+            spin = wp.vec3(0.0)
+            if rigid_contact_surface_velocity:
+                velocity = rigid_contact_surface_velocity[tid]
+            if mocap_twist:
+                linear, spin = kinematic_surface_velocity(
+                    geom_bodyid, body_rootid, body_mocapid, mocap_pos, mocap_twist, worldid, geoms, pos
+                )
+                velocity += linear
+            contact_surfacevel_out[cid] = wp.vec3(
+                wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
+            )
     else:
         # ── FAST PATH ────────────────────────────────────────────────────
         # Subsequent substeps with the same contact set.  Only dist, pos,
@@ -1001,7 +1056,26 @@ def convert_newton_contacts_to_mjwarp_kernel(
             rigid_contact_margin1[tid] - shape_margin[shape_b],
         )
         contact_dist_out[cid] = dist
-        contact_pos_out[cid] = 0.5 * (point_a + point_b)
+        pos = 0.5 * (point_a + point_b)
+        contact_pos_out[cid] = pos
+        if mocap_twist:
+            # The twist and the contact point change between substeps.
+            velocity, spin = kinematic_surface_velocity(
+                geom_bodyid,
+                body_rootid,
+                body_mocapid,
+                mocap_pos,
+                mocap_twist,
+                contact_worldid_out[cid],
+                contact_geom_out[cid],
+                pos,
+            )
+            if rigid_contact_surface_velocity:
+                velocity += rigid_contact_surface_velocity[tid]
+            frame = contact_frame_out[cid]
+            contact_surfacevel_out[cid] = wp.vec3(
+                wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
+            )
         if recovery.keys.shape[0]:
             slot = active_recovery_contact(recovery, gen, shape_a, shape_b, X_wb_a, X_wb_b, n)
             if slot != -1:
@@ -1223,6 +1297,7 @@ def convert_warp_coords_to_mj_kernel(
     mocap_pos: wp.array2d[wp.vec3],
     mocap_quat: wp.array2d[wp.quat],
     mocap_root_moved: wp.array[wp.bool],
+    mocap_twist: wp.array2d[wp.spatial_vector],
 ):
     """Push Newton joint coordinates to MuJoCo and pose the mocap roots driven by Newton joints.
 
@@ -1230,7 +1305,8 @@ def convert_warp_coords_to_mj_kernel(
     if none): fixed roots and massless kinematic roots. With ``write_state``
     False, as after a joint-frame notification without a state, only fixed-root
     poses are written. ``mocap_root_moved`` flags worlds whose mocap roots moved,
-    since MuJoCo does not wake trees resting on a moving mocap body.
+    since MuJoCo does not wake trees resting on a moving mocap body. ``mocap_twist``
+    receives each mocap root's world twist at its origin, which MuJoCo does not hold.
     """
     worldid, jntid = wp.tid()
 
@@ -1245,7 +1321,7 @@ def convert_warp_coords_to_mj_kernel(
         mocap = jnt_mocap[jntid]
 
     if mocap >= 0:
-        X_j, _v_j = eval_joint_motion(
+        X_j, v_j = eval_joint_motion(
             joint_type[joint_id],
             joint_q_start[joint_id],
             joint_qd_start[joint_id],
@@ -1267,6 +1343,16 @@ def convert_warp_coords_to_mj_kernel(
                 mocap_root_moved[worldid] = True
         mocap_pos[worldid, mocap] = pose.p
         mocap_quat[worldid, mocap] = quat
+        if mocap_twist:
+            # World twist at the body origin, as eval_joint_child_state derives it.
+            linear = wp.transform_vector(joint_X_p[joint_id], wp.spatial_top(v_j))
+            angular = wp.transform_vector(joint_X_p[joint_id], wp.spatial_bottom(v_j))
+            root_type = joint_type[joint_id]
+            if root_type == JointType.FREE or root_type == JointType.DISTANCE or root_type == JointType.ROD:
+                linear -= wp.cross(angular, wp.quat_rotate(pose.q, body_com[joint_child[joint_id]]))
+            else:
+                linear += wp.cross(angular, pose.p - wp.transform_get_translation(X_wj))
+            mocap_twist[worldid, mocap] = wp.spatial_vector(linear, angular)
 
     if not write_state:
         return
@@ -2478,6 +2564,45 @@ def update_kinematic_weld_active_kernel(
     """Activate each kinematic weld exactly when its root body is kinematic."""
     world, weld = wp.tid()
     eq_active[world, weld_eq[weld]] = (body_flags[joint_child[weld_jnt[world, weld]]] & BodyFlags.KINEMATIC) != 0
+
+
+@wp.kernel
+def update_mocap_geom_surfacevel_kernel(
+    mocap_geom: wp.array[int],
+    geom_bodyid: wp.array[int],
+    body_parentid: wp.array[int],
+    body_mocapid: wp.array[int],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    geom_pos: wp.array2d[wp.vec3],
+    geom_quat: wp.array2d[wp.quat],
+    mocap_quat: wp.array2d[wp.quat],
+    mocap_twist: wp.array2d[wp.spatial_vector],
+    geom_surfacevel: wp.array2d[wp.spatial_vector],
+):
+    """Give MuJoCo's own contacts each mocap root's twist as the surface velocity of the geoms fixed to it.
+
+    MuJoCo reads ``geom_surfacevel`` in the geom frame, about the geom origin.
+    """
+    worldid, i = wp.tid()
+    geom = mocap_geom[i]
+    # Pose of the geom in the frame of its mocap root.
+    pos = geom_pos[worldid, geom]
+    quat = quat_wxyz_to_xyzw(geom_quat[worldid, geom])
+    body = geom_bodyid[geom]
+    while body_mocapid[body] < 0:
+        rot = quat_wxyz_to_xyzw(body_quat[worldid, body])
+        pos = body_pos[worldid, body] + wp.quat_rotate(rot, pos)
+        quat = rot * quat
+        body = body_parentid[body]
+    mocap = body_mocapid[body]
+    twist = mocap_twist[worldid, mocap]
+    root_quat = quat_wxyz_to_xyzw(mocap_quat[worldid, mocap])
+    angular = wp.quat_rotate_inv(root_quat, wp.spatial_bottom(twist))
+    linear = wp.quat_rotate_inv(root_quat, wp.spatial_top(twist)) + wp.cross(angular, pos)
+    geom_surfacevel[worldid, geom] = wp.spatial_vector(
+        wp.quat_rotate_inv(quat, linear), wp.quat_rotate_inv(quat, angular)
+    )
 
 
 @wp.kernel

@@ -909,6 +909,9 @@ solvers = {
     ),
     "mujoco_cpu": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True)),
     "mujoco_warp": requires(*MUJOCO_MODULES)(lambda model: newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=False)),
+    "mujoco_warp_mocap": requires(*MUJOCO_MODULES)(
+        lambda model: newton.solvers.SolverMuJoCo(model, kinematic_root_mode="mocap")
+    ),
     "xpbd": lambda model: newton.solvers.SolverXPBD(model, iterations=5, angular_damping=0.0),
     "semi_implicit": lambda model: newton.solvers.SolverSemiImplicit(model, angular_damping=0.0),
     "vbd": newton.solvers.SolverVBD,
@@ -921,7 +924,7 @@ for device in devices:
     for solver_name, solver_fn in solvers.items():
         if device.is_cuda and solver_name == "mujoco_cpu":
             continue
-        if device.is_cpu and solver_name in ("mujoco_warp", "steel_colored"):
+        if device.is_cpu and solver_name in ("mujoco_warp", "mujoco_warp_mocap", "steel_colored"):
             # On CPU the colored mode runs the serial propagation sweep.
             continue
 
@@ -932,6 +935,9 @@ for device in devices:
             devices=[device],
             solver_fn=solver_fn,
         )
+        if solver_name == "mujoco_warp_mocap":
+            # No other scene has a root that this mode exports differently.
+            continue
         if solver_name.startswith("steel"):
             add_function_test(
                 TestKinematicLinksCanonical,

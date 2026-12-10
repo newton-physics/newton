@@ -3,8 +3,6 @@
 
 """Unit tests for the Kamino SCC solver."""
 
-from __future__ import annotations
-
 import unittest
 from itertools import product
 from types import SimpleNamespace

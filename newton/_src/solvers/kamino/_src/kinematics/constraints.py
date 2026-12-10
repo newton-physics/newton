@@ -5,8 +5,6 @@
 Provides mechanisms to define and manage constraints and their associated input/output data.
 """
 
-from __future__ import annotations
-
 import numpy as np
 import warp as wp
 
