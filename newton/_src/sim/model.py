@@ -543,7 +543,7 @@ class Model:
         "tendon_guide_type": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_radius": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_orientation": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
-        "tendon_guide_initial_wraps": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "tendon_guide_initial_turns": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_wrap_split_count": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_wrap_split_ratio": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "_tendon_wrap_capacity": AttributeSpec(AttributeFrequency.TENDON),
@@ -1436,7 +1436,7 @@ class Model:
         self._tendon_wrap_boundary_count: int = 0
         self._tendon_wrap_capacity: np.ndarray | None = None
         self._tendon_wrap_layout = ""
-        self.tendon_guide_initial_wraps: wp.array[wp.int32] | None = None
+        self.tendon_guide_initial_turns: wp.array[wp.int32] | None = None
         """Initial extra roller turns (-1 for the signed short arc), shape [tendon_guide_count]."""
         self.tendon_guide_mu: wp.array[wp.float32] | None = None
         """Friction coefficient [dimensionless] at each tendon guide, shape [tendon_guide_count], float."""

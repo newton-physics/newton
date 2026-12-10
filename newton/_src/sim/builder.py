@@ -2608,7 +2608,7 @@ class ModelBuilder:
         """Fixed arc piece count per guide; -1 selects runtime sizing."""
         self.tendon_guide_wrap_split_ratio: list[float] = []
         """Target tension ratio for each automatically split roller."""
-        self.tendon_guide_initial_wraps: list[int] = []
+        self.tendon_guide_initial_turns: list[int] = []
         """Initial extra roller turns; -1 selects the signed short arc."""
         self.tendon_guide_mu: list[float] = []
         """Friction coefficient at each tendon guide."""
@@ -8997,16 +8997,16 @@ class ModelBuilder:
                     or not 0 <= cells < 2**31 - 1
                 ):
                     raise ValueError("wrap_split_count must be a nonnegative integer")
-            turns = guide.initial_wraps
+            turns = guide.initial_turns
             if turns is not None:
                 if guide_type != TendonGuideType.ROLLER or index in (0, len(route) - 1):
-                    raise ValueError("initial_wraps requires an internal roller")
+                    raise ValueError("initial_turns requires an internal roller")
                 if (
                     isinstance(turns, (bool, np.bool_))
                     or not self._is_integer_scalar(turns)
                     or not 0 <= int(turns) <= 2**31 - 1
                 ):
-                    raise ValueError("initial_wraps must be a nonnegative int32")
+                    raise ValueError("initial_turns must be a nonnegative int32")
                 turns = int(turns)
 
             values = {}
@@ -9051,7 +9051,7 @@ class ModelBuilder:
                     guide_type=guide_type,
                     radius=values["radius"],
                     orientation=guide.orientation,
-                    initial_wraps=turns,
+                    initial_turns=turns,
                     wrap_split_count=cells,
                     wrap_split_ratio=ratio,
                     mu=values["friction coefficient"],
@@ -9073,7 +9073,7 @@ class ModelBuilder:
             self.tendon_guide_type.append(int(guide.guide_type))
             self.tendon_guide_radius.append(guide.radius)
             self.tendon_guide_orientation.append(guide.orientation)
-            self.tendon_guide_initial_wraps.append(-1 if guide.initial_wraps is None else guide.initial_wraps)
+            self.tendon_guide_initial_turns.append(-1 if guide.initial_turns is None else guide.initial_turns)
             cells = guide.wrap_split_count
             if cells is None:
                 cells = -1 if guide.guide_type == TendonGuideType.ROLLER else 0
@@ -17910,7 +17910,7 @@ class ModelBuilder:
                     requires_grad=requires_grad,
                 )
                 m.tendon_guide_orientation = wp.array(self.tendon_guide_orientation, dtype=wp.int32)
-                m.tendon_guide_initial_wraps = wp.array(self.tendon_guide_initial_wraps, dtype=wp.int32)
+                m.tendon_guide_initial_turns = wp.array(self.tendon_guide_initial_turns, dtype=wp.int32)
                 m.tendon_guide_wrap_split_count = wp.array(self.tendon_guide_wrap_split_count, dtype=wp.int32)
                 m.tendon_guide_wrap_split_ratio = wp.array(self.tendon_guide_wrap_split_ratio, dtype=wp.float64)
                 m.tendon_guide_mu = wp.array(self.tendon_guide_mu, dtype=wp.float32, requires_grad=requires_grad)

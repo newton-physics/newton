@@ -1904,7 +1904,7 @@ def _winding_fixture(
                 axis=axis,
                 mu=0.1,
                 orientation=winding,
-                initial_wraps=turns,
+                initial_turns=turns,
                 wrap_split_count=wrap_split_count,
                 dynamic=dynamic,
                 material_length=length - 0.02 if preload else length,
@@ -1952,7 +1952,9 @@ def test_dynamic_roller_wind_release_reengage(test, device):
                     (370, True),
                 )
                 saved = model.state()
-                for frame, (degrees, engaged) in enumerate(schedule):
+                fresh = model.state()
+                fresh_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, fresh)]
+                for degrees, engaged in schedule:
                     poses = state.body_q.numpy()
                     poses[1, 3:] = wp.quat_from_axis_angle(
                         wp.vec3(0, 1, 0), float(np.deg2rad(degrees - 180.0) * winding)
@@ -1974,17 +1976,21 @@ def test_dynamic_roller_wind_release_reengage(test, device):
                     test.assertAlmostEqual(material, expected_material, delta=2.0e-5)
                     ratio = np.exp(0.1 * abs(angle)) if engaged else 1.0
                     test.assertAlmostEqual(float(solver.tendon_guide_cap_ratio.numpy()[1]), ratio, places=5)
-                    if frame == 0:
+                    if degrees == 190:
                         saved.assign(state)
                         saved_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, saved)]
                     elif degrees == 10 or not engaged:
-                        for checkpoint in (saved, model.state()):
+                        for checkpoint, wrap, expected_lines in ((saved, 190, saved_lines), (fresh, 370, fresh_lines)):
                             test.assertAlmostEqual(
-                                get_tendon_total_lengths(solver, model, checkpoint)[0], expected_material, delta=2.0e-5
+                                get_tendon_total_lengths(solver, model, checkpoint)[0],
+                                4.0 + 0.1 * np.deg2rad(wrap),
+                                delta=2.0e-5,
                             )
                             lines = get_tendon_cable_lines(solver, model, checkpoint)
-                            for actual, expected in zip(lines, saved_lines, strict=True):
+                            for actual, expected in zip(lines, expected_lines, strict=True):
                                 np.testing.assert_allclose(actual.numpy(), expected, atol=1.0e-6)
+                            starts, ends = expected_lines
+                            np.testing.assert_allclose(ends[-1], starts[1], atol=1.0e-6)
                 solver.reset(state)
                 test.assertTrue(state.tendon_guide_active.numpy()[1])
                 test.assertAlmostEqual(np.rad2deg(state.tendon_guide_wrap_angle.numpy()[1]), 370.0, delta=0.002)
@@ -2005,7 +2011,7 @@ def test_dynamic_roller_winds_from_tangency(test, device):
                 axis=axis,
                 radius=0.1,
                 dynamic=True,
-                initial_wraps=0,
+                initial_turns=0,
                 material_length=3.0,
             ),
             newton.TendonGuide(body=right, offset=(-0.1, 0.0, 2.0), material_length=3.0),
@@ -2222,7 +2228,7 @@ def test_translated_roller_initial_wrap(test, device):
                         axis=tuple(normal),
                         radius=radius,
                         orientation=-1,
-                        initial_wraps=turns,
+                        initial_turns=turns,
                         dynamic=dynamic,
                         material_length=0.7,
                     ),
@@ -2267,7 +2273,7 @@ def test_translated_axis_aligned_wraps(test, device):
                     axis=(0.0, 1.0, 0.0),
                     mu=0.1,
                     material_length=0.1,
-                    initial_wraps=turns,
+                    initial_turns=turns,
                     dynamic=dynamic,
                 ),
                 newton.TendonGuide(body=end, offset=end_point, material_length=0.1),

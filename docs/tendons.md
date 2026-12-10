@@ -116,10 +116,10 @@ where `theta` is the angle across the contact. On a discretized wrap this bound 
 between neighboring arc pieces at their local angle. The exponent for each
 individual bound is capped at 20. A zero coefficient permits free slip.
 
-For a roller, `initial_wraps=0` selects the arc from the incoming
+For a roller, `initial_turns=0` selects the arc from the incoming
 to the outgoing tangent in the authored winding direction, from 0 to just
 under 360 degrees. Each extra turn adds a circumference: if the tangents are
-opposite, `initial_wraps=1` starts at 540 degrees. Omitting the option
+opposite, `initial_turns=1` starts at 540 degrees. Omitting the option
 keeps the original short-arc initialization. As the tendon moves, the solver
 tracks the wrap continuously, including when it unwinds through a full turn.
 For both fixed and dynamic rollers, each tangent point must move less than
@@ -158,7 +158,7 @@ step. `orientation` determines which signed side of the neighboring bypass
 span engages the roller. `tendon_activation_tol` on the solver adds a
 radius-relative activation gap to prevent state chattering near tangency.
 
-An explicit `initial_wraps` starts a dynamic roller engaged. While engaged,
+An explicit `initial_turns` starts a dynamic roller engaged. While engaged,
 it winds and unwinds like a fixed roller: passing from 370 to 350 degrees
 does not release it. Once the last turn unwinds to zero and the bypass is
 clear, the tendon detaches. Later contact starts a new wrap, with no turns
@@ -416,7 +416,7 @@ and reject unsupported semantics rather than silently discard them.
   when their centers are axially offset. Overlapping circles
   can have a valid external tangent; an internal tangent requires their center
   distance projected into the roller plane to exceed the sum of their radii.
-  With `initial_wraps=None`, a dynamic guide with a missing or collapsed initial bypass starts inactive.
+  With `initial_turns=None`, a dynamic guide with a missing or collapsed initial bypass starts inactive.
   Later undefined bypasses preserve its previous active state. Tilted-axis bypass
   tangents use an iterative solve; if it does not converge within the geometric and float32
   precision tolerance, routing emits a diagnostic, keeps the previous active

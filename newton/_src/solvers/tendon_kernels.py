@@ -388,7 +388,7 @@ def initialize_tendon_wraps(
     guide_radius: wp.array[float],
     guide_orientation: wp.array[int],
     guide_flags: wp.array[int],
-    initial_wraps: wp.array[int],
+    initial_turns: wp.array[int],
     seg_active: wp.array[int],
     seg_guide_l: wp.array[int],
     att_l: wp.array[wp.vec3],
@@ -417,7 +417,7 @@ def initialize_tendon_wraps(
                 wp.transform_vector(pose, guide_axis[guide]),
                 guide_radius[guide],
                 guide_orientation[guide],
-                initial_wraps[guide],
+                initial_turns[guide],
                 att_l[previous],
                 att_r[previous],
                 att_l[seg],
@@ -684,7 +684,7 @@ def update_tendon_guide_active(
     tendon_guide_offset: wp.array[wp.vec3],
     tendon_guide_axis: wp.array[wp.vec3],
     tendon_activation_tol: float,
-    initial_wraps: wp.array[int],
+    initial_turns: wp.array[int],
     accepted_active: wp.array[bool],
     accepted_wrap: wp.array[wp.float64],
     step_left: wp.array[wp.vec3],
@@ -706,7 +706,7 @@ def update_tendon_guide_active(
             continue
 
         # An explicitly threaded roller starts engaged even if the direct path misses it.
-        if initialize != 0 and initial_wraps[guide_idx] >= 0:
+        if initialize != 0 and initial_turns[guide_idx] >= 0:
             tendon_guide_active[guide_idx] = True
             continue
         # With less than half a turn of motion per tangent, one substep cannot unwind
