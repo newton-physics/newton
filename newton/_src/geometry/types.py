@@ -818,7 +818,8 @@ class Mesh:
         """
         Create a copy of this mesh, optionally with new vertices or indices.
 
-        Mesh data is copied independently; the SDF is shared when ``vertices`` and ``indices`` are omitted.
+        Mesh data is copied independently, except that a read-only texture array is shared; the SDF is
+        shared when ``vertices`` and ``indices`` are omitted.
 
         Args:
             vertices: New vertices to use (default: current vertices).
@@ -847,9 +848,10 @@ class Mesh:
             uvs=self.uvs.copy() if self.uvs is not None else None,
             color=self.color,
             opacity=self.opacity,
+            # Share a read-only texture (flag "W" unset), such as a UDIM atlas that owns its pixels.
             texture=self._texture
-            if isinstance(self._texture, str)
-            else (self._texture.copy() if self._texture is not None else None),
+            if self._texture is None or isinstance(self._texture, str) or not self._texture.flags["W"]
+            else self._texture.copy(),
             roughness=self._roughness,
             metallic=self._metallic,
             texture_transform=self._texture_transform,

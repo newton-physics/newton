@@ -1340,10 +1340,6 @@ class ViewerBase(ABC):
             return 0.0
         return float(np.median(radii[keep]))
 
-    def _arrow_scale(self) -> float:
-        """User multiplier on contact-arrow length and pixel width. Default 1.0."""
-        return 1.0
-
     def _joint_scale(self) -> float:
         """User multiplier on joint-axis line length. Default 1.0."""
         return 1.0
@@ -3308,6 +3304,13 @@ class ViewerBase(ABC):
 
     # creates meshes and instances for each shape in the Model
     def _populate_shapes(self):
+        """Group the model's shapes into instance batches.
+
+        Shapes that agree on every input of their render geometry and batch form a group, whose geometry and
+        batch are resolved once. Groups are visited in the order of their first shape, so geometry and batches
+        are created, and named, in the order a pass over the shapes would create them. Each batch lists its
+        shapes in index order.
+        """
         # convert to NumPy
         shape_body = self.model.shape_body.numpy()
         shape_geo_src = self.model.shape_source
@@ -3322,136 +3325,163 @@ class ViewerBase(ABC):
         shape_display_opacity = self.model.shape_opacity.numpy() if self.model.shape_opacity is not None else None
         shape_sdf_index = self._shape_sdf_index_host
         shape_count = len(shape_body)
-        shape_opacity = np.ones(shape_count) if shape_display_opacity is None else shape_display_opacity.astype(float)
-        # Clamp to [0, 1] like max(0.0, min(1.0, opacity)), which also maps NaN to one.
-        shape_opacity = np.where(shape_opacity < 1.0, shape_opacity, 1.0)
-        shape_opacity = np.where(shape_opacity > 0.0, shape_opacity, 0.0)
-        shape_transparent = shape_opacity < OPAQUE_OPACITY_THRESHOLD
-        shape_opacity = shape_opacity.astype(np.float32)
         shape_transparent_mask = np.zeros(shape_count, dtype=bool)
         # Variant rows are instanced per notify from the variant shape they hold, see _variant_instances().
         variant_row = (
             self.model._shape_variant_row.numpy() if self.model._has_variant_rows else np.zeros(shape_count, bool)
         )
 
-        # Assign shapes to batches here; their instance data is gathered per batch below.
-        renders = []
-        render_ids = {}
-        shape_render = np.zeros(shape_count, dtype=np.int64)
-        batches = {}
-        batch_shapes = {}
-        fallback_colors = np.zeros((shape_count, 3), dtype=np.float32) if shape_display_color is None else None
-        for s in range(shape_count):
-            # skip shapes from non-visible worlds and variant rows
-            if not self._should_render_world(int(shape_world[s])) or variant_row[s]:
-                continue
+        # skip shapes from non-visible worlds and variant rows
+        keep = ~variant_row
+        if self._visible_worlds is not None:
+            keep &= (shape_world == -1) | np.isin(shape_world, list(self._visible_worlds))
 
-            geo_type = shape_geo_type[s]
-            geo_scale = [float(v) for v in shape_geo_scale[s]]
+        # Gaussians bypass the mesh instancing pipeline; render as point clouds.
+        is_gaussian = shape_geo_type == int(newton.GeoType.GAUSSIAN)
+        for s in np.flatnonzero(keep & is_gaussian).tolist():
             geo_src = shape_geo_src[s]
-
-            # Gaussians bypass the mesh instancing pipeline; render as point clouds.
-            if geo_type == newton.GeoType.GAUSSIAN:
-                if isinstance(geo_src, newton.Gaussian):
-                    parent = shape_body[s]
-                    xform = transform_from_array(shape_transform[s])
-                    gname = self._qualify(f"/model/gaussians/gaussian_{s}")
-                    self._gaussian_instances.append(
-                        (gname, geo_src, int(parent), xform, int(shape_world[s]), int(shape_flags[s]), parent == -1)
-                    )
-                continue
-
-            sdf_idx = int(shape_sdf_index[s]) if shape_sdf_index is not None else -1
-            # Shapes that share a source and its render options share render geometry.
-            # Mesh-class geometry depends on the scale only through its mirroring sign.
-            if geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH):
-                scale_key = geo_scale[0] * geo_scale[1] * geo_scale[2] < 0.0
-            else:
-                scale_key = tuple(geo_scale)
-            render_key = (
-                int(geo_type),
-                scale_key,
-                float(shape_geo_thickness[s]),
-                bool(shape_geo_is_solid[s]),
-                id(geo_src),
-                int(shape_flags[s]),
-                sdf_idx >= 0,
-            )
-            render = render_ids.get(render_key)
-            if render is None:
-                render = len(renders)
-                render_ids[render_key] = render
-                renders.append(
-                    self._shape_render_geometry(
-                        geo_type,
-                        geo_scale,
-                        float(shape_geo_thickness[s]),
-                        bool(shape_geo_is_solid[s]),
-                        geo_src,
-                        int(shape_flags[s]),
-                        sdf_idx,
-                    )
+            if isinstance(geo_src, newton.Gaussian):
+                parent = shape_body[s]
+                xform = transform_from_array(shape_transform[s])
+                gname = self._qualify(f"/model/gaussians/gaussian_{s}")
+                self._gaussian_instances.append(
+                    (gname, geo_src, int(parent), xform, int(shape_world[s]), int(shape_flags[s]), parent == -1)
                 )
-            shape_render[s] = render
+        shapes = np.flatnonzero(keep & ~is_gaussian)
 
-            # shape options
-            static = shape_body[s] == -1
-            transparent = bool(shape_transparent[s])
-            shape_transparent_mask[s] = transparent
-            batch = batches.get((render, static, transparent))
-            if batch is None:
-                geo_hash, mesh_name, flags, _material, _uses_scale = renders[render]
-                batch = self._shape_batch(geo_hash, mesh_name, geo_type, static, flags, transparent)
-                batches[render, static, transparent] = batch
-            batch_shapes.setdefault(id(batch), []).append(s)
+        if shape_display_opacity is None:
+            opacity = np.ones(len(shapes))
+        else:
+            # Clamp as max(0, min(1, x)) does, which maps NaN to 1; adding 0.0 turns -0.0 into 0.0.
+            opacity = np.fmax(0.0, np.fmin(1.0, shape_display_opacity[shapes].astype(np.float64))) + 0.0
+        transparent = opacity < OPAQUE_OPACITY_THRESHOLD
+        shape_transparent_mask[shapes] = transparent
 
-            if fallback_colors is not None:
-                uses_scale = renders[render][4]
-                if (shape_flags[s] & int(newton.ShapeFlags.COLLIDE_SHAPES)) == 0:
-                    color = (0.5, 0.5, 0.5)
-                else:
-                    # Use shape index for color to ensure each collision shape has a different color
-                    color = self._shape_color_map(s)
-                if uses_scale and geo_src.color is not None:
-                    color = geo_src.color[0:3]
-                if geo_type == newton.GeoType.PLANE:
-                    color = (0.125, 0.125, 0.15)
-                fallback_colors[s] = np.asarray(wp.vec3(*color))
+        batches = []
+        if len(shapes):
+            # One row per shape with every input of its render geometry and batch; adding 0.0 turns -0.0 into 0.0.
+            _, source_index = np.unique(
+                np.fromiter(map(id, shape_geo_src), dtype=np.uint64, count=shape_count), return_inverse=True
+            )
+            sdf = shape_sdf_index[shapes] >= 0 if shape_sdf_index is not None else np.zeros(len(shapes), bool)
+            geo_types = shape_geo_type[shapes]
+            mesh = (geo_types == int(newton.GeoType.MESH)) | (geo_types == int(newton.GeoType.CONVEX_MESH))
+            render_scales = shape_geo_scale[shapes].astype(np.float64)
+            # Mesh geometry is shared across instance scales of the same handedness.
+            mirrored = np.prod(render_scales[mesh], axis=1) < 0.0
+            render_scales[mesh] = 1.0
+            render_scales[mesh, 0] = np.where(mirrored, -1.0, 1.0)
+            key = (
+                np.column_stack(
+                    (
+                        source_index[shapes],
+                        geo_types,
+                        render_scales,
+                        shape_geo_thickness[shapes],
+                        shape_geo_is_solid[shapes],
+                        shape_flags[shapes],
+                        sdf,
+                        shape_body[shapes] == -1,
+                        transparent,
+                    )
+                ).astype(np.float64)
+                + 0.0
+            )
+            # Group by a hash of each row, much faster to sort than the rows themselves.
+            row_hash = np.full(len(key), 0xCBF29CE484222325, dtype=np.uint64)
+            for column in key.view(np.uint64).T:
+                row_hash ^= column
+                row_hash *= np.uint64(0x100000001B3)
+                row_hash ^= row_hash >> np.uint64(29)
+            _, first, group = np.unique(row_hash, return_index=True, return_inverse=True)
+            if not np.array_equal(key[first[group]], key):
+                # Two different rows share a hash, or a row holds NaN.
+                _, first, group = np.unique(key, axis=0, return_index=True, return_inverse=True)
+            # Number the groups in the order of their first shape.
+            order = np.argsort(first, kind="stable")
+            rank = np.empty_like(order)
+            rank[order] = np.arange(len(order))
+            group = rank[group.reshape(-1)]
+            first = first[order]
+
+            group_count = len(first)
+            group_batch = np.empty(group_count, dtype=np.intp)
+            group_material = np.empty((group_count, 4), dtype=np.float32)
+            group_uses_scale = np.empty(group_count, dtype=bool)
+            group_has_source_color = np.zeros(group_count, dtype=bool)
+            group_source_color = np.zeros((group_count, 3), dtype=np.float32)
+            batch_ordinals = {}
+            for g, i in enumerate(first.tolist()):
+                s = int(shapes[i])
+                geo_type = shape_geo_type[s]
+                geo_src = shape_geo_src[s]
+                sdf_idx = int(shape_sdf_index[s]) if shape_sdf_index is not None else -1
+                geo_hash, mesh_name, flags, material, uses_scale = self._shape_render_geometry(
+                    geo_type,
+                    [float(v) for v in shape_geo_scale[s]],
+                    float(shape_geo_thickness[s]),
+                    bool(shape_geo_is_solid[s]),
+                    geo_src,
+                    int(shape_flags[s]),
+                    sdf_idx,
+                )
+                batch = self._shape_batch(
+                    geo_hash, mesh_name, geo_type, shape_body[s] == -1, flags, bool(transparent[i])
+                )
+                ordinal = batch_ordinals.get(id(batch))
+                if ordinal is None:
+                    ordinal = batch_ordinals[id(batch)] = len(batches)
+                    batches.append(batch)
+                group_batch[g] = ordinal
+                group_material[g] = np.asarray(material, dtype=np.float32)
+                group_uses_scale[g] = uses_scale
+                if uses_scale and shape_display_color is None and geo_src.color is not None:
+                    group_has_source_color[g] = True
+                    group_source_color[g] = np.asarray(geo_src.color[0:3], dtype=np.float32)
+
+            scales = np.where(group_uses_scale[group][:, None], shape_geo_scale[shapes], np.float32(1.0))
+            if shape_display_color is not None:
+                colors = shape_display_color[shapes]
+            else:
+                # Use the shape index for color to ensure each collision shape has a different color
+                palette = np.array(
+                    [self._shape_color_map(i) for i in range(len(newton.ModelBuilder._SHAPE_COLOR_PALETTE))],
+                    dtype=np.float32,
+                )
+                colors = palette[shapes % len(palette)]
+                colors[(shape_flags[shapes] & int(newton.ShapeFlags.COLLIDE_SHAPES)) == 0] = 0.5
+                has_source_color = group_has_source_color[group]
+                colors[has_source_color] = group_source_color[group][has_source_color]
+                colors[shape_geo_type[shapes] == int(newton.GeoType.PLANE)] = (0.125, 0.125, 0.15)
+
+            # Order the instances by batch, keeping shape order within each batch.
+            instance_batch = group_batch[group]
+            by_batch = np.argsort(instance_batch, kind="stable")
+            offsets = np.concatenate(([0], np.cumsum(np.bincount(instance_batch, minlength=len(batches))))).tolist()
+            populated = {
+                "parents": shape_body[shapes].astype(np.int32),
+                "xforms": shape_transform[shapes].astype(np.float32).reshape(-1, 7),
+                "scales": scales.astype(np.float32).reshape(-1, 3),
+                "colors": colors.astype(np.float32).reshape(-1, 3),
+                "opacities": opacity.astype(np.float32),
+                "materials": group_material[group].reshape(-1, 4),
+                "worlds": shape_world[shapes].astype(np.int32),
+                "model_shapes": shapes.astype(np.int32),
+            }
+            populated = {name: values[by_batch] for name, values in populated.items()}
+            for b, batch in enumerate(batches):
+                lo, hi = offsets[b], offsets[b + 1]
+                batch._populated = {name: values[lo:hi] for name, values in populated.items()}
+                batch.model_shapes = batch._populated["model_shapes"]
 
         self._shape_transparent_mask = shape_transparent_mask
         self._shape_batches_have_transparency = bool(np.any(shape_transparent_mask))
 
-        render_materials = np.asarray([render[3] for render in renders], dtype=np.float32).reshape(-1, 4)
-        render_uses_scale = np.asarray([render[4] for render in renders], dtype=bool)
-        shape_colors = shape_display_color if shape_display_color is not None else fallback_colors
-        for batch in self._shape_instances.values():
-            shapes = batch_shapes.get(id(batch))
-            if shapes is None:
-                continue
-            shapes = np.asarray(shapes, dtype=np.int32)
-            render = shape_render[shapes]
-            scales = shape_geo_scale[shapes].astype(np.float32)
-            scales[~render_uses_scale[render]] = 1.0
-            batch._populated = {
-                "parents": shape_body[shapes].astype(np.int32),
-                "xforms": shape_transform[shapes].astype(np.float32).reshape(-1, 7),
-                "scales": scales,
-                "colors": shape_colors[shapes].astype(np.float32),
-                "opacities": shape_opacity[shapes],
-                "materials": render_materials[render],
-                "worlds": shape_world[shapes].astype(np.int32),
-                "model_shapes": shapes,
-            }
-            batch.model_shapes = shapes
-
         # Build shape -> batch reference mapping for change signalling
-        shape_to_batch: list[ViewerBase.ShapeInstances | None] = [None] * shape_count
-        for batch in self._shape_instances.values():
-            if getattr(batch, "_populated", None) is None:
-                batch._freeze_populated()
-            for s_idx in batch.model_shapes:
-                shape_to_batch[s_idx] = batch
-        self._shape_to_batch = shape_to_batch
+        shape_to_batch = np.full(shape_count, None, dtype=object)
+        for batch in batches:
+            shape_to_batch[batch.model_shapes] = batch
+        self._shape_to_batch = shape_to_batch.tolist()
         self._variant_shape_render = None
         self._select_shape_instances()
 

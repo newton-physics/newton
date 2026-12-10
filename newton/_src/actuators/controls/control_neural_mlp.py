@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 import warp as wp
 
 from ...utils.deprecation import warn_deprecation
-from ..space import DriveOutputSpace
+from ..space import OutputSpace
 from ..utils import (
     _TORCH_CHECKPOINT_DEPRECATION_MSG,
     _looks_like_torch_checkpoint,
@@ -26,7 +26,7 @@ from ._linearization import (
     _gather_slot_state_kernel,
     _linear_force,
 )
-from .base import DriveBase
+from .base import ActuatorControlBase
 
 if typing.TYPE_CHECKING:
     import torch
@@ -175,8 +175,8 @@ def _output_and_state_grads_kernel(
     dtau_dqd[i] = in_grad[i, vel_col] * vel_scale * effort_scale
 
 
-class DriveNeuralMLP(DriveBase):
-    """MLP-based neural network actuator drive.
+class ActuatorControlNeuralMLP(ActuatorControlBase):
+    """MLP-based neural network actuator control.
 
     Uses a pre-trained MLP to compute joint effort from concatenated, scaled
     position-error and joint-velocity history. The output is multiplied by
@@ -202,8 +202,8 @@ class DriveNeuralMLP(DriveBase):
     SHARED_PARAMS: ClassVar[set[str]] = {"model_path", "output_space"}
 
     @dataclass
-    class State(DriveBase.State):
-        """History buffers for the MLP drive."""
+    class State(ActuatorControlBase.State):
+        """History buffers for the MLP control."""
 
         pos_error_history: torch.Tensor | wp.array2d[float] | None = None
         """Position error history, shape [history_length, actuator_count]."""
@@ -235,17 +235,17 @@ class DriveNeuralMLP(DriveBase):
     @classmethod
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
         if "model_path" not in args:
-            raise ValueError("DriveNeuralMLP requires 'model_path' argument")
+            raise ValueError("ActuatorControlNeuralMLP requires 'model_path' argument")
         model_path = args["model_path"]
         if not model_path:
-            raise ValueError("DriveNeuralMLP requires a non-empty 'model_path'")
+            raise ValueError("ActuatorControlNeuralMLP requires a non-empty 'model_path'")
         return {
             "model_path": model_path,
-            "output_space": DriveOutputSpace(args.get("output_space", DriveOutputSpace.EFFORT)),
+            "output_space": OutputSpace(args.get("output_space", OutputSpace.EFFORT)),
         }
 
-    def __init__(self, model_path: str, *, output_space: DriveOutputSpace = DriveOutputSpace.EFFORT):
-        """Initialize the MLP drive from a checkpoint file.
+    def __init__(self, model_path: str, *, output_space: OutputSpace = OutputSpace.EFFORT):
+        """Initialize the MLP control from a checkpoint file.
 
         Args:
             model_path: Path to the ``.onnx`` checkpoint or the pt2 archive
@@ -254,7 +254,7 @@ class DriveNeuralMLP(DriveBase):
             output_space: Interpretation of checkpoint outputs, EFFORT or DUTY.
                 The checkpoint must be trained for these units.
         """
-        self.output_space = DriveOutputSpace(output_space)
+        self.output_space = OutputSpace(output_space)
         self.model_path = model_path
         self._is_torch_checkpoint = _looks_like_torch_checkpoint(model_path)
 
@@ -348,7 +348,7 @@ class DriveNeuralMLP(DriveBase):
         out_shape = runtime({self._net_input_name: self._net_input})[self._net_output_name].shape
         if out_shape != (num_actuators, 1):
             raise ValueError(
-                f"DriveNeuralMLP: network output '{self._net_output_name}' has shape {out_shape}, "
+                f"ActuatorControlNeuralMLP: network output '{self._net_output_name}' has shape {out_shape}, "
                 f"expected {(num_actuators, 1)} (one scalar effort per actuator)"
             )
 
@@ -366,7 +366,7 @@ class DriveNeuralMLP(DriveBase):
     """
 
     #: The network enters the general implicit solve as a per-step-linearized
-    #: in-kernel law (see :meth:`prepare_implicit`), like any other drive.
+    #: in-kernel law (see :meth:`prepare_implicit`), like any other control.
     evaluate_force = _linear_force
 
     def _implicit_supported(self) -> bool:
@@ -399,7 +399,7 @@ class DriveNeuralMLP(DriveBase):
         vel_indices: wp.array[wp.uint32],
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
-        drive_state: DriveNeuralMLP.State | None,
+        control_state: ActuatorControlNeuralMLP.State | None,
         dt: float,
         inv_mass: wp.array[float] | None = None,
         device: wp.Device | None = None,
@@ -414,7 +414,7 @@ class DriveNeuralMLP(DriveBase):
         as the linearized force law. Called once per step before the solve.
         """
         if inv_mass is None:
-            raise ValueError("DriveNeuralMLP.prepare_implicit requires inv_mass (the per-slot response)")
+            raise ValueError("ActuatorControlNeuralMLP.prepare_implicit requires inv_mass (the per-slot response)")
         device = device or self._device
         n = self._num_actuators
         wp.launch(
@@ -499,15 +499,15 @@ class DriveNeuralMLP(DriveBase):
             device=device,
         )
 
-    def state(self, num_actuators: int, device: wp.Device) -> DriveNeuralMLP.State:
+    def state(self, num_actuators: int, device: wp.Device) -> ActuatorControlNeuralMLP.State:
         if self._is_torch_checkpoint:
             import torch
 
-            return DriveNeuralMLP.State(
+            return ActuatorControlNeuralMLP.State(
                 pos_error_history=torch.zeros(self.history_length, num_actuators, device=self._torch_device),
                 vel_history=torch.zeros(self.history_length, num_actuators, device=self._torch_device),
             )
-        return DriveNeuralMLP.State(
+        return ActuatorControlNeuralMLP.State(
             pos_error_history=wp.zeros((self.history_length, num_actuators), dtype=wp.float32, device=device),
             vel_history=wp.zeros((self.history_length, num_actuators), dtype=wp.float32, device=device),
         )
@@ -524,7 +524,7 @@ class DriveNeuralMLP(DriveBase):
         target_pos_indices: wp.array[wp.uint32],
         target_vel_indices: wp.array[wp.uint32],
         output: wp.array[float],
-        state: DriveNeuralMLP.State,
+        state: ActuatorControlNeuralMLP.State,
         dt: float,
         device: wp.Device | None = None,
         *,
@@ -596,8 +596,8 @@ class DriveNeuralMLP(DriveBase):
 
     def update_state(
         self,
-        current_state: DriveNeuralMLP.State,
-        next_state: DriveNeuralMLP.State,
+        current_state: ActuatorControlNeuralMLP.State,
+        next_state: ActuatorControlNeuralMLP.State,
     ) -> None:
         if next_state is None:
             return
@@ -632,7 +632,7 @@ class DriveNeuralMLP(DriveBase):
         vel_indices: wp.array[wp.uint32],
         target_pos_indices: wp.array[wp.uint32],
         forces: wp.array[float],
-        state: DriveNeuralMLP.State,
+        state: ActuatorControlNeuralMLP.State,
     ) -> None:
         import torch
 

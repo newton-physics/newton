@@ -737,7 +737,9 @@ class Example:
         self.model.set_gravity((0.0, 0.0, 0.0))
 
         # Preserve cable-pulley friction state and preallocate it before CUDA graph capture.
-        self.collision_pipeline = newton.CollisionPipeline(self.model, contact_matching="latest")
+        self.collision_pipeline = newton.CollisionPipeline(
+            self.model, contact_matching="latest", include_static_kinematic_pairs=False
+        )
         self.solver = newton.solvers.SolverVBD(
             self.model,
             iterations=sim_iterations,
