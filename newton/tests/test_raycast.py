@@ -810,6 +810,165 @@ def test_intersect_ray(test: TestRaycast, device: str, backend: str = "warp"):
         test.assertEqual(model.optix_shapes.out_of_cell.numpy()[0], 0)
 
 
+def test_intersect_ray_face_ids(test: TestRaycast, device: str, backend: str = "warp"):
+    """Report the nearest mesh triangle and clear its ID for other winners."""
+    # The farther triangles come first so choosing the first face cannot pass.
+    mesh = newton.Mesh(
+        np.array(
+            [
+                [-1, -1, -0.5],
+                [1, -1, -0.5],
+                [1, 1, -0.5],
+                [-1, 1, -0.5],
+                [-1, -1, 0],
+                [1, -1, 0],
+                [1, 1, 0],
+                [-1, 1, 0],
+            ],
+            dtype=np.float32,
+        ),
+        np.array([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7], dtype=np.int32),
+        compute_inertia=False,
+    )
+    builder = newton.ModelBuilder()
+    global_mesh = builder.add_shape_mesh(-1, mesh=mesh, xform=wp.transform(wp.vec3(4.0, 0.0, 0.0), wp.quat_identity()))
+    global_sphere = builder.add_shape_sphere(
+        -1, radius=0.25, xform=wp.transform(wp.vec3(0.5, -0.5, 1.0), wp.quat_identity())
+    )
+    builder.begin_world()
+    world_mesh = builder.add_shape_mesh(-1, mesh=mesh)
+    world_sphere = builder.add_shape_sphere(
+        -1, radius=0.25, xform=wp.transform(wp.vec3(4.5, -0.5, -1.0), wp.quat_identity())
+    )
+    builder.end_world()
+    model = builder.finalize(device=device)
+    if backend == "optix":
+        model.bvh_build_shapes(model.state(), backend="optix")
+
+    origins = wp.array(
+        [
+            [0.5, 0.0, 2.0],  # world mesh, nearest face 2
+            [-0.5, 0.0, 2.0],  # world mesh, nearest face 3
+            [0.5, -0.5, 2.0],  # global sphere in front of world mesh
+            [4.5, -0.5, 2.0],  # global mesh in front of world sphere
+            [3.5, 0.0, 2.0],  # global mesh, face 3
+            [10.0, 0.0, 2.0],  # miss
+            [0.5, -0.5, -2.0],  # world mesh, nearest face 0 from below
+            [4.5, -0.5, -2.0],  # world sphere in front of global mesh
+            [4.5, -0.5, 2.0],  # global-only ray
+        ],
+        dtype=wp.vec3,
+        device=device,
+    )
+    directions = wp.array([[0, 0, -1]] * 6 + [[0, 0, 1]] * 2 + [[0, 0, -1]], dtype=wp.vec3, device=device)
+    worlds = wp.array([0] * 8 + [-1], dtype=wp.int32, device=device)
+    dist = wp.empty(9, dtype=wp.float32, device=device)
+    shapes = wp.empty(9, dtype=wp.int32, device=device)
+    faces = wp.full(9, 99, dtype=wp.int32, device=device)
+    normals = wp.empty(9, dtype=wp.vec3, device=device)
+    dist_without = wp.empty_like(dist)
+    shapes_without = wp.empty_like(shapes)
+    normals_without = wp.empty_like(normals)
+
+    newton.intersect_ray(
+        model,
+        backend=backend,
+        ray_origins=origins,
+        ray_directions=directions,
+        ray_worlds=worlds,
+        out_dist=dist,
+        out_shape_id=shapes,
+        out_face_id=faces,
+        out_normal=normals,
+    )
+    newton.intersect_ray(
+        model,
+        backend=backend,
+        ray_origins=origins,
+        ray_directions=directions,
+        ray_worlds=worlds,
+        out_dist=dist_without,
+        out_shape_id=shapes_without,
+        out_normal=normals_without,
+    )
+    np.testing.assert_array_equal(
+        shapes.numpy(),
+        [world_mesh, world_mesh, global_sphere, global_mesh, global_mesh, -1, world_mesh, world_sphere, global_mesh],
+    )
+    np.testing.assert_array_equal(faces.numpy(), [2, 3, -1, 2, 3, -1, 0, -1, 2])
+    np.testing.assert_allclose(dist.numpy(), [2.0, 2.0, 0.75, 2.0, 2.0, -1.0, 1.5, 0.75, 2.0], atol=1e-5)
+    for actual, without in ((dist, dist_without), (shapes, shapes_without), (normals, normals_without)):
+        np.testing.assert_array_equal(actual.numpy(), without.numpy())
+
+    face_only = wp.full(9, 99, dtype=wp.int32, device=device)
+    newton.intersect_ray(
+        model,
+        backend=backend,
+        ray_origins=origins,
+        ray_directions=directions,
+        ray_worlds=worlds,
+        out_face_id=face_only,
+    )
+    np.testing.assert_array_equal(face_only.numpy(), faces.numpy())
+
+
+def test_intersect_ray_convex_mesh_face_ids(test: TestRaycast, device: str, backend: str = "warp"):
+    """Report the authored triangle of a convex mesh hit."""
+    vertices = np.array(
+        [
+            [-1, -1, 0],
+            [1, -1, 0],
+            [1, 1, 0],
+            [-1, 1, 0],
+            [-1, -1, -1],
+            [1, -1, -1],
+            [1, 1, -1],
+            [-1, 1, -1],
+        ],
+        dtype=np.float32,
+    )
+    indices = np.array(
+        [
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 6, 5],
+            [4, 7, 6],
+            [0, 4, 5],
+            [0, 5, 1],
+            [1, 5, 6],
+            [1, 6, 2],
+            [2, 6, 7],
+            [2, 7, 3],
+            [3, 7, 4],
+            [3, 4, 0],
+        ],
+        dtype=np.int32,
+    ).flatten()
+    builder = newton.ModelBuilder()
+    builder.begin_world()
+    shape = builder.add_shape_convex_hull(-1, mesh=newton.Mesh(vertices, indices, compute_inertia=False))
+    builder.end_world()
+    model = builder.finalize(device=device)
+    if backend == "optix":
+        model.bvh_build_shapes(model.state(), backend="optix")
+    origins = wp.array([[0.5, 0.0, 2.0], [-0.5, 0.0, 2.0]], dtype=wp.vec3, device=device)
+    directions = wp.array([[0.0, 0.0, -1.0]] * 2, dtype=wp.vec3, device=device)
+    worlds = wp.array([0, 0], dtype=wp.int32, device=device)
+    shapes = wp.empty(2, dtype=wp.int32, device=device)
+    faces = wp.empty(2, dtype=wp.int32, device=device)
+    newton.intersect_ray(
+        model,
+        backend=backend,
+        ray_origins=origins,
+        ray_directions=directions,
+        ray_worlds=worlds,
+        out_shape_id=shapes,
+        out_face_id=faces,
+    )
+    np.testing.assert_array_equal(shapes.numpy(), [shape, shape])
+    np.testing.assert_array_equal(faces.numpy(), [0, 1])
+
+
 def test_intersect_ray_world_planes(test: TestRaycast, device: str, backend: str = "warp"):
     rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.25 * np.pi)
 
@@ -931,6 +1090,7 @@ def test_intersect_ray_heightfield_uses_finalize_bvh(test: TestRaycast, device: 
     worlds = wp.array(np.array([0], dtype=np.int32), dtype=wp.int32, device=device)
     out_dist = wp.empty(shape=1, dtype=float, device=device)
     out_shape_id = wp.empty(shape=1, dtype=wp.int32, device=device)
+    out_face_id = wp.full(shape=1, value=7, dtype=wp.int32, device=device)
 
     newton.intersect_ray(
         model,
@@ -940,10 +1100,12 @@ def test_intersect_ray_heightfield_uses_finalize_bvh(test: TestRaycast, device: 
         ray_worlds=worlds,
         out_dist=out_dist,
         out_shape_id=out_shape_id,
+        out_face_id=out_face_id,
     )
 
     np.testing.assert_allclose(out_dist.numpy(), np.array([2.0], dtype=np.float32), atol=1e-5)
     np.testing.assert_array_equal(out_shape_id.numpy(), np.array([shape_id], dtype=np.int32))
+    np.testing.assert_array_equal(out_face_id.numpy(), np.array([-1], dtype=np.int32))
 
 
 def test_intersect_ray_heightfield_flat_at_min_z(test: TestRaycast, device: str):
@@ -1073,8 +1235,14 @@ add_function_test(
     devices=devices,
 )
 add_function_test(TestRaycast, "test_intersect_ray", test_intersect_ray, devices=devices)
+add_function_test(TestRaycast, "test_intersect_ray_face_ids", test_intersect_ray_face_ids, devices=devices)
+add_function_test(
+    TestRaycast, "test_intersect_ray_convex_mesh_face_ids", test_intersect_ray_convex_mesh_face_ids, devices=devices
+)
 for test_func in (
     test_intersect_ray,
+    test_intersect_ray_face_ids,
+    test_intersect_ray_convex_mesh_face_ids,
     test_intersect_ray_global_world,
     test_intersect_ray_heightfield_uses_finalize_bvh,
     test_intersect_ray_world_planes,
@@ -1158,6 +1326,7 @@ def test_intersect_ray_misses_when_no_shape_is_selected(test: TestRaycast, devic
     worlds = wp.array(np.array([-1], dtype=np.int32), dtype=wp.int32, device=device)
     out_dist = wp.full(shape=1, value=5.0, dtype=float, device=device)
     out_shape_id = wp.full(shape=1, value=7, dtype=wp.int32, device=device)
+    out_face_id = wp.full(shape=1, value=7, dtype=wp.int32, device=device)
     out_normal = wp.full(shape=1, value=wp.vec3(1.0, 1.0, 1.0), dtype=wp.vec3, device=device)
     newton.intersect_ray(
         model,
@@ -1166,11 +1335,13 @@ def test_intersect_ray_misses_when_no_shape_is_selected(test: TestRaycast, devic
         ray_worlds=worlds,
         out_dist=out_dist,
         out_shape_id=out_shape_id,
+        out_face_id=out_face_id,
         out_normal=out_normal,
     )
 
     np.testing.assert_array_equal(out_dist.numpy(), np.array([-1.0], dtype=np.float32))
     np.testing.assert_array_equal(out_shape_id.numpy(), np.array([-1], dtype=np.int32))
+    np.testing.assert_array_equal(out_face_id.numpy(), np.array([-1], dtype=np.int32))
     np.testing.assert_array_equal(out_normal.numpy(), np.zeros((1, 3), dtype=np.float32))
 
 
