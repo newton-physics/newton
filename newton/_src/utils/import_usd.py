@@ -482,9 +482,9 @@ def parse_usd(
         convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
             Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
             loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
-            welds" in the articulation docs). CONNECT constraints targeting non-rigid static Xforms are always
-            preserved as MuJoCo-only equalities. Their authored endpoint positions must coincide at the
-            initial pose: the native row derives its second anchor from the first and the initial body poses.
+            welds" in the articulation docs). A CONNECT to a non-rigid static Xform is treated as a world
+            constraint. The two authored endpoint positions must coincide in the initial pose because the
+            MuJoCo equality derives its second anchor from the first and the initial body poses.
             If False, CONNECT and WELD constraints are preserved only in the ``mujoco:equality_constraint``
             custom-attribute namespace and finalize under ``model.mujoco.equality_constraint_*``.
             Joint equalities are always preserved this way.
@@ -2868,6 +2868,16 @@ def parse_usd(
                         target_prim = stage.GetPrimAtPath(target0)
                         stage_anchor = xform_cache.GetLocalToWorldTransform(target_prim).Transform(Gf.Vec3d(*local_pos))
                         anchor = wp.transform_point(incoming_world_xform, wp.vec3(*stage_anchor))
+                    elif static1 and target0 not in path_body_map:
+                        # For a rigid descendant target, localPos0 is expressed in
+                        # the target frame, not at its origin in the body frame.
+                        target_prim = stage.GetPrimAtPath(target0)
+                        body_prim = stage.GetPrimAtPath(_get_rigid_body_ancestor_path(target_prim))
+                        body_world = usd.get_transform(body_prim, local=False, xform_cache=xform_cache)
+                        local_pos = UsdPhysics.Joint(joint_prim).GetLocalPos0Attr().Get()
+                        target_world = xform_cache.GetLocalToWorldTransform(target_prim)
+                        offset_world = target_world.TransformDir(Gf.Vec3d(*local_pos))
+                        anchor = site0_local_pos + wp.quat_rotate_inv(body_world.q, wp.vec3(*offset_world))
                     else:
                         # Body/world targets use localPose0; sites use their body-local position.
                         anchor = (
@@ -2875,7 +2885,7 @@ def parse_usd(
                             if (_is_world_target(target0) or target0 in path_body_map)
                             else site0_local_pos
                         )
-                    if convert_mjc_equality_constraints and not (static0 or static1):
+                    if convert_mjc_equality_constraints:
                         add_converted_loop_joint(
                             EqType.CONNECT,
                             body0_idx,
