@@ -5,7 +5,6 @@
 
 import math
 from collections.abc import Sequence
-from types import SimpleNamespace
 
 import numpy as np
 import warp as wp
@@ -602,7 +601,7 @@ class CachedParticleStreaming:
         properties: Sequence[str] | None = None,
         model=None,
     ):
-        from .particle_cache import CACHE_PROPERTIES, GpuParticleStateCache  # noqa: PLC0415
+        from .particle_cache import CACHE_PROPERTIES, ParticleStateCache  # noqa: PLC0415
 
         self.solver = solver
         # In a coupled solver ``model`` is the parent model; the material history stays in the MPM entry's state.
@@ -659,8 +658,8 @@ class CachedParticleStreaming:
         if np.any(self.particle_dynamic_mass.numpy() <= 0.0):
             raise ValueError("Initial particle masses must be positive; streaming assigns zero mass to the ring.")
         self.initial_particle_plastic_volume_ratio = wp.clone(state.mpm.particle_Jp)
-        self.env_reset_requested = wp.ones(world_count, dtype=int, device=device)
-        self.terrain_query_miss_count = wp.zeros(1, dtype=int, device=device)
+        self.reset_requested = wp.ones(world_count, dtype=int, device=device)
+        self.surface_miss_count = wp.zeros(1, dtype=int, device=device)
         self._arrived = wp.zeros(model.particle_count, dtype=int, device=device)
 
         # The meshes are kept so that their IDs stay valid.
@@ -674,20 +673,7 @@ class CachedParticleStreaming:
                 f"choose from {sorted(CACHE_PROPERTIES)}."
             )
         self.cache_properties = None if properties is None else tuple(properties)
-        self.terrain = SimpleNamespace(
-            total_patch_size=self.pool_size,
-            simulated_terrain_size=self.window_size,
-            particle_depth=float(depth),
-            voxel_size=float(solver.voxel_size),
-            particle_cache=SimpleNamespace(
-                tile_size=self.tile_size,
-                max_cached_particles_per_env=int(max_cached_particles),
-                max_visited_tiles_per_env=int(max_visited_tiles),
-                settle_time_s=float(settle_time),
-                settle_speed=float(settle_speed),
-                settle_dt=float(settle_dt),
-            ),
-        )
+        self.depth = float(depth)
         # Rectangle that holds each world's pool: its surface mesh, or one rectangle per world when the worlds
         # share a mesh but have separate grounds (``world_bounds`` as ``(world_count, 4)``: x min, y min, x max,
         # y max [m]).
@@ -701,7 +687,16 @@ class CachedParticleStreaming:
         self.bounds_size = wp.array(limits[:, 2:] - limits[:, :2], dtype=wp.vec2, device=device)
         self.tile_template = np.asarray(tile_template, dtype=np.float32)
         self.tile_radius = float(tile_radius)
-        self.cache = GpuParticleStateCache(self)
+        self.cache = ParticleStateCache(
+            self,
+            depth=self.depth,
+            max_cached_particles=max_cached_particles,
+            max_visited_tiles=max_visited_tiles,
+            settle_time=float(settle_time),
+            settle_speed=float(settle_speed),
+            settle_dt=float(settle_dt),
+            properties=self.cache_properties,
+        )
 
     @property
     def window_centers(self) -> wp.array:
@@ -725,8 +720,8 @@ class CachedParticleStreaming:
         resting on it. Reads from the device.
         """
         cache = self.cache
-        heights = cache.templates.q[: cache.template_count].numpy()[:, 2]
-        layers = max(1, round(self.terrain.particle_depth / (2.0 * self.tile_radius)))
+        heights = cache.template.q.numpy()[:, 2]
+        layers = max(1, round(self.depth / (2.0 * self.tile_radius)))
         top = max(1, round(len(heights) / layers))
         return float(np.partition(heights, -top)[-top:].mean()) + self.tile_radius
 
@@ -742,8 +737,8 @@ class CachedParticleStreaming:
         Returns:
             Tile indices, shape ``(count, 2)``.
         """
-        tiles = set(self.cache.loaded[world]) | set(self.cache.pages[world].keys())
-        return np.array(sorted(tiles), dtype=np.int64).reshape(-1, 2)
+        tiles = np.concatenate((self.cache.loaded_tiles(world), self.cache.stored_tiles(world)))
+        return np.unique(tiles, axis=0).astype(np.int64)
 
     def resting_particles(self, world: int) -> tuple[wp.array[wp.vec3], wp.array[float]]:
         """Return the sand of a world that is not being simulated, for example to draw it.
@@ -758,8 +753,7 @@ class CachedParticleStreaming:
             Positions [m] and radii [m] of the particles, as new arrays on the particle device.
         """
         cache = self.cache
-        pages = cache.pages[world]
-        saved = np.fromiter((record for tile in pages for record in pages[tile]), dtype=np.int32)
+        saved = cache.saved_records(world)
         ring = np.flatnonzero((cache.layers.numpy() == 2) & (cache.worlds == world)).astype(np.int32)
         device = self.model.device
         positions = wp.empty(len(saved) + len(ring), dtype=wp.vec3, device=device)
@@ -796,7 +790,7 @@ class CachedParticleStreaming:
         # Everything stays on the device, so this is valid inside a CUDA graph.
         self.cache.update(state, material_state)
         wp.capture_if(self.cache.changed, lambda: self._refresh_particle_mass(material_state))
-        self.env_reset_requested.zero_()
+        self.reset_requested.zero_()
 
     def post_step(self, state: newton.State) -> None:
         """Remove numerical drift of the kinematic ring after the solver advected it."""
@@ -816,12 +810,12 @@ class CachedParticleStreaming:
         """
         world_mask = self.solver._normalize_reset_world_mask(world_mask)
         if world_mask is None:
-            self.env_reset_requested.fill_(1)
+            self.reset_requested.fill_(1)
         else:
             wp.launch(
                 _mark_resets,
                 dim=self.model.world_count,
-                inputs=[world_mask, self.env_reset_requested],
+                inputs=[world_mask, self.reset_requested],
                 device=self.model.device,
             )
 
@@ -842,8 +836,8 @@ class CachedParticleStreaming:
 
     def check_status(self) -> None:
         """Raise if a generated particle missed the surface or a capacity was exceeded. Reads from the device."""
-        if self.terrain_query_miss_count.numpy()[0]:
-            self.terrain_query_miss_count.zero_()
+        if self.surface_miss_count.numpy()[0]:
+            self.surface_miss_count.zero_()
             raise ValueError("Generated particles left the streaming surface mesh.")
         self.cache.check_errors()
 

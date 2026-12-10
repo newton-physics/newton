@@ -621,7 +621,8 @@ def generate_fresh_tiles(
     if i < 0:
         wp.atomic_or(errors, w, ERROR_SLOTS)
         return
-    entry = w * template_count + j
+    # all worlds share one settled template
+    entry = j
     p = template[entry]
     # Alternating mirror tiles retain matching wall states (Felix's mirror_tensor construction).
     dx = wp.where(tile[0] % 2 == 0, 1.0, -1.0)
