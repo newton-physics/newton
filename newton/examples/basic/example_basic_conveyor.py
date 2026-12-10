@@ -405,8 +405,9 @@ class Example:
             solver_config.integrator = "moreau"
             solver_config.scc.max_alternating_iterations = 1
             solver_config.scc.bilateral_solve_interval = 1
+            collision_pipeline = newton.CollisionPipeline(self.model, max_triangle_pairs=16384)
             self.solver = newton.solvers.SolverKamino(
-                self.model, config=solver_config, collision_pipeline=newton.CollisionPipeline(self.model)
+                self.model, config=solver_config, collision_pipeline=collision_pipeline
             )
         elif solver_type == "style3d":
             self.solver = newton.solvers.SolverStyle3D(

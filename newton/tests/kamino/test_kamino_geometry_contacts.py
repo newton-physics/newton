@@ -758,6 +758,8 @@ class TestGeometryContactConversions(NewtonTestCase):
     def _seed_constant_linear_force(contacts: Contacts, f_world: np.ndarray) -> wp.array:
         """Return contact wrenches whose active slots hold the linear force ``f_world``.
 
+        ``f_world`` is either one force for every slot or one row per active slot.
+
         Models a "pure force at the contact point" (zero torque) as the input
         to N->K. Note that Newton's wrench is stored at the CoM of body0, so a
         non-zero ``f_world`` with zero torque does not generally round-trip
@@ -1034,11 +1036,9 @@ class TestGeometryContactConversions(NewtonTestCase):
           - World 2: single box
         Expected total: 22 contacts (9 + 9 + 4).
 
-        Also checks that the multi-world wrench round-trip preserves the
-        linear force on the ground contacts.
+        Also checks that the multi-world wrench round-trip returns each ground
+        contact's distinct linear force to its original Newton slot.
         """
-        f_world = np.array([0.0, 0.0, 1.25], dtype=np.float64)
-
         nunchaku_blueprint = build_nunchaku_scene(ground=False)
         box_blueprint = build_two_box_stack_scene()  # two boxes, no ground
 
@@ -1075,7 +1075,9 @@ class TestGeometryContactConversions(NewtonTestCase):
         nc_orig = int(contacts.rigid_contact_count.numpy()[0])
         self.assertEqual(nc_orig, 9 + 9 + 4, f"Expected 22 contacts (9+9+4), got {nc_orig}")
 
-        contact_f = self._seed_constant_linear_force(contacts, f_world)
+        slots = np.arange(nc_orig, dtype=np.float64)
+        f_slots = np.stack((0.01 * slots, -0.02 * slots, 1.25 + 0.1 * slots), axis=1)
+        contact_f = self._seed_constant_linear_force(contacts, f_slots)
 
         kamino_out = ContactsKamino(capacity=capacity_per_world, device=self.default_device, remappable=True)
         convert_contacts_newton_to_kamino(model, state, contacts, kamino_out, convert_forces=True, contact_f=contact_f)
@@ -1084,7 +1086,7 @@ class TestGeometryContactConversions(NewtonTestCase):
         np.testing.assert_array_equal(kamino_out.world_active_contacts.numpy(), [9, 9, 4])
 
         # Every contact in this scene is dynamic-vs-ground, and Newton orders the ground
-        # as shape0, so K->N writes ``+f_world`` on the ground (body0 == -1, torque zero).
+        # as shape0, so K->N writes each slot's force on the ground (body0 == -1, torque zero).
         contact_f.zero_()
         convert_contacts_kamino_to_newton(model, state, kamino_out, contacts, contact_f=contact_f)
         shape_body = model.shape_body.numpy()
@@ -1094,7 +1096,7 @@ class TestGeometryContactConversions(NewtonTestCase):
             self.assertEqual(int(shape_body[int(shape0[i])]), -1, f"Contact {i}: shape0 must map to ground")
             np.testing.assert_allclose(
                 force[i].astype(np.float64),
-                np.concatenate((f_world, np.zeros(3))),
+                np.concatenate((f_slots[i], np.zeros(3))),
                 atol=1e-5,
                 err_msg=f"Contact {i}: wrench mismatch",
             )
