@@ -1,19 +1,45 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/newton-physics/newton/main/docs/_static/newton-header-dark.svg">
+    <img alt="Newton: GPU-accelerated physics simulation for robotics and research" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/_static/newton-header-light.svg" width="100%">
+  </picture>
+</p>
+
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 ![GitHub commit activity](https://img.shields.io/github/commit-activity/m/newton-physics/newton/main)
 [![Downloads](https://api.pepy.tech/badge/newton/month)](https://pepy.tech/projects/newton)
 [![codecov](https://codecov.io/gh/newton-physics/newton/graph/badge.svg?token=V6ZXNPAWVG)](https://codecov.io/gh/newton-physics/newton)
 [![Push - AWS GPU](https://github.com/newton-physics/newton/actions/workflows/push_aws_gpu.yml/badge.svg)](https://github.com/newton-physics/newton/actions/workflows/push_aws_gpu.yml)
 
-# Newton
+Newton is an open-source, GPU-accelerated physics simulation engine for robotics and simulation research, built on [NVIDIA Warp](https://github.com/NVIDIA/warp).
 
-Newton is a GPU-accelerated physics simulation engine built upon [NVIDIA Warp](https://github.com/NVIDIA/warp), specifically targeting roboticists and simulation researchers.
+Newton is an umbrella project that brings many physics solvers together: [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp), Disney Research's Kamino, Skild AI's Steel, VBD, implicit MPM, Style3D's cloth solver, Featherstone, XPBD, and more. All of them simulate the same scene description, so you can pick the solver that fits your problem, switch solvers without rebuilding the scene, or couple several solvers in one simulation, for example a MuJoCo robot arm handling a VBD cable or rigid boxes falling into MPM sand.
 
-Newton extends and generalizes Warp's ([deprecated](https://github.com/NVIDIA/warp/discussions/735)) `warp.sim` module, and integrates
-[MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp) as its primary backend. Newton emphasizes GPU-based computation, [OpenUSD](https://openusd.org/) support, differentiability, and user-defined extensibility, facilitating rapid iteration and scalable robotics simulation.
+Around the solvers, Newton provides a modular toolbox of the components you need to write a high-performance, accurate simulator: common `Model`, `State`, and `SolverBase` abstractions, [OpenUSD](https://openusd.org/), MJCF, and URDF import, a GPU collision pipeline, sensors, inverse kinematics, actuators and controllers, and interactive viewers. Newton is designed to be extensible: you can replace or extend any of these components, or plug in your own solver through the same interfaces. It emphasizes GPU-based computation and differentiability for scalable robotics simulation.
 
-Newton is a [Linux Foundation](https://www.linuxfoundation.org/) project that is community-built and maintained. Code is licensed under [Apache-2.0](https://github.com/newton-physics/newton/blob/main/LICENSE.md). Documentation is licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). Additional and third-party license texts are available in [`newton/licenses`](https://github.com/newton-physics/newton/tree/main/newton/licenses).
+Newton is a [Linux Foundation](https://www.linuxfoundation.org/) project that is community-built and maintained. It was initiated by [Disney Research](https://www.disneyresearch.com/), [Google DeepMind](https://deepmind.google/), and [NVIDIA](https://www.nvidia.com/). Code is licensed under [Apache-2.0](https://github.com/newton-physics/newton/blob/main/LICENSE.md). Documentation is licensed under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/). Additional and third-party license texts are available in [`newton/licenses`](https://github.com/newton-physics/newton/tree/main/newton/licenses).
 
-Newton was initiated by [Disney Research](https://www.disneyresearch.com/), [Google DeepMind](https://deepmind.google/), and [NVIDIA](https://www.nvidia.com/).
+## Solvers
+
+Newton includes these solvers in [`newton.solvers`](https://newton-physics.github.io/newton/latest/api/newton_solvers.html):
+
+| Solver | What it simulates | Docs |
+| --- | --- | --- |
+| **MuJoCo** | Rigid bodies and articulated robots in generalized coordinates, with MJCF workflows. Runs on the GPU through [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp) or on the CPU through the [MuJoCo](https://github.com/google-deepmind/mujoco) C backend. | [Guide](https://newton-physics.github.io/newton/latest/solvers/mujoco.html), [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverMuJoCo.html) |
+| **Kamino** | Constrained rigid mechanisms in maximal coordinates, with kinematic loops, hard frictional contacts, and impacts. Developed by Disney Research. | [Guide](https://newton-physics.github.io/newton/latest/solvers/kamino.html), [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverKamino.html) |
+| **Steel** | Skild AI's rigid-body solver for articulated robots in generalized coordinates, with a guide for porting PhysX scenes. | [Guide](https://newton-physics.github.io/newton/latest/solvers/steel.html), [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverSteel.html), [steel.skild.ai](https://steel.skild.ai/) |
+| **VBD** | Cloth, soft bodies, rigid bodies, and their interactions in one Vertex Block Descent solve. | [Guide](https://newton-physics.github.io/newton/latest/solvers/vbd.html), [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverVBD.html) |
+| **Implicit MPM** | Granular, elasto-plastic, and viscous materials such as sand and snow, with the implicit material point method. | [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverImplicitMPM.html) |
+| **Style3D** | Cloth with projective dynamics and free rigid bodies with affine body dynamics, with two-way contact coupling. Developed by [Style3D](https://www.style3d.com/). | [Guide](https://newton-physics.github.io/newton/latest/solvers/style3d.html), [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverStyle3D.html) |
+| **Featherstone** | Articulated rigid bodies in generalized coordinates, plus particles and soft bodies. Differentiable. | [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverFeatherstone.html) |
+| **XPBD** | Rigid bodies, joints, particles, and cloth with extended position-based dynamics in maximal coordinates. | [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverXPBD.html) |
+| **Semi-Implicit** | Rigid bodies, particles, cloth, and soft bodies with semi-implicit Euler integration in maximal coordinates. Differentiable. | [API](https://newton-physics.github.io/newton/latest/api/_generated/newton.solvers.SolverSemiImplicit.html) |
+
+**Coupled solvers.** Newton can split one simulation step across several solvers. Each solver owns part of the scene, and the solvers exchange forces, poses, and constraints through a shared `Model`. This lets each material be handled by the solver best suited to it: a MuJoCo or Kamino robot interacting with VBD cloth and soft bodies, rigid bodies or soft bodies falling into MPM granular material, or a closed linkage split between Kamino and MuJoCo.
+
+See the [coupling guide](https://newton-physics.github.io/newton/latest/concepts/coupling.html) and the [multiphysics examples](https://github.com/newton-physics/newton/tree/main/newton/examples/multiphysics) to get started. The coupling framework is available in [`newton.solvers.experimental.coupled`](https://newton-physics.github.io/newton/latest/api/newton_solvers_experimental_coupled.html).
+
+To compare solver features, contact-material support, joint support, and differentiability, see the [solvers guide](https://newton-physics.github.io/newton/latest/solvers/index.html). Each solver's examples are listed [below](https://github.com/newton-physics/newton#examples), and community-maintained solvers are listed under [Community Projects](https://github.com/newton-physics/newton#community-projects).
 
 ## Requirements
 
