@@ -87,6 +87,7 @@ from .kernels import (
     apply_mjc_qfrc_kernel,
     build_ref_q_kernel,
     capture_actuator_dampratio_kernel,
+    capture_standalone_root_frames,
     collect_overflow_kernel,
     convert_mj_coords_to_warp_kernel,
     convert_mj_particles_to_warp_kernel,
@@ -103,6 +104,8 @@ from .kernels import (
     eval_mujoco_coupling_effective_mass_block_kernel,
     eval_mujoco_coupling_effective_mass_kernel,
     eval_mujoco_coupling_gravity_acceleration_kernel,
+    eval_standalone_root_ref_poses,
+    export_standalone_fixed_root_state_kernel,
     frictionloss_force_from_efc_kernel,
     hinge_connect_anchor,
     mass_matrix_diagonal_kernel,
@@ -142,6 +145,7 @@ from .kernels import (
     update_pair_properties_kernel,
     update_site_properties_kernel,
     update_solver_options_kernel,
+    update_standalone_fixed_root_transforms_kernel,
     update_tendon_limit_gains_kernel,
     update_tendon_properties_kernel,
     wake_changed_trees_kernel,
@@ -5150,6 +5154,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._notify_ref_qd: wp.array[float] | None = None
         self._notify_ref_body_q: wp.array[wp.transform] | None = None
         self._notify_ref_body_qd: wp.array[wp.spatial_vector] | None = None
+        self._notify_root_X_p: wp.array[wp.transform] | None = None
+        self._notify_root_X_c: wp.array[wp.transform] | None = None
         # MuJoCo actuators whose dampratio placeholder is resolved on every constants refresh.
         self._dampratio_actuators: list[int] | None = None
         self._dampratio_actuator_ids: wp.array[wp.int32] | None = None
@@ -6413,6 +6419,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._invalidate_contact_fast_path()
             need_const_0 = True
 
+        # Existing constant-refresh notifications publish pending tendon limits. A
+        # root-only refresh must instead preserve edits staged for another flag.
+        publish_tendon_limits = need_const_0
+        if (
+            flags & ModelFlags.JOINT_PROPERTIES
+            and self._standalone_static_root_joints is not None
+            and self._has_site_dependent_constants
+        ):
+            need_const_0 = True
+
         has_any_connect = self.has_connect_constraints or self.has_jnt_connect_constraints
         update_connect_constraint_anchor_rel_xform_at_ref_pose = has_any_connect and bool(
             flags & ModelFlags.JOINT_PROPERTIES or update_configuration
@@ -6476,7 +6492,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if need_solref_update:
                 self._update_solref_from_invweight0()
             if need_const_0:
-                self._update_tendon_limit_gains()
+                self._update_tendon_limit_gains(publish_tendon_limits)
             # MuJoCo constant recomputation overwrites per-world CONNECT anchors, so restore them last.
             if (
                 need_const_0
@@ -6515,7 +6531,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if need_solref_update:
                         self._update_solref_from_invweight0()
                     if need_const_0:
-                        self._update_tendon_limit_gains()
+                        self._update_tendon_limit_gains(publish_tendon_limits)
                     # MuJoCo constant recomputation overwrites per-world CONNECT anchors, so restore them last.
                     if (
                         need_const_0
@@ -6568,8 +6584,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         MJWarp initializes geoms on bodies welded to the world from the single
         CPU template and skips them during forward kinematics. Newton's batched
-        model can carry distinct per-world geometry transforms, so copy them to
-        the corresponding derived data after shape properties change.
+        model can carry distinct per-world body and geometry transforms, so
+        refresh the derived data after either changes.
         """
         if self.mj_model.ngeom == 0:
             return
@@ -7099,6 +7115,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     state_prev.particle_qd,
                 ],
                 outputs=[state.particle_q, state.particle_qd],
+                device=model.device,
+            )
+
+        if self._standalone_static_root_joints is not None:
+            wp.launch(
+                export_standalone_fixed_root_state_kernel,
+                dim=self._standalone_static_root_joints.shape,
+                inputs=[
+                    self._standalone_static_root_joints,
+                    self._standalone_static_root_bodies,
+                    model.joint_child,
+                    self.mjw_model.body_pos,
+                    self.mjw_model.body_quat,
+                ],
+                outputs=[state.body_q, state.body_qd],
                 device=model.device,
             )
 
@@ -8099,6 +8130,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         joints_dynamic_roots = joints_roots[joint_type[joints_roots] != JointType.FIXED].astype(np.int32)
         # Every other unassigned joint closes a loop.
         joints_loop = selected_joints[~is_tree & unassigned].astype(np.int32)
+        # Expand template roots using world starts; global roots are shared once.
+        # Avoid inspecting every world's joints, especially when there are no roots.
+        joint_world_starts = None
+        if separate_worlds and joints_roots.size:
+            global_roots = joints_roots[joint_world[joints_roots] < 0]
+            local_roots = joints_roots[joint_world[joints_roots] >= 0]
+            if local_roots.size:
+                joint_world_starts = model.joint_world_start.numpy()[: model.world_count]
+                root_slots = local_roots - joint_world_starts[first_world]
+                roots = np.concatenate((global_roots, (joint_world_starts[:, None] + root_slots).ravel()))
+            else:
+                roots = global_roots
+        else:
+            roots = joints_roots
+        self._standalone_roots = wp.array(roots, dtype=wp.int32, device=model.device)
 
         # MuJoCo reads a zero force range as unset and rejects a limited one, so an actuated ball
         # joint cannot express a zero effort limit. Only position and velocity targets create MuJoCo
@@ -10086,6 +10132,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             mjc_body_to_newton_np = self._tile_world_mapping(body_to_newton_template, nworld, bodies_per_world)
             self.mjc_body_to_newton = wp.array(mjc_body_to_newton_np, dtype=wp.int32)
 
+            # Fixed standalone roots have no MuJoCo joint. Kinematic ones are
+            # mocap bodies and already use the joint-to-mocap update path.
+            self._standalone_static_root_joints = None
+            self._standalone_static_root_bodies = None
+            if joints_static_roots.size:
+                root_bodies = np.asarray(
+                    [body_mapping[int(joint_child[j])] for j in joints_static_roots], dtype=np.int32
+                )
+                static_mask = self.mj_model.body_mocapid[root_bodies] < 0
+                static_joints = joints_static_roots[static_mask]
+                if static_joints.size:
+                    world_joints = np.tile(static_joints, (nworld, 1))
+                    if separate_worlds:
+                        local = joint_world[static_joints] >= 0
+                        if np.any(local):
+                            world_joints[:, local] += (joint_world_starts - joint_world_starts[first_world])[:, None]
+                    self._standalone_static_root_joints = wp.array(world_joints, dtype=wp.int32)
+                    self._standalone_static_root_bodies = wp.array(root_bodies[static_mask], dtype=wp.int32)
+
             # Common variables for mapping creation
             njnt = self.mj_model.njnt
             joints_per_world = model.joint_count // model.world_count
@@ -10731,10 +10796,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _allocate_notify_model_changed_scratch(self) -> None:
         """Allocate reusable scratch for graph-capturable model updates."""
-        # Constant refreshes must use published properties, not pending model edits.
+        # Some notifications must preserve unrelated pending edits.
         self._notify_body_flags = wp.clone(self.model.body_flags)
         self._notify_joint_armature = wp.clone(self.model.joint_armature)
         self._notify_joint_rest_q = wp.clone(self.model.joint_rest_q)
+        if (
+            self.mjc_tendon_to_newton_tendon is not None
+            and self._standalone_static_root_joints is not None
+            and self._has_site_dependent_constants
+        ):
+            attrs = self.model.mujoco
+            self._notify_tendon_limit_mode = wp.clone(attrs.tendon_solref_limit_mode)
+            self._notify_tendon_limit_ke = wp.clone(attrs.tendon_limit_ke)
+            self._notify_tendon_limit_kd = wp.clone(attrs.tendon_limit_kd)
+            self._notify_tendon_limit_solref = wp.clone(attrs.tendon_solref_limit)
+            self._notify_tendon_range = wp.clone(attrs.tendon_range)
         if self._kinematic_weld_eq is not None:
             shape = (self.mjc_dof_to_newton_dof.shape[0], self.mj_model.nv)
             self._physical_dof_M0 = wp.zeros(shape, dtype=float, device=self.model.device)
@@ -10770,6 +10846,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._notify_ref_qd = wp.zeros(self.model.joint_dof_count, dtype=wp.float32, device=device)
         self._notify_ref_body_q = wp.zeros(self.model.body_count, dtype=wp.transform, device=device)
         self._notify_ref_body_qd = wp.zeros(self.model.body_count, dtype=wp.spatial_vector, device=device)
+        if len(self._standalone_roots):
+            self._notify_root_X_p = wp.empty(len(self._standalone_roots), dtype=wp.transform, device=device)
+            self._notify_root_X_c = wp.empty_like(self._notify_root_X_p)
 
         self.connect_constraint_X_rel = wp.zeros(self.mjc_eq_to_newton_eq.shape, dtype=wp.transform, device=device)
 
@@ -11396,14 +11475,51 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if self.model.joint_count == 0:
             return
 
+        if self._notify_root_X_p is not None:
+            # Reference-only notifications must use the last published frames.
+            wp.launch(
+                capture_standalone_root_frames,
+                dim=len(self._standalone_roots),
+                inputs=[self._standalone_roots, self.model.joint_X_p, self.model.joint_X_c],
+                outputs=[self._notify_root_X_p, self._notify_root_X_c],
+                device=self.model.device,
+            )
+
         # Pose mocap roots from the new joint frames; they have no MuJoCo joints.
         if self._jnt_mocap is not None:
             data = self.mj_data if self.use_mujoco_cpu else self.mjw_data
             self._update_mjc_data(data, self.model, write_state=False)
 
+        # A standalone fixed body has neither a MuJoCo joint nor a mocap pose.
+        # Publish its frames before recomputing CONNECT reference anchors.
+        if self._standalone_static_root_joints is not None:
+            wp.launch(
+                update_standalone_fixed_root_transforms_kernel,
+                dim=self._standalone_static_root_joints.shape,
+                inputs=[
+                    self._standalone_static_root_joints,
+                    self._standalone_static_root_bodies,
+                    self.model.joint_X_p,
+                    self.model.joint_X_c,
+                ],
+                outputs=[
+                    self.mjw_model.body_pos,
+                    self.mjw_model.body_quat,
+                    self.mjw_data.xpos,
+                    self.mjw_data.xquat,
+                ],
+                device=self.model.device,
+            )
+            if not self.use_mujoco_cpu:
+                # MJWarp does not recompute world-welded geometry poses in FK.
+                self._sync_static_geom_xposes()
+                self._sync_site_xposes()
+                self._invalidate_contact_fast_path()
+
         # Update joint positions, joint axes, and relative body transforms
         # Iterates over MuJoCo joints [world, jnt]
-        if self.mjc_jnt_to_newton_jnt is not None and self.mjc_jnt_to_newton_jnt.shape[1] > 0:
+        has_mapped_joints = self.mjc_jnt_to_newton_jnt is not None and self.mjc_jnt_to_newton_jnt.shape[1] > 0
+        if has_mapped_joints:
             nworld = self.mjc_jnt_to_newton_jnt.shape[0]
             njnt = self.mjc_jnt_to_newton_jnt.shape[1]
 
@@ -11429,8 +11545,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ],
                 device=self.model.device,
             )
-            if self.use_mujoco_cpu:
-                for name in ("jnt_pos", "jnt_axis", "body_pos", "body_quat"):
+        if self.use_mujoco_cpu:
+            if has_mapped_joints:
+                for name in ("jnt_pos", "jnt_axis"):
+                    getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
+            if has_mapped_joints or self._standalone_static_root_joints is not None:
+                for name in ("body_pos", "body_quat"):
                     getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
 
         # BALL spring rest is stored in the child joint frame.
@@ -11491,6 +11611,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ref_qd: wp.array | None = None,
         ref_body_q: wp.array | None = None,
         ref_body_qd: wp.array | None = None,
+        standalone_roots: wp.array | None = None,
+        root_X_p: wp.array | None = None,
+        root_X_c: wp.array | None = None,
     ) -> wp.array:
         """Compute body transforms at the reference joint configuration.
 
@@ -11510,7 +11633,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if ref_qd is None:
             ref_qd = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
         if ref_body_q is None:
-            ref_body_q = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
+            ref_body_q = wp.clone(model.body_q)
+        else:
+            # FK does not visit standalone bodies, including on notify calls.
+            wp.copy(ref_body_q, model.body_q)
         if ref_body_qd is None:
             ref_body_qd = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
 
@@ -11518,6 +11644,26 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ref_state.body_q = ref_body_q
         ref_state.body_qd = ref_body_qd
         eval_fk(model, ref_q, ref_qd, ref_state)
+        if standalone_roots is not None and len(standalone_roots):
+            wp.launch(
+                eval_standalone_root_ref_poses,
+                dim=len(standalone_roots),
+                inputs=[
+                    standalone_roots,
+                    model.joint_type,
+                    model.joint_child,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    model.joint_axis,
+                    root_X_p,
+                    root_X_c,
+                    ref_q,
+                    ref_qd,
+                ],
+                outputs=[ref_body_q],
+                device=model.device,
+            )
         return ref_body_q
 
     def _notify_connect_constraints_changed(
@@ -11548,6 +11694,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._notify_ref_qd,
                 self._notify_ref_body_q,
                 self._notify_ref_body_qd,
+                self._standalone_roots,
+                self._notify_root_X_p,
+                self._notify_root_X_c,
             )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,
@@ -11901,27 +12050,50 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _update_tendon_limit_gains(self):
+    def _update_tendon_limit_gains(self, publish_pending: bool = True):
         """Apply force gains using tendon inverse inertia refreshed by ``set_const_0``."""
         if self.mjc_tendon_to_newton_tendon is None or self.mj_model.ntendon == 0:
             return
         if self.use_mujoco_cpu:
             self.mjw_model.tendon_invweight0.assign(self.mj_model.tendon_invweight0.reshape(1, -1))
         attrs = self.model.mujoco
-        wp.launch(
-            update_tendon_limit_gains_kernel,
-            dim=self.mjc_tendon_to_newton_tendon.shape,
-            inputs=[
-                self.mjc_tendon_to_newton_tendon,
+        if self._standalone_static_root_joints is not None and self._has_site_dependent_constants:
+            if publish_pending:
+                wp.copy(self._notify_tendon_limit_mode, attrs.tendon_solref_limit_mode)
+                wp.copy(self._notify_tendon_limit_ke, attrs.tendon_limit_ke)
+                wp.copy(self._notify_tendon_limit_kd, attrs.tendon_limit_kd)
+                wp.copy(self._notify_tendon_limit_solref, attrs.tendon_solref_limit)
+                wp.copy(self._notify_tendon_range, attrs.tendon_range)
+            limits = (
+                self._notify_tendon_limit_mode,
+                self._notify_tendon_limit_ke,
+                self._notify_tendon_limit_kd,
+                self._notify_tendon_limit_solref,
+                self._notify_tendon_range,
+            )
+        else:
+            limits = (
                 attrs.tendon_solref_limit_mode,
                 attrs.tendon_limit_ke,
                 attrs.tendon_limit_kd,
                 attrs.tendon_solref_limit,
                 attrs.tendon_range,
+            )
+        wp.launch(
+            update_tendon_limit_gains_kernel,
+            dim=self.mjc_tendon_to_newton_tendon.shape,
+            inputs=[
+                self.mjc_tendon_to_newton_tendon,
+                *limits,
                 self.mjw_model.tendon_invweight0,
                 self.mjw_model.tendon_solimp_lim,
             ],
-            outputs=[self.mjw_model.tendon_solref_lim, self.mjw_model.tendon_range],
+            outputs=[
+                self.mjw_model.tendon_solref_lim,
+                self.mjw_model.tendon_range,
+                attrs.tendon_limit_ke,
+                attrs.tendon_limit_kd,
+            ],
             device=self.model.device,
         )
         if self.use_mujoco_cpu:

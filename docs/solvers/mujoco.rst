@@ -1965,13 +1965,17 @@ reference updates also shift limit ranges to the new reference. Both flags
 are intended for reset-time or domain-randomization changes. Constant
 recomputation is substantially more expensive than force updates, so avoid
 using either flag every simulation step.
-:attr:`~newton.ModelFlags.JOINT_PROPERTIES` only publishes joint transforms and
-axes, without recomputing constants or applying pending reference edits. Combine
-flags with ``|`` when several categories change. The existing
+:attr:`~newton.ModelFlags.JOINT_PROPERTIES` publishes joint transforms and
+axes without applying pending reference edits. It normally does not recompute
+constants. For a model with a standalone static root and site-dependent
+constants, it also refreshes those constants using published tendon limits,
+without publishing pending tendon-limit edits. Combine flags with ``|`` when
+several categories change. The existing
 :attr:`~newton.ModelFlags.JOINT_DOF_PROPERTIES` flag retains its integer value
 and full-update behavior, including force, armature, and reference properties.
 
-**Tendon-limit dependency:** Notifications that recompute constants also refresh
+**Tendon-limit dependency:** Apart from the root-only refresh above,
+notifications that recompute constants also refresh
 tendon limits using the current ``model.mujoco`` limit modes, gains, raw
 ``solref`` values, and ranges. Those pending edits are therefore published even
 without :attr:`~newton.ModelFlags.TENDON_PROPERTIES`. This includes joint
