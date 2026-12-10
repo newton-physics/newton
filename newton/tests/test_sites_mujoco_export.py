@@ -174,6 +174,29 @@ class TestMuJoCoSiteExport(unittest.TestCase):
                 np.testing.assert_allclose(model.mujoco.tendon_limit_ke.numpy(), 300.0)
                 np.testing.assert_allclose(model.mujoco.tendon_limit_kd.numpy(), 15.0)
 
+                # Established constant-refresh flags also publish force-space
+                # tendon edits without a simultaneous root notification.
+                for index, flag in enumerate(
+                    (newton.ModelFlags.BODY_INERTIAL_PROPERTIES, newton.ModelFlags.JOINT_DOF_PROPERTIES)
+                ):
+                    with self.subTest(flag=flag):
+                        ke, kd = 400.0 + 100.0 * index, 25.0 + 5.0 * index
+                        bounds = [0.0, 0.5 + 0.1 * index]
+                        model.mujoco.tendon_limit_ke.fill_(ke)
+                        model.mujoco.tendon_limit_kd.fill_(kd)
+                        model.mujoco.tendon_solref_limit_mode.fill_(SOLREF_MODE_FORCE_SPACE)
+                        model.mujoco.tendon_range.fill_(wp.vec2(*bounds))
+                        solver.notify_model_changed(flag)
+                        invweight = parameter(solver, "tendon_invweight0")[:, 0]
+                        dmax = parameter(solver, "tendon_solimp_lim")[:, 0, 1]
+                        factor = invweight * (1.0 - dmax)
+                        stiffness, damping = ke * factor, kd * factor
+                        expected_solref = np.stack((2.0 / damping, damping / (2.0 * np.sqrt(stiffness))), axis=-1)
+                        np.testing.assert_allclose(
+                            parameter(solver, "tendon_solref_lim")[:, 0], expected_solref, rtol=1e-5
+                        )
+                        np.testing.assert_allclose(parameter(solver, "tendon_range"), [[bounds]] * len(roots))
+
                 # Combining root edits with an established constant-refresh flag publishes
                 # pending limits; the next root-only refresh must retain those new limits.
                 for index, extra in enumerate(
