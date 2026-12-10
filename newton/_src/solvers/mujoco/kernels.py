@@ -168,14 +168,6 @@ def contact_params(
         condim = wp.max(condim1, condim2)
         resolved_friction = wp.max(geom_friction[worldid, g1], geom_friction[worldid, g2])
 
-    friction = vec5(
-        wp.max(MJ_MINMU, resolved_friction[0]),
-        wp.max(MJ_MINMU, resolved_friction[0]),
-        wp.max(MJ_MINMU, resolved_friction[1]),
-        wp.max(MJ_MINMU, resolved_friction[2]),
-        wp.max(MJ_MINMU, resolved_friction[2]),
-    )
-
     # Sum margins for consistency with thickness summing
     margin = geom_margin[worldid, g1] + geom_margin[worldid, g2]
     gap = geom_gap[worldid, g1] + geom_gap[worldid, g2]
@@ -197,7 +189,7 @@ def contact_params(
 
     solimp = mix * geom_solimp[worldid, g1] + (1.0 - mix) * geom_solimp[worldid, g2]
 
-    return margin, gap, condim, friction, solref, solreffriction, solimp, mix
+    return margin, gap, condim, resolved_friction, solref, solreffriction, solimp, mix
 
 
 @wp.func
@@ -807,7 +799,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if body_a < 0:
             worldid = body_b // bodies_per_world
 
-        margin, _gap, condim, friction, solref, solreffriction, solimp, mix = contact_params(
+        margin, _gap, condim, resolved_friction, solref, solreffriction, solimp, mix = contact_params(
             geom_condim,
             geom_priority,
             geom_solref,
@@ -833,33 +825,25 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if shape_material_friction_mode and condim == 6:
             friction_mode = shape_material_friction_mode[shape_a] | shape_material_friction_mode[shape_b]
             if (friction_mode & FRICTION_TORSIONAL_BIT) == 0:
-                friction[2] = MJ_MINMU
+                resolved_friction[1] = 0.0
 
-        # contact_params floors coefficients at MJ_MINMU, so a coefficient at the floor is zero.
-        # Test it before a per-contact scale lifts the floor value above MJ_MINMU.
-        sliding_zero = friction[0] <= MJ_MINMU
+        friction_scale = 1.0
         if rigid_contact_stiffness:
-            friction_scale = rigid_contact_friction[tid]
-            if friction_scale > 0.0:
-                friction = vec5(
-                    friction[0] * friction_scale,
-                    friction[1] * friction_scale,
-                    friction[2],
-                    friction[3],
-                    friction[4],
-                )
-                sliding_zero = sliding_zero or friction[0] <= MJ_MINMU
-                if not is_elliptic and condim > 1:
-                    friction[0] = wp.max(MJ_MINMU, friction[0])
-                    friction[1] = wp.max(MJ_MINMU, friction[1])
+            scale_override = rigid_contact_friction[tid]
+            if scale_override > 0.0:
+                friction_scale = scale_override
+        sliding = wp.max(MJ_MINMU, resolved_friction[0]) * friction_scale
+        if not is_elliptic and condim > 1:
+            sliding = wp.max(MJ_MINMU, sliding)
+        torsional = wp.max(MJ_MINMU, resolved_friction[1])
+        rolling = wp.max(MJ_MINMU, resolved_friction[2])
+        friction = vec5(sliding, sliding, torsional, rolling, rolling)
 
-        # Resolve frictionless rows before selecting the normal-gain factor.
-        # Zero-friction rows carry no friction; a pyramid built from them would also scale the
-        # normal gain by mu^2 and leave the contact sinking at a near-constant speed.
-        if condim > 1 and sliding_zero:
-            if (condim < 4 or friction[2] <= MJ_MINMU) and (
-                condim < 6 or (friction[3] <= MJ_MINMU and friction[4] <= MJ_MINMU)
-            ):
+        # Use the unclamped coefficients to distinguish zero from small positive friction.
+        # A pyramid built from zero friction would reduce the normal gain by mu^2 and leave
+        # the contact sinking at a near-constant speed.
+        if condim > 1 and resolved_friction[0] * friction_scale <= 0.0:
+            if (condim < 4 or resolved_friction[1] <= 0.0) and (condim < 6 or resolved_friction[2] <= 0.0):
                 condim = 1
         if shape_material_kf and is_elliptic:
             kf1 = shape_material_kf[shape_a]
@@ -2858,6 +2842,7 @@ def update_geom_properties_kernel(
     shape_mu_torsional: wp.array[float],
     shape_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
+    use_mujoco_contacts: bool,
     shape_geom_solimp: wp.array[vec5],
     shape_mjc_solref: wp.array[wp.vec2f],
     shape_mjc_solref_mode: wp.array[wp.int32],
@@ -2898,9 +2883,10 @@ def update_geom_properties_kernel(
     torsional = shape_mu_torsional[shape_idx]
     rolling = shape_mu_rolling[shape_idx]
     if shape_material_friction_mode:
-        # condim 6 without torsional friction
+        # Native detection uses the floor for the unused torsional row. Newton contact conversion
+        # needs the zero to distinguish this row from small positive torsional coefficients.
         if shape_material_friction_mode[shape_idx] == int(ShapeFrictionMode.SLIDING_ROLLING):
-            torsional = MJ_MINMU
+            torsional = MJ_MINMU if use_mujoco_contacts else 0.0
     geom_friction[world, geom_idx] = wp.vec3f(mu, torsional, rolling)
 
     # geom_solref per shape_mjc_solref_mode. See docs/solvers/mujoco.rst

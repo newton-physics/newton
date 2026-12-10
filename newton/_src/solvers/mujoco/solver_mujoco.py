@@ -11621,6 +11621,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.model.shape_material_mu_torsional,
                 self.model.shape_material_mu_rolling,
                 self.model.shape_material_friction_mode,
+                self._use_mujoco_contacts or self.use_mujoco_cpu,
                 shape_geom_solimp,
                 shape_mjc_solref,
                 shape_mjc_solref_mode,

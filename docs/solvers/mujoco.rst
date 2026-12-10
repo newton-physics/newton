@@ -1665,8 +1665,10 @@ one of its shapes enables it.
 
 With ``use_mujoco_contacts=False``, a contact whose sliding friction is zero,
 and whose enabled torsional and rolling friction are zero too, gets ``condim``
-1 for either cone and every ``solref_mode``. A coefficient at MuJoCo's minimum
-of 1e-5 counts as zero, before any per-contact friction scale applies.
+1 for either cone and every ``solref_mode``. The solver checks the resolved
+coefficients before MuJoCo's minimum of 1e-5 is applied. Any positive
+per-contact friction scale leaves zero sliding friction at zero, and positive
+coefficients retain their friction rows even at or below the minimum.
 
 
 Unsupported MuJoCo features
