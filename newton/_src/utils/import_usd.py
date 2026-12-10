@@ -1001,9 +1001,13 @@ def parse_usd(
         )
 
     def _get_target_body_and_local_pos(
-        target_path: str, *, allow_static_xform: bool = False
+        target_path: str, assigned_body_path: str, *, allow_static_xform: bool = False
     ) -> tuple[int, wp.vec3] | None:
         """Resolve a target to its body index and body-local position."""
+        # A body assigned by the native joint descriptor may have been filtered out.
+        # Do not silently attach its joint to an imported ancestor or to world.
+        if assigned_body_path not in ("", "/") and assigned_body_path not in path_body_map:
+            return None
         if _is_world_target(target_path):
             return (-1, wp.vec3())
 
@@ -1011,7 +1015,9 @@ def parse_usd(
         if not target_prim or not target_prim.IsValid():
             return None
 
-        body_path = _get_rigid_body_ancestor_path(target_prim)
+        body_path = (
+            assigned_body_path if assigned_body_path not in ("", "/") else _get_rigid_body_ancestor_path(target_prim)
+        )
         if ignore_paths:
             current = target_prim
             while current and current.IsValid():
@@ -1066,6 +1072,7 @@ def parse_usd(
 
     def _resolve_equality_bodies(
         joint_prim: Usd.Prim,
+        joint_desc: UsdPhysics.JointDesc,
         joint_path: str,
         schema_name: str,
         *,
@@ -1089,8 +1096,12 @@ def parse_usd(
             )
             return None, None
 
-        body0_info = _get_target_body_and_local_pos(target0, allow_static_xform=allow_static_xform)
-        body1_info = _get_target_body_and_local_pos(target1, allow_static_xform=allow_static_xform)
+        body0_info = _get_target_body_and_local_pos(
+            target0, str(joint_desc.body0), allow_static_xform=allow_static_xform
+        )
+        body1_info = _get_target_body_and_local_pos(
+            target1, str(joint_desc.body1), allow_static_xform=allow_static_xform
+        )
 
         if body0_info is None or body1_info is None:
             failed_targets = []
@@ -2850,7 +2861,7 @@ def parse_usd(
             if is_connect or is_weld:
                 schema_name = "MjcEqualityConnectAPI" if is_connect else "MjcEqualityWeldAPI"
                 body0_info, body1_info = _resolve_equality_bodies(
-                    joint_prim, joint_path, schema_name, allow_static_xform=is_connect
+                    joint_prim, joint_desc, joint_path, schema_name, allow_static_xform=is_connect
                 )
                 if body0_info is None or body1_info is None:
                     continue

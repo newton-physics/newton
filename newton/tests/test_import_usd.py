@@ -10048,6 +10048,164 @@ def Xform "Articulation" (
                             self.assertNotIn("/World/Connect", result["path_joint_map"])
 
     @requires("pxr.Usd")
+    def test_mjc_equality_connect_respects_native_nested_body_owner(self):
+        """A filtered nested body must not turn a CONNECT into an ancestor-to-world pin."""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        outer_path = "/World/Outer"
+        inner_path = f"{outer_path}/Inner"
+        for descendant in (False, True):
+            for static_first in (False, True):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+                UsdPhysics.Scene.Define(stage, "/physicsScene")
+                world = UsdGeom.Xform.Define(stage, "/World")
+                stage.SetDefaultPrim(world.GetPrim())
+                outer = UsdGeom.Xform.Define(stage, outer_path)
+                outer.AddTranslateOp().Set(Gf.Vec3d(2.0, 0.0, 0.0))
+                inner = UsdGeom.Xform.Define(stage, inner_path)
+                inner.SetResetXformStack(True)
+                inner.AddTranslateOp().Set(Gf.Vec3d(4.0, 0.0, 0.0))
+                for body, enabled in ((outer, True), (inner, False)):
+                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim()).CreateRigidBodyEnabledAttr(enabled)
+                    mass = UsdPhysics.MassAPI.Apply(body.GetPrim())
+                    mass.CreateMassAttr(1.0)
+                    mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+
+                target = inner.GetPath()
+                local_pos = Gf.Vec3f(0.25, 0.0, 0.0)
+                if descendant:
+                    frame = UsdGeom.Xform.Define(stage, f"{inner_path}/Frame")
+                    frame.AddTranslateOp().Set(Gf.Vec3d(0.25, 0.0, 0.0))
+                    target = frame.GetPath()
+                    local_pos = Gf.Vec3f(0.0)
+                support = UsdGeom.Xform.Define(stage, "/World/Support")
+                support.AddTranslateOp().Set(Gf.Vec3d(4.25, 0.0, 0.0))
+                connect = UsdPhysics.SphericalJoint.Define(stage, "/World/Connect")
+                targets = (support.GetPath(), target) if static_first else (target, support.GetPath())
+                positions = (Gf.Vec3f(0.0), local_pos) if static_first else (local_pos, Gf.Vec3f(0.0))
+                connect.CreateBody0Rel().SetTargets([targets[0]])
+                connect.CreateBody1Rel().SetTargets([targets[1]])
+                connect.CreateLocalPos0Attr().Set(positions[0])
+                connect.CreateLocalPos1Attr().Set(positions[1])
+                connect.CreateExcludeFromArticulationAttr(True)
+                connect.GetPrim().SetMetadata(
+                    "apiSchemas", Sdf.TokenListOp.Create(prependedItems=["MjcEqualityConnectAPI"])
+                )
+
+                descriptions = usd_utils.load_physics_from_range(stage, ["/"])
+                descriptor = descriptions[UsdPhysics.ObjectType.SphericalJoint][1][0]
+                owner = str(descriptor.body1 if static_first else descriptor.body0)
+                self.assertIn(owner, (inner_path, outer_path))
+                self.assertEqual(str(descriptor.body0 if static_first else descriptor.body1), "")
+                for only_enabled in (False, True):
+                    for native_only in (False, True):
+                        with self.subTest(
+                            descendant=descendant,
+                            static_first=static_first,
+                            only_enabled=only_enabled,
+                            native_only=native_only,
+                            owner=owner,
+                        ):
+                            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                            with warnings.catch_warnings(record=True) as caught:
+                                warnings.simplefilter("always", newton.NewtonWarning)
+                                result = builder.add_usd(
+                                    stage,
+                                    only_load_enabled_rigid_bodies=only_enabled,
+                                    convert_mjc_equality_constraints=not native_only,
+                                    load_visual_shapes=False,
+                                    load_sites=False,
+                                )
+                            model = builder.finalize(device="cpu")
+                            skipped = only_enabled and owner == inner_path
+                            unresolved = [w for w in caught if "references unresolved body target" in str(w.message)]
+                            self.assertEqual(len(unresolved), int(skipped))
+                            self.assertEqual(model.mujoco.equality_constraint_count, 0 if skipped else 1)
+                            if skipped:
+                                self.assertNotIn("/World/Connect", result["path_joint_map"])
+                                continue
+
+                            owner_idx = result["path_body_map"][owner]
+                            expected_bodies = (-1, owner_idx) if static_first else (owner_idx, -1)
+                            actual_bodies = (
+                                int(model.mujoco.equality_constraint_body1.numpy()[0]),
+                                int(model.mujoco.equality_constraint_body2.numpy()[0]),
+                            )
+                            self.assertEqual(actual_bodies, expected_bodies)
+                            expected_x = 4.25 if static_first else (0.25 if owner == inner_path else 2.25)
+                            np.testing.assert_allclose(
+                                model.mujoco.equality_constraint_anchor.numpy()[0],
+                                [expected_x, 0.0, 0.0],
+                                atol=1e-6,
+                                rtol=0.0,
+                            )
+                            if not native_only:
+                                joint = result["path_joint_map"]["/World/Connect"]
+                                np.testing.assert_allclose(
+                                    model.joint_X_p.numpy()[joint, :3], [4.25, 0.0, 0.0], atol=1e-6, rtol=0.0
+                                )
+
+    @requires("pxr.Usd")
+    def test_mjc_equality_weld_respects_native_nested_body_owner(self):
+        """The shared equality resolver also respects filtered WELD endpoints."""
+        from pxr import Gf, Sdf, UsdGeom, UsdPhysics
+
+        outer_path = "/World/Body"
+        inner_path = f"{outer_path}/Inner"
+        for world_first in (False, True):
+            stage = self._static_xform_connect_stage()
+            inner = UsdGeom.Xform.Define(stage, inner_path)
+            inner.SetResetXformStack(True)
+            UsdPhysics.RigidBodyAPI.Apply(inner.GetPrim()).CreateRigidBodyEnabledAttr(False)
+            mass = UsdPhysics.MassAPI.Apply(inner.GetPrim())
+            mass.CreateMassAttr(1.0)
+            mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.1))
+            target = UsdGeom.Xform.Define(stage, f"{inner_path}/Frame").GetPath()
+            stage.RemovePrim("/World/Connect")
+            weld = UsdPhysics.FixedJoint.Define(stage, "/World/Weld")
+            targets = ("/World", target) if world_first else (target, "/World")
+            weld.CreateBody0Rel().SetTargets([targets[0]])
+            weld.CreateBody1Rel().SetTargets([targets[1]])
+            weld.CreateExcludeFromArticulationAttr(True)
+            weld.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["MjcEqualityWeldAPI"]))
+            descriptions = usd_utils.load_physics_from_range(stage, ["/"])
+            descriptor = descriptions[UsdPhysics.ObjectType.FixedJoint][1][0]
+            owner = str(descriptor.body1 if world_first else descriptor.body0)
+            self.assertIn(owner, (inner_path, outer_path))
+            for only_enabled in (False, True):
+                for native_only in (False, True):
+                    with self.subTest(
+                        world_first=world_first, only_enabled=only_enabled, native_only=native_only, owner=owner
+                    ):
+                        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                        with warnings.catch_warnings(record=True) as caught:
+                            warnings.simplefilter("always", newton.NewtonWarning)
+                            result = builder.add_usd(
+                                stage,
+                                only_load_enabled_rigid_bodies=only_enabled,
+                                convert_mjc_equality_constraints=not native_only,
+                                load_visual_shapes=False,
+                                load_sites=False,
+                            )
+                        model = builder.finalize(device="cpu")
+                        skipped = only_enabled and owner == inner_path
+                        unresolved = [w for w in caught if "references unresolved body target" in str(w.message)]
+                        self.assertEqual(len(unresolved), int(skipped))
+                        self.assertEqual(model.mujoco.equality_constraint_count, 0 if skipped else 1)
+                        if skipped:
+                            self.assertNotIn("/World/Weld", result["path_joint_map"])
+                            continue
+                        body = result["path_body_map"][owner]
+                        expected = (-1, body) if world_first else (body, -1)
+                        actual = (
+                            int(model.mujoco.equality_constraint_body1.numpy()[0]),
+                            int(model.mujoco.equality_constraint_body2.numpy()[0]),
+                        )
+                        self.assertEqual(actual, expected)
+
+    @requires("pxr.Usd")
     def test_mjc_equality_connect_static_xform_rejects_unresolved_targets(self):
         """Do not turn missing, filtered, disabled, or out-of-root targets into world."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
