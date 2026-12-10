@@ -267,10 +267,15 @@ class SettledParticleStateTemplate:
         self.count = count
         """Number of particles in a tile."""
         self.q = wp.array(result["q"][middle] - offsets[4], dtype=wp.vec3, device=device)
+        """Settled particle positions [m] relative to the tile's corner and the surface, shape ``(count,)``."""
         self.elastic = wp.array(result["elastic"][middle], dtype=wp.mat33, device=device)
+        """Settled elastic strain of the particles, shape ``(count,)``."""
         self.transform = wp.array(result["transform"][middle], dtype=wp.mat33, device=device)
+        """Settled particle transform (deformation used by the grid transfer), shape ``(count,)``."""
         self.stress = wp.array(result["stress"][middle], dtype=wp.mat33, device=device)
+        """Settled particle stress [Pa], shape ``(count,)``."""
         self.plastic = wp.array(result["plastic"][middle], dtype=float, device=device)
+        """Settled plastic volume ratio of the particles, shape ``(count,)``."""
 
 
 class ParticleStateCache:
