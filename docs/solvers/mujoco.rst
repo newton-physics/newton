@@ -519,9 +519,11 @@ internal constants; use the documented integer mode to select the
 For USD input, call ``SolverMuJoCo.register_custom_attributes(builder)`` before
 ``builder.add_usd()``. A collider can select any of these three modes with the
 custom integer attribute ``newton:mujoco:solref_mode``. An explicit selector
-takes precedence over mode inference from ``mjc:solref``. Selecting raw mode
-(``1``) requires a per-collider ``mjc:solref`` value. With the selector omitted,
-an authored ``mjc:solref`` selects raw mode and other colliders use mode ``2``.
+takes precedence over mode inference from ``mjc:solref``. The
+:ref:`schema_resolvers` still determine the stiffness and damping imported for
+the shape. Selecting raw mode (``1``) requires a per-collider ``mjc:solref``
+value. With the selector omitted, an authored ``mjc:solref`` selects raw mode
+and other colliders use mode ``2``.
 
 .. _mujoco-hydroelastic-patch-response:
 
@@ -551,7 +553,7 @@ Set the mode when adding each hydroelastic shape, before constructing the solver
         custom_attributes={"mujoco:solref_mode": 0},
     )
 
-To select the same mode in USD, author this property on each hydroelastic collider:
+The equivalent USD property belongs on each hydroelastic collider.
 
 .. code-block:: usda
 
