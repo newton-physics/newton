@@ -686,6 +686,15 @@ add_basic_example_test(
 )
 
 add_basic_example_test(
+    name="basic.example_basic_heightfield",
+    devices=cuda_test_devices,
+    use_viewer=True,
+    test_options={"num-frames": 120, "solver": "style3d"},
+    test_suffix="style3d",
+    allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
+)
+
+add_basic_example_test(
     name="basic.example_basic_conveyor",
     devices=test_devices,
     use_viewer=True,

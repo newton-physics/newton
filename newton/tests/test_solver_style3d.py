@@ -275,9 +275,12 @@ def test_config_constructor_options(test, device):
         np.testing.assert_array_equal(array.numpy(), expected)
 
     none_solver.config.iterations = 0
+    observables = none_solver.observables({none_solver.ObservableKind.CONTACT_F}, contacts=contacts)
+    observables.contact_f.fill_(wp.spatial_vector(17.0))
     with test.subTest(dynamics=none_solver.dynamics, invalid_iterations=0):
         with test.assertRaisesRegex(ValueError, "Config.iterations must be at least 1"):
-            none_solver.step(state_in, state_out, control, contacts, 0.01)
+            none_solver.step(state_in, state_out, control, contacts, 0.01, observables=observables)
+        np.testing.assert_array_equal(observables.contact_f.numpy(), 17.0)
         for array, expected in zip(arrays, before, strict=True):
             np.testing.assert_array_equal(array.numpy(), expected)
 
@@ -641,7 +644,11 @@ def test_dynamics_with_empty_ranges(test, device):
                     state_out.particle_qd.fill_(wp.vec3(7.0))
                 elif scene == "rigid":
                     state_out.body_qd.fill_(wp.spatial_vector(7.0))
-                solver.step(state_in, state_out, None, None, dt)
+                contacts = newton.Contacts(2, 3, device=device)
+                observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
+                observables.contact_f.fill_(wp.spatial_vector(17.0))
+                solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+                np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
 
                 if scene == "cloth":
                     advance = bool(mode & dynamics.DEFORMABLE)
@@ -983,6 +990,7 @@ def test_rigid_contact_linear_system(test, device):
     contacts = newton.Contacts(
         2, 0, device=device, per_contact_shape_properties=True, rigid_contact_surface_velocity=True
     )
+    observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
     contacts.rigid_contact_count.fill_(2)
     contacts.rigid_contact_shape0.fill_(0)
     contacts.rigid_contact_normal.fill_(wp.vec3(0.0, 0.0, 1.0))
@@ -1041,7 +1049,7 @@ def test_rigid_contact_linear_system(test, device):
                 state_out.body_q.fill_(wp.transform_identity())
                 state_out.body_qd.fill_(wp.spatial_vector(17.0))
             config.linear_iterations = 0
-            solver.step(state_in, state_out, None, contacts, dt)
+            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
             initial = solver._x.numpy().astype(np.float64)
             target = solver._x_inertia.numpy().astype(np.float64)
             current = initial.copy()
@@ -1080,6 +1088,11 @@ def test_rigid_contact_linear_system(test, device):
                         coupling -= mu * normal_stiffness * np.kron(np.outer(t, w), np.outer(direction, n))
                 expected_rhs -= w[:, None] * gn + t[:, None] * gt
                 hessian += np.kron(np.outer(w, w), hn) + np.kron(np.outer(t, t), ht)
+                torque = np.cross(weights[0] @ current[:4] - initial[0], gn)
+                torque += np.cross(anchors[0] @ current[:4] - initial[0], gt)
+                np.testing.assert_allclose(
+                    observables.contact_f.numpy()[contact], np.r_[gn + gt, torque], rtol=3e-6, atol=5e-5
+                )
             matrix = mass + hessian
             np.testing.assert_allclose(solver._rhs.numpy(), expected_rhs, rtol=3e-6, atol=5e-5)
             for row in range(8):
@@ -1106,6 +1119,51 @@ def test_rigid_contact_linear_system(test, device):
             test.assertLessEqual(np.linalg.norm(rhs - full_matrix @ corrected), np.linalg.norm(residual) + 1e-12)
             expected[:active_size] += corrected
             np.testing.assert_allclose(solver._x.numpy().reshape(-1), expected, atol=3e-6)
+            if mode == "prescribed_slip":
+                solved_q, solved_qd = state_out.body_q.numpy(), state_out.body_qd.numpy()
+                rhs_before_export = solver._rhs.numpy()
+                diagonal_before_export = solver._A_diag.numpy()
+                config.iterations = 3
+                solver.step(state_in, state_out, None, contacts, dt)
+                final_q, final_qd = state_out.body_q.numpy(), state_out.body_qd.numpy()
+                solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+                np.testing.assert_array_equal(state_out.body_q.numpy(), final_q)
+                np.testing.assert_array_equal(state_out.body_qd.numpy(), final_qd)
+                final = solver._x.numpy().astype(float)
+                if prescribed:
+                    final[4:] = target[4:]
+                for contact in range(2):
+                    weights = [np.r_[1.0, points[b][contact] - com[b]] for b in range(2)]
+                    anchors = [np.r_[1.0, points[b][contact] + offsets[b] - com[b]] for b in range(2)]
+                    w = np.r_[-weights[0], weights[1]]
+                    t = np.r_[-anchors[0], anchors[1]]
+                    gap = n @ (w @ final) - 0.05
+                    force, torque = np.zeros(3), np.zeros(3)
+                    if gap < 0.0:
+                        vn = n @ (w @ (final - initial) / dt)
+                        normal_force = (ke * gap + kd * min(vn, 0.0)) * n
+                        vt = projector @ (t @ (final - initial) / dt + surface)
+                        speed = np.linalg.norm(vt)
+                        friction_force = vt * min(40.0, mu * -normal_force[2] / speed) if speed else np.zeros(3)
+                        force = normal_force + friction_force
+                        torque = np.cross(weights[0] @ final[:4] - final[0], normal_force)
+                        torque += np.cross(anchors[0] @ final[:4] - final[0], friction_force)
+                    np.testing.assert_allclose(
+                        observables.contact_f.numpy()[contact], np.r_[force, torque], rtol=2e-5, atol=8e-5
+                    )
+                inplace = model.state()
+                inplace.assign(state_in)
+                final_forces = observables.contact_f.numpy()
+                solver.step(inplace, inplace, None, contacts, dt, observables=observables)
+                np.testing.assert_array_equal(inplace.body_q.numpy(), final_q)
+                np.testing.assert_array_equal(inplace.body_qd.numpy(), final_qd)
+                np.testing.assert_array_equal(observables.contact_f.numpy(), final_forces)
+                config.iterations = 1
+                solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+                np.testing.assert_array_equal(state_out.body_q.numpy(), solved_q)
+                np.testing.assert_array_equal(state_out.body_qd.numpy(), solved_qd)
+                np.testing.assert_array_equal(solver._rhs.numpy(), rhs_before_export)
+                np.testing.assert_array_equal(solver._A_diag.numpy(), diagonal_before_export)
             if prescribed:
                 np.testing.assert_array_equal(state_out.body_q.numpy()[1], state_in.body_q.numpy()[1])
                 np.testing.assert_array_equal(state_out.body_qd.numpy()[1], state_in.body_qd.numpy()[1])
@@ -1116,16 +1174,17 @@ def test_rigid_contact_linear_system(test, device):
     graph = None
     if wp.get_device(device).is_cuda:
         with wp.ScopedCapture(device=device) as capture:
-            solver.step(state_in, state_out, None, contacts, dt)
+            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
             solver._matrix_free_multiply(probe_wp)
         graph = capture.graph
     contacts.rigid_contact_count.zero_()
     if graph is None:
-        solver.step(state_in, state_out, None, contacts, dt)
+        solver.step(state_in, state_out, None, contacts, dt, observables=observables)
         solver._matrix_free_multiply(probe_wp)
     else:
         wp.capture_launch(graph)
     np.testing.assert_array_equal(solver._matrix_free_Ax.numpy(), 0.0)
+    np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
     np.testing.assert_allclose(
         solver._A_diag.numpy(), solver._A_diag_base.numpy()[:, None, None] * np.eye(3), atol=1e-5
     )
@@ -1179,6 +1238,7 @@ def test_soft_contact_linear_system(test, device):
     solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=newton.solvers.SolverStyle3D.Dynamics.ALL)
     state_in, state_out = model.state(), model.state()
     contacts = newton.Contacts(0, 2, device=device)
+    observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
     contacts.soft_contact_count.fill_(1)
     contacts.soft_contact_particle.fill_(0)
     contacts.soft_contact_shape.fill_(box)
@@ -1209,7 +1269,7 @@ def test_soft_contact_linear_system(test, device):
             contacts.soft_contact_body_pos.fill_(point_world if mode == "static" else wp.vec3(local_point))
             surface = wp.vec3(5.0 if mode == "slip" else 0.01, 0.0, -0.03 if mode == "separating" else 0.03)
             contacts.soft_contact_body_vel.fill_(surface)
-            solver.step(state_in, state_out, None, contacts, dt)
+            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
             initial = solver._x_prev.numpy().astype(float)
             target = solver._x_inertia.numpy().astype(float)
             current = initial.copy()
@@ -1234,6 +1294,15 @@ def test_soft_contact_linear_system(test, device):
             vt = ht @ velocity
             gain = min(20.0, 0.4 * -gn / np.linalg.norm(vt))
             gradient = np.array([0.0, 0.0, gn]) + gain * vt
+            point = np.array(point_world) if mode == "static" else weights @ current[4:]
+            center = np.zeros(3) if mode == "static" else initial[4]
+            np.testing.assert_allclose(
+                observables.contact_f.numpy()[0],
+                np.r_[gradient, np.cross(point - center, gradient)],
+                rtol=3e-6,
+                atol=5e-5,
+            )
+            np.testing.assert_array_equal(observables.contact_f.numpy()[1], 0.0)
             tangent = np.diag([0.0, 0.0, 400.0 + (3.0 / dt if velocity[2] < 0.0 else 0.0)]) + gain / dt * ht
             contact_rhs = -w[:, None] * gradient
             expected_rhs = (mass @ (target - initial).reshape(-1)).reshape(8, 3) + contact_rhs
@@ -1279,13 +1348,13 @@ def test_soft_contact_linear_system(test, device):
     graph = None
     if wp.get_device(device).is_cuda:
         with wp.ScopedCapture(device=device) as capture:
-            solver.step(state_in, state_out, None, contacts, dt)
+            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
             solver._matrix_free_multiply(probe_wp)
         graph = capture.graph
     for count in (2, 0, 1):
         contacts.soft_contact_count.fill_(count)
         if graph is None:
-            solver.step(state_in, state_out, None, contacts, dt)
+            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
             solver._matrix_free_multiply(probe_wp)
         else:
             wp.capture_launch(graph)
@@ -1293,6 +1362,7 @@ def test_soft_contact_linear_system(test, device):
             test.assertGreater(np.linalg.norm(solver._matrix_free_Ax.numpy()), 1.0)
         else:
             np.testing.assert_array_equal(solver._matrix_free_Ax.numpy(), 0.0)
+            np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
     solver.step(state_in, state_out, None, None, dt)
     np.testing.assert_array_equal(solver._matrix_free_multiply(probe_wp).numpy(), 0.0)
     np.testing.assert_allclose(
@@ -1306,6 +1376,7 @@ def test_soft_contact_linear_system(test, device):
     body_free_solver = newton.solvers.SolverStyle3D(
         body_free_model, config=config, dynamics=newton.solvers.SolverStyle3D.Dynamics.ALL
     )
+    body_free_observables = body_free_solver.observables({body_free_solver.ObservableKind.CONTACT_F}, contacts=contacts)
     cloth_in, cloth_out = body_free_model.state(), body_free_model.state()
     surface_speed = 0.1
     contacts.soft_contact_count.fill_(1)
@@ -1319,18 +1390,160 @@ def test_soft_contact_linear_system(test, device):
         with test.subTest(mode="body_free_static", shape=shape, kf=kf):
             contacts.soft_contact_shape.fill_(shape)
             body_free_model.soft_contact_kf = kf
-            body_free_solver.step(cloth_in, cloth_out, None, contacts, dt)
+            body_free_solver.step(cloth_in, cloth_out, None, contacts, dt, observables=body_free_observables)
             expected = initial.copy()
             # The prescribed surface speed keeps friction below the Coulomb limit.
             gain = 0.0 if shape == frictionless_ground else kf
             expected[0, 0] += gain * surface_speed / (mass_diag + gain / dt)
             expected[0, 2] += ke * penetration / (mass_diag + ke)
             np.testing.assert_allclose(cloth_out.particle_q.numpy(), expected, atol=3e-6)
+            final_force = np.array(
+                [
+                    gain * ((expected[0, 0] - initial[0, 0]) / dt - surface_speed),
+                    0.0,
+                    ke * (expected[0, 2] - particle_radius - cfg.margin),
+                ]
+            )
+            np.testing.assert_allclose(
+                body_free_observables.contact_f.numpy()[0],
+                np.r_[final_force, np.cross(np.array(point_world), final_force)],
+                rtol=2e-5,
+                atol=2e-5,
+            )
             np.testing.assert_allclose(
                 body_free_solver._A_diag.numpy()[0],
                 np.diag([gain / dt, gain / dt, ke]) + mass_diag * np.eye(3),
                 rtol=1e-6,
             )
+
+
+def test_deformable_contact_observables(test, device):
+    """Export final prescribed-body reactions without changing cloth motion or solver buffers."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    solver_type = newton.solvers.SolverStyle3D
+    solver_type.register_custom_attributes(builder)
+    newton.solvers.style3d.add_cloth_grid(
+        builder,
+        pos=(0.2, -0.1, 0.08),
+        rot=wp.quat_identity(),
+        vel=(0.0, 0.0, 0.0),
+        dim_x=1,
+        dim_y=1,
+        cell_x=0.5,
+        cell_y=0.5,
+        mass=0.5,
+        particle_radius=0.1,
+        tri_aniso_ke=wp.vec3(0.0),
+        edge_aniso_ke=wp.vec3(0.0),
+    )
+    body = builder.add_body(
+        xform=wp.transform((0.1, 0.0, 0.0), wp.quat_identity()),
+        com=(0.03, -0.02, 0.01),
+        mass=2.0,
+        inertia=wp.mat33(np.eye(3)),
+    )
+    cfg = newton.ModelBuilder.ShapeConfig(density=0.0, margin=0.02, mu=0.8)
+    shape = builder.add_shape_box(body, hx=0.3, hy=0.3, hz=0.1, cfg=cfg)
+    ground = builder.add_ground_plane(cfg=cfg)
+    model = builder.finalize(device=device)
+    model.soft_contact_ke = 400.0
+    model.soft_contact_kd = 3.0
+    model.soft_contact_mu = 0.2
+    solver = solver_type(model, config=solver_type.Config(iterations=3, linear_iterations=4))
+    state_in, state_out = model.state(), model.state()
+    contacts = newton.Contacts(3, 2, device=device)
+    contacts.soft_contact_count.fill_(1)
+    contacts.soft_contact_particle.fill_(0)
+    contacts.soft_contact_normal.fill_(wp.vec3(0.0, 0.0, 1.0))
+    contacts.soft_contact_body_vel.fill_(wp.vec3(1.0, 0.0, 0.0))
+    observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
+    dt = 0.05
+    initial = state_in.particle_q.numpy()[0].astype(float)
+    for collider in (shape, ground):
+        with test.subTest(shape=collider):
+            contacts.soft_contact_shape.fill_(collider)
+            point = wp.vec3(0.1 if collider == shape else 0.2, -0.1, 0.0)
+            contacts.soft_contact_body_pos.fill_(point)
+            state_out.body_q.fill_(wp.transform((0.1, 0.0, 0.005), wp.quat_identity()))
+            solver.step(state_in, state_out, None, contacts, dt)
+            expected_q, expected_qd = state_out.particle_q.numpy(), state_out.particle_qd.numpy()
+            expected_rhs = solver._rhs.numpy()
+            expected_hessian = solver.collision.contact_hessian_diags.numpy()
+            observables.contact_f.fill_(wp.spatial_vector(17.0))
+            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+            np.testing.assert_array_equal(state_out.particle_q.numpy(), expected_q)
+            np.testing.assert_array_equal(state_out.particle_qd.numpy(), expected_qd)
+            np.testing.assert_array_equal(solver._rhs.numpy(), expected_rhs)
+            np.testing.assert_array_equal(solver.collision.contact_hessian_diags.numpy(), expected_hessian)
+            cp = np.array([0.2, -0.1, 0.005 if collider == shape else 0.0])
+            center = np.array([0.13, -0.02, 0.015]) if collider == shape else np.zeros(3)
+            displacement = expected_q[0] - initial - np.array([dt, 0.0, cp[2]])
+            elastic_load = 400.0 * (0.12 - (expected_q[0, 2] - cp[2]))
+            test.assertGreater(elastic_load, 0.0)
+            # Sliding is beyond the regularization region in this scene.
+            slip = displacement[:2]
+            test.assertGreater(np.linalg.norm(slip), solver.collision.friction_epsilon * dt)
+            force = np.r_[
+                0.4 * elastic_load * slip / np.linalg.norm(slip), -elastic_load + 3.0 * min(displacement[2] / dt, 0.0)
+            ]
+            expected = np.r_[force, np.cross(cp - center, force)]
+            output = observables.contact_f.numpy()
+            np.testing.assert_allclose(output[3], expected, rtol=2e-5, atol=1e-5)
+            np.testing.assert_array_equal(output[[0, 1, 2, 4]], 0.0)
+
+            # The same contact evaluation can assemble forces and export wrenches together.
+            particle_forces = wp.zeros_like(state_in.particle_q)
+            solver.collision.contact_hessian_diags.zero_()
+            solver.collision.eval_body_contacts(
+                dt,
+                contacts,
+                state_in.body_q,
+                state_out.body_q,
+                solver._x,
+                solver._x_prev,
+                particle_forces,
+                solver.collision.contact_hessian_diags,
+                contact_f=observables.contact_f[contacts.rigid_contact_max :],
+            )
+            np.testing.assert_allclose(particle_forces.numpy()[0], -force, rtol=2e-5, atol=1e-5)
+            friction_stiffness = 0.4 * elastic_load / np.linalg.norm(slip)
+            expected_diagonal = np.diag(
+                [friction_stiffness, friction_stiffness, 400.0 + (3.0 / dt if displacement[2] < 0.0 else 0.0)]
+            )
+            np.testing.assert_allclose(
+                solver.collision.contact_hessian_diags.numpy()[0], expected_diagonal, rtol=2e-5, atol=1e-5
+            )
+            np.testing.assert_allclose(observables.contact_f.numpy()[3], expected, rtol=2e-5, atol=1e-5)
+
+    # Capture also covers changing live counts; export never allocates contact scratch.
+    graph = None
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+        graph = capture.graph
+    contacts.soft_contact_count.zero_()
+    if graph is None:
+        solver.step(state_in, state_out, None, contacts, dt, observables=observables)
+    else:
+        wp.capture_launch(graph)
+    np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
+    contacts.soft_contact_count.fill_(1)
+    observables.contact_f.fill_(wp.spatial_vector(17.0))
+    solver.step(state_in, state_out, None, contacts, dt, observables=observables.select(set()))
+    np.testing.assert_array_equal(observables.contact_f.numpy(), 17.0)
+
+    # Reuse larger storage with a different rigid capacity: soft rows must move.
+    smaller = newton.Contacts(1, 1, device=device)
+    smaller.soft_contact_count.fill_(1)
+    smaller.soft_contact_particle.fill_(0)
+    smaller.soft_contact_shape.fill_(ground)
+    smaller.soft_contact_body_pos.fill_(wp.vec3(0.2, -0.1, 0.0))
+    smaller.soft_contact_normal.fill_(wp.vec3(0.0, 0.0, 1.0))
+    smaller.soft_contact_body_vel.fill_(wp.vec3(1.0, 0.0, 0.0))
+    solver.step(state_in, state_in, None, smaller, dt, observables=observables)
+    test.assertIs(observables.contacts, smaller)
+    np.testing.assert_allclose(observables.contact_f.numpy()[1], expected, rtol=2e-5, atol=1e-5)
+    np.testing.assert_array_equal(observables.contact_f.numpy()[[0, 2, 3, 4]], 0.0)
 
 
 def test_rigid_contact_stacking(test, device):
@@ -1353,6 +1566,7 @@ def test_rigid_contact_stacking(test, device):
     )
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
+    observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
     state_in, state_out = model.state(), model.state()
     for frame in range(40):
         if frame == 0 and wp.get_device(device).is_cuda:
@@ -1363,10 +1577,19 @@ def test_rigid_contact_stacking(test, device):
             wp.capture_launch(capture.graph)
         else:
             pipeline.collide(state_in, contacts)
-            solver.step(state_in, state_out, None, contacts, 0.01)
+            solver.step(state_in, state_out, None, contacts, 0.01, observables=observables if frame == 39 else None)
         state_in, state_out = state_out, state_in
     np.testing.assert_allclose(state_in.body_q.numpy()[:, 2], [0.5, 1.5], atol=1e-3)
     np.testing.assert_allclose(state_in.body_qd.numpy(), 0.0, atol=2e-3)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape_body = model.shape_body.numpy()
+    body0 = shape_body[contacts.rigid_contact_shape0.numpy()[:count]]
+    body1 = shape_body[contacts.rigid_contact_shape1.numpy()[:count]]
+    forces = observables.contact_f.numpy()[:count, :3]
+    net = np.zeros((model.body_count, 3))
+    np.add.at(net, body0[body0 >= 0], forces[body0 >= 0])
+    np.add.at(net, body1[body1 >= 0], -forces[body1 >= 0])
+    np.testing.assert_allclose(net[:, 2], model.body_mass.numpy() * 9.81, atol=0.1)
 
 
 def test_rigid_contact_friction_stability(test, device):
@@ -1665,6 +1888,15 @@ def test_affine_body_state_conversion(test, device):
 
 
 devices = get_test_devices()
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_deformable_contact_observables",
+    test_deformable_contact_observables,
+    devices=devices,
+    check_output=False,
+)
 
 
 add_function_test(

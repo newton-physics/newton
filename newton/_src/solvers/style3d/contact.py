@@ -144,6 +144,7 @@ def eval_contact_kernel(
     diag: wp.array[wp.mat33],
     tangents: wp.array[ContactTangent],
     has_friction_coupling: wp.array[int],
+    contact_f: wp.array[wp.spatial_vector],
 ):
     """Accumulate penalty contact forces and block diagonals, and cache the tangent.
 
@@ -153,10 +154,12 @@ def eval_contact_kernel(
     friction gain fixed. The sliding tangent majorizes the friction Hessian.
     Normal gaps use skeleton points and margins; friction uses the shifted
     surface anchors. Each point Jacobian consists of four scalar weights.
+    With ``contact_f``, only write the wrench; all assembly outputs are unused.
     """
     tid = wp.tid()
     tangent = ContactTangent()
-    tangents[tid] = tangent
+    if not contact_f:
+        tangents[tid] = tangent
     if tid >= wp.min(contact_count[0], shape0.shape[0]):
         return
     s0 = shape0[tid]
@@ -206,6 +209,14 @@ def eval_contact_kernel(
     velocity = ((current1 - previous1) - (current0 - previous0)) / dt + surface
     vt = velocity - wp.dot(n, velocity) * n
     gn, Hn, gt, Ht, friction_load_derivative = contact_response(gap, n, vn, vt, ke, kd, kf, mu, dt)
+
+    if contact_f:
+        # Normal and friction forces use different anchors. Prescribed bodies keep
+        # their input COM in the output state, even though contacts use the predictor.
+        center = x[4 * b0] if b0 >= 0 else wp.vec3(0.0)
+        torque = wp.cross(p0 - center, gn) + wp.cross(current0 - center, gt)
+        contact_f[tid] = wp.spatial_vector(gn + gt, torque)
+        return
 
     for side in range(2):
         body = b0
@@ -327,6 +338,7 @@ def eval_soft_contact_kernel(
     rhs: wp.array[wp.vec3],
     diag: wp.array[wp.mat33],
     tangents: wp.array[SoftContactTangent],
+    contact_f: wp.array[wp.spatial_vector],
 ):
     """Assemble both sides of particle-shape contact in the shared linear system.
 
@@ -334,10 +346,12 @@ def eval_soft_contact_kernel(
     so gap = n dot (particle - shape_point) - radius - shape_margin.
     J = [Id, -w_0 Id, ..., -w_3 Id] maps solver increments to relative motion.
     Use model.soft_contact_ke/kd/kf and geometrically mix mu with the shape.
+    With ``contact_f``, only write the shape-side wrench and leave assembly outputs untouched.
     """
     tid = wp.tid()
     tangent = SoftContactTangent()
-    tangents[tid] = tangent
+    if not contact_f:
+        tangents[tid] = tangent
     if tid >= wp.min(contact_count[0], contact_particle.shape[0]):
         return
     particle = contact_particle[tid]
@@ -388,6 +402,10 @@ def eval_soft_contact_kernel(
     )
     gradient = gn + gt
     hessian = Hn + Ht
+    if contact_f:
+        center = affine_x[4 * body] if body >= 0 else wp.vec3(0.0)
+        contact_f[tid] = wp.spatial_vector(gradient, wp.cross(current - center, gradient))
+        return
     wp.atomic_sub(rhs, particle, gradient)
     wp.atomic_add(diag, particle, hessian)
     if body >= 0:
@@ -449,16 +467,24 @@ class Contact:
         x_prev: wp.array[wp.vec3],
         x_inertia: wp.array[wp.vec3],
         solver_flags: wp.array[int],
-        rhs: wp.array[wp.vec3],
-        diag: wp.array[wp.mat33],
+        rhs: wp.array[wp.vec3] | None,
+        diag: wp.array[wp.mat33] | None,
         dt: float,
+        *,
+        contact_f: wp.array[wp.spatial_vector] | None = None,
     ) -> None:
-        """Accumulate forces and diagonal blocks after orthogonality evaluation."""
-        if self.model.body_count:
+        """Assemble contacts, or export wrenches without modifying solver buffers.
+
+        The export path reuses the same force evaluation at the final iterate.
+        Its caller clears ``contact_f`` before evaluating active records.
+        """
+        export = contact_f is not None
+        if self.model.body_count and not export:
             self.has_friction_coupling.zero_()
         if contacts is None:
-            self._tangents.zero_()
-            self._soft_tangents.zero_()
+            if not export:
+                self._tangents.zero_()
+                self._soft_tangents.zero_()
             return
 
         offset = self.particle_count
@@ -469,12 +495,12 @@ class Contact:
         affine_flags = solver_flags[offset:] if has_bodies else None
 
         if has_bodies:
-            if contacts.rigid_contact_max > len(self._tangents):
+            if not export and contacts.rigid_contact_max > len(self._tangents):
                 self._tangents = wp.zeros(contacts.rigid_contact_max, dtype=ContactTangent, device=self.model.device)
 
             wp.launch(
                 eval_contact_kernel,
-                dim=len(self._tangents),
+                dim=contacts.rigid_contact_max if export else len(self._tangents),
                 inputs=[
                     affine_x,
                     affine_prev,
@@ -503,19 +529,21 @@ class Contact:
                     contacts.rigid_contact_surface_velocity,
                     dt,
                 ],
-                outputs=[rhs[offset:], diag[offset:], self._tangents, self.has_friction_coupling],
+                outputs=[None, None, None, None, contact_f]
+                if export
+                else [rhs[offset:], diag[offset:], self._tangents, self.has_friction_coupling, None],
                 device=self.model.device,
             )
 
         if self.particle_count:
             contacts._assert_particle_only_soft_contacts("SolverStyle3D")
-            if contacts.soft_contact_max > len(self._soft_tangents):
+            if not export and contacts.soft_contact_max > len(self._soft_tangents):
                 self._soft_tangents = wp.zeros(
                     contacts.soft_contact_max, dtype=SoftContactTangent, device=self.model.device
                 )
             wp.launch(
                 eval_soft_contact_kernel,
-                dim=len(self._soft_tangents),
+                dim=contacts.soft_contact_max if export else len(self._soft_tangents),
                 inputs=[
                     x,
                     x_prev,
@@ -542,7 +570,9 @@ class Contact:
                     self.particle_count,
                     dt,
                 ],
-                outputs=[rhs, diag, self._soft_tangents],
+                outputs=[None, None, None, contact_f[contacts.rigid_contact_max :]]
+                if export
+                else [rhs, diag, self._soft_tangents, None],
                 device=self.model.device,
             )
 
