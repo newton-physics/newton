@@ -115,6 +115,7 @@ under 360 degrees. Each extra turn adds a circumference: if the tangents are
 opposite, `initial_turns=1` starts at 540 degrees. Omitting the option
 keeps the original short-arc initialization. As the tendon moves, the solver
 tracks the wrap continuously, including when it unwinds through a full turn.
+The total angle is stored in float32, so angular resolution decreases as turns accumulate.
 For both fixed and dynamic rollers, each tangent point must move less than
 180 degrees around the roller in its local frame per substep. At 180 degrees
 or more, the starting and ending poses alone do not determine which way it moved.

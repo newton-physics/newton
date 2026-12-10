@@ -293,7 +293,7 @@ def solve_tendon_material_direct(
     tendon_guide_body: wp.array[int],
     tendon_guide_type: wp.array[int],
     tendon_guide_radius: wp.array[float],
-    tendon_guide_wrap_angle: wp.array[wp.float64],
+    tendon_guide_wrap_angle: wp.array[float],
     tendon_guide_offset: wp.array[wp.vec3],
     tendon_guide_axis: wp.array[wp.vec3],
     seg_rest_length: wp.array[float],

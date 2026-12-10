@@ -75,7 +75,7 @@ def solve_material_case(
         wp.array(np.arange(count + 1), dtype=int, device=device),
         wp.array(guide_types, dtype=int, device=device),
         wp.ones(count + 1, device=device),
-        wp.zeros(count + 1, dtype=wp.float64, device=device),
+        wp.zeros(count + 1, dtype=float, device=device),
         wp.zeros(count + 1, dtype=wp.vec3, device=device),
         wp.array([[0, 0, 1]] * (count + 1), dtype=wp.vec3, device=device),
         rest_gpu,

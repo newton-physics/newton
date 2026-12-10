@@ -560,7 +560,7 @@ class TendonStateMixin:
             )
             self.tendon_guide_active = wp.ones(model.tendon_guide_count, dtype=bool)
             self.tendon_guide_active_step = wp.ones(model.tendon_guide_count, dtype=bool)
-            self.tendon_guide_wrap_angle = wp.zeros(model.tendon_guide_count, dtype=wp.float64)
+            self.tendon_guide_wrap_angle = wp.zeros(model.tendon_guide_count, dtype=float)
             self.tendon_guide_wrap_angle_step = wp.zeros_like(self.tendon_guide_wrap_angle)
             self.tendon_guide_route_rest_length = wp.zeros(model.tendon_guide_count, dtype=float)
             self.tendon_guide_cone_seg_l = wp.full(model.tendon_guide_count, -1, dtype=wp.int32)
