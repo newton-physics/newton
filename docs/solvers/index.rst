@@ -41,12 +41,14 @@ method details. For symptom-driven diagnosis and parameter tuning, start with
 Choosing a Solver
 -----------------
 
-MuJoCo, Kamino, VBD, and Steel currently have dedicated backend guides:
+MuJoCo, Kamino, VBD, Style3D and Steel currently have dedicated backend guides:
 
 - :doc:`MuJoCo <mujoco>` — generalized-coordinate rigid-body simulation and
   MuJoCo or MJCF workflows.
 - :doc:`Kamino <kamino>` — constrained rigid mechanisms with kinematic loops
   and hard frictional contacts; experimental.
+- :doc:`Style3D <style3d>` — cloth and free affine rigid bodies with two-way
+  particle-shape contact coupling.
 - :doc:`VBD <vbd>` — unified simulation of cloth, soft bodies, and rigid
   bodies in a single VBD-based solver; experimental.
 - :doc:`Steel <steel>`: Skild AI's generalized-coordinate rigid-body solver,
@@ -140,7 +142,7 @@ Supported Features
      - ✅
    * - :class:`~newton.solvers.SolverStyle3D`
      - Implicit
-     - ❌
+     - ✅ affine body dynamics
      - ❌
      - ✅
      - ✅
@@ -217,7 +219,8 @@ formulation.
   API design.
 - ``ke`` / ``kd``: :class:`~newton.solvers.SolverFeatherstone`,
   :class:`~newton.solvers.SolverSemiImplicit`,
-  :class:`~newton.solvers.SolverMuJoCo`, and
+  :class:`~newton.solvers.SolverMuJoCo`,
+  :class:`~newton.solvers.SolverStyle3D` (rigid-rigid contacts), and
   :class:`~newton.solvers.SolverVBD`. :class:`~newton.solvers.SolverSteel`
   and :class:`~newton.solvers.SolverKamino` also use ``kd / ke`` when
   :ref:`hydroelastic damping <hydroelastic-contact-damping>` is enabled with
@@ -229,7 +232,8 @@ formulation.
 - ``kf`` / ``ka``: :class:`~newton.solvers.SolverFeatherstone` and
   :class:`~newton.solvers.SolverSemiImplicit`; ``kf`` is also used by
   :class:`~newton.solvers.SolverMuJoCo`
-  (see :ref:`mujoco-contact-friction-solreffriction`).
+  (see :ref:`mujoco-contact-friction-solreffriction`) and
+  :class:`~newton.solvers.SolverStyle3D` (rigid-rigid contacts).
 - ``restitution``: :class:`~newton.solvers.SolverSteel` (arithmetic mean of
   the two shapes, for contacts closing faster than ``restitution_velocity_threshold``
   at the start of the step, unless ``enable_restitution=False``),
@@ -449,10 +453,11 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
 
 | :sup:`2` Not enforced for BALL joints in SemiImplicit.
 
-SemiImplicit angular springs use principal coordinates in [-pi, pi). Crossing
-that boundary produces a force jump of ``2*pi*stiffness`` and can destabilize
-motion near it. Use Featherstone or MuJoCo for boundary-crossing or multi-turn
-motion; see :ref:`passive-joint-springs` for details.
+SemiImplicit angular springs use the continuous hinge coordinate carried in
+``State.joint_q`` for REVOLUTE and one-axis D6 joints, so crossing the -pi/pi
+boundary no longer produces a force jump. After a body-only reset, call
+``solver.reset(state, world_mask)`` to re-anchor winding from the body poses.
+See :ref:`passive-joint-springs` for details.
 
 **Actuation and control**
 

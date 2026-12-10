@@ -7,7 +7,6 @@ import contextlib
 import inspect
 import sys
 import unittest
-import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1475,17 +1474,6 @@ def _expect_support_move_wakes(builder, support, sleepers, world_mask, device):
 
 
 _HISTORY = ("last_q", "last_qd", "last_body_q", "last_body_qd")
-
-
-def _expect_one_warning(test, category, pattern, call):
-    """Return ``call()``, requiring it to emit exactly one warning, of ``category`` and matching ``pattern``."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        result = call()
-    test.assertEqual(len(caught), 1, [f"{w.category.__name__}: {w.message}" for w in caught])
-    test.assertIs(caught[0].category, category)
-    test.assertRegex(str(caught[0].message), pattern)
-    return result
 
 
 class TestSteelSleepingProduction(unittest.TestCase):
