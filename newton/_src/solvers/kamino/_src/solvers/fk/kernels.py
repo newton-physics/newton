@@ -3,8 +3,6 @@
 
 """Defines the Warp kernels used by the Forward Kinematics solver."""
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp

@@ -568,7 +568,6 @@ class ForwardKinematicsSolver:
             # Joints — helper data for model updates validation
             self.data.joints.built_actuated = to_warp_int32_array(built_fk_actuated)
             self.data.joints.actuation_violations = wp.empty(2, dtype=wp.int32)
-
             if self.model.joints.fk_act_flag is None:
                 self.source_actuated_coords_offset = self.model.joints.actuated_coords_offset
                 self.source_actuated_dofs_offset = self.model.joints.actuated_dofs_offset

@@ -5,8 +5,6 @@
 KAMINO: Kinematics: Joints
 """
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp
@@ -39,6 +37,7 @@ from ..core.types import (
 
 __all__ = [
     "compute_joints_data",
+    "compute_joints_dynamics",
     "extract_actuators_state_from_joints",
     "extract_joints_state_from_actuators",
 ]
@@ -58,7 +57,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 DEFAULT_LIMIT_V4F = wp.vec4f(FLOAT32_MAX)
 DEFAULT_LIMIT_V7F = vec7f(FLOAT32_MAX)
-
 
 GIMBAL_RANK_LOSS_TOL = wp.constant(wp.float32(1.0e-6))
 """Determinant below which a three-angle chart has lost float32 rank (gimbal lock)."""
@@ -972,10 +970,107 @@ def compute_and_write_joint_effort_dynamics(
 ###
 
 
+@wp.kernel
+def _compute_joints_dynamics(
+    # Inputs:
+    model_time_dt: wp.array[wp.float32],
+    model_joint_wid: wp.array[wp.int32],
+    model_joint_dof_type: wp.array[wp.int32],
+    model_joint_coords_offset: wp.array[wp.int32],
+    model_joint_dofs_offset: wp.array[wp.int32],
+    model_joint_dynamic_cts_offset: wp.array[wp.int32],
+    model_joint_a_j: wp.array[wp.float32],
+    model_joint_b_j: wp.array[wp.float32],
+    model_joint_k_p_j: wp.array[wp.float32],
+    model_joint_k_d_j: wp.array[wp.float32],
+    model_joint_tau_j_max: wp.array[wp.float32],
+    model_joint_num_effort_cts: wp.array[wp.int32],
+    model_joint_effort_cts_offset: wp.array[wp.int32],
+    model_joint_dynamic_cts_axis: wp.array[wp.int32],
+    model_joint_effort_cts_axis: wp.array[wp.int32],
+    model_joint_dof_act_types: wp.array[wp.int32],
+    model_joint_dof_act_paths: wp.array[wp.int32],
+    model_joint_q_j_rest: wp.array[wp.float32],
+    data_joint_q_j: wp.array[wp.float32],
+    data_joint_dq_j: wp.array[wp.float32],
+    data_joint_tau_j: wp.array[wp.float32],
+    data_joint_q_j_ref: wp.array[wp.float32],
+    data_joint_dq_j_ref: wp.array[wp.float32],
+    data_joint_tau_j_ref: wp.array[wp.float32],
+    # Outputs:
+    data_joint_m_j: wp.array[wp.float32],
+    data_joint_h_j: wp.array[wp.float32],
+    data_joint_m_a: wp.array[wp.float32],
+    data_joint_h_a: wp.array[wp.float32],
+    data_joint_bound_a: wp.array[wp.float32],
+):
+    # Retrieve the thread index as the joint index
+    jid = wp.tid()
+
+    # Retrieve the joint model data
+    dt = model_time_dt[model_joint_wid[jid]]
+    dof_type = model_joint_dof_type[jid]
+    coords_offset = model_joint_coords_offset[jid]
+    dofs_offset = model_joint_dofs_offset[jid]
+    dynamic_cts_offset = model_joint_dynamic_cts_offset[jid]
+    num_dynamic_cts = model_joint_dynamic_cts_offset[jid + 1] - dynamic_cts_offset
+
+    # Compute and store the implicit dynamics of the dynamic constraints
+    compute_and_write_joint_implicit_dynamics(
+        dt,
+        dof_type,
+        coords_offset,
+        dofs_offset,
+        num_dynamic_cts,
+        dynamic_cts_offset,
+        model_joint_dynamic_cts_axis,
+        model_joint_a_j,
+        model_joint_b_j,
+        model_joint_k_p_j,
+        model_joint_k_d_j,
+        model_joint_tau_j_max,
+        model_joint_dof_act_types,
+        model_joint_dof_act_paths,
+        model_joint_q_j_rest,
+        data_joint_q_j,
+        data_joint_dq_j,
+        data_joint_tau_j,
+        data_joint_q_j_ref,
+        data_joint_dq_j_ref,
+        data_joint_tau_j_ref,
+        data_joint_m_j,
+        data_joint_h_j,
+    )
+
+    # Compute and store the dynamics of the effort constraints
+    compute_and_write_joint_effort_dynamics(
+        dt,
+        dof_type,
+        coords_offset,
+        dofs_offset,
+        model_joint_num_effort_cts[jid],
+        model_joint_effort_cts_offset[jid],
+        model_joint_effort_cts_axis,
+        model_joint_k_p_j,
+        model_joint_k_d_j,
+        model_joint_tau_j_max,
+        model_joint_dof_act_types,
+        data_joint_q_j,
+        data_joint_tau_j,
+        data_joint_q_j_ref,
+        data_joint_dq_j_ref,
+        data_joint_tau_j_ref,
+        data_joint_m_a,
+        data_joint_h_a,
+        data_joint_bound_a,
+    )
+
+
 @cache
-def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorrectionMode.TWOPI):
+def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorrectionMode.TWOPI, dynamics: bool = True):
     """
-    Generates the kernel to compute the joint states based on the current body states.
+    Generates the kernel to compute the joint states based on the current body states,
+    and optionally the joint dynamics intermediates based on the current control inputs.
     """
 
     @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
@@ -1091,6 +1186,10 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
             data_joint_q_j,
             data_joint_dq_j,
         )
+
+        # Skip the joint dynamics if they are computed separately
+        if wp.static(not dynamics):
+            return
 
         # Compute and store the implicit dynamics
         # for the dynamic constraints of the joint
@@ -1230,6 +1329,7 @@ def compute_joints_data(
     data: DataKamino,
     q_j_p: wp.array[wp.float32],
     correction: JointCorrectionMode = JointCorrectionMode.TWOPI,
+    dynamics: bool = True,
 ) -> None:
     """
     Computes the states of the joints based on the current body states.
@@ -1244,11 +1344,13 @@ def compute_joints_data(
             Only used for revolute DoFs of the relevant joints to enforce angle continuity.
             Shape of ``(sum_of_num_joint_coords,)``.
         data: The solver data container holding the internal time-varying state of the simulation.
+        dynamics: Whether to also compute the joint dynamics intermediates from the control
+            inputs (see :func:`compute_joints_dynamics`).
     """
 
     # Generate the kernel to compute the joint states
     # conditioned on the type coordinate correction
-    _kernel = make_compute_joints_data_kernel(correction)
+    _kernel = make_compute_joints_data_kernel(correction, dynamics)
 
     # Launch the kernel to compute the joint states
     wp.launch(
@@ -1295,6 +1397,57 @@ def compute_joints_data(
             data.joints.dr_j,
             data.joints.q_j,
             data.joints.dq_j,
+            data.joints.m_j,
+            data.joints.h_j,
+            data.joints.m_a,
+            data.joints.h_a,
+            data.joints.bound_a,
+        ],
+        device=model.device,
+    )
+
+
+def compute_joints_dynamics(model: ModelKamino, data: DataKamino) -> None:
+    """
+    Computes the joint dynamics intermediates based on the current joint states and control inputs.
+
+    These are the inertias and momenta of the dynamic constraints, and the inertias, impulses,
+    and impulse bounds of the effort constraints, which include the joint forces and PD control.
+
+    Args:
+        model: The model container holding the time-invariant data of the simulation.
+        data: The solver data container holding the internal time-varying state of the simulation.
+    """
+    wp.launch(
+        _compute_joints_dynamics,
+        dim=model.size.sum_of_num_joints,
+        inputs=[
+            # Inputs:
+            model.time.dt,
+            model.joints.wid,
+            model.joints.dof_type,
+            model.joints.coords_offset,
+            model.joints.dofs_offset,
+            model.joints.dynamic_cts_offset,
+            model.joints.a_j,
+            model.joints.b_j,
+            model.joints.k_p_j,
+            model.joints.k_d_j,
+            model.joints.tau_j_max,
+            model.joints.num_effort_cts,
+            model.joints.effort_cts_offset,
+            model.joints.dynamic_cts_axis,
+            model.joints.effort_cts_axis,
+            model.joints.dof_act_types,
+            model.joints.dof_act_paths,
+            model.joints.q_j_rest,
+            data.joints.q_j,
+            data.joints.dq_j,
+            data.joints.tau_j,
+            data.joints.q_j_ref,
+            data.joints.dq_j_ref,
+            data.joints.tau_j_ref,
+            # Outputs:
             data.joints.m_j,
             data.joints.h_j,
             data.joints.m_a,

@@ -162,7 +162,7 @@ class TestKaminoD6(unittest.TestCase):
                     np.testing.assert_allclose(state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5)
 
     def test_fk_reset_uses_body_pose_coordinate_reference(self):
-        """Select angle branches from the body-pose source in mixed FK packing."""
+        """Select angle branches and quaternion signs from the body-pose source in mixed FK packing."""
         builder = newton.ModelBuilder()
         fk_flags = {}
         cfg = builder.JointDofConfig
@@ -181,7 +181,13 @@ class TestKaminoD6(unittest.TestCase):
             builder.begin_world()
             base = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
             joints = [builder.add_joint_free(base)]
-            coords.extend((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+            coords.extend((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0))
+            child = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+            ball = builder.add_joint_ball(base, child)
+            actuator_ids.extend(range(len(coords), len(coords) + 4))
+            coords.extend((0.0, 0.0, 0.0, -1.0))
+            fk_flags[ball] = 1
+            joints.append(ball)
             for driven in (False, True):
                 child = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
                 joint = builder.add_joint_revolute(base, child, axis=(1, 0, 0))
@@ -229,6 +235,7 @@ class TestKaminoD6(unittest.TestCase):
                 source_q = target_q.copy()
                 source_q[q_per_world:] = original_q[q_per_world:]
                 if isinstance(source, cfg.FromActuatorQ):
+                    source_q[3:7] = original_q[3:7]
                     source_q[passive_ids[0]] = original_q[passive_ids[0]]
                 state.joint_q.assign(original_q if isinstance(source, cfg.FromActuatorQ) else source_q)
                 wanted_q = source_q.copy()
@@ -470,6 +477,37 @@ class TestKaminoD6(unittest.TestCase):
         np.testing.assert_array_equal(fk.data.joints.axis_body_id.numpy(), [0])
         frame = fk.data.joints.X_Bj.numpy()[axis_ids[0]]
         np.testing.assert_allclose(frame[:, 0], (1.0, 0.0, 0.0), atol=1.0e-6, rtol=0.0)
+
+    def test_fk_passive_two_axis_d6_jacobian(self):
+        """Evaluate the locked angular row of a passive D6 joint at a rotated pose."""
+        builder = newton.ModelBuilder()
+        child = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+        cfg = builder.JointDofConfig
+        joint = builder.add_joint_d6(
+            -1,
+            child,
+            linear_axes=[cfg(axis=(0, 1, 0))],
+            angular_axes=[cfg(axis=(1, 0, 0)), cfg(axis=(0, 0, 1))],
+        )
+        builder.add_articulation([joint])
+        model = builder.finalize(device=self.device)
+        state = model.state()
+        state.joint_q.assign(np.array((0.1, 0.7, 0.8), dtype=np.float32))
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+        kamino = ModelKamino.from_newton(model)
+        fk = ForwardKinematicsSolver(kamino, config=ForwardKinematicsSolver.Config(use_sparsity=True))
+        actuator_q = wp.zeros(0, dtype=wp.float32, device=self.device)
+        target = fk.eval_target_relative_transforms(actuator_q, None)
+        np.testing.assert_allclose(fk.eval_kinematic_constraints(state.body_q, target).numpy(), 0.0, atol=1.0e-6)
+
+        dense = fk.eval_kinematic_constraints_jacobian(state.body_q, target).numpy()[0]
+        fk.assemble_sparse_jacobian(state.body_q, target)
+        rows, cols = fk.data.problem.sparse_jacobian.dims.numpy()[0]
+        sparse = fk.data.problem.sparse_jacobian.numpy()[0]
+        np.testing.assert_allclose(dense[:rows, :cols], sparse, atol=1.0e-6, rtol=0.0)
+        # The angular constraint must respond to motion out of the allowed rotation manifold.
+        self.assertGreater(np.linalg.norm(dense[rows - 1, 3:cols]), 1.0)
 
     def test_d6_closes_a_kinematic_loop(self):
         """Couple two world sliders through a D6 loop and constrain only the locked motion."""

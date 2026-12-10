@@ -123,8 +123,6 @@ CLEAR_ACTIVE_ENTRY_PARALLEL_THRESHOLD = 1024
 # scan the whole table.
 HASHTABLE_WARN_LOAD_PERCENT = 80
 
-# Vector type for tracking exported contact IDs (used in export kernels)
-exported_ids_vec_type = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.int32)
 replaced_values_vec_type = wp.types.vector(length=VALUES_PER_KEY + 1, dtype=wp.uint64)
 
 

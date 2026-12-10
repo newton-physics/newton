@@ -11,8 +11,6 @@ they remain suitable for graph capture. Kamino contact vectors remain normal-las
 throughout this boundary.
 """
 
-from __future__ import annotations
-
 import math
 from collections.abc import Sequence
 

@@ -3,8 +3,6 @@
 
 """Provides a set of operations to reset the state of a physics simulation."""
 
-from __future__ import annotations
-
 import warp as wp
 
 from ..core.joints import JointCorrectionMode, JointDoFType
@@ -286,6 +284,7 @@ def _reset_joints_state_from_bodies_state(
         u_j = rod_joint_relative_twist(T_B, T_F, u_B, u_F, wp.transform_get_rotation(p_j))
 
     # Evaluate joint coordinates/velocity from relative motion
+    reference_q = angular_q_ref if angular_q_ref else joint_q_0
     if dof_type == JointDoFType.D6:
         write_d6_joint_motion(
             joint_d6_layout[jid],
@@ -295,14 +294,14 @@ def _reset_joints_state_from_bodies_state(
             r_j,
             q_j,
             u_j,
-            angular_q_ref if angular_q_ref else joint_q_0,
+            reference_q,
             joint_q,
             joint_u,
             True,
         )
     else:
         _compute_and_write_joint_coords_and_vel(
-            dof_type, r_j, q_j, u_j, coords_offset, dofs_offset, joint_q_0, joint_q, joint_u
+            dof_type, r_j, q_j, u_j, coords_offset, dofs_offset, reference_q, joint_q, joint_u
         )
     for i in range(num_coords):
         joint_q_prev[coords_offset + i] = joint_q[coords_offset + i]
@@ -720,7 +719,8 @@ def reset_joints_state_from_bodies_state(
         state: Kamino state.
         world_mask: Per-world boolean mask. If provided, indicates in which worlds to perform the operation.
         rotation_correction: Angular coordinate correction mode for D6 joints.
-        angular_q_ref: Joint coordinates used to select equivalent angles. Defaults to the model coordinates.
+        angular_q_ref: Joint coordinates used to select equivalent angles and quaternion signs.
+            Defaults to the model coordinates.
     """
     wp.launch(
         _reset_joints_state_from_bodies_state,

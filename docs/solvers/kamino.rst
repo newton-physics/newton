@@ -302,7 +302,8 @@ remaining pose update spans :math:`h/2`. For compliant rows the coefficients are
 
 The impulse still spans the full timestep :math:`h`. These coefficients enforce
 the spring-damper law at the end of the step using the linearized constraint
-position. Moreau requires ``use_collision_detector=True`` so contacts are
+position. Moreau requires ``use_collision_detector=True`` or a solver-owned
+collision pipeline, ``SolverKamino(model, collision_pipeline=...)``, so contacts are
 evaluated at the midpoint. The existing fallback to Euler for external contacts
 also uses Euler compliance coefficients. Hard-row recovery retains its existing
 full-step coefficients under either integrator.
@@ -522,19 +523,22 @@ rotation and three give gimbal rotation.
 
 Each active axis supports position limits, direct effort, implicit drives,
 effort limits, armature, damping, and Coulomb friction. Kamino's optional
-forward kinematics solver supports D6 joints in closed loops.
+forward kinematics solver also supports D6 joints in closed loops.
 
-A gimbal joint allows the same rotational motion as a ball joint in dynamics
-and forward kinematics. The gimbal joint uses Euler angles, while the ball
-joint uses a quaternion. To model a physical gimbal whose motion is affected
-by gimbal lock, use three revolute joints in series.
+The rotational motion of a gimbal joint is the same as that of a ball joint
+in dynamics and forward kinematics. A gimbal joint uses Euler angles for its
+coordinates, while a ball joint uses a quaternion. To model a physical gimbal
+whose motion is affected by gimbal lock, use three revolute joints in series.
 
-When reconstructing angles during a reset, Kamino uses the requested joint
-or actuator coordinates to select among equivalent angle sets. When keeping
-the body poses, it uses ``state.joint_q``. Joints without a supplied reference
-use the model's initial coordinates. At gimbal lock, Kamino adjusts the
-outer-angle split when needed to represent the body angular velocity and uses
-the minimum-norm split for the indeterminate Euler rates.
+When a reset reconstructs joint coordinates from body poses, Kamino uses the
+requested joint or actuator coordinates to select equivalent angle sets and
+quaternion signs.
+When preserving body poses, it uses ``state.joint_q``. Joints without a
+supplied reference use the model's initial coordinates. D6 joints
+use the angle reference when ``rotation_correction`` is ``"twopi"`` or
+``"continuous"``. At gimbal lock, Kamino adjusts the outer-angle split when
+needed to represent the body angular velocity and uses the minimum-norm split
+for the indeterminate Euler rates.
 
 .. _kamino-rod-joints:
 

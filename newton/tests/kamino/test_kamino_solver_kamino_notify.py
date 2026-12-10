@@ -3,8 +3,6 @@
 
 """Tests for SolverKamino runtime model-property propagation."""
 
-from __future__ import annotations
-
 import math
 import unittest
 from unittest import mock

@@ -101,6 +101,7 @@ from .body_variants import (
     _VariantShapeRows,
 )
 from .camera import CAMERA_DEFAULT_VERTICAL_APERTURE, CameraLensType
+from .custom_attributes import CustomAttribute, CustomFrequency
 from .enums import (
     BodyFlags,
     JointTargetMode,
@@ -125,7 +126,7 @@ if TYPE_CHECKING:
 
     from ..actuators.clamping.base import ClampingBase
     from ..actuators.command_interfaces.base import CommandInterfaceBase
-    from ..actuators.drives.base import DriveBase
+    from ..actuators.controls.base import ActuatorControlBase
     from ..actuators.motor_dc import MotorDC
     from ..actuators.power_supplies.base import PowerSupplyBase
     from ..actuators.sensors.base import ActuatorSensorBase
@@ -253,6 +254,9 @@ def _broadcast_triangle_opacities(value: Any, triangle_count: int) -> np.ndarray
 _ACTUATOR_DELAY_STEPS_DEPRECATION_MSG = (
     "ModelBuilder.add_actuator(delay_steps=...) is deprecated in Newton 1.9; "
     "use command_interface=(CommandInterfaceDelay, {'delay_steps': ...}) instead."
+)
+_ACTUATOR_DRIVE_CLASS_DEPRECATION_MSG = (
+    "ModelBuilder.add_actuator(drive_class=...) is deprecated in Newton 1.9; use control_class=... instead."
 )
 _ACTUATOR_ENTRY_DELAY_ARGS_UNSET = object()
 _ACTUATOR_ENTRY_DELAY_ARGS_DEPRECATION_MSG = (
@@ -1099,14 +1103,14 @@ class ModelBuilder:
         Each element in ``indices`` and ``pos_indices`` is
         the DOF index of the actuator's joint, or a tuple holding one DOF index
         per driven joint when the actuator drives several.  The entry key is
-        ``(drive_class, command_interface_key, clamping_key, drive_shared_key, motor_key,
+        ``(control_class, command_interface_key, clamping_key, control_shared_key, motor_key,
         sensor_key, transmission_key, joint_count)``
         where shared params (e.g. ``model_path``, lookup tables) must
         be identical across all actuators in a group.  Per-actuator params
         such as delay step values may differ within a group.
         """
 
-        drive_class: type  # DriveBase subclass (e.g. DrivePD)
+        drive_class: type  # ActuatorControlBase subclass (e.g. ActuatorControlPD)
         clamping_classes: tuple  # Tuple of Clamping subclass types (in order)
         clamping_shared_kwargs: tuple  # Tuple of dicts: shared kwargs per clamping class
         drive_shared_kwargs: dict  # Shared drive kwargs (e.g. model_path)
@@ -1786,523 +1790,8 @@ class ModelBuilder:
                 limit_kd=0.0,
             )
 
-    @dataclass
-    class CustomAttribute:
-        """
-        Represents a custom attribute definition for the ModelBuilder.
-        This is used to define custom attributes that are not part of the standard ModelBuilder API.
-        Custom attributes can be defined for the :class:`~newton.Model`, :class:`~newton.State`, :class:`~newton.Control`, or :class:`~newton.Contacts` objects, depending on the :class:`Model.AttributeAssignment` category.
-        Custom attributes must be declared before use via the :meth:`newton.ModelBuilder.add_custom_attribute` method.
-
-        See :ref:`custom_attributes` for more information.
-        """
-
-        name: str
-        """Variable name to expose on the Model. Must be a valid Python identifier."""
-
-        dtype: type
-        """Warp dtype (e.g., wp.float32, wp.int32, wp.bool, wp.vec3) that is compatible with Warp arrays,
-        or ``str`` for string attributes that remain as Python lists."""
-
-        frequency: Model.AttributeFrequency | str
-        """Frequency category that determines how the attribute is indexed in the Model.
-
-        Can be either:
-            - A :class:`Model.AttributeFrequency` enum value for built-in frequencies (BODY, SHAPE, JOINT, etc.)
-              Uses dict-based storage where keys are entity indices, allowing sparse assignment.
-            - A string for custom frequencies using the full frequency key (e.g., ``"mujoco:pair"``).
-              Uses list-based storage for sequential data appended via :meth:`~newton.ModelBuilder.add_custom_values`. All attributes
-              sharing the same custom frequency must have the same count, validated by
-              :meth:`finalize <ModelBuilder.finalize>`."""
-
-        assignment: Model.AttributeAssignment = Model.AttributeAssignment.MODEL
-        """Assignment category (see :class:`Model.AttributeAssignment`), defaults to :attr:`Model.AttributeAssignment.MODEL`"""
-
-        namespace: str | None = None
-        """Namespace for the attribute. If None, the attribute is added directly to the assigned object without a namespace."""
-
-        references: Model.AttributeFrequency | str | None = None
-        """For attributes containing entity indices, specifies how values are transformed during add_builder/add_world/replicate merging.
-
-        Use :class:`Model.AttributeFrequency` for a built-in reference domain, such as
-        ``Model.AttributeFrequency.CURVE``, or a string for a custom frequency.
-        Unlike :attr:`frequency`, which indexes the attribute's rows, this field
-        identifies what its stored integer values refer to.
-
-        Built-in string names are also supported (values are offset by entity count):
-            - ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``, ``"joint_coord"``, ``"articulation"``,
-              ``"particle"``, ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
-              ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``
-
-        For experimental deformable object types, use ``Model.AttributeFrequency.CURVE``,
-        ``SURFACE``, ``VOLUME``, or ``POINT_SET``. The strings ``"curve"``, ``"surface"``,
-        ``"volume"``, and ``"point_set"`` refer to custom frequencies, regardless of
-        registration order.
-        Registration preserves the supplied value of this field.
-
-        Special handling:
-            - ``"world"``: Missing custom-frequency row values are initialized from
-              :attr:`ModelBuilder.current_world`. During builder merging, values are
-              replaced with the destination builder's active world context (not offset).
-
-        Custom frequencies (values are offset by that frequency's count):
-            - Any custom frequency string, e.g., ``"mujoco:pair"``
-        """
-
-        default: Any = None
-        """Default value for the attribute. If None, the default value is determined based on the dtype."""
-
-        notify_flags: int | None = field(default=None, kw_only=True)
-        """:class:`~newton.ModelFlags` announcing an edit of a model-assigned attribute in a finalized
-        :class:`~newton.Model`, to pass to :meth:`~newton.solvers.SolverBase.notify_model_changed`, or
-        ``None`` when no flag covers it, for example because solvers read the attribute only at
-        construction. :attr:`ModelFlags.NONE <newton.ModelFlags.NONE>` declares that solvers read the
-        attribute at every step. Only attributes assigned to :attr:`Model.AttributeAssignment.MODEL`
-        declare it. Solvers set it for the custom attributes they register.
-        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns it.
-
-        A redeclaration of the attribute without flags, for example from an imported asset, is
-        compatible with the declared flags and keeps them; two different non-``None`` flags conflict."""
-
-        values: dict[int, Any] | list[Any] | None = None
-        """Storage for specific values (overrides).
-
-        For enum frequencies (BODY, SHAPE, etc.): dict[int, Any] mapping entity indices to values.
-        For ``WORLD``, keys are world indices, and key ``-1`` is global world ``-1``, whose value is
-        also the default of local worlds without one unless the attribute stores
-        references through :attr:`references` or :attr:`reference_value_transformer`.
-        For string frequencies ("mujoco:pair", etc.): list[Any] for sequential custom data.
-
-        If None, the attribute is not initialized with any values. Values can be assigned in subsequent
-        ``ModelBuilder.add_*(..., custom_attributes={...})`` method calls for specific entities after
-        the CustomAttribute has been added through the :meth:`ModelBuilder.add_custom_attribute` method."""
-
-        usd_attribute_name: str | None = None
-        """Name of the USD attribute to read values from during USD parsing.
-
-        - If ``None`` (default), the name is derived automatically as ``"newton:<key>"``
-          where ``<key>`` is ``"<namespace>:<name>"`` or just ``"<name>"`` if no namespace is set.
-        - If set to ``"*"``, the :attr:`usd_value_transformer` is called for every prim matching
-          the attribute's frequency, regardless of which USD attributes exist on the prim. The transformer
-          receives ``None`` as the value argument. This is useful for computing attribute values from
-          arbitrary prim data rather than reading a specific USD attribute.
-          A :attr:`usd_value_transformer` **must** be provided when using ``"*"``; otherwise,
-          :meth:`~newton.ModelBuilder.add_custom_attribute` raises a :class:`ValueError`.
-        """
-
-        mjcf_attribute_name: str | None = None
-        """Name of the attribute in the MJCF definition. If None, the attribute name is used."""
-
-        urdf_attribute_name: str | None = None
-        """Name of the attribute in the URDF definition. If None, the attribute name is used."""
-
-        usd_value_transformer: Callable[[Any, dict[str, Any]], Any] | None = None
-        """Transformer function that converts a USD attribute value to a valid Warp dtype. If undefined, the generic converter from :func:`newton.usd.value_to_warp` is used. Receives a context dict with the following keys:
-        - ``"prim"``: The USD prim to query.
-        - ``"attr"``: The :class:`~newton.ModelBuilder.CustomAttribute` object to get the value for."""
-
-        mjcf_value_transformer: Callable[[str, dict[str, Any] | None], Any] | None = None
-        """Transformer function that converts a MJCF attribute value string to a valid Warp dtype. If undefined, the generic converter from :func:`newton.utils.string_to_warp` is used. Receives an optional context dict with parsing-time information (e.g., use_degrees, joint_type)."""
-
-        urdf_value_transformer: Callable[[str, dict[str, Any] | None], Any] | None = None
-        """Transformer function that converts a URDF attribute value string to a valid Warp dtype. If undefined, the generic converter from :func:`newton.utils.string_to_warp` is used. Receives an optional context dict with parsing-time information."""
-
-        reference_value_transformer: Callable[[list[Any], dict[str, Any]], list[Any]] | None = None
-        """Batch transformer for entity references copied by :meth:`ModelBuilder.add_builder`.
-
-        Use this instead of :attr:`references` when the referenced entity type depends on
-        other values in the same row. For each copied builder, the callback is invoked once
-        for this attribute if its value container is nonempty. It receives a list of the
-        source builder's authored values and a context dictionary with these keys:
-
-        - ``"builder"`` (:class:`ModelBuilder`): Source builder. Companion attribute values
-          can be read using ``row_indices``.
-        - ``"destination_builder"`` (:class:`ModelBuilder`): Builder receiving the copy.
-          It is partway through merging; callbacks must not depend on which other custom
-          attributes have already been copied.
-        - ``"entity_offsets"`` (``dict[str, int]``): Index offsets for this copy's built-in
-          entities. Keys are ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``,
-          ``"joint_coord"``, ``"joint_constraint"``, ``"articulation"``, ``"particle"``,
-          ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
-          ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``, and
-          ``"attachment_particle_body"``.
-        - ``"custom_frequency_offsets"`` (``dict[str, int]``): Destination row counts
-          before this copy's custom attributes are merged, keyed by full frequency name
-          (for example, ``"mujoco:tendon"``). Missing keys have offset zero.
-        - ``"row_indices"`` (``Sequence[int]``): Source index corresponding to each input
-          value. Custom-frequency lists use consecutive indices; sparse enum-frequency
-          attributes use their authored dictionary keys, which need not be sorted.
-        - ``"world"`` (``int``): Destination world for this copy, or ``-1`` for global
-          entities. Use this value for world references instead of adding an offset.
-        - ``"label_prefix"`` (``str | None``): Optional label prefix for this copy.
-
-        The callback must return a list in the same order and of the same length, preserving
-        ``None`` entries for unset rows. Treat the supplied builders, mappings, and source
-        values as read-only; create replacement values instead of mutating source objects.
-        Replication invokes the callback separately for each copy with its own offsets.
-
-        Mutually exclusive with :attr:`references`; the callback owns reference remapping.
-        """
-
-        def __post_init__(self):
-            """Initialize default values and validate dtype compatibility."""
-            if self.references is not None and self.reference_value_transformer is not None:
-                raise ValueError("references and reference_value_transformer cannot both be specified.")
-            # Allow str dtype for string attributes (stored as Python lists, not warp arrays)
-            if self.dtype is not str:
-                # ensure dtype is a valid Warp dtype
-                try:
-                    _size = wp.types.type_size_in_bytes(self.dtype)
-                except TypeError as e:
-                    raise ValueError(f"Invalid dtype: {self.dtype}. Must be a valid Warp dtype or str.") from e
-
-            # Set dtype-specific default value if none was provided
-            if self.default is None:
-                self.default = self._default_for_dtype(self.dtype)
-
-            # Initialize values with correct container type based on frequency
-            if self.values is None:
-                self.values = self._create_empty_values_container()
-            if self.usd_attribute_name is None:
-                self.usd_attribute_name = f"newton:{self.key}"
-            if self.mjcf_attribute_name is None:
-                self.mjcf_attribute_name = self.name
-            if self.urdf_attribute_name is None:
-                self.urdf_attribute_name = self.name
-
-        @staticmethod
-        def _default_for_dtype(dtype: object) -> Any:
-            """Get default value for dtype when not specified."""
-            # string type gets empty string
-            if dtype is str:
-                return ""
-            # quaternions get identity quaternion
-            if wp.types.type_is_quaternion(dtype):
-                return wp.quat_identity(dtype._wp_scalar_type_)
-            if dtype is wp.bool or dtype is bool:
-                return False
-            # vectors, matrices, scalars
-            return dtype(0)
-
-        @property
-        def key(self) -> str:
-            """Return the full name of the attribute, formatted as "namespace:name" or "name" if no namespace is specified."""
-            return f"{self.namespace}:{self.name}" if self.namespace else self.name
-
-        @property
-        def is_custom_frequency(self) -> bool:
-            """Check if this attribute uses a custom (string) frequency.
-
-            Returns:
-                True if the frequency is a string (custom frequency), False if it's a
-                Model.AttributeFrequency enum (built-in frequency like BODY, SHAPE, etc.).
-            """
-            return isinstance(self.frequency, str)
-
-        def _create_empty_values_container(self) -> list | dict:
-            """Create appropriate empty container based on frequency type."""
-            return [] if self.is_custom_frequency else {}
-
-        def _get_values_count(self) -> int:
-            """Get current count of values in this attribute."""
-            if self.values is None:
-                return 0
-            return len(self.values)
-
-        def _values_with_defaults(self, count: int) -> dict[int, Any] | list[Any]:
-            """Return explicit values for existing rows without changing this declaration."""
-            if self.is_custom_frequency:
-                values = list(self.values or [])
-                values.extend([None] * max(0, count - len(values)))
-                return [self.default if value is None else value for value in values]
-            return {**dict.fromkeys(range(count), self.default), **(self.values or {})}
-
-        def _build_default_array(
-            self, count: int, device: Devicelike | None = None, requires_grad: bool = False
-        ) -> wp.array[Any] | list:
-            """Build an attribute array when every entry is the default value."""
-            if self.dtype is str:
-                return [self.default] * count
-
-            if isinstance(self.default, (list, tuple, np.ndarray)):
-                arr = [self.default] * count
-                return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
-
-            # Empty numeric custom attributes are common for registered solver
-            # defaults. Let Warp fill the array directly instead of first
-            # allocating a large Python list of repeated default values.
-            return wp.full(
-                count,
-                self.default,
-                dtype=self.dtype,
-                requires_grad=requires_grad,
-                device=device,
-            )
-
-        def build_array(
-            self, count: int, device: Devicelike | None = None, requires_grad: bool = False
-        ) -> wp.array[Any] | list:
-            """Build wp.array (or list for string dtype) from count, dtype, default and overrides.
-
-            For string dtype, returns a Python list[str] instead of a Warp array.
-            """
-            if self.values is None or len(self.values) == 0:
-                return self._build_default_array(count, device=device, requires_grad=requires_grad)
-
-            if self.dtype is not str:
-                warp_dtype = {int: wp.int32, float: wp.float32, bool: wp.bool}.get(self.dtype, self.dtype)
-                if not wp.types.type_is_struct(warp_dtype):
-                    try:
-                        elem_shape = tuple(getattr(warp_dtype, "_shape_", ()) or ())
-                        scalar_type = getattr(warp_dtype, "_wp_scalar_type_", None) or warp_dtype
-                        # wp.dtype_to_numpy(wp.bfloat16) returns np.uint16 (raw bits), so
-                        # NumPy would cast floats to integers instead of bfloat16 values.
-                        scalar_np_dtype = None if scalar_type is wp.bfloat16 else wp.dtype_to_numpy(scalar_type)
-                    except TypeError:
-                        scalar_np_dtype = None
-                        elem_shape = ()
-                    if scalar_np_dtype is not None:
-                        if count <= 0:
-                            return wp.zeros(0, dtype=self.dtype, requires_grad=requires_grad, device=device)
-
-                        def _pack_items(items: Sequence[Any]) -> np.ndarray:
-                            packed = join_warp_values(items, warp_dtype) if elem_shape else None
-                            if packed is None:
-                                packed = np.asarray(items, dtype=scalar_np_dtype)
-                            if packed.shape != (len(items), *elem_shape):
-                                raise ValueError("Custom attribute rows have mismatched shape")
-                            return packed
-
-                        try:
-                            if elem_shape:
-                                default_np = _pack_items([self.default])[0]
-                            else:
-                                default_np = np.asarray(self.default, dtype=scalar_np_dtype)
-                                if default_np.ndim != 0:
-                                    # Scalar dtypes also support array-valued rows through the general path.
-                                    raise ValueError("Scalar attribute default has trailing dimensions")
-
-                            if self.is_custom_frequency:
-                                src = self.values if len(self.values) <= count else self.values[:count]
-                                n = len(src)
-                                out = np.empty((count, *elem_shape), dtype=scalar_np_dtype)
-                                if n < count:
-                                    out[n:] = default_np
-                                if n > 0:
-                                    if not any(v is None for v in src):
-                                        out[:n] = _pack_items(src)
-                                    else:
-                                        out[:n] = default_np
-                                        present_idx = [i for i, v in enumerate(src) if v is not None]
-                                        if present_idx:
-                                            out[np.asarray(present_idx, dtype=np.intp)] = _pack_items(
-                                                [src[i] for i in present_idx]
-                                            )
-                            else:
-                                fill_default = default_np
-                                has_world_global = (
-                                    self.frequency == Model.AttributeFrequency.WORLD and -1 in self.values
-                                )
-                                global_np = None
-                                upper = count
-                                if has_world_global:
-                                    if elem_shape:
-                                        global_np = _pack_items([self.values[-1]])[0]
-                                    else:
-                                        global_np = np.asarray(self.values[-1], dtype=scalar_np_dtype)
-                                        if global_np.ndim != 0:
-                                            raise ValueError("Scalar attribute global value has trailing dimensions")
-                                    if self.references is None and self.reference_value_transformer is None:
-                                        fill_default = global_np
-                                        upper = count - 1
-                                out = np.empty((count, *elem_shape), dtype=scalar_np_dtype)
-                                out[:] = fill_default
-                                keys = np.fromiter(
-                                    map(operator.index, self.values), dtype=np.int64, count=len(self.values)
-                                )
-                                valid_mask = (keys >= 0) & (keys < upper)
-                                if np.any(valid_mask):
-                                    vals_list = list(self.values.values())
-                                    if bool(np.all(valid_mask)):
-                                        out[keys] = _pack_items(vals_list)
-                                    else:
-                                        valid_pos = np.flatnonzero(valid_mask)
-                                        out[keys[valid_pos]] = _pack_items([vals_list[p] for p in valid_pos.tolist()])
-                                if has_world_global:
-                                    out[-1] = global_np
-
-                            return wp.array(out, dtype=self.dtype, requires_grad=requires_grad, device=device)
-                        except (TypeError, ValueError, OverflowError):
-                            pass
-
-            if self.is_custom_frequency:
-                # Custom frequency: vals is a list, replace None with defaults and pad/truncate as needed
-                arr = [val if val is not None else self.default for val in self.values]
-                arr = arr + [self.default] * max(0, count - len(arr))
-                arr = arr[:count]  # Truncate if needed
-            else:
-                # Enum frequency: vals is a dict, use get() to fill gaps with defaults
-                arr = [self.values.get(i, self.default) for i in range(count)]
-                if self.frequency == Model.AttributeFrequency.WORLD and count > 0 and -1 in self.values:
-                    # Key -1 is global world -1, stored after the local worlds. Like builder
-                    # gravity, it is also the default of local worlds without their own value.
-                    global_value = self.values[-1]
-                    if self.references is None and self.reference_value_transformer is None:
-                        arr = [self.values.get(i, global_value) for i in range(count - 1)]
-                        arr.append(global_value)
-                    else:
-                        arr[-1] = global_value
-
-            # String dtype: return as Python list instead of warp array
-            if self.dtype is str:
-                return arr
-
-            return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
-
-    @dataclass
-    class CustomFrequency:
-        """
-        Represents a custom frequency definition for the ModelBuilder.
-
-        Custom frequencies allow defining entity types beyond the built-in ones (BODY, SHAPE, JOINT, etc.).
-        They must be registered via :meth:`ModelBuilder.add_custom_frequency` before assigning them
-        to an attribute's :attr:`CustomAttribute.frequency` field.
-
-        The optional ``usd_prim_filter`` callback enables automatic USD parsing for this frequency.
-        When provided, :meth:`ModelBuilder.add_usd` will call this function for each prim in the USD
-        stage to determine whether custom attribute values with this frequency should be extracted from it.
-
-        See :ref:`custom_attributes` for more information on custom frequencies.
-
-        Example:
-
-            .. code-block:: python
-
-                # Define a custom frequency for MuJoCo actuators with USD parsing support
-                def is_actuator_prim(prim: Usd.Prim, context: dict[str, Any]) -> bool:
-                    return prim.GetTypeName() == "MjcActuator"
-
-
-                builder.add_custom_frequency(
-                    ModelBuilder.CustomFrequency(
-                        name="actuator",
-                        namespace="mujoco",
-                        usd_prim_filter=is_actuator_prim,
-                    )
-                )
-        """
-
-        name: str
-        """The name of the custom frequency (e.g., ``"actuator"``, ``"pair"``)."""
-
-        namespace: str | None = None
-        """Namespace for the custom frequency. If provided, the frequency key becomes ``"namespace:name"``.
-        If None, the custom frequency is registered without a namespace."""
-
-        usd_prim_filter: Callable[[Usd.Prim, dict[str, Any]], bool] | None = None
-        """Select which USD prims are used for this frequency.
-
-        Called by :meth:`newton.ModelBuilder.add_usd` for each visited prim with:
-
-        - ``prim``: current ``Usd.Prim``
-        - ``context``: callback context dictionary with ``prim``, ``result``,
-          and ``builder``
-
-        Return ``True`` to parse this prim for the frequency, or ``False`` to skip it.
-        If this is ``None``, the frequency is not parsed automatically from USD.
-
-        Example:
-
-            .. code-block:: python
-
-                def is_actuator_prim(prim: Usd.Prim, context: dict[str, Any]) -> bool:
-                    return prim.GetTypeName() == "MjcActuator"
-        """
-
-        usd_entry_expander: Callable[[Usd.Prim, dict[str, Any]], Iterable[dict[str, Any]]] | None = None
-        """Build row entries for a matching USD prim.
-
-        Called by :meth:`newton.ModelBuilder.add_usd` after :attr:`usd_prim_filter`
-        returns ``True``. Return an iterable of dictionaries; each dictionary is one
-        row passed to :meth:`newton.ModelBuilder.add_custom_values`.
-
-        Use this when one prim should produce multiple rows. Missing keys in a row are
-        filled with ``None`` so defaults still apply. Returning an empty iterable adds
-        no rows.
-
-        See also:
-            When this callback is set, :meth:`newton.ModelBuilder.add_usd` does not run
-            default per-attribute extraction for this frequency on matched prims
-            (``usd_attribute_name`` / ``usd_value_transformer``).
-
-        Example:
-
-            .. code-block:: python
-
-                def expand_tendon_rows(prim: Usd.Prim, context: dict[str, Any]) -> Iterable[dict[str, Any]]:
-                    for joint_path in prim.GetCustomDataByKey("joint_paths") or []:
-                        yield {"joint": joint_path, "stiffness": prim.GetCustomDataByKey("stiffness")}
-        """
-
-        articulation_owner_attribute: str | None = None
-        """Full key of the attribute that assigns each row to an articulation.
-
-        The key must be named ``<frequency>_articulation``.
-        The attribute must use this custom frequency, be assigned to the model,
-        and declare ``references="articulation"``. When provided,
-        :class:`~newton.selection.ArticulationView` automatically exposes every
-        array that uses this frequency.
-        """
-
-        articulation_owner_resolver: Callable[[ModelBuilder], Sequence[int]] | None = None
-        """Optional callback that computes the articulation owner for every row.
-
-        The callback runs before this builder is merged or finalized and its
-        results populate :attr:`articulation_owner_attribute`. This keeps
-        solver-specific ownership logic local to the custom-frequency
-        registration while preserving ordinary reference remapping. Rows whose
-        ownership was already remapped by a merge are preserved when later rows
-        are appended and resolved.
-        """
-
-        label_attribute: str | None = None
-        """Optional full key of a string attribute containing row labels.
-
-        The key must be named ``<frequency>_label``.
-        The attribute must use this custom frequency and be assigned to the model.
-        :class:`~newton.selection.ArticulationView` uses it to expose labels for
-        the template articulation. Builder merging applies ``label_prefix`` to
-        these values like other entity labels.
-        """
-
-        def __post_init__(self):
-            """Validate frequency naming and callback relationships."""
-            if not self.name or ":" in self.name:
-                raise ValueError(f"name must be non-empty and colon-free, got '{self.name}'")
-            if self.namespace is not None and (not self.namespace or ":" in self.namespace):
-                raise ValueError(f"namespace must be non-empty and colon-free, got '{self.namespace}'")
-            if self.usd_entry_expander is not None and self.usd_prim_filter is None:
-                raise ValueError("usd_entry_expander requires usd_prim_filter")
-            if self.articulation_owner_resolver is not None and self.articulation_owner_attribute is None:
-                raise ValueError("articulation_owner_resolver requires articulation_owner_attribute")
-            for field_name, attribute_key, expected_key in (
-                (
-                    "articulation_owner_attribute",
-                    self.articulation_owner_attribute,
-                    f"{self.key}_articulation",
-                ),
-                ("label_attribute", self.label_attribute, f"{self.key}_label"),
-            ):
-                if attribute_key is not None and attribute_key != expected_key:
-                    raise ValueError(
-                        f"{field_name} for custom frequency '{self.key}' must be '{expected_key}', "
-                        f"got '{attribute_key}'"
-                    )
-
-        @property
-        def key(self) -> str:
-            """The key of the custom frequency (e.g., ``"mujoco:actuator"`` or ``"pair"``)."""
-            return f"{self.namespace}:{self.name}" if self.namespace else self.name
+    CustomAttribute = CustomAttribute
+    CustomFrequency = CustomFrequency
 
     def __init__(
         self,
@@ -3020,7 +2509,7 @@ class ModelBuilder:
         """Custom attributes a placed copy extended past their authored rows; :meth:`finalize` accepts them short."""
 
         self._actuator_entries: dict[tuple, ModelBuilder._ActuatorEntry] = {}
-        """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by drive class and shared params."""
+        """Actuator entry groups accumulated from :meth:`add_actuator`, keyed by control class and shared params."""
         self._power_supply_entries: dict[type, ModelBuilder._PowerSupplyEntry] = {}
         """Power supply entry groups accumulated from :meth:`add_power_supply`, keyed by power supply class."""
 
@@ -3877,7 +3366,7 @@ class ModelBuilder:
 
     def add_actuator(
         self,
-        drive_class: type[DriveBase] | None = None,
+        control_class: type[ActuatorControlBase] | None = None,
         index: int | Sequence[int] | None = None,
         clamping: list[tuple[type[ClampingBase], dict[str, Any]]] | None = None,
         delay_steps: int | None = None,
@@ -3887,12 +3376,13 @@ class ModelBuilder:
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
         sensor: tuple[type[ActuatorSensorBase], dict[str, Any]] | None = None,
         transmission: tuple[type[TransmissionBase], dict[str, Any]] | None = None,
+        drive_class: type[ActuatorControlBase] | None = None,
         **kwargs: Any,
     ) -> int:
         """Add an external actuator.
 
         External actuators apply forces computed outside the physics engine.
-        Multiple calls with the same *drive_class*, *clamping*, *command_interface*,
+        Multiple calls with the same *control_class*, *clamping*, *command_interface*,
         *motor*, *sensor* and *transmission* types, the same number of driven
         joints, and identical shared parameters are
         accumulated into one
@@ -3901,7 +3391,7 @@ class ModelBuilder:
         such as delay step values, may differ within the same group.
 
         Args:
-            drive_class: Drive class (e.g. :class:`~newton.actuators.DrivePD`).
+            control_class: Control class (e.g. :class:`~newton.actuators.ActuatorControlPD`).
             index: DOF index of the driven joint into ``joint_qd``-shaped
                 arrays (velocities; also velocity targets and feedforward with
                 the default transmission, and forces), or a sequence with one DOF per driven joint. With more
@@ -3909,8 +3399,8 @@ class ModelBuilder:
                 :class:`~newton.actuators.TransmissionDirect` must map them
                 onto one actuator coordinate.
             clamping: Optional list of ``(ClampingClass, kwargs)`` tuples applied
-                post-drive. E.g. ``[(ClampingMaxEffort, {'max_effort': 50.0})]``.
-                Clamps must accept the drive output space. DUTY clamps run
+                post-control. E.g. ``[(ClampingMaxEffort, {'max_effort': 50.0})]``.
+                Clamps must accept the control output space. DUTY clamps run
                 before the motor; EFFORT clamps require an actuator without a motor.
             delay_steps: Deprecated in Newton 1.9; use
                 ``command_interface=(CommandInterfaceDelay, {"delay_steps": ...})`` instead.
@@ -3921,7 +3411,7 @@ class ModelBuilder:
                 where ``joint_q`` and ``joint_qd`` have different layouts. Takes
                 one index per driven joint, like *index*.
             command_interface: Optional ``(CommandInterfaceClass, kwargs)`` tuple that
-                transforms the targets and feedforward before the drive.
+                transforms the targets and feedforward before the control.
                 E.g. ``(CommandInterfaceDelay, {"delay_steps": 3})``.
             motor: Optional ``(MotorClass, kwargs)`` tuple applied after DUTY
                 clamping and duty-to-voltage conversion. E.g. ``(MotorDC, {"kt": 1.0, "resistance": 2.0, "supply_voltage": 12.0})``.
@@ -3942,9 +3432,10 @@ class ModelBuilder:
                 feedforward are per actuator, in
                 ``Control.actuator_target_pos``, ``actuator_target_vel`` and
                 ``actuator_feedforward``, which :meth:`finalize` registers;
-                drive gains, targets and clamp limits are then in actuator
+                control gains, targets and clamp limits are then in actuator
                 units.
-            **kwargs: Per-actuator drive parameters (e.g. ``kp``, ``kd``).
+            drive_class: Deprecated in Newton 1.9; use *control_class* instead.
+            **kwargs: Per-actuator control parameters (e.g. ``kp``, ``kd``).
 
         Returns:
             The index of the actuator in per-actuator arrays, e.g. for
@@ -3960,11 +3451,16 @@ class ModelBuilder:
                 value per driven joint; a joint parameter of the sensor
                 does not name a single-DOF joint of the current
                 world or a global joint, of the type of the first joint of
-                *index*; or the drive and clamps do not match the modeling
+                *index*; or the control and clamps do not match the modeling
                 path: DUTY with a motor, EFFORT without one.
         """
-        if drive_class is None:
-            raise TypeError("add_actuator() requires 'drive_class'")
+        if drive_class is not None:
+            if control_class is not None:
+                raise TypeError("add_actuator: specify only one of 'control_class' and deprecated 'drive_class'")
+            warnings.warn(_ACTUATOR_DRIVE_CLASS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+            control_class = drive_class
+        if control_class is None:
+            raise TypeError("add_actuator() requires 'control_class'")
 
         if index is None:
             raise TypeError("add_actuator() missing required argument: 'index'")
@@ -4039,19 +3535,24 @@ class ModelBuilder:
             warnings.warn(_ACTUATOR_DELAY_STEPS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
             command_interface = (CommandInterfaceDelay, {"delay_steps": delay_steps})
 
-        # --- Resolve drive kwargs and separate shared from per-DOF ---
-        resolved_drive = drive_class.resolve_arguments(kwargs)
-        unrecognized = set(kwargs) - set(resolved_drive)
+        # --- Resolve control kwargs and separate shared from per-DOF ---
+        resolved_control = control_class.resolve_arguments(kwargs)
+        unrecognized = set(kwargs) - set(resolved_control)
+        from ..actuators.controls.control_pd import ActuatorControlPD  # noqa: PLC0415
+        from ..actuators.controls.control_pid import ActuatorControlPID  # noqa: PLC0415
+
+        if issubclass(control_class, (ActuatorControlPD, ActuatorControlPID)):
+            unrecognized.discard("const_effort")
         if unrecognized:
             warnings.warn(
-                f"add_actuator: {drive_class.__name__} ignoring "
+                f"add_actuator: {control_class.__name__} ignoring "
                 f"unrecognized parameter(s): {', '.join(sorted(unrecognized))}",
                 NewtonWarning,
                 stacklevel=2,
             )
-        drive_shared_names = getattr(drive_class, "SHARED_PARAMS", set())
-        drive_shared = {k: resolved_drive[k] for k in drive_shared_names if k in resolved_drive}
-        drive_array_params = {k: v for k, v in resolved_drive.items() if k not in drive_shared_names}
+        control_shared_names = getattr(control_class, "SHARED_PARAMS", set())
+        control_shared = {k: resolved_control[k] for k in control_shared_names if k in resolved_control}
+        control_array_params = {k: v for k, v in resolved_control.items() if k not in control_shared_names}
 
         # --- Resolve per-clamping kwargs and separate shared from per-DOF ---
         clamping_classes = tuple(cc for cc, _ in clamping)
@@ -4139,14 +3640,14 @@ class ModelBuilder:
         from ..actuators.space import _validate_spaces  # noqa: PLC0415
 
         _validate_spaces(
-            resolved_drive.get("output_space", drive_class.output_space),
+            resolved_control.get("output_space", control_class.output_space),
             (cc.input_space for cc in clamping_classes),
             motor is not None,
         )
 
         # --- Build entry key: identifies a group of compatible actuators ---
-        # Groups differ when drive class, command interface type/shared-params,
-        # clamping types/shared-params, drive shared params, motor
+        # Groups differ when control class, command interface type/shared-params,
+        # clamping types/shared-params, control shared params, motor
         # type/shared-params, sensor type/shared-params, transmission
         # type/shared-params or the number of driven joints differ.
         def _make_hashable(v: Any) -> Any:
@@ -4154,7 +3655,7 @@ class ModelBuilder:
                 return tuple(v)
             return v
 
-        drive_shared_key = tuple(sorted((k, _make_hashable(v)) for k, v in drive_shared.items()))
+        control_shared_key = tuple(sorted((k, _make_hashable(v)) for k, v in control_shared.items()))
         clamping_key = tuple(
             (cc, tuple(sorted((k, _make_hashable(v)) for k, v in shared.items())))
             for cc, shared in zip(clamping_classes, clamping_shared_list, strict=True)
@@ -4170,10 +3671,10 @@ class ModelBuilder:
             tuple(sorted((k, _make_hashable(v)) for k, v in transmission_shared.items())),
         )
         entry_key = (
-            drive_class,
+            control_class,
             command_interface_key,
             clamping_key,
-            drive_shared_key,
+            control_shared_key,
             motor_key,
             sensor_key,
             transmission_key,
@@ -4183,10 +3684,10 @@ class ModelBuilder:
         entry = self._actuator_entries.setdefault(
             entry_key,
             ModelBuilder._ActuatorEntry(
-                drive_class=drive_class,
+                drive_class=control_class,
                 clamping_classes=clamping_classes,
                 clamping_shared_kwargs=clamping_shared_kwargs,
-                drive_shared_kwargs=drive_shared,
+                drive_shared_kwargs=control_shared,
                 indices=[],
                 pos_indices=[],
                 drive_args=[],
@@ -4207,7 +3708,7 @@ class ModelBuilder:
         self.actuator_count += 1
         entry.indices.append(_entry_index(input_dofs))
         entry.pos_indices.append(_entry_index(input_pos))
-        entry.drive_args.append(drive_array_params)
+        entry.drive_args.append(control_array_params)
         entry.clamping_args.append(clamping_array_params_list)
         if command_interface_class is not None:
             entry.command_interface_args.append(command_interface_array_params)
@@ -6713,7 +6214,7 @@ class ModelBuilder:
         ) -> ModelBuilder.CustomAttribute:
             merged = self.custom_attributes.get(full_key)
             if merged is None:
-                merged = replace(attr, values=[] if is_custom_frequency else {})
+                merged = replace(attr, values=None)
                 self.custom_attributes[full_key] = merged
                 self._custom_schema_epoch += 1
                 self._index_custom_world_reference_attribute(merged)
@@ -6723,8 +6224,7 @@ class ModelBuilder:
                     f"Custom attribute '{full_key}' default mismatch when merging builders: "
                     f"existing={merged.default}, incoming={attr.default}"
                 )
-            if merged.values is None:
-                merged.values = [] if is_custom_frequency else {}
+            merged._ensure_values_container()
             return merged
 
         fallback_attributes: dict[str, ModelBuilder.CustomAttribute] = {}
@@ -6813,9 +6313,15 @@ class ModelBuilder:
                         merged.values.extend(padded * (copy_count - 1))
                         merged.values.extend(src_list)
                 elif source_values:
-                    all_keys = (idx_starts[:, None] + src_keys[None, :]).ravel().tolist()
-                    all_vals = list(source_values.values()) * copy_count
-                    merged.values.update(zip(all_keys, all_vals, strict=False))
+                    # Copies of in-range rows cannot overlap, so defer them until values are read.
+                    if not (
+                        int(src_keys.min()) >= 0
+                        and int(src_keys.max()) < src_freq_count
+                        and merged._defer_tiled_values(idx_starts, src_keys, list(source_values.values()))
+                    ):
+                        all_keys = (idx_starts[:, None] + src_keys[None, :]).ravel().tolist()
+                        all_vals = list(source_values.values()) * copy_count
+                        merged.values.update(zip(all_keys, all_vals, strict=False))
                 continue
 
             if use_current_world:
@@ -8888,7 +8394,7 @@ class ModelBuilder:
             loops or change the guide order during simulation.
 
         Args:
-            route: At least two ordered route guides.
+            route: At least two ordered guides. The first and last must be anchors.
             label: Tendon name; defaults to ``tendon_{index}``.
             custom_attributes: Values of declared ``TENDON``-frequency attributes.
                 Guide and incoming-span attributes are supplied on each :class:`TendonGuide`.
@@ -8899,8 +8405,8 @@ class ModelBuilder:
 
         Raises:
             TypeError: If a route entry is not a :class:`~newton.TendonGuide`.
-            ValueError: If geometry, material parameters, body references, or
-                dynamic-routing topology are invalid.
+            ValueError: If the route has fewer than two guides, either endpoint is not an anchor,
+                or its geometry, material parameters, body references, or dynamic-routing topology are invalid.
         """
         route = tuple(route)
         if len(route) < 2:
@@ -8955,6 +8461,9 @@ class ModelBuilder:
                 guide_type = TendonGuideType(guide.guide_type)
             except (TypeError, ValueError) as error:
                 raise ValueError(f"Invalid tendon guide type: {guide.guide_type}") from error
+            if guide_type != TendonGuideType.ANCHOR and index in (0, len(route) - 1):
+                end = "first" if index == 0 else "last"
+                raise ValueError(f"The {end} guide of an open tendon must be an ANCHOR, got {guide_type.name}")
             if guide.orientation not in (-1, 1):
                 raise ValueError("Tendon guide orientation must be -1 or 1")
 
@@ -8997,8 +8506,6 @@ class ModelBuilder:
 
             if guide.dynamic and guide_type != TendonGuideType.ROLLER:
                 raise ValueError("dynamic routing is only supported for ROLLER tendon guides")
-            if guide.dynamic and index in (0, len(route) - 1):
-                raise ValueError("A dynamic ROLLER tendon guide must have guides on both sides")
             if guide.dynamic and previous_dynamic:
                 raise ValueError("Consecutive dynamic ROLLER tendon guides are not supported")
             previous_dynamic = guide.dynamic
@@ -16868,22 +16375,29 @@ class ModelBuilder:
 
             m.world_count = self.world_count
 
+            def _set_arrays(frequency, *, exclude=(), empty_as_none=False):
+                # Convert the array-backed attributes of a frequency to their Warp arrays.
+                for name, dtype, differentiable in _ARRAY_BACKED_ATTRIBUTES_BY_FREQUENCY[frequency]:
+                    if name in exclude:
+                        continue
+                    values = getattr(self, name)
+                    if empty_as_none and len(values) == 0:
+                        setattr(m, name, None)
+                        continue
+                    grad = requires_grad and differentiable
+                    setattr(m, name, warp_array_from_values(values, dtype=dtype, requires_grad=grad))
+
             # ---------------------
             # particles
 
-            # state (initial)
-            m.particle_q = warp_array_from_values(self.particle_q, dtype=wp.vec3, requires_grad=requires_grad)
-            m.particle_qd = warp_array_from_values(self.particle_qd, dtype=wp.vec3, requires_grad=requires_grad)
-            m.particle_mass = wp.array(self.particle_mass, dtype=wp.float32, requires_grad=requires_grad)
+            _set_arrays(Model.AttributeFrequency.PARTICLE, exclude=("particle_flags",))
             m.particle_inv_mass = wp.array(particle_inv_mass, dtype=wp.float32, requires_grad=requires_grad)
-            m.particle_radius = wp.array(self.particle_radius, dtype=wp.float32, requires_grad=requires_grad)
             particle_flags = (
                 self.particle_flags
                 if isinstance(self.particle_flags, np.ndarray)
                 else [flag_to_int(f) for f in self.particle_flags]
             )
             m.particle_flags = wp.array(particle_flags, dtype=wp.int32)
-            m.particle_world = wp.array(self.particle_world, dtype=wp.int32)
             m.particle_max_radius = np.max(self.particle_radius) if len(self.particle_radius) > 0 else 0.0
             m.particle_max_velocity = self.particle_max_velocity
 
@@ -16903,10 +16417,6 @@ class ModelBuilder:
             # collision geometry
 
             m.shape_label = self.shape_label
-            m.shape_transform = warp_array_from_values(
-                self.shape_transform, dtype=wp.transform, requires_grad=requires_grad
-            )
-            m.shape_body = wp.array(self.shape_body, dtype=wp.int32)
             m.shape_flags = wp.array(self.shape_flags, dtype=wp.int32)
             m.body_shapes = self.body_shapes
 
@@ -17176,22 +16686,9 @@ class ModelBuilder:
             m._generated_sdf_edge_meshes = generated_sdf_edge_meshes
             m.gaussians_count = len(gaussians)
             m.gaussians_data = wp.array(gaussians, dtype=Gaussian.Data)
-            m.shape_scale = warp_array_from_values(self.shape_scale, dtype=wp.vec3, requires_grad=requires_grad)
-            m.shape_is_solid = wp.array(self.shape_is_solid, dtype=wp.bool)
-            m.shape_margin = wp.array(self.shape_margin, dtype=wp.float32, requires_grad=requires_grad)
-            m.shape_collision_radius = wp.array(
-                self.shape_collision_radius, dtype=wp.float32, requires_grad=requires_grad
-            )
-            m.shape_world = wp.array(self.shape_world, dtype=wp.int32)
-
+            # shape_material_mu_static holds None for "same as mu" until it is resolved here.
+            _set_arrays(Model.AttributeFrequency.SHAPE, exclude=("shape_material_mu_static",))
             m.shape_source = self.shape_source  # used for rendering
-            m.shape_color = warp_array_from_values(self.shape_color, dtype=wp.vec3)
-            m.shape_opacity = wp.array(self.shape_opacity, dtype=wp.float32)
-
-            m.shape_material_ke = wp.array(self.shape_material_ke, dtype=wp.float32, requires_grad=requires_grad)
-            m.shape_material_kd = wp.array(self.shape_material_kd, dtype=wp.float32, requires_grad=requires_grad)
-            m.shape_material_kf = wp.array(self.shape_material_kf, dtype=wp.float32, requires_grad=requires_grad)
-            m.shape_material_ka = wp.array(self.shape_material_ka, dtype=wp.float32, requires_grad=requires_grad)
             m.material_names = tuple(self._material_names.values())
             # Configured pairs always come with shape IDs, so pair lookups never read a missing array.
             if self._material_names and (self._shape_material_id is not None or self._material_pairs):
@@ -17206,24 +16703,9 @@ class ModelBuilder:
                 for name in values.dtype.names:
                     values[name][:] = [self._material_pairs[key].get(name, -1.0) for key in pair_keys]
                 m._set_material_pair_table(pair_keys, values)
-            m.shape_material_mu = wp.array(self.shape_material_mu, dtype=wp.float32, requires_grad=requires_grad)
-            m.shape_material_restitution = wp.array(
-                self.shape_material_restitution, dtype=wp.float32, requires_grad=requires_grad
-            )
             m.shape_material_mu_static = wp.array(
                 self._resolve_shape_material_mu_static(), dtype=wp.float32, requires_grad=requires_grad
             )
-            m.shape_material_mu_torsional = wp.array(
-                self.shape_material_mu_torsional, dtype=wp.float32, requires_grad=requires_grad
-            )
-            m.shape_material_mu_rolling = wp.array(
-                self.shape_material_mu_rolling, dtype=wp.float32, requires_grad=requires_grad
-            )
-            m.shape_material_friction_mode = wp.array(self.shape_material_friction_mode, dtype=wp.int32)
-            m.shape_material_kh = wp.array(self.shape_material_kh, dtype=wp.float32, requires_grad=requires_grad)
-            m.shape_gap = wp.array(self.shape_gap, dtype=wp.float32, requires_grad=requires_grad)
-
-            m.shape_collision_group = wp.array(self.shape_collision_group, dtype=wp.int32)
 
             # ---------------------
             # Compute local AABBs and voxel resolutions for contact reduction
@@ -17806,11 +17288,7 @@ class ModelBuilder:
                     return None
                 return wp.array(data, dtype=dtype, requires_grad=requires_grad)
 
-            m.spring_indices = _to_wp_array(self.spring_indices, wp.int32, requires_grad=False)
-            m.spring_rest_length = _to_wp_array(self.spring_rest_length, wp.float32, requires_grad=requires_grad)
-            m.spring_stiffness = _to_wp_array(self.spring_stiffness, wp.float32, requires_grad=requires_grad)
-            m.spring_damping = _to_wp_array(self.spring_damping, wp.float32, requires_grad=requires_grad)
-            m.spring_control = _to_wp_array(self.spring_control, wp.float32, requires_grad=requires_grad)
+            _set_arrays(Model.AttributeFrequency.SPRING, empty_as_none=True)
 
             # ---------------------
             # cameras
@@ -17900,23 +17378,12 @@ class ModelBuilder:
             # ---------------------
             # triangles
 
-            m.tri_indices = _to_wp_array(self.tri_indices, wp.int32, requires_grad=False)
-            m.tri_poses = _to_wp_array(self.tri_poses, wp.mat22, requires_grad=requires_grad)
-            m.tri_activations = _to_wp_array(self.tri_activations, wp.float32, requires_grad=requires_grad)
-            m.tri_materials = _to_wp_array(self.tri_materials, wp.float32, requires_grad=requires_grad)
-            m.tri_areas = _to_wp_array(self.tri_areas, wp.float32, requires_grad=requires_grad)
-            m.tri_color = _to_wp_array(self.tri_color, wp.vec3, requires_grad=False)
-            m.tri_opacity = _to_wp_array(self.tri_opacity, wp.float32, requires_grad=False)
+            _set_arrays(Model.AttributeFrequency.TRIANGLE, empty_as_none=True)
 
             # ---------------------
             # edges
 
-            m.edge_indices = _to_wp_array(self.edge_indices, wp.int32, requires_grad=False)
-            m.edge_rest_angle = _to_wp_array(self.edge_rest_angle, wp.float32, requires_grad=requires_grad)
-            m.edge_rest_length = _to_wp_array(self.edge_rest_length, wp.float32, requires_grad=requires_grad)
-            m.edge_bending_properties = _to_wp_array(
-                self.edge_bending_properties, wp.float32, requires_grad=requires_grad
-            )
+            _set_arrays(Model.AttributeFrequency.EDGE, empty_as_none=True)
             # Build the soft-mesh adjacency from the accumulated bending edges and triangles:
             # keep the builder's edge numbering (it stays aligned with the bending materials) and
             # derive the edge/triangle maps against the final triangles.
@@ -17940,10 +17407,7 @@ class ModelBuilder:
             # ---------------------
             # tetrahedra
 
-            m.tet_indices = _to_wp_array(self.tet_indices, wp.int32, requires_grad=False)
-            m.tet_poses = _to_wp_array(self.tet_poses, wp.mat33, requires_grad=requires_grad)
-            m.tet_activations = _to_wp_array(self.tet_activations, wp.float32, requires_grad=requires_grad)
-            m.tet_materials = _to_wp_array(self.tet_materials, wp.float32, requires_grad=requires_grad)
+            _set_arrays(Model.AttributeFrequency.TETRAHEDRON, empty_as_none=True)
 
             # -----------------------
             # muscles
@@ -17953,10 +17417,8 @@ class ModelBuilder:
             muscle_start.append(len(self.muscle_bodies))
 
             m.muscle_start = wp.array(muscle_start, dtype=wp.int32)
-            m.muscle_params = wp.array(self.muscle_params, dtype=wp.float32, requires_grad=requires_grad)
-            m.muscle_bodies = wp.array(self.muscle_bodies, dtype=wp.int32)
-            m.muscle_points = wp.array(self.muscle_points, dtype=wp.vec3, requires_grad=requires_grad)
-            m.muscle_activations = wp.array(self.muscle_activations, dtype=wp.float32, requires_grad=requires_grad)
+            _set_arrays("muscle")
+            _set_arrays("muscle_point")
 
             # --------------------------------------
             # rigid bodies
@@ -18032,12 +17494,11 @@ class ModelBuilder:
                     outputs=[m.body_inv_mass, m.body_inv_inertia],
                 )
 
-            m.body_q = warp_array_from_values(self.body_q, dtype=wp.transform, requires_grad=requires_grad)
-            m.body_qd = warp_array_from_values(self.body_qd, dtype=wp.spatial_vector, requires_grad=requires_grad)
-            m.body_com = warp_array_from_values(self.body_com, dtype=wp.vec3, requires_grad=requires_grad)
+            _set_arrays(
+                Model.AttributeFrequency.BODY,
+                exclude=("body_mass", "body_inv_mass", "body_inertia", "body_inv_inertia"),
+            )
             m.body_label = self.body_label
-            m.body_flags = wp.array(self.body_flags, dtype=wp.int32)
-            m.body_world = wp.array(self.body_world, dtype=wp.int32)
 
             # body colors
             if self.body_color_groups:
@@ -18054,44 +17515,16 @@ class ModelBuilder:
             joint_articulation_np = np.asarray(self.joint_articulation, dtype=np.int32)
 
             m.joint_type = wp.array(self.joint_type, dtype=wp.int32)
-            m.joint_parent = wp.array(joint_parent_np, dtype=wp.int32)
-            m.joint_child = wp.array(joint_child_np, dtype=wp.int32)
-            m.joint_X_p = warp_array_from_values(self.joint_X_p, dtype=wp.transform, requires_grad=requires_grad)
-            m.joint_X_c = warp_array_from_values(self.joint_X_c, dtype=wp.transform, requires_grad=requires_grad)
             m.joint_dof_dim = wp.array(np.array(self.joint_dof_dim), dtype=wp.int32, ndim=2)
-            m.joint_axis = warp_array_from_values(self.joint_axis, dtype=wp.vec3, requires_grad=requires_grad)
-            m.joint_q = wp.array(self.joint_q, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_qd = wp.array(self.joint_qd, dtype=wp.float32, requires_grad=requires_grad)
             m.joint_label = self.joint_label
-            m.joint_world = wp.array(self.joint_world, dtype=wp.int32)
+            _set_arrays(Model.AttributeFrequency.JOINT)
+            _set_arrays(Model.AttributeFrequency.JOINT_COORD)
+            _set_arrays(Model.AttributeFrequency.JOINT_DOF)
             # compute joint ancestors
             parent_joint = _build_joint_ancestor(joint_parent_np, joint_child_np, joint_articulation_np)
             m.joint_ancestor = wp.array(parent_joint, dtype=wp.int32)
-            m.joint_articulation = wp.array(joint_articulation_np, dtype=wp.int32)
             m.joint_mimic_joint = wp.array(self.joint_mimic_joint, dtype=wp.int32)
             m.joint_mimic_coeffs = wp.array(self.joint_mimic_coeffs, dtype=wp.vec2)
-
-            # dynamics properties
-            m.joint_armature = wp.array(self.joint_armature, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_target_mode = wp.array(self.joint_target_mode, dtype=wp.int32)
-            m.joint_target_ke = wp.array(self.joint_target_ke, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_target_kd = wp.array(self.joint_target_kd, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_stiffness = wp.array(self.joint_stiffness, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_rest_q = wp.array(self.joint_rest_q, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_damping = wp.array(self.joint_damping, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_target_q = wp.array(self.joint_target_q, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_target_qd = wp.array(self.joint_target_qd, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_f = wp.array(self.joint_f, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_act = wp.array(self.joint_act, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_effort_limit = wp.array(self.joint_effort_limit, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_velocity_limit = wp.array(self.joint_velocity_limit, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_friction = wp.array(self.joint_friction, dtype=wp.float32, requires_grad=requires_grad)
-
-            m.joint_limit_lower = wp.array(self.joint_limit_lower, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_limit_upper = wp.array(self.joint_limit_upper, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_limit_ke = wp.array(self.joint_limit_ke, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_limit_kd = wp.array(self.joint_limit_kd, dtype=wp.float32, requires_grad=requires_grad)
-            m.joint_enabled = wp.array(self.joint_enabled, dtype=wp.bool)
 
             # 'close' the start index arrays with a sentinel value
             joint_q_start = copy.copy(self.joint_q_start)
@@ -18159,7 +17592,7 @@ class ModelBuilder:
                     m._fk_level_parent_pos = wp.array(fk_level_parent_pos, dtype=wp.int32)
                     m._fk_level_capacity = fk_level_capacity
             m.articulation_label = self.articulation_label
-            m.articulation_world = wp.array(self.articulation_world, dtype=wp.int32)
+            _set_arrays(Model.AttributeFrequency.ARTICULATION)
             m.max_joints_per_articulation = max_joints_per_articulation
             m.max_dofs_per_articulation = max_dofs_per_articulation
 
@@ -18274,9 +17707,11 @@ class ModelBuilder:
                 if entry.pos_indices != entry.indices:
                     pos_indices_arg = self._build_joint_index_array(entry.pos_indices, device)
 
-                # Build drive from stacked per-DOF arrays + shared kwargs
-                drive_arrays = self._stack_args_to_arrays(entry.drive_args, device=device, requires_grad=requires_grad)
-                drive = entry.drive_class(**drive_arrays, **entry.drive_shared_kwargs)
+                # Build control from stacked per-DOF arrays + shared kwargs
+                control_arrays = self._stack_args_to_arrays(
+                    entry.drive_args, device=device, requires_grad=requires_grad
+                )
+                control = entry.drive_class(**control_arrays, **entry.drive_shared_kwargs)
 
                 # Build the command interface from per-DOF arrays + shared kwargs
                 command_interface_obj = None
@@ -18364,7 +17799,7 @@ class ModelBuilder:
                 has_rows = len(entry.actuator_indices) == len(entry.indices)
                 actuator = Actuator(
                     indices=indices,
-                    drive=drive,
+                    control=control,
                     clamping=clamping_objs if clamping_objs else None,
                     pos_indices=pos_indices_arg,
                     requires_grad=requires_grad,
@@ -18819,8 +18254,36 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "joint_world": wp.int32,
     "articulation_world": wp.int32,
 }
-"""Builder attributes retained as NumPy arrays between replication and finalization."""
+"""Builder attributes retained as NumPy arrays between replication and finalization, and the Warp dtypes
+:meth:`ModelBuilder.finalize` converts them to."""
 # could be replaced by introspection if Model instance attribute annotations were moved to class level
+
+_NON_DIFFERENTIABLE_ARRAY_BACKED_ATTRIBUTES = frozenset(
+    {
+        "shape_color",
+        "shape_opacity",
+        "tri_color",
+        "tri_opacity",
+    }
+)
+"""Floating-point array-backed attributes that ``finalize(requires_grad=True)`` creates without gradients."""
+
+
+def _group_array_backed_attributes() -> dict[Model.AttributeFrequency | str, tuple[tuple[str, Any, bool], ...]]:
+    """Group the array-backed attributes by frequency as ``(name, dtype, differentiable)`` entries."""
+    specs = {**Model._CORE_ATTRIBUTE_SPECS, **ModelBuilder._BUILDER_ATTRIBUTE_SPECS}
+    groups: dict[Model.AttributeFrequency | str, list[tuple[str, Any, bool]]] = {}
+    for name, dtype in _ARRAY_BACKED_ATTRIBUTE_DTYPES.items():
+        scalar_dtype = getattr(dtype, "_wp_scalar_type_", dtype)
+        differentiable = (
+            wp.types.type_is_float(scalar_dtype) and name not in _NON_DIFFERENTIABLE_ARRAY_BACKED_ATTRIBUTES
+        )
+        groups.setdefault(specs[name].frequency, []).append((name, dtype, differentiable))
+    return {frequency: tuple(entries) for frequency, entries in groups.items()}
+
+
+_ARRAY_BACKED_ATTRIBUTES_BY_FREQUENCY = _group_array_backed_attributes()
+"""Array-backed attributes that :meth:`ModelBuilder.finalize` converts, grouped by frequency."""
 
 
 def _list_for_iteration(values: list[Any] | np.ndarray) -> list[Any]:

@@ -15,8 +15,6 @@ bodies like any other body. This module exercises the resulting behavior end-to-
 - piles resting on PROXY bodies coupled from MuJoCo, with the SCC and LOX backends.
 """
 
-from __future__ import annotations
-
 import unittest
 
 import numpy as np
@@ -410,7 +408,7 @@ class TestKaminoBodyFlags(NewtonTestCase):
                 else:
                     from newton._src.sim.collide import CollisionPipeline  # noqa: PLC0415
 
-                    pipeline = CollisionPipeline(model)
+                    pipeline = CollisionPipeline(model, include_static_kinematic_pairs=True)
                     contacts = pipeline.contacts()
                     pipeline.collide(state_in, contacts)
                     solver.step(state_in, state_out, control=None, contacts=contacts, dt=1.0e-3)

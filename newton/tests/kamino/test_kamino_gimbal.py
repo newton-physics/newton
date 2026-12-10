@@ -3,8 +3,6 @@
 
 """Regression tests for Kamino intrinsic-Euler D6 joints."""
 
-from __future__ import annotations
-
 import unittest
 from dataclasses import dataclass
 from itertools import product
@@ -376,6 +374,29 @@ class TestGimbal(NewtonTestCase):
                 )
                 np.testing.assert_allclose(selected.numpy(), expected, atol=1.0e-5)
 
+            # At gimbal lock only one combination of the outer angles is
+            # observable; the reference must fix the split between them.
+            for side in (1.0, -1.0):
+                with self.subTest(third_axis_sign=third_axis_sign, side=side):
+                    coords = np.array([[0.7, side * np.pi / 2.0, -0.4]], dtype=np.float32)
+                    selected = wp.empty(1, dtype=wp.vec3f, device="cpu")
+                    product = wp.empty(1, dtype=wp.mat33f, device="cpu")
+                    power = wp.empty(1, dtype=wp.vec2f, device="cpu")
+                    wp.launch(
+                        _evaluate_gimbal_chart,
+                        dim=1,
+                        inputs=[
+                            wp.array(coords, dtype=wp.vec3f, device="cpu"),
+                            wp.array(coords, dtype=wp.vec3f, device="cpu"),
+                            wp.array([[0.2, -0.4, 0.3]], dtype=wp.vec3f, device="cpu"),
+                            wp.array([[0.7, -0.6, 0.5]], dtype=wp.vec3f, device="cpu"),
+                            third_axis_sign,
+                        ],
+                        outputs=[selected, product, power],
+                        device="cpu",
+                    )
+                    np.testing.assert_allclose(selected.numpy(), coords, atol=1.0e-5)
+
     def test_reciprocal_basis_preserves_power(self):
         """Preserve dual-basis identity and generalized power away from singularity."""
         selected = wp.empty(1, dtype=wp.vec3f, device="cpu")
@@ -463,7 +484,7 @@ class TestGimbal(NewtonTestCase):
                     np.testing.assert_allclose(j_cts[:3], j_dofs, atol=1.0e-6)
 
     def test_fk_reset_preserves_left_handed_coordinates_and_rates(self):
-        """Reset an FK-enabled solver with authored left-handed D6 state."""
+        """Preserve the motion of an authored left-handed gimbal through FK resets."""
         model, d6 = _build_rotational_d6(_LH_AXES, self.default_device, target_ke=1.0)
         solver = SolverKamino(model, SolverKamino.Config(use_fk_solver=True))
         state = model.state()
@@ -475,17 +496,33 @@ class TestGimbal(NewtonTestCase):
         qd[qd_start : qd_start + 3] = [-0.1, 0.15, -0.2]
         state.joint_q.assign(q)
         state.joint_qd.assign(qd)
-        solver.reset(
-            state,
-            config=SolverKamino.ResetConfig(
-                body_poses=SolverKamino.ResetConfig.FromJointQ(state.joint_q),
-                body_velocities=SolverKamino.ResetConfig.FromJointU(state.joint_qd),
-            ),
+        reset_from_joints = SolverKamino.ResetConfig(
+            body_poses=SolverKamino.ResetConfig.FromJointQ(state.joint_q),
+            body_velocities=SolverKamino.ResetConfig.FromJointU(state.joint_qd),
         )
+        solver.reset(state, config=reset_from_joints)
         np.testing.assert_allclose(state.joint_q.numpy()[q_start : q_start + 3], q[q_start : q_start + 3], atol=1.0e-5)
         np.testing.assert_allclose(
             state.joint_qd.numpy()[qd_start : qd_start + 3], qd[qd_start : qd_start + 3], atol=1.0e-5
         )
+
+        q[q_start : q_start + 3] = (0.7, np.pi / 2, 0.7)
+        qd[qd_start : qd_start + 3] = (0.0, 1.0, 0.0)
+        state.joint_q.assign(q)
+        state.joint_qd.assign(qd)
+        expected = model.state()
+        newton.eval_fk(model, state.joint_q, state.joint_qd, expected)
+        solver.reset(state, config=reset_from_joints)
+        np.testing.assert_allclose(state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0)
+        state.body_qd.zero_()
+        solver.reset(
+            state,
+            config=SolverKamino.ResetConfig(
+                body_poses=SolverKamino.ResetConfig.Preserve(),
+                body_velocities=SolverKamino.ResetConfig.FromJointU(),
+            ),
+        )
+        np.testing.assert_allclose(state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0)
 
     def test_limits(self):
         """Drive each D6 coordinate to its own limit with rigid and compliant stops."""

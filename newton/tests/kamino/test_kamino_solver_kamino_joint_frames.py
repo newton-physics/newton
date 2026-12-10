@@ -18,8 +18,6 @@ the fix establishes are:
    joint frames (no constraint projection failure, no NaN propagation).
 """
 
-from __future__ import annotations
-
 import unittest
 
 import numpy as np
