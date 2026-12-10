@@ -37,7 +37,8 @@ Available Sensors
    * - :class:`~newton.sensors.SensorTactile`
      - Skin deformation per taxel on compliant pads such as robot fingertips.
        Experimental.
-     - Hydroelastic shapes with SDFs. No solver required.
+     - Hydroelastic shapes with SDFs and zero margin, and a collision pipeline
+       with hydroelastic contacts. No solver required.
    * - :class:`~newton.sensors.SensorCamera`
      - Ray-traced color, depth, surface normal, albedo, and shape-index images,
        with one view per camera.
@@ -202,7 +203,8 @@ subpixel rays and select ``SensorCamera.AntiAliasing.SSAA`` or ``MSAA`` through
 ``SensorCamera.RenderConfig.anti_aliasing`` to resolve them.
 
 ``SSAA`` shades every ray. ``MSAA`` is cheaper: it traces every ray for
-coverage but shades each covered surface only once per pixel.
+coverage but shades each covered surface only once per pixel, for up to four
+surfaces per pixel.
 
 Solver Observables
 ------------------

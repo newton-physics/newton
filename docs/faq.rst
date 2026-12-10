@@ -11,7 +11,7 @@ What is Newton?
 
 Newton is an open-source, GPU-accelerated physics simulation engine for robotics and simulation research, built on `NVIDIA Warp <https://github.com/NVIDIA/warp>`_.
 
-Newton is an umbrella project that brings many physics solvers together, including `MuJoCo Warp <https://github.com/google-deepmind/mujoco_warp>`_, Kamino, Steel, VBD, implicit MPM, Style3D, Featherstone, and XPBD. Around the solvers, it provides a modular, extensible toolbox for building simulators: shared model and state abstractions, OpenUSD, MJCF, and URDF import, collision detection, sensors, and viewers. Solvers can be swapped or coupled in one simulation. See the :doc:`solvers guide <solvers/index>`.
+Newton is an umbrella project that brings many physics solvers together, including `MuJoCo Warp <https://github.com/google-deepmind/mujoco_warp>`_, Kamino, Steel, VBD, implicit MPM, Style3D, Featherstone, and XPBD. Around the solvers, it provides a modular, extensible toolbox for building simulators: shared model and state abstractions, OpenUSD, MJCF, and URDF import, collision detection, sensors, and viewers. Solvers that support a scene can be swapped, or coupled in one simulation. See the :doc:`solvers guide <solvers/index>`.
 
 Newton is a `Linux Foundation <https://www.linuxfoundation.org/>`_ project initiated by `Disney Research <https://www.disneyresearch.com/>`_, `Google DeepMind <https://deepmind.google/>`_, and `NVIDIA <https://www.nvidia.com/>`_. The project is community-built and maintained under the permissive `Apache-2.0 license <https://github.com/newton-physics/newton/blob/main/LICENSE.md>`_.
 

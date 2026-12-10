@@ -52,12 +52,12 @@ How It Works
 
 **Pressure fields.** Each hydroelastic shape defines a pressure inside its
 surface. With the default linear law, the pressure is the shape's
-hydroelastic stiffness ``kh`` times the depth below its margin-adjusted
-surface, read from the shape's SDF:
+hydroelastic stiffness ``kh`` times the compression depth :math:`\delta`
+below its margin-adjusted surface, read from the shape's SDF:
 
 .. math::
 
-   p = k_h \, d.
+   p = k_h \, \delta.
 
 Pressure is in N/m\ :sup:`2`, so ``kh`` is in N/m\ :sup:`3`.
 
@@ -92,7 +92,9 @@ stiffness so the reduced contacts reproduce the total force; options on
 per-contact stiffness and need no hydroelastic-specific code.
 
 **Margin and gap.** Hydroelastic contacts use the same three margin-and-gap bands described in
-:ref:`margin-and-gap semantics <margin-gap-semantics>`:
+:ref:`margin-and-gap semantics <margin-gap-semantics>`. They are defined by the
+signed pair separation ``d = (sdf_a - margin_a) + (sdf_b - margin_b)``, which is
+negative where the margin-adjusted surfaces overlap:
 
 .. list-table::
    :header-rows: 1
