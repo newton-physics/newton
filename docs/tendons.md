@@ -176,6 +176,18 @@ Rolling slip bounds the accumulated spin reaction and applies its change,
 including retraction when tension falls. As with other parallel XPBD
 constraints, relaxation may need adjustment for strongly coupled routes.
 
+### Checking for material failures
+
+With either sweeps or direct projection, call `solver.check_tendon_material(state_out)`
+after stepping or replaying a CUDA graph. The check synchronizes with the device,
+so call it outside graph capture. It raises `RuntimeError` with the world and tendon
+indices if material transfer failed at an accepted pose. For example, an expanding
+wrap can require more material than the tendon contains.
+
+A failed trial pose can recover before the end of the step. A failure at an accepted
+pose stays with the trajectory through later steps and `State.assign()`. Discard
+the invalid results, correct the input, and reset the tendon history before retrying.
+
 ### Direct material projection (experimental)
 
 Both solvers accept `tendon_material_direct=True` to try a coupled finite-friction
@@ -202,15 +214,8 @@ An unresolved guide connection between two active spans is rejected rather than
 treated as two independent components. In particular, a zero or very short span
 at a pinhole can leave its routing direction undefined.
 
-Call `solver.check_tendon_material(state)` after stepping or replaying a CUDA
-graph, outside capture and before using that trajectory's results. This check
-synchronizes with the device and raises if a material projection failed at an
-accepted pose. Intermediate body iterates can be retried without latching a
-failure. An accepted failure remains in the State through subsequent steps and
-`State.assign()`; a later successful solve does not clear it. Discard the affected
-trajectory, correct its input, and reset its tendon history before retrying.
-Invalid routes, non-finite material data, and material deficits are
-reported with the world and tendon indices.
+Direct projection also reports invalid guide connections and non-finite material data
+through `check_tendon_material()`.
 
 Slack cable can have more than one zero-tension allocation. Direct keeps an
 already feasible allocation. If material must move, it minimizes the sum of
@@ -358,8 +363,9 @@ and reject unsupported semantics rather than silently discard them.
   host synchronization. It does not stop the simulation or repair the material
   budget; reported rest lengths and tensions are invalid after this error.
   Direct mode rejects incompatible material bounds, including an activation
-  whose wrapped arc exhausts the available cable. Check its latched failure
-  with `solver.check_tendon_material(state)` as described above.
+  whose wrapped arc exhausts the available cable. In both modes,
+  `solver.check_tendon_material(state)` raises `RuntimeError` with status
+  `BOUND_INCOMPATIBLE` for the affected world and tendon.
 - Fixed roller wraps must remain in `[0, pi]`. Zero wrap is a valid tangent
   boundary; crossing below zero or beyond pi is unsupported and emits a
   diagnostic from the accepted pose. The diagnostic does not repair the route.
