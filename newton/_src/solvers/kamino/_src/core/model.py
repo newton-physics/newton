@@ -5,13 +5,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import warp as wp
 
 # Newton imports
-from .....geometry.materials import MaterialPairTable
 from .....sim import Model
 from ....coupled.model_view import ModelView
 
@@ -539,13 +538,6 @@ class ModelKamino:
     geoms: GeometriesModel | None = None
     """The geometries model container holding all geometry entities in the model."""
 
-    material_pair_table: MaterialPairTable = field(default_factory=MaterialPairTable)
-
-    @property
-    def shape_material_id(self) -> wp.array[wp.int32] | None:
-        """Return the current Newton material IDs for the converted geometries."""
-        return self._model.shape_material_id if self._model is not None else None
-
     ###
     # Properties
     ###
@@ -741,7 +733,6 @@ class ModelKamino:
     def from_newton(
         model: Model | ModelView,
         *,
-        include_shape_contact_pairs: bool = True,
         kinematic_only_immovable: bool = False,
     ) -> ModelKamino:
         """
@@ -749,8 +740,6 @@ class ModelKamino:
 
         Args:
             model: The source :class:`newton.Model` instance to be converted.
-            include_shape_contact_pairs: Include explicit collision-pair identities.
-                Required for primitive or explicit collision detection. Defaults to `True`.
             kinematic_only_immovable: Whether only KINEMATIC bodies are immovable, see
                 :func:`convert_rigid_bodies`. Defaults to `False`.
 
@@ -837,7 +826,6 @@ class ModelKamino:
                 model=conversion_model,
                 model_size=model_size,
                 model_bodies=model_bodies,
-                include_shape_contact_pairs=include_shape_contact_pairs,
             )
 
         # Construct and return the new ModelKamino instance
@@ -852,5 +840,4 @@ class ModelKamino:
             bodies=model_bodies,
             joints=model_joints,
             geoms=model_geoms,
-            material_pair_table=model._material_pair_table,
         )

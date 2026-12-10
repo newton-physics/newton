@@ -31,7 +31,6 @@ from .geometry.contacts import (
     convert_contacts_newton_to_kamino,
     rebase_contacts_newton,
 )
-from .geometry.detector import CollisionDetector
 from .solver_kamino_impl import SolverKaminoImpl
 
 ###
@@ -41,7 +40,6 @@ from .solver_kamino_impl import SolverKaminoImpl
 __all__ = [
     "JOINT_QMAX",
     "JOINT_QMIN",
-    "CollisionDetector",
     "ContactsKamino",
     "ControlKamino",
     "DofActuationPath",

@@ -152,19 +152,17 @@ class Example:
                 sparse_dynamics=True,
                 sparse_jacobian=True,
             )
-            solver_config.use_collision_detector = True
             solver_config.integrator = "moreau"
-            solver_config.collision_detector.broadphase = args.broad_phase
             # Resolve coupled ball/ground contacts at the roughly 6500:1 mass ratio.
             solver_config.scc.max_alternating_iterations = 8
             solver_config.constraints.gamma = 0.5
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
-            self.collision_pipeline = None
-            self.contacts = newton.Contacts(
-                self.model.rigid_contact_max,
-                0,
-                device=self.model.device,
+            self.solver = newton.solvers.SolverKamino(
+                self.model,
+                config=solver_config,
+                collision_pipeline=newton.CollisionPipeline(self.model, broad_phase=args.broad_phase),
             )
+            self.collision_pipeline = None
+            self.contacts = self.solver.contacts
         else:
             self.collision_pipeline = newton.CollisionPipeline(
                 self.model,
@@ -210,7 +208,7 @@ class Example:
             self.graph = None
 
     def simulate(self):
-        contacts = None if self.solver_type == "kamino" else self.contacts
+        contacts = None if self.collision_pipeline is None else self.contacts
         for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
             if self.collision_pipeline is not None:
@@ -233,10 +231,8 @@ class Example:
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        if self.contacts is not None:
-            if self.solver_type == "kamino" and self.viewer.show_contacts:
-                self.solver.update_contacts(self.contacts, self.state_0)
-            self.viewer.log_contacts(self.contacts, self.state_0)
+        # The contacts are expressed in the pre-step poses, held by state_1 after the swap.
+        self.viewer.log_contacts(self.contacts, self.state_1)
         self.viewer.end_frame()
 
     def test_final(self):

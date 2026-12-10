@@ -276,9 +276,6 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
             ("joint_target_ke", joints, "k_p_j"),
             ("joint_target_kd", joints, "k_d_j"),
             ("shape_scale", geoms, "params"),
-            ("shape_collision_radius", geoms, "collision_radius"),
-            ("shape_gap", geoms, "gap"),
-            ("shape_margin", geoms, "margin"),
         ]
 
         for newton_name, container, kamino_name in aliased_properties:
@@ -487,7 +484,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         builder.add_articulation([jid])
         builder.end_world()
         model = builder.finalize()
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, SolverKamino.Config())
 
         inv_mass = model.body_inv_mass.numpy().copy()
         inv_inertia = model.body_inv_inertia.numpy().copy()
@@ -502,7 +499,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
     def test_setting_kinematic_flag_raises(self):
         """Reject toggling KINEMATIC on a body that was dynamic at build."""
         model = _build_revolute()
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, SolverKamino.Config())
         flags = model.body_flags.numpy().copy()
         flags[0] = int(newton.BodyFlags.KINEMATIC)
         model.body_flags.assign(flags)
@@ -530,7 +527,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         builder.add_articulation([jid])
         builder.end_world()
         model = builder.finalize()
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, SolverKamino.Config())
 
         flags = model.body_flags.numpy().copy()
         flags[bid] &= ~int(newton.BodyFlags.KINEMATIC)
@@ -542,7 +539,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
     def test_massless_body_inertial_edit_allowed_below_threshold(self):
         """Non-topology-changing inertial edits are allowed and refresh Kamino's masked copies."""
         model = _build_revolute()
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, SolverKamino.Config())
         new_inv_mass = np.array([0.5], dtype=np.float32)
         new_inv_inertia = np.array([np.diag([2.0, 3.0, 4.0])], dtype=np.float32)
         model.body_inv_mass.assign(new_inv_mass)
@@ -865,7 +862,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         model = _build_revolute(actuator_mode=newton.JointTargetMode.POSITION)
         solver = SolverKamino(
             model,
-            SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+            SolverKamino.Config(use_fk_solver=True),
         )
         fk = solver._solver_kamino.solver_fk
 
@@ -895,7 +892,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         model = _build_free_body()
         solver = SolverKamino(
             model,
-            SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+            SolverKamino.Config(use_fk_solver=True),
         )
         fk = solver._solver_kamino.solver_fk
         new_pose = wp.transformf(
@@ -917,7 +914,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         model = _build_free_root()
         solver = SolverKamino(
             model,
-            SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+            SolverKamino.Config(use_fk_solver=True),
         )
         fk = solver._solver_kamino.solver_fk
         new_pose = wp.transformf(
@@ -944,7 +941,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
                 )
                 solver = SolverKamino(
                     model,
-                    SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+                    SolverKamino.Config(use_fk_solver=True),
                 )
                 model.fk_actuation_flag.assign([0])
 
@@ -958,7 +955,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
                 model = _build_free_root(fk_actuation_flag=0)
                 solver = SolverKamino(
                     model,
-                    SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+                    SolverKamino.Config(use_fk_solver=True),
                 )
                 fk = solver._solver_kamino.solver_fk
                 model.fk_actuation_flag.assign([1])
@@ -975,7 +972,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         )
         solver = SolverKamino(
             model,
-            SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+            SolverKamino.Config(use_fk_solver=True),
         )
         fk = solver._solver_kamino.solver_fk
         model.fk_actuation_flag.assign([-1])
@@ -1001,7 +998,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
             with self.subTest(joint_type=newton.JointType(model.joint_type.numpy()[0]).name):
                 solver = SolverKamino(
                     model,
-                    SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+                    SolverKamino.Config(use_fk_solver=True),
                 )
                 model.fk_actuation_flag.assign([2])
 
@@ -1011,13 +1008,13 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
     def test_fk_reset_matches_fresh_solver_after_joint_update(self):
         """An FK reset after notify matches a solver built from the updated model."""
         model = _build_revolute(actuator_mode=newton.JointTargetMode.POSITION)
-        config = SolverKamino.Config(use_fk_solver=True, use_collision_detector=False)
+        config = SolverKamino.Config(use_fk_solver=True)
         solver = SolverKamino(model, config)
         model.joint_X_c.assign(
             [wp.transformf(wp.vec3f(0.2, 0.1, -0.15), wp.quat_from_axis_angle(wp.vec3f(1.0, 0.0, 0.0), 0.2))]
         )
         solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
-        reference = SolverKamino(model, SolverKamino.Config(use_fk_solver=True, use_collision_detector=False))
+        reference = SolverKamino(model, SolverKamino.Config(use_fk_solver=True))
         actuator_q = wp.array([0.35], dtype=wp.float32, device=model.device)
         reset_config = SolverKamino.ResetConfig(
             body_poses=SolverKamino.ResetConfig.FromActuatorQ(actuator_q),

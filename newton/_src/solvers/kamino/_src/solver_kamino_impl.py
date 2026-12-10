@@ -36,8 +36,7 @@ from .dynamics.wrenches import (
     compute_joint_parent_wrenches,
 )
 from .geometry.contacts import ContactsKamino
-from .geometry.detector import CollisionDetector
-from .integrators import IntegratorEuler, IntegratorMoreauJean
+from .integrators import ContactDetector, IntegratorEuler, IntegratorMoreauJean
 from .kinematics.constraints import (
     make_unilateral_constraints_info,
     unpack_constraint_solutions,
@@ -138,8 +137,8 @@ class SolverKaminoImpl(SolverBase):
             model: The multi-body systems model to simulate.
             contacts: The contact data container for the simulation.
             config: Optional solver config.
-            midpoint_detection: Whether a detector is passed to :meth:`step` without
-                ``use_collision_detector``, allowing the ``"moreau"`` integrator.
+            midpoint_detection: Whether a detector is passed to :meth:`step`,
+                allowing the ``"moreau"`` integrator.
         """
         # Ensure the input containers are valid
         if not isinstance(model, ModelKamino):
@@ -238,15 +237,14 @@ class SolverKaminoImpl(SolverBase):
         if self._config.integrator == "euler":
             self._integrator = IntegratorEuler(model=self._model, integrate_singular_bodies=integrate_singular_bodies)
         elif self._config.integrator == "moreau":
-            if self._config.use_collision_detector or midpoint_detection:
+            if midpoint_detection:
                 self._integrator = IntegratorMoreauJean(
                     model=self._model, integrate_singular_bodies=integrate_singular_bodies
                 )
             else:
                 logger.warning(
                     "Falling back to the 'euler' integrator: 'moreau' requires "
-                    "`use_collision_detector=True` or a solver-owned collision pipeline "
-                    "to generate contacts at the mid-point."
+                    "a solver-owned collision pipeline to generate contacts at the mid-point."
                 )
                 self._integrator = IntegratorEuler(
                     model=self._model, integrate_singular_bodies=integrate_singular_bodies
@@ -848,7 +846,7 @@ class SolverKaminoImpl(SolverBase):
         state_out: StateKamino,
         control: ControlKamino,
         contacts: ContactsKamino | None = None,
-        detector: CollisionDetector | None = None,
+        detector: ContactDetector | None = None,
         dt: float | None = None,
         body_parent_f: wp.array[wp.spatial_vectorf] | None = None,
     ):
@@ -862,7 +860,7 @@ class SolverKaminoImpl(SolverBase):
             state_out: The output next state after time integration.
             control: The input controls applied to the system.
             contacts: The set of active contacts.
-            detector: An optional collision detector to use for generating contacts at the current state.
+            detector: An optional contact detector to use for generating contacts at the current state.
                 If `None`, the `contacts` data will be used as the current set of active contacts.
             dt: A uniform time-step to apply uniformly to all worlds of the simulation.
             body_parent_f: An optional output for the wrenches applied on each body by its incoming joints,
@@ -1352,7 +1350,7 @@ class SolverKaminoImpl(SolverBase):
         control: ControlKamino,
         limits: LimitsKamino | None = None,
         contacts: ContactsKamino | None = None,
-        detector: CollisionDetector | None = None,
+        detector: ContactDetector | None = None,
     ):
         """
         Solves the forward dynamics sub-problem to compute constraint reactions
@@ -1365,9 +1363,8 @@ class SolverKaminoImpl(SolverBase):
             limits: Optional container for joint limits.
                 If `None`, joint limit handling is skipped.
             contacts: Optional container of active contacts.
-                If `None`, the solver will use the internal collision detector
-                if the model admits contacts, or skip contact handling if not.
-            detector: Optional collision detector.
+                If `None`, contact handling is skipped.
+            detector: Optional contact detector.
                 If `None`, collision detection is skipped.
         """
         # Update intermediate quantities of the bodies and joints
@@ -1384,7 +1381,7 @@ class SolverKaminoImpl(SolverBase):
         defer_joint_dynamics = self._pre_step_cb is not None
         self._update_intermediates(state_in=state_in, dynamics=not defer_joint_dynamics)
 
-        # If a collision detector is provided, use it to generate
+        # If a contact detector is provided, use it to generate
         # update the set of active contacts at the current state
         if detector is not None:
             detector.collide(data=self._data, contacts=contacts)
