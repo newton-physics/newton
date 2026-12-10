@@ -942,7 +942,7 @@ The table below shows MuJoCo attribute remapping examples, including both direct
      - Direct mapping
    * - ``mjc:inertia``
      - ``mesh_inertia``
-     - Mesh collider inertia mode (``"legacy"``, ``"exact"``, ``"convex"``, or ``"shell"``). When ``mjc:inertia`` is unauthored on an ``MjcMeshCollisionAPI`` prim, Newton selects shell inertia when ``mass_model`` (``newton:massModel`` / ``mjc:shellinertia``) is ``"shell"``, ``"convex"`` when ``physics:approximation = "convexHull"``, and ``"exact"`` otherwise; other USD meshes keep Newton's exact signed-volume inertia. Computed after shape scale (picking limited convex hulls before scale via ``mjc:maxhullvert`` or ``newton:maxHullVertices``). ``"shell"`` uses MuJoCo's zero-thickness surface-area inertia (density in kg/m²); see :ref:`usd_mass_inertia_precedence`.
+     - Mesh collider inertia mode (``"legacy"``, ``"exact"``, ``"convex"``, or ``"shell"``). When ``mjc:inertia`` is unauthored on a mesh with ``MjcMeshCollisionAPI``, ``NewtonMeshCollisionAPI`` or ``NewtonMassAPI``, Newton follows MuJoCo's USD decoder: ``"convex"`` when ``physics:approximation = "convexHull"`` and ``"exact"`` otherwise. A shell ``mass_model`` (``newton:massModel`` / ``mjc:shellinertia``) keeps Newton's thickness-based shell inertia instead of the zero-thickness ``"shell"`` mode. Other USD meshes keep Newton's exact signed-volume inertia. Computed after shape scale (picking limited convex hulls before scale via ``mjc:maxhullvert`` or ``newton:maxHullVertices``). ``"shell"`` uses MuJoCo's zero-thickness surface-area inertia (density in kg/m²); see :ref:`usd_mass_inertia_precedence`.
 
 **Example USD with remapped attributes:**
 

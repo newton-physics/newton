@@ -16043,6 +16043,17 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
             self._assert_matches_native_mjcf(convex_builder, self._inline_mjcf(mesh_attributes='inertia="convex"'))
             self.assertTrue(convex_builder.shape_is_solid[0])
 
+        # MuJoCo's decoder also infers the mode for meshes with only NewtonMeshCollisionAPI, which is what
+        # mujoco-usd-converter writes for convex inertia.
+        with self.subTest(mode="convexHull_fallback_newton_mesh_collision_api"):
+            newton_api_stage = self._build_usd_mesh_stage(
+                self.VERTICES, self.FACES, apply_mjc_api=False, approximation="convexHull"
+            )
+            newton_api_stage.GetPrimAtPath("/Body/Mesh").AddAppliedSchema("NewtonMeshCollisionAPI")
+            newton_api_builder = self._import_stage(newton_api_stage)
+            self._assert_matches_native_mjcf(newton_api_builder, self._inline_mjcf(mesh_attributes='inertia="convex"'))
+            self.assertTrue(newton_api_builder.shape_is_solid[0])
+
         # Ordinary USD meshes without MjcMeshCollisionAPI must keep exact inertia even with SchemaResolverMjc.
         plain_stage = self._build_usd_mesh_stage(self.VERTICES, self.FACES, apply_mjc_api=False)
         plain_builder = self._import_stage(plain_stage)

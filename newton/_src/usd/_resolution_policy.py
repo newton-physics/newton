@@ -760,7 +760,12 @@ def _resolve_shape_shell(
 
 
 def _resolve_mesh_inertia(prim: Usd.Prim, resolver: SchemaResolverManager, *, verbose: bool) -> tuple[str | None, int]:
-    """Resolve MuJoCo mesh inertia mode and authored hull vertex limit in resolver priority order."""
+    """Resolve MuJoCo mesh inertia mode and authored hull vertex limit in resolver priority order.
+
+    An unauthored mode falls back to the inference of MuJoCo's USD decoder on meshes with ``MjcMeshCollisionAPI``,
+    ``NewtonMeshCollisionAPI`` or ``NewtonMassAPI``: ``(None, 0)`` for a shell mass model, which keeps Newton's
+    thickness-based shell inertia, ``"convex"`` for ``physics:approximation = "convexHull"``, and ``"exact"`` otherwise.
+    """
     from ..utils.import_mjcf import _MESH_INERTIA_MODES  # noqa: PLC0415
 
     mass_model_resolved = False
@@ -786,7 +791,15 @@ def _resolve_mesh_inertia(prim: Usd.Prim, resolver: SchemaResolverManager, *, ve
                     resolver._collect_on_first_use(r, prim)
                     return None, 0
 
-    if prim and prim.IsValid() and usd.has_applied_api_schema(prim, "MjcMeshCollisionAPI"):
+    # MuJoCo's USD decoder infers the mode for meshes carrying any of these schemas.
+    if (
+        prim
+        and prim.IsValid()
+        and any(
+            usd.has_applied_api_schema(prim, schema)
+            for schema in ("MjcMeshCollisionAPI", "NewtonMeshCollisionAPI", "NewtonMassAPI")
+        )
+    ):
         for r in resolver.resolvers:
             if isinstance(r, SchemaResolverMjc):
                 resolver._collect_on_first_use(r, prim)
