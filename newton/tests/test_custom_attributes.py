@@ -2716,6 +2716,12 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
                 {0: wp.mat22(1.0, 2.0, 3.0, 4.0), 1: [[5.0, 6.0], [7.0, 8.0]]},
                 [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]], [[0.0, 0.0], [0.0, 0.0]]],
             ),
+            # Flat matrix rows next to default rows and Warp matrices.
+            (
+                wp.mat22,
+                {0: [1.0, 2.0, 3.0, 4.0], 2: wp.mat22(5.0, 6.0, 7.0, 8.0)},
+                [[[1.0, 2.0], [3.0, 4.0]], [[0.0, 0.0], [0.0, 0.0]], [[5.0, 6.0], [7.0, 8.0]]],
+            ),
             # The default identity quaternion is not a wp.quath object.
             (wp.quath, {0: [0.0, 1.0, 0.0, 0.0]}, [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
             # bfloat16 rows take the general path.

@@ -354,6 +354,7 @@ class CustomAttribute:
             if is_string or not wp.types.type_is_struct(warp_dtype):
                 try:
                     elem_shape = () if is_string else tuple(getattr(warp_dtype, "_shape_", ()) or ())
+                    elem_size = int(np.prod(elem_shape))
                     scalar_type = getattr(warp_dtype, "_wp_scalar_type_", None) or warp_dtype
                     # wp.dtype_to_numpy(wp.bfloat16) returns np.uint16 (raw bits), so
                     # NumPy would cast floats to integers instead of bfloat16 values.
@@ -366,6 +367,7 @@ class CustomAttribute:
                 except TypeError:
                     scalar_np_dtype = None
                     elem_shape = ()
+                    elem_size = 1
                 if scalar_np_dtype is not None:
                     if count <= 0:
                         return wp.zeros(0, dtype=self.dtype, requires_grad=requires_grad, device=device)
@@ -379,7 +381,10 @@ class CustomAttribute:
                         else:
                             packed = join_warp_values(items, warp_dtype)
                             if packed is None:
-                                packed = np.asarray(_warp_values_as_numpy(items), dtype=scalar_np_dtype)
+                                packed = np.asarray(_warp_values_as_numpy(items, elem_shape), dtype=scalar_np_dtype)
+                                if packed.shape == (len(items), elem_size):
+                                    # Matrix rows may be given as flat sequences.
+                                    packed = packed.reshape((len(items), *elem_shape))
                         if packed.shape != (len(items), *elem_shape):
                             raise ValueError("Custom attribute rows have mismatched shape")
                         return packed
@@ -481,7 +486,7 @@ class CustomAttribute:
             return arr
 
         if _is_warp_value_type(self.dtype):
-            arr = _warp_values_as_numpy(arr)
+            arr = _warp_values_as_numpy(arr, self.dtype._shape_)
         return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
 
 
@@ -650,17 +655,23 @@ def _warp_value_as_numpy(value: Any) -> np.ndarray:
     return components.reshape(value_type._shape_)
 
 
-def _warp_values_as_numpy(values: Sequence[Any]) -> Sequence[Any]:
-    """Replace Warp vector, matrix, quaternion, and transform objects in ``values`` by NumPy arrays.
+def _warp_values_as_numpy(values: Sequence[Any], shape: tuple[int, ...]) -> Sequence[Any]:
+    """Return ``values`` with Warp vector, matrix, quaternion, and transform objects as NumPy arrays.
 
     NumPy and :func:`warp.array` read such objects through their buffers, which flattens
     matrices and, before Warp 1.20, yields the bit patterns of half-precision components
-    instead of their values. Converting each object keeps mixed rows, such as a
-    :class:`warp.vec2h` next to a list, consistent with rows of one type.
+    instead of their values. When ``values`` contains such objects, every row is converted
+    to ``shape``, so a :class:`warp.vec2h` next to a list, or a Warp matrix next to a flat
+    or nested sequence, packs like rows of one type. Rows of another size are kept as given.
     """
     if not any(_is_warp_value_type(value_type) for value_type in set(map(type, values))):
         return values
-    return [_warp_value_as_numpy(value) if _is_warp_value_type(type(value)) else value for value in values]
+    size = int(np.prod(shape))
+    rows = []
+    for value in values:
+        row = _warp_value_as_numpy(value) if _is_warp_value_type(type(value)) else np.asarray(value)
+        rows.append(row.reshape(shape) if row.size == size else row)
+    return rows
 
 
 _TiledCustomValues = tuple[np.ndarray, np.ndarray, list[Any]]
