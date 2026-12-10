@@ -1,0 +1,1 @@
+Reduce the per-iteration overhead of `SolverCoupledADMM`: copy the control and filter the contacts of each entry once per step instead of once per ADMM iteration, and use one kernel launch for the dual update of a contact group and for the force input of an entry. No API or configuration changes are required.
