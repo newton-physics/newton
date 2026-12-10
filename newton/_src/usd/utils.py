@@ -778,7 +778,6 @@ def get_custom_attribute_values(
                 value = attr.usd_value_transformer(value, transformer_context)
             elif value is not None:
                 value = value_to_warp(value, attr.dtype)
-            # A time-sampled property without a default or a transformer returning None leaves the value unset.
             if value is not None:
                 out[attr.key] = value
     return out

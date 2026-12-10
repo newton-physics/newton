@@ -421,15 +421,31 @@ then tune damping from oscillation decay after release. Lower stretch
 stiffness changes the material; use it only if the extra extension is
 acceptable.
 
-**Dahl hysteresis.** Use for history-dependent cable bending and twisting.
-Call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` on the
-builder before building the model, then set positive ``model.vbd.dahl_eps_max``
-and ``model.vbd.dahl_tau`` for the intended rod joints before constructing
-the solver. Both default to zero; the affected bend or twist mode also needs
-positive stiffness. Tune the Dahl parameters under cyclic loading and
-unloading. ``dahl_eps_max`` scales the hysteretic moment relative to stiffness;
-``dahl_tau`` sets the deformation scale over which it evolves. See the
-:github:`cable bundle hysteresis example <newton/examples/cable/example_cable_bundle_hysteresis.py>`.
+**Dahl hysteresis.** Use for friction that depends on the cable's bending or twisting
+history. On a shared rod material, both Dahl coefficients use rad/m.
+``dahl_max_persistent_curvature`` bounds the bend or twist strain per unit length
+that friction alone can sustain at zero applied moment. Multiply it by the joint's
+dual rest length and equilibrium stiffness to get the limiting Dahl moment on that
+strain component. With stiffness derived from section rigidity, this limit is
+independent of segment length. During monotonic loading, a change of
+``dahl_transition_curvature`` closes about 63% of the remaining gap to the limit.
+
+The deprecated per-joint inputs ``model.vbd.dahl_eps_max`` and ``model.vbd.dahl_tau``
+use joint-scale strain. Twist is measured in radians. For a rod bent from straight,
+the discrete bend strain approximates the bend angle only at small angles. To migrate
+either input, divide by the joint's dual rest length [m]. For example,
+``dahl_tau=0.02`` on a joint representing 0.10 m gives
+``dahl_transition_curvature=0.2`` rad/m. Joints can share a material when their
+converted values match. A joint takes both coefficients from one source: its material
+or the per-joint inputs. For live material edits, follow the
+:ref:`notification procedure <vbd-cable-relaxation>` outside CUDA graph capture.
+
+.. code-block:: python
+
+   material = builder.add_rod_material(dahl_max_persistent_curvature=0.8, dahl_transition_curvature=0.2)
+   builder.add_rod(rod=rod, material=material)
+
+See the :github:`cable bundle hysteresis example <newton/examples/cable/example_cable_bundle_hysteresis.py>`.
 
 **Viscoelastic relaxation (experimental).** Use for cables whose force decays
 under a held deformation or that creep under a held load. Relaxing rods are
@@ -1348,6 +1364,7 @@ before the next step:
 
 - :attr:`ModelFlags.JOINT_DOF_PROPERTIES` for rod gains in
   ``model.joint_target_ke`` or ``model.joint_target_kd``.
+- :attr:`ModelFlags.JOINT_DOF_FORCE_PROPERTIES` for coefficients or bindings in ``model.rod``.
 - :attr:`ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES` for rod rest
   rotations in ``model.joint_rest_q``.
 - :attr:`ModelFlags.JOINT_PROPERTIES` after toggling ``model.joint_enabled``.

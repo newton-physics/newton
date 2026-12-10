@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import math
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
@@ -25,7 +25,13 @@ import warp as wp
 
 from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..sim.model import Model
-from ..sim.rod import _CIRCULAR_SECTION_TRANSVERSE_SHEAR_CORRECTION, Rod
+from ..sim.rod import (
+    _CIRCULAR_SECTION_TRANSVERSE_SHEAR_CORRECTION,
+    ROD_MATERIAL_ATTRIBUTES,
+    Rod,
+    _normalize_rod_material_value,
+    _validate_rod_relaxation_branches,
+)
 from ..usd import utils as usd
 from ..usd._resolution_policy import _resolve_shape_contact, _resolve_shape_friction_mode
 from ..usd.schema_resolver import PrimType
@@ -62,7 +68,6 @@ from .import_usd_deformable_utils import (
     _warn_subset_material_bindings,
 )
 from .import_usd_deformable_visual import _record_cable_visual_bind_poses
-from .import_utils import VBD_CURVES_MATERIAL_ATTRIBUTES
 
 logger = logging.getLogger(__name__)
 
@@ -631,43 +636,133 @@ def _apply_local_rod_material_gains(
         )
 
 
-def _cable_joint_custom_attributes(builder: ModelBuilder, prim: Usd.Prim) -> dict[str, Any]:
-    """Read registered joint inputs from the curve and VBD relaxation inputs from its bound material.
+@dataclass(slots=True)
+class _CableRodMaterial:
+    coefficients: dict[str, Any]
+    index: int | None = field(default=None, compare=False)
 
-    Wildcard (``"*"``) attributes derive values from joint prims, so they do not apply to curves.
-    """
-    from pxr import Usd
 
-    curve_attributes = []
-    material_attributes = []
-    for attribute in builder.get_custom_attributes_by_frequency([Model.AttributeFrequency.JOINT]):
-        if attribute.usd_attribute_name == "*":
+@dataclass(slots=True)
+class _CableJointSettings:
+    custom: dict[str, Any]
+    material: _CableRodMaterial | None
+
+    def material_metadata(self, curve_material: dict[str, float] | None) -> dict[str, float | tuple[float, ...]]:
+        """Return this curve's authored material values by USD property name, without the namespace."""
+        metadata: dict[str, float | tuple[float, ...]] = dict(curve_material or {})
+        if self.material is not None:
+            for key, value in self.material.coefficients.items():
+                name = ROD_MATERIAL_ATTRIBUTES[key].removeprefix("newton:")
+                metadata[name] = tuple(value) if isinstance(value, wp.vec4) else value
+        return metadata
+
+    def apply(
+        self, ctx: _DeformableImportContext, bodies: list[int], joints: list[int], segment_rest_lengths: list[float]
+    ) -> None:
+        if not joints:
+            return
+        if self.material is not None:
+            if self.material.index is None:
+                self.material.index = ctx.builder.add_rod_material(**self.material.coefficients)
+            ctx.builder._bind_rod_material(self.material.index, bodies, joints, segment_rest_lengths)
+        if self.custom:
+            for joint in joints:
+                ctx.builder._process_custom_attributes(joint, self.custom, Model.AttributeFrequency.JOINT)  # pyright: ignore[reportPrivateUsage]
+
+
+def _read_rod_material(material: Usd.Prim) -> _CableRodMaterial | None:
+    """Read authored default-time coefficients once per bound material."""
+    from pxr import Sdf, Usd
+
+    apis = usd.get_applied_api_schemas(material)
+    if "NewtonCurvesDeformableMaterialAPI" not in apis:
+        return None
+    values = {}
+    for key, name in ROD_MATERIAL_ATTRIBUTES.items():
+        prop = material.GetAttribute(name)
+        # Schema fallbacks, blocked properties, and time samples alone do not select a material.
+        if not prop or prop.GetResolveInfo(Usd.TimeCode.Default()).GetSource() != Usd.ResolveInfoSourceDefault:
             continue
-        if attribute.namespace == "vbd" and attribute.usd_attribute_name == VBD_CURVES_MATERIAL_ATTRIBUTES.get(
-            attribute.name
-        ):
-            material_attributes.append(attribute)
-        else:
-            curve_attributes.append(attribute)
-    context = {"builder": builder}
-    values = usd.get_custom_attribute_values(prim, curve_attributes, context=context)
-    if material_attributes and (material := usd._find_physics_material_prim(prim)) is not None:
-        # A typed fallback also resolves to zero. Only an authored default reserves relaxation storage.
-        authored = [
-            spec
-            for spec in material_attributes
-            if (prop := material.GetAttribute(spec.usd_attribute_name))
-            and prop.GetResolveInfo(Usd.TimeCode.Default()).GetSource() == Usd.ResolveInfoSourceDefault
-        ]
-        values.update(usd.get_custom_attribute_values(material, authored, context=context))
-    return values
+        if "PhysicsCurvesDeformableMaterialAPI" not in apis:
+            logger.warning(
+                "%s: ignoring rod material coefficients. Apply PhysicsCurvesDeformableMaterialAPI.", material.GetPath()
+            )
+            return None
+        # GetTypeName() can report the schema's type even when a contributing layer authored a different one.
+        authored = next(
+            spec for spec in prop.GetPropertyStack() if isinstance(spec, Sdf.AttributeSpec) and spec.HasDefaultValue()
+        )
+        scalar = key.startswith("dahl_")
+        expected = Sdf.ValueTypeNames.Float if scalar else Sdf.ValueTypeNames.Float4
+        # As for the stiffness and damping of the same material, an invalid value counts as unauthored.
+        if authored.typeName != expected:
+            logger.warning(
+                "%s: invalid %s (expected %s, got %s); treating it as unauthored.",
+                material.GetPath(),
+                name,
+                expected,
+                authored.typeName,
+            )
+            continue
+        if (value := prop.Get()) is None:
+            continue
+        try:
+            values[key] = _normalize_rod_material_value(key, value)
+        except ValueError:
+            logger.warning(
+                "%s: invalid %s %s (expected %s); treating it as unauthored.",
+                material.GetPath(),
+                name,
+                value,
+                "a finite value >= 0" if scalar else "four finite values >= 0",
+            )
+    if not values:
+        return None
+    try:
+        _validate_rod_relaxation_branches(values, ROD_MATERIAL_ATTRIBUTES)
+    except ValueError as error:
+        raise ValueError(f"{material.GetPath()}: {error}") from error
+    return _CableRodMaterial(values)
 
 
-def _apply_cable_joint_custom_attributes(builder: ModelBuilder, values: dict[str, Any], joints: list[int]) -> None:
-    """Apply the cable's resolved inputs to every generated rod joint."""
-    if values:
-        for joint in joints:
-            builder._process_custom_attributes(joint, values, Model.AttributeFrequency.JOINT)  # pyright: ignore[reportPrivateUsage]
+def _read_cable_joint_settings(ctx: _DeformableImportContext, prim: Usd.Prim) -> _CableJointSettings:
+    """Read joint overrides from the curve and rod coefficients from its bound physics material."""
+    # Wildcard readers require actual joint prims.
+    curve_specs = [
+        spec
+        for spec in ctx.builder.get_custom_attributes_by_frequency([Model.AttributeFrequency.JOINT])
+        if spec.usd_attribute_name != "*"
+    ]
+    custom = usd.get_custom_attribute_values(prim, curve_specs, context={"builder": ctx.builder})
+    for name in ROD_MATERIAL_ATTRIBUTES.values():
+        if (prop := prim.GetAttribute(name)) and prop.HasAuthoredValue():
+            logger.warning(
+                "%s: rod material property '%s' is ignored. Author it on the bound physics material.",
+                prim.GetPath(),
+                name,
+            )
+    bound = usd._find_physics_material_prim(prim)
+    if bound is None:
+        return _CableJointSettings(custom, None)
+    path = str(bound.GetPath())
+    if path not in ctx.rod_materials:
+        ctx.rod_materials[path] = _read_rod_material(bound)
+    material = ctx.rod_materials[path]
+    dahl_keys = ("dahl_max_persistent_curvature", "dahl_transition_curvature")
+    if material is not None and any(key in material.coefficients for key in dahl_keys):
+        # One source per cable: the bound material or the deprecated per-joint attributes on the curve.
+        shared = any(material.coefficients.get(key) for key in dahl_keys)
+        for legacy in ("vbd:dahl_eps_max", "vbd:dahl_tau"):
+            if legacy not in custom:
+                continue
+            local = float(custom[legacy])
+            if not math.isfinite(local) or local < 0.0:
+                raise ValueError(f"{prim.GetPath()}: '{legacy}' must be finite and nonnegative")
+            if shared and local:
+                raise ValueError(
+                    f"{prim.GetPath()}: '{legacy}' conflicts with the Dahl coefficients of its bound material"
+                )
+    return _CableJointSettings(custom, material)
 
 
 def _cable_attribute_values_equal(left: Any, right: Any) -> bool:
@@ -1113,7 +1208,10 @@ def _deformable_prepare_cable_topology(
                 )
         rod.rest_quaternions = rest_quaternions
         # Convert member attributes before adding topology so a rejected value leaves no partial graph.
-        joint_attributes = [_cable_joint_custom_attributes(builder, curve_recs[p].prim) for p in comp_paths]
+        settings = [_read_cable_joint_settings(ctx, curve_recs[p].prim) for p in comp_paths]
+        reference = settings[0]
+        if reference.material is not None:
+            builder._validate_rod_material_namespace()
         body_ids, graph_joint_ids = builder.add_rod(
             rod=rod,
             cfg=cfg,
@@ -1162,21 +1260,21 @@ def _deformable_prepare_cable_topology(
             linear_unit,
         )
         # Curve-authored joint custom attributes follow the representative curve, as the material does.
-        reference_attributes = joint_attributes[0]
         if any(
-            values.keys() != reference_attributes.keys()
+            other.material != reference.material
+            or other.custom.keys() != reference.custom.keys()
             or any(
-                not _cable_attribute_values_equal(value, reference_attributes[name]) for name, value in values.items()
+                not _cable_attribute_values_equal(value, reference.custom[name]) for name, value in other.custom.items()
             )
-            for values in joint_attributes[1:]
+            for other in settings[1:]
         ):
             logger.warning(
-                "cable graph '%s': welded curves author differing joint custom attributes; using "
+                "cable graph '%s': welded curves author differing rod material or joint custom attributes; using "
                 "'%s' for the whole component.",
                 cid,
                 comp_paths[0],
             )
-        _apply_cable_joint_custom_attributes(builder, reference_attributes, graph_joint_ids)
+        reference.apply(ctx, body_ids, graph_joint_ids, material_edge_lengths)
 
         # Partition graph bodies back to their owning curve, and rebuild the per-prim anchor
         # maps the curve-to-xform attachment pass reads (point index / segment index -> body).
@@ -1187,7 +1285,7 @@ def _deformable_prepare_cable_topology(
             per_prim_segments.setdefault(key, {})[seg] = (body_ids[ge], length)
             per_prim_bodies.setdefault(key, []).append(body_ids[ge])
 
-        for key in comp_paths:
+        for key, joint_settings in zip(comp_paths, settings, strict=True):
             rec = curve_recs[key]
             n = len(rec.positions)
             segs = per_prim_segments.get(key, {})
@@ -1211,7 +1309,7 @@ def _deformable_prepare_cable_topology(
             # The articulation belongs to the complete graph, not to any one source curve.
             path_cable_map[key] = (per_prim_bodies.get(key, []), [])
             path_cable_attrs[key] = {
-                "material": dict(rec.material or {}),
+                "material": joint_settings.material_metadata(rec.material),
                 "resolved_density": rec.density,
                 "closed": rec.closed,
                 "graph_component": cid,
@@ -1362,7 +1460,7 @@ def _deformable_import_cable(
         # after rod construction.
         cable_mat = usd._get_curve_deformable_material(prim, deformable_read)
         _warn_legacy_curve_material(path, cable_mat)
-        joint_attributes = _cable_joint_custom_attributes(builder, prim)
+        joint_settings = _read_cable_joint_settings(ctx, prim)
         fallback_radius = _cable_radius_from_material(cable_mat, linear_unit)
         vertex_counts_int = [int(count) for count in vertex_counts]
         authored_segment_count = sum(count if closed else max(0, count - 1) for count in vertex_counts_int)
@@ -1481,6 +1579,8 @@ def _deformable_import_cable(
                 radius=curve_radii[0],
                 closed=closed,
             )
+            if joint_settings.material is not None:
+                builder._validate_rod_material_namespace()
             if articulation_root is None:
                 # One deformable object per USD prim is recorded below; a multi-curve prim spans
                 # several add_rod calls, so per-call recording would split it.
@@ -1542,7 +1642,7 @@ def _deformable_import_cable(
                 curve_joint_radii,
                 linear_unit,
             )
-            _apply_cable_joint_custom_attributes(builder, joint_attributes, joints)
+            joint_settings.apply(ctx, bodies, joints, material_seg_lengths)
             cable_bodies.extend(bodies)
             cable_joints.extend(joints)
             cable_mass_runs.append(
@@ -1601,7 +1701,7 @@ def _deformable_import_cable(
             path_cable_point_anchors[path] = cable_point_anchors
             path_cable_segments[path] = cable_segments
             path_cable_attrs[path] = {
-                "material": dict(cable_mat or {}),
+                "material": joint_settings.material_metadata(cable_mat),
                 "resolved_density": resolved_cable_density,
                 "closed": closed,
             }

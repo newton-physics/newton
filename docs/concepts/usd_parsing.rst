@@ -189,7 +189,7 @@ Deformable Bodies
    compatibility fallbacks for proposal names Newton has already released; using one emits
    a ``DeprecationWarning`` that names its replacement.
 
-   The packaged ``newton-usd-schemas`` 0.6.x dependency registers Newton's extension schemas,
+   The ``newton-usd-schemas`` package registers Newton's extension schemas,
    but not these proposed core deformable APIs. Until AOUSD publishes them, the importer
    discovers their applied-schema tokens and attributes directly; no package upgrade is needed
    for this proposal revision.
@@ -270,6 +270,14 @@ The first release deliberately supports a narrow, predictable set of inputs:
     force times time; bend and twist use force times distance squared and force times distance
     squared times time. Newton damping requires the base
     ``PhysicsCurvesDeformableMaterialAPI``; without it, the damping is ignored.
+    With both material APIs, cables also support :ref:`rod relaxation and Dahl hysteresis
+    <vbd-cable-relaxation>`, read at USD default time. With a ``newton-usd-schemas`` release that
+    does not define these properties, author relaxation properties as ``custom float4`` and Dahl
+    curvatures as ``custom float``. The importer logs and skips those coefficients if the base
+    API is missing. As for structural stiffness and damping, a malformed rod property is logged
+    and treated as unauthored. An invalid component drops the entire ``float4``. Other properties
+    still apply. Positive values for both ratio and absolute stiffness on the same branch and mode
+    raise ``ValueError``, as in :meth:`~newton.ModelBuilder.add_rod_material`.
   * For surfaces, ``physics:surfaceStretchStiffness`` and
     ``physics:surfaceBendStiffness`` map directly to Newton's isotropic membrane and bending
     modes. An unauthored structural mode is derived independently from the shared isotropic
@@ -589,13 +597,11 @@ a rigid body's articulation follows that articulation's setting.
 .. _usd_cable_joint_attributes:
 
 Registered :ref:`joint custom attributes <custom_attributes>` authored on the curve, such
-as ``newton:vbd:dahl_tau`` (registered with
+as the deprecated ``newton:vbd:dahl_tau`` (registered with
 ``SolverVBD.register_custom_attributes(builder)``), apply to every rod joint
 generated from it. Wildcard attributes, which derive their values from joint prims, are not read
 from curves. A welded graph takes these values from its first curve in sorted path order, as it
 does the material, also when that curve authors none, and warns when member curves differ.
-VBD reads :ref:`relaxation time and stiffness ratios <vbd-cable-relaxation>` from the
-bound physics material.
 
 .. code-block:: python
 
@@ -615,7 +621,9 @@ independent of any solver. Cable and cloth entries expose validated authored ``m
 and ``resolved_density``; valid geometry ``masses`` / ``thicknesses`` arrays are preserved under
 ``simulation`` with their element type. The volume entry exposes ``resolved_density`` and typed
 masses (a volume material's ``youngsModulus`` / ``poissonsRatio`` are applied to the built soft
-body and not repeated there). Cable material metadata includes structural stiffness and damping.
+body and not repeated there). Each cable's ``material`` includes its authored stiffness, damping,
+relaxation and Dahl properties, even when another curve represents its welded graph. Keys omit
+the USD namespace; for example, ``curvesRelaxationTime`` holds a four-float tuple.
 Removed thickness names and earlier unprefixed material attributes remain in ``material`` when
 authored during their deprecation windows; a cloth entry also keeps moduli its isotropic membrane
 cannot express. This lets another solver rebuild the supported state without re-parsing the stage.

@@ -83,18 +83,19 @@ class Example:
         k_instant = k * (1.0 + ratios[self.bend_branches].sum())
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-        newton.solvers.SolverVBD.register_custom_attributes(builder)
+        material = None
+        if not args.no_visco:
+            material = builder.add_rod_material(
+                relaxation_time=times, bend_relaxation_ratio=ratios, twist_relaxation_ratio=ratios
+            )
         gold = self._add_cable(builder, "equilibrium", -0.10, wp.vec3(*self.CASE_COLORS[0]), k)
-        blue = self._add_cable(builder, "relaxing", 0.0, wp.vec3(*self.CASE_COLORS[1]), k)
+        blue = self._add_cable(builder, "relaxing", 0.0, wp.vec3(*self.CASE_COLORS[1]), k, material=material)
         purple = self._add_cable(builder, "instantaneous", 0.10, wp.vec3(*self.CASE_COLORS[2]), k_instant)
         cables = (gold, blue, purple)
         self.tip_bodies = [bodies[-1] for bodies, _, _ in cables]
         self.rod_bodies = [bodies for bodies, _, _ in cables]
         self.rod_joints = blue[1]
         self.hold_joints = [hold for _, _, hold in cables]
-        if not args.no_visco:
-            for name, value in (("visco_tau", times), ("visco_bend_ratio", ratios), ("visco_twist_ratio", ratios)):
-                builder.custom_attributes[f"vbd:{name}"].values.update(dict.fromkeys(self.rod_joints, wp.vec4(*value)))
 
         builder.color(balance_colors=False)
         self.model = builder.finalize(device=args.device)
@@ -140,7 +141,7 @@ class Example:
         )
         self.capture()
 
-    def _add_cable(self, builder, label, y, color, bend_stiffness):
+    def _add_cable(self, builder, label, y, color, bend_stiffness, *, material=None):
         cable_cfg = builder.default_shape_cfg.copy()
         cable_cfg.has_shape_collision = False
 
@@ -160,6 +161,7 @@ class Example:
         points, quaternions = rod.points, rod.quaternions
         rod_bodies, rod_joints = builder.add_rod(
             rod=rod,
+            material=material,
             cfg=cable_cfg,
             total_mass=self.linear_density * self.cable_length,
             stretch_stiffness=200.0 / self.segment_length,

@@ -1666,8 +1666,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         - springs
         - triangles, edges, tetrahedra
         - muscles
-        - distance joints, and rod joints with the FK solver, or with
-          armature, joint damping, joint friction, finite limits, or target modes
+        - distance joints, and rod joints with the FK solver, or with armature, joint damping,
+          joint friction, finite limits, target modes, Dahl hysteresis, or stress relaxation
         - bodies with singular inertial properties that are attached to movable bodies for non-LOX backends
 
         Args:
@@ -1747,7 +1747,7 @@ class SolverKamino(SolverBase, CouplingInterface):
 
     @staticmethod
     def _find_unsupported_rod_joint_properties(model: Model, rod_joints: np.ndarray) -> list[str]:
-        """Finds the joint DoF properties that Kamino does not model on rod joints.
+        """Finds the joint DoF properties and rod material responses that Kamino does not model.
 
         Rod DoFs carry only the stiffness and damping of the rod strains, so they require zero
         armature, joint damping, and joint friction, unbounded limits, and no target mode.
@@ -1765,6 +1765,41 @@ class SolverKamino(SolverBase, CouplingInterface):
             unsupported.append("rod joints with finite joint limits")
         if np.any(model.joint_target_mode.numpy()[rod_dofs] != int(JointTargetMode.NONE)):
             unsupported.append("rod joints with a target mode other than JointTargetMode.NONE")
+
+        if not model._has_rod_materials:  # pyright: ignore[reportPrivateUsage]
+            return unsupported
+        material = model.rod
+        indices = material.material_index.numpy()[rod_joints]
+        if np.any((indices < -1) | (indices >= model.get_custom_frequency_count("rod:material"))):
+            unsupported.append("rod joints with an invalid material index")
+            return unsupported
+        bound = indices >= 0
+        if not bound.any():
+            return unsupported
+
+        indices = indices[bound]
+        dofs = qd_start[rod_joints[bound]]
+        equilibrium = model.joint_target_ke.numpy()
+        # Kamino constrains bend X and Y separately, so either entry gives a bend response.
+        stiffness = {
+            "stretch": equilibrium[dofs + 2],
+            "bend": np.maximum(equilibrium[dofs + 3], equilibrium[dofs + 4]),
+            "twist": equilibrium[dofs + 5],
+        }
+        dahl = (material.dahl_max_persistent_curvature.numpy()[indices] > 0.0) & (
+            material.dahl_transition_curvature.numpy()[indices] > 0.0
+        )
+        if np.any(dahl & ((stiffness["bend"] > 0.0) | (stiffness["twist"] > 0.0))):
+            unsupported.append("rod joints with Dahl hysteresis")
+        branches = material.relaxation_time.numpy()[indices] > 0.0
+        if branches.any():
+            for mode, mode_stiffness in stiffness.items():
+                rigidity = getattr(material, f"{mode}_relaxation_rigidity").numpy()[indices]
+                ratio = getattr(material, f"{mode}_relaxation_ratio").numpy()[indices]
+                has_ratio = (ratio > 0.0) & (mode_stiffness[:, None] > 0.0)
+                if np.any(branches & ((rigidity > 0.0) | has_ratio)):
+                    unsupported.append("rod joints with stress relaxation")
+                    break
         return unsupported
 
     @staticmethod

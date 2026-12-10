@@ -89,9 +89,6 @@ _USE_SMALL_ANGLE_APPROX = wp.constant(True)
 Keep enabled when using fast math: the closed form needs accurate small-angle sin/cos.
 """
 
-_DAHL_KAPPADOT_DEADBAND = wp.constant(1.0e-6)
-"""Deadband threshold for hysteresis direction selection"""
-
 _NUM_CONTACT_THREADS_PER_BODY = wp.constant(4)
 """Threads per body for contact accumulation using strided iteration"""
 
@@ -5038,19 +5035,6 @@ def _rod_dahl_active_stiffness(
 
 
 @wp.func
-def _dahl_axis_direction(d_kappa: float, d_kappa_prev: float) -> float:
-    """Loading direction for one scalar Dahl component."""
-    direction = float(1.0)
-    if d_kappa > _DAHL_KAPPADOT_DEADBAND:
-        direction = 1.0
-    elif d_kappa < -_DAHL_KAPPADOT_DEADBAND:
-        direction = -1.0
-    else:
-        direction = 1.0 if d_kappa_prev >= 0.0 else -1.0
-    return direction
-
-
-@wp.func
 def _advance_dahl_axis(
     d_kappa: float,
     d_kappa_prev: float,
@@ -5062,7 +5046,7 @@ def _advance_dahl_axis(
 
     Args:
         d_kappa: Current strain increment.
-        d_kappa_prev: Previous increment used inside the direction deadband.
+        d_kappa_prev: Previous increment, used to select the tangent at zero motion.
         sigma_prev: Previous Dahl stress.
         sigma_max: Magnitude of the Dahl stress envelope.
         tau: Dahl transition length in strain units.
@@ -5070,8 +5054,12 @@ def _advance_dahl_axis(
     Returns:
         Updated Dahl stress and loading direction.
     """
-    direction = _dahl_axis_direction(d_kappa, d_kappa_prev)
-    exp_term = wp.exp(-direction * d_kappa / tau)
+    # At rest keep the incoming tangent. Every nonzero increment uses its own loading direction.
+    increment = d_kappa if d_kappa != 0.0 else d_kappa_prev
+    direction = 1.0 if increment >= 0.0 else -1.0
+    exp_term = wp.exp(-wp.abs(d_kappa) / tau)
+    # A material edit can lower the limit below the stored moment.
+    sigma_prev = wp.clamp(sigma_prev, -sigma_max, sigma_max)
     sigma = direction * sigma_max * (1.0 - exp_term) + sigma_prev * exp_term
     return sigma, direction
 
@@ -7493,7 +7481,7 @@ def update_rod_dahl_state(
     d_kappa = rod_bend_twist_delta(kappa_final, kappa_old)
 
     eps_max = joint_eps_max[j]  # Maximum persistent strain [rad]
-    tau = joint_tau[j]  # Memory decay length [rad]
+    tau = joint_tau[j]  # Dahl transition strain [rad]
 
     if eps_max <= 0.0 or tau <= 0.0:
         joint_sigma_prev[j] = zero

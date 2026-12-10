@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
     from ..sim.builder import ModelBuilder
     from ..usd._resolution_policy import _PhysicsMaterial
+    from .import_usd_deformable_cable import _CableRodMaterial
 
 # AOUSD SI fallbacks: density [kg/m^3], thickness [m], Young's modulus [Pa],
 # and dimensionless Poisson's ratio.
@@ -1488,3 +1489,4 @@ class _DeformableImportContext:
     cable_visual_sim_paths: set[str] = field(default_factory=set)
     cable_visual_bind_points: dict[str, np.ndarray | None] = field(default_factory=dict)
     path_deformable_visual_map: dict[str, int] = field(default_factory=dict)
+    rod_materials: dict[str, _CableRodMaterial | None] = field(default_factory=dict)

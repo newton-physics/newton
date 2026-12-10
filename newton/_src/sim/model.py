@@ -1616,6 +1616,7 @@ class Model:
         self.joint_type: wp.array[wp.int32] | None = None
         """Joint type, shape [joint_count], int."""
         self._has_rod_joints: bool = False
+        self._has_rod_materials: bool = False
         self.joint_articulation: wp.array[wp.int32] | None = None
         """Joint articulation index (-1 if not in any articulation), shape [joint_count], int."""
         self.joint_mimic_joint: wp.array[wp.int32] | None = None
@@ -3188,6 +3189,8 @@ class Model:
         assignment: Model.AttributeAssignment,
         requires_grad: bool = False,
         clone_arrays: bool = True,
+        *,
+        frequency_limits: dict[Model.AttributeFrequency | str, int] | None = None,
     ) -> None:
         """
         Add custom attributes of a specific assignment type to a destination object.
@@ -3197,6 +3200,7 @@ class Model:
             assignment: The assignment type to filter attributes by
             requires_grad: Whether cloned arrays should have requires_grad enabled
             clone_arrays: Whether to clone wp.arrays (True) or use references (False)
+            frequency_limits: Optional view-local counts for frequencies with a leading row subset.
         """
         for full_name, spec in self._iter_attribute_specs():
             attribute_assignment = Model.AttributeAssignment.MODEL if spec.assignment is None else spec.assignment
@@ -3228,6 +3232,13 @@ class Model:
                         f"Attribute '{attr_name}' is registered in attribute_frequency but does not exist on the model"
                     )
                 dest = destination
+
+            if frequency_limits is not None and spec.frequency in frequency_limits:
+                rows = frequency_limits[spec.frequency] * spec.row_width
+                if len(src) < rows:
+                    raise ValueError(f"Custom attribute '{full_name}' has {len(src)} rows, expected at least {rows}.")
+                if len(src) > rows:
+                    src = src[:rows]
 
             # Add attribute to the determined destination (either destination or dest_ns)
             if isinstance(src, wp.array):

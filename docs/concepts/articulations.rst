@@ -94,6 +94,13 @@ state. :class:`newton.solvers.SolverVBD` and :class:`newton.solvers.SolverKamino
 evaluate the rod's constitutive response; see :ref:`kamino-rod-joints` for the
 rod joint properties that Kamino supports.
 
+A rod material from :meth:`~newton.ModelBuilder.add_rod_material` (experimental) adds
+stress relaxation and Dahl hysteresis to the rod joints it is bound to. Each joint
+converts the Dahl curvatures and absolute branch rigidities with its dual rest length.
+:class:`newton.solvers.SolverVBD` implements the material and
+:class:`newton.solvers.SolverKamino` rejects a rod joint on which it is active;
+see :ref:`vbd-cable-relaxation`.
+
 In :class:`newton.Rod`, ``points`` and ``quaternions`` define the initial
 centerline and segment orientations. Optional ``rest_points`` and
 ``rest_quaternions`` define the structural-rest shape with the same topology.
