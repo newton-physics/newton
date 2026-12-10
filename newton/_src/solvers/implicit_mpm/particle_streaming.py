@@ -556,22 +556,31 @@ class ParticleStreaming:
 
 
 class CachedParticleStreaming:
-    """Pool of particles that follows anchor bodies and remembers the sand it leaves behind.
+    """Pool of particles that follows tracked bodies and remembers the sand it leaves behind.
 
-    The ground is divided into square tiles of ``tile_size``. Each anchor loads the tiles of its pool
-    footprint: the dynamic window plus a kinematic ring of width ``patch_margin``. When a pool moves, the
-    tiles it leaves are saved to a per-world record store and their simulation slots are freed.
-    A record keeps the particle's position and the properties named in ``cache_property``; the others
-    return in the default material state. Tiles
-    it enters are restored from that store, or generated from a tile template settled once at
-    construction if they were never visited. Spare simulation slots hold no sand until a tile needs them.
-    A world that holds no particles has no pool.
-    With particle sleeping enabled, sand entering the dynamic window arrives at rest and may sleep at once;
-    sand that stays keeps its sleep history.
+    The terms used here:
+
+    * **Patch**: the rectangle of sand that is simulated, of size ``patch_size``, centered on a tracked body.
+    * **Margin**: a ring of sand of width ``patch_margin`` around the patch. It is kinematic: held in place,
+      it supports the sand at the patch's edge.
+    * **Pool**: the patch and its margin together, of size ``pool_size``. It is all the sand that is loaded
+      for one tracked body.
+    * **Tile**: a square of side ``tile_size``. The tiles are fixed on the ground and the patch moves by
+      whole tiles.
+    * **Surface**: the mesh or collision shapes on which the sand lies. A pool stays within the extent of its
+      world's surface, ``surface_center`` and ``surface_size``.
+
+    Each tracked body loads the tiles of its pool. When a pool moves, the tiles it leaves are saved to a
+    per-world record store and their simulation slots are freed. A record keeps the particle's position and
+    the properties named in ``cache_property``; the others return in the default material state. Tiles it
+    enters are restored from that store, or generated from a tile template settled once at construction if
+    they were never visited. Spare simulation slots hold no sand until a tile needs them. A world that holds
+    no particles has no pool. With particle sleeping enabled, sand entering the patch arrives at rest and may
+    sleep at once; sand that stays keeps its sleep history.
 
     Create with :meth:`SolverImplicitMPM.set_particle_streaming`. Call :meth:`update` before each step
-    with the state holding the anchor poses and particle kinematics, and :meth:`post_step` after it.
-    Both only launch kernels, so they can be recorded in a CUDA graph.
+    with the state holding the tracked bodies' poses and the particle kinematics, and :meth:`post_step`
+    after it. Both only launch kernels, so they can be recorded in a CUDA graph.
 
     .. experimental::
 
