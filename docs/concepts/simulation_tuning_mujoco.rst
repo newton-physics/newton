@@ -137,9 +137,10 @@ Newton ``ke``/``kd`` arrays retain their documented units (``N/m`` and
 :class:`~newton.solvers.SolverMuJoCo` path depends on the active mapping. The
 legacy per-geometry conversion treats their numeric values as unit-mass
 reference dynamics and does not preserve a physical force-space response across
-masses. Existing force-space-mode contacts apply inverse-weight scaling before
-the same conversion. Neither path is a Young's modulus or a world-space penalty
-spring; see :ref:`mujoco-contact-solref-conversion`.
+masses. Shape-material force-space contacts compensate for the single-contact
+damping ratio; ordinary per-contact gains preserve their damping-to-stiffness
+time before timestep limiting. The hydroelastic patch response has its own
+mapping, described below. See :ref:`mujoco-contact-solref-conversion`.
 
 Before tuning ``ke`` and ``kd``, determine whether the contact uses authored raw
 MuJoCo values, Newton's per-geometry conversion, or the per-contact force-space

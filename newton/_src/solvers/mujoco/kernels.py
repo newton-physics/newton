@@ -892,20 +892,22 @@ def convert_newton_contacts_to_mjwarp_kernel(
                 m_inv = invw_a + invw_b
                 dmax = solimp[1]
                 if m_inv > 0.0 and dmax < 1.0:
-                    factor = _normal_contact_gain_factor(
-                        m_inv,
+                    gain = _normal_contact_gain_factor(
+                        1.0,
                         dmax,
                         friction[0],
                         condim,
                         opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]],
                         is_elliptic,
                     )
-                    solref = convert_solref(
-                        wp.max(ke * factor, FLOAT64_EPS),
-                        wp.max(kd * factor, FLOAT64_EPS),
-                        1.0,
-                        1.0,
-                    )
+                    critical_timeconst = 1.0 / wp.sqrt(wp.max(ke * m_inv * gain, FLOAT64_EPS))
+                    # Compensate the single-contact damping ratio for impedance's added inertia.
+                    scaled_damping = wp.max(kd * m_inv * wp.sqrt(gain * (dmax + gain)), FLOAT64_EPS)
+                    timeconst = 2.0 / scaled_damping
+                    if refsafe and timeconst < critical_timeconst:
+                        dt = world_timestep[worldid % world_timestep.shape[0]]
+                        timeconst = wp.min(wp.max(timeconst, 2.0 * dt), critical_timeconst)
+                    solref = wp.vec2(timeconst, critical_timeconst / timeconst)
 
         # Convert Newton per-contact stiffness/damping to MuJoCo solref
         # (timeconst, dampratio). Per-contact overrides take precedence over
