@@ -157,7 +157,7 @@ The authored workflow is demonstrated by
 .. _mpm-collider-materials:
 
 MPM collider materials
----------------------
+----------------------
 
 Per-shape MPM contact properties use Newton's existing :ref:`custom_attributes`
 USD framework. Call :meth:`newton.solvers.SolverImplicitMPM.register_custom_attributes`

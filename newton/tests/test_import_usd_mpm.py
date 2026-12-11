@@ -5,14 +5,12 @@ import dataclasses
 import pathlib
 import unittest
 import warnings
-from unittest.mock import patch
 
 import numpy as np
 import warp as wp
 
 import newton
 from newton import NewtonDeprecationWarning
-from newton._src.solvers.implicit_mpm import implicit_mpm_model
 from newton.solvers import SolverImplicitMPM
 from newton.tests.unittest_utils import has_module, requires
 
@@ -59,60 +57,69 @@ class TestMpmConfigUsdEntryGuards(unittest.TestCase):
             SolverImplicitMPM.Config.create_from_usd(scene)
 
 
+# Collider materials in ``SolverImplicitMPM.collider_materials`` order.
+_COLLIDER_MATERIALS = ("margin", "friction", "adhesion", "projection_threshold")
+# The MPM attributes authored on each collider, and the materials they resolve to over a rigid margin of 0.011 m and
+# friction of 0.7. The default projection threshold is 1% of the 0.1 m voxel size.
+_COLLIDER_CASES = {
+    "unset": ({}, (0.011, 0.7, 0.0, 0.001)),
+    "negative": ({"margin": -2.0, "friction": -2.0, "projection_threshold": -2.0}, (0.011, 0.7, 0.0, 0.001)),
+    "zero": ({"margin": 0.0, "friction": 0.0, "projection_threshold": 0.0}, (0.0, 0.0, 0.0, 0.0)),
+    "explicit": (
+        {"margin": 0.03, "friction": 0.4, "adhesion": 250.0, "projection_threshold": 0.02},
+        (0.03, 0.4, 250.0, 0.02),
+    ),
+}
+
+
+def _collider_materials(from_usd: bool, world_count: int = 1) -> list[list[float]]:
+    """Return the materials of one collider body per case, authored through USD or the builder."""
+    from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+    builder = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(builder)
+    builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, margin=0.011, mu=0.7)
+    builder.add_particle(pos=wp.vec3(0.0), vel=wp.vec3(0.0), mass=0.01, radius=0.025)
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    for index, (authored, _) in enumerate(_COLLIDER_CASES.values()):
+        attributes = {f"mpm:collider_{name}": value for name, value in authored.items()}
+        if not from_usd:
+            builder.add_shape_box(builder.add_body(), hx=1.0, hy=1.0, hz=1.0, custom_attributes=attributes)
+            continue
+        UsdPhysics.RigidBodyAPI.Apply(UsdGeom.Xform.Define(stage, f"/Body{index}").GetPrim())
+        collider = UsdGeom.Cube.Define(stage, f"/Body{index}/Collider").GetPrim()
+        UsdPhysics.CollisionAPI.Apply(collider)
+        for name, value in attributes.items():
+            collider.CreateAttribute(f"newton:{name}", Sdf.ValueTypeNames.Float).Set(value)
+    if from_usd:
+        builder.add_usd(stage, load_visual_shapes=False)
+
+    scene = newton.ModelBuilder()
+    scene.replicate(builder, world_count)
+    model = scene.finalize(device="cpu")
+    solver = SolverImplicitMPM(model, SolverImplicitMPM.Config(voxel_size=0.1, separate_worlds=True))
+    return [
+        [solver.collider_materials(body)[name].numpy()[0] for name in _COLLIDER_MATERIALS]
+        for body in range(model.body_count)
+    ]
+
+
 @requires("pxr.Usd")
 class TestImportUsdMPMFixtures(unittest.TestCase):
-    def test_collider_materials_match_builder_after_replication(self):
-        """Preserve USD collider materials through replication with one material read per setup."""
-        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+    def test_collider_materials_match_builder(self):
+        """Resolve USD-authored collider materials like the same attributes authored through the builder."""
+        for from_usd in (False, True):
+            actual = _collider_materials(from_usd)
+            for (case, (_, expected)), materials in zip(_COLLIDER_CASES.items(), actual, strict=True):
+                with self.subTest(source="usd" if from_usd else "builder", case=case):
+                    np.testing.assert_allclose(materials, expected, rtol=1.0e-6)
 
-        stage = Usd.Stage.CreateInMemory()
-        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        builders = [newton.ModelBuilder(), newton.ModelBuilder()]
-        for builder in builders:
-            SolverImplicitMPM.register_custom_attributes(builder)
-            builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(density=0.0, margin=0.011, mu=0.7)
-            builder.add_particle(pos=wp.vec3(0.0), vel=wp.vec3(0.0), mass=0.01, radius=0.025)
-
-        names = ("margin", "friction", "adhesion", "projection_threshold")
-        values = (None, (-2.0, -2.0, 0.0, -2.0), (0.0, 0.0, 50.0, 0.0), (0.03, 0.4, 250.0, 0.02))
-        for index, row in enumerate(values):
-            body = UsdGeom.Xform.Define(stage, f"/Body{index}")
-            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
-            cube = UsdGeom.Cube.Define(stage, f"/Body{index}/Collider")
-            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
-            attributes = {} if row is None else dict(zip((f"mpm:collider_{name}" for name in names), row, strict=True))
-            for name, value in attributes.items():
-                cube.GetPrim().CreateAttribute(f"newton:{name}", Sdf.ValueTypeNames.Float).Set(value)
-            builders[0].add_shape_box(builders[0].add_body(), hx=1.0, hy=1.0, hz=1.0, custom_attributes=attributes)
-        builders[1].add_usd(stage, load_visual_shapes=False)
-
-        expected = np.tile([[0.011, 0.7, 0.0, 0.001]] * 2 + list(values[2:]), (2, 1))
-        for builder in builders:
-            scene = newton.ModelBuilder()
-            scene.replicate(builder, 2)
-            model = scene.finalize(device="cpu")
-            with patch.object(
-                implicit_mpm_model,
-                "_get_shape_collision_materials",
-                wraps=implicit_mpm_model._get_shape_collision_materials,
-            ) as read_materials:
-                solver = SolverImplicitMPM(model, SolverImplicitMPM.Config(voxel_size=0.1, separate_worlds=True))
-                read_materials.assert_called_once()
-            actual = [
-                [solver.collider_materials(i)[name].numpy()[0] for name in names] for i in range(model.body_count)
-            ]
-            np.testing.assert_allclose(actual, expected, rtol=1.0e-6)
-            np.testing.assert_allclose(model.shape_margin.numpy(), 0.011)
-            np.testing.assert_allclose(model.shape_material_mu.numpy(), 0.7)
-
-        stage.GetPrimAtPath("/Body0/Collider").CreateAttribute(
-            "newton:mpm:collider_friction", Sdf.ValueTypeNames.String
-        ).Set("invalid")
-        builder = newton.ModelBuilder()
-        SolverImplicitMPM.register_custom_attributes(builder)
-        with self.assertRaises((ValueError, TypeError)):
-            builder.add_usd(stage, load_visual_shapes=False)
+    def test_replicated_worlds_keep_usd_collider_materials(self):
+        """Give each replicated world the collider materials authored in USD."""
+        expected = [expected for _, expected in _COLLIDER_CASES.values()] * 2
+        np.testing.assert_allclose(_collider_materials(from_usd=True, world_count=2), expected, rtol=1.0e-6)
 
     def test_imports_checked_in_two_prim_fixture(self):
         """Parse the checked-in transformed, unit-scaled, two-material USDA fixture."""

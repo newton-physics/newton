@@ -1722,22 +1722,46 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         )
 
         # Per-shape collider material
-        for name, default in (
-            ("collider_margin", -1.0),
-            ("collider_friction", -1.0),
-            ("collider_adhesion", 0.0),
-            ("collider_projection_threshold", -1.0),
-        ):
-            builder.add_custom_attribute(
-                newton.ModelBuilder.CustomAttribute(
-                    name=name,
-                    frequency=newton.Model.AttributeFrequency.SHAPE,
-                    assignment=newton.Model.AttributeAssignment.MODEL,
-                    dtype=wp.float32,
-                    default=default,
-                    namespace="mpm",
-                )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="collider_margin",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=-1.0,
+                namespace="mpm",
             )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="collider_friction",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=-1.0,
+                namespace="mpm",
+            )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="collider_adhesion",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="mpm",
+            )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="collider_projection_threshold",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=-1.0,
+                namespace="mpm",
+            )
+        )
 
         # Per-particle state attributes (attached to State objects)
         identity = wp.mat33(np.eye(3))
