@@ -720,8 +720,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         class FromBaseU:
             """
             Reset option, to set a new velocity for the base body, and compose with body velocities accordingly.
-            If a base joint is set, the prescribed velocity is interpreted in the frame of the base joint;
-            else it is directly interpreted as the new velocity of the base body.
+            If a base joint is set, the prescribed velocity is interpreted as the joint velocity of the base
+            joint, i.e. the center-of-mass twist of the base body in the base joint frame, like
+            :attr:`newton.State.joint_qd`; else it is directly interpreted as the new velocity of the base body.
             """
 
             base_u: wp.array[wp.spatial_vectorf]
