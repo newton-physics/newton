@@ -355,6 +355,50 @@ def _undo_mesh_ref_pose(
     return (np.asarray(vertices, dtype=np.float64) / scaling) @ rotation.T + refpos
 
 
+def _mjcf_primitive_shell_inertia(geom_type: str, size: Sequence[float]) -> tuple[float, np.ndarray]:
+    """Return a primitive's surface area [m^2] and its shell's principal inertia per unit mass [m^2], as MuJoCo computes them."""
+    if geom_type == "sphere":
+        r = size[0]
+        return 4.0 * np.pi * r**2, np.full(3, 2.0 * r**2 / 3.0)
+    if geom_type in ("capsule", "cylinder"):
+        r, h = size[0], size[1]
+        # Caps: a sphere split into two hemispheres, or two disks; side: an open tube.
+        cap_area = (4.0 if geom_type == "capsule" else 2.0) * np.pi * r**2
+        area = cap_area + 4.0 * np.pi * r * h
+        m_cap, m_side = cap_area / area, 1.0 - cap_area / area
+        axial = m_side * r**2
+        transverse = m_side * (6.0 * r**2 + 4.0 * h**2) / 12.0
+        if geom_type == "capsule":
+            axial += 2.0 * m_cap * r**2 / 3.0
+            transverse += m_cap * (2.0 * r**2 / 3.0 + (h + r / 2.0) ** 2 - r**2 / 4.0)
+        else:
+            axial += m_cap * r**2 / 2.0
+            transverse += m_cap * (r**2 / 4.0 + h**2)
+        return area, np.array([transverse, transverse, axial])
+    if geom_type == "box":
+        l = 2.0 * np.asarray(size[:3], dtype=np.float64)
+        face_area = np.array([l[1] * l[2], l[0] * l[2], l[0] * l[1]])  # face pair normal to each axis
+        area = 2.0 * face_area.sum()
+        inertia = np.zeros(3)
+        for k in range(3):
+            m = 2.0 * face_area[k] / area
+            for a in range(3):
+                # Plate about its own centroid plus the offset of the face pair along k.
+                inertia[a] += m * ((l @ l - l[k] ** 2) / 12.0 if a == k else l[3 - a - k] ** 2 / 12.0 + l[k] ** 2 / 4.0)
+        return area, inertia
+    # Ellipsoid: MuJoCo's Thomsen area, and the inertia of a thin layer between two solid ellipsoids.
+    r = np.asarray(size[:3], dtype=np.float64)
+    p = 1.6075
+    area = 4.0 * np.pi * (((r[0] * r[1]) ** p + (r[1] * r[2]) ** p + (r[2] * r[0]) ** p) / 3.0) ** (1.0 / p)
+
+    def solid(radii):
+        sq = radii**2
+        return np.prod(radii) * (sq.sum() - sq)
+
+    outer = r + 1.0e-6
+    return area, (solid(outer) - solid(r)) / (5.0 * (np.prod(outer) - np.prod(r)))
+
+
 def _default_path_resolver(base_dir: str | None, file_path: str) -> str:
     """Default path resolver - joins base_dir with file_path.
 
@@ -1762,12 +1806,23 @@ def parse_mjcf(
                 geom_density = 0.0
                 geom_mass_explicit = None
 
+            primitive_shell_inertia = geom_attrib.get("shellinertia", "false").lower() == "true" and geom_type in {
+                "sphere",
+                "capsule",
+                "cylinder",
+                "ellipsoid",
+                "box",
+            }
+            if primitive_shell_inertia and not (np.isfinite(geom_density) and geom_density >= 0.0):
+                # The shape gets no density below, so validate it here like ShapeConfig would.
+                raise ValueError(f"density must be finite and >= 0 (got {geom_density}).")
+
             shape_cfg = builder.default_shape_cfg.copy()
             # Keep floor colliders in MuJoCo's default visible groups.
             shape_cfg.is_visible = visible or (not just_visual and geom_type == "plane" and 0 <= geom_group <= 2)
             shape_cfg.has_shape_collision = not just_visual
             shape_cfg.has_particle_collision = not just_visual
-            shape_cfg.density = geom_density
+            shape_cfg.density = 0.0 if primitive_shell_inertia else geom_density
 
             # Respect MJCF contype/conaffinity=0: disable automatic broadphase contacts
             # while keeping the shape as a collider for explicit <pair> contacts.
@@ -2204,6 +2259,24 @@ def parse_mjcf(
             if shape_builder is builder and raw_geom_name and len(shapes) > geom_shape_start:
                 # Preserve the first shape for multi-part meshes and visual/collider copies.
                 raw_geom_name_to_idx.setdefault(raw_geom_name, shapes[geom_shape_start])
+
+            if primitive_shell_inertia and link >= 0 and not shape_builder.body_lock_inertia[link]:
+                if geom_type in {"capsule", "cylinder"}:
+                    shell_size = (geom_radius, geom_height)
+                elif geom_type == "sphere":
+                    shell_size = geom_size[:1]
+                else:
+                    shell_size = geom_size
+                # MuJoCo rejects non-positive sizes; leave them to the solid path rather than divide by zero area.
+                if min(shell_size) > 0.0:
+                    unit_area, unit_inertia = _mjcf_primitive_shell_inertia(geom_type, shell_size)
+                    shell_mass = float(
+                        geom_mass_explicit if geom_mass_explicit is not None else geom_density * unit_area
+                    )
+                    if shell_mass > 0.0:
+                        inertia = wp.mat33(np.diag(unit_inertia * shell_mass))
+                        shape_builder._update_body_mass(link, shell_mass, inertia, tf.p, tf.q)
+                    explicit_mass_handled = geom_mass_explicit is not None
 
             # Handle explicit mass: compute inertia using existing functions, add to body.
             # Visual geoms can still contribute authored mass when parse_visuals=True.
