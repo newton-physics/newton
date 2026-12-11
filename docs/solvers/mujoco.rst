@@ -516,6 +516,15 @@ internal constants; use the documented integer mode to select the
   compile-time contact dynamics and the legacy unit-mass numerical
   ``convert_solref(ke, kd, 1, 1)`` round-trip in ``geom_solref``.
 
+For USD input, call ``SolverMuJoCo.register_custom_attributes(builder)`` before
+``builder.add_usd()``. A collider can select any of these three modes with the
+custom integer attribute ``newton:mujoco:solref_mode``. An explicit selector
+takes precedence over mode inference from ``mjc:solref``. The
+:ref:`schema_resolvers` still determine the stiffness and damping imported for
+the shape. Selecting raw mode (``1``) requires a per-collider ``mjc:solref``
+value. With the selector omitted, an authored ``mjc:solref`` selects raw mode
+and other colliders use mode ``2``.
+
 .. _mujoco-hydroelastic-patch-response:
 
 Hydroelastic patch response
@@ -544,8 +553,11 @@ Set the mode when adding each hydroelastic shape, before constructing the solver
         custom_attributes={"mujoco:solref_mode": 0},
     )
 
-USD assets cannot select this mode directly. For imported shapes, set
-``mujoco:solref_mode`` in the builder after import and before finalization.
+The equivalent USD property belongs on each hydroelastic collider.
+
+.. code-block:: usda
+
+    custom int newton:mujoco:solref_mode = 0
 
 Use MuJoCo-Warp with Newton contacts (``use_mujoco_contacts=False``),
 ``cone="elliptic"``, and Euler, implicit, implicitfast, or discrete integration::
@@ -650,8 +662,8 @@ If you change the timestep, call :meth:`~newton.CollisionPipeline.collide` again
 to refresh the contact parameters.
 
 These ``SOLREF_MODE_*`` names describe internal mode values; they are not
-public Newton symbols. MJCF/USD import selects the appropriate authored/default
-mode automatically. Do not import the constants from ``newton._src`` to change
+public Newton symbols. By default, MJCF and USD import infer the mode from the
+asset. Do not import the constants from ``newton._src`` to change
 the mode from user code. For the hydroelastic opt-in, follow
 :ref:`mujoco-hydroelastic-patch-response`.
 
@@ -807,7 +819,7 @@ actuators (including those created by the helper) must have identical parameters
 compiled template model across worlds.
 
 This native, stateful MuJoCo actuator is distinct from
-:class:`~newton.actuators.ClampingDCMotor`, which is a stateless Newton
+:class:`~newton.actuators.ClampingEffortSpeed`, which is a stateless Newton
 clamping stage and does not model winding current, thermal effects, cogging, or
 LuGre friction.
 
@@ -1779,7 +1791,9 @@ by joint type:
 
 - **Kinematic roots with non-fixed joints** become ordinary MuJoCo
   joints with the same Newton joint type and DOFs, held by a weld
-  constraint; see `Kinematic welds`_.
+  constraint; see `Kinematic welds`_. With ``kinematic_root_mode="mocap"``,
+  those that only contacts couple to dynamic bodies become mocap bodies
+  instead; see `Kinematic root mode`_.
 - **Roots attached to world with a fixed joint** become MuJoCo mocap
   bodies (whether kinematic or not). MuJoCo has no joint coordinates
   for a fixed root, so Newton drives the pose through
@@ -1791,9 +1805,10 @@ by joint type:
   to it by fixed joints together lack mass or inertia. Newton poses the
   mocap body from :attr:`~newton.State.joint_q`, but MuJoCo treats its
   velocity as zero, so contacts and dynamic descendants respond to its pose
-  but not to its prescribed velocity. Give the root mass and inertia when
-  that coupling matters, for example for a conveyor that carries objects
-  through friction.
+  but not to its prescribed velocity. When that coupling matters, for
+  example for a conveyor that carries objects through friction, give the
+  root mass and inertia, or use ``kinematic_root_mode="mocap"``; see
+  `Kinematic root mode`_.
 - **World-attached shapes that are not part of an articulation**
   remain ordinary static MuJoCo geometry rather than mocap bodies.
 
@@ -1802,6 +1817,51 @@ for a fixed-root articulation after constructing the solver, call
 :meth:`~newton.solvers.SolverBase.notify_model_changed` with the
 :attr:`~newton.ModelFlags.JOINT_PROPERTIES` flag to
 synchronize the updated fixed-root poses into MuJoCo.
+
+.. _mujoco-kinematic-root-mode:
+
+Kinematic root mode
+~~~~~~~~~~~~~~~~~~~
+
+The ``kinematic_root_mode`` argument of :class:`~newton.solvers.SolverMuJoCo`
+selects how kinematic roots with non-fixed joints are exported:
+
+- ``"weld"`` (default) keeps the root's joint and holds it with a weld; see
+  `Kinematic welds`_. Each such root adds its degrees of freedom and the six
+  constraint rows of its weld to MuJoCo. It can become dynamic at runtime, and
+  contacts, jointed dynamic descendants, and constraints all see its velocity.
+- ``"mocap"`` exports the root as a mocap body that Newton poses from
+  :attr:`~newton.State.joint_q` every step, like a fixed root. It adds no
+  degrees of freedom or constraint rows and cannot become dynamic at runtime.
+  This suits bodies that are re-posed and otherwise rest, such as fixtures
+  placed anew at each reset, and surfaces that move along themselves, such as
+  conveyors and turntables.
+
+MuJoCo holds no velocity for a mocap body. In ``"mocap"`` mode the solver
+passes the velocity in :attr:`~newton.State.joint_qd` of every kinematic mocap
+root, including roots without mass, to contacts as MuJoCo's surface velocity:
+on each Newton contact, or, when MuJoCo computes the contacts
+(``use_mujoco_contacts=True``), on the geoms of the root and of bodies fixed
+to it. Friction therefore carries objects on a moving root, and torsional
+friction turns them with it. The surface velocity has no component along the
+contact normal: a root that moves into a body pushes it only by penetrating
+it, and a body resting on a root that rises or falls lags behind it or loses
+contact. Rolling friction does not see the root's rotation either. Use
+``"weld"`` for roots that push or lift, such as moving platforms.
+
+``"mocap"`` applies to a root that is kinematic in every world when the
+solver is created and that only contacts couple to dynamic bodies. A root
+with mass keeps the weld if it has movable joints below it, if a loop joint,
+an equality constraint, a mimic relationship, a tendon or a site actuator with
+a reference site involves it or a body fixed to it, if its joint has an
+imported ``springdamper``, or if it is dynamic in some world: joints,
+constraints, tendons and transmissions need the root's joint or its velocity
+inside MuJoCo, and all worlds share one MuJoCo model structure. A root without
+mass cannot be welded and is a mocap body in either mode; in ``"weld"`` mode
+contacts see its pose only.
+
+A root exported as a mocap body has no MuJoCo joint, so a joint target or a
+joint actuator on it is not created. Actuators on its body or its sites remain.
 
 Kinematic welds
 ~~~~~~~~~~~~~~~
@@ -1854,7 +1914,9 @@ roots between kinematic and dynamic per world, followed by
 ``notify_model_changed(ModelFlags.BODY_PROPERTIES)``. Inactive welds add no
 constraint rows; roots made kinematic later share ``njmax`` with contacts.
 Body-flag checks run on the host and are skipped for notifications replayed
-from a CUDA graph.
+from a CUDA graph. Roots exported as mocap bodies (massless kinematic roots,
+and kinematic roots under ``kinematic_root_mode="mocap"``) have no weld and
+stay kinematic.
 
 With ``kinematic_switchable_roots=False``, only roots that are kinematic in
 some world at solver creation get a weld, so the compiled MuJoCo model has no

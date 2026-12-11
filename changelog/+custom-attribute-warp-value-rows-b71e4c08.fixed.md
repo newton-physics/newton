@@ -1,0 +1,1 @@
+Fix `CustomAttribute.build_array()` and `ModelBuilder.finalize()` for vector, matrix, quaternion, and transform custom attributes whose rows mix Warp value objects with other row types: matrices next to nested lists no longer fail, and with Warp 1.19, half-precision Warp objects and objects of another Warp type no longer turn into the bit patterns of their components.

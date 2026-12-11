@@ -9,8 +9,6 @@ ContactsKaminoData into per-body and per-geom summaries suitable for RL observat
 The aggregation is performed on GPU using efficient atomic operations.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 import warp as wp

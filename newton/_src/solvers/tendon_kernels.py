@@ -11,6 +11,7 @@ from ..core.reset import reset_world_selected
 from ..math import quat_velocity
 from ..sim.enums import BodyFlags
 from ..sim.tendon import TendonGuideFlags, TendonGuideType
+from .tendon_material import TendonMaterialStatus
 
 
 @wp.kernel
@@ -1721,6 +1722,7 @@ def solve_tendon_material(
     tendon_settle_atol: float,
     report_material_exhaustion: int,
     guide_material_transfer: wp.array[float],
+    failure: wp.array[wp.vec2i],
 ):
     """Update free-span rest-length transfer for one tendon.
 
@@ -1821,6 +1823,8 @@ def solve_tendon_material(
         guide_material_transfer,
     )
     if report_material_exhaustion != 0 and material_added > 0.0:
+        if failure[tendon_id][0] == 0:
+            failure[tendon_id] = wp.vec2i(int(TendonMaterialStatus.BOUND_INCOMPATIBLE), -1)
         wp.printf(
             "ERROR: Tendon %d material rest-length floor added %g m of cable. "
             "The accepted material solve cannot conserve cable length; rest lengths and tensions are invalid. "
