@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import weakref
 
 import numpy as np
 import warp as wp
@@ -10,6 +11,7 @@ import newton
 from newton import GeoType, Heightfield
 from newton._src.geometry.raycast import (
     map_ray_to_local,
+    ray_intersect_box,
     ray_intersect_mesh,
     ray_intersect_shape,
     raycast_kernel,
@@ -30,7 +32,7 @@ def kernel_test_geom(
     geomtype: int,
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
 ):
     """Dispatch to the ray-shape or ray-mesh routine and write hit distance + normal."""
     tid = wp.tid()
@@ -55,7 +57,7 @@ def kernel_test_mesh(
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
     size: wp.vec3,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
 ):
     tid = wp.tid()
     ray_origin_local, ray_direction_local = map_ray_to_local(geom_to_world, ray_origin, ray_direction, size)
@@ -85,6 +87,40 @@ def test_ray_intersect_sphere(test: TestRaycast, device: str):
                 device=device,
             )
             test.assertAlmostEqual(out_t.numpy()[0], expected, delta=1e-5)
+
+
+@wp.kernel
+def kernel_test_box_normal(
+    out_t: wp.array[float],
+    out_n: wp.array[wp.vec3],
+    origin: wp.vec3,
+    direction: wp.vec3,
+    size: wp.vec3,
+):
+    tid = wp.tid()
+    t, n = ray_intersect_box(origin, direction, size)
+    out_t[tid] = t
+    out_n[tid] = n
+
+
+def test_ray_intersect_box_edge_normal(test: TestRaycast, device: str):
+    """Verify ray-box edge hits return the normal of one adjacent entry face."""
+    out_t = wp.zeros(1, dtype=float, device=device)
+    out_n = wp.zeros(1, dtype=wp.vec3, device=device)
+    size = wp.vec3(0.30, 0.24, 0.04)
+    # Ray that hits the edge shared by the -y and +z faces; previously returned a zero normal.
+    origin = wp.vec3(5.050293260982222, -1.8969020617206513, 7.960762088902726)
+    direction = wp.vec3(-0.530973067765775, 0.17350523356487588, -0.8294356727516604)
+    wp.launch(kernel_test_box_normal, dim=1, inputs=[out_t, out_n, origin, direction, size], device=device)
+    t = out_t.numpy()[0]
+    n = out_n.numpy()[0]
+    test.assertGreaterEqual(t, 0.0)
+    # The ray travels in +y and -z, so it enters through the -y or +z face.
+    expected_normals = (np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0]))
+    test.assertTrue(
+        any(np.allclose(n, expected, atol=1e-5) for expected in expected_normals),
+        f"Expected a -y or +z face normal at the box edge, got {n}",
+    )
 
 
 def test_ray_intersect_box(test: TestRaycast, device: str):
@@ -759,9 +795,12 @@ def test_intersect_ray(test: TestRaycast, device: str, backend: str = "warp"):
         masks = shapes.instances.numpy()["visibility_mask"]
         np.testing.assert_array_equal(masks[np.argsort(shapes.instance_shapes.numpy())], [255, 0])
         test.assertEqual(shapes.out_of_cell.numpy()[0], 1)
+        old_shapes = weakref.ref(shapes)
+        del shapes
 
         # A larger extent leaves room for the move.
         model.bvh_build_shapes(state, backend="optix", optix_extent=200.0)
+        test.assertIsNone(old_shapes(), "A cached raycast kernel retained the previous OptiX shapes")
         far = wp.array([[100.0, 0.0, 2.0]], dtype=wp.vec3, device=device)
         newton.intersect_ray(
             model,
@@ -1004,6 +1043,9 @@ devices = get_test_devices()
 add_function_test(TestRaycast, "test_ray_intersect_plane", test_ray_intersect_plane, devices=devices)
 add_function_test(TestRaycast, "test_ray_intersect_sphere", test_ray_intersect_sphere, devices=devices)
 add_function_test(TestRaycast, "test_ray_intersect_box", test_ray_intersect_box, devices=devices)
+add_function_test(
+    TestRaycast, "test_ray_intersect_box_edge_normal", test_ray_intersect_box_edge_normal, devices=devices
+)
 add_function_test(TestRaycast, "test_ray_intersect_capsule", test_ray_intersect_capsule, devices=devices)
 add_function_test(TestRaycast, "test_ray_intersect_cylinder", test_ray_intersect_cylinder, devices=devices)
 add_function_test(

@@ -79,10 +79,8 @@ class TestSolverKaminoLOXContacts(NewtonTestCase):
         model.rigid_contact_max = 16 * worlds
         return model
 
-    def _solver(self, model, *, method="jacobi", internal=False, compute_solution_metrics=False, **options):
-        config = SolverKamino.Config(
-            dynamics_solver="lox", use_collision_detector=internal, compute_solution_metrics=compute_solution_metrics
-        )
+    def _solver(self, model, *, method="jacobi", compute_solution_metrics=False, **options):
+        config = SolverKamino.Config(dynamics_solver="lox", compute_solution_metrics=compute_solution_metrics)
         config.lox.max_iterations = 50
         config.lox.projection_sweeps_per_iteration = 5
         for name, value in _PROJECTION_SCHEDULES[method].items():
@@ -311,7 +309,7 @@ class TestSolverKaminoLOXContacts(NewtonTestCase):
                     rolling=0.002,
                     friction_mode=SLIDING_TORSIONAL_ROLLING,
                 )
-                config = SolverKamino.Config(dynamics_solver="lox", use_collision_detector=False)
+                config = SolverKamino.Config(dynamics_solver="lox")
                 config.lox.inertial_warmstart_fraction = 1.0
                 solver = SolverKamino(model, config=config)
                 pipeline = newton.CollisionPipeline(model)

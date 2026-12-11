@@ -46,7 +46,7 @@ _CONTROL_STEPS = {"cartpole": (60, 2), "humanoid": (60, 4), "g1": (50, 8), "alle
 class _KpiBenchmark(_SimulationMetricTracksMuJoCo):
     """Utility base class for KPI benchmarks."""
 
-    version = "3"  # Each sample starts with one untimed frame.
+    version = "4"  # Random initial poses stay within limits and match their targets.
     param_names = ["world_count"]
     num_frames = None
     params = None
@@ -142,6 +142,7 @@ class _KpiBenchmark(_SimulationMetricTracksMuJoCo):
 class _RealtimePhysicsBenchmark:
     """Report single-world physics throughput, stability, and real-time factor."""
 
+    version = "1"  # Random initial poses stay within limits and match their targets.
     robot = None
     physics_hz = 200
     num_steps = 300
@@ -228,6 +229,7 @@ class _RealtimePhysicsBenchmark:
 class _NewtonOverheadBenchmark:
     """Utility base class for measuring Newton overhead."""
 
+    version = "1"  # Random initial poses stay within limits and match their targets.
     param_names = ["world_count"]
     num_frames = None
     params = None
@@ -365,7 +367,7 @@ class FastKitchenG1(_KpiBenchmark):
     num_frames = 50
     robot = "g1"
     timeout = 900
-    version = "4"  # Each sample starts with one untimed frame.
+    version = "5"  # Random initial poses stay within limits and match their targets.
     samples = 2
     random_init = True
     environment = "kitchen"

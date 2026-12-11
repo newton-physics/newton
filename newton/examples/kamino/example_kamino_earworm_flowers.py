@@ -793,7 +793,6 @@ class Example:
             self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
         )
         config.use_fk_solver = False
-        config.use_collision_detector = False
         config.constraints.alpha = 0.1
         config.constraints.beta = 0.011
         config.constraints.gamma = 0.015

@@ -244,33 +244,6 @@ def distance_point_to_plane(point, plane_pos, plane_normal):
     return np.dot(point - plane_pos, plane_normal)
 
 
-def distance_point_to_ellipsoid(point, ellipsoid_pos, ellipsoid_rot, semi_axes):
-    """Calculate approximate distance from a point to an ellipsoid surface.
-
-    Args:
-        point: Point to check (world space)
-        ellipsoid_pos: Ellipsoid center position
-        ellipsoid_rot: Ellipsoid rotation matrix (3x3)
-        semi_axes: Semi-axes (a, b, c) along local x, y, z
-
-    Returns:
-        Approximate distance to ellipsoid surface
-    """
-    # Transform point to ellipsoid local coordinates
-    local_point = np.dot(ellipsoid_rot.T, point - ellipsoid_pos)
-
-    # Scale to unit sphere
-    a, b, c = semi_axes
-    scaled_point = local_point / np.array([a, b, c])
-
-    # Distance from unit sphere surface
-    dist_to_unit_sphere = np.linalg.norm(scaled_point) - 1.0
-
-    # Approximate distance (this is not exact but good enough for tests)
-    avg_scale = (a + b + c) / 3.0
-    return dist_to_unit_sphere * avg_scale
-
-
 def check_surface_reconstruction(contact_pos, normal, penetration_depth, dist_func_a, dist_func_b, tolerance=0.08):
     """Verify that contact position is at midpoint between surfaces.
 
@@ -321,7 +294,7 @@ class _NarrowPhaseSetupMixin:
             - type: GeoType value
             - transform: (position, quaternion) tuple
             - data: scale/size as vec3, thickness as float
-            - source: mesh pointer (default 0)
+            - source: Warp mesh ID (default 0)
             - cutoff: contact margin (default 0.0)
 
         Returns:
@@ -384,7 +357,7 @@ class _NarrowPhaseSetupMixin:
             wp.array(geom_types, dtype=wp.int32),
             wp.array(geom_data, dtype=wp.vec4),
             wp.array(geom_transforms, dtype=wp.transform),
-            wp.array(geom_source, dtype=wp.uint64),
+            wp.array(geom_source, dtype=wp.handle),
             wp.array(shape_gap, dtype=wp.float32),
             wp.array(geom_collision_radius, dtype=wp.float32),
             wp.full(len(geom_list), -1, dtype=wp.int32),  # shape_sdf_index
@@ -591,7 +564,7 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             shape_types=wp.full(shape_count, int(GeoType.SPHERE), dtype=wp.int32),
             shape_data=wp.array(geom_data, dtype=wp.vec4),
             shape_transform=wp.array(transforms, dtype=wp.transform),
-            shape_source=wp.zeros(shape_count, dtype=wp.uint64),
+            shape_source=wp.zeros(shape_count, dtype=wp.handle),
             shape_sdf_index=wp.full(shape_count, -1, dtype=wp.int32),
             shape_gap=wp.zeros(shape_count, dtype=wp.float32),
             shape_collision_radius=wp.ones(shape_count, dtype=wp.float32),
@@ -1705,7 +1678,7 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             ],
             dtype=wp.vec4,
         )
-        geom_source = wp.zeros(3, dtype=wp.uint64)
+        geom_source = wp.zeros(3, dtype=wp.handle)
         shape_sdf_index = wp.full(3, -1, dtype=wp.int32)
         geom_collision_radius = wp.array([1e6, 0.2, 0.2], dtype=wp.float32)
         shape_flags = wp.full(3, ShapeFlags.COLLIDE_SHAPES, dtype=wp.int32)  # Collision enabled, no hydroelastic
@@ -2342,7 +2315,7 @@ class TestBufferOverflowWarnings(unittest.TestCase):
             wp.array(geom_types, dtype=wp.int32),
             wp.array(geom_data, dtype=wp.vec4),
             wp.array(geom_transforms, dtype=wp.transform),
-            wp.array(geom_source, dtype=wp.uint64),
+            wp.array(geom_source, dtype=wp.handle),
             wp.array(shape_gap, dtype=wp.float32),
             wp.array(geom_collision_radius, dtype=wp.float32),
             wp.full(n, ShapeFlags.COLLIDE_SHAPES, dtype=wp.int32),
