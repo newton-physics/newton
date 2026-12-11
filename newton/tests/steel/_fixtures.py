@@ -137,15 +137,15 @@ def _build_four_bar():
     return b
 
 
-def _loop_anchor_gap(model, state) -> float:
-    """World-space distance between the loop joint's parent and child anchors [m]."""
+def _loop_anchor_gap(model, state, joint_type=newton.JointType.BALL) -> float:
+    """World-space distance between the parent and child anchors of the last loop joint of ``joint_type`` [m]."""
     bq = state.body_q.numpy().reshape(-1, 7).astype(np.float64)
     jt = model.joint_type.numpy()
     jp = model.joint_parent.numpy()
     jc = model.joint_child.numpy()
     Xp = model.joint_X_p.numpy()
     Xc = model.joint_X_c.numpy()
-    j = int(np.nonzero(jt == int(newton.JointType.BALL))[0][-1])
+    j = int(np.nonzero(jt == int(joint_type))[0][-1])
 
     def anchor(body, X):
         t = wp.transform(wp.vec3(*bq[body, :3]), wp.quat(*bq[body, 3:]))
@@ -611,8 +611,11 @@ def _patch_fixture(
     return model, state, contacts, patches
 
 
-def _tree(device, links, *, branched=False, worlds=2, loop=False):
-    """Driven revolute chains (or a two-branch tree) hanging above the ground."""
+def _tree(device, links, *, branched=False, worlds=2, loop=False, loop_hinge=False, loop_anchor=(0.0, 0.0, -0.1)):
+    """Driven revolute chains (or a two-branch tree) hanging above the ground.
+
+    ``loop`` closes the first and last links with a BALL, or with a REVOLUTE about z when ``loop_hinge`` is set.
+    """
     template = newton.ModelBuilder()
     joints = []
     bodies = []
@@ -638,9 +641,11 @@ def _tree(device, links, *, branched=False, worlds=2, loop=False):
         bodies.append(link)
     template.add_articulation(joints)
     if loop:
-        template.add_joint_ball(
-            bodies[0], bodies[-1], child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity())
-        )
+        child_xform = wp.transform(wp.vec3(*loop_anchor), wp.quat_identity())
+        if loop_hinge:
+            template.add_joint_revolute(bodies[0], bodies[-1], axis=wp.vec3(0.0, 0.0, 1.0), child_xform=child_xform)
+        else:
+            template.add_joint_ball(bodies[0], bodies[-1], child_xform=child_xform)
     builder = newton.ModelBuilder()
     builder.replicate(template, worlds)
     return builder.finalize(device=device)

@@ -153,6 +153,22 @@ def test_open_closure_at_a_singular_pose_closes(test, device):
             test.assertLess(_loop_anchor_gap(model, state_0), 1.0e-3)
 
 
+def test_far_open_hinge_closure_closes(test, device):
+    """Close a REVOLUTE loop authored 1.9 m open, whose point and hinge rows saturate by different amounts."""
+    model = _tree(device, 7, loop=True, loop_hinge=True, loop_anchor=(0.1656, 0.0, -0.0928))
+    for preelimination in (False, True):
+        with test.subTest(enable_bilateral_preelimination=preelimination):
+            solver = SolverSteel(model, enable_bilateral_preelimination=preelimination, baumgarte=0.2)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            for _ in range(240):
+                solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+                state_0, state_1 = state_1, state_0
+            test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertLess(_loop_anchor_gap(model, state_0, newton.JointType.REVOLUTE), 1.0e-3)
+
+
 def _two_link_pendulum_with_world_closure(device, closure, parent_xform, child_xform):
     """Two revolute links hanging from the world, with a BALL or REVOLUTE closure from the world to the second."""
     b = newton.ModelBuilder()
@@ -1250,6 +1266,7 @@ for _name in (
 
 for _name in (
     "test_open_closure_at_a_singular_pose_closes",
+    "test_far_open_hinge_closure_closes",
     "test_nan_world_anchor_reaches_the_state",
     "test_nan_closure_jacobian_leaves_the_row_inert",
 ):
