@@ -1,0 +1,1 @@
+Fix the MJCF importer dropping `<joint>`, `<freejoint>` and `<inertial>` elements written inside a `<frame>` of a body. They are now applied to the enclosing body with the frame transform composed into the joint position and axis and the inertial pose.

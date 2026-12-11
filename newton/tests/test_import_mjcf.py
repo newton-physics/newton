@@ -2288,6 +2288,63 @@ class TestImportMjcfBasic(unittest.TestCase):
                 self.assertEqual(exported.actuator_trnid[i, 0], newton_dof[actuator_target[name]])
 
 
+class TestMjcfFrameJointInertial(unittest.TestCase):
+    """``<joint>``, ``<freejoint>`` and ``<inertial>`` inside a ``<frame>`` belong to the enclosing body."""
+
+    BODY = '<mujoco><worldbody><body name="b" pos="0 0 1">{inner}<geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.05"/></body></worldbody></mujoco>'
+
+    def _build(self, inner):
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(self.BODY.format(inner=inner))
+        return builder
+
+    def test_hinge_in_frame_is_transformed(self):
+        builder = self._build('<frame euler="90 0 0" pos="0.2 0 0"><joint name="h" type="hinge" axis="0 1 0"/></frame>')
+        self.assertEqual(builder.joint_dof_count, 1)
+        np.testing.assert_allclose(np.array(builder.joint_axis[0]), [0.0, 0.0, 1.0], atol=1e-6)
+        np.testing.assert_allclose(np.array(builder.joint_X_c[0].p), [0.2, 0.0, 0.0], atol=1e-6)
+
+    def test_nested_frames_compose(self):
+        builder = self._build(
+            '<frame pos="0.1 0 0" euler="0 0 90"><frame pos="0.2 0 0">'
+            '<joint type="hinge" axis="1 0 0" pos="0 0.05 0"/></frame></frame>'
+        )
+        self.assertEqual(builder.joint_dof_count, 1)
+        # Outer frame rotates +90 deg about z: x axis -> y axis.
+        np.testing.assert_allclose(np.array(builder.joint_axis[0]), [0.0, 1.0, 0.0], atol=1e-6)
+        # anchor = (0.1,0,0) + Rz(90) * ((0.2,0,0) + (0,0.05,0)) = (0.05, 0.2, 0)
+        np.testing.assert_allclose(np.array(builder.joint_X_c[0].p), [0.05, 0.2, 0.0], atol=1e-6)
+
+    def test_joint_order_follows_document_order(self):
+        builder = self._build(
+            '<frame><joint name="x" axis="1 0 0"/></frame><joint name="y" axis="0 1 0"/>'
+            '<frame><joint name="z" axis="0 0 1"/></frame>'
+        )
+        np.testing.assert_allclose(
+            np.array([list(a) for a in builder.joint_axis]), [[1, 0, 0], [0, 1, 0], [0, 0, 1]], atol=1e-6
+        )
+
+    def test_deeply_nested_frames(self):
+        depth = 1500
+        builder = self._build("<frame>" * depth + '<joint type="hinge" axis="0 1 0"/>' + "</frame>" * depth)
+        self.assertEqual(builder.joint_dof_count, 1)
+
+    def test_freejoint_in_frame(self):
+        builder = self._build("<frame><freejoint/></frame>")
+        self.assertEqual(builder.joint_dof_count, 6)
+
+    def test_inertial_in_frame(self):
+        builder = self._build(
+            '<joint type="hinge" axis="0 1 0"/>'
+            '<frame pos="0.5 0 0" euler="0 0 90"><inertial pos="0.1 0 0" mass="3" diaginertia="0.1 0.2 0.3"/></frame>'
+        )
+        self.assertAlmostEqual(builder.body_mass[0], 3.0, places=5)
+        # com = (0.5,0,0) + Rz(90) * (0.1,0,0) = (0.5, 0.1, 0)
+        np.testing.assert_allclose(np.array(builder.body_com[0]), [0.5, 0.1, 0.0], atol=1e-6)
+        # Rz(90) swaps the x and y principal moments.
+        np.testing.assert_allclose(np.diag(np.array(builder.body_inertia[0]).reshape(3, 3)), [0.2, 0.1, 0.3], atol=1e-6)
+
+
 class TestMjcfSlideCoordinateScale(unittest.TestCase):
     """Tests for scale applied to MJCF slide coordinates."""
 

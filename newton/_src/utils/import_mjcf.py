@@ -2741,6 +2741,37 @@ def parse_mjcf(
                 (f, composed_world, composed_body_rel, _defaults, _childclass) for f in reversed(frame.findall("frame"))
             )
 
+    def gather_frame_children(body, tags: tuple[str, ...], defaults: dict, childclass: str | None):
+        """Collect ``tags`` elements written directly in ``body`` or inside nested ``<frame>`` elements.
+
+        MuJoCo folds a ``<frame>`` into its children at compile time, so a ``<joint>``, ``<freejoint>`` or
+        ``<inertial>`` inside a frame belongs to the enclosing body.
+
+        Returns:
+            A list of ``(element, frame_xform, element_defaults)`` tuples in document order. ``frame_xform`` is the
+            unscaled transform of the enclosing frames relative to the body (``None`` for direct children).
+        """
+        found = []
+
+        # Iterative depth-first walk in document order (no recursion, so deeply nested frames are fine).
+        stack = [(iter(body), None, defaults, childclass)]
+        while stack:
+            children, node_xform, node_defaults, node_class = stack[-1]
+            child = next(children, None)
+            if child is None:
+                stack.pop()
+                continue
+            if child.tag in tags:
+                found.append((child, node_xform, node_defaults))
+            elif child.tag == "frame":
+                frame_class = child.get("childclass") or node_class
+                frame_defaults = resolve_class_defaults(frame_class, node_defaults) if frame_class else node_defaults
+                local = wp.transform(parse_vec(child.attrib, "pos", (0.0, 0.0, 0.0)), parse_orientation(child.attrib))
+                stack.append(
+                    (iter(child), local if node_xform is None else node_xform * local, frame_defaults, frame_class)
+                )
+        return found
+
     def parse_body(
         body,
         parent,
@@ -2781,8 +2812,11 @@ def parse_mjcf(
         body_attrib = body.attrib
         body_name = body_attrib.get("name", f"body_{builder.body_count}")
         body_name = sanitize_name(body_name)
-        has_inertial_definition = body.find("inertial") is not None
-        has_joint_definition = body.find("joint") is not None or body.find("freejoint") is not None
+        body_frame_children = gather_frame_children(
+            body, ("joint", "freejoint", "inertial"), defaults, body.get("childclass") or childclass
+        )
+        has_inertial_definition = any(e.tag == "inertial" for e, _, _ in body_frame_children)
+        has_joint_definition = any(e.tag in ("joint", "freejoint") for e, _, _ in body_frame_children)
         if (
             inertia_from_geom == "false"
             and not ignore_inertial_definitions
@@ -2840,17 +2874,27 @@ def parse_mjcf(
         # Builder DOF array -> value for an MJCF free joint.
         free_dof_values: dict[str, float] = {}
 
-        freejoint = body.find("freejoint")
-        if freejoint is not None:
+        freejoint_entry = next(((e, x, d) for e, x, d in body_frame_children if e.tag == "freejoint"), None)
+        if freejoint_entry is not None:
+            freejoint = freejoint_entry[0]
             # <freejoint> is a <joint type="free"> that takes no default classes.
             authored_freejoint_name = freejoint.attrib.get("name")
             freejoint_name = authored_freejoint_name or f"{body_name}_freejoint"
             joint_attribs = [({**freejoint.attrib, "type": "free", "name": freejoint_name}, authored_freejoint_name)]
         else:
-            joint_attribs = [
-                (resolve_element_attrib(joint, "joint", defaults), joint.attrib.get("name"))
-                for joint in body.findall("joint")
-            ]
+            joint_attribs = []
+            for joint, frame_xform, joint_defaults in body_frame_children:
+                if joint.tag != "joint":
+                    continue
+                attrib = resolve_element_attrib(joint, "joint", joint_defaults)
+                if frame_xform is not None:
+                    # Express the joint in the body frame by applying the enclosing <frame> transforms.
+                    attrib = dict(attrib)
+                    pos = wp.transform_point(frame_xform, wp.vec3(*parse_vec(attrib, "pos", (0.0, 0.0, 0.0))))
+                    axis = wp.quat_rotate(frame_xform.q, wp.vec3(*parse_vec(attrib, "axis", (0.0, 0.0, 1.0))))
+                    attrib["pos"] = f"{pos[0]!r} {pos[1]!r} {pos[2]!r}"
+                    attrib["axis"] = f"{axis[0]!r} {axis[1]!r} {axis[2]!r}"
+                joint_attribs.append((attrib, joint.attrib.get("name")))
 
         # Multiple MJCF joints in a body are combined into one Newton joint whose DOFs
         # are ordered linear-first, independent of MJCF declaration order. Per-DOF
@@ -3326,9 +3370,11 @@ def parse_mjcf(
                 _parse_cameras_impl(defaults, body_name, link, cameras, label_prefix=body_label_path)
 
         if not infer_body_inertia_from_geoms and not ignore_inertial_definitions and has_inertial_definition:
-            inertial = body.find("inertial")
-            if "inertial" in defaults:
-                inertial_attrib = merge_attrib(defaults["inertial"], inertial.attrib)
+            inertial, inertial_frame_xform, inertial_defaults = next(
+                entry for entry in body_frame_children if entry[0].tag == "inertial"
+            )
+            if "inertial" in inertial_defaults:
+                inertial_attrib = merge_attrib(inertial_defaults["inertial"], inertial.attrib)
             else:
                 inertial_attrib = inertial.attrib
             # overwrite inertial parameters if defined
@@ -3336,6 +3382,8 @@ def parse_mjcf(
             inertial_rot = parse_orientation(inertial_attrib)
 
             inertial_frame = wp.transform(inertial_pos, inertial_rot)
+            if inertial_frame_xform is not None:
+                inertial_frame = wp.transform(inertial_frame_xform.p * scale, inertial_frame_xform.q) * inertial_frame
             com = inertial_frame.p
             if inertial_attrib.get("diaginertia") is not None:
                 diaginertia = parse_vec(inertial_attrib, "diaginertia", (0.0, 0.0, 0.0))
