@@ -4811,7 +4811,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if not np.all(root):
             raise NotImplementedError(
-                f"SolverSteel enforces DISTANCE joint limits only on articulation roots, not joint {joints[~root][0]}."
+                "SolverSteel enforces DISTANCE joint limits only on a joint from the world to an articulation, "
+                f"not joint {joints[~root][0]}."
             )
         response = self._model_plan.response_dof_count
         joints = joints[response[joint_articulation[joints]] > 0]
