@@ -431,6 +431,80 @@ def test_revolute_joint_frame_axis_does_not_change_motion(test, device):
             np.testing.assert_allclose(last_q, body_q[1][0], atol=1.0e-4, err_msg="Arm moved unlike the X-axis arm")
 
 
+def test_revolute_joint_holds_its_plane_under_load(test, device):
+    """Hold a driven two-link arm in its hinge plane against gravity along the hinge axes."""
+    half_length = 0.1
+    mass = 0.1
+    # box links with a 0.04 m square section turn most easily about their long axis
+    side = 0.04
+    inertia = mass * ((2.0 * half_length) ** 2 + side**2) / 12.0
+    axes = {
+        "X": (1.0, 0.0, 0.0),
+        "-X": (-1.0, 0.0, 0.0),
+        "Y": (0.0, 1.0, 0.0),
+        "Z": (0.0, 0.0, 1.0),
+        "oblique": (-1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0),
+    }
+    # the Z arm again with mass, inertia and gains scaled down alike, so it moves the same on tiny inertias
+    arms = [(name, axis, 1.0) for name, axis in axes.items()] + [("tiny Z", axes["Z"], 1.0e-20)]
+
+    # the default gravity along world Z pulls along every hinge
+    builder = newton.ModelBuilder()
+    # let validation keep the tiny arm's inertias
+    builder.inertia_absolute_tolerance = 1.0e-30
+    for _, axis, scale in arms:
+        # every arm lies along world X and hinges about world Z
+        frame = wp.quat_between_vectors(wp.vec3(*axis), wp.vec3(0.0, 0.0, 1.0))
+        parent = -1
+        parent_anchor = wp.vec3(0.0)
+        joints = []
+        for link in range(2):
+            body = builder.add_link(
+                xform=wp.transform(wp.vec3((2.0 * link + 1.0) * half_length, 0.0, 0.0)),
+                mass=scale * mass,
+                inertia=wp.mat33(scale * np.diag((mass * side**2 / 6.0, inertia, inertia))),
+            )
+            joints.append(
+                builder.add_joint_revolute(
+                    parent,
+                    body,
+                    parent_xform=wp.transform(parent_anchor, frame),
+                    child_xform=wp.transform(wp.vec3(-half_length, 0.0, 0.0), frame),
+                    axis=axis,
+                    target_ke=scale * 20.0,
+                    target_kd=scale * 0.05,
+                )
+            )
+            parent = body
+            parent_anchor = wp.vec3(half_length, 0.0, 0.0)
+        builder.add_articulation(joints)
+
+    model = builder.finalize(device=device)
+    state0 = model.state()
+    state1 = model.state()
+    control = model.control()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
+    control.joint_target_q.assign(np.tile(np.array((-0.8, 0.6), dtype=np.float32), len(arms)))
+
+    solver = newton.solvers.SolverXPBD(model)
+    sag = np.zeros((len(arms), 2))
+    for _ in range(100):
+        solver.step(state0, state1, control, None, 0.002)
+        state0, state1 = state1, state0
+        body_q = state0.body_q.numpy().reshape(len(arms), 2, 7)
+        qx, qy, qz, qw = (body_q[..., i] for i in range(3, 7))
+        # height of each link's far end, which starts in the hinge plane z = 0
+        sag = np.maximum(sag, np.abs(body_q[..., 2] + 2.0 * half_length * (qx * qz - qw * qy)))
+
+    joint_q = wp.zeros_like(model.joint_q)
+    joint_qd = wp.zeros_like(model.joint_qd)
+    newton.eval_ik(model, state0, joint_q, joint_qd)
+    for (name, _, _), link_sag, q in zip(arms, sag, joint_q.numpy().reshape(len(arms), 2), strict=True):
+        with test.subTest(axis=name):
+            test.assertLess(link_sag.max(), 0.01, msg="Arm sagged out of its hinge plane")
+            np.testing.assert_allclose(q, (-0.8, 0.6), atol=0.1, err_msg="Arm did not turn to its targets")
+
+
 def test_optional_control_and_contacts(test, device):
     """Test that XPBD accepts omitted control and contact data.
 
@@ -2960,6 +3034,14 @@ add_function_test(
     TestSolverXPBD,
     "test_revolute_joint_frame_axis_does_not_change_motion",
     test_revolute_joint_frame_axis_does_not_change_motion,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_revolute_joint_holds_its_plane_under_load",
+    test_revolute_joint_holds_its_plane_under_load,
     devices=devices,
     check_output=False,
 )
