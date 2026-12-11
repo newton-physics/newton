@@ -3104,7 +3104,7 @@ def test_sleeping_notify_float16_attributes(test, device):
         builder.add_ground_plane()
         builder.replicate(box, 2)
         model = builder.finalize(device=device)
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         solver = newton.solvers.SolverSteel(model, **PROFILE)
         states = [model.state(), model.state()]
         _advance(pipeline, solver, states, model.control(), 400)
