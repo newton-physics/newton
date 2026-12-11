@@ -581,7 +581,8 @@ component. A value of ``1.0`` removes the chroma completely. These controls are 
 colored shapes use a saturated rainbow palette without pink. Pass
 ``default_color_palette=`` or call
 :meth:`~newton.viewer.ViewerOptix.set_default_color_palette` before or after scene
-setup to replace it; explicit and authored colors remain unchanged. Un-authored
+setup to replace it. Authored colors and explicit shape colors remain unchanged, except
+an explicit color equal to the automatic color Newton assigns to that shape. Un-authored
 primitive materials use a moderately rough dielectric with a subtle clearcoat; tune
 it with ``default_roughness=``, ``default_ior=``, ``default_specular=``,
 ``default_clearcoat=``, and ``default_clearcoat_roughness=``.

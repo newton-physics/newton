@@ -269,9 +269,11 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             default_clearcoat_roughness: Secondary clearcoat lobe roughness in
                 the range (0, 1].
             default_color_palette: Display-sRGB colors used in place of
-                Newton's automatically assigned shape colors. Explicit shape
-                and authored mesh colors are preserved. ``None`` uses the
-                saturated OptiX palette.
+                Newton's automatically assigned shape colors. Authored mesh
+                colors and explicit shape colors are preserved, except an
+                explicit color equal to the automatic color Newton assigns to
+                that shape, which is indistinguishable from it. ``None`` uses
+                the saturated OptiX palette.
             time_of_day: Procedural-sky time in hours, in the range [0, 24].
             sky_azimuth: Horizontal sun-angle offset [degrees], in the range
                 [-180, 180].
@@ -1190,8 +1192,10 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     def set_default_color_palette(self, palette: Sequence[Sequence[float]]) -> None:
         """Set the OptiX palette for automatically colored shapes.
 
-        The palette may be changed before or after :meth:`set_model`. Explicit
-        shape colors and colors authored by mesh assets are not changed.
+        The palette may be changed before or after :meth:`set_model`. Colors
+        authored by mesh assets and explicit shape colors are not changed,
+        except an explicit color equal to the automatic color Newton assigns
+        to that shape, which is indistinguishable from it.
 
         Args:
             palette: Non-empty sequence of display-sRGB colors in [0, 1].
