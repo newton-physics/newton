@@ -405,8 +405,8 @@ repository examples spend tuning effort, not a shared solver API.
        many loop closures, whose spanning tree it traverses. When every
        articulation is a copy of one layout, forward kinematics reads that
        layout, and while the copies match their joint frames and body inertial
-       data, those too, once per warp (``shared_articulation_model``, on by
-       default; ``False`` turns it off); results are bitwise unchanged. The opt-in
+       data, those too, from the first articulation (``shared_articulation_model``,
+       on by default; ``False`` turns it off); results are bitwise unchanged. The opt-in
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,

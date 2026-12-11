@@ -2493,16 +2493,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 parents and children, and coordinate and DOF offsets, relative to the articulation's
                 first joint, body, coordinate and DOF; the root joint's parent must be the world and
                 every other parent the world or a body moved by one of the articulation's own joints.
-                With it, forward kinematics reads the layout once for all articulations, in the serial
-                traversal and in ``parallel_tree`` when every articulation is in one tree group. While
-                every articulation's joint frames, body COM, mass and inertia equal the first one's bit
-                for bit, those are read from the first articulation too, so the threads of a warp read
-                one address and only the state is per world. The root joint's parent frame, which
+                With it, forward kinematics reads the first articulation's layout for all articulations,
+                in the serial traversal and in ``parallel_tree`` when every articulation is in one tree
+                group. While every articulation's joint frames, body COM, mass and inertia equal the
+                first one's bit for bit, the kernels that read those take them from the first
+                articulation too, so only the state is per world. The root joint's parent frame, which
                 places each copy, and the joint axes stay per articulation. Joint, body and
-                body-inertial notifications re-compare the copies on the device, also inside CUDA graph
-                capture, so per-world edits such as mass randomization switch every articulation back
-                to its own data. Results match the per-articulation kernels bit for bit, so the option
-                only changes speed.
+                body-inertial notifications re-compare the copies on the device, so per-world edits such
+                as mass randomization switch every articulation back to its own data; a notification can
+                run inside CUDA graph capture when :meth:`is_notify_model_changed_graphable` accepts its
+                flags. Results match the per-articulation kernels bit for bit, so the option only
+                changes speed.
             reuse_kinematics: Opt in to carrying the kinematics and inverse-dynamics terms the solver
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with

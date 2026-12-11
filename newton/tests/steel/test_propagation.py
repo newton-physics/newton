@@ -2900,8 +2900,20 @@ def _build_looped_fingers(device="cpu", *, worlds=2, free_root=False):
     builder = newton.ModelBuilder(gravity=(0.7, -1.2, -9.1))
     builder.replicate(template, worlds, spacing=(2.0, 0.0, 0.0))
     model = builder.finalize(device=device)
+    replicated = model.joint_q.numpy()
     model.joint_q.assign(np.linspace(-0.3, 0.4, model.joint_coord_count, dtype=np.float32))
     model.joint_qd.assign(np.linspace(-0.7, 0.8, model.joint_dof_count, dtype=np.float32))
+    if free_root:
+        # Keep each copy's replicated root position, and make every rotation coordinate a unit quaternion.
+        q = model.joint_q.numpy()
+        types, starts = model.joint_type.numpy(), model.joint_q_start.numpy()
+        for joint in np.flatnonzero((types == int(newton.JointType.FREE)) | (types == int(newton.JointType.BALL))):
+            start = int(starts[joint])
+            if types[joint] == int(newton.JointType.FREE):
+                q[start : start + 3] = replicated[start : start + 3]
+                start += 3
+            q[start : start + 4] /= np.linalg.norm(q[start : start + 4])
+        model.joint_q.assign(q)
     return model
 
 
@@ -3353,9 +3365,14 @@ def _shared_model_pass_outputs(solver, model):
 
 
 def _assert_same_outputs(test, actual, expected, label):
+    """Compare floating arrays by bit pattern, so a sign change of a zero fails too."""
     test.assertEqual(actual.keys(), expected.keys())
     for name, value in expected.items():
-        np.testing.assert_array_equal(actual[name], value, err_msg=f"{label}: {name}")
+        if value.dtype.kind == "f":
+            bits = np.dtype(f"u{value.dtype.itemsize}")
+            np.testing.assert_array_equal(actual[name].view(bits), value.view(bits), err_msg=f"{label}: {name}")
+        else:
+            np.testing.assert_array_equal(actual[name], value, err_msg=f"{label}: {name}")
 
 
 def _shared_model_sources(test, solver, own):
@@ -3377,8 +3394,8 @@ def _shared_model_variants(device):
 def test_shared_model_matches_per_articulation_bitwise(test, device):
     """Match the per-articulation forward kinematics and inverse dynamics bit for bit.
 
-    The worlds are spaced apart, so the copies' root frames differ (REVOLUTE root) or their root coordinates
-    do (FREE root); the serial and the tree traversal both read the first articulation's model data by default.
+    The worlds are spaced apart, so the copies' root frames differ (REVOLUTE root) or their replicated root
+    positions do (FREE root); the serial and the tree traversal both read the first articulation's model data by default.
     """
     for free_root, parallel in itertools.product((False, True), _shared_model_variants(device)):
         with test.subTest(free_root=free_root, parallel_tree=parallel):
