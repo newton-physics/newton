@@ -4,6 +4,7 @@
 """Propagation contact responses, colored sweeps, tree-parallel kernels and row schedules of SolverSteel."""
 
 import inspect
+import itertools
 import unittest
 from unittest.mock import patch
 
@@ -30,6 +31,7 @@ from newton._src.solvers.steel.solver_steel import (
 from newton.solvers import SolverSteel
 from newton.tests.steel._fixtures import (
     CONTACT_MAX,
+    POISON,
     _build_branched_model,
     _build_contact_model,
     _build_model,
@@ -2842,6 +2844,67 @@ def _tree_ends(model):
     return model.articulation_start.numpy()[1:]
 
 
+def _build_looped_fingers(device="cpu", *, worlds=2, free_root=False):
+    """Build a palm with four three-link fingers per world, whose fingertips are closed by loop joints.
+
+    Each finger starts with a BALL joint, so the tree has 1- and 3-DOF joints. Neighbouring fingertips are
+    joined by BALL closures and the last tip to the palm by a REVOLUTE closure. The closure anchors need
+    not coincide: the tests compare single passes, not trajectories. The palm hangs from a REVOLUTE
+    joint, or with ``free_root`` from a FREE joint; the worlds are spaced apart either way.
+    """
+    template = newton.ModelBuilder(gravity=(0.7, -1.2, -9.1))
+    inertia = wp.mat33(0.3, 0.02, 0.01, 0.02, 0.4, 0.03, 0.01, 0.03, 0.5)
+    palm = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.03, -0.02, 0.01))
+    root_xform = wp.transform(wp.vec3(0.0, -0.3, 0.8), wp.quat_rpy(0.2, -0.1, 0.3))
+    if free_root:
+        joints = [template.add_joint_free(parent=-1, child=palm, parent_xform=root_xform)]
+    else:
+        joints = [
+            template.add_joint_revolute(
+                parent=-1,
+                child=palm,
+                axis=newton.Axis.Z,
+                parent_xform=root_xform,
+                target_ke=40.0,
+                target_kd=2.0,
+            )
+        ]
+    tips = []
+    for finger in range(4):
+        parent = palm
+        for level in range(3):
+            child = template.add_link(mass=0.5 + 0.1 * level, inertia=inertia, com=wp.vec3(0.02, 0.01, -0.03))
+            xform = wp.transform(wp.vec3(0.05, 0.04 * finger, 0.08), wp.quat_rpy(0.1, -0.2, 0.05))
+            if level == 0:
+                joints.append(template.add_joint_ball(parent=parent, child=child, parent_xform=xform))
+            else:
+                joints.append(
+                    template.add_joint_revolute(
+                        parent=parent,
+                        child=child,
+                        axis=newton.Axis.Y if level % 2 else newton.Axis.X,
+                        parent_xform=xform,
+                        child_xform=wp.transform(wp.vec3(-0.01, 0.02, 0.03), wp.quat_identity()),
+                        target_ke=5.0 * level,
+                        target_kd=0.2,
+                        armature=0.001,
+                    )
+                )
+            parent = child
+        tips.append(parent)
+    template.add_articulation(joints)
+    anchor = wp.transform(wp.vec3(0.0, 0.02, 0.05), wp.quat_identity())
+    for left, right in itertools.pairwise(tips):
+        template.add_joint_ball(left, right, parent_xform=anchor, child_xform=anchor)
+    template.add_joint_revolute(tips[-1], palm, axis=newton.Axis.X, parent_xform=anchor, child_xform=anchor)
+    builder = newton.ModelBuilder(gravity=(0.7, -1.2, -9.1))
+    builder.replicate(template, worlds, spacing=(2.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+    model.joint_q.assign(np.linspace(-0.3, 0.4, model.joint_coord_count, dtype=np.float32))
+    model.joint_qd.assign(np.linspace(-0.7, 0.8, model.joint_dof_count, dtype=np.float32))
+    return model
+
+
 class TestSteelTreePlan(unittest.TestCase):
     def test_parallel_tree_is_keyword_only_and_defaults_to_serial(self):
         """Require an explicit keyword-only opt-in."""
@@ -2930,10 +2993,10 @@ class TestSteelTreePlan(unittest.TestCase):
         self.assertEqual(sorted(group.segment_joints.numpy().tolist()), list(range(model.joint_count)))
 
     def test_serial_and_unsafe_topologies_fall_back(self):
-        """Return no plan for wholly serial, aliased, cross-articulation and loop-trimmed topologies."""
+        """Return no plan for wholly serial, aliased and cross-articulation topologies."""
         model, _, _ = _build_model(chain=True)
         self.assertIsNone(_SteelTreePlan.build(model, _tree_ends(model)))
-        for unsafe in ("alias", "foreign_parent", "loop"):
+        for unsafe in ("alias", "foreign_parent"):
             with self.subTest(unsafe=unsafe):
                 model = _build_fingers(articulations=2)
                 ends = _tree_ends(model).copy()
@@ -2941,13 +3004,59 @@ class TestSteelTreePlan(unittest.TestCase):
                     children = model.joint_child.numpy().copy()
                     children[2] = children[1]
                     model.joint_child.assign(children)
-                elif unsafe == "foreign_parent":
+                else:
                     parents = model.joint_parent.numpy().copy()
                     parents[1] = model.joint_child.numpy()[model.articulation_start.numpy()[1]]
                     model.joint_parent.assign(parents)
-                else:
-                    ends[0] -= 1
                 self.assertIsNone(_SteelTreePlan.build(model, ends))
+
+    def test_loop_closures_keep_the_tree_plan(self):
+        """Schedule the tree joints of looped articulations and leave their loop-closing joints out."""
+        model = _build_looped_fingers()
+        solver = SolverSteel(model)
+        ends = solver._articulation_joint_end.numpy()
+        starts = model.articulation_start.numpy()
+        self.assertTrue(np.any(ends < starts[1:]))
+        plan = _SteelTreePlan.build(model, ends)
+        self.assertIsNotNone(plan)
+        scheduled = np.sort(np.concatenate([group.segment_joints.numpy() for group in plan.groups]))
+        tree = np.concatenate([np.arange(starts[art], ends[art]) for art in range(model.articulation_count)])
+        np.testing.assert_array_equal(scheduled, tree)
+        # A loop-trimmed range of a tree also keeps its plan; the trimmed joint is not scheduled.
+        model = _build_fingers(articulations=2)
+        ends = _tree_ends(model).copy()
+        ends[0] -= 1
+        plan = _SteelTreePlan.build(model, ends)
+        self.assertIsNotNone(plan)
+        scheduled = np.concatenate([group.segment_joints.numpy() for group in plan.groups])
+        self.assertNotIn(int(ends[0]), scheduled.tolist())
+
+    def test_shared_topologies_match_per_articulation_schedules(self):
+        """Give replicated articulations the schedule of one copy, shifted by their first joint."""
+        model = _build_looped_fingers(worlds=3)
+        ends = SolverSteel(model)._articulation_joint_end.numpy()
+        plan = _SteelTreePlan.build(model, ends)
+        starts = model.articulation_start.numpy()
+        group = plan.groups[0]
+        self.assertEqual(group.articulation_count, model.articulation_count)
+        offsets = group.level_offsets.numpy()
+        segment_offsets = group.segment_offsets.numpy()
+        joints = group.segment_joints.numpy()
+        child_offsets = group.child_offsets.numpy()
+        child_segments = group.child_segments.numpy()
+        first = None
+        for row in range(group.articulation_count):
+            lo, hi = offsets[row, 0], offsets[row, -1]
+            layout = (
+                np.diff(offsets[row]),
+                np.diff(segment_offsets[lo : hi + 1]),
+                joints[segment_offsets[lo] : segment_offsets[hi]] - starts[row],
+                child_segments[child_offsets[lo] : child_offsets[hi]] - lo,
+            )
+            if first is None:
+                first = layout
+            for a, b in zip(layout, first, strict=True):
+                np.testing.assert_array_equal(a, b)
 
 
 def test_serial_selection_skips_tree_setup(test, device):
@@ -2961,6 +3070,7 @@ def test_serial_selection_skips_tree_setup(test, device):
             build.assert_not_called()
             test.assertIsNone(solver._tree_plan)
             test.assertEqual(solver._tree_net_wrenches, ())
+            test.assertEqual(solver._tree_composite_launches, ())
             state = model.state()
             solver._prepare_augmented_state(state)
             solver._stage7_update_kinematics(state)
@@ -3138,6 +3248,296 @@ class TestSteelCpuTree(unittest.TestCase):
                 np.testing.assert_allclose(cpu, gpu, rtol=1.0e-4, atol=1.0e-4)
 
 
+def test_stage1_matches_serial_on_loop_closures(test, device):
+    """Match the serial forward kinematics and inverse dynamics of looped articulations."""
+    model = _build_looped_fingers(device)
+    solvers = [_solver(model, enabled=value) for value in (False, True)]
+    test.assertTrue(solvers[1]._connect_count)
+    states = [model.state() for _ in solvers]
+    outputs = [model.state() for _ in solvers]
+    for solver, state, following in zip(solvers, states, outputs, strict=True):
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        _poison(_dynamics_fields(solver, state), keep=("body_q",))
+        _run_stage1(solver, state, following)
+    fields = [_dynamics_fields(solver, state) for solver, state in zip(solvers, states, strict=True)]
+    for name, actual in fields[1].items():
+        np.testing.assert_allclose(actual.numpy(), fields[0][name].numpy(), rtol=3e-6, atol=3e-6, err_msg=name)
+    np.testing.assert_allclose(
+        solvers[1]._body_ft_s.numpy(), solvers[0]._body_ft_s.numpy(), rtol=3e-6, atol=3e-6, err_msg="_body_ft_s"
+    )
+    # Neither pass writes the loop-closing joints' DOF slots.
+    qd_start = model.joint_qd_start.numpy()
+    joint_end = solvers[0]._articulation_joint_end.numpy()
+    tree_dofs = np.concatenate(
+        [
+            np.arange(qd_start[start], qd_start[end])
+            for start, end in zip(model.articulation_start.numpy(), joint_end, strict=False)
+        ]
+    )
+    np.testing.assert_allclose(
+        solvers[1]._joint_tau.numpy()[tree_dofs],
+        solvers[0]._joint_tau.numpy()[tree_dofs],
+        rtol=3e-6,
+        atol=3e-6,
+        err_msg="_joint_tau",
+    )
+    # The drive rows depend on the joint state alone, so the cooperative scan reproduces them exactly.
+    for name in ("_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
+        np.testing.assert_array_equal(getattr(solvers[1], name).numpy(), getattr(solvers[0], name).numpy(), name)
+
+
+def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
+    """Match the serial drive rows and composite inertias bit for bit on looped and branched trees.
+
+    Both solvers reduce the composite inertias from the serial solver's body inertias.
+    """
+    dt = 1.0 / 240.0
+    for name, model in (
+        ("loops", _build_looped_fingers(device)),
+        ("trees", _build_fingers(device, include_chain=True, ragged=True)),
+    ):
+        with test.subTest(model=name):
+            # Drives and damping on the tree DOFs; loop-closing joints ignore them.
+            qd_start = model.joint_qd_start.numpy()
+            tree_dof = np.zeros(model.joint_dof_count, dtype=bool)
+            for joint in np.flatnonzero(model.joint_articulation.numpy() >= 0):
+                tree_dof[qd_start[joint] : qd_start[joint + 1]] = True
+            for array, low, high in (
+                (model.joint_target_ke, 0.0, 8.0),
+                (model.joint_target_kd, 0.5, 0.0),
+                (model.joint_damping, 0.0, 0.3),
+            ):
+                array.assign(np.where(tree_dof, np.linspace(low, high, model.joint_dof_count), 0.0).astype(np.float32))
+            solvers = [_solver(model, enabled=value) for value in (False, True)]
+            serial, tree = solvers
+            test.assertTrue(tree._tree_composite_launches)
+            states = [model.state() for _ in solvers]
+            outputs = [model.state() for _ in solvers]
+            control = model.control()
+            for solver, state, following in zip(solvers, states, outputs, strict=True):
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                solver._stage1_fk_id(state, solver, following)
+                solver._joint_tau.zero_()
+                solver._stage1_joint_tau(state, solver, following, control, dt)
+            for label in ("_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
+                np.testing.assert_array_equal(getattr(tree, label).numpy(), getattr(serial, label).numpy(), label)
+            test.assertGreater(int(np.sum(serial._aug_row_counts.numpy())), 0)
+            # The interval-2 refresh re-materializes masked body inertias from each solver's own COM poses and
+            # origins, which the tree forward kinematics forms up to summation order: start both from the serial ones.
+            for array in ("_joint_S_s", "_body_I_s", "_body_q_com", "_articulation_origin"):
+                wp.copy(getattr(tree, array), getattr(serial, array))
+            wp.copy(states[1].body_q, states[0].body_q)
+            for solver in solvers:
+                solver._body_I_c.fill_(-123.25)
+                solver._stage1_crba(solver, dt)
+            np.testing.assert_array_equal(tree._body_I_c.numpy(), serial._body_I_c.numpy(), "_body_I_c")
+            tree_bodies = model.joint_child.numpy()[model.joint_articulation.numpy() >= 0]
+            test.assertFalse(np.any(serial._body_I_c.numpy()[tree_bodies] == -123.25))
+
+
+def _shared_model_pass_outputs(solver, model):
+    """Run stage 1 from a poisoned state; return its outputs as host arrays."""
+    state, following = model.state(), model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    fields = _dynamics_fields(solver, state)
+    _poison(fields, keep=("body_q",))
+    # Loop-closing joints' DOF slots are written by neither pass.
+    solver._joint_tau.fill_(POISON)
+    solver._body_ft_s.fill_(POISON)
+    solver._fk_id_valid.zero_()
+    _run_stage1(solver, state, following)
+    out = {name: array.numpy().copy() for name, array in fields.items()}
+    out["_body_ft_s"] = solver._body_ft_s.numpy().copy()
+    out["_joint_tau"] = solver._joint_tau.numpy().copy()
+    return out
+
+
+def _assert_same_outputs(test, actual, expected, label):
+    test.assertEqual(actual.keys(), expected.keys())
+    for name, value in expected.items():
+        np.testing.assert_array_equal(actual[name], value, err_msg=f"{label}: {name}")
+
+
+def _shared_model_sources(test, solver, own):
+    """Assert that every articulation reads articulation 0's model data, or with ``own`` its own."""
+    shared = solver._shared_model
+    for base, source in (("joint_base", "source_joint"), ("body_base", "source_body")):
+        bases = shared[base].numpy()
+        expected = bases if own else np.full_like(bases, bases[0])
+        np.testing.assert_array_equal(shared[source].numpy(), expected, err_msg=source)
+
+
+def _shared_model_variants(device):
+    variants = [False]
+    if wp.get_device(device).is_cuda:
+        variants.append(True)
+    return variants
+
+
+def test_shared_model_matches_per_articulation_bitwise(test, device):
+    """Match the per-articulation forward kinematics and inverse dynamics bit for bit.
+
+    The worlds are spaced apart, so the copies' root frames differ (REVOLUTE root) or their root coordinates
+    do (FREE root); the serial and the tree traversal both read the first articulation's model data by default.
+    """
+    for free_root, parallel in itertools.product((False, True), _shared_model_variants(device)):
+        with test.subTest(free_root=free_root, parallel_tree=parallel):
+            model = _build_looped_fingers(device, worlds=3, free_root=free_root)
+            baseline, shared = (
+                _solver(model, enabled=parallel, shared_articulation_model=value) for value in (False, True)
+            )
+            test.assertIsNone(baseline._shared_model)
+            test.assertIsNotNone(shared._shared_model)
+            test.assertEqual(shared._shared_model["tree"] is not None, parallel)
+            _shared_model_sources(test, shared, own=False)
+            expected = _shared_model_pass_outputs(baseline, model)
+            _assert_same_outputs(test, _shared_model_pass_outputs(shared, model), expected, "shared")
+
+
+def test_shared_model_follows_model_edits(test, device):
+    """Switch to each articulation's own data when a copy's frames or inertia differ, and back when they match.
+
+    Edits to the root frame, which places each copy, keep the shared data. The CUDA variant replays a captured
+    notification after in-place edits.
+    """
+    for parallel in _shared_model_variants(device):
+        with test.subTest(parallel_tree=parallel):
+            model = _build_looped_fingers(device, worlds=3)
+            solvers = [_solver(model, enabled=parallel, shared_articulation_model=value) for value in (False, True)]
+            shared = solvers[1]
+            starts = model.articulation_start.numpy()
+            last_body = int(model.joint_child.numpy()[starts[2] + 2])
+            mass = model.body_mass.numpy().copy()
+            X_c = model.joint_X_c.numpy().copy()
+            X_p = model.joint_X_p.numpy().copy()
+            flags = newton.ModelFlags
+            edits = (
+                ("mass", model.body_mass, mass, last_body, flags.BODY_INERTIAL_PROPERTIES, True),
+                ("child frame", model.joint_X_c, X_c, starts[2] + 3, flags.JOINT_PROPERTIES, True),
+                ("root frame", model.joint_X_p, X_p, starts[1], flags.JOINT_PROPERTIES, False),
+            )
+            for label, array, original, index, flag, own in edits:
+                edited = original.copy()
+                if edited.ndim == 2:
+                    edited[index, :3] += 0.125
+                else:
+                    edited[index] *= 1.25
+                array.assign(edited)
+                for solver in solvers:
+                    solver.notify_model_changed(flag)
+                _shared_model_sources(test, shared, own=own)
+                expected = _shared_model_pass_outputs(solvers[0], model)
+                _assert_same_outputs(test, _shared_model_pass_outputs(shared, model), expected, label)
+                array.assign(original)
+                for solver in solvers:
+                    solver.notify_model_changed(flag)
+                _shared_model_sources(test, shared, own=False)
+            if not wp.get_device(device).is_cuda:
+                continue
+            with wp.ScopedCapture(device) as capture:
+                shared.notify_model_changed(flags.BODY_INERTIAL_PROPERTIES)
+            edited = mass.copy()
+            edited[last_body] *= 2.0
+            model.body_mass.assign(edited)
+            wp.capture_launch(capture.graph)
+            _shared_model_sources(test, shared, own=True)
+            model.body_mass.assign(mass)
+            wp.capture_launch(capture.graph)
+            _shared_model_sources(test, shared, own=False)
+
+
+def _build_jointless_parent_loop(device, worlds=2):
+    """Build a hanging parallelogram whose second pivot is a massless link that no joint moves.
+
+    The root link hangs from the world and carries the coupler and a side branch; the second link hangs
+    from the jointless link, whose body index lies between the articulation's bodies, and a BALL closure
+    joins the coupler to it. Each world is a spaced copy.
+    """
+    template = newton.ModelBuilder()
+    inertia = wp.mat33(0.01, 0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.03)
+    root = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+    pivot = template.add_link(mass=0.0, xform=wp.transform(wp.vec3(0.4, 0.0, 1.0), wp.quat_identity()))
+    coupler = template.add_link(mass=0.5, inertia=inertia, com=wp.vec3(0.2, 0.0, 0.0))
+    branch = template.add_link(mass=0.3, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.1))
+    follower = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+
+    def revolute(parent, child, offset):
+        return template.add_joint_revolute(
+            parent, child, axis=newton.Axis.Y, parent_xform=wp.transform(wp.vec3(*offset), wp.quat_identity())
+        )
+
+    template.add_articulation(
+        [
+            revolute(-1, root, (0.0, 0.0, 1.0)),
+            revolute(root, coupler, (0.0, 0.0, -0.4)),
+            revolute(root, branch, (0.0, 0.0, -0.1)),
+            revolute(pivot, follower, (0.0, 0.0, 0.0)),
+        ]
+    )
+    template.add_joint_ball(
+        coupler,
+        follower,
+        parent_xform=wp.transform(wp.vec3(0.4, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.4), wp.quat_identity()),
+    )
+    builder = newton.ModelBuilder()
+    builder.replicate(template, worlds, spacing=(2.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+    model.joint_q.assign(np.linspace(-0.2, 0.3, model.joint_coord_count, dtype=np.float32))
+    return model
+
+
+def test_shared_model_skips_parents_outside_the_articulation(test, device):
+    """Keep the per-articulation kernels when a joint's parent is not moved by the articulation's own joints.
+
+    The parent's index lies inside the copy's body range; every stage-1 output must still match
+    ``shared_articulation_model=False`` bit for bit.
+    """
+    model = _build_jointless_parent_loop(device)
+    for parallel in _shared_model_variants(device):
+        with test.subTest(parallel_tree=parallel):
+            solvers = []
+            for value in (False, True):
+                solver = SolverSteel(model, iterations=8, parallel_tree=parallel, shared_articulation_model=value)
+                solver._prepare_augmented_state(model.state())
+                solvers.append(solver)
+            expected = _shared_model_pass_outputs(solvers[0], model)
+            _assert_same_outputs(test, _shared_model_pass_outputs(solvers[1], model), expected, "default")
+            test.assertIsNone(solvers[1]._shared_model)
+
+
+def test_shared_model_turns_on_for_one_layout(test, device):
+    """Share the layout by default and with ``True`` when every articulation copies it; keep the
+    per-articulation kernels with ``False`` or when the articulations' layouts differ."""
+    model = _build_fingers(device, articulations=3)
+    test.assertIsNotNone(SolverSteel(model)._shared_model)
+    test.assertIsNone(SolverSteel(model, shared_articulation_model=False)._shared_model)
+    for options in ({"ragged": True}, {"include_chain": True}):
+        with test.subTest(**options):
+            model = _build_fingers(device, articulations=3, **options)
+            test.assertIsNone(SolverSteel(model)._shared_model)
+
+
+class TestSteelSharedModel(unittest.TestCase):
+    def test_shared_model_is_a_keyword_only_bool_on_by_default(self):
+        parameter = inspect.signature(SolverSteel.__init__).parameters["shared_articulation_model"]
+        self.assertIs(parameter.default, True)
+        self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+        model = _build_fingers(articulations=2)
+        for value in (None, 0, 1, "auto"):
+            with self.subTest(value=value), self.assertRaisesRegex(TypeError, "True or False"):
+                SolverSteel(model, shared_articulation_model=value)
+
+
+for _name in (
+    "test_shared_model_matches_per_articulation_bitwise",
+    "test_shared_model_follows_model_edits",
+    "test_shared_model_turns_on_for_one_layout",
+    "test_shared_model_skips_parents_outside_the_articulation",
+):
+    add_function_test(TestSteelSharedModel, _name, globals()[_name], devices=get_test_devices())
+
+
 class TestSteelTreeExecution(unittest.TestCase):
     pass
 
@@ -3149,6 +3549,8 @@ for _name in (
     "test_stage1_matches_serial_with_velocity_prescale",
     "test_publication_matches_public_fk",
     "test_contact_trajectory_matches_serial",
+    "test_stage1_matches_serial_on_loop_closures",
+    "test_composite_inertia_and_drive_rows_match_serial_bitwise",
 ):
     add_function_test(TestSteelTreeExecution, _name, globals()[_name], devices=devices)
 
