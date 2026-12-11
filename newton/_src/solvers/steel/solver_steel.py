@@ -3211,9 +3211,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Root-relative body positions for the loop-closure geometry (see _launch_body_relative_poses).
         self._body_rel_t = None
         self._articulation_ref_t = None
+        self._joint_pivot_rel_t = None
         if self._connect_count > 0:
             self._body_rel_t = wp.zeros(model.body_count, dtype=wp.vec3, device=model.device)
             self._articulation_ref_t = wp.zeros(model.articulation_count, dtype=wp.vec3, device=model.device)
+            self._joint_pivot_rel_t = wp.zeros(model.joint_count, dtype=wp.vec3, device=model.device)
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
             self._requested_dense_max_constraints = self._auto_articulation_constraint_max(model)
@@ -4907,6 +4909,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_slot = None
         self._connect_row_inv_norm = None
         self._connect_at_midpoint = None
+        self._connect_lever = None
         loop_joint_articulation = self._model_plan.loop_joint_articulation
         loop_joints = np.flatnonzero(loop_joint_articulation >= 0)
         self._revolute_loop_joints = np.zeros(0, dtype=np.int32)
@@ -4987,6 +4990,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Three point rows, then the two hinge rows of a REVOLUTE closure or the three rotation rows of a FIXED one.
         self._connect_row_inv_norm = wp.zeros((n, 6), dtype=float, device=device)
         self._connect_at_midpoint = wp.zeros(n, dtype=wp.int32, device=device)
+        self._connect_lever = wp.zeros((n, 2), dtype=wp.vec3, device=device)
         self._connect_count = n
 
     def _warn_ignored_revolute_loop_inputs(self, stacklevel: int) -> None:
@@ -5242,6 +5246,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                         state_aug._joint_S_s,
                         self._body_rel_t,
                         self._articulation_ref_t,
+                        self._joint_pivot_rel_t,
+                        model.joint_type,
                         model.articulation_start,
                         model.joint_child,
                     ],
@@ -5254,6 +5260,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._target_velocity,
                         self._connect_row_inv_norm,
                         self._connect_at_midpoint,
+                        self._connect_lever,
                     ],
                     device=model.device,
                     block_dim=self._serial_block_dim(self._connect_count * CONNECT_MAX_ROWS),
@@ -5287,7 +5294,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.joint_dof_dim,
                 state_in.body_q,
             ],
-            outputs=[self._body_rel_t, self._articulation_ref_t],
+            outputs=[self._body_rel_t, self._articulation_ref_t, self._joint_pivot_rel_t],
             device=model.device,
             block_dim=self._serial_block_dim(model.articulation_count),
         )
@@ -8501,6 +8508,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     model.joint_X_p,
                     model.joint_X_c,
                     self._connect_at_midpoint,
+                    self._connect_lever,
                     self._connect_row_inv_norm,
                     self._art_to_world,
                     state_in.body_q,
