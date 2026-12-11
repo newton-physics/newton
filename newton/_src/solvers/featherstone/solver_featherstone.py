@@ -26,14 +26,11 @@ from ..semi_implicit.kernels_particle import (
 from ..solver import SolverBase, warn_unsupported_friction_modes
 from . import kernels
 from .kernels import (
-    accumulate_free_distance_joint_f_to_body_force,
     apply_kinematic_armature,
     compute_body_parent_f,
     compute_com_transforms,
     compute_spatial_inertia,
-    convert_free_distance_joint_f_public_to_internal,
     convert_free_distance_joint_qd_internal_to_public,
-    convert_free_distance_joint_qd_public_to_internal,
     copy_kinematic_joint_state,
     correct_free_distance_body_pose_from_world_twist,
     create_inertia_matrix_cholesky_kernel,
@@ -45,11 +42,13 @@ from .kernels import (
     eval_fk_with_velocity_conversion_from_joint_starts,
     eval_rigid_fk,
     eval_rigid_id,
+    eval_rigid_inertia_cholesky,
     eval_rigid_jacobian,
     eval_rigid_mass,
     eval_rigid_tau,
     expand_mimic_accelerations,
     integrate_generalized_joints,
+    prepare_free_distance_joint_inputs,
     reconstruct_free_distance_joint_q_from_body_pose,
     reduce_mimic_forces,
     reduce_mimic_inertia,
@@ -65,6 +64,23 @@ def _group_view(array: wp.array, start: int, shape: tuple[int, int, int]) -> wp.
     """View a contiguous size group of a flat matrix array as a batched 3D array."""
     start = int(start)
     return array[start : start + int(np.prod(shape))].reshape(shape)
+
+
+def _has_parent_outside_articulation(model: Model) -> bool:
+    """Whether a joint of an articulation has a parent body that is not the child of a joint of the same articulation."""
+    if not model.articulation_count:
+        return False
+    articulation_start = model.articulation_start.numpy()[: model.articulation_count]
+    articulation_end = model.articulation_end.numpy()[: model.articulation_count]
+    joint_parent = model.joint_parent.numpy()
+    joint_child = model.joint_child.numpy()
+    body_articulation = np.full(model.body_count, -1, dtype=np.int64)
+    joint_articulation = np.full(model.joint_count, -1, dtype=np.int64)
+    for articulation, (start, end) in enumerate(zip(articulation_start, articulation_end, strict=True)):
+        joint_articulation[start:end] = articulation
+        body_articulation[joint_child[start:end]] = articulation
+    articulated = (joint_articulation >= 0) & (joint_parent >= 0)
+    return bool(np.any(body_articulation[joint_parent[articulated]] != joint_articulation[articulated]))
 
 
 class SolverFeatherstone(SolverBase, CouplingInterface):
@@ -186,6 +202,12 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         super().__init__(model)
         warn_unsupported_friction_modes(model, "SolverFeatherstone")
         self._has_joint_mimics = has_supported_joint_mimics(model, "SolverFeatherstone")
+        # ``eval_rigid_tau`` can clear the descendant-wrench accumulator of the children of its own
+        # joints. A joint whose parent body is not one of them (an articulation attached to a body
+        # outside it) accumulates into an entry that this articulation does not clear, and that
+        # another articulation's thread could clear after the accumulation: for such models the
+        # solver keeps the per-step clear of the whole array and the kernel clears nothing.
+        self._body_ft_s_needs_clear = _has_parent_outside_articulation(model)
         if self._has_joint_mimics:
             mimic_joints = model.joint_mimic_joint.numpy()
             articulations = model.joint_articulation.numpy()
@@ -703,16 +725,24 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 body_f = state_aug.body_f_ext
                 wp.copy(body_f, state_in.body_f)
                 if model.joint_count:
+                    # One launch per joint: FREE/DISTANCE wrenches into body_f, and the public joint
+                    # velocities and forces into the internal convention (inputs of the articulation
+                    # pass below; nothing in between writes what they read).
                     wp.launch(
-                        accumulate_free_distance_joint_f_to_body_force,
+                        prepare_free_distance_joint_inputs,
                         dim=model.joint_count,
                         inputs=[
                             model.joint_type,
+                            model.joint_parent,
                             model.joint_child,
                             model.joint_qd_start,
+                            model.joint_X_p,
+                            state_in.body_q,
+                            model.body_com,
+                            state_in.joint_qd,
                             control.joint_f,
                         ],
-                        outputs=[body_f],
+                        outputs=[body_f, state_aug.joint_qd_internal_in, state_aug.joint_f_internal],
                         device=model.device,
                     )
 
@@ -745,42 +775,13 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             # articulations
 
             if model.joint_count:
-                wp.launch(
-                    convert_free_distance_joint_qd_public_to_internal,
-                    dim=model.joint_count,
-                    inputs=[
-                        model.joint_type,
-                        model.joint_parent,
-                        model.joint_child,
-                        model.joint_qd_start,
-                        model.joint_X_p,
-                        state_in.body_q,
-                        model.body_com,
-                        state_in.joint_qd,
-                    ],
-                    outputs=[state_aug.joint_qd_internal_in],
-                    device=model.device,
-                )
-
-                wp.launch(
-                    convert_free_distance_joint_f_public_to_internal,
-                    dim=model.joint_count,
-                    inputs=[
-                        model.joint_type,
-                        model.joint_qd_start,
-                        control.joint_f,
-                    ],
-                    outputs=[state_aug.joint_f_internal],
-                    device=model.device,
-                )
-
                 # print("body_X_sc:")
                 # print(state_in.body_q.numpy())
 
                 # Evaluate solve-frame Featherstone scratch data. Only internal spatial quantities
                 # use ``body_solve_origin``; public state twists and wrenches keep their COM/world contract.
-                state_aug.body_f_s.zero_()
-
+                # ``body_f_s`` needs no clear: the pass writes the entry of every articulated body, and
+                # the entries of other bodies keep the zero they were allocated with.
                 wp.launch(
                     eval_rigid_id,
                     dim=model.articulation_count,
@@ -855,8 +856,11 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     body_parent_f.zero_()
 
                 if model.articulation_count:
-                    # evaluate joint torques
-                    state_aug.body_ft_s.zero_()
+                    # evaluate joint torques (the kernel clears its ``body_ft_s`` accumulator itself,
+                    # unless a joint accumulates into a body outside its articulation: the array is
+                    # then zeroed here and the kernel leaves it alone)
+                    if self._body_ft_s_needs_clear:
+                        state_aug.body_ft_s.zero_()
                     wp.launch(
                         eval_rigid_tau,
                         dim=model.articulation_count,
@@ -890,6 +894,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             state_aug.body_solve_origin,
                             state_aug.body_f_s,
                             body_f,
+                            0 if self._body_ft_s_needs_clear else 1,  # clear_body_ft_s
                         ],
                         outputs=[
                             state_aug.body_ft_s,
@@ -919,108 +924,136 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     if self._mass_matrix_dirty or self._step % self.update_mass_matrix_interval == 0:
                         armature = self._effective_armature(state_aug)
 
-                        # build J
-                        wp.launch(
-                            eval_rigid_jacobian,
-                            dim=model.articulation_count,
-                            inputs=[
-                                model.articulation_start,
-                                model.articulation_end,
-                                self.articulation_J_start,
-                                model.joint_ancestor,
-                                model.joint_qd_start,
-                                state_aug.joint_S_s,
-                            ],
-                            outputs=[state_aug.J],
-                            device=model.device,
-                        )
-
-                        # build M
-                        wp.launch(
-                            eval_rigid_mass,
-                            dim=model.articulation_count,
-                            inputs=[
-                                model.articulation_start,
-                                model.articulation_end,
-                                self.articulation_M_start,
-                                state_aug.body_I_s,
-                            ],
-                            outputs=[state_aug.M],
-                            device=model.device,
-                        )
-
-                        if self.use_tile_gemm:
-                            for size, kernel in self._tile_kernels_by_size.items():
-                                if self.fuse_cholesky and not self._has_joint_mimics:
-                                    wp.launch_tiled(
-                                        kernel,
-                                        dim=self._group_to_art[size].shape[0],
-                                        inputs=[
-                                            state_aug._J_by_size[size],
-                                            state_aug._M_by_size[size],
-                                            self._group_to_art[size],
-                                            self.articulation_dof_start,
-                                            armature,
-                                        ],
-                                        outputs=[state_aug._H_by_size[size], state_aug._L_by_size[size]],
-                                        device=model.device,
-                                        block_dim=64,
-                                    )
-                                else:
-                                    wp.launch_tiled(
-                                        kernel,
-                                        dim=self._group_to_art[size].shape[0],
-                                        inputs=[state_aug._J_by_size[size], state_aug._M_by_size[size]],
-                                        outputs=[state_aug._H_by_size[size]],
-                                        device=model.device,
-                                        block_dim=256,
-                                    )
-
-                        else:
-                            # form P = M*J
+                        # Without mimics the dense path needs no intermediate launch boundary: J, M,
+                        # P = M*J, H = J^T*P and the Cholesky factor of H are per-articulation work.
+                        fused_dense = not self.use_tile_gemm and not self._has_joint_mimics
+                        if fused_dense:
                             wp.launch(
-                                eval_dense_gemm_batched,
+                                eval_rigid_inertia_cholesky,
                                 dim=model.articulation_count,
                                 inputs=[
-                                    self.articulation_M_rows,
-                                    self.articulation_J_cols,
-                                    self.articulation_J_rows,
-                                    False,
-                                    False,
+                                    model.articulation_start,
+                                    model.articulation_end,
+                                    self.articulation_J_start,
                                     self.articulation_M_start,
-                                    self.articulation_J_start,
-                                    # P start is the same as J start since it has the same dims as J
-                                    self.articulation_J_start,
-                                    state_aug.M,
-                                    state_aug.J,
+                                    self.articulation_H_start,
+                                    self.articulation_dof_start,
+                                    self.articulation_M_rows,
+                                    self.articulation_J_rows,
+                                    self.articulation_J_cols,
+                                    model.joint_ancestor,
+                                    model.joint_qd_start,
+                                    state_aug.joint_S_s,
+                                    state_aug.body_I_s,
+                                    armature,
                                 ],
-                                outputs=[state_aug.P],
+                                outputs=[state_aug.J, state_aug.M, state_aug.P, state_aug.H, state_aug.L],
                                 device=model.device,
                             )
-
-                            # form H = J^T*P
+                        else:
+                            # build J
                             wp.launch(
-                                eval_dense_gemm_batched,
+                                eval_rigid_jacobian,
                                 dim=model.articulation_count,
                                 inputs=[
-                                    self.articulation_J_cols,
-                                    self.articulation_J_cols,
-                                    # P rows is the same as J rows
-                                    self.articulation_J_rows,
-                                    True,
-                                    False,
+                                    model.articulation_start,
+                                    model.articulation_end,
                                     self.articulation_J_start,
-                                    # P start is the same as J start since it has the same dims as J
-                                    self.articulation_J_start,
-                                    self.articulation_H_start,
-                                    state_aug.J,
-                                    state_aug.P,
+                                    model.joint_ancestor,
+                                    model.joint_qd_start,
+                                    state_aug.joint_S_s,
                                 ],
-                                outputs=[state_aug.H],
+                                outputs=[state_aug.J],
                                 device=model.device,
                             )
 
-                        if not (self.use_tile_gemm and self.fuse_cholesky and not self._has_joint_mimics):
+                            # build M
+                            wp.launch(
+                                eval_rigid_mass,
+                                dim=model.articulation_count,
+                                inputs=[
+                                    model.articulation_start,
+                                    model.articulation_end,
+                                    self.articulation_M_start,
+                                    state_aug.body_I_s,
+                                ],
+                                outputs=[state_aug.M],
+                                device=model.device,
+                            )
+
+                            if self.use_tile_gemm:
+                                for size, kernel in self._tile_kernels_by_size.items():
+                                    if self.fuse_cholesky and not self._has_joint_mimics:
+                                        wp.launch_tiled(
+                                            kernel,
+                                            dim=self._group_to_art[size].shape[0],
+                                            inputs=[
+                                                state_aug._J_by_size[size],
+                                                state_aug._M_by_size[size],
+                                                self._group_to_art[size],
+                                                self.articulation_dof_start,
+                                                armature,
+                                            ],
+                                            outputs=[state_aug._H_by_size[size], state_aug._L_by_size[size]],
+                                            device=model.device,
+                                            block_dim=64,
+                                        )
+                                    else:
+                                        wp.launch_tiled(
+                                            kernel,
+                                            dim=self._group_to_art[size].shape[0],
+                                            inputs=[state_aug._J_by_size[size], state_aug._M_by_size[size]],
+                                            outputs=[state_aug._H_by_size[size]],
+                                            device=model.device,
+                                            block_dim=256,
+                                        )
+
+                            else:
+                                # form P = M*J
+                                wp.launch(
+                                    eval_dense_gemm_batched,
+                                    dim=model.articulation_count,
+                                    inputs=[
+                                        self.articulation_M_rows,
+                                        self.articulation_J_cols,
+                                        self.articulation_J_rows,
+                                        False,
+                                        False,
+                                        self.articulation_M_start,
+                                        self.articulation_J_start,
+                                        # P start is the same as J start since it has the same dims as J
+                                        self.articulation_J_start,
+                                        state_aug.M,
+                                        state_aug.J,
+                                    ],
+                                    outputs=[state_aug.P],
+                                    device=model.device,
+                                )
+
+                                # form H = J^T*P
+                                wp.launch(
+                                    eval_dense_gemm_batched,
+                                    dim=model.articulation_count,
+                                    inputs=[
+                                        self.articulation_J_cols,
+                                        self.articulation_J_cols,
+                                        # P rows is the same as J rows
+                                        self.articulation_J_rows,
+                                        True,
+                                        False,
+                                        self.articulation_J_start,
+                                        # P start is the same as J start since it has the same dims as J
+                                        self.articulation_J_start,
+                                        self.articulation_H_start,
+                                        state_aug.J,
+                                        state_aug.P,
+                                    ],
+                                    outputs=[state_aug.H],
+                                    device=model.device,
+                                )
+
+                        # with mimics the factorization is of the reduced matrix: a separate launch
+                        if self._has_joint_mimics or (self.use_tile_gemm and not self.fuse_cholesky):
                             solve_H = state_aug.H
                             solve_armature = armature
                             if self._has_joint_mimics:
@@ -1066,8 +1099,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         self._mass_scratch_holder = state_aug
                         self._mass_scratch_armature = armature
 
-                    # solve for qdd
-                    state_aug.joint_qdd.zero_()
+                    # solve for qdd (the solve writes every DOF of every articulation; no clear needed)
                     solve_H = self._mass_scratch_holder.H
                     # the armature the factorization used; the solve adjoint
                     # deposits its gradient here

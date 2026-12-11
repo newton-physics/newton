@@ -317,6 +317,7 @@ def _rnea_compensation_pass(
             scratch.body_solve_origin,
             scratch.body_f_s,
             scratch.zeros_body,  # body_f_ext
+            0,  # clear_body_ft_s: zeroed above
         ],
         outputs=[scratch.body_ft_s, tau_out],
         device=device,

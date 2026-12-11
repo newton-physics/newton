@@ -503,6 +503,41 @@ def test_body_parent_f_wrench_contract(test, device):
     )
 
 
+def test_backward_keeps_body_f_ext(test, device):
+    """Verify the backward pass does not add FREE-joint wrenches to ``body_f_ext`` a second time.
+
+    The step accumulates the public wrench of FREE/DISTANCE joints into its body-force buffer.
+    Warp replays ``wp.func`` calls during the backward pass, so an accumulation placed inside a
+    function called by the kernel would run again in ``tape.backward()``.
+    """
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()))
+    builder.add_shape_sphere(body, radius=0.1)
+    model = builder.finalize(device=device, requires_grad=True)
+    solver = newton.solvers.SolverFeatherstone(model)
+    st0 = model.state(requires_grad=True)
+    st1 = model.state(requires_grad=True)
+    ctrl = model.control(requires_grad=True)
+    wrench = np.array([1.0, 2.0, 3.0, 0.1, 0.2, 0.3], dtype=np.float32)
+    ctrl.joint_f.assign(wrench)
+
+    tape = wp.Tape()
+    with tape:
+        solver.step(st0, st1, ctrl, None, SIM_DT)
+    before = st1.body_f_ext.numpy().copy()
+    test.assertTrue(
+        np.array_equal(before[body], wrench),
+        "harness broken - the step did not route the free-joint wrench into body_f_ext",
+    )
+    st1.body_qd.grad.fill_(1.0)
+    tape.backward()
+    test.assertTrue(
+        np.array_equal(st1.body_f_ext.numpy(), before),
+        "tape.backward() changed body_f_ext - the free-joint wrench was accumulated again",
+    )
+    test.assertGreater(np.linalg.norm(ctrl.joint_f.grad.numpy()), 0.0)
+
+
 @wp.kernel
 def _joint_qd_loss_kernel(joint_qd: wp.array[float], loss: wp.array[float]):
     loss[0] = 0.3 * joint_qd[9] - 0.7 * joint_qd[13] + 1.1 * joint_qd[3] - 0.4 * joint_qd[16]
@@ -561,6 +596,12 @@ add_function_test(
     TestFeatherstoneAdjoint,
     "test_body_parent_f_wrench_contract",
     test_body_parent_f_wrench_contract,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestFeatherstoneAdjoint,
+    "test_backward_keeps_body_f_ext",
+    test_backward_keeps_body_f_ext,
     devices=get_test_devices(),
 )
 add_function_test(

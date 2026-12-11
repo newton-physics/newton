@@ -1024,39 +1024,9 @@ def compute_link_velocity(
     body_I_s[child] = I_s
 
 
-@wp.kernel
-def accumulate_free_distance_joint_f_to_body_force(
-    joint_type: wp.array[int],
-    joint_child: wp.array[int],
-    joint_qd_start: wp.array[int],
-    joint_f_public: wp.array[float],
-    body_f_ext: wp.array[wp.spatial_vector],
-):
-    """Accumulate FREE/DISTANCE public COM wrenches into the body-force buffer."""
-    joint_id = wp.tid()
-    jtype = joint_type[joint_id]
-    if jtype != JointType.FREE and jtype != JointType.DISTANCE:
-        return
-
-    qd_start = joint_qd_start[joint_id]
-    child = joint_child[joint_id]
-
-    force = wp.vec3(
-        joint_f_public[qd_start + 0],
-        joint_f_public[qd_start + 1],
-        joint_f_public[qd_start + 2],
-    )
-    torque_com = wp.vec3(
-        joint_f_public[qd_start + 3],
-        joint_f_public[qd_start + 4],
-        joint_f_public[qd_start + 5],
-    )
-
-    wp.atomic_add(body_f_ext, child, wp.spatial_vector(force, torque_com))
-
-
-@wp.kernel
-def convert_free_distance_joint_qd_public_to_internal(
+@wp.func
+def _convert_free_distance_joint_qd_public_to_internal(
+    joint_id: int,
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
@@ -1067,7 +1037,6 @@ def convert_free_distance_joint_qd_public_to_internal(
     joint_qd_public: wp.array[float],
     joint_qd_internal: wp.array[float],
 ):
-    joint_id = wp.tid()
     qd_start = joint_qd_start[joint_id]
     qd_end = joint_qd_start[joint_id + 1]
     jtype = joint_type[joint_id]
@@ -1107,6 +1076,32 @@ def convert_free_distance_joint_qd_public_to_internal(
     joint_qd_internal[qd_start + 3] = omega_parent[0]
     joint_qd_internal[qd_start + 4] = omega_parent[1]
     joint_qd_internal[qd_start + 5] = omega_parent[2]
+
+
+@wp.kernel
+def convert_free_distance_joint_qd_public_to_internal(
+    joint_type: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    joint_qd_public: wp.array[float],
+    joint_qd_internal: wp.array[float],
+):
+    _convert_free_distance_joint_qd_public_to_internal(
+        wp.tid(),
+        joint_type,
+        joint_parent,
+        joint_child,
+        joint_qd_start,
+        joint_X_p,
+        body_q,
+        body_com,
+        joint_qd_public,
+        joint_qd_internal,
+    )
 
 
 @wp.kernel
@@ -1201,14 +1196,44 @@ def convert_free_distance_joint_qd_internal_to_public(
 
 
 @wp.kernel
-def convert_free_distance_joint_f_public_to_internal(
+def prepare_free_distance_joint_inputs(
     joint_type: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    joint_qd_public: wp.array[float],
     joint_f_public: wp.array[float],
+    body_f_ext: wp.array[wp.spatial_vector],
+    joint_qd_internal: wp.array[float],
     joint_f_internal: wp.array[float],
 ):
-    """Copy non-free joint forces; FREE/DISTANCE wrenches are routed via body forces."""
+    """Convert the public joint velocities and joint forces of one joint to the solver's inputs.
+
+    Joint velocities go to the internal convention. Joint forces of non-free joints are copied;
+    FREE/DISTANCE wrenches are public COM wrenches and are accumulated into the body-force
+    buffer instead.
+
+    Each thread writes only the DOF range of its own joint and adds to the wrench of its child
+    body, and reads nothing that another thread of this launch writes.
+    """
     joint_id = wp.tid()
+
+    _convert_free_distance_joint_qd_public_to_internal(
+        joint_id,
+        joint_type,
+        joint_parent,
+        joint_child,
+        joint_qd_start,
+        joint_X_p,
+        body_q,
+        body_com,
+        joint_qd_public,
+        joint_qd_internal,
+    )
+
     qd_start = joint_qd_start[joint_id]
     qd_end = joint_qd_start[joint_id + 1]
     jtype = joint_type[joint_id]
@@ -1217,6 +1242,21 @@ def convert_free_distance_joint_f_public_to_internal(
         for i in range(qd_start, qd_end):
             joint_f_internal[i] = joint_f_public[i]
         return
+
+    force = wp.vec3(
+        joint_f_public[qd_start + 0],
+        joint_f_public[qd_start + 1],
+        joint_f_public[qd_start + 2],
+    )
+    torque_com = wp.vec3(
+        joint_f_public[qd_start + 3],
+        joint_f_public[qd_start + 4],
+        joint_f_public[qd_start + 5],
+    )
+
+    # The accumulation stays in the kernel body: inside a ``wp.func`` it would run a second
+    # time when the backward pass replays the function.
+    wp.atomic_add(body_f_ext, joint_child[joint_id], wp.spatial_vector(force, torque_com))
 
     for i in range(qd_start, qd_end):
         joint_f_internal[i] = 0.0
@@ -1437,6 +1477,7 @@ def eval_rigid_tau(
     body_solve_origin: wp.array[wp.vec3],
     body_fb_s: wp.array[wp.spatial_vector],
     body_f_ext: wp.array[wp.spatial_vector],
+    clear_body_ft_s: int,  # 0 when the caller has zeroed body_ft_s itself
     # outputs
     body_ft_s: wp.array[wp.spatial_vector],
     tau: wp.array[float],
@@ -1451,6 +1492,15 @@ def eval_rigid_tau(
     start = articulation_start[index]
     end = articulation_end[index]
     count = end - start
+
+    # The descendant-wrench accumulator of this articulation starts from zero. Clearing it here
+    # saves the caller a separate fill of the whole array, and is valid when every accumulated
+    # body is the child of a joint of the same articulation. When a joint's parent body belongs
+    # to another articulation, that articulation's thread could clear the entry after this one
+    # has accumulated into it: the caller then zeroes the array before the launch and passes 0.
+    if clear_body_ft_s != 0:
+        for i in range(start, end):
+            body_ft_s[joint_child[i]] = wp.spatial_vector()
 
     # compute joint forces
     for offset in range(count):
@@ -1677,8 +1727,9 @@ def eval_rigid_id_bias_tau(
 
 
 # builds spatial Jacobian J which is an (joint_count*6)x(dof_count) matrix
-@wp.kernel
-def eval_rigid_jacobian(
+@wp.func
+def rigid_jacobian(
+    index: int,
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
     articulation_J_start: wp.array[int],
@@ -1688,9 +1739,6 @@ def eval_rigid_jacobian(
     # outputs
     J: wp.array[float],
 ):
-    # one thread per-articulation
-    index = wp.tid()
-
     joint_start = articulation_start[index]
     joint_end = articulation_end[index]
     joint_count = joint_end - joint_start
@@ -1719,6 +1767,30 @@ def eval_rigid_jacobian(
                     J[J_offset + dense_index(articulation_dof_count, row_start + k, col)] = S[k]
 
             j = joint_ancestor[j]
+
+
+@wp.kernel
+def eval_rigid_jacobian(
+    articulation_start: wp.array[int],
+    articulation_end: wp.array[int],
+    articulation_J_start: wp.array[int],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    # outputs
+    J: wp.array[float],
+):
+    # one thread per-articulation
+    rigid_jacobian(
+        wp.tid(),
+        articulation_start,
+        articulation_end,
+        articulation_J_start,
+        joint_ancestor,
+        joint_qd_start,
+        joint_S_s,
+        J,
+    )
 
 
 @wp.func
@@ -1938,6 +2010,54 @@ def eval_dense_cholesky_batched(
     R_start = R_starts[batch]
 
     dense_cholesky(n, A, R, A_start, R_start, L)
+
+
+@wp.kernel
+def eval_rigid_inertia_cholesky(
+    articulation_start: wp.array[int],
+    articulation_end: wp.array[int],
+    articulation_J_start: wp.array[int],
+    articulation_M_start: wp.array[int],
+    articulation_H_start: wp.array[int],
+    articulation_dof_start: wp.array[int],
+    M_rows: wp.array[int],
+    J_rows: wp.array[int],
+    J_cols: wp.array[int],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_I_s: wp.array[wp.spatial_matrix],
+    R: wp.array[float],
+    # outputs
+    J: wp.array[float],
+    M: wp.array[float],
+    P: wp.array[float],
+    H: wp.array[float],
+    L: wp.array[float],
+):
+    """Joint-space inertia of one articulation per thread and its Cholesky factor, in one launch.
+
+    Builds ``J`` and ``M``, forms ``P = M J`` and ``H = J^T P`` and factors ``H + diag(R)``: the
+    same functions in the same order as :func:`eval_rigid_jacobian`, :func:`eval_rigid_mass`, two
+    :func:`eval_dense_gemm_batched` launches and :func:`eval_dense_cholesky_batched`. Each thread
+    only reads and writes the blocks of its own articulation.
+    """
+    index = wp.tid()
+
+    rigid_jacobian(
+        index, articulation_start, articulation_end, articulation_J_start, joint_ancestor, joint_qd_start, joint_S_s, J
+    )
+
+    joint_start = articulation_start[index]
+    joint_count = articulation_end[index] - joint_start
+    M_start = articulation_M_start[index]
+    J_start = articulation_J_start[index]
+    H_start = articulation_H_start[index]
+    spatial_mass(body_I_s, joint_start, joint_count, M_start, M)
+
+    dense_gemm(M_rows[index], J_cols[index], J_rows[index], False, False, M_start, J_start, J_start, M, J, P)
+    dense_gemm(J_cols[index], J_cols[index], J_rows[index], True, False, J_start, J_start, H_start, J, P, H)
+    dense_cholesky(J_cols[index], H, R, H_start, articulation_dof_start[index], L)
 
 
 @wp.func
