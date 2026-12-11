@@ -534,10 +534,9 @@ class RigidBodySim:
     def _capture_frame(self):
         """Capture and save the current rendered frame as a PNG.
 
-        If ``render_width``/``render_height`` in the render config differ from
-        the viewer's native resolution, the renderer is temporarily resized to
-        the target resolution, re-rendered, captured, then restored — giving
-        true high-res capture without affecting the display window.
+        Capture at the viewer's native framebuffer resolution, then resample
+        to ``render_width``/``render_height`` if needed. Larger output sizes
+        upscale the captured image rather than render additional detail.
         """
         try:
             # Thirdparty
@@ -551,29 +550,17 @@ class RigidBodySim:
         target_h = self._render_config.render_height
         native_w = renderer._screen_width
         native_h = renderer._screen_height
-        needs_hires = target_w != native_w or target_h != native_h
-
-        if needs_hires:
-            # Resize FBOs to target resolution and re-render the scene
-            renderer.resize(target_w, target_h)
-            renderer.render(self.viewer.camera, self.viewer.objects, self.viewer.lines)
-            # Invalidate PBO and cached buffer so they get reallocated at new size
-            self.viewer._pbo = None
-            self.viewer._wp_pbo = None
+        if self._frame_buffer is not None and self._frame_buffer.shape != (native_h, native_w, 3):
             self._frame_buffer = None
 
         frame = self.viewer.get_frame(output=self._frame_buffer)
         if self._frame_buffer is None:
             self._frame_buffer = frame
 
-        if needs_hires:
-            # Restore native (window) resolution and invalidate PBO again
-            renderer.resize()
-            self.viewer._pbo = None
-            self.viewer._wp_pbo = None
-
         frame_np = frame.numpy()
-        image = Image.fromarray(frame_np, mode="RGB")
+        image = Image.fromarray(frame_np)
+        if image.size != (target_w, target_h):
+            image = image.resize((target_w, target_h), resample=Image.Resampling.LANCZOS)
         filename = os.path.join(self._video_folder, f"{self._img_idx:05d}.png")
 
         if self._async_save:
