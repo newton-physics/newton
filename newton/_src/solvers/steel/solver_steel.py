@@ -2256,7 +2256,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     :class:`~newton.NewtonDeprecationWarning`.
             iterations: Number of projected Gauss-Seidel iterations per step.
             baumgarte: Baumgarte position-correction factor of contact and joint-limit rows,
-                as a fraction of the position error removed per step.
+                as a fraction of the position error removed per step. Each loop-closure row's finite
+                error, normalized by the norm of the row's Jacobian, is clamped to 0.5 as a numerical
+                safeguard, which bounds the correction a large gap along a nearly degenerate row asks
+                for in one step.
             cfm: Shift added to the step denominator ``J H^-1 J^T`` of the scalar PGS rows. Drive
                 rows of ``drive_mode="rows"`` use their exact unit response instead, the coupled contact
                 solves of a ``friction_mode`` other than ``"fixed_normal"`` leave it off their contact

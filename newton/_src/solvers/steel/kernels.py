@@ -3805,6 +3805,10 @@ def _accumulate_angular_jacobian_row(
         curr = joint_ancestor[curr]
 
 
+CONNECT_PHI_MAX = wp.constant(0.5)
+"""Bound on a closure row's normalized ``phi``, a numerical safeguard for gaps along nearly degenerate rows."""
+
+
 @wp.func
 def _finish_connect_row(
     group_idx: int,
@@ -3822,7 +3826,8 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    A degenerate row is left inert and returns zero.
+    A finite normalized ``phi`` is clamped to ``CONNECT_PHI_MAX``. A row with ``|J|^2 <= 1e-8`` or a NaN norm is left
+    inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -3835,6 +3840,9 @@ def _finish_connect_row(
         for d in range(n_dofs):
             J_group[group_idx, slot, d] *= inv_norm
         row_phi *= inv_norm
+        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
+        if wp.isfinite(row_phi):
+            row_phi = wp.clamp(row_phi, -CONNECT_PHI_MAX, CONNECT_PHI_MAX)
         row_target *= inv_norm
     else:
         for d in range(n_dofs):
@@ -3932,7 +3940,13 @@ def populate_connect_J_for_size(
     tree (``|J|`` around ``1e-4``), and an unnormalized row would relax a real velocity
     error against a near-zero diagonal. Degenerate rows are left inert (zero ``J``,
     ``phi`` and target). ``connect_row_inv_norm`` keeps each row's factor (zero when
-    inert) so a solved impulse maps back to a force.
+    inert) so a solved impulse maps back to a force. The normalized error is ``phi / |J|``;
+    near a singular configuration ``|J|`` is small, and an open gap along that row asks for a
+    joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates the
+    finite normalized error of every closure row (point, hinge and weld rows alike), which bounds
+    the row's Baumgarte position correction; ``J``, the target velocity and the force mapping are
+    unchanged. On a row that is not degenerate, a non-finite normalized error passes through the
+    clamp unchanged.
     """
     group_idx = wp.tid()
     art = group_to_art[group_idx]
