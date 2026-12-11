@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import warp as wp
 
 from ..core import quat_between_axes
@@ -21,7 +22,7 @@ from ..exceptions import NewtonWarning
 from ..geometry import ShapeFlags
 from ..sim.builder import ModelBuilder
 from . import utils as usd
-from ._body_mass import MassInputCollider
+from ._body_mass import MassInputCollider, _quat_matrix
 from ._collision_filters import _collect_filtered_pairs
 from ._mass_properties import _is_enabled_collider, _read_mass_api
 from ._resolution_policy import (
@@ -156,6 +157,12 @@ def _parse_colliders(
     # Approximated colliders whose prim is viewport geometry, and which therefore keep
     # their authored topology as a visual shape. See the approximation pass below.
     approximated_viewport_shapes: set[int] = set()
+
+    # Body rotations of the parser's descriptors, which shape descriptors are relative to.
+    body_rotations: dict[str, Any] = {}
+    if UsdPhysics.ObjectType.RigidBody in ret_dict:
+        for body_path, body_desc in zip(*ret_dict[UsdPhysics.ObjectType.RigidBody], strict=False):
+            body_rotations[str(body_path)] = body_desc.rotation
 
     for key, value in ret_dict.items():
         if key in {
@@ -533,11 +540,10 @@ def _parse_colliders(
                             # A collider on the body prim shares the body's MassAPI.
                             mass_api=None if path == body_path else _read_mass_api(prim),
                             prim_xform=local_xform,
-                            # The body frame is unscaled, so the collider's world scale magnitude applies,
-                            # with the signs of the descriptor scale that matches local_xform's rotation.
-                            prim_scale=tuple(
-                                math.copysign(abs(float(world)), float(local))
-                                for world, local in zip(scale, shape_spec.localScale, strict=True)
+                            prim_scale=_collider_prim_scale(
+                                xform_cache.GetLocalToWorldTransform(prim),
+                                body_rotations.get(body_path),
+                                shape_spec.localRot,
                             ),
                         )
                     )
@@ -585,3 +591,23 @@ def _physx_convex_decomposition_kwargs(prim: Usd.Prim, resolver: SchemaResolverM
         return ()
     # CoACD enforces the hull-count limit only when merging is enabled.
     return (("max_convex_hull", max_hulls), ("merge", True))
+
+
+def _gf_quat_matrix(quat) -> np.ndarray:
+    """Return the rotation matrix of a ``Gf`` quaternion."""
+    return _quat_matrix((*quat.GetImaginary(), quat.GetReal()))
+
+
+def _collider_prim_scale(collider_world, body_rotation, local_rotation) -> tuple[float, float, float]:
+    """Return the signed scale of a collider prim frame relative to its unscaled body frame.
+
+    The body frame of an imported body is unscaled, so the collider prim frame carries the
+    body's scale as well as its own. The signs match ``local_rotation``, so reflections of
+    the collider or inherited from the body keep an authored center of mass in place.
+    """
+    # Gf matrices transform row vectors; transpose to the column-vector convention.
+    linear = np.array(collider_world, dtype=np.float64)[:3, :3].T
+    if body_rotation is not None:
+        linear = _gf_quat_matrix(body_rotation).T @ linear
+    relative = _gf_quat_matrix(local_rotation).T @ linear
+    return tuple(float(v) for v in np.diag(relative))

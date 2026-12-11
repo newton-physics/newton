@@ -8777,7 +8777,8 @@ def Xform "Articulation" (
 
         # Collider newton:inertia overrides its diagonal inertia; a zero-thickness shell keeps
         # its authored mass and inertia although its shell has no volume.
-        for name, geometry in (("Tensor", UsdGeom.Cube), ("Shell", UsdGeom.Sphere), ("Mirrored", UsdGeom.Cube)):
+        names = ("Tensor", "Shell", "Mirrored", "MirroredBody")
+        for name, geometry in zip(names, (UsdGeom.Cube, UsdGeom.Sphere, UsdGeom.Cube, UsdGeom.Cube), strict=True):
             body_prim = UsdGeom.Xform.Define(stage, f"/World/{name}").GetPrim()
             UsdPhysics.RigidBodyAPI.Apply(body_prim)
             collider_prim = geometry.Define(stage, f"/World/{name}/Collider").GetPrim()
@@ -8793,18 +8794,24 @@ def Xform "Articulation" (
             elif name == "Shell":
                 collider_prim.CreateAttribute("newton:massModel", Sdf.ValueTypeNames.Token).Set("shell")
                 collider_prim.CreateAttribute("newton:shellThickness", Sdf.ValueTypeNames.Float).Set(0.0)
-            else:
+            elif name == "Mirrored":
                 # A mirrored collider keeps its authored center of mass in its own frame.
                 UsdGeom.Xformable(collider_prim).AddScaleOp().Set(Gf.Vec3f(-1.0, 1.0, 1.0))
                 collider_mass.CreateCenterOfMassAttr().Set(Gf.Vec3f(0.0, 0.25, 0.0))
+            else:
+                # So does a collider that inherits a reflection and a scale from its body.
+                UsdGeom.Xformable(body_prim).AddScaleOp().Set(Gf.Vec3f(-2.0, -2.0, -2.0))
+                collider_mass.CreateCenterOfMassAttr().Set(Gf.Vec3f(0.25, 0.0, 0.0))
 
         builder = newton.ModelBuilder()
         with self.assertWarnsRegex(UserWarning, "Ignoring body-level density"):
             result = builder.add_usd(stage)
 
-        mirrored_idx = result["path_body_map"]["/World/Mirrored"]
-        np.testing.assert_allclose(np.array(builder.body_com[mirrored_idx]), [0.0, 0.25, 0.0], atol=1e-6)
-        for name, diagonal in (("Tensor", [0.1, 0.2, 0.3]), ("Shell", [0.5, 0.5, 0.5]), ("Mirrored", [0.5] * 3)):
+        for name, com in (("Mirrored", [0.0, 0.25, 0.0]), ("MirroredBody", [-0.5, 0.0, 0.0])):
+            idx = result["path_body_map"][f"/World/{name}"]
+            np.testing.assert_allclose(np.array(builder.body_com[idx]), com, atol=1e-6, err_msg=name)
+        diagonals = {"Tensor": [0.1, 0.2, 0.3], "Shell": [0.5] * 3, "Mirrored": [0.5] * 3, "MirroredBody": [0.5] * 3}
+        for name, diagonal in diagonals.items():
             idx = result["path_body_map"][f"/World/{name}"]
             self.assertAlmostEqual(builder.body_mass[idx], 1.0, places=6, msg=name)
             np.testing.assert_allclose(
