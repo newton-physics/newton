@@ -16,6 +16,7 @@ from ..featherstone.kernels import (
     dense_cholesky,
     dense_index,
     jcalc_motion,
+    jcalc_transform,
     spatial_cross,
     spatial_cross_dual,
     transform_spatial_inertia,
