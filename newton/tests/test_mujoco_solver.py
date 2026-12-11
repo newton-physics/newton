@@ -27,6 +27,7 @@ from newton._src.solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_UNS
 from newton._src.solvers.mujoco.constants import (
     DEFAULT_LIMIT_SOLREF,
     FLOAT64_EPS,
+    MJ_MINMU,
     MJ_MINVAL,
     SOLREF_MODE_FORCE_SPACE,
     SOLREF_MODE_MJCF_DEFAULT,
@@ -15479,6 +15480,44 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         self.assertAlmostEqual(float(actual_solref[0]), expected_ref, delta=abs(expected_ref) * rel_tol)
         self.assertAlmostEqual(float(actual_solref[1]), expected_damp, delta=abs(expected_damp) * rel_tol)
 
+    def test_force_space_zero_friction_pyramid_is_frictionless(self):
+        """Drop zero-friction rows while retaining positive coefficients at MuJoCo's floor."""
+        ke, kd, mass = 1.0e4, 100.0, 5.0
+        for mu, torsional, rolling, condim, scale, expected_dim in (
+            (0.0, 0.0, 0.0, 3, None, 1),
+            (0.0, 0.0, 0.0, 3, 2.0, 1),
+            (MJ_MINMU, 0.0, 0.0, 3, 0.5, 3),
+            (0.0, 0.0, 0.0, 6, None, 1),
+            (0.0, MJ_MINMU, 0.0, 4, None, 4),
+            (0.0, 0.0, MJ_MINMU, 6, None, 6),
+        ):
+            with self.subTest(mu=mu, torsional=torsional, rolling=rolling, condim=condim, scale=scale):
+                model, _ = self._build_box_on_plane(mass=mass, ke=ke, kd=kd)
+                model.shape_material_mu.fill_(mu)
+                model.shape_material_mu_torsional.fill_(torsional)
+                model.shape_material_mu_rolling.fill_(rolling)
+                box_mode = friction_mode_from_condim(condim)
+                ground_mode = newton.ShapeFrictionMode.SLIDING_ROLLING if condim == 6 else box_mode
+                model.shape_material_friction_mode.assign([int(ground_mode), int(box_mode)])
+                solver = SolverMuJoCo(
+                    model, use_mujoco_contacts=False, cone="pyramidal", njmax=48, nconmax=20, iterations=10
+                )
+                pipeline = newton.CollisionPipeline(model)
+                contacts = newton.Contacts(20, 0, device=model.device, per_contact_shape_properties=scale is not None)
+                state_in, state_out = model.state(), model.state()
+                newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+                pipeline.collide(state_in, contacts)
+                if scale is not None:
+                    contacts.rigid_contact_friction.fill_(scale)
+                solver.step(state_in, state_out, model.control(), contacts, 1.0 / 240.0)
+
+                nacon = int(solver.mjw_data.nacon.numpy()[0])
+                self.assertGreater(nacon, 0)
+                np.testing.assert_array_equal(solver.mjw_data.contact.dim.numpy()[:nacon], expected_dim)
+                if expected_dim == 1:
+                    expected = self._expected_force_space_solref(solver, 0, ke=ke, kd=kd)
+                    np.testing.assert_allclose(solver.mjw_data.contact.solref.numpy()[0], expected, rtol=1.0e-4)
+
     @requires("pxr.Usd")
     def test_force_space_contact_solref_from_usd(self):
         """A USD plane with both a raw solref and Newton material gains matches builder authoring at contact."""
@@ -15844,6 +15883,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             {"friction_scale": 2.0},
             {"cone": "elliptic", "kf": 0.0},
             {"per_contact": False, "damping": 5000.0},
+            {"mu": 0.0},
         )
         expected_depth = 5.0 * 9.81 / 1.0e4
         for parameters in cases:
@@ -15851,7 +15891,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                 depth, velocity, dimension, _ = self._simulate_sphere_contact(**parameters)
                 self.assertAlmostEqual(depth / expected_depth, 1.0, delta=0.01)
                 self.assertLess(abs(velocity), 1.0e-5)
-                expected_dim = 1 if parameters.get("kf") == 0.0 else parameters.get("condim", 3)
+                frictionless = parameters.get("kf") == 0.0 or parameters.get("mu") == 0.0
+                expected_dim = 1 if frictionless else parameters.get("condim", 3)
                 self.assertEqual(dimension, expected_dim)
 
     def test_normal_motion_retains_force_space_damping(self):
