@@ -389,11 +389,11 @@ repository examples spend tuning effort, not a shared solver API.
        nearly closed at low iteration counts. The regularization leaves a small
        residual (it is not exact elimination), and an unsupported articulation
        disables elimination for the whole solver with a warning.
-       ``closure_row_basis="eig"`` (the default) builds a closure's rows in
+       The opt-in ``closure_row_basis="eig"`` builds a closure's rows in
        the eigenbasis of each row group, so a direction the tree cannot move
        the closure along (the normal of a tilted planar loop, an unturned hinge
        normal of a Sarrus linkage) stays an inert row instead of a near copy of
-       a live one; ``"world"`` keeps the rows of earlier releases. On CUDA,
+       a live one; the default ``"world"`` builds them along fixed directions. On CUDA,
        branched articulations of one shared
        topology select sparse mass factors automatically from the model's
        structure when contacts use hard point friction or persistent friction

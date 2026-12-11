@@ -1489,7 +1489,7 @@ def test_mimic_held_at_low_iterations(test, device):
     In the parallel four-bar the coupler joint angle is minus the crank angle; a mimic row
     stating the same relationship competes with the connect rows in an iterative sweep. The eliminated error is float32
     rounding of the joint angles (about 6e-8 rad per ulp at 0.6 rad): within 16 ulp with world-axis closure rows, and
-    within 64 ulp with the default rows, whose in-plane directions the elimination regularizes differently.
+    within 64 ulp with eigenbasis rows, whose in-plane directions the elimination regularizes differently.
     """
     for basis, bound in (("world", 1.0e-6), ("eig", 4.0e-6)):
         errors = []
@@ -3958,11 +3958,11 @@ def test_revolute_loop_spatial_loop_stays_rigid(test, device):
 def test_revolute_loop_pre_eliminates_five_rows(test, device):
     """Pre-eliminate every live row of a REVOLUTE closure.
 
-    No hinge of the square moves the closure's anchor along y, so that point row is null: the default rows drop it and
-    pre-eliminate the other four, both hinge rows included. World-axis rows keep a weak y row once the square sags and
-    pre-eliminate all five.
+    No hinge of the square moves the closure's anchor along y, so that point row is null: eigenbasis rows drop it and
+    pre-eliminate the other four, both hinge rows included. The default world-axis rows keep a weak y row once the
+    square sags and pre-eliminate all five.
     """
-    for basis, live in (("default", 4), ("world", 5)):
+    for basis, live in (("default", 5), ("eig", 4)):
         with test.subTest(basis=basis):
             kwargs = {} if basis == "default" else {"closure_row_basis": basis}
             gap, misalignment, _, solver = _run_closure(
@@ -4615,6 +4615,7 @@ def test_closure_rebasis_on_the_support_matches_the_full_walk(test, device):
             update_mass_matrix_interval=1,
             articulation_constraint_max=64,
             deterministic=wp.DeterministicMode.RUN_TO_RUN,
+            closure_row_basis="eig",
         )
 
     support = make()
@@ -4755,15 +4756,15 @@ def check_tilted_closure_point_rows(test, device, closure):
     The tree cannot reach ``dn``, so each step leaves ``beta * dn`` of it (the miss along the plane normal), and the
     in-plane miss is zero. World-axis rows give the plane normal's dominant world axis a row of norm about
     ``tilt * |J|`` that normalization turns into a copy of an in-plane row with the target ``dn / tan(tilt)``: the
-    serial sweep, which ends on that row, misses by about ``beta * dn / tan(tilt)`` in plane. The default basis drops
-    the null row at every tilt.
+    serial sweep, which ends on that row, misses by about ``beta * dn / tan(tilt)`` in plane. The eigenbasis drops
+    the null row at every tilt. ``"world"`` is the default, so the test passes no basis for it.
     """
     dn = 1.0e-4
     for tilt in _TILTS:
         orientation = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt)
-        for basis in ("default", "world"):
+        for basis in ("eig", "world"):
             with test.subTest(tilt=tilt, basis=basis):
-                kwargs = {} if basis == "default" else {"closure_row_basis": basis}
+                kwargs = {"closure_row_basis": "eig"} if basis == "eig" else {}
                 point, _, normal = _tilted_linkage_misses(device, closure, orientation, offset=dn, **kwargs)
                 along, in_plane = _split(point, normal)
                 if basis == "world":
@@ -4792,9 +4793,9 @@ def test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane(test, device)
     for tilt in _TILTS:
         # Local z (the plane normal) to (cos(tilt), 0, sin(tilt)); local x to (sin(tilt), 0, -cos(tilt)).
         orientation = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.5 * np.pi - tilt)
-        for basis in ("default", "world"):
+        for basis in ("eig", "world"):
             with test.subTest(tilt=tilt, basis=basis, rows="rotation"):
-                kwargs = {} if basis == "default" else {"closure_row_basis": basis}
+                kwargs = {"closure_row_basis": "eig"} if basis == "eig" else {}
                 _, angular, normal = _tilted_linkage_misses(device, "fixed", orientation, twist=dr, **kwargs)
                 about_normal, in_plane = _split(angular, normal)
                 if basis == "world":
@@ -4807,7 +4808,7 @@ def test_tilted_weld_closure_keeps_out_of_plane_error_out_of_plane(test, device)
 def test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane(test, device):
     """A free planar four-bar closed by a REVOLUTE joint tumbles through every tilt; its in-plane rows stay solved.
 
-    The closure's anchors are ``dn`` apart along the hinge axis, which the tree cannot reach. With the default rows the
+    The closure's anchors are ``dn`` apart along the hinge axis, which the tree cannot reach. With eigenbasis rows the
     in-plane miss of every step is what the same tumble shows without ``dn``, the convergence of the sweep; world-axis
     rows turn ``dn`` into in-plane misses of up to ``0.5 * beta * dn / tan(tilt)`` at the small tilts the tumble passes
     through.
@@ -4831,9 +4832,9 @@ def test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane(test, d
             state_0, state_1 = state_1, state_0
         return worst
 
-    reference = worst_in_plane(0.0)
-    test.assertLess(worst_in_plane(dn), reference + 1.0e-3 * _BETA * dn)
-    test.assertGreater(worst_in_plane(dn, closure_row_basis="world"), 10.0 * _BETA * dn)
+    reference = worst_in_plane(0.0, closure_row_basis="eig")
+    test.assertLess(worst_in_plane(dn, closure_row_basis="eig"), reference + 1.0e-3 * _BETA * dn)
+    test.assertGreater(worst_in_plane(dn), 10.0 * _BETA * dn)
 
 
 def test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row(test, device):
@@ -4853,7 +4854,7 @@ def test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge
     """
     dr = 1.0e-4
     for psi in (0.05, 0.3):
-        for basis in ("default", "world"):
+        for basis in ("eig", "world"):
             with test.subTest(psi=psi, basis=basis):
                 b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
                 inertia = wp.mat33(np.eye(3) * 0.01)
@@ -4877,7 +4878,7 @@ def test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge
                 )
                 b.joint_q[1] = psi
                 model = b.finalize(device=device)
-                kwargs = {} if basis == "default" else {"closure_row_basis": basis}
+                kwargs = {"closure_row_basis": "eig"} if basis == "eig" else {}
                 solver = SolverSteel(model, iterations=32, baumgarte=_BETA, **kwargs)
                 state_0, state_1 = model.state(), model.state()
                 newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
@@ -4942,7 +4943,7 @@ def test_flat_parallelogram_closure_keeps_its_weak_live_row(test, device):
     """
     for closure in ("ball", "revolute"):
         with test.subTest(closure=closure):
-            test.assertLess(_flat_parallelogram_coupler_rate(device, closure), 1.0e-2)
+            test.assertLess(_flat_parallelogram_coupler_rate(device, closure, closure_row_basis="eig"), 1.0e-2)
 
 
 def test_weak_closure_row_next_to_a_kinematic_column_stays_live(test, device):
@@ -4997,7 +4998,7 @@ def test_weak_closure_row_next_to_a_kinematic_column_stays_live(test, device):
                 child_xform=wp.transform(wp.vec3(*(-origins[3])), wp.quat_identity()),
             )
             model = b.finalize(device=device)
-            solver = SolverSteel(model, iterations=8, baumgarte=_BETA)
+            solver = SolverSteel(model, iterations=8, baumgarte=_BETA, closure_row_basis="eig")
             state_0, state_1 = model.state(), model.state()
             newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
             solver.step(state_0, state_1, model.control(), None, _DT)
@@ -5007,7 +5008,7 @@ def test_weak_closure_row_next_to_a_kinematic_column_stays_live(test, device):
 def test_closure_row_basis_rejects_unknown_values(test, device):
     """Construction rejects a closure row basis other than "eig" and "world"."""
     model = _build_four_bar().finalize(device=device)
-    test.assertEqual(SolverSteel(model).closure_row_basis, "eig")
+    test.assertEqual(SolverSteel(model).closure_row_basis, "world")
     for value in ("auto", "hinge"):
         with test.assertRaisesRegex(ValueError, "closure_row_basis"):
             SolverSteel(model, closure_row_basis=value)

@@ -2253,7 +2253,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_color_order: Literal["contact", "longest_first"] = "contact",
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
-        closure_row_basis: Literal["eig", "world"] = "eig",
+        closure_row_basis: Literal["world", "eig"] = "world",
     ):
         """Create a Steel solver for a finalized model.
 
@@ -2840,22 +2840,21 @@ class SolverSteel(SolverBase, CouplingInterface):
                 :class:`NotImplementedError`. Construction-only.
             closure_row_basis: Directions of a loop-closing joint's rows: its three point rows, a FIXED
                 closure's three rotation rows and a REVOLUTE closure's two hinge-alignment rows. Each row is
-                normalized, and a row whose norm is below ``1e-4`` is inert. ``"eig"`` (the default) builds each
-                group along the eigenvectors of its Gram matrix ``R R^T`` (``R`` the group's rows over the
-                articulation's DOFs, taken along the world axes or, for the hinge rows, the parent frame's two hinge
-                normals), and a row is also inert below ``1e-5`` of the largest row norm of its group. A direction
-                the tree cannot move the closure along is then an exactly null row in every orientation of the
-                loop, and it stays inert: the plane normal of a planar loop, or on a spatial loop such as a Sarrus
-                linkage a hinge normal that no joint of the loop turns. ``"world"`` builds the point and FIXED
-                rotation rows along the world axes and the hinge rows along the parent frame's hinge normals. Such a
-                row has a small but nonzero norm once the loop turns away from it, and normalization scales it into
-                a near copy of a live row, which makes the closure's ``J H^-1 J^T`` singular. An error that the tree
-                cannot correct (float rounding or an authored anchor offset ``dn``) then turns into a miss along
-                the live row: on a planar loop tilted by ``tilt`` out of a world-axis plane, an in-plane miss of
-                about ``0.5 * baumgarte * dn / tan(tilt)``. ``"world"`` keeps the rows of earlier releases for
-                reproducing their results. The basis applies to the matrix-free and pre-elimination closure rows,
-                and the closure forces in :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` use each
-                row's direction. Other values raise :class:`ValueError`. Construction-only.
+                normalized, and a row whose norm is below ``1e-4`` is inert. ``"world"`` (the default) builds the
+                point and FIXED rotation rows along the world axes and the hinge rows along the parent frame's hinge
+                normals. A row along a direction the tree cannot move the closure along has a small but nonzero norm
+                once the loop turns away from it, and normalization scales it into a near copy of a live row, which
+                makes the closure's ``J H^-1 J^T`` singular. An error that the tree cannot correct (float rounding or
+                an authored anchor offset ``dn``) then turns into a miss along the live row: on a planar loop tilted
+                by ``tilt`` out of a world-axis plane, an in-plane miss of about ``0.5 * baumgarte * dn / tan(tilt)``.
+                ``"eig"`` (opt-in) builds each group along the eigenvectors of its Gram matrix ``R R^T`` (``R`` the
+                group's rows over the articulation's responding DOFs), and a row is also inert below ``1e-5`` of the
+                largest row norm of its group, which drops such a direction in every orientation of the loop: the
+                plane normal of a planar loop, or on a spatial loop such as a Sarrus linkage a hinge normal that no
+                joint of the loop turns. Its trajectories differ from ``"world"`` on every loop-closed model. The
+                basis applies to the matrix-free and pre-elimination closure rows, and the closure forces in
+                :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` use each row's direction. Other values
+                raise :class:`ValueError`. Construction-only.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
