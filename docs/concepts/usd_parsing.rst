@@ -804,19 +804,22 @@ Each enabled collider contributes mass to its body:
    else the body's effective ``physics:density`` when the body has no effective mass, else
    the density of its bound ``UsdPhysics.MaterialAPI``, else the builder's default shape
    density.  Densities are in stage units.
-2. A collider with effective ``physics:mass`` and inertia uses them, with its
-   ``physics:centerOfMass`` and ``physics:principalAxes`` in the collider prim's frame.
-3. Otherwise its inertia is derived from its geometry.  When ``NewtonMassAPI`` is applied to
-   the collider, ``newton:massModel`` controls whether inertia is derived from the full
-   volume (``"solid"``, default) or a thin shell at the surface (``"shell"``).  For shell
-   shapes, ``newton:shellThickness`` sets the wall thickness [m] measured inward from the
-   outer surface; the sentinel ``-inf`` (default) falls back to ``newton:contactMargin``.
-   An effective collider ``physics:centerOfMass`` moves this mass, and its inertia is
-   expressed about that point.
+2. Its inertia is its effective ``newton:inertia``, else its effective
+   ``physics:diagonalInertia`` rotated by ``physics:principalAxes``, in the collider prim's
+   frame, independently of where its mass comes from.
+3. Otherwise its inertia is derived from its geometry and scaled to its mass.  When
+   ``NewtonMassAPI`` is applied to the collider, ``newton:massModel`` controls whether
+   inertia is derived from the full volume (``"solid"``, default) or a thin shell at the
+   surface (``"shell"``).  For shell shapes, ``newton:shellThickness`` sets the wall
+   thickness [m] measured inward from the outer surface; the sentinel ``-inf`` (default)
+   falls back to ``newton:contactMargin``.  An effective collider ``physics:centerOfMass``
+   (in the collider prim's frame, including its scale) moves this mass, and its inertia is
+   expressed about that point.  Without it, the geometric center of mass is used.
 
 Mesh colliders contribute the mass of the authored mesh, not of its collision approximation.
-A collider that cannot contribute mass, such as one with zero volume, is skipped with a
-warning when the body or the collider applies ``UsdPhysics.MassAPI``.
+A body that authors effective mass, inertia, and center of mass does not use its colliders.
+For other bodies, a collider that cannot contribute mass, such as one with zero volume, is
+skipped, with a warning when the body or the collider applies ``UsdPhysics.MassAPI``.
 
 The body's own ``UsdPhysics.MassAPI`` then takes precedence over the collider aggregate:
 
@@ -829,7 +832,7 @@ The body's own ``UsdPhysics.MassAPI`` then takes precedence over the collider ag
 3. When ``physics:mass`` is effective but inertia is not, the collider inertia is scaled by
    ``authored_mass / collider_mass``.  Without collider mass, the body gets the inertia of a
    solid sphere of radius 0.1 [m] with the authored mass.
-4. When ``physics:centerOfMass`` is effective but mass is not, the collider inertia is
+4. When ``physics:centerOfMass`` is effective but inertia is not, the collider inertia is
    expressed about the authored center of mass.
 
 A body with mass but no inertia gets the inertia of a sphere of the builder's default shape

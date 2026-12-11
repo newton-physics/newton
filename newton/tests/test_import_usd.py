@@ -8587,7 +8587,8 @@ def Xform "Articulation" (
                     UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
 
         builder = newton.ModelBuilder()
-        result = builder.add_usd(stage)
+        with self.assertWarnsRegex(UserWarning, "diagonalInertia must have finite, nonnegative components"):
+            result = builder.add_usd(stage)
 
         def inertia(name):
             return np.array(builder.body_inertia[result["path_body_map"][f"/World/{name}"]]).reshape(3, 3)
@@ -8738,7 +8739,7 @@ def Xform "Articulation" (
         Collider MassAPI values are in the collider prim's frame, also for axial shapes,
         and a body density is ignored when the body authors its mass.
         """
-        from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdShade
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
         stage = Usd.Stage.CreateInMemory()
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -8774,9 +8775,35 @@ def Xform "Articulation" (
         sphere.AddTranslateOp().Set(Gf.Vec3d(0.3, 0.0, 0.0))
         UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
 
+        # Collider newton:inertia overrides its diagonal inertia; a zero-thickness shell keeps
+        # its authored mass and inertia although its shell has no volume.
+        for name, geometry in (("Tensor", UsdGeom.Cube), ("Shell", UsdGeom.Sphere)):
+            body_prim = UsdGeom.Xform.Define(stage, f"/World/{name}").GetPrim()
+            UsdPhysics.RigidBodyAPI.Apply(body_prim)
+            collider_prim = geometry.Define(stage, f"/World/{name}/Collider").GetPrim()
+            UsdPhysics.CollisionAPI.Apply(collider_prim)
+            collider_mass = UsdPhysics.MassAPI.Apply(collider_prim)
+            collider_mass.CreateMassAttr().Set(1.0)
+            collider_mass.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(0.5, 0.5, 0.5))
+            collider_prim.AddAppliedSchema("NewtonMassAPI")
+            if name == "Tensor":
+                collider_prim.CreateAttribute("newton:inertia", Sdf.ValueTypeNames.DoubleArray).Set(
+                    [0.1, 0.2, 0.3, 0.0, 0.0, 0.0]
+                )
+            else:
+                collider_prim.CreateAttribute("newton:massModel", Sdf.ValueTypeNames.Token).Set("shell")
+                collider_prim.CreateAttribute("newton:shellThickness", Sdf.ValueTypeNames.Float).Set(0.0)
+
         builder = newton.ModelBuilder()
         with self.assertWarnsRegex(UserWarning, "Ignoring body-level density"):
             result = builder.add_usd(stage)
+
+        for name, diagonal in (("Tensor", [0.1, 0.2, 0.3]), ("Shell", [0.5, 0.5, 0.5])):
+            idx = result["path_body_map"][f"/World/{name}"]
+            self.assertAlmostEqual(builder.body_mass[idx], 1.0, places=6, msg=name)
+            np.testing.assert_allclose(
+                np.array(builder.body_inertia[idx]).reshape(3, 3), np.diag(diagonal), atol=1e-6, err_msg=name
+            )
 
         axial_idx = result["path_body_map"]["/World/Axial"]
         self.assertAlmostEqual(builder.body_mass[axial_idx], 2.0, places=6)

@@ -41,7 +41,7 @@ def _owns_descendants(prim: Usd.Prim) -> bool:
     return not (_is_disabled_rigid_body(prim) and usd.physics_parser_skips_disabled_bodies())
 
 
-def _read_mass_api(prim: Usd.Prim, *, read_newton_inertia: bool = False) -> MassAPIValues | None:
+def _read_mass_api(prim: Usd.Prim) -> MassAPIValues | None:
     """Return the prim's ``MassAPI`` values, or ``None`` when the schema is not applied.
 
     Blocked attributes read as ``None``; schema fallbacks are passed through and
@@ -56,7 +56,7 @@ def _read_mass_api(prim: Usd.Prim, *, read_newton_inertia: bool = False) -> Mass
     diag = mass_api.GetDiagonalInertiaAttr().Get()
     axes = mass_api.GetPrincipalAxesAttr().Get()
     inertia = None
-    if read_newton_inertia and usd.has_applied_api_schema(prim, "NewtonMassAPI"):
+    if usd.has_applied_api_schema(prim, "NewtonMassAPI"):
         inertia = usd.get_attribute(prim, "newton:inertia")
     return MassAPIValues(
         mass=mass_api.GetMassAttr().Get(),

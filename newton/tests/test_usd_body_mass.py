@@ -120,6 +120,41 @@ class TestUsdBodyMass(unittest.TestCase):
             )
         )
 
+        # A collider with density and inertia but no mass, given as a direct record with a tuple transform.
+        density_inertia = builder.add_body()
+        colliders.append(
+            MassInputCollider(
+                body=density_inertia,
+                label="/density_inertia",
+                type=newton.GeoType.BOX,
+                xform=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+                scale=(0.5, 0.5, 0.5),
+                density=1000.0,
+                mass_api=MassAPIValues(density=2.0, diagonal_inertia=(1.0, 2.0, 3.0)),
+            )
+        )
+        # Collider newton:inertia, and a zero-thickness shell that keeps its authored values.
+        collider_tensor = builder.add_body()
+        colliders.append(
+            MassInputCollider(
+                body=collider_tensor,
+                label="/collider_tensor",
+                type=newton.GeoType.SPHERE,
+                xform=wp.transform_identity(),
+                scale=(0.2, 0.0, 0.0),
+                density=1000.0,
+                is_solid=False,
+                thickness=0.0,
+                mass_api=MassAPIValues(mass=1.0, diagonal_inertia=(5.0, 5.0, 5.0), inertia=(0.1, 0.2, 0.3, 0, 0, 0)),
+            )
+        )
+        # An authored body mass and center of mass: the collider inertia is expressed about that point.
+        offset_com = builder.add_body()
+        offset_cube = builder.add_shape_box(
+            offset_com, xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()), hx=0.5, hy=0.5, hz=0.5, cfg=zero
+        )
+        colliders.append(MassInputCollider.from_shape(builder, offset_cube, label="/offset_cube", density=2.0))
+
         bodies = [
             MassInputBody(body=aggregate, label="/aggregate", mass_api=MassAPIValues()),
             MassInputBody(body=scaled, label="/scaled", mass_api=MassAPIValues(mass=10.0)),
@@ -130,6 +165,11 @@ class TestUsdBodyMass(unittest.TestCase):
                 mass_api=MassAPIValues(mass=1.0, diagonal_inertia=(5.0, 5.0, 5.0), inertia=(1, 2, 3, 0.1, 0, 0)),
             ),
             MassInputBody(body=axial, label="/axial"),
+            MassInputBody(body=density_inertia, label="/density_inertia"),
+            MassInputBody(body=collider_tensor, label="/collider_tensor"),
+            MassInputBody(
+                body=offset_com, label="/offset_com", mass_api=MassAPIValues(mass=4.0, center_of_mass=(0.0, 0.5, 0.0))
+            ),
         ]
         resolve_mass_properties(builder, bodies, colliders, default_density=1000.0)
 
@@ -150,6 +190,41 @@ class TestUsdBodyMass(unittest.TestCase):
         mass, com, inertia = _body_arrays(builder, axial)
         np.testing.assert_allclose(com, [0.05, 0.0, 0.0], atol=1e-7)
         np.testing.assert_allclose(inertia, np.diag([0.01, 0.02, 0.03]), atol=1e-7)
+
+        mass, com, inertia = _body_arrays(builder, density_inertia)
+        self.assertAlmostEqual(mass, 2.0, places=6)
+        np.testing.assert_allclose(inertia, np.diag([1.0, 2.0, 3.0]), atol=1e-6)
+        mass, com, inertia = _body_arrays(builder, collider_tensor)
+        self.assertAlmostEqual(mass, 1.0, places=6)
+        np.testing.assert_allclose(inertia, np.diag([0.1, 0.2, 0.3]), atol=1e-6)
+
+        # The 2 [kg] cube at x = 1 moves to (0, 0.5, 0), then scales to 4 [kg], as in OpenUSD.
+        mass, com, inertia = _body_arrays(builder, offset_com)
+        self.assertAlmostEqual(mass, 4.0, places=6)
+        np.testing.assert_allclose(com, [0.0, 0.5, 0.0], atol=1e-7)
+        expected = 2.0 * (np.eye(3) / 3.0 + 2.0 * (1.25 * np.eye(3) - np.outer([-1.0, 0.5, 0.0], [-1.0, 0.5, 0.0])))
+        np.testing.assert_allclose(inertia, expected, atol=1e-5)
+
+    def test_invalid_inputs_leave_builder_unchanged(self):
+        """Reject invalid densities before writing any body."""
+        builder = newton.ModelBuilder()
+        first = builder.add_body()
+        second = builder.add_body()
+        builder.body_mass[second] = 1.0  # Mass without inertia needs the default density.
+        cube = builder.add_shape_box(first, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+        collider = MassInputCollider.from_shape(builder, cube, label="/cube", density=1000.0)
+        bodies = [
+            MassInputBody(body=first, label="/first"),
+            MassInputBody(body=second, label="/second", mass_api=MassAPIValues()),
+        ]
+        with self.assertRaisesRegex(ValueError, "default_density must be finite and positive"):
+            resolve_mass_properties(builder, bodies, [collider], default_density=0.0)
+        self.assertEqual(builder.body_mass[first], 0.0)
+
+        nan_collider = MassInputCollider.from_shape(builder, cube, label="/nan", density=float("nan"))
+        with self.assertRaisesRegex(ValueError, "density must be finite"):
+            resolve_mass_properties(builder, bodies, [nan_collider], default_density=1000.0)
+        self.assertEqual(builder.body_mass[first], 0.0)
 
 
 if __name__ == "__main__":

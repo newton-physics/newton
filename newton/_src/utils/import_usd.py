@@ -2257,7 +2257,7 @@ def parse_usd(
                 MassInputBody(
                     body=body_id,
                     label=body_path,
-                    mass_api=_read_mass_api(stage.GetPrimAtPath(path), read_newton_inertia=True),
+                    mass_api=_read_mass_api(stage.GetPrimAtPath(path)),
                     scale=tuple(rigid_body_desc.scale),
                 )
             )

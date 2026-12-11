@@ -213,9 +213,14 @@ def _quat_matrix(q: Sequence[float]) -> np.ndarray:
     )
 
 
-def _transform_arrays(transform: wp.transform) -> tuple[np.ndarray, np.ndarray]:
-    values = np.asarray(transform, dtype=np.float64)
-    return values[:3], _quat_matrix(values[3:])
+def _transform_arrays(xform: Transform) -> tuple[np.ndarray, np.ndarray]:
+    """Return the translation and rotation matrix of a ``wp.transform`` or ``(p, q)`` pair."""
+    if isinstance(xform, (tuple, list)) and len(xform) == 2:
+        position, rotation = xform
+    else:
+        values = np.asarray(xform, dtype=np.float64).reshape(-1)
+        position, rotation = values[:3], values[3:]
+    return np.asarray(position, dtype=np.float64).reshape(3), _quat_matrix(rotation)
 
 
 class _MassApiResolver:
@@ -224,7 +229,7 @@ class _MassApiResolver:
     def __init__(self):
         self._warned: set[tuple[str, str]] = set()
 
-    def _warn_once(self, label: str, kind: str, message: str) -> None:
+    def warn_once(self, label: str, kind: str, message: str) -> None:
         if (label, kind) not in self._warned:
             self._warned.add((label, kind))
             warnings.warn(message, NewtonWarning, stacklevel=4)
@@ -241,7 +246,7 @@ class _MassApiResolver:
         if density is not None and math.isfinite(density) and density > 0.0:
             effective_density = float(density)
         elif density is not None and density != 0.0:
-            self._warn_once(
+            self.warn_once(
                 label,
                 "density",
                 f"{label}: authored MassAPI density must be positive and finite; treating it as unspecified.",
@@ -253,7 +258,7 @@ class _MassApiResolver:
             if all(math.isfinite(v) and v >= 0.0 for v in diag):
                 effective_diag = np.array(diag, dtype=np.float64)
             else:
-                self._warn_once(
+                self.warn_once(
                     label,
                     "diagonal_inertia",
                     f"{label}: authored MassAPI diagonalInertia must have finite, nonnegative components; "
@@ -266,7 +271,16 @@ class _MassApiResolver:
         )
 
         axes = values.principal_axes
-        rotation = _quat_matrix(axes) if axes is not None and any(v != 0.0 for v in axes) else None
+        rotation = None
+        if axes is not None and any(v != 0.0 for v in axes):
+            if all(math.isfinite(v) for v in axes):
+                rotation = _quat_matrix(axes)
+            else:
+                self.warn_once(
+                    label,
+                    "principal_axes",
+                    f"{label}: authored MassAPI principalAxes must be finite; treating it as unspecified.",
+                )
 
         tensor = self._newton_inertia(values.inertia, label)
         return _Effective(
@@ -290,7 +304,7 @@ class _MassApiResolver:
                 problem = "is not positive semidefinite"
             else:
                 return tensor
-        self._warn_once(label, "inertia", f"Body {label}: newton:inertia {problem}. Ignoring.")
+        self.warn_once(label, "inertia", f"{label}: newton:inertia {problem}. Ignoring.")
         return None
 
 
@@ -300,18 +314,23 @@ class _UnitGeometry:
     def __init__(self):
         self._cache: dict[tuple, tuple[float, np.ndarray, np.ndarray]] = {}
 
-    def get(self, collider: MassInputCollider) -> tuple[float, np.ndarray, np.ndarray]:
+    def get(self, collider: MassInputCollider, *, solid: bool = False) -> tuple[float, np.ndarray, np.ndarray]:
+        """Return the unit-density volume, center of mass, and inertia in the shape frame.
+
+        With ``solid``, hollow geometry is integrated as solid geometry instead.
+        """
+        is_solid = True if solid else bool(collider.is_solid)
         key = (
             int(collider.type),
             tuple(float(s) for s in collider.scale),
             id(collider.src),
-            bool(collider.is_solid),
+            is_solid,
             float(collider.thickness),
         )
         cached = self._cache.get(key)
         if cached is None:
             volume, com, inertia = compute_inertia_shape(
-                collider.type, collider.scale, collider.src, 1.0, collider.is_solid, collider.thickness
+                collider.type, collider.scale, collider.src, 1.0, is_solid, collider.thickness
             )
             cached = (
                 float(volume),
@@ -342,33 +361,44 @@ def _resolve_colliders(
             continue
         strict = row in strict_rows
         values = resolver.resolve(collider.mass_api, collider.label)
-        volume, unit_com, unit_inertia = geometry.get(collider)
-
-        authored_frame = False
-        if values.mass is not None and values.has_inertia:
-            if volume > 0.0:
-                authored_frame = True
-                mass = values.mass
-                center = np.zeros(3) if values.center_of_mass is None else values.center_of_mass
-                center = center * np.asarray(collider.prim_scale, dtype=np.float64)
-                inertia = values.inertia_tensor()
-            elif strict:
-                warnings.warn(
-                    f"Skipping collider {collider.label}: unable to derive positive collider volume "
-                    "from authored shape parameters.",
-                    NewtonWarning,
-                    stacklevel=3,
-                )
-        elif values.applied and values.mass is None and values.raw_mass is not None and values.raw_mass != 0.0:
-            warnings.warn(
-                f"Skipping collider {collider.label}: authored MassAPI mass must be positive and finite "
-                "to derive volume and density.",
-                NewtonWarning,
-                stacklevel=3,
+        if values.applied and values.mass is None and values.raw_mass is not None and values.raw_mass != 0.0:
+            resolver.warn_once(
+                collider.label,
+                "mass",
+                f"{collider.label}: authored MassAPI mass must be positive and finite; "
+                "deriving the collider mass from its density.",
             )
 
-        if not authored_frame:
-            if volume <= 0.0:
+        # As in OpenUSD, mass, inertia, and center of mass are resolved independently.
+        density = None
+        if values.mass is None:
+            body = body_values[row]
+            if values.density is not None:
+                density = values.density
+            elif body.density is not None and body.mass is None:
+                density = body.density
+            else:
+                density = collider.density
+            if density <= 0.0:
+                continue
+
+        geometry_volume, geometry_com, geometry_inertia = 0.0, None, None
+        if values.mass is not None and values.has_inertia:
+            if values.center_of_mass is None:
+                # Only the center of mass is needed; use the solid geometry, as for a zero-thickness shell.
+                solid_volume, geometry_com, _ = geometry.get(collider, solid=True)
+                if solid_volume <= 0.0:
+                    if strict:
+                        warnings.warn(
+                            f"Skipping collider {collider.label}: unable to derive positive collider volume "
+                            "from authored shape parameters.",
+                            NewtonWarning,
+                            stacklevel=3,
+                        )
+                    continue
+        else:
+            geometry_volume, geometry_com, geometry_inertia = geometry.get(collider)
+            if geometry_volume <= 0.0:
                 if strict:
                     warnings.warn(
                         f"Skipping collider {collider.label} in mass aggregation: "
@@ -377,31 +407,29 @@ def _resolve_colliders(
                         stacklevel=3,
                     )
                 continue
-            if values.mass is not None:
-                density = values.mass / volume
-            elif values.density is not None:
-                density = values.density
-            else:
-                body = body_values[row]
-                density = body.density if body.density is not None and body.mass is None else collider.density
-            if density <= 0.0:
-                continue
-            mass = density * volume
-            center = unit_com
-            inertia = unit_inertia * density
 
-        frame = collider.xform if collider.prim_xform is None else collider.prim_xform
-        position, rotation = _transform_arrays(frame if authored_frame else collider.xform)
-        center = position + rotation @ center
-        inertia = rotation @ inertia @ rotation.T
-        if not authored_frame and values.center_of_mass is not None:
-            # An authored collider center of mass moves the geometric mass; express its inertia about it.
-            frame_position, frame_rotation = _transform_arrays(frame)
+        mass = values.mass if values.mass is not None else density * geometry_volume
+        shape_position, shape_rotation = _transform_arrays(collider.xform)
+        if collider.prim_xform is None:
+            prim_position, prim_rotation = shape_position, shape_rotation
+        else:
+            prim_position, prim_rotation = _transform_arrays(collider.prim_xform)
+
+        if values.center_of_mass is not None:
             authored = values.center_of_mass * np.asarray(collider.prim_scale, dtype=np.float64)
-            authored = frame_position + frame_rotation @ authored
-            offset = authored - center
-            inertia = inertia + mass * (np.dot(offset, offset) * np.eye(3) - np.outer(offset, offset))
-            center = authored
+            center = prim_position + prim_rotation @ authored
+        else:
+            center = shape_position + shape_rotation @ geometry_com
+
+        if values.has_inertia:
+            # Authored inertia is about the collider's center of mass, in its prim frame.
+            inertia = prim_rotation @ values.inertia_tensor() @ prim_rotation.T
+        else:
+            inertia = shape_rotation @ (geometry_inertia * (mass / geometry_volume)) @ shape_rotation.T
+            if values.center_of_mass is not None:
+                # An authored center of mass moves the geometric mass; express its inertia about it.
+                offset = center - (shape_position + shape_rotation @ geometry_com)
+                inertia = inertia + mass * (np.dot(offset, offset) * np.eye(3) - np.outer(offset, offset))
         rows.append(row)
         masses.append(mass)
         centers.append(center)
@@ -465,15 +493,16 @@ def resolve_mass_properties(
     - A collider's mass comes from its authored mass, else its authored density, else the
       density of its body when the body authors no mass, else its
       :attr:`~MassInputCollider.density`.
-    - A collider's authored mass properties are in its prim frame. A collider that
-      authors mass and inertia uses them. Otherwise an authored center of mass moves the
-      collider's geometric mass, and its inertia is expressed about that point.
+    - A collider's mass, inertia, and center of mass are resolved independently. Its
+      authored values are in its prim frame; ``newton:inertia`` takes precedence over its
+      diagonal inertia and principal axes. Without authored inertia, the inertia comes from
+      the collider geometry scaled to its mass, expressed about the authored center of mass
+      when there is one. Without an authored center of mass, the geometric one is used.
     - A body's ``newton:inertia`` takes precedence over its diagonal inertia and principal
       axes, which take precedence over the collider aggregate. An authored body mass
       without authored inertia rescales the collider aggregate, or uses a solid sphere of
       radius 0.1 [m] when no collider contributes mass. An authored body center of mass
-      replaces the aggregate one; the aggregate inertia moves to it only when the body
-      authors no mass.
+      replaces the aggregate one, and the aggregate inertia is expressed about it.
     - A body with mass but no inertia gets the inertia of a sphere of ``default_density``
       when its body or one of its colliders applies ``MassAPI``.
 
@@ -489,14 +518,24 @@ def resolve_mass_properties(
         colliders: The colliders that contribute mass to these bodies, normally the
             enabled ones. Colliders of other bodies are ignored.
         default_density: Density of the sphere given to a body with mass but no
-            inertia [kg/m^3].
+            inertia [kg/m^3]. It must be positive when such a body exists.
         meters_per_unit: Stage length unit [m], used to size the inertia of a body with
             authored mass and no collider mass.
+
+    Raises:
+        ValueError: If a collider density is negative or not finite, ``meters_per_unit`` is
+            not positive, or a body needs ``default_density`` and it is not positive. The
+            builder is not modified.
     """
     if not bodies:
         return
-    resolver = _MassApiResolver()
+    if not (math.isfinite(meters_per_unit) and meters_per_unit > 0.0):
+        raise ValueError(f"meters_per_unit must be finite and positive (got {meters_per_unit}).")
     row_of_body = {body.body: row for row, body in enumerate(bodies)}
+    for collider in colliders:
+        if collider.body in row_of_body and not (math.isfinite(collider.density) and collider.density >= 0.0):
+            raise ValueError(f"Collider {collider.label}: density must be finite and >= 0 (got {collider.density}).")
+    resolver = _MassApiResolver()
     body_values = [resolver.resolve(body.mass_api, body.label) for body in bodies]
 
     collider_mass_api_rows = {
@@ -527,6 +566,8 @@ def resolve_mass_properties(
         inertias = np.concatenate([np.array(initial[3]), inertias.reshape(-1, 3, 3)])
     derived_mass, derived_com, derived_inertia = _aggregate(len(bodies), rows, masses, centers, inertias)
 
+    # Resolve every body before writing any, so an invalid input leaves the builder unchanged.
+    resolved = []
     for row, body in enumerate(bodies):
         values = body_values[row]
         mass, com, inertia = derived_mass[row], derived_com[row], derived_inertia[row]
@@ -534,7 +575,9 @@ def resolve_mass_properties(
             mass, com, inertia = _apply_body_values(body, values, mass, com, inertia, meters_per_unit)
         if values.applied or row in collider_mass_api_rows:
             inertia = _inertia_for_massive_body(body, values, mass, com, inertia, default_density)
-        _write_body(builder, body.body, mass, com, inertia)
+        resolved.append((body.body, mass, com, inertia))
+    for body, mass, com, inertia in resolved:
+        _write_body(builder, body, mass, com, inertia)
 
 
 def _apply_body_values(
@@ -576,10 +619,10 @@ def _apply_body_values(
 
     if values.center_of_mass is not None:
         com = values.center_of_mass * np.asarray(body.scale, dtype=np.float64)
-        if not values.has_inertia and values.mass is None:
+        if not values.has_inertia and derived_mass > 0.0:
             # The collider inertia is about the collider center of mass; express it about the authored one.
             offset = com - derived_com
-            inertia = inertia + derived_mass * (np.dot(offset, offset) * np.eye(3) - np.outer(offset, offset))
+            inertia = inertia + mass * (np.dot(offset, offset) * np.eye(3) - np.outer(offset, offset))
     else:
         com = derived_com
     return mass, com, inertia
@@ -597,6 +640,11 @@ def _inertia_for_massive_body(
     if np.max(inertia) != 0.0:
         return inertia
     if mass > 0.0:
+        if not (math.isfinite(default_density) and default_density > 0.0):
+            raise ValueError(
+                f"Body {body.label} has mass but no inertia; default_density must be finite and positive "
+                f"to derive it (got {default_density})."
+            )
         radius = (3.0 * mass / default_density / (4.0 * np.pi)) ** (1.0 / 3.0)
         inertia = np.eye(3) * (0.4 * mass * radius**2)
         # Matches the importer's historical convention: the sphere is shifted to the body origin.
