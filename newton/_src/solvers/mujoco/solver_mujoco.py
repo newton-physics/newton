@@ -9587,14 +9587,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 if info is not None:
                     actuator_custom_attr_idx[actuator] = info["actuator_idx"]
                 if ball_joint >= 0:
-                    for world in range(model.world_count):
-                        row = world * actuators_per_world + actuator_custom_attr_idx[actuator]
-                        authored = (
-                            actuator_custom_attr_idx[actuator] >= 0
-                            and jt_has_forcerange_rows is not None
-                            and bool(jt_has_forcerange_rows[row])
-                        )
-                        actuator_effort_limited[world, actuator] = 0 if authored else 1
+                    actuator_effort_limited[:, actuator] = 1
+                    if info is not None and jt_has_forcerange_rows is not None:
+                        rows = np.arange(model.world_count) * actuators_per_world + info["actuator_idx"]
+                        actuator_effort_limited[:, actuator] = jt_has_forcerange_rows[rows] == 0
             elif newton_idx >= 0:
                 actuator_custom_attr_idx[actuator] = newton_idx
 
