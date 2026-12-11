@@ -190,7 +190,9 @@ For format-specific details, see:
   volume for its mode, which MuJoCo rejects, adds no mass and logs a warning;
   use ``inertia="shell"`` to give flat or open surface meshes mass. An
   ``exact`` mesh whose faces have inconsistent orientation, which MuJoCo also
-  rejects, logs a warning and keeps its signed volume.
+  rejects, logs a warning and keeps its signed volume. Primitive geoms with
+  ``shellinertia="true"`` use MuJoCo's surface-shell mass properties, with
+  ``density`` as mass per area.
 - **URDF**: :meth:`~newton.ModelBuilder.add_urdf` — uses ``<inertial>``
   directly when present; falls back to collision geometry with default density
   otherwise.  By default visual shapes do not contribute mass; however,
