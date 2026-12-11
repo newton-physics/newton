@@ -1475,7 +1475,8 @@ def solve_body_joints(
         axis_limits_lower = wp.spatial_top(axis_limits)
         axis_limits_upper = wp.spatial_bottom(axis_limits)
 
-        for dim in range(3):
+        # only the twist row can have limits or a drive: the two swing rows are locked and solved together below
+        for dim in range(1):
             e = errs[dim]
 
             # analytic gradients of swing-twist decomposition
@@ -1524,6 +1525,25 @@ def solve_body_joints(
             # update deltas
             ang_delta_p += angular_p * d_lambda
             ang_delta_c += angular_c * d_lambda
+
+        # the swing rows couple through both bodies' inertia: corrected one at a time, they mostly turn a slender link
+        # about its long axis once the hinge has turned, and the joint sags out of its hinge plane under load
+        swing_1 = 0.5 * q_p * wp.quat(grad_x[1], grad_y[1], grad_z[1], grad_w[1]) * wp.quat_inverse(q_c)
+        swing_2 = 0.5 * q_p * wp.quat(grad_x[2], grad_y[2], grad_z[2], grad_w[2]) * wp.quat_inverse(q_c)
+        axis_1 = wp.vec3(swing_1[0], swing_1[1], swing_1[2])
+        axis_2 = wp.vec3(swing_2[0], swing_2[1], swing_2[2])
+        rot_p = wp.quat_to_matrix(wp.transform_get_rotation(pose_p))
+        rot_c = wp.quat_to_matrix(wp.transform_get_rotation(pose_c))
+        inv_inertia = rot_p * I_inv_p * wp.transpose(rot_p) + rot_c * I_inv_c * wp.transpose(rot_c)
+        k_11 = dt * wp.dot(axis_1, inv_inertia * axis_1) + angular_compliance / dt
+        k_12 = dt * wp.dot(axis_1, inv_inertia * axis_2)
+        k_22 = dt * wp.dot(axis_2, inv_inertia * axis_2) + angular_compliance / dt
+        det = k_11 * k_22 - k_12 * k_12
+        if det > 0.0:
+            d_lambda_1 = (k_12 * errs[2] - k_22 * errs[1]) / det * angular_relaxation
+            d_lambda_2 = (k_12 * errs[1] - k_11 * errs[2]) / det * angular_relaxation
+            ang_delta_p -= axis_1 * d_lambda_1 + axis_2 * d_lambda_2
+            ang_delta_c += axis_1 * d_lambda_1 + axis_2 * d_lambda_2
 
     if id_p >= 0:
         wp.atomic_add(deltas, id_p, wp.spatial_vector(lin_delta_p, ang_delta_p))
