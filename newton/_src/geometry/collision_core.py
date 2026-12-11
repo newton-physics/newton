@@ -15,6 +15,7 @@ from .collision_convex import (
     create_write_convex_query_result,
 )
 from .contact_data import ContactData
+from .penetration import _box_box_depth
 from .support_function import (
     GenericShapeData,
     GeoTypeEx,
@@ -916,6 +917,80 @@ def _mesh_triangle_is_front_facing_local(
 
 
 @wp.func
+def _mesh_triangle_faces_out_of_box(
+    mesh_id: wp.uint64,
+    tri_idx: int,
+    mesh_scale: wp.vec3,
+    X_mesh_box: wp.transform,
+    box_half: wp.vec3,
+    mesh_depth: float,
+) -> bool:
+    """Check whether a mesh triangle inside a box faces out of it with no other short way out.
+
+    The center of a wide box can lie in front of the plane of a small, slightly
+    tilted triangle far to its side, although the box reaches much further
+    behind that triangle than in front of it. Such a triangle faces the box
+    face nearest to it, and as a one-sided triangle it can leave the box only
+    through another face. When every other face is farther from it than the
+    whole mesh needs to move to leave the box, that contact would be deeper
+    than the pair's penetration. Triangles that straddle the box's surface
+    are left to the center test.
+
+    Args:
+        mesh_id: Mesh BVH ID.
+        tri_idx: Triangle index in the mesh.
+        mesh_scale: Mesh scale [unitless].
+        X_mesh_box: Transform from the box frame to the scaled mesh-local frame.
+        box_half: Box half-extents [m].
+        mesh_depth: Penetration depth [m] of the mesh's bounding box in the box.
+
+    Returns:
+        ``True`` if the triangle lies inside the box, the box surface point
+        nearest to its centroid is in front of it, and every other face of
+        the box is farther from the centroid than ``mesh_depth``.
+    """
+    mesh = wp.mesh_get(mesh_id)
+    v0 = mesh.points[mesh.indices[tri_idx * 3 + 0]]
+    v1 = mesh.points[mesh.indices[tri_idx * 3 + 1]]
+    v2 = mesh.points[mesh.indices[tri_idx * 3 + 2]]
+
+    X_box_mesh = wp.transform_inverse(X_mesh_box)
+    p0 = wp.transform_point(X_box_mesh, wp.cw_mul(v0, mesh_scale))
+    p1 = wp.transform_point(X_box_mesh, wp.cw_mul(v1, mesh_scale))
+    p2 = wp.transform_point(X_box_mesh, wp.cw_mul(v2, mesh_scale))
+    reach = wp.max(wp.abs(p0), wp.max(wp.abs(p1), wp.abs(p2)))
+    if reach[0] > box_half[0] or reach[1] > box_half[1] or reach[2] > box_half[2]:
+        return False
+
+    # Find the nearest box face and the nearest of the five others.
+    nearest = (p0 + p1 + p2) / 3.0
+    gaps = box_half - wp.abs(nearest)
+    axis = int(0)
+    if gaps[1] < gaps[axis]:
+        axis = 1
+    if gaps[2] < gaps[axis]:
+        axis = 2
+    other = box_half[axis] + wp.abs(nearest[axis])
+    for i in range(3):
+        if i != axis:
+            other = wp.min(other, gaps[i])
+    if other <= mesh_depth:
+        return False
+
+    # Test the winding in unscaled mesh-local space, like the center test.
+    nearest[axis] = wp.where(nearest[axis] < 0.0, -box_half[axis], box_half[axis])
+    eps = float(1.0e-12)
+    inv_scale = wp.vec3(
+        1.0 / wp.where(wp.abs(mesh_scale[0]) > eps, mesh_scale[0], wp.where(mesh_scale[0] >= 0.0, eps, -eps)),
+        1.0 / wp.where(wp.abs(mesh_scale[1]) > eps, mesh_scale[1], wp.where(mesh_scale[1] >= 0.0, eps, -eps)),
+        1.0 / wp.where(wp.abs(mesh_scale[2]) > eps, mesh_scale[2], wp.where(mesh_scale[2] >= 0.0, eps, -eps)),
+    )
+    nearest_in_bvh = wp.cw_mul(wp.transform_point(X_mesh_box, nearest), inv_scale)
+    face_normal = wp.cross(v1 - v0, v2 - v0)
+    return wp.dot(face_normal, nearest_in_bvh - v0) > 0.0
+
+
+@wp.func
 def _compute_mesh_vs_hull_query_aabb_tiled(
     mesh_shape: int,
     hull_shape: int,
@@ -968,6 +1043,8 @@ def mesh_vs_convex_midphase(
     shape_source_ptr: wp.array[wp.uint64],
     contact_threshold: float,
     non_mesh_center: wp.vec3,
+    mesh_aabb_lower: wp.vec3,
+    mesh_aabb_upper: wp.vec3,
     triangle_pairs: wp.array[wp.vec3i],
     triangle_pairs_count: wp.array[int],
 ):
@@ -990,6 +1067,8 @@ def mesh_vs_convex_midphase(
         shape_source_ptr: Array of mesh/SDF source pointers
         contact_threshold: Contact candidate distance [m], including margin and gap
         non_mesh_center: Interior point of the convex shape in its scaled local frame [m]
+        mesh_aabb_lower: Lower bound of the mesh in its scaled local frame [m]
+        mesh_aabb_upper: Upper bound of the mesh in its scaled local frame [m]
         triangle_pairs: Output array for triangle pairs (mesh_shape, non_mesh_shape, tri_index)
         triangle_pairs_count: Counter for triangle pairs
     """
@@ -1041,6 +1120,27 @@ def mesh_vs_convex_midphase(
         aabb_upper = wp.vec3(bounds[1, 0], bounds[1, 1], bounds[1, 2])
         center_in_bvh = wp.vec3(bounds[2, 0], bounds[2, 1], bounds[2, 2])
 
+    # A box's center does not tell which side of a triangle inside it the box is on.
+    box_partner = shape_type[non_mesh_shape] == GeoType.BOX
+    box_half = wp.vec3(0.0)
+    mesh_scale = wp.vec3(1.0)
+    mesh_depth = float(0.0)
+    X_mesh_box = wp.transform_identity()
+    if box_partner:
+        box_data = shape_data[non_mesh_shape]
+        box_half = wp.vec3(box_data[0], box_data[1], box_data[2])
+        mesh_data = shape_data[mesh_shape]
+        mesh_scale = wp.vec3(mesh_data[0], mesh_data[1], mesh_data[2])
+        X_mesh_box = wp.transform_multiply(wp.transform_inverse(X_mesh_ws), X_ws)
+        # Moving the mesh's bounding box out of the box takes every triangle out.
+        X_box_mesh = wp.transform_inverse(X_mesh_box)
+        _normal, mesh_depth = _box_box_depth(
+            box_half,
+            0.5 * (mesh_aabb_upper - mesh_aabb_lower),
+            wp.transform_get_rotation(X_box_mesh),
+            wp.transform_point(X_box_mesh, 0.5 * (mesh_aabb_lower + mesh_aabb_upper)),
+        )
+
     # Query mesh BVH for overlapping triangles in mesh local space using tiled version
     query = wp.tile_mesh_query_aabb(mesh_id, aabb_lower, aabb_upper)
 
@@ -1048,6 +1148,12 @@ def mesh_vs_convex_midphase(
         result_tile = wp.tile_mesh_query_aabb_next(query)
         tri_index = wp.untile(result_tile)
         if tri_index >= 0 and not _mesh_triangle_is_front_facing_local(mesh_id, center_in_bvh, tri_index):
+            tri_index = -1
+        if (
+            tri_index >= 0
+            and box_partner
+            and _mesh_triangle_faces_out_of_box(mesh_id, tri_index, mesh_scale, X_mesh_box, box_half, mesh_depth)
+        ):
             tri_index = -1
 
         # Pair order is unconstrained; append without a block-wide scan and broadcast.

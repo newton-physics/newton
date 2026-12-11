@@ -403,6 +403,37 @@ def test_refinement_triangle_box_tilted_face(test, device):
             np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
 
 
+def test_refinement_triangle_inside_wide_box(test, device):
+    """Keep a thin mesh pressed below a wide box's top face at its true depth.
+
+    The mesh's upper triangles lie inside the box and face its top face, tilted
+    5 degrees toward the box's center a third of a meter to the side. The center
+    is then in front of their planes although the box reaches 45 mm behind them
+    and 5 mm in front, and their only front-side exit crosses the box.
+    """
+    half = np.array([0.55, 0.7, 0.025])
+    depth, tilt = 0.0075, float(np.radians(5.0))
+    plate = newton.Mesh.create_box(
+        0.006, 0.006, 0.001, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+    )
+    vertices = np.asarray(plate.vertices, dtype=np.float32)
+    for offset, swap in product(((-0.12, 0.31), (0.3, -0.45)), (False, True)):
+        with test.subTest(offset=offset, swap=swap):
+            # Lean the plate's upper face toward the box's center.
+            toward = -np.array(offset) / np.linalg.norm(offset)
+            rotation = wp.quat_from_axis_angle(wp.vec3(float(-toward[1]), float(toward[0]), 0.0), tilt)
+            lowest = min(float(wp.quat_rotate(rotation, wp.vec3(vertex))[2]) for vertex in vertices)
+            pose = wp.transform(wp.vec3(offset[0], offset[1], half[2] - depth - lowest), rotation)
+            pa, pb, normals = _contacts(
+                test, device, half, vertices, plate.indices, pose, np.ones(3), swap=swap, triangle=True
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), depth, delta=1.0e-5)
+            # Every contact pushes the mesh up out of the top face.
+            test.assertGreater(float(np.min(normals[:, 2])), np.cos(2.0 * tilt))
+            np.testing.assert_allclose(pa[:, 2], half[2], atol=1.0e-5)
+
+
 def test_refinement_triangle_above_wide_ground(test, device):
     """Report the true gap for a small triangle hovering above a wide ground.
 
@@ -620,6 +651,7 @@ for function in (
     test_refinement_triangle_box_tilted_rest,
     test_refinement_triangle_thin_box_face,
     test_refinement_triangle_box_tilted_face,
+    test_refinement_triangle_inside_wide_box,
     test_refinement_triangle_above_wide_ground,
     test_refinement_resting_box_stack,
     test_refinement_box_hull_depth,

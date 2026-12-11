@@ -2051,6 +2051,8 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
                 shape_source,
                 contact_threshold,
                 shape_interior_point[non_mesh_shape],
+                shape_collision_aabb_lower[mesh_shape],
+                shape_collision_aabb_upper[mesh_shape],
                 triangle_pairs,
                 triangle_pairs_count,
             )

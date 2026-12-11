@@ -1,0 +1,1 @@
+Fix mesh contacts through the whole thickness of a wide box. A mesh triangle inside the box that faces the box face nearest to it is now culled as back-facing when every other face is farther from it than the mesh's bounding box is deep in the box, even if the box's center, far to its side, is in front of its plane.
