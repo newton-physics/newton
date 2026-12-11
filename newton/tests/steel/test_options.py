@@ -1495,9 +1495,11 @@ class TestSteelPrivateApi(unittest.TestCase):
         default to the values that leave the model's per-body and per-shape properties in charge.
         """
         parameters = inspect.signature(SolverSteel.__init__).parameters
-        for opt_in in ("enable_joint_limits", "enable_joint_friction", "contact_compliance"):
+        for opt_in in ("enable_joint_friction", "contact_compliance"):
             with self.subTest(opt_in=opt_in):
                 self.assertIs(parameters[opt_in].default, False)
+        # None ignores joint limits like False, and warns about finite ones.
+        self.assertIsNone(parameters["enable_joint_limits"].default)
         self.assertEqual(parameters["friction_mode"].default, "fixed_normal")
         self.assertIn(".. experimental::", SolverSteel.__doc__)
         for option, default in (

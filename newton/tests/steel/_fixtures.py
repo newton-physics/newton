@@ -26,6 +26,9 @@ from newton.solvers import SolverBase, SolverSteel
 CONTACT_MAX = 8192
 
 
+IGNORED_JOINT_LIMITS_WARNING = "SolverSteel ignores the finite position limits"
+
+
 def printf_capture_is_reliable() -> bool:
     """Whether a test may assert on stdout captured around a kernel's ``wp.printf``.
 
@@ -546,6 +549,7 @@ def _build_v_jaws(tilt_deg: float, geometry: str = "box", device=None):
 # Few iterations and a soft normal law leave the velocity-only point friction rows
 # under-converged, so the tilted pinch leaks drift unless anchors correct it.
 _SQUEEZE_SOLVER = {
+    "enable_joint_limits": False,
     "iterations": 8,
     "velocity_iterations": 0,
     "baumgarte": 0.05,

@@ -1116,7 +1116,12 @@ def _combination_scene(device, restitution=0.0, mimic=False):
 
 
 def _combination_solver(model, **kwargs):
-    options = {"articulation_constraint_max": 128, "free_body_constraint_max": 128, "friction_anchor_beta": 0.0}
+    options = {
+        "enable_joint_limits": False,
+        "articulation_constraint_max": 128,
+        "free_body_constraint_max": 128,
+        "friction_anchor_beta": 0.0,
+    }
     options.update(kwargs)
     return SolverSteel(model, **options)
 
@@ -1547,6 +1552,7 @@ def test_linkage_gripper_holds_lifted_box(test, device):
         with test.subTest(response=response):
             solver = SolverSteel(
                 model,
+                enable_joint_limits=False,
                 **_response(response),
                 iterations=64,
                 friction_anchor_beta=0.0,
@@ -2973,13 +2979,13 @@ def test_explicit_parallel_preserves_eligibility_fallback(test, device):
     """Build a plan for branched trees and fall back to serial traversal for an unbranched chain."""
     model = _build_fingers(device, articulations=1)
     with patch.object(_SteelTreePlan, "build", wraps=_SteelTreePlan.build) as build:
-        solver = SolverSteel(model, parallel_tree=True)
+        solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     build.assert_called_once()
     test.assertIsNotNone(solver._tree_plan)
     test.assertTrue(any(group.lanes > 1 for group in solver._tree_plan.groups))
     test.assertEqual(len(solver._tree_net_wrenches), len(solver._tree_plan.groups))
     model = _build_model(device, chain=True)[0]
-    solver = SolverSteel(model, parallel_tree=True)
+    solver = SolverSteel(model, enable_joint_limits=False, parallel_tree=True)
     test.assertIsNone(solver._tree_plan)
     test.assertEqual(solver._tree_net_wrenches, ())
 
@@ -3243,21 +3249,27 @@ def test_schedule_validation(test, device):
     """Accept the three schedules and reject unknown names and unsupported combinations."""
     model = _schedule_scene(device)
     for schedule in SCHEDULES:
-        test.assertEqual(SolverSteel(model, row_schedule=schedule).row_schedule, schedule)
+        test.assertEqual(SolverSteel(model, enable_joint_limits=False, row_schedule=schedule).row_schedule, schedule)
     with test.assertRaisesRegex(ValueError, "row_schedule"):
-        SolverSteel(model, row_schedule="bad")
+        SolverSteel(model, enable_joint_limits=False, row_schedule="bad")
     for schedule in SCHEDULES[1:]:
         with test.subTest(schedule=schedule):
             set_torsion_radius(model, 0.01)
             with test.assertRaisesRegex(NotImplementedError, "contact torsion.*row_schedule='interleaved'"):
-                SolverSteel(model, row_schedule=schedule)
+                SolverSteel(model, enable_joint_limits=False, row_schedule=schedule)
             set_torsion_radius(model, 0.0)
             with test.assertRaisesRegex(NotImplementedError, "contact_compliance.*row_schedule='interleaved'"):
-                SolverSteel(model, row_schedule=schedule, contact_compliance=True, friction_anchor_beta=0.0)
+                SolverSteel(
+                    model,
+                    enable_joint_limits=False,
+                    row_schedule=schedule,
+                    contact_compliance=True,
+                    friction_anchor_beta=0.0,
+                )
     for response in RESPONSES:
         for schedule in SCHEDULES[1:]:
             with test.subTest(response=response, schedule=schedule):
-                solver = SolverSteel(model, row_schedule=schedule, **_response(response))
+                solver = SolverSteel(model, enable_joint_limits=False, row_schedule=schedule, **_response(response))
                 test.assertEqual(solver.row_schedule, schedule)
 
 

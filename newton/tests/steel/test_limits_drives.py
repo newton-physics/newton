@@ -32,6 +32,7 @@ from newton._src.solvers.steel.kernels import (
 from newton._src.solvers.steel.solver_steel import _get_joint_limit_warp_kernel, _use_resident_mfgs_metadata
 from newton.solvers import SolverBase, SolverSteel
 from newton.solvers.experimental.coupled import SolverCoupled
+from newton.tests.steel._fixtures import IGNORED_JOINT_LIMITS_WARNING
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -277,9 +278,86 @@ def test_limit_holds_a_driven_joint(test, device):
 
 def test_disabled_joint_limits_are_not_enforced(test, device):
     """Leave finite joint limits unenforced by default, so the drive reaches its target."""
-    test.assertAlmostEqual(_driven_limited_joint_position(device), 1.0, delta=2.0e-3)
+    with test.assertWarnsRegex(newton.NewtonWarning, IGNORED_JOINT_LIMITS_WARNING):
+        test.assertAlmostEqual(_driven_limited_joint_position(device), 1.0, delta=2.0e-3)
     position = _driven_limited_joint_position(device, enable_joint_limits=False)
     test.assertAlmostEqual(position, 1.0, delta=2.0e-3)
+
+
+def test_disabled_finite_joint_limits_warn_at_construction(test, device):
+    """Warn once per default construction, counting each tree DOF with a finite bound; explicit options are silent."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent, joints = -1, []
+    for kind, lower, upper in (
+        ("revolute", -0.5, 0.5),
+        ("revolute", -MAXVAL, 0.5),
+        ("revolute", -MAXVAL, MAXVAL),
+        ("revolute", -float("inf"), float("inf")),
+        ("prismatic", 0.0, 0.04),
+    ):
+        link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+        add = builder.add_joint_revolute if kind == "revolute" else builder.add_joint_prismatic
+        joints.append(add(parent, link, axis=newton.Axis.Z, limit_lower=lower, limit_upper=upper))
+        parent = link
+    link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+    joints.append(
+        builder.add_joint_d6(
+            parent,
+            link,
+            angular_axes=[
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.X, limit_lower=-1.0, limit_upper=1.0),
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Y),
+            ],
+        )
+    )
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    test.assertEqual(model.joint_dof_count, 7)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverSteel(model)
+    ignored = [w for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]
+    test.assertEqual(len(ignored), 1, [str(w.message) for w in caught])
+    test.assertIs(ignored[0].category, newton.NewtonWarning)
+    test.assertIn("of 4 joint DOF(s)", str(ignored[0].message))
+    test.assertIn("enable_joint_limits=True", str(ignored[0].message))
+    test.assertIn("enable_joint_limits=False", str(ignored[0].message))
+    test.assertEqual(ignored[0].filename, __file__)
+    test.assertIs(solver.enable_joint_limits, False)
+
+    for options in ({"enable_joint_limits": False}, {"enable_joint_limits": True}):
+        with test.subTest(**options), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            solver = SolverSteel(model, **options)
+        test.assertFalse([w for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)])
+        test.assertIs(solver.enable_joint_limits, options["enable_joint_limits"])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        SolverSteel(_build_default_limit_chain(device, 3))
+    test.assertFalse([w for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)])
+
+
+def test_ignored_limits_warning_skips_kinematic_dofs(test, device):
+    """Leave the DOFs of kinematic bodies out of the ignored-limits warning."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    free = builder.add_joint_free(root)
+    hinge = builder.add_joint_revolute(root, child, axis=newton.Axis.Z, limit_lower=-0.1, limit_upper=0.1)
+    builder.add_articulation([free, hinge])
+    kinematic = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), is_kinematic=True)
+    pin = builder.add_joint_revolute(-1, kinematic, axis=newton.Axis.Z, limit_lower=-0.1, limit_upper=0.1)
+    builder.add_articulation([pin])
+    model = builder.finalize(device=device)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        SolverSteel(model)
+    ignored = [str(w.message) for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]
+    test.assertEqual(len(ignored), 1, ignored)
+    test.assertIn("of 1 joint DOF(s)", ignored[0])
 
 
 def _build_default_limit_chain(device, count: int):
@@ -338,6 +416,7 @@ def test_disabled_joint_limits_build_no_rows(test, device, **mode_kwargs):
         )
     # The 34 rows of the +/-1e10 defaults would exceed the default capacity of 32 if limits were enabled.
     test.assertFalse([w for w in caught if "joint position limits" in str(w.message)])
+    test.assertEqual(len([w for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]), 0)
     for solver in solvers:
         test.assertFalse(solver.enable_joint_limits)
         solver.step(model.state(), model.state(), model.control(), None, 0.01)
@@ -351,7 +430,7 @@ def test_disabled_joint_limits_build_no_rows(test, device, **mode_kwargs):
     builder.add_articulation([joint])
     builder.joint_q[0] = 0.2
     model = builder.finalize(device=device)
-    solver = SolverSteel(model, joint_limit_activation_gap=0.5, **mode_kwargs)
+    solver = SolverSteel(model, enable_joint_limits=False, joint_limit_activation_gap=0.5, **mode_kwargs)
     state_0, state_1 = model.state(), model.state()
     solver.step(state_0, state_1, model.control(), None, 0.01)
     test.assertEqual(int(solver._constraint_count.numpy()[0]), 0)
@@ -469,6 +548,8 @@ for _name, _func in (
     ("test_limit_holds_a_driven_joint", test_limit_holds_a_driven_joint),
     ("test_disabled_joint_limits_are_not_enforced", test_disabled_joint_limits_are_not_enforced),
     ("test_disabled_joint_limits_build_no_rows", test_disabled_joint_limits_build_no_rows),
+    ("test_disabled_finite_joint_limits_warn_at_construction", test_disabled_finite_joint_limits_warn_at_construction),
+    ("test_ignored_limits_warning_skips_kinematic_dofs", test_ignored_limits_warning_skips_kinematic_dofs),
 ):
     add_function_test(TestSteelJointLimitActivationGap, _name, _func, devices=all_devices)
 
@@ -1252,7 +1333,7 @@ def test_undriven_dofs_get_no_drive_rows(test, device):
     kd[1] = 0.0
     model.joint_target_ke.assign(ke)
     model.joint_target_kd.assign(kd)
-    solver = SolverSteel(model, drive_mode="rows", joint_limit_activation_gap=0.0)
+    solver = SolverSteel(model, enable_joint_limits=False, drive_mode="rows", joint_limit_activation_gap=0.0)
     solver.step(model.state(), model.state(), model.control(), None, DT)
     test.assertEqual(int(solver._constraint_count.numpy()[0]), 2)
     np.testing.assert_array_equal(solver._drive_slot.numpy(), [0, -1, 1])
@@ -2608,7 +2689,7 @@ class TestSteelJointFrictionLoad(unittest.TestCase):
 
 
 def _friction_solver(model, **overrides):
-    options = {"enable_joint_friction": True, "iterations": 16}
+    options = {"enable_joint_limits": False, "enable_joint_friction": True, "iterations": 16}
     options.update(overrides)
     solver = SolverSteel(model, **options)
     solver._rigid_body_angular_damping.zero_()

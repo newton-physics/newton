@@ -1108,7 +1108,9 @@ def _run_sequence(model, plan, *, delay_clear=False, **solver_kwargs):
     capture first waits for a long kernel on its stream, so it is still pending when the
     graph is first launched.
     """
-    solver = SolverSteel(model, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs)
+    solver = SolverSteel(
+        model, enable_joint_limits=False, friction_anchor_beta=0.0, articulation_constraint_max=96, **solver_kwargs
+    )
     pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
@@ -1282,7 +1284,7 @@ def test_reset_after_an_eager_error_steps_like_a_fresh_solver(test, device):
 def test_flags_are_ignored_where_they_do_not_apply(test, device):
     """Keep one stream and one buffer set on CPU, with sparse factors and with one size group."""
     if wp.get_device(device).is_cpu:
-        solver = SolverSteel(_scene(device), use_parallel_streams=True, double_buffer=True)
+        solver = SolverSteel(_scene(device), enable_joint_limits=False, use_parallel_streams=True, double_buffer=True)
         test.assertEqual(solver._size_streams, {})
         test.assertFalse(solver._double_buffered)
         return
@@ -2127,7 +2129,7 @@ def test_pair_cache_selection(test, device):
     test.assertTrue(_use_mfgs_pair_cache(1024, 1024, 200, 101376, world_count=64, sm_count=100, **shape))
     test.assertFalse(_use_mfgs_pair_cache(3072, 1024, 200, 101376, world_count=64, sm_count=100, **shape))
     model = _build_chains_on_boxes(device)
-    options = {"articulation_constraint_max": _ROWS, "free_body_constraint_max": _ROWS}
+    options = {"enable_joint_limits": False, "articulation_constraint_max": _ROWS, "free_body_constraint_max": _ROWS}
     test.assertTrue(SolverSteel(model, **options)._mfgs_pair_cache)
     for excluded in (
         {"row_schedule": "phased"},

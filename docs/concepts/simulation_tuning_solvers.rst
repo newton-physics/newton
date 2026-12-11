@@ -279,7 +279,8 @@ repository examples spend tuning effort, not a shared solver API.
        Delassus solve was removed) and ``articulated_contact_response="propagation_colored"``
        are deprecated and map to the new options with a warning.
        Joint limits are enforced only with ``enable_joint_limits=True`` (off by
-       default). Joint friction (:attr:`~newton.Model.joint_friction`, for
+       default; the default warns at construction when a simulated DOF has a
+       finite limit, and ``enable_joint_limits=False`` silences it). Joint friction (:attr:`~newton.Model.joint_friction`, for
        example from MJCF ``frictionloss``) is enforced only with
        ``enable_joint_friction=True`` (off by default). A positive per-DOF
        ``steel:joint_friction_load_coefficient`` adds the joint friction law of
