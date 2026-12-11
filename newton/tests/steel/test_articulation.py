@@ -6,6 +6,7 @@
 import contextlib
 import functools
 import inspect
+import itertools
 import unittest
 import warnings
 from unittest import mock
@@ -16,6 +17,7 @@ import warp as wp
 import newton
 from newton._src.core.types import MAXVAL
 from newton._src.solvers.steel import kernels as steel_kernels
+from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -3561,6 +3563,166 @@ def test_free_and_distance_roots_use_com_twists(test, device, **solver_kwargs):
             np.testing.assert_allclose(a_s[0], 0.0, rtol=0.0, atol=1e-6)
 
 
+# Torque-free spin about a non-principal axis plus a drift, for the FREE joints that are not their articulation's root.
+OMEGA_non_root_free = (3.0, 2.0, 1.0)
+
+
+V_non_root_free = (0.5, -0.2, 0.1)
+
+
+INERTIA_non_root_free = np.diag((0.1, 0.2, 0.3))
+
+
+def _build_non_root_free(device, layout, kind="free"):
+    """One articulation whose last joint is a FREE (or ``kind``) joint other than its first; return the model and its body.
+
+    ``layout`` places that joint after a FIXED root (``"after_fixed_root"``), as a second free root after a
+    spinning one (``"second_free_root"``), or below a revolute link of a spinning free root (``"below_moving_link"``),
+    whose second revolute link branches the tree. Every layout is branched, so ``parallel_tree`` gets a tree plan.
+    The other bodies move, the joint's body sits 1.5 m from the articulation origin with an off-origin COM, and its
+    world twist is ``(V_non_root_free, OMEGA_non_root_free)``.
+    """
+    builder = _new_builder(gravity=(0.0, 0.0, 0.0))
+    inertia = wp.mat33(*INERTIA_non_root_free.flatten())
+
+    def link(x, y):
+        return builder.add_link(
+            xform=wp.transform((x, y, 1.0), wp.quat_identity()), mass=1.3, com=wp.vec3(*COM_LOCAL), inertia=inertia
+        )
+
+    root = link(1.5, 0.0)
+    if layout == "after_fixed_root":
+        joints = [builder.add_joint_fixed(-1, root, parent_xform=wp.transform((1.5, 0.0, 1.0), wp.quat_identity()))]
+    else:
+        joints = [builder.add_joint_free(root)]
+    parent, anchor = -1, wp.transform_identity()
+    if layout == "below_moving_link":
+        parent = link(1.5, 0.5)
+        tilt = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.3)
+        joints.append(
+            builder.add_joint_revolute(
+                root, parent, axis=newton.Axis.Z, parent_xform=wp.transform((0.0, 0.5, 0.0), tilt)
+            )
+        )
+        branch = link(1.5, -0.5)
+        joints.append(
+            builder.add_joint_revolute(
+                root, branch, axis=newton.Axis.X, parent_xform=wp.transform((0.0, -0.5, 0.0), wp.quat_identity())
+            )
+        )
+        anchor = wp.transform((-1.5, -0.5, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), 0.4))
+    body = link(0.0, 0.0)
+    joints.append(getattr(builder, f"add_joint_{kind}")(parent=parent, child=body, parent_xform=anchor))
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    model.steel.rigid_body_angular_damping.zero_()
+    model.steel.rigid_body_linear_damping.zero_()
+
+    joint_qd = model.joint_qd.numpy()
+    if layout != "after_fixed_root":
+        joint_qd[0:6] = (0.3, 0.1, -0.2, -1.0, 2.5, 0.7)
+    if layout == "below_moving_link":
+        joint_qd[6:8] = (1.5, -0.8)
+    model.joint_qd.assign(joint_qd)
+    # Set the FREE body's world twist and let eval_ik express it in its joint's (possibly moving) parent frame.
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    body_qd = state.body_qd.numpy()
+    body_qd[body] = (*V_non_root_free, *OMEGA_non_root_free)
+    state.body_qd.assign(body_qd)
+    newton.eval_ik(model, state, model.joint_q, model.joint_qd)
+    return model, body
+
+
+def _rigid_body_invariants(model, state, body):
+    """COM position, COM velocity, angular momentum about the COM and kinetic energy of ``body``, in world."""
+    pose = wp.transform(*state.body_q.numpy()[body])
+    rotation = np.asarray(wp.quat_to_matrix(wp.transform_get_rotation(pose)), dtype=np.float64).reshape(3, 3)
+    com = np.asarray(wp.transform_point(pose, wp.vec3(*model.body_com.numpy()[body])), dtype=np.float64)
+    twist = state.body_qd.numpy()[body].astype(np.float64)
+    inertia = rotation @ model.body_inertia.numpy()[body].astype(np.float64) @ rotation.T
+    mass = float(model.body_mass.numpy()[body])
+    momentum = inertia @ twist[3:]
+    energy = 0.5 * mass * twist[:3] @ twist[:3] + 0.5 * twist[3:] @ momentum
+    return com, twist[:3], momentum, energy
+
+
+def test_non_root_free_joints_use_com_twists(test, device, **solver_kwargs):
+    """Reference every FREE and DISTANCE joint's twist at its child COM, not only the articulation root's.
+
+    The forward pass must reproduce eval_fk's body twists at the solve origin, and each such joint's motion
+    subspace, moved to its child COM, must be the parent anchor's axes.
+    """
+    for kind, layout in itertools.product(
+        ("free", "distance"), ("after_fixed_root", "second_free_root", "below_moving_link")
+    ):
+        with test.subTest(kind=kind, layout=layout):
+            model, body = _build_non_root_free(device, layout, kind)
+            state = _fk_state(model, model.joint_q.numpy(), model.joint_qd.numpy())
+            origin, v_s, _, motion = _stage1_motion(SolverSteel(model, **solver_kwargs), model, state)
+            np.testing.assert_allclose(v_s, _spatial_velocity_at(model, state, origin), rtol=0.0, atol=1e-5)
+
+            joint = int(np.flatnonzero(model.joint_child.numpy() == body)[0])
+            parent = int(model.joint_parent.numpy()[joint])
+            anchor = wp.transform(*model.joint_X_p.numpy()[joint])
+            if parent >= 0:
+                anchor = wp.transform(*state.body_q.numpy()[parent]) * anchor
+            rotation = np.asarray(wp.quat_to_matrix(wp.transform_get_rotation(anchor))).reshape(3, 3)
+            com = _rigid_body_invariants(model, state, body)[0]
+            start = int(model.joint_qd_start.numpy()[joint])
+            columns = motion[start : start + 6].astype(np.float64)
+            at_com = columns.copy()
+            at_com[:, :3] += np.cross(columns[:, 3:], com - origin)
+            expected = np.zeros((6, 6))
+            expected[:3, :3] = rotation.T
+            expected[3:, 3:] = rotation.T
+            np.testing.assert_allclose(at_com, expected, rtol=0.0, atol=1e-5)
+
+
+def _non_root_free_drift(test, device, layout, dt, duration, **solver_kwargs):
+    """Step a torque-free non-root FREE body; return its relative drift from the exact rigid-body motion.
+
+    Without gravity or contacts the body's COM moves in a straight line at its initial velocity and its angular
+    momentum and kinetic energy stay constant, whatever its articulation's other bodies do. The drifts are the
+    COM velocity, COM position, angular momentum and energy errors, each relative to its own initial scale.
+    """
+    model, body = _build_non_root_free(device, layout)
+    solver = SolverSteel(model, **solver_kwargs)
+    test.assertEqual(solver._tree_plan is not None, solver_kwargs.get("parallel_tree", False))
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    control = model.control()
+    com_0, velocity_0, momentum_0, energy_0 = _rigid_body_invariants(model, state_0, body)
+    steps = round(duration / dt)
+    for _ in range(steps):
+        solver.step(state_0, state_1, control, None, dt)
+        state_0, state_1 = state_1, state_0
+    com, velocity, momentum, energy = _rigid_body_invariants(model, state_0, body)
+    speed = np.linalg.norm(velocity_0)
+    return np.array(
+        (
+            np.linalg.norm(velocity - velocity_0) / speed,
+            np.linalg.norm(com - com_0 - velocity_0 * steps * dt) / (speed * steps * dt),
+            np.linalg.norm(momentum - momentum_0) / np.linalg.norm(momentum_0),
+            abs(energy / energy_0 - 1.0),
+        )
+    )
+
+
+def test_non_root_free_joint_conserves_momentum(test, device, **solver_kwargs):
+    """Converge a torque-free body on a non-root FREE joint to its exact rigid-body motion as the step shrinks.
+
+    The integrator is first order, so quartering the step must cut every drift about fourfold (or leave it at
+    float32 roundoff). A twist read at the articulation origin instead adds a step-independent acceleration,
+    ``-(alpha x r + omega x (omega x r))`` for the lever ``r`` from that origin to the body's COM.
+    """
+    for layout in ("after_fixed_root", "second_free_root", "below_moving_link"):
+        with test.subTest(layout=layout):
+            coarse = _non_root_free_drift(test, device, layout, 1.0 / 240.0, 0.5, **solver_kwargs)
+            fine = _non_root_free_drift(test, device, layout, 1.0 / 960.0, 0.5, **solver_kwargs)
+            np.testing.assert_array_less(fine, np.maximum(0.35 * coarse, 1.0e-4), err_msg=f"coarse drift {coarse}")
+
+
 def _build_jointless_parent_loop(device, world_parent=False, worlds=2):
     """Build a hanging parallelogram whose second pivot is a massless link without a joint; return the model.
 
@@ -3682,8 +3844,17 @@ for _name, _func in (
     ("test_translated_d6_motion_matches_fk", test_translated_d6_motion_matches_fk),
     ("test_translated_d6_spin_holds_position", test_translated_d6_spin_holds_position),
     ("test_free_and_distance_roots_use_com_twists", test_free_and_distance_roots_use_com_twists),
+    ("test_non_root_free_joints_use_com_twists", test_non_root_free_joints_use_com_twists),
+    ("test_non_root_free_joint_conserves_momentum", test_non_root_free_joint_conserves_momentum),
 ):
     add_function_test(TestSteelJointMotion, _name, _func, devices=get_test_devices(), solve_mode="serial")
+add_function_test(
+    TestSteelJointMotion,
+    "test_non_root_free_joint_conserves_momentum_parallel_tree",
+    test_non_root_free_joint_conserves_momentum,
+    devices=get_cuda_test_devices(),
+    parallel_tree=True,
+)
 add_function_test(
     TestSteelJointMotion,
     "test_jointless_parent_is_a_world_fixed_frame",
@@ -4359,6 +4530,519 @@ for _name in (
 ):
     add_function_test(TestSteelRevoluteLoop, _name, globals()[_name], devices=get_cuda_test_devices())
 
+
+# Planar double pendulum for velocity_terms_theta: hinges about -y (angles grow from +x toward +z), gravity -z.
+_DP_L1, _DP_LC1, _DP_LC2 = 0.3, 0.15, 0.12  # [m]
+_DP_M1, _DP_M2, _DP_I1, _DP_I2 = 0.6, 0.4, 0.006, 0.002  # [kg], [kg m^2] about the hinge-parallel COM axis
+_DP_G = 9.81
+
+
+def _build_double_pendulum(device):
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, -_DP_G))
+
+    def tf(x):
+        return wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity())
+
+    links = []
+    for x, mass, inertia in ((_DP_LC1, _DP_M1, _DP_I1), (_DP_L1 + _DP_LC2, _DP_M2, _DP_I2)):
+        # Principal about y; the other two axes differ so the bodies are not isotropic.
+        links.append(
+            b.add_link(
+                xform=tf(x),
+                mass=mass,
+                inertia=wp.mat33(np.diag([0.5 * inertia, inertia, 0.8 * inertia])),
+                lock_inertia=True,
+            )
+        )
+    axis = wp.vec3(0.0, -1.0, 0.0)
+    j0 = b.add_joint_revolute(-1, links[0], parent_xform=tf(0.0), child_xform=tf(-_DP_LC1), axis=axis)
+    j1 = b.add_joint_revolute(
+        links[0], links[1], parent_xform=tf(_DP_L1 - _DP_LC1), child_xform=tf(-_DP_LC2), axis=axis
+    )
+    b.add_articulation([j0, j1], label="double_pendulum")
+    return b.finalize(device=device)
+
+
+def _double_pendulum_terms(q, v):
+    """Mass matrix, velocity-product bias ``c`` and gravity force in the joint coordinates, float64."""
+    T = np.array([[1.0, 0.0], [1.0, 1.0]])
+    th, w = T @ q, T @ v
+    c1, s1, c2, s2 = np.cos(th[0]), np.sin(th[0]), np.cos(th[1]), np.sin(th[1])
+    jac = (
+        np.array([[-_DP_LC1 * s1, 0.0], [_DP_LC1 * c1, 0.0]]),
+        np.array([[-_DP_L1 * s1, -_DP_LC2 * s2], [_DP_L1 * c1, _DP_LC2 * c2]]),
+    )
+    jdot_v = (
+        -_DP_LC1 * w[0] ** 2 * np.array([c1, s1]),
+        -_DP_L1 * w[0] ** 2 * np.array([c1, s1]) - _DP_LC2 * w[1] ** 2 * np.array([c2, s2]),
+    )
+    M, c, g = np.diag([_DP_I1, _DP_I2]), np.zeros(2), np.zeros(2)
+    for m, J, Jdv in zip((_DP_M1, _DP_M2), jac, jdot_v, strict=True):
+        M = M + m * J.T @ J
+        c = c + m * J.T @ Jdv
+        g = g + m * J.T @ np.array([0.0, -_DP_G])
+    return T.T @ M @ T, T.T @ c, T.T @ g
+
+
+def _double_pendulum_reference(dts, theta):
+    """Steel's step in float64: explicit bias plus the previous step's ``theta``-weighted velocity-derivative
+    correction, stored as the acceleration ``-theta H^-1 (dc/dv) x`` with that step's ``H`` and velocity change ``x``
+    and applied times the current step's ``dt``."""
+    q, v = np.zeros(2), np.zeros(2)
+    lagged_acc = np.zeros(2)
+    out = []
+    for dt in dts:
+        M, c, g = _double_pendulum_terms(q, v)
+        v_next = v + dt * (np.linalg.solve(M, g - c) + lagged_acc)
+        if theta > 0.0:
+            # D x = (dc/dv) x; c is quadratic in v, so the central difference is exact.
+            x = v_next - v
+            Dx = 0.5 * (_double_pendulum_terms(q, v + x)[1] - _double_pendulum_terms(q, v - x)[1])
+            lagged_acc = -theta * np.linalg.solve(M, Dx)
+        v = v_next
+        q = q + dt * v
+        out.append(np.concatenate([q, v]))
+    return np.asarray(out)
+
+
+def test_velocity_terms_theta_matches_float64_reference(test, device):
+    """Weight the end-of-step velocity in the Coriolis and centrifugal bias as a float64 replica of the step does.
+
+    A double pendulum released horizontally reaches 12 rad/s in 0.3 s. For each ``theta`` the joint trajectory
+    follows the float64 step that adds each step's ``-theta dt H^-1 (dc/dv) (v+ - v)`` to the next step's
+    prediction. The float64 trajectories of theta 0 and 0.5 part by more than 5 mrad, far above the float32
+    tolerance, and theta 0.25 lies between them. With alternating 1 ms and 3 ms steps the stored correction is an
+    acceleration that the next step scales by its own ``dt``. Weights above 0.5 are rejected.
+    """
+    thetas = (0.0, 0.25, 0.5)
+    for label, dts in (("fixed", [0.002] * 150), ("alternating", [0.001, 0.003] * 75)):
+        refs = {theta: _double_pendulum_reference(dts, theta) for theta in thetas}
+        test.assertGreater(float(np.abs(refs[0.5][:, :2] - refs[0.0][:, :2]).max()), 5.0e-3)
+        test.assertGreater(float(np.abs(refs[0.25][:, :2] - refs[0.0][:, :2]).max()), 2.0e-3)
+        for theta in thetas:
+            with test.subTest(dt=label, velocity_terms_theta=theta):
+                model = _build_double_pendulum(device)
+                solver = SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=theta)
+                test.assertEqual(solver.velocity_terms_theta, theta)
+                state_0, state_1 = model.state(), model.state()
+                history = []
+                for dt in dts:
+                    state_0.clear_forces()
+                    solver.step(state_0, state_1, None, None, dt)
+                    state_0, state_1 = state_1, state_0
+                    history.append(np.concatenate([state_0.joint_q.numpy(), state_0.joint_qd.numpy()]))
+                history = np.asarray(history)
+                np.testing.assert_allclose(history[:, :2], refs[theta][:, :2], atol=1.0e-4)
+                np.testing.assert_allclose(history[:, 2:], refs[theta][:, 2:], atol=2.0e-3)
+    for theta in (-0.1, 0.75, 1.0):
+        with test.assertRaisesRegex(ValueError, "velocity_terms_theta"):
+            SolverSteel(_build_double_pendulum(device), velocity_terms_theta=theta)
+
+
+_FC_QD = (0.5, -0.2, 0.3, 2.0, 5.0, -3.0, 8.0)  # free-floating chain velocity: free root then hinge
+
+
+def _floating_chain_builder():
+    """Free-floating two-link chain (a free base and a skewed hinge) in zero gravity."""
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    base = b.add_link(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()),
+        mass=2.0,
+        inertia=wp.mat33(np.diag([0.02, 0.05, 0.04])),
+    )
+    tip = b.add_link(
+        xform=wp.transform(wp.vec3(0.4, 0.0, 1.0), wp.quat_identity()),
+        mass=1.0,
+        inertia=wp.mat33(np.diag([0.01, 0.03, 0.02])),
+    )
+    j_free = b.add_joint_free(base)
+    j_hinge = b.add_joint_revolute(
+        base,
+        tip,
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
+        child_xform=wp.transform(wp.vec3(-0.2, 0.0, 0.0), wp.quat_identity()),
+        axis=(0.3, 1.0, 0.2),
+    )
+    b.add_articulation([j_free, j_hinge])
+    return b
+
+
+def _floating_chain_momentum_drift(device, theta, steps=500, dt=0.002):
+    """Change of total linear momentum [kg m/s] of a spinning free-floating two-link chain in zero gravity."""
+    model = _floating_chain_builder().finalize(device=device)
+    model.joint_qd.assign(np.array(_FC_QD, dtype=np.float32))
+    solver = SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=theta)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    mass = model.body_mass.numpy()
+
+    def momentum(state):
+        return (mass[:, None] * state.body_qd.numpy()[:, :3]).sum(axis=0)
+
+    p0 = momentum(state_0)
+    for _ in range(steps):
+        state_0.clear_forces()
+        solver.step(state_0, state_1, None, None, dt)
+        state_0, state_1 = state_1, state_0
+    return float(np.linalg.norm(momentum(state_0) - p0))
+
+
+def test_velocity_terms_theta_keeps_floating_base_momentum(test, device):
+    """Differentiate the free root's transport ``w x v`` along with the bias, so the weight adds no momentum drift.
+
+    The free root's bias, taken at its COM, holds ``m w x v``, which the predictor's transport cancels; correcting
+    the bias alone pushed the chain's COM (drift 1.6x the explicit step's at theta 0.5).
+    """
+    explicit = _floating_chain_momentum_drift(device, 0.0)
+    for theta in (0.25, 0.5):
+        with test.subTest(velocity_terms_theta=theta):
+            test.assertLess(_floating_chain_momentum_drift(device, theta), 1.1 * explicit)
+
+
+def test_velocity_terms_theta_skips_a_standalone_free_body(test, device):
+    """Leave a free body outside every articulation to the explicit step next to a corrected floating chain.
+
+    The compact free-root list holds the standalone joint too; it belongs to no articulation, so the transport
+    derivative skips it and the body moves bit for bit as at ``theta = 0``, while the chain does not.
+    """
+    histories = []
+    for theta in (0.0, 0.5):
+        b = _floating_chain_builder()
+        body = b.add_link(
+            xform=wp.transform(wp.vec3(2.0, 0.0, 1.0), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(np.diag([0.01, 0.02, 0.03])),
+        )
+        b.add_joint_free(body)  # in no articulation
+        model = b.finalize(device=device)
+        qd = model.joint_qd.numpy()
+        qd[:7] = _FC_QD
+        qd[7:13] = (0.1, 0.2, 0.3, 3.0, -2.0, 4.0)
+        model.joint_qd.assign(qd)
+        solver = SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=theta)
+        test.assertEqual(len(solver._free_root_joint_indices.numpy()), 2)
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        history = []
+        for _ in range(50):
+            solver.step(state_0, state_1, None, None, 0.002)
+            state_0, state_1 = state_1, state_0
+            history.append(np.concatenate([state_0.joint_q.numpy(), state_0.joint_qd.numpy()]))
+        histories.append(np.asarray(history))
+        test.assertEqual(body, 2)
+    explicit, weighted = histories
+    test.assertTrue(np.isfinite(weighted).all())
+    np.testing.assert_array_equal(weighted[:, np.r_[8:15, 22:28]], explicit[:, np.r_[8:15, 22:28]])
+    test.assertGreater(float(np.abs(weighted[:, :8] - explicit[:, :8]).max()), 1.0e-6)
+
+
+def _two_floating_chains(device):
+    """Two worlds of the spinning floating chain; returns the model, a stepped-from state and its ping-pong peer."""
+    main = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    chain = _floating_chain_builder()
+    for _ in range(2):
+        main.add_world(chain)
+    model = main.finalize(device=device)
+    model.joint_qd.assign(np.tile(np.array(_FC_QD, dtype=np.float32), 2))
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    return model, state_0, state_1
+
+
+def _chain_solver(model):
+    return SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=0.5)
+
+
+def _chain_rollout(solver, state_0, state_1, steps, dt):
+    """Each world's joint state [8 coordinates, 7 velocities] after each of ``steps`` eager steps, shaped
+    [steps, worlds, 15]."""
+    out = []
+    for _ in range(steps):
+        solver.step(state_0, state_1, None, None, dt)
+        state_0, state_1 = state_1, state_0
+        q, qd = state_0.joint_q.numpy().reshape(-1, 8), state_0.joint_qd.numpy().reshape(-1, 7)
+        out.append(np.concatenate([q, qd], axis=1))
+    return np.asarray(out)
+
+
+def _copy_state(model, state):
+    copy = model.state()
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        getattr(copy, name).assign(getattr(state, name))
+    return copy
+
+
+def test_velocity_terms_theta_reset_drops_the_delayed_correction(test, device):
+    """Drop the delayed correction of the worlds a reset selects, so a pose-only teleport steps like a fresh solver.
+
+    World 0 of two spinning floating chains is moved to a new pose with its velocity kept and reset, with a full and
+    with a one-world mask. The velocity guard cannot see the change, so a correction measured at the old pose would
+    reach the next step; after the reset world 0 matches a fresh solver started from the same state, bit for bit.
+    With the one-world mask, world 1 keeps its correction and steps like the same solver without a reset.
+    """
+    dt = 0.002
+
+    def teleported():
+        model, state_0, state_1 = _two_floating_chains(device)
+        solver = _chain_solver(model)
+        for _ in range(15):
+            solver.step(state_0, state_1, None, None, dt)
+            solver.step(state_1, state_0, None, None, dt)
+        # Teleport world 0: turn the base and bend the hinge; joint_qd stays the published one.
+        q = state_0.joint_q.numpy()
+        q[3:7] = [*wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 1.0)]
+        q[7] += 0.8
+        state_0.joint_q.assign(q)
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        return model, solver, state_0, state_1
+
+    for mask in (None, [True, False, False]):
+        with test.subTest(world_mask=mask):
+            model, solver, state_0, state_1 = teleported()
+            solver.reset(state_0, None if mask is None else _mask(mask, device))
+            fresh_0 = _copy_state(model, state_0)
+            fresh = _chain_rollout(_chain_solver(model), fresh_0, model.state(), 20, dt)
+            rollout = _chain_rollout(solver, state_0, state_1, 20, dt)
+            np.testing.assert_array_equal(rollout[:, 0], fresh[:, 0])
+            if mask is None:
+                np.testing.assert_array_equal(rollout[:, 1], fresh[:, 1])
+            else:
+                _, kept_solver, kept_0, kept_1 = teleported()
+                kept = _chain_rollout(kept_solver, kept_0, kept_1, 20, dt)
+                np.testing.assert_array_equal(rollout[:, 1], kept[:, 1])
+                test.assertGreater(float(np.abs(rollout[:, 1] - fresh[:, 1]).max()), 0.0)
+
+
+def test_velocity_terms_theta_drops_the_correction_after_a_velocity_write(test, device):
+    """Drop a world's delayed correction once its joint state is written in place between captured steps.
+
+    Two spinning floating chains step in a captured CUDA graph; world 0's coordinates and velocities are then
+    overwritten in place, without a reset. Its input velocity no longer is the published one, so the next step uses
+    the explicit bias and world 0 matches a fresh solver started from the written state, bit for bit.
+    """
+    dt = 0.002
+    model, state_0, state_1 = _two_floating_chains(device)
+    solver = _chain_solver(model)
+
+    def step_pair():
+        solver.step(state_0, state_1, None, None, dt)
+        solver.step(state_1, state_0, None, None, dt)
+
+    step_pair()
+    with wp.ScopedCapture(device=device) as capture:
+        step_pair()
+    for _ in range(25):
+        wp.capture_launch(capture.graph)
+    q, qd = state_0.joint_q.numpy(), state_0.joint_qd.numpy()
+    q[3:7] = [*wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 1.0)]
+    q[7] += 0.8
+    qd[:7] = (-0.3, 0.4, 0.1, -4.0, 2.0, 3.0, -6.0)
+    state_0.joint_q.assign(q)
+    state_0.joint_qd.assign(qd)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    fresh = _chain_rollout(_chain_solver(model), _copy_state(model, state_0), model.state(), 50, dt)
+    captured = []
+    for _ in range(25):
+        wp.capture_launch(capture.graph)
+        captured.append(np.concatenate([state_0.joint_q.numpy()[:8], state_0.joint_qd.numpy()[:7]]))
+    np.testing.assert_array_equal(np.asarray(captured), fresh[1::2, 0])
+
+
+_RH_L, _RH_R = 0.2, 0.02  # rhombus bar half length and capsule radius [m]
+
+
+def _dropped_rhombus(device, theta, dt, steps, record=1, velocity_iterations=0):
+    """Drop a free-floating planar rhombus (four capsule bars, hinges about y, one BALL closure) corner first,
+    spinning and opening. Returns the rhombus angle [rad], the loop gap [m] and the deepest bar-end penetration [m]
+    after every ``record``-th step; ``theta=None`` constructs the solver without ``velocity_terms_theta``."""
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, -9.81))
+    y = wp.vec3(0.0, 1.0, 0.0)
+    to_x = wp.quat_from_axis_angle(y, 0.5 * np.pi)  # capsule axis z -> x
+    bars = []
+    for _ in range(4):
+        bars.append(b.add_link())
+        b.add_shape_capsule(bars[-1], xform=wp.transform(wp.vec3(), to_x), radius=_RH_R, half_height=_RH_L)
+
+    def tf(x, q=None):
+        return wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity() if q is None else q)
+
+    up = wp.quat_from_axis_angle(y, -0.5 * np.pi)  # local x -> +z: each bar turns 90 deg from its parent
+    joints = [b.add_joint_free(bars[0])]
+    joints.append(b.add_joint_revolute(bars[0], bars[1], parent_xform=tf(_RH_L, up), child_xform=tf(-_RH_L), axis=y))
+    joints.append(b.add_joint_revolute(bars[1], bars[2], parent_xform=tf(_RH_L, up), child_xform=tf(-_RH_L), axis=y))
+    joints.append(b.add_joint_revolute(bars[0], bars[3], parent_xform=tf(-_RH_L, up), child_xform=tf(-_RH_L), axis=y))
+    b.add_articulation(joints)
+    b.add_joint_ball(bars[2], bars[3], parent_xform=tf(_RH_L), child_xform=tf(_RH_L))
+    b.add_ground_plane()
+    model = b.finalize(device=device)
+    q = model.joint_q.numpy()
+    q[:7] = [0.0, 0.0, 0.45, *wp.quat_from_axis_angle(y, 0.5)]
+    model.joint_q.assign(q)
+    # Falling, spinning about y and opening the rhombus (rates consistent with the closure).
+    model.joint_qd.assign(np.array([0.3, 0.0, -1.5, 0.0, 6.0, 0.0, 8.0, -8.0, 8.0], dtype=np.float32))
+    options = {} if theta is None else {"velocity_terms_theta": theta}
+    solver = SolverSteel(
+        model,
+        iterations=16,
+        baumgarte=0.2,
+        update_mass_matrix_interval=1,
+        articulation_constraint_max=64,
+        velocity_iterations=velocity_iterations,
+        **options,
+    )
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    angle, gap, pen = [], [], []
+    for n in range(steps):
+        state_0.clear_forces()
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, None, contacts, dt)
+        state_0, state_1 = state_1, state_0
+        if (n + 1) % record:
+            continue
+        body_q = state_0.body_q.numpy().astype(np.float64)
+
+        def end(body, x, body_q=body_q):
+            rot = wp.quat(*body_q[body, 3:])
+            return body_q[body, :3] + np.array(wp.quat_rotate(rot, wp.vec3(x, 0.0, 0.0)))
+
+        angle.append(float(state_0.joint_q.numpy()[7]))
+        gap.append(float(np.linalg.norm(end(2, _RH_L) - end(3, _RH_L))))
+        pen.append(max(_RH_R - end(body, x)[2] for body in range(4) for x in (-_RH_L, _RH_L)))
+    return np.asarray(angle), np.asarray(gap), np.asarray(pen)
+
+
+def test_velocity_terms_theta_keeps_loop_and_contact_targets(test, device):
+    """Keep the loop closure and the contacts as close to target with the velocity-terms weight through impacts.
+
+    A rhombus with a loop closure falls corner first onto the ground at a 2.5 ms step. Applied after the constraint
+    solve, the correction ``theta dt H^-1 D (v - v0)`` moved the closure off its velocity target at every impact: the
+    loop gap reached 0.45 mm at theta 0.5, against 0.07 mm at theta 0. Added to the next step's predictor instead, it
+    is projected by that step's constraint solve, so the gap and the penetration stay near theta 0's, also with
+    velocity-only iterations, and the rhombus angle stays as close to a small-step reference (theta 0 at dt / 16).
+    By default the step is bit for bit that of ``velocity_terms_theta=0``.
+    """
+    dt, steps, div = 0.0025, 240, 16
+    ref, _, _ = _dropped_rhombus(device, 0.0, dt / div, steps * div, record=div)
+    angle_0, gap_0, pen_0 = _dropped_rhombus(device, 0.0, dt, steps)
+    angle_h, gap_h, pen_h = _dropped_rhombus(device, 0.5, dt, steps)
+    test.assertTrue(np.isfinite(angle_h).all())
+    test.assertLess(gap_0.max(), 1.0e-4)
+    test.assertLess(gap_h.max(), 1.5 * gap_0.max() + 1.0e-5)
+    test.assertLess(pen_h.max(), max(1.5 * pen_0.max(), 0.0) + 1.0e-4)
+    test.assertLess(np.abs(angle_h - ref).max(), 1.1 * np.abs(angle_0 - ref).max())
+    with test.subTest("default"):
+        for a, b in zip(_dropped_rhombus(device, None, dt, steps), (angle_0, gap_0, pen_0), strict=True):
+            np.testing.assert_array_equal(a, b)
+        test.assertGreater(float(np.abs(angle_h - angle_0).max()), 1.0e-6)
+    with test.subTest(velocity_iterations=4):
+        angle_0, gap_0, pen_0 = _dropped_rhombus(device, 0.0, dt, steps, velocity_iterations=4)
+        angle_h, gap_h, pen_h = _dropped_rhombus(device, 0.5, dt, steps, velocity_iterations=4)
+        test.assertTrue(np.isfinite(angle_h).all())
+        test.assertLess(gap_h.max(), 1.5 * gap_0.max() + 1.0e-5)
+        test.assertLess(pen_h.max(), max(1.5 * pen_0.max(), 0.0) + 1.0e-4)
+
+
+def _branched_tree_rollout(device, kernel, theta, steps=200, dt=0.002, worlds=3):
+    """Joint state of a spinning free-floating branched tree (a base with two hinge chains, one forked) in zero
+    gravity after ``steps`` steps, with the given ``velocity_terms_kernel``."""
+    main = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+    b = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+
+    def link(mass, diag):
+        return b.add_link(mass=mass, inertia=wp.mat33(np.diag(diag)))
+
+    def hinge(parent, child, offset, axis):
+        return b.add_joint_revolute(
+            parent, child, parent_xform=wp.transform(wp.vec3(*offset), wp.quat_identity()), axis=axis
+        )
+
+    base = link(2.0, [0.02, 0.05, 0.04])
+    a1, a2, b1, b2, b3 = (link(1.0 + 0.1 * k, [0.01, 0.03, 0.02]) for k in range(5))
+    joints = [b.add_joint_free(base)]
+    joints.append(hinge(base, a1, (0.2, 0.0, 0.0), (0.3, 1.0, 0.2)))
+    joints.append(hinge(a1, a2, (0.2, 0.0, 0.0), (0.0, 1.0, 0.0)))
+    joints.append(hinge(base, b1, (-0.2, 0.0, 0.0), (1.0, 0.1, 0.0)))
+    joints.append(hinge(b1, b2, (-0.2, 0.1, 0.0), (0.0, 0.0, 1.0)))
+    joints.append(hinge(b1, b3, (-0.2, -0.1, 0.0), (0.2, 1.0, 0.0)))
+    b.add_articulation(joints)
+    for _ in range(worlds):
+        main.add_world(b)
+    model = main.finalize(device=device)
+    qd = np.array([0.5, -0.2, 0.3, 2.0, 5.0, -3.0, 8.0, -6.0, 4.0, 7.0, -5.0], dtype=np.float32)
+    model.joint_qd.assign(np.tile(qd, worlds))
+    with kernel_overrides({"velocity_terms_kernel": kernel}):
+        solver = SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=theta)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+    for _ in range(steps):
+        solver.step(state_0, state_1, None, None, dt)
+        state_0, state_1 = state_1, state_0
+    return np.concatenate([state_0.joint_q.numpy(), state_0.joint_qd.numpy()])
+
+
+def test_velocity_terms_theta_level_kernel_matches_serial(test, device):
+    """Form the velocity-derivative product level by level, one block per articulation, as the serial kernel does.
+
+    On a spinning floating tree with a forked branch the weight moves the joints by more than 0.01 rad over 200
+    steps; the level kernel gathers each joint's child wrenches in the serial pass's order, so the rollouts agree
+    exactly.
+    """
+    explicit = _branched_tree_rollout(device, "serial", 0.0)
+    serial = _branched_tree_rollout(device, "serial", 0.5)
+    levels = _branched_tree_rollout(device, "levels", 0.5)
+    test.assertGreater(float(np.abs(serial - explicit).max()), 1.0e-2)
+    np.testing.assert_allclose(levels, serial, rtol=0.0, atol=1.0e-6)
+
+
+class TestSteelVelocityTermsTheta(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_matches_float64_reference",
+    test_velocity_terms_theta_matches_float64_reference,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_keeps_floating_base_momentum",
+    test_velocity_terms_theta_keeps_floating_base_momentum,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_skips_a_standalone_free_body",
+    test_velocity_terms_theta_skips_a_standalone_free_body,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_reset_drops_the_delayed_correction",
+    test_velocity_terms_theta_reset_drops_the_delayed_correction,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_drops_the_correction_after_a_velocity_write",
+    test_velocity_terms_theta_drops_the_correction_after_a_velocity_write,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_level_kernel_matches_serial",
+    test_velocity_terms_theta_level_kernel_matches_serial,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_keeps_loop_and_contact_targets",
+    test_velocity_terms_theta_keeps_loop_and_contact_targets,
+    devices=get_cuda_test_devices(),
+)
 
 if __name__ == "__main__":
     unittest.main()
