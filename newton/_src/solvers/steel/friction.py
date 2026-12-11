@@ -272,9 +272,17 @@ _COUPLED_CONTACT_HEAD = """
         }
 """
 
-# Repeats the arithmetic of _MF_BISECTION_FRICTION_SOURCE and _DENSE_BISECTION_FRICTION_SOURCE in solver_steel.py;
-# change all three together.
-_COUPLED_CONTACT_BISECTION = """
+# The bisection modes' coupled update of one contact on its 3x3 Delassus block G, from the velocities u (impulses old
+# included), the normal target velocity, and the coefficient mu. The dense, free-body and colored sweeps all call it.
+BISECTION_BLOCK_CUDA = """
+    const auto bisection_block_solve = [&](
+        float u_n, float u_t1, float u_t2,
+        float G_nn, float G_nt1, float G_nt2, float G_t1t1, float G_t1t2, float G_t2t2,
+        float target_vel_n, float mu, float old_lambda_n, float old_lambda_t1, float old_lambda_t2,
+        float& new_lambda_n, float& new_lambda_t1, float& new_lambda_t2) {
+        new_lambda_n = old_lambda_n;
+        new_lambda_t1 = old_lambda_t1;
+        new_lambda_t2 = old_lambda_t2;
         if (G_nn < 1.0e-20f) return;
         // At zero load the cone also zeroes the sliding pair.
         float u_n_at_zero = u_n - G_nn * old_lambda_n - G_nt1 * old_lambda_t1 - G_nt2 * old_lambda_t2;
@@ -284,6 +292,8 @@ _COUPLED_CONTACT_BISECTION = """
             new_lambda_t2 = 0.0f;
             return;
         }
+        // A contact with no tangential mobility carries no friction.
+        const bool tangent_free = G_t1t1 + G_t2t2 <= 1.0e-6f * G_nn;
         // A contact whose coupled sticking solution lies inside the cone needs no search. The cofactor solve is
         // refined once and accepted only if it leaves the contact at rest; ill-conditioned blocks fall back.
         const float minor_nn = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
@@ -440,6 +450,13 @@ _COUPLED_CONTACT_BISECTION = """
     };
 """
 
+_COUPLED_CONTACT_BISECTION = """
+        bisection_block_solve(
+            u_n, u_t1, u_t2, G_nn, G_nt1, G_nt2, G_t1t1, G_t1t2, G_t2t2, target_vel_n, mu,
+            old_lambda_n, old_lambda_t1, old_lambda_t2, new_lambda_n, new_lambda_t1, new_lambda_t2);
+    };
+"""
+
 # Repeats the arithmetic of _MF_COULOMB_NEWTON_FRICTION_SOURCE in solver_steel.py; change both together.
 _COUPLED_CONTACT_COULOMB_NEWTON = """
         if (G_nn < 1.0e-20f) return;
@@ -545,7 +562,7 @@ def coupled_contact_cuda(friction_mode: str) -> str:
     if friction_mode == "bisection_desaxce":
         # de Saxce: the normal target velocity gains mu times the tangential speed.
         bias = "        target_vel_n = target_vel_n + mu * sqrtf(u_t1 * u_t1 + u_t2 * u_t2);\n"
-        return _COUPLED_CONTACT_HEAD + bias + _COUPLED_CONTACT_BISECTION
+        return BISECTION_BLOCK_CUDA + _COUPLED_CONTACT_HEAD + bias + _COUPLED_CONTACT_BISECTION
     if friction_mode == "bisection":
-        return _COUPLED_CONTACT_HEAD + _COUPLED_CONTACT_BISECTION
+        return BISECTION_BLOCK_CUDA + _COUPLED_CONTACT_HEAD + _COUPLED_CONTACT_BISECTION
     raise ValueError(f"friction_mode {friction_mode!r} has no coupled contact solve")
