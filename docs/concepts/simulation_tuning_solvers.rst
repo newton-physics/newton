@@ -321,10 +321,11 @@ repository examples spend tuning effort, not a shared solver API.
        articulation-local and paired-factor solves are skipped.
        The opt-in ``velocity_terms_theta`` (in ``[0, 0.5]``) weights the
        end-of-step velocity in the Coriolis, centrifugal and gyroscopic forces
-       of articulations. ``0.5`` cancels the first-order frequency error the
-       explicit bias leaves on fast closed loops, which can allow a larger
-       ``dt``; each step's correction enters the next step's prediction, so
-       loop closures and contacts keep their velocity targets. That delay
+       of articulations. On the fast closed loops tested, ``0.5`` reduced the
+       phase error the explicit bias leaves, which can allow a larger ``dt``;
+       accuracy and stability depend on the scene and ``dt``. Each step's
+       correction enters the next step's prediction, so loop closures and
+       contacts keep their velocity targets. That delay
        makes the step only conditionally stable, so it can still diverge at a
        large ``dt`` times angular rate, and weights above ``0.5`` (which add
        energy on fast loops) are rejected. On slow loops it can cost some

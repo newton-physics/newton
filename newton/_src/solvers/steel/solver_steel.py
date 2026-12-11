@@ -2694,11 +2694,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 derivative of the joint bias force ``c(q, qd)`` with respect to ``qd`` at the start-of-step
                 velocity ``qd_0`` and ``qd`` the solved velocity, and adds it to the next step's unconstrained
                 prediction. That step's constraint solve projects it, so every loop closure and contact still
-                meets its velocity target at the end of each step; the one-step delay changes the step by
-                ``O(dt^3)``. ``0`` (the default) keeps the explicit bias and adds no work. The explicit bias
-                leaves a fast closed loop with a frequency error first order in ``dt``; the weight scales it by
-                ``1 - 2 * theta``, so ``0.5`` cancels it. On a four-bar swinging for 10 s at a 1.04 ms step the
-                crank angle error is 17 deg at ``0`` and 0.6 deg at ``0.5``. The delay makes the step a two-step
+                meets its velocity target at the end of each step. On a smooth trajectory at a fixed ``dt``
+                the one-step delay changes the step by ``O(dt^3)``; across an impact or a ``dt`` change it is a
+                first-order term. ``0`` (the default) keeps the explicit bias and adds no work. In a linearized
+                model of a smooth trajectory at a fixed ``dt``, the weight scales the first-order frequency
+                error of the explicit bias by ``1 - 2 * theta``; on the fast closed loops tested, ``0.5``
+                reduced the phase error, but accuracy and stability depend on the scene and ``dt``. On a
+                four-bar swinging for 10 s at a 1.04 ms step the crank angle error is 17 deg at ``0`` and 0.6 deg
+                at ``0.5``. The delay makes the step a two-step
                 recurrence that is only conditionally stable: for a gyroscopic mode with ``a = dt * eig(H^-1 D)``
                 imaginary, the step grows faster than the explicit one once ``|a|`` passes about 0.84 at
                 ``0.5``, so it can still diverge at a large ``dt`` times the angular rate. Weights above ``0.5``
@@ -2706,9 +2709,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 sooner, so ``1`` does not behave like MuJoCo's ``implicit`` integrator although it matches it to
                 first order. On slow loops ``0.5`` can cost some phase accuracy. A nonzero ``theta`` costs one
                 more inverse-dynamics pass and mass solve per step. The delayed correction applies only to
-                articulations whose input velocity is, bitwise, the one the previous step published; a written
+                articulations whose input velocity equals the one the previous step published; a written
                 velocity or a :meth:`reset` of their world drops it. Single free rigid bodies keep their own
-                gyroscopic update. Construction-only.
+                gyroscopic update. Coupled simulations reject a nonzero weight. Construction-only.
 
         """
         solve_mode, articulated_contact_response = _normalize_solve_mode(solve_mode, articulated_contact_response)
@@ -4337,6 +4340,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ("contact torsion", self._contact_torsion_enabled),
                 # The coupler routes contacts and sums coupling forces with atomics, so their order varies by run.
                 ("deterministic=RUN_TO_RUN", self._ordered_rows),
+                # A restarted coupled solve would see this step's published velocity and drop the correction.
+                ("velocity_terms_theta", self._velocity_terms_theta > 0.0),
             )
             if enabled
         ]
