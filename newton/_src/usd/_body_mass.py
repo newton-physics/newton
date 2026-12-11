@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import warp as wp
 
+from ..core._warnings import _external_warning_stacklevel
 from ..core.types import Transform, Vec3
 from ..exceptions import NewtonWarning
 from ..geometry import GeoType, Heightfield, Mesh, compute_inertia_shape
@@ -232,7 +233,7 @@ class _MassApiResolver:
     def warn_once(self, label: str, kind: str, message: str) -> None:
         if (label, kind) not in self._warned:
             self._warned.add((label, kind))
-            warnings.warn(message, NewtonWarning, stacklevel=4)
+            warnings.warn(message, NewtonWarning, stacklevel=_external_warning_stacklevel())
 
     def resolve(self, values: MassAPIValues | None, label: str) -> _Effective:
         if values is None:
@@ -385,15 +386,20 @@ def _resolve_colliders(
         geometry_volume, geometry_com, geometry_inertia = 0.0, None, None
         if values.mass is not None and values.has_inertia:
             if values.center_of_mass is None:
-                # Only the center of mass is needed; use the solid geometry, as for a zero-thickness shell.
-                solid_volume, geometry_com, _ = geometry.get(collider, solid=True)
-                if solid_volume <= 0.0:
+                # Only the center of mass is needed. A zero-thickness shell has no shell volume,
+                # so it uses the center of mass of the solid geometry.
+                volume = 0.0
+                if collider.is_solid or collider.thickness > 0.0:
+                    volume, geometry_com, _ = geometry.get(collider)
+                if volume <= 0.0:
+                    volume, geometry_com, _ = geometry.get(collider, solid=True)
+                if volume <= 0.0:
                     if strict:
                         warnings.warn(
                             f"Skipping collider {collider.label}: unable to derive positive collider volume "
                             "from authored shape parameters.",
                             NewtonWarning,
-                            stacklevel=3,
+                            stacklevel=_external_warning_stacklevel(),
                         )
                     continue
         else:
@@ -404,7 +410,7 @@ def _resolve_colliders(
                         f"Skipping collider {collider.label} in mass aggregation: "
                         "unable to derive positive unit-density mass.",
                         NewtonWarning,
-                        stacklevel=3,
+                        stacklevel=_external_warning_stacklevel(),
                     )
                 continue
 
@@ -606,14 +612,14 @@ def _apply_body_values(
                 f"Body {body.label}: authored mass and density without authored diagonalInertia. "
                 "Ignoring body-level density.",
                 NewtonWarning,
-                stacklevel=3,
+                stacklevel=_external_warning_stacklevel(),
             )
     else:
         if values.raw_mass is not None and values.raw_mass != 0.0:
             warnings.warn(
                 f"Body {body.label}: authored mass is not positive and finite. Falling back to mass-computer result.",
                 NewtonWarning,
-                stacklevel=3,
+                stacklevel=_external_warning_stacklevel(),
             )
         mass = derived_mass
 
@@ -662,7 +668,7 @@ def _inertia_for_massive_body(
         warnings.warn(
             f"Body {body.label} has zero mass and zero inertia despite having the MassAPI USD schema applied.",
             NewtonWarning,
-            stacklevel=3,
+            stacklevel=_external_warning_stacklevel(),
         )
     return inertia
 

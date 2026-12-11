@@ -533,8 +533,12 @@ def _parse_colliders(
                             # A collider on the body prim shares the body's MassAPI.
                             mass_api=None if path == body_path else _read_mass_api(prim),
                             prim_xform=local_xform,
-                            # The body frame is unscaled, so the collider prim's full world scale applies.
-                            prim_scale=tuple(float(v) for v in scale),
+                            # The body frame is unscaled, so the collider's world scale magnitude applies,
+                            # with the signs of the descriptor scale that matches local_xform's rotation.
+                            prim_scale=tuple(
+                                math.copysign(abs(float(world)), float(local))
+                                for world, local in zip(scale, shape_spec.localScale, strict=True)
+                            ),
                         )
                     )
 

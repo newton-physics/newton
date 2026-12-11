@@ -8777,7 +8777,7 @@ def Xform "Articulation" (
 
         # Collider newton:inertia overrides its diagonal inertia; a zero-thickness shell keeps
         # its authored mass and inertia although its shell has no volume.
-        for name, geometry in (("Tensor", UsdGeom.Cube), ("Shell", UsdGeom.Sphere)):
+        for name, geometry in (("Tensor", UsdGeom.Cube), ("Shell", UsdGeom.Sphere), ("Mirrored", UsdGeom.Cube)):
             body_prim = UsdGeom.Xform.Define(stage, f"/World/{name}").GetPrim()
             UsdPhysics.RigidBodyAPI.Apply(body_prim)
             collider_prim = geometry.Define(stage, f"/World/{name}/Collider").GetPrim()
@@ -8790,15 +8790,21 @@ def Xform "Articulation" (
                 collider_prim.CreateAttribute("newton:inertia", Sdf.ValueTypeNames.DoubleArray).Set(
                     [0.1, 0.2, 0.3, 0.0, 0.0, 0.0]
                 )
-            else:
+            elif name == "Shell":
                 collider_prim.CreateAttribute("newton:massModel", Sdf.ValueTypeNames.Token).Set("shell")
                 collider_prim.CreateAttribute("newton:shellThickness", Sdf.ValueTypeNames.Float).Set(0.0)
+            else:
+                # A mirrored collider keeps its authored center of mass in its own frame.
+                UsdGeom.Xformable(collider_prim).AddScaleOp().Set(Gf.Vec3f(-1.0, 1.0, 1.0))
+                collider_mass.CreateCenterOfMassAttr().Set(Gf.Vec3f(0.0, 0.25, 0.0))
 
         builder = newton.ModelBuilder()
         with self.assertWarnsRegex(UserWarning, "Ignoring body-level density"):
             result = builder.add_usd(stage)
 
-        for name, diagonal in (("Tensor", [0.1, 0.2, 0.3]), ("Shell", [0.5, 0.5, 0.5])):
+        mirrored_idx = result["path_body_map"]["/World/Mirrored"]
+        np.testing.assert_allclose(np.array(builder.body_com[mirrored_idx]), [0.0, 0.25, 0.0], atol=1e-6)
+        for name, diagonal in (("Tensor", [0.1, 0.2, 0.3]), ("Shell", [0.5, 0.5, 0.5]), ("Mirrored", [0.5] * 3)):
             idx = result["path_body_map"][f"/World/{name}"]
             self.assertAlmostEqual(builder.body_mass[idx], 1.0, places=6, msg=name)
             np.testing.assert_allclose(
