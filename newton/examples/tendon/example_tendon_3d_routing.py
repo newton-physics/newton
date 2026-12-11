@@ -230,6 +230,7 @@ class Example:
         )
 
         self.state_0 = self.model.state()
+        self.solver.reset(self.state_0)
         self.state_1 = self.model.state()
         self.control = self.model.control()
         self.collision_pipeline = newton.CollisionPipeline(self.model)

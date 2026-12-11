@@ -2095,6 +2095,8 @@ class ModelBuilder:
         """Contact radius [m] for each tendon guide."""
         self.tendon_guide_orientation: list[int] = []
         """Winding direction (+1/-1) for each tendon guide."""
+        self.tendon_guide_initial_turns: list[int] = []
+        """Initial extra roller turns; -1 selects the signed short arc."""
         self.tendon_guide_mu: list[float] = []
         """Friction coefficient at each tendon guide."""
         self.tendon_guide_flags: list[int] = []
@@ -8466,6 +8468,17 @@ class ModelBuilder:
                 raise ValueError(f"The {end} guide of an open tendon must be an ANCHOR, got {guide_type.name}")
             if guide.orientation not in (-1, 1):
                 raise ValueError("Tendon guide orientation must be -1 or 1")
+            turns = guide.initial_turns
+            if turns is not None:
+                if guide_type != TendonGuideType.ROLLER or index in (0, len(route) - 1):
+                    raise ValueError("initial_turns requires an internal roller")
+                if (
+                    isinstance(turns, (bool, np.bool_))
+                    or not self._is_integer_scalar(turns)
+                    or not 0 <= int(turns) <= 2**31 - 1
+                ):
+                    raise ValueError("initial_turns must be a nonnegative int32")
+                turns = int(turns)
 
             values = {}
             for name, raw_value in (
@@ -8515,6 +8528,7 @@ class ModelBuilder:
                     guide_type=guide_type,
                     radius=values["radius"],
                     orientation=guide.orientation,
+                    initial_turns=turns,
                     mu=values["friction coefficient"],
                     dynamic=guide.dynamic,
                     offset=offset,
@@ -8534,6 +8548,7 @@ class ModelBuilder:
             self.tendon_guide_type.append(int(guide.guide_type))
             self.tendon_guide_radius.append(guide.radius)
             self.tendon_guide_orientation.append(guide.orientation)
+            self.tendon_guide_initial_turns.append(-1 if guide.initial_turns is None else guide.initial_turns)
             self.tendon_guide_mu.append(guide.mu)
             self.tendon_guide_flags.append(int(TendonGuideFlags.DYNAMIC) if guide.dynamic else 0)
             self.tendon_guide_offset.append(guide.offset)
@@ -16481,7 +16496,7 @@ class ModelBuilder:
                         generated_sdf_edge_meshes.append(unit_box_edge_mesh)
                     generated_shape_sources[shape_idx] = unit_box_edge_mesh
 
-            # build array of ids for geometry sources (meshes, sdfs, heightfields)
+            # Stage mesh IDs and Gaussian indices in NumPy before uploading as wp.handle.
             geo_sources = np.zeros(n_shapes, dtype=np.uint64)
             finalized_geos = {}  # content hash -> finalized geometry
             finalized_geos_by_identity = {}  # object id -> finalized geometry
@@ -16589,7 +16604,7 @@ class ModelBuilder:
                 shape_mesh_properties[collidable_mesh_indices] = group_mesh_properties[shape_group]
 
             m.shape_type = wp.array(shape_type_arr, dtype=wp.int32)
-            m.shape_source_ptr = wp.array(geo_sources, dtype=wp.uint64)
+            m.shape_source_ptr = wp.array(geo_sources, dtype=wp.handle)
             m.heightfield_meshes = heightfield_meshes
             m._mesh_keep_alive = mesh_keep_alive
 
@@ -17332,6 +17347,7 @@ class ModelBuilder:
                     self.tendon_guide_radius, dtype=wp.float32, requires_grad=requires_grad
                 )
                 m.tendon_guide_orientation = wp.array(self.tendon_guide_orientation, dtype=wp.int32)
+                m.tendon_guide_initial_turns = wp.array(self.tendon_guide_initial_turns, dtype=wp.int32)
                 m.tendon_guide_mu = wp.array(self.tendon_guide_mu, dtype=wp.float32, requires_grad=requires_grad)
                 m.tendon_guide_flags = wp.array(self.tendon_guide_flags, dtype=wp.int32)
                 m.tendon_guide_offset = wp.array(self.tendon_guide_offset, dtype=wp.vec3)
