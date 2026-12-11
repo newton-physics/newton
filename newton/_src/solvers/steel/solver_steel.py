@@ -87,6 +87,7 @@ from .kernels import (
     WARP_DETERMINISM_OFF,
     _get_tree_augmented_drives_kernel,
     _get_tree_composite_inertia_kernel,
+    _get_tree_fk_id_shared_kernel,
     _get_tree_fk_kernel,
     _get_tree_tau_kernel,
     accumulate_connect_wrenches_from_impulses,
@@ -161,6 +162,7 @@ from .kernels import (
     eval_joint_friction_load,
     eval_post_solve_parent_wrenches,
     eval_rigid_fk_kinematics,
+    eval_rigid_fk_kinematics_shared,
     eval_rigid_tau,
     eval_rigid_tau_and_augmented_drives,
     factor_diagonal_mass,
@@ -171,6 +173,7 @@ from .kernels import (
     finalize_world_constraint_counts,
     finalize_world_diag_cfm,
     find_contact_family_segments,
+    find_shared_model_mismatch,
     flag_invalid_joint_friction,
     flatten_propagation_joint_S,
     flush_propagation_free_body_qd_to_vout,
@@ -222,6 +225,7 @@ from .kernels import (
     scale_shape_friction,
     scatter_augmented_drive_dof_K,
     scatter_qdd_from_groups,
+    select_shared_model_sources,
     snapshot_contact_warmstart,
     snapshot_dense_contact_row_start,
     snapshot_propagation_cache_qd_base,
@@ -2026,6 +2030,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     enable_bilateral_preelimination = _ConstructionOption()
     bilateral_preelimination_include_mimics = _ConstructionOption()
     parallel_tree = _ConstructionOption()
+    shared_articulation_model = _ConstructionOption()
     use_parallel_streams = _ConstructionOption()
     double_buffer = _ConstructionOption()
     friction_anchor_beta = _ConstructionOption()
@@ -2236,6 +2241,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         enable_bilateral_preelimination: bool = False,
         bilateral_preelimination_include_mimics: bool = True,
         parallel_tree: bool = False,
+        shared_articulation_model: bool = True,
         reuse_kinematics: bool = False,
         use_parallel_streams: bool = False,
         double_buffer: bool = False,
@@ -2480,6 +2486,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Unbranched articulations, models whose joints are not ordered parent before
                 child, and CPU devices keep the serial traversal. Broad trees can benefit; narrow
                 trees can be slower, so measure the full step before enabling it.
+            shared_articulation_model: Read the model layout of replicated articulations once for
+                all of them. ``True`` (default) turns this on whenever every articulation shares one
+                layout and keeps the per-articulation kernels otherwise; ``False`` always keeps the
+                per-articulation kernels. The layout is the joint count, types, DOF dimensions,
+                parents and children, and coordinate and DOF offsets, relative to the articulation's
+                first joint, body, coordinate and DOF; the root joint's parent must be the world and
+                every other parent the world or a body moved by one of the articulation's own joints.
+                With it, forward kinematics reads the layout once for all articulations, in the serial
+                traversal and in ``parallel_tree`` when every articulation is in one tree group. While
+                every articulation's joint frames, body COM, mass and inertia equal the first one's bit
+                for bit, those are read from the first articulation too, so the threads of a warp read
+                one address and only the state is per world. The root joint's parent frame, which
+                places each copy, and the joint axes stay per articulation. Joint, body and
+                body-inertial notifications re-compare the copies on the device, also inside CUDA graph
+                capture, so per-world edits such as mass randomization switch every articulation back
+                to its own data. Results match the per-articulation kernels bit for bit, so the option
+                only changes speed.
             reuse_kinematics: Opt in to carrying the kinematics and inverse-dynamics terms the solver
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with
@@ -3262,6 +3285,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             free_body_rows=self._free_body_constraint_max if self._has_free_rigid_bodies else 1,
         )
         self._parallel_tree = bool(parallel_tree)
+        if not isinstance(shared_articulation_model, bool):
+            raise TypeError(f"shared_articulation_model must be True or False, got {shared_articulation_model!r}")
+        self._shared_articulation_model = shared_articulation_model
         self._use_parallel_streams = bool(use_parallel_streams)
         self._double_buffer = bool(double_buffer)
         # The cooperative traversal synchronizes warp lanes, so CPU devices keep the serial one.
@@ -3414,6 +3440,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._init_ordered_rows(model)
         # Allocated here so a captured first step records no allocations.
         self._allocate_state_aux_vars(model, self)
+        self._setup_shared_articulation_model()
 
         # Capacity status is allocated before any CUDA graph capture.
         self._row_overflow_warning_emitted = wp.zeros(5, dtype=wp.int32, device=model.device)
@@ -3854,6 +3881,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=self.model.device,
             )
             self._mass_update_requested.fill_(1)
+        if flags & (ModelFlags.JOINT_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES | ModelFlags.BODY_PROPERTIES):
+            # Re-compare the copies' joint frames and inertial data, after the COM frames above.
+            self._refresh_shared_model_sources()
         if self._friction_anchors_enabled and flags & ModelFlags.SHAPE_PROPERTIES:
             self._friction_patches.update_geometry(self.model)
         if self._device_torsion is not None and flags & ModelFlags.SHAPE_TYPE_AND_SOURCE:
@@ -9344,7 +9374,54 @@ class SolverSteel(SolverBase, CouplingInterface):
             state_aug._body_a_s,
         ]
         if self._tree_plan is not None:
-            self._launch_tree_fk("id", [*fk_inputs, self._dynamics_art_active], fk_outputs)
+            shared = self._shared_model
+            if shared is not None and shared["tree"] is not None:
+                group, t_levels, t_seg_off, t_seg_joints = shared["tree"]
+                per_warp = 32 // group.lanes
+                wp.launch(
+                    _get_tree_fk_id_shared_kernel(group.lanes),
+                    dim=((group.articulation_count + per_warp - 1) // per_warp, 32),
+                    inputs=[
+                        group.articulation_count,
+                        group.max_levels,
+                        group.articulations,
+                        t_levels,
+                        t_seg_off,
+                        t_seg_joints,
+                        shared["body_base"],
+                        shared["q_base"],
+                        shared["qd_base"],
+                        shared["joint_base"],
+                        shared["source_joint"],
+                        shared["source_body"],
+                        shared["joint_type"],
+                        shared["joint_parent"],
+                        shared["joint_child"],
+                        shared["joint_q_start"],
+                        shared["joint_qd_start"],
+                        state_in.joint_q,
+                        stage3_qd,
+                        model.joint_X_p,
+                        model.joint_X_c,
+                        self._body_X_com,
+                        model.joint_axis,
+                        shared["joint_dof_dim"],
+                        model.body_com,
+                        model.body_mass,
+                        model.body_inertia,
+                        self._is_free_rigid,
+                        int(refresh_composite),
+                        0,
+                        model.body_world,
+                        model.gravity,
+                        self._dynamics_art_active,
+                    ],
+                    outputs=fk_outputs,
+                    block_dim=32,
+                    device=model.device,
+                )
+            else:
+                self._launch_tree_fk("id", [*fk_inputs, self._dynamics_art_active], fk_outputs)
             if model.body_count:
                 wp.launch(
                     update_body_qd_from_featherstone,
@@ -9363,10 +9440,26 @@ class SolverSteel(SolverBase, CouplingInterface):
             return stage3_qd
         # The serial per-articulation pass stops at the kinematics; the inertias, bias wrenches and the
         # published COM velocities are formed one body per thread.
-        wp.launch(
-            eval_rigid_fk_kinematics,
-            dim=model.articulation_count,
-            inputs=[
+        shared = self._shared_model
+        if shared is not None:
+            fk_kernel = eval_rigid_fk_kinematics_shared
+            fk_kinematics_inputs = [
+                shared["joint_count"],
+                shared["body_base"],
+                shared["q_base"],
+                shared["qd_base"],
+                shared["joint_base"],
+                shared["source_joint"],
+                shared["source_body"],
+                shared["joint_type"],
+                shared["joint_parent"],
+                shared["joint_child"],
+                shared["joint_q_start"],
+                shared["joint_qd_start"],
+            ]
+        else:
+            fk_kernel = eval_rigid_fk_kinematics
+            fk_kinematics_inputs = [
                 model.articulation_start,
                 self._articulation_joint_end,
                 model.joint_type,
@@ -9374,13 +9467,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.joint_child,
                 model.joint_q_start,
                 model.joint_qd_start,
+            ]
+        wp.launch(
+            fk_kernel,
+            dim=model.articulation_count,
+            inputs=[
+                *fk_kinematics_inputs,
                 state_in.joint_q,
                 stage3_qd,
                 model.joint_X_p,
                 model.joint_X_c,
                 self._body_X_com,
                 model.joint_axis,
-                model.joint_dof_dim,
+                shared["joint_dof_dim"] if shared is not None else model.joint_dof_dim,
                 model.body_com,
                 self._dynamics_art_active,
                 reuse,
@@ -9571,6 +9670,152 @@ class SolverSteel(SolverBase, CouplingInterface):
                 block_dim=32,
                 device=self.model.device,
             )
+
+    def _setup_shared_articulation_model(self) -> None:
+        """Detect articulations that share one layout and gather the layout of the first.
+
+        Sets ``self._shared_model`` to a dict of device arrays, or ``None`` when the option is ``False`` or any
+        articulation differs from the first in joint count, types, DOF dimensions, coordinate and DOF
+        offsets, or parent and child bodies relative to its first body, a joint's parent body is not the
+        child of one of the articulation's own joints, or its root joint has a parent body. Joint frames
+        and body inertial data are compared on the device by :meth:`_refresh_shared_model_sources`, so a
+        model edit can change them.
+        """
+        self._shared_model = None
+        if not self._shared_articulation_model:
+            return
+        model = self.model
+        n = int(model.articulation_count)
+        if n < 2 or not model.joint_count or not model.body_count or self._body_X_com is None:
+            return
+        starts = model.articulation_start.numpy()[:n].astype(np.int64)
+        sizes = self._articulation_joint_end.numpy()[:n].astype(np.int64) - starts
+        count = int(sizes[0])
+        if count <= 0 or np.any(sizes != count):
+            return
+        idx = starts[:, None] + np.arange(count)[None, :]
+        parent = model.joint_parent.numpy()[idx].astype(np.int64)
+        child = model.joint_child.numpy()[idx].astype(np.int64)
+        if np.any(child < 0) or np.any(parent[:, 0] >= 0):
+            return
+        body_base = child.min(axis=1)
+        rel_child = child - body_base[:, None]
+        body_count = int(rel_child.max()) + 1
+        rel_parent = np.where(parent >= 0, parent - body_base[:, None], -1)
+        if np.any((parent >= 0) & ((rel_parent < 0) | (rel_parent >= body_count))):
+            return
+        if np.any(body_base[1:] - body_base[:-1] < body_count):
+            # The copies' body ranges must not overlap.
+            return
+        q_start = model.joint_q_start.numpy().astype(np.int64)
+        qd_start = model.joint_qd_start.numpy().astype(np.int64)
+        q_base = q_start[starts]
+        qd_base = qd_start[starts]
+        layout = {
+            "joint_type": model.joint_type.numpy()[idx],
+            "joint_parent": rel_parent,
+            "joint_child": rel_child,
+            "joint_q_start": q_start[idx] - q_base[:, None],
+            "joint_qd_start": qd_start[idx] - qd_base[:, None],
+            "joint_dof_dim": model.joint_dof_dim.numpy()[idx],
+        }
+        for value in layout.values():
+            flat = np.ascontiguousarray(value).reshape(n, -1)
+            if not np.all(flat == flat[:1]):
+                return
+        # Every parent body must be the child of one of the articulation's own joints (checked on the
+        # template, which every copy now equals): a body in the copy's index range that none of its joints
+        # moves, such as a jointless link, keeps the per-articulation kernels.
+        template_parent = rel_parent[0]
+        if not np.all(np.isin(template_parent[template_parent >= 0], rel_child[0])):
+            return
+        device = model.device
+        shared = {"joint_count": count, "body_count": body_count}
+        for name, value in layout.items():
+            shared[name] = wp.array(np.ascontiguousarray(value[0]).astype(np.int32), dtype=wp.int32, device=device)
+        shared["joint_base"] = wp.array(starts.astype(np.int32), dtype=wp.int32, device=device)
+        shared["body_base"] = wp.array(body_base.astype(np.int32), dtype=wp.int32, device=device)
+        shared["q_base"] = wp.array(q_base.astype(np.int32), dtype=wp.int32, device=device)
+        shared["qd_base"] = wp.array(qd_base.astype(np.int32), dtype=wp.int32, device=device)
+        shared["source_joint"] = wp.empty(n, dtype=wp.int32, device=device)
+        shared["source_body"] = wp.empty(n, dtype=wp.int32, device=device)
+        shared["mismatch"] = wp.zeros(1, dtype=wp.int32, device=device)
+        shared["tree"] = self._shared_tree_schedule(starts, count)
+        self._shared_model = shared
+        self._refresh_shared_model_sources()
+
+    def _refresh_shared_model_sources(self) -> None:
+        """Point the shared-layout kernels at the first articulation's model data, or at each one's own once any differs.
+
+        Runs on the device, so it can be captured.
+        """
+        shared = self._shared_model
+        if shared is None:
+            return
+        model = self.model
+        n = int(model.articulation_count)
+        shared["mismatch"].zero_()
+        wp.launch(
+            find_shared_model_mismatch,
+            dim=(n, max(shared["joint_count"], shared["body_count"])),
+            inputs=[
+                shared["joint_count"],
+                shared["body_count"],
+                shared["joint_base"],
+                shared["body_base"],
+                model.joint_X_p,
+                model.joint_X_c,
+                self._body_X_com,
+                model.body_com,
+                model.body_mass,
+                model.body_inertia,
+            ],
+            outputs=[shared["mismatch"]],
+            device=model.device,
+        )
+        wp.launch(
+            select_shared_model_sources,
+            dim=n,
+            inputs=[shared["joint_base"], shared["body_base"], shared["mismatch"]],
+            outputs=[shared["source_joint"], shared["source_body"]],
+            device=model.device,
+        )
+
+    def _shared_tree_schedule(self, starts: np.ndarray, count: int):
+        """Return the template's tree schedule ``(group, level_offsets, segment_offsets, segment_joints)``.
+
+        ``None`` without a tree plan, or unless the plan is one group holding every articulation with
+        the template's schedule shifted by each articulation's first joint.
+        """
+        plan = self._tree_plan
+        if plan is None or len(plan.groups) != 1:
+            return None
+        group = plan.groups[0]
+        n = len(starts)
+        if group.articulation_count != n:
+            return None
+        arts = group.articulations.numpy().astype(np.int64)
+        levels = group.level_offsets.numpy().astype(np.int64)
+        seg_off = group.segment_offsets.numpy().astype(np.int64)
+        seg_joints = group.segment_joints.numpy().astype(np.int64)
+        seg_count = int(levels[0, -1] - levels[0, 0])
+        if seg_count <= 0 or len(seg_off) != n * seg_count + 1 or len(seg_joints) % n:
+            return None
+        rel_levels = levels - levels[:, :1]
+        rel_off = seg_off[1:].reshape(n, seg_count) - seg_off[:-1].reshape(n, seg_count)[:, :1]
+        rel_joints = seg_joints.reshape(n, -1) - starts[arts][:, None]
+        for rel in (rel_levels, rel_off, rel_joints):
+            if not np.all(rel == rel[:1]):
+                return None
+        if np.any(rel_joints[0] < 0) or np.any(rel_joints[0] >= count):
+            return None
+        device = self.model.device
+        return (
+            group,
+            wp.array(rel_levels[0].astype(np.int32), dtype=wp.int32, device=device),
+            wp.array(np.concatenate(([0], rel_off[0])).astype(np.int32), dtype=wp.int32, device=device),
+            wp.array(rel_joints[0].astype(np.int32), dtype=wp.int32, device=device),
+        )
 
     def _launch_tree_tau(self, tau_inputs: list, state_aug: State) -> None:
         """Run the inverse-dynamics backward pass over independent branches."""

@@ -1508,6 +1508,321 @@ def eval_rigid_fk_kinematics(
     valid_out[index] = 1
 
 
+@wp.func
+def compute_link_transform_at(
+    type: int,
+    parent: int,
+    child: int,
+    q_start: int,
+    qd_start: int,
+    lin_axis_count: int,
+    ang_axis_count: int,
+    parent_frame: int,
+    child_frame: int,
+    com_frame: int,
+    joint_q: wp.array[float],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_X_com: wp.array[wp.transform],
+    joint_axis: wp.array[wp.vec3],
+    # outputs
+    body_q: wp.array[wp.transform],
+    body_q_com: wp.array[wp.transform],
+):
+    """:func:`compute_link_transform` with the joint's layout passed by value and its frames read at given indices.
+
+    The statements follow :func:`compute_link_transform` so that the compiler contracts the same products into
+    fused multiply-adds; passing the frames by value instead changes results by up to one ulp.
+    """
+    X_pj = joint_X_p[parent_frame]
+    X_cj = joint_X_c[child_frame]
+    X_wpj = X_pj
+    if parent >= 0:
+        X_wp = body_q[parent]
+        X_wpj = X_wp * X_wpj
+    X_j = jcalc_transform(type, joint_axis, qd_start, lin_axis_count, ang_axis_count, joint_q, q_start)
+    X_wcj = X_wpj * X_j
+    X_wc = X_wcj * wp.transform_inverse(X_cj)
+    X_cm = body_X_com[com_frame]
+    X_sm = X_wc * X_cm
+    body_q[child] = X_wc
+    body_q_com[child] = X_sm
+
+
+@wp.func
+def compute_link_kinematics_values(
+    parent: int,
+    child: int,
+    parent_v_s: wp.spatial_vector,
+    parent_a_s: wp.spatial_vector,
+    origin: wp.vec3,
+    type: int,
+    q_start: int,
+    qd_start: int,
+    lin_axis_count: int,
+    ang_axis_count: int,
+    X_pj: wp.transform,
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_axis: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    # outputs
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_v_s: wp.array[wp.spatial_vector],
+    body_a_s: wp.array[wp.spatial_vector],
+):
+    """:func:`compute_link_kinematics` with the joint's model data passed by value."""
+    X_wpj = X_pj
+    if parent >= 0:
+        X_wp = body_q[parent]
+        X_wpj = X_wp * X_wpj
+    X_wpj_local = wp.transform(
+        wp.transform_get_translation(X_wpj) - origin,
+        wp.transform_get_rotation(X_wpj),
+    )
+    X_sc = X_wpj_local
+    if type == JointType.FREE or type == JointType.DISTANCE:
+        X_sc = wp.transform(wp.vec3(), wp.transform_get_rotation(X_wpj_local))
+    v_j_s, c_app_s = jcalc_motion(
+        type,
+        joint_axis,
+        joint_q,
+        lin_axis_count,
+        ang_axis_count,
+        X_sc,
+        joint_qd,
+        q_start,
+        qd_start,
+        joint_S_s,
+    )
+    v_s = parent_v_s + v_j_s
+    a_s = parent_a_s + spatial_cross(v_s, v_j_s) + c_app_s
+    body_v_s[child] = v_s
+    body_a_s[child] = a_s
+    return v_s, a_s
+
+
+@wp.func
+def shared_joint_frame_index(k: int, joint_base: int, source_joint: int):
+    """Return the parent-frame index of template joint ``k``: the copy's own root frame, else the source's joint ``k``."""
+    if k == 0:
+        return joint_base
+    return source_joint + k
+
+
+@wp.func
+def same_float_bits(a: float, b: float):
+    """Whether two floats are bitwise equal; a NaN compares unequal, and so does ``-0.0`` to ``0.0``."""
+    if a != b:
+        return False
+    if a != 0.0:
+        return True
+    return (1.0 / a) == (1.0 / b)
+
+
+@wp.func
+def same_transform_bits(a: wp.transform, b: wp.transform):
+    same = True
+    for i in range(7):
+        if not same_float_bits(a[i], b[i]):
+            same = False
+    return same
+
+
+@wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
+def find_shared_model_mismatch(
+    joint_count: int,
+    body_count: int,
+    articulation_joint_base: wp.array[int],
+    articulation_body_base: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_X_com: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_mass: wp.array[float],
+    body_inertia: wp.array[wp.mat33],
+    # outputs
+    mismatch: wp.array[int],
+):
+    """Flag any joint frame or body inertial datum of an articulation that differs bitwise from articulation 0's.
+
+    Thread ``(a, k)`` compares joint ``k`` and body ``k`` of articulation ``a``; the root joint's parent
+    frame, which places each copy, is not compared.
+    """
+    a, k = wp.tid()
+    differs = False
+    if k < joint_count:
+        own = articulation_joint_base[a] + k
+        first = articulation_joint_base[0] + k
+        if k > 0 and not same_transform_bits(joint_X_p[own], joint_X_p[first]):
+            differs = True
+        if not same_transform_bits(joint_X_c[own], joint_X_c[first]):
+            differs = True
+    if k < body_count:
+        own = articulation_body_base[a] + k
+        first = articulation_body_base[0] + k
+        if not same_transform_bits(body_X_com[own], body_X_com[first]):
+            differs = True
+        for i in range(3):
+            if not same_float_bits(body_com[own][i], body_com[first][i]):
+                differs = True
+            for j in range(3):
+                if not same_float_bits(body_inertia[own][i, j], body_inertia[first][i, j]):
+                    differs = True
+        if not same_float_bits(body_mass[own], body_mass[first]):
+            differs = True
+    if differs:
+        mismatch[0] = 1
+
+
+@wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
+def select_shared_model_sources(
+    articulation_joint_base: wp.array[int],
+    articulation_body_base: wp.array[int],
+    mismatch: wp.array[int],
+    # outputs
+    source_joint_base: wp.array[int],
+    source_body_base: wp.array[int],
+):
+    """Point every articulation at articulation 0's model data, or at its own once any copy differs."""
+    a = wp.tid()
+    if mismatch[0] == 0:
+        source_joint_base[a] = articulation_joint_base[0]
+        source_body_base[a] = articulation_body_base[0]
+    else:
+        source_joint_base[a] = articulation_joint_base[a]
+        source_body_base[a] = articulation_body_base[a]
+
+
+@wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
+def eval_rigid_fk_kinematics_shared(
+    template_joint_count: int,
+    articulation_body_base: wp.array[int],
+    articulation_q_base: wp.array[int],
+    articulation_qd_base: wp.array[int],
+    articulation_joint_base: wp.array[int],
+    source_joint_base: wp.array[int],
+    source_body_base: wp.array[int],
+    t_joint_type: wp.array[int],
+    t_joint_parent: wp.array[int],
+    t_joint_child: wp.array[int],
+    t_joint_q_start: wp.array[int],
+    t_joint_qd_start: wp.array[int],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_X_com: wp.array[wp.transform],
+    joint_axis: wp.array[wp.vec3],
+    t_joint_dof_dim: wp.array2d[int],
+    body_com: wp.array[wp.vec3],
+    articulation_active: wp.array[int],
+    reuse_valid: wp.array[int],
+    # outputs
+    body_q: wp.array[wp.transform],
+    body_q_com: wp.array[wp.transform],
+    articulation_origin: wp.array[wp.vec3],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_v_s: wp.array[wp.spatial_vector],
+    body_a_s: wp.array[wp.spatial_vector],
+    valid_out: wp.array[int],
+):
+    """:func:`eval_rigid_fk_kinematics` for articulations that all share one layout.
+
+    The layout (joint types, parents, children, coordinate and DOF offsets) is the template's, ``t_*``
+    arrays indexed by the joint's position in its articulation. Joint, body, coordinate and DOF indices
+    of articulation ``a`` are the template's plus ``articulation_{joint,body,q,qd}_base[a]``. Joint frames
+    and body COM frames are read at ``source_{joint,body}_base[a]`` plus the template index: articulation
+    0's while every copy matches it, so the threads of a warp read one address, else the articulation's
+    own. The root joint's parent frame and the joint axes are always the articulation's own. Same results
+    as :func:`eval_rigid_fk_kinematics` bit for bit.
+    """
+    index = wp.tid()
+    if articulation_active[index] == 0:
+        return
+    if reuse_valid[index] != 0:
+        return
+    body_base = articulation_body_base[index]
+    q_base = articulation_q_base[index]
+    qd_base = articulation_qd_base[index]
+    joint_base = articulation_joint_base[index]
+    source_joint = source_joint_base[index]
+    source_body = source_body_base[index]
+
+    for k in range(template_joint_count):
+        p = t_joint_parent[k]
+        parent = int(-1)
+        if p >= 0:
+            parent = p + body_base
+        tc = t_joint_child[k]
+        compute_link_transform_at(
+            t_joint_type[k],
+            parent,
+            tc + body_base,
+            t_joint_q_start[k] + q_base,
+            t_joint_qd_start[k] + qd_base,
+            t_joint_dof_dim[k, 0],
+            t_joint_dof_dim[k, 1],
+            shared_joint_frame_index(k, joint_base, source_joint),
+            source_joint + k,
+            source_body + tc,
+            joint_q,
+            joint_X_p,
+            joint_X_c,
+            body_X_com,
+            joint_axis,
+            body_q,
+            body_q_com,
+        )
+
+    origin = wp.vec3()
+    if template_joint_count > 0:
+        root = t_joint_child[0]
+        origin = wp.transform_point(body_q[root + body_base], body_com[source_body + root])
+    articulation_origin[index] = origin
+
+    cached_child = int(-1)
+    cached_v_s = wp.spatial_vector()
+    cached_a_s = wp.spatial_vector()
+    for k in range(template_joint_count):
+        p = t_joint_parent[k]
+        parent = int(-1)
+        if p >= 0:
+            parent = p + body_base
+        child = t_joint_child[k] + body_base
+        parent_v_s = wp.spatial_vector()
+        parent_a_s = wp.spatial_vector()
+        if parent >= 0:
+            if parent == cached_child:
+                parent_v_s = cached_v_s
+                parent_a_s = cached_a_s
+            else:
+                parent_v_s = body_v_s[parent]
+                parent_a_s = body_a_s[parent]
+        cached_v_s, cached_a_s = compute_link_kinematics_values(
+            parent,
+            child,
+            parent_v_s,
+            parent_a_s,
+            origin,
+            t_joint_type[k],
+            t_joint_q_start[k] + q_base,
+            t_joint_qd_start[k] + qd_base,
+            t_joint_dof_dim[k, 0],
+            t_joint_dof_dim[k, 1],
+            joint_X_p[shared_joint_frame_index(k, joint_base, source_joint)],
+            joint_q,
+            joint_qd,
+            joint_axis,
+            body_q,
+            joint_S_s,
+            body_v_s,
+            body_a_s,
+        )
+        cached_child = child
+    valid_out[index] = 1
+
+
 @wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
 def finalize_body_dynamics(
     body_to_articulation: wp.array[int],
@@ -1858,6 +2173,269 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                 _tree_warp_sync()
 
     return tree_fk_id
+
+
+@wp.func
+def compute_link_velocity_values(
+    parent: int,
+    child: int,
+    parent_v_s: wp.spatial_vector,
+    parent_a_s: wp.spatial_vector,
+    origin: wp.vec3,
+    gravity: wp.vec3,
+    type: int,
+    q_start: int,
+    qd_start: int,
+    lin_axis_count: int,
+    ang_axis_count: int,
+    X_pj: wp.transform,
+    mass: float,
+    inertia: wp.mat33,
+    write_body_inertia: int,
+    write_body_inertia_terms: int,
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_axis: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    body_q_com: wp.array[wp.transform],
+    # outputs
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_I_s: wp.array[wp.spatial_matrix],
+    body_inertia_terms: wp.array2d[float],
+    body_v_s: wp.array[wp.spatial_vector],
+    body_f_s: wp.array[wp.spatial_vector],
+    body_a_s: wp.array[wp.spatial_vector],
+):
+    """:func:`compute_link_velocity` with the joint's and body's model data passed by value."""
+    v_s, a_s = compute_link_kinematics_values(
+        parent,
+        child,
+        parent_v_s,
+        parent_a_s,
+        origin,
+        type,
+        q_start,
+        qd_start,
+        lin_axis_count,
+        ang_axis_count,
+        X_pj,
+        joint_q,
+        joint_qd,
+        joint_axis,
+        body_q,
+        joint_S_s,
+        body_v_s,
+        body_a_s,
+    )
+    write_body_dynamics(
+        child,
+        origin,
+        gravity,
+        body_q_com[child],
+        mass,
+        inertia,
+        v_s,
+        a_s,
+        write_body_inertia,
+        write_body_inertia_terms,
+        body_I_s,
+        body_inertia_terms,
+        body_f_s,
+    )
+    return v_s, a_s
+
+
+@cache
+def _get_tree_fk_id_shared_kernel(lanes: int):
+    """Build the ``"id"`` traversal of :func:`_get_tree_fk_kernel` for articulations that all share one layout.
+
+    The schedule (``t_level_offsets``, ``t_segment_offsets``, ``t_segment_joints``) and the layout are the
+    template's, indexed by the joint's position in its articulation; joint frames and body inertial data are
+    read as in :func:`eval_rigid_fk_kinematics_shared`. Same results as the per-articulation tree kernel bit
+    for bit.
+    """
+    if lanes not in (1, 2, 4, 8, 16, 32):
+        raise ValueError("Tree traversal lanes must be a power of two between 1 and 32")
+    module = _steel_module(f"{__name__}.tree_fk_id_shared_{lanes}")
+
+    @wp.kernel(module=module, enable_backward=False)
+    def tree_fk_id_shared(
+        group_count: int,
+        max_levels: int,
+        art_indices: wp.array[int],
+        t_level_offsets: wp.array[int],
+        t_segment_offsets: wp.array[int],
+        t_segment_joints: wp.array[int],
+        articulation_body_base: wp.array[int],
+        articulation_q_base: wp.array[int],
+        articulation_qd_base: wp.array[int],
+        articulation_joint_base: wp.array[int],
+        source_joint_base: wp.array[int],
+        source_body_base: wp.array[int],
+        t_joint_type: wp.array[int],
+        t_joint_parent: wp.array[int],
+        t_joint_child: wp.array[int],
+        t_joint_q_start: wp.array[int],
+        t_joint_qd_start: wp.array[int],
+        joint_q: wp.array[float],
+        joint_qd: wp.array[float],
+        joint_X_p: wp.array[wp.transform],
+        joint_X_c: wp.array[wp.transform],
+        body_X_com: wp.array[wp.transform],
+        joint_axis: wp.array[wp.vec3],
+        t_joint_dof_dim: wp.array2d[int],
+        body_com: wp.array[wp.vec3],
+        body_mass: wp.array[float],
+        body_inertia: wp.array[wp.mat33],
+        is_free_rigid: wp.array[int],
+        materialize_all_body_inertia: int,
+        materialize_body_inertia_terms: int,
+        body_world: wp.array[int],
+        gravity: wp.array[wp.vec3],
+        articulation_active: wp.array[int],
+        body_q: wp.array[wp.transform],
+        body_q_com: wp.array[wp.transform],
+        articulation_origin: wp.array[wp.vec3],
+        joint_S_s: wp.array[wp.spatial_vector],
+        body_I_s: wp.array[wp.spatial_matrix],
+        body_inertia_terms: wp.array2d[float],
+        body_v_s: wp.array[wp.spatial_vector],
+        body_f_s: wp.array[wp.spatial_vector],
+        body_a_s: wp.array[wp.spatial_vector],
+    ):
+        block, lane = wp.tid()
+        group = block * (32 // lanes) + lane // lanes
+        local = lane % lanes
+        active = group < group_count
+        articulation = int(0)
+        if active:
+            articulation = art_indices[group]
+            if articulation_active[articulation] == 0:
+                active = False
+        body_base = int(0)
+        q_base = int(0)
+        qd_base = int(0)
+        joint_base = int(0)
+        source_joint = int(0)
+        source_body = int(0)
+        if active:
+            body_base = articulation_body_base[articulation]
+            q_base = articulation_q_base[articulation]
+            qd_base = articulation_qd_base[articulation]
+            joint_base = articulation_joint_base[articulation]
+            source_joint = source_joint_base[articulation]
+            source_body = source_body_base[articulation]
+            if local == 0:
+                root = t_joint_child[0]
+                compute_link_transform_at(
+                    t_joint_type[0],
+                    int(-1),
+                    root + body_base,
+                    t_joint_q_start[0] + q_base,
+                    t_joint_qd_start[0] + qd_base,
+                    t_joint_dof_dim[0, 0],
+                    t_joint_dof_dim[0, 1],
+                    joint_base,
+                    source_joint,
+                    source_body + root,
+                    joint_q,
+                    joint_X_p,
+                    joint_X_c,
+                    body_X_com,
+                    joint_axis,
+                    body_q,
+                    body_q_com,
+                )
+                articulation_origin[articulation] = wp.transform_point(
+                    body_q[root + body_base], body_com[source_body + root]
+                )
+        if wp.static(lanes > 1):
+            _tree_warp_sync()
+
+        origin = wp.vec3()
+        write_body_inertia = materialize_all_body_inertia
+        if active:
+            origin = articulation_origin[articulation]
+            if is_free_rigid[articulation] != 0:
+                write_body_inertia = 1
+
+        for level in range(max_levels):
+            if active:
+                segment = t_level_offsets[level] + local
+                end = t_level_offsets[level + 1]
+                while segment < end:
+                    begin = t_segment_offsets[segment]
+                    finish = t_segment_offsets[segment + 1]
+                    p0 = t_joint_parent[t_segment_joints[begin]]
+                    parent_v_s = wp.spatial_vector()
+                    parent_a_s = wp.spatial_vector()
+                    if p0 >= 0:
+                        parent_v_s = body_v_s[p0 + body_base]
+                        parent_a_s = body_a_s[p0 + body_base]
+                    for entry in range(begin, finish):
+                        k = t_segment_joints[entry]
+                        p = t_joint_parent[k]
+                        parent = int(-1)
+                        if p >= 0:
+                            parent = p + body_base
+                        tc = t_joint_child[k]
+                        child = tc + body_base
+                        if k != 0:
+                            compute_link_transform_at(
+                                t_joint_type[k],
+                                parent,
+                                child,
+                                t_joint_q_start[k] + q_base,
+                                t_joint_qd_start[k] + qd_base,
+                                t_joint_dof_dim[k, 0],
+                                t_joint_dof_dim[k, 1],
+                                shared_joint_frame_index(k, joint_base, source_joint),
+                                source_joint + k,
+                                source_body + tc,
+                                joint_q,
+                                joint_X_p,
+                                joint_X_c,
+                                body_X_com,
+                                joint_axis,
+                                body_q,
+                                body_q_com,
+                            )
+                        gravity_s = gravity[body_world[child]]
+                        parent_v_s, parent_a_s = compute_link_velocity_values(
+                            parent,
+                            child,
+                            parent_v_s,
+                            parent_a_s,
+                            origin,
+                            gravity_s,
+                            t_joint_type[k],
+                            t_joint_q_start[k] + q_base,
+                            t_joint_qd_start[k] + qd_base,
+                            t_joint_dof_dim[k, 0],
+                            t_joint_dof_dim[k, 1],
+                            joint_X_p[shared_joint_frame_index(k, joint_base, source_joint)],
+                            body_mass[source_body + tc],
+                            body_inertia[source_body + tc],
+                            write_body_inertia,
+                            materialize_body_inertia_terms,
+                            joint_q,
+                            joint_qd,
+                            joint_axis,
+                            body_q,
+                            body_q_com,
+                            joint_S_s,
+                            body_I_s,
+                            body_inertia_terms,
+                            body_v_s,
+                            body_f_s,
+                            body_a_s,
+                        )
+                    segment += lanes
+            # Inactive groups still participate in every full-warp barrier.
+            if wp.static(lanes > 1):
+                _tree_warp_sync()
+
+    return tree_fk_id_shared
 
 
 @wp.kernel
