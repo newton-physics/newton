@@ -2502,10 +2502,17 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``"fixed_normal"`` updates both tangent impulses
                 together on the friction disk of the current normal impulse: sticking uses the
                 inverse of their 2x2 block, sliding a bounded scalar solve that keeps isotropic
-                maximum dissipation. ``"bisection"`` bisects the normal impulse of each contact
+                maximum dissipation. ``"bisection"`` searches the normal impulse of each contact
                 and at every probe solves the tangent pair on the friction disk of that load,
                 as ``"fixed_normal"`` does, so normal and friction impulses are updated
-                together. ``"bisection_desaxce"`` adds the de Saxce maximum-dissipation bias
+                together. The search doubles a bracket from its first load (the larger of the
+                current and the frictionless load) and narrows it by Illinois regula falsi. It
+                is bounded: a contact whose residual has no sign change below 2^15 times the
+                larger of its first load and the load whose friction disk could stop its slip,
+                or a jammed contact that sticks where its normal response is at float32
+                rounding, keeps its first load and that load's disk pair, which can leave it
+                approaching. A non-monotone residual can hide a root between probes.
+                ``"bisection_desaxce"`` adds the de Saxce maximum-dissipation bias
                 ``mu * |c_T|`` to the normal target velocity of free-body contacts (Le Lidec and
                 Carpentier, 2024); on sliding, spinning contacts it is less accurate than
                 ``"bisection"``. ``"coulomb_newton"`` solves
