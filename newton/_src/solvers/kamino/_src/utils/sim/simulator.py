@@ -13,11 +13,13 @@ import warp as wp
 import newton
 
 from ....solver_kamino import SolverKamino
+from ...core.bodies import convert_body_com_to_origin
 from ...core.control import ControlKamino
+from ...core.data import DataKamino
 from ...core.model import ModelKamino
 from ...core.state import StateKamino
 from ...core.types import FloatArrayLike
-from ...geometry import CollisionDetector
+from ...geometry.contacts import ContactsKamino, convert_contacts_newton_to_kamino
 from ...solver_kamino_impl import SolverKaminoImpl
 
 ###
@@ -67,6 +69,46 @@ class SimulatorData:
         Updates the previous-step caches of the state and control data from the next-step.
         """
         self.state_p.copy_from(self.state_n)
+
+
+class _NewtonContactDetector:
+    """Runs a Newton :class:`~newton.CollisionPipeline` on Kamino's intermediate body poses."""
+
+    def __init__(self, model: ModelKamino, config: SolverKaminoImpl.Config, dt: float | None):
+        self._model = model
+        self._config = config
+        self._dt = dt
+        self.pipeline = newton.CollisionPipeline(model._model)
+        self.contacts_newton = self.pipeline.contacts()
+        self._state = model._model.state()
+
+    def collide(self, data: DataKamino, contacts: ContactsKamino) -> None:
+        # Convert the intermediate CoM-frame poses to Newton body-origin poses
+        convert_body_com_to_origin(
+            body_com=self._model.bodies.i_r_com_i,
+            body_q_com=data.bodies.q_i,
+            body_q=self._state.body_q,
+        )
+        if self._state.body_qd is not None:
+            wp.copy(self._state.body_qd, data.bodies.u_i)
+
+        # Detect with Newton and convert to Kamino contacts
+        self.pipeline.collide(self._state, self.contacts_newton, dt=self._dt)
+        convert_contacts_newton_to_kamino(
+            model=self._model._model,
+            state=self._state,
+            contacts_in=self.contacts_newton,
+            contacts_out=contacts,
+            friction_mix_mode=self._config.materials.friction_mix_mode,
+            restitution_mix_mode=self._config.materials.restitution_mix_mode,
+            kinematic_only_immovable=self._config.dynamics_solver == "lox",
+            contact_dead_zone=self._config.constraints.delta,
+            geom_friction_mode=self._model.geoms.friction_mode,
+            cull_unreachable_contacts=(
+                self._config.dynamics_solver != "lox" and self._config.dynamics.cull_unreachable_contacts
+            ),
+            dt=self._model.time.dt,
+        )
 
 
 ###
@@ -119,12 +161,6 @@ class Simulator:
         Defaults to `0.001` seconds.
         """
 
-        collision_detector: CollisionDetector.Config = field(default_factory=CollisionDetector.Config)
-        """
-        The config for the collision detector.
-        See :class:`CollisionDetector.Config` for more details.
-        """
-
         solver: SolverKaminoImpl.Config = field(default_factory=SolverKaminoImpl.Config)
         """
         The config for the dynamics solver.
@@ -152,13 +188,10 @@ class Simulator:
                 raise TypeError("Invalid time-step: must be a `float` or a `FloatArrayLike`.`")
 
             # Ensure nested configs are properly created
-            if not isinstance(self.collision_detector, CollisionDetector.Config):
-                raise TypeError(f"Invalid type for collision_detector config: {type(self.collision_detector)}")
             if not isinstance(self.solver, SolverKaminoImpl.Config):
                 raise TypeError(f"Invalid type for solver config: {type(self.solver)}")
 
             # Then check the nested config values
-            self.collision_detector.validate()
             self.solver.validate()
 
         def __post_init__(self):
@@ -188,7 +221,9 @@ class Simulator:
 
         # Cache the target model for the simulation
         self._model_newton = model
-        self._model = ModelKamino.from_newton(self._model_newton)
+        self._model = ModelKamino.from_newton(
+            self._model_newton, kinematic_only_immovable=self._config.solver.dynamics_solver == "lox"
+        )
 
         # Configure model time-steps across all worlds
         if isinstance(self._config.dt, float):
@@ -199,20 +234,23 @@ class Simulator:
         # Allocate time-varying simulation data
         self._data = SimulatorData(model=self.model)
 
-        # Allocate collision detection and contacts interface
-        self._collision_detector = CollisionDetector(
-            model=self.model,
-            config=self._config.collision_detector,
+        # Allocate collision detection and Kamino contacts matching the pipeline capacity
+        dt = self._config.dt if isinstance(self._config.dt, float) else None
+        self._detector = _NewtonContactDetector(model=self.model, config=self._config.solver, dt=dt)
+        world_count = model.world_count
+        rigid_contact_max = self._detector.pipeline.rigid_contact_max
+        self._contacts = ContactsKamino(
+            capacity=[(rigid_contact_max + world_count - 1) // world_count] * world_count,
+            device=model.device,
+            remappable=True,
         )
-
-        # Capture a reference to the contacts manager
-        self._contacts = self._collision_detector.contacts
 
         # Define a physics solver for time-stepping
         self._solver = SolverKaminoImpl(
             model=self.model,
             contacts=self.contacts,
             config=self._config.solver,
+            midpoint_detection=True,
         )
 
         # Initialize callbacks
@@ -298,11 +336,18 @@ class Simulator:
         return self._solver.metrics
 
     @property
-    def collision_detector(self) -> CollisionDetector:
+    def collision_pipeline(self) -> newton.CollisionPipeline:
         """
-        Returns the collision detector.
+        Returns the Newton collision pipeline generating the contacts.
         """
-        return self._collision_detector
+        return self._detector.pipeline
+
+    @property
+    def contacts_newton(self) -> newton.Contacts:
+        """
+        Returns the Newton contacts of the last detection.
+        """
+        return self._detector.contacts_newton
 
     @property
     def solver(self) -> SolverKaminoImpl:
@@ -403,5 +448,5 @@ class Simulator:
             state_out=self._data.state_n,
             control=self._data.control,
             contacts=self._contacts,
-            detector=self._collision_detector,
+            detector=self._detector,
         )

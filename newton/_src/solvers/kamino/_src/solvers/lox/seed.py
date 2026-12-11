@@ -9,8 +9,6 @@ bidiagonalization estimates them for every component at once on the device; its 
 :mod:`.seed_kernels`.
 """
 
-from __future__ import annotations
-
 import logging
 from dataclasses import dataclass
 

@@ -516,6 +516,15 @@ internal constants; use the documented integer mode to select the
   compile-time contact dynamics and the legacy unit-mass numerical
   ``convert_solref(ke, kd, 1, 1)`` round-trip in ``geom_solref``.
 
+For USD input, call ``SolverMuJoCo.register_custom_attributes(builder)`` before
+``builder.add_usd()``. A collider can select any of these three modes with the
+custom integer attribute ``newton:mujoco:solref_mode``. An explicit selector
+takes precedence over mode inference from ``mjc:solref``. The
+:ref:`schema_resolvers` still determine the stiffness and damping imported for
+the shape. Selecting raw mode (``1``) requires a per-collider ``mjc:solref``
+value. With the selector omitted, an authored ``mjc:solref`` selects raw mode
+and other colliders use mode ``2``.
+
 .. _mujoco-hydroelastic-patch-response:
 
 Hydroelastic patch response
@@ -544,8 +553,11 @@ Set the mode when adding each hydroelastic shape, before constructing the solver
         custom_attributes={"mujoco:solref_mode": 0},
     )
 
-USD assets cannot select this mode directly. For imported shapes, set
-``mujoco:solref_mode`` in the builder after import and before finalization.
+The equivalent USD property belongs on each hydroelastic collider.
+
+.. code-block:: usda
+
+    custom int newton:mujoco:solref_mode = 0
 
 Use MuJoCo-Warp with Newton contacts (``use_mujoco_contacts=False``),
 ``cone="elliptic"``, and Euler, implicit, implicitfast, or discrete integration::
@@ -649,8 +661,8 @@ If you change the timestep, call :meth:`~newton.CollisionPipeline.collide` again
 to refresh the contact parameters.
 
 These ``SOLREF_MODE_*`` names describe internal mode values; they are not
-public Newton symbols. MJCF/USD import selects the appropriate authored/default
-mode automatically. Do not import the constants from ``newton._src`` to change
+public Newton symbols. By default, MJCF and USD import infer the mode from the
+asset. Do not import the constants from ``newton._src`` to change
 the mode from user code. For the hydroelastic opt-in, follow
 :ref:`mujoco-hydroelastic-patch-response`.
 

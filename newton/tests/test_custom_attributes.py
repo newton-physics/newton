@@ -2748,6 +2748,46 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
             vec2h_attr.build_array(2, device=self.device).numpy(), [[2.0, 4.0], [1.0, 3.0]], atol=1e-3
         )
 
+    def test_build_array_mixed_warp_value_rows(self):
+        """Warp value objects mixed with other row types keep their component values and shape."""
+        vec2bf = wp.types.vector(2, wp.bfloat16)
+        cases = (
+            # Half-precision objects next to lists, which NumPy read as bit patterns before Warp 1.20.
+            (wp.vec2h, {0: wp.vec2h(1.0, 2.0), 1: [3.0, 4.0]}, [[1.0, 2.0], [3.0, 4.0], [0.0, 0.0]]),
+            # Objects of another Warp type than the attribute dtype.
+            (wp.vec3f, {0: wp.vec3h(1.5, 2.0, 3.0), 2: (4.0, 5.0, 6.0)}, [[1.5, 2.0, 3.0], [0.0] * 3, [4.0, 5.0, 6.0]]),
+            # Matrices next to nested lists, which NumPy read as flat rows.
+            (
+                wp.mat22,
+                {0: wp.mat22(1.0, 2.0, 3.0, 4.0), 1: [[5.0, 6.0], [7.0, 8.0]]},
+                [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]], [[0.0, 0.0], [0.0, 0.0]]],
+            ),
+            # Flat matrix rows next to default rows and Warp matrices.
+            (
+                wp.mat22,
+                {0: [1.0, 2.0, 3.0, 4.0], 2: wp.mat22(5.0, 6.0, 7.0, 8.0)},
+                [[[1.0, 2.0], [3.0, 4.0]], [[0.0, 0.0], [0.0, 0.0]], [[5.0, 6.0], [7.0, 8.0]]],
+            ),
+            # The default identity quaternion is not a wp.quath object.
+            (wp.quath, {0: [0.0, 1.0, 0.0, 0.0]}, [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
+            # bfloat16 rows take the general path.
+            (vec2bf, {0: vec2bf(1.5, 2.0), 1: [3.0, 4.0]}, [[1.5, 2.0], [3.0, 4.0], [0.0, 0.0]]),
+        )
+        for dtype, values, expected in cases:
+            with self.subTest(dtype=dtype):
+                for frequency, stored in (
+                    (AttributeFrequency.BODY, values),
+                    ("test:rows", [values.get(i) for i in range(len(expected))]),
+                ):
+                    attr = ModelBuilder.CustomAttribute(name="x", dtype=dtype, frequency=frequency, values=stored)
+                    arr = attr.build_array(len(expected), device=self.device)
+                    if dtype is vec2bf:
+                        # bfloat16 arrays have no NumPy counterpart; read their elements.
+                        result = [[float(v) for v in row] for row in arr.list()]
+                    else:
+                        result = arr.numpy()
+                    np.testing.assert_allclose(result, expected)
+
     def test_build_array_world_global_singleton_sequence(self):
         """Ensure singleton sequence global WORLD values preserve their trailing dimension."""
         attr = ModelBuilder.CustomAttribute(
