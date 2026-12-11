@@ -99,40 +99,6 @@ def _model_camera_pinhole_kernel(
 
 
 class TestImportMjcfBasic(unittest.TestCase):
-    def test_primitive_shellinertia_matches_native_mujoco(self):
-        """Compute primitive shell mass properties like native MuJoCo."""
-        cases = {
-            "explicit_box": '<geom type="box" size="0.1 0.2 0.3" mass="2" shellinertia="true"/>',
-            "explicit_capsule": '<geom type="capsule" size="0.1 0.2" mass="2" shellinertia="true"/>',
-            "explicit_cylinder": '<geom type="cylinder" size="0.1 0.2" mass="2" shellinertia="true"/>',
-            "explicit_ellipsoid": '<geom type="ellipsoid" size="0.1 0.2 0.3" mass="2" shellinertia="true"/>',
-            "density_sphere": '<geom type="sphere" size="0.2" density="3" shellinertia="true"/>',
-        }
-        mujoco, _ = SolverMuJoCo.import_mujoco()
-
-        for name, geom in cases.items():
-            with self.subTest(name=name):
-                mjcf = f"""
-<mujoco model="{name}">
-    <worldbody>
-        <body name="body">
-            {geom}
-        </body>
-    </worldbody>
-</mujoco>
-"""
-                native_model = mujoco.MjModel.from_xml_string(mjcf)
-                builder = newton.ModelBuilder()
-                builder.add_mjcf(mjcf)
-
-                self.assertAlmostEqual(builder.body_mass[0], native_model.body_mass[1], places=6)
-                np.testing.assert_allclose(
-                    np.diag(np.array(builder.body_inertia[0]).reshape(3, 3)),
-                    native_model.body_inertia[1],
-                    rtol=1.0e-6,
-                    atol=1.0e-8,
-                )
-
     @requires(*MUJOCO_MODULES)
     def test_cameras_match_native_mujoco(self):
         """Match native MuJoCo camera intrinsics and mounts through frames and moving bodies."""
@@ -3625,6 +3591,51 @@ class TestImportMjcfGeometry(unittest.TestCase):
         for body_index, inertia in enumerate(model.body_inertia.numpy()[:5]):
             self.assertGreater(np.trace(inertia), 0.0, msg=f"Body {body_index} should have non-zero inertia")
         self.assertEqual(np.trace(model.body_inertia.numpy()[5]), 0.0)
+
+    @requires(*MUJOCO_MODULES)
+    def test_primitive_shellinertia_matches_native_mujoco(self):
+        """Compute primitive shell mass properties like native MuJoCo."""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        sizes = {
+            "sphere": "0.2",
+            "capsule": "0.1 0.2",
+            "cylinder": "0.1 0.2",
+            "ellipsoid": "0.1 0.2 0.3",
+            "box": "0.1 0.2 0.3",
+        }
+        cases = {
+            f"{geom_type}_{name}": f'<geom type="{geom_type}" size="{size}" {attribute} shellinertia="true"/>'
+            for geom_type, size in sizes.items()
+            for name, attribute in (("mass", 'mass="2"'), ("density", 'density="3"'))
+        }
+        cases["posed_with_solid"] = (
+            '<geom type="box" size="0.1 0.2 0.3" pos="0.1 0.2 0" euler="30 40 50" density="7" shellinertia="true"/>'
+            '<geom type="sphere" size="0.1" pos="-0.2 0 0.1" density="3"/>'
+        )
+        for name, geoms in cases.items():
+            with self.subTest(name=name):
+                mjcf = f'<mujoco><worldbody><body name="body"><freejoint/>{geoms}</body></worldbody></mujoco>'
+                native = mujoco.MjModel.from_xml_string(mjcf)
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(mjcf)
+                rotation = np.zeros(9)
+                mujoco.mju_quat2Mat(rotation, native.body_iquat[1])
+                rotation = rotation.reshape(3, 3)
+                self.assertAlmostEqual(builder.body_mass[0], native.body_mass[1], places=5)
+                np.testing.assert_allclose(builder.body_com[0], native.body_ipos[1], atol=1e-6)
+                np.testing.assert_allclose(
+                    np.array(builder.body_inertia[0]).reshape(3, 3),
+                    rotation @ np.diag(native.body_inertia[1]) @ rotation.T,
+                    rtol=1e-5,
+                    atol=1e-8,
+                )
+
+        # MuJoCo rejects a zero radius; keep the inertia finite instead of dividing by zero area.
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(
+            '<mujoco><worldbody><body><geom type="capsule" size="0 0.2" mass="2" shellinertia="true"/></body></worldbody></mujoco>'
+        )
+        self.assertTrue(np.isfinite(np.array(builder.body_inertia[0])).all())
 
     @requires("trimesh")
     def test_explicit_small_mesh_geom_mass(self):
