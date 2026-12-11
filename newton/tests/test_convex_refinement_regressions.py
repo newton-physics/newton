@@ -389,18 +389,20 @@ def test_refinement_triangle_box_tilted_face(test, device):
 
     The triangle's front faces away from the box, so the front-side exit crosses the box's
     28 mm thickness, but the box can slide off the 1 mm triangle along the triangle's plane.
+    Lowered by 0.2 mm the triangle lies entirely inside the box and still slides out.
     """
     half = np.array([0.1, 0.4, 0.0139])
     vertices = np.array(
         [[-0.00907, 0.14372, 0.0139], [-0.00903, 0.144, 0.01401], [-0.00937, 0.14382, 0.01387]], dtype=np.float32
     )
-    for swap in (False, True):
-        with test.subTest(swap=swap):
+    for lowered, swap in product((0.0, 2.0e-4), (False, True)):
+        with test.subTest(lowered=lowered, swap=swap):
+            pose = wp.transform(wp.vec3(0.0, 0.0, -lowered), wp.quat_identity())
             pa, pb, normals = _contacts(
-                test, device, half, vertices, [0, 1, 2], wp.transform_identity(), np.ones(3), swap=swap, triangle=True
+                test, device, half, vertices, [0, 1, 2], pose, np.ones(3), swap=swap, triangle=True
             )
             depths = np.sum((pa - pb) * normals, axis=1)
-            test.assertAlmostEqual(float(np.max(depths)), 3.0e-5, delta=1.0e-6)
+            test.assertAlmostEqual(float(np.max(depths)), 3.0e-5 + lowered, delta=1.0e-6)
             np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
 
 
