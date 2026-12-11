@@ -132,7 +132,7 @@ def solve_material_case(
         wp.zeros(count + 1, device=device),
         wp.full(1, wp.vec2i(0, -1), dtype=wp.vec2i, device=device),
     ]
-    inputs.extend([law, floor])
+    inputs.extend([law, floor, None])
     wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
     if capture and wp.get_device(device).is_cuda:
         eager_stretch, eager_rest = stretch.numpy(), rest_gpu.numpy()
@@ -193,10 +193,10 @@ def _run_material_exhaustion_cases(test, device, exhausted):
     for dynamic in (False, True):
         with wp.ScopedDevice(device):
             if dynamic:
-                model, candidate = build_explicit_inactive_dynamic_route(device)
+                model, candidate = build_explicit_inactive_dynamic_route(device, wrap_split_count=0)
                 moved_body = int(model.tendon_guide_body.numpy()[candidate])
             else:
-                model, _ = build_kinematic_rolling_transport(mu=0.2)
+                model, _ = build_kinematic_rolling_transport(mu=0.2, wrap_split_count=0)
                 moved_body = int(model.tendon_guide_body.numpy()[2])
         model.body_color_groups = [wp.array([i], dtype=int, device=device) for i in range(model.body_count)]
         model.tendon_compliance.fill_(0.1)
@@ -264,7 +264,7 @@ def _run_material_exhaustion_cases(test, device, exhausted):
 def test_provisional_wrap_exhaustion(test, device):
     """Verify that exhaustion at a trial pose leaves a feasible accepted pose valid."""
     with wp.ScopedDevice(device):
-        model, _ = build_kinematic_rolling_transport()
+        model, _ = build_kinematic_rolling_transport(wrap_split_count=0)
     solver = newton.solvers.SolverXPBD(model)
     state, trial = model.state(), model.state()
     solver.tendon_segment_material_length.fill_(0.0005)

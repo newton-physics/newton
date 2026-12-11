@@ -39,7 +39,7 @@ before the tension and body-motion limits. For an inextensible tendon, damping m
 Segment compliance [m/N] equals tendon compliance [1/N] times the segment's current material length [m].
 The product of tendon compliance and total available material length must fit in a float32.
 For example, at `compliance=0.01` a segment with 0.5 m of material has compliance 0.005 m/N.
-The wrapped arcs remain inextensible.
+The same material law applies on elastic roller arcs.
 
 The builder validates the entire route before changing any tendon arrays.
 At least two guides are required, all belonging to the same simulation world.
@@ -112,9 +112,9 @@ ratio using the capstan relation
 T_tight / T_slack <= exp(mu * theta)
 ```
 
-where `theta` is the current wrap angle. The solver caps the exponent at 20,
-so additional turns cannot raise the tension ratio above `exp(20)`. A zero coefficient permits free slip;
-larger values increasingly resist material transfer.
+where `theta` is the angle across the contact. On a discretized wrap this bound applies
+between neighboring arc pieces at their local angle. The exponent for each
+individual bound is capped at 20. A zero coefficient permits free slip.
 
 For a roller, `initial_turns=0` selects the arc from the incoming
 to the outgoing tangent in the authored winding direction, from 0 to just
@@ -127,8 +127,29 @@ For both fixed and dynamic rollers, each tangent point must move less than
 180 degrees around the roller in its local frame per substep. At 180 degrees
 or more, the starting and ending poses alone do not determine which way it moved.
 Spinning the roller under stationary tangent points does not change the wrap.
-All turns lie in the same plane; layer buildup and the elasticity of the
-wrapped material are not modeled.
+All turns lie in the same plane and share the same radius.
+
+On an elastic tendon, the material on a roller stretches like the straight segments.
+For example, a frictionless roller under uniform end tension has the same strain
+along the arc and both straight segments. With friction, one part of the wrap can
+stick while another slips. Newton divides the arc into equal angular pieces and
+keeps the unstretched length in each. It moves that material with the rotating
+surface, then solves for slip across the whole tendon, including its straight segments.
+
+By default, a compliant tendon adapts the number of pieces as the roller winds and
+unwinds. Each roller's `wrap_split_ratio` sets the target tension ratio between
+neighboring pieces (default `1.65`; any finite value greater than one). At the
+start of each substep, the last accepted wrap angle θ (radians) and friction μ set
+a target of `1 + ceil(μθ / ln(wrap_split_ratio))` pieces, capped at 32. A smaller
+ratio gives finer resolution. A frictionless roller needs one piece. Splits and
+merges preserve the unstretched length of the wrap. A loaded arc retains its
+existing piece boundaries if merging would erase a stored tension difference.
+This can also limit refinement at the 32-piece cap. To fix the resolution, set
+`wrap_split_count` and omit `wrap_split_ratio`: a positive count fixes the number
+of pieces, and zero selects a rigid arc. An inextensible tendon always has rigid
+wraps. Initially, material density on the arc
+interpolates between the two adjoining straight segments' densities, capped at
+one so that slack in a straight segment does not preload the roller in compression.
 
 ## Dynamic routing
 
@@ -145,9 +166,9 @@ clear, the tendon detaches. Later contact starts a new wrap, with no turns
 carried over.
 
 A candidate can cross zero wrap during a step before the next routing update
-bypasses it. Material bookkeeping uses signed wrap arcs during this transition
-so that splitting and merging spans does not create or remove cable material.
-This does not make negative wraps a supported persistent route.
+bypasses it. A releasing elastic wrap returns its remaining unstretched material to
+the bypass; an inextensible wrap returns its signed arc length. A negative angle
+is only a transition state for an engaged dynamic roller.
 
 Dynamic routing currently supports isolated rolling candidates only.
 Consecutive dynamic roller guides, endpoint candidates, and route reordering
@@ -180,9 +201,9 @@ tolerance even after the projected forces have converged.
 
 XPBD solves tendon stretch and rolling slip as constraint rows. VBD evaluates
 the same routed material state as body force and positive-semidefinite local
-Hessian contributions. VBD clamps every segment's compliance to at least `1.0e-8 m/N`.
-For an elastic tendon, this softens segments whose material length times the tendon compliance
-falls below that floor. XPBD does not apply this floor.
+Hessian contributions. VBD uses a minimum compliance of `1.0e-8 m/N` for straight segments
+that act on bodies. Each arc piece uses the same material law as the straight segments.
+XPBD does not apply the VBD floor.
 
 Material sweeps first apply the roller's no-slip displacement, then project
 the adjacent span tensions into the capstan bounds. Each guide reprojects
@@ -224,7 +245,15 @@ solve of each anchor-separated tendon component.
 It supports rolling transport and dynamic circular guides. Sweeps remain the default.
 Warp 1.20 or newer avoids zero-initializing the direct solver's scratch arrays on each cold solve.
 
-An inextensible tendon or one with more than 32 segments between successive anchors uses sweeps.
+The ordinary rigid-wrap direct path uses sweeps for inextensible tendons or more
+than 32 segments between successive anchors. The elastic-wrap path allocates its
+workspace for the expanded route, including the arc pieces on the rollers. On CUDA,
+taut pinhole chains of 5–32 segments and expanded elastic-wrap routes of 7–256
+segments can use a cooperative stick/slip solve based on
+[Kan et al.](https://doi.org/10.1016/j.ymssp.2020.107021). Newton chooses the
+path at solver construction: short routes in a large batch can use scalar threads
+while longer routes in the same batch use Kan. Both paths solve for
+material transfer along the entire route between anchors.
 If the direct result fails its numerical or material-length checks, that tendon retries
 with sweeps from the same material allocation. Newton checks the tension balance
 at each guide after publishing the direct result in float32. This check uses
@@ -379,18 +408,21 @@ and reject unsupported semantics rather than silently discard them.
 - Tendons are open ordered routes; branching and cyclic routes are not
   represented.
 - Roller guides use circular profiles.
-- The tendon stretches only along its straight segments. Wrapped arc length is
-  included in material transport but is not independently stretchable.
+- Each arc piece represents its average strain. Resolving a stick/slip boundary
+  inside a piece requires finer resolution. When a piece's geometric
+  length is at or below the 1 µm material-length floor, the arc shares strain with its two
+  adjoining segments until the wrap grows large enough to resolve the pieces again.
 - Free-span material lengths are limited to at least `1.0e-6 m` during material
-  transfer and dynamic-route transitions. With material sweeps, if enforcing this
-  floor adds material beyond float32 roundoff at the accepted pose, XPBD and VBD emit an `ERROR`
+  transfer and dynamic-route transitions. On a route with only rigid wraps, material sweeps
+  can add material to enforce this floor. If the amount exceeds float32 roundoff at the accepted
+  pose, XPBD and VBD emit an `ERROR`
   diagnostic identifying the tendon and added length. This can happen when
   growing wrapped arcs exhaust the available material, or material transfers
   have not converged. The diagnostic also runs during CUDA graph replay, without
   host synchronization. It does not stop the simulation or repair the material
   budget; reported material lengths and tensions are invalid after this error.
-  Direct mode rejects incompatible material bounds, including an activation
-  whose wrapped arc exhausts the available cable. In both modes,
+  For elastic wraps, both material methods retain the previous material distribution and
+  latch a failure if the new route would require additional material. In either material mode,
   `solver.check_tendon_material(state)` raises `RuntimeError` with status
   `BOUND_INCOMPATIBLE` for the affected world and tendon.
 - Fixed roller wraps must remain nonnegative. Crossing below zero emits a
@@ -430,7 +462,8 @@ into partial `ModelView`s. These operations reject tendon-bearing models rather
 than exposing unremapped references. Use a complete model with XPBD or VBD.
 
 Persistent tendon history belongs to {class}`~newton.State`: material length
-distribution, active guides, body-local attachment points, and the accumulated
+distribution (including the material on each elastic roller), active guides,
+body-local attachment points, and the accumulated
 wrap angle of each roller (`tendon_guide_wrap_angle`, in radians). Copying
 a state with `State.assign()` copies this history too. The first solver step
 initializes a new state's tendon history from the authored route. Solver-owned
@@ -446,7 +479,9 @@ call `state.assign(checkpoint)` to restore the checkpoint, including tendon hist
 
 After editing `Model.tendon_compliance`, `Model.tendon_damping`, or guide friction, call
 `solver.notify_model_changed(ModelFlags.TENDON_PROPERTIES)`. These edits preserve
-existing material history. Changing `Model.tendon_segment_material_length` instead updates
+existing material history. If a roller has elastic arc pieces, switching its tendon between zero and
+positive compliance changes how material is represented. Reconstruct the solver and start from a
+fresh state or reset all worlds when making that switch. Changing `Model.tendon_segment_material_length` updates
 the authored reset baseline: notify the solver, then reset a trajectory to apply
 the new lengths. Initialized states keep their existing material distribution
 until reset. This is not a tendon actuation interface. Negative

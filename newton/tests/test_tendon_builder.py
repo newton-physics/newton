@@ -33,6 +33,64 @@ class TestTendonBuilder(unittest.TestCase):
         model = copies.finalize(device="cpu")
         np.testing.assert_array_equal(model.tendon_guide_initial_turns.numpy(), [-1, 2, -1, -1, 2, -1])
 
+    def test_wrap_split_count(self):
+        """Validate fixed wrap counts and preserve their allocation when replicating."""
+        guides = newton.TendonGuide
+        anchor = guides(body=-1)
+        roller = {"body": -1, "radius": 0.1, "guide_type": newton.TendonGuideType.ROLLER}
+        source = newton.ModelBuilder()
+        for invalid in (-1, True, 1.5, 2**31):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "wrap_split_count"):
+                source.add_tendon([anchor, guides(**roller, wrap_split_count=invalid), anchor])
+        with self.assertRaisesRegex(ValueError, "wrap_split_count"):
+            source.add_tendon([guides(body=-1, wrap_split_count=3), anchor])
+        source.add_tendon([anchor, guides(**roller, wrap_split_count=17), anchor], compliance=0.01)
+        target = newton.ModelBuilder()
+        target.replicate(source, 2)
+        model = target.finalize(device="cpu")
+        np.testing.assert_array_equal(model.tendon_guide_wrap_split_count.numpy(), [0, 17, 0] * 2)
+        self.assertEqual(model.state()._tendon_wrap_material_prefix.size, 36)
+
+    def test_wrap_split_ratio(self):
+        """Validate adaptive split ratios and their interaction with a fixed count."""
+        guide = newton.TendonGuide
+        anchor = guide(body=-1, offset=(-0.4, 0, 0.1))
+        end = guide(body=-1, offset=(0.1, 0, -0.4))
+        roller = {
+            "body": -1,
+            "guide_type": newton.TendonGuideType.ROLLER,
+            "axis": (0, 1, 0),
+            "radius": 0.1,
+            "mu": 0.8,
+        }
+        source = newton.ModelBuilder()
+        for invalid in (1.0, 0.9, -2, np.nan, np.inf, True, "1.2"):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "wrap_split_ratio"),
+            ):
+                source.add_tendon([anchor, guide(**roller, wrap_split_ratio=invalid), end])
+        for fixed in (0, 3):
+            with (
+                self.subTest(fixed=fixed),
+                self.assertRaisesRegex(ValueError, "only one"),
+            ):
+                source.add_tendon(
+                    [
+                        anchor,
+                        guide(**roller, wrap_split_count=fixed, wrap_split_ratio=1.65),
+                        end,
+                    ]
+                )
+        with self.assertRaisesRegex(ValueError, "wrap_split_ratio requires a roller"):
+            source.add_tendon([guide(body=-1, wrap_split_ratio=1.2), end])
+        source.add_tendon([anchor, guide(**roller, wrap_split_ratio=1.2), end], compliance=0.01)
+        target = newton.ModelBuilder()
+        target.replicate(source, 2)
+        model = target.finalize(device="cpu")
+        np.testing.assert_array_equal(model.tendon_guide_wrap_split_ratio.numpy()[1::3], [1.2, 1.2])
+        np.testing.assert_array_equal(model.tendon_guide_wrap_split_count.numpy()[1::3], [8, 8])
+
     def test_world_guide_composition(self):
         """Transform world guides once while preserving local frames and simulation-world ownership."""
         source = newton.ModelBuilder()
@@ -142,6 +200,8 @@ class TestTendonBuilder(unittest.TestCase):
         for name, freq in (
             ("tendon_start", frequency.TENDON),
             ("tendon_guide_offset", frequency.TENDON_GUIDE),
+            ("_tendon_wrap_auto", frequency.TENDON_GUIDE),
+            ("_tendon_wrap_log_split_ratio", frequency.TENDON_GUIDE),
             ("tendon_compliance", frequency.TENDON),
         ):
             self.assertEqual(model.get_attribute_frequency(name), freq)
