@@ -2338,12 +2338,13 @@ def parse_mjcf(
                     shell_size = (geom_radius, geom_height)
                 else:
                     shell_size = geom_size
-                unit_area, _ = _compute_mjcf_primitive_shell_inertia(geom_type, shell_size, 1.0)
-                shell_mass = geom_mass_explicit if geom_mass_explicit is not None else shell_density * unit_area
-                if shell_mass > 0.0:
-                    _, inertia_tensor = _compute_mjcf_primitive_shell_inertia(geom_type, shell_size, shell_mass)
-                    shape_builder._update_body_mass(link, shell_mass, inertia_tensor, tf.p, tf.q)
-                explicit_mass_handled = geom_mass_explicit is not None
+                # MuJoCo rejects non-positive sizes; leave them to the solid path rather than divide by zero area.
+                if min(shell_size) > 0.0:
+                    unit_area, unit_inertia = _compute_mjcf_primitive_shell_inertia(geom_type, shell_size, 1.0)
+                    shell_mass = geom_mass_explicit if geom_mass_explicit is not None else shell_density * unit_area
+                    if shell_mass > 0.0:
+                        shape_builder._update_body_mass(link, shell_mass, unit_inertia * shell_mass, tf.p, tf.q)
+                    explicit_mass_handled = geom_mass_explicit is not None
 
             # Handle explicit mass: compute inertia using existing functions, add to body.
             # Visual geoms can still contribute authored mass when parse_visuals=True.
