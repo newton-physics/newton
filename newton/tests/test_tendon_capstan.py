@@ -19,6 +19,7 @@ import warp as wp
 import newton
 from newton import Axis, NewtonWarning, TendonGuideFlags, TendonGuideType
 from newton._src.solvers.tendon_kernels import (
+    _split_free_material,
     _tendon_segment_attachment_points,
     signed_arc_length,
     tangent_point_circle,
@@ -28,7 +29,7 @@ from newton._src.solvers.tendon_state import _segment_attachment_points_np
 from newton._src.solvers.xpbd.tendon_kernels import solve_tendon_slip, solve_tendon_stretch
 from newton.examples.tendon.example_tendon_capstan_friction import Example as CapstanFrictionExample
 from newton.examples.tendon.example_tendon_mujoco_switch import Example as MujocoSwitchExample
-from newton.examples.tendon.utils import get_tendon_total_lengths
+from newton.examples.tendon.utils import get_tendon_cable_lines, get_tendon_total_lengths
 from newton.tests.unittest_utils import StdOutCapture, sanitize_identifier
 
 
@@ -873,7 +874,7 @@ def run_model(model, num_frames=80, substeps=12, fps=60, return_solver=False):
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
 
     for _ in range(num_frames):
@@ -1392,16 +1393,23 @@ class TestTendonCapstan(unittest.TestCase):
             builder.add_tendon([newton.TendonGuide(body=body)])
         self.assertEqual(builder.tendon_start, [])
 
-    def test_rejects_terminal_dynamic_guide(self):
-        """Reject dynamic rollers at either end of an open route."""
+    def test_open_tendon_requires_endpoint_anchors(self):
+        """Reject pinholes and rollers at either endpoint before appending any route data."""
         builder = newton.ModelBuilder()
         body = builder.add_body(mass=0.0)
         anchor = newton.TendonGuide(body=body)
-        roller = newton.TendonGuide(body=body, guide_type=TendonGuideType.ROLLER, radius=0.1, dynamic=True)
-        for route in ([anchor, roller], [roller, anchor]):
-            with self.assertRaisesRegex(ValueError, "guides on both sides"):
-                builder.add_tendon(route)
-        self.assertEqual(builder.tendon_start, [])
+        for guide in (
+            newton.TendonGuide(body=body, guide_type=TendonGuideType.PINHOLE),
+            newton.TendonGuide(body=body, guide_type=TendonGuideType.ROLLER, radius=0.1),
+            newton.TendonGuide(body=body, guide_type=TendonGuideType.ROLLER, radius=0.1, dynamic=True),
+        ):
+            for end, route in (("first", [guide, anchor]), ("last", [anchor, guide])):
+                with self.subTest(end=end, guide=guide):
+                    with self.assertRaisesRegex(ValueError, f"{end}.*ANCHOR"):
+                        builder.add_tendon(route)
+                    self.assertEqual(builder.tendon_count, 0)
+                    self.assertEqual(builder.tendon_guide_count, 0)
+                    self.assertEqual(builder.tendon_segment_count, 0)
 
     def test_rejects_differentiable_tendon_model(self):
         """Reject unsupported differentiable tendon simulation."""
@@ -1486,7 +1494,7 @@ def _kinematic_capstan_metrics(device, mu, num_frames=100, substeps=12, fps=60):
     solver = newton.solvers.SolverXPBD(model, iterations=8, joint_linear_relaxation=0.8)
     state_0, state_1 = model.state(), model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
     dt = 1.0 / fps / substeps
     peak_travel = 0.0
@@ -1651,7 +1659,7 @@ def _capstan_hysteresis_history(mu=0.2):
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
 
     loading_z = np.linspace(-2.0, -2.3, 31)
@@ -1736,17 +1744,20 @@ def test_force_driven_dynamic_route_updates_inside_solver(test, device):
         previous_active = 0
         previous_material_length = expected_material_length
         dt = 1.0 / 120.0
+        obs = solver.observables({solver.ObservableKind.TENDON_SEGMENT_ACTIVE})
 
         def step(force_x):
             nonlocal previous_active, previous_material_length
             state_0.clear_forces()
             body_f[candidate] = (force_x, 0.0, 0.0, 0.0, 0.0, 0.0)
             state_0.body_f.assign(body_f)
-            solver.step(state_0, state_1, control, contacts, dt)
-            candidate_active = int(solver.tendon_guide_active.numpy()[candidate_guide])
+            solver.step(state_0, state_1, control, contacts, dt, observables=obs)
+            candidate_active = int(state_1.tendon_guide_active.numpy()[candidate_guide])
             active_history.append(candidate_active)
 
-            seg_active = solver.tendon_segment_active.numpy().astype(bool)
+            seg_active = obs.tendon_segment_active.numpy()
+            test.assertTrue(seg_active[0])
+            test.assertEqual(seg_active[1], bool(candidate_active))
             material_length = float(np.sum(solver.tendon_segment_rest_length.numpy()[seg_active]))
             if candidate_active:
                 candidate_center = model.tendon_guide_offset.numpy()[candidate_guide]
@@ -1842,7 +1853,7 @@ def _advance_grazing_route(solver, state, output, winding, target, dt, graphs):
     return output, state
 
 
-def test_dynamic_route_signed_arc_inventory(test, device):
+def test_dynamic_route_signed_arc_inventory(test, device, *, direct=False):
     """Conserve material through repeated negative-wrap activation and deactivation."""
     dt = 1.0 / 1200.0
     for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
@@ -1850,7 +1861,7 @@ def test_dynamic_route_signed_arc_inventory(test, device):
             for capture in (False, True) if wp.get_device(device).is_cuda else (False,):
                 with test.subTest(solver=solver_type.__name__, winding=winding, capture=capture):
                     model, _ = _build_grazing_route(device, winding)
-                    solver = solver_type(model, iterations=1)
+                    solver = solver_type(model, iterations=1, tendon_material_direct=direct)
                     state, output = model.state(), model.state()
                     control = model.control()
                     solver.step(state, output, control, None, dt)
@@ -1885,6 +1896,8 @@ def test_dynamic_route_signed_arc_inventory(test, device):
                             expected_stretch,
                             delta=1.0e-6,
                         )
+                        if direct:
+                            solver.check_tendon_material(state)
 
 
 def test_dynamic_route_deactivation_signed_arc(test, device):
@@ -1930,9 +1943,9 @@ def test_fixed_negative_wrap_keeps_unsigned_reference(test, device):
             test.assertLess(angle, 0.0)
             material = float(solver.tendon_segment_rest_length.numpy().sum()) + 0.1 * abs(angle)
             test.assertAlmostEqual(float(solver.tendon_total_cable.numpy()[0]), material, delta=1.0e-6)
-            test.assertAlmostEqual(
-                float(get_tendon_total_lengths(solver, model, model.state())[0]), material, delta=1.0e-6
-            )
+            initial = model.state()
+            solver.reset(initial)
+            test.assertAlmostEqual(float(get_tendon_total_lengths(solver, model, initial)[0]), material, delta=1.0e-6)
             capture = StdOutCapture()
             capture.begin()
             try:
@@ -1942,6 +1955,489 @@ def test_fixed_negative_wrap_keeps_unsigned_reference(test, device):
                 message = capture.end()
             if sys.platform != "win32":
                 test.assertIn("crossed the supported wrap range", message)
+
+
+def _winding_fixture(device, winding, turns, *, degrees=180.0, preload=False, dynamic=False, axial_offset=0.0):
+    radius, length = 0.1, 2.0
+    axis = wp.vec3(0.0, 1.0, 0.0)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    origin = wp.vec3(0.0, axial_offset, 0.0)
+    roller = builder.add_body(mass=0.0, xform=wp.transform(p=origin))
+    angle = wp.quat_from_axis_angle(axis, float(np.deg2rad(degrees - 180.0) * winding))
+    end = builder.add_body(mass=0.0, xform=wp.transform(origin, angle))
+    builder.add_tendon(
+        [
+            newton.TendonGuide(body=-1, offset=(-winding * radius, axial_offset, -length)),
+            newton.TendonGuide(
+                body=roller,
+                guide_type=TendonGuideType.ROLLER,
+                radius=radius,
+                axis=axis,
+                mu=0.1,
+                orientation=winding,
+                initial_turns=turns,
+                dynamic=dynamic,
+                compliance=0.01,
+                rest_length=length - 0.02 if preload else length,
+            ),
+            newton.TendonGuide(
+                body=end,
+                offset=(winding * radius, 0.0, -length),
+                compliance=0.01,
+                rest_length=length - 0.01 if preload else length,
+            ),
+        ]
+    )
+    builder.color()
+    return builder.finalize(device=device)
+
+
+def test_dynamic_roller_wind_release_reengage(test, device):
+    """Unwind three turns, release, and rewind while conserving material."""
+    for winding in (-1, 1):
+        model = _winding_fixture(device, winding, 3, degrees=10.0, dynamic=True)
+        for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+            with test.subTest(winding=winding, solver=solver_type.__name__):
+                solver = solver_type(model, iterations=3)
+                state, out = model.state(), model.state()
+                dt = 1.0 / 240.0
+                initial_degrees = 3 * 360 + 10
+                expected_material = 4.0 + 0.1 * np.deg2rad(initial_degrees)
+                graphs = {}
+                schedule = (
+                    (initial_degrees, True),
+                    (initial_degrees + 0.004, True),
+                    *((deg, True) for deg in range(initial_degrees, 370, -90)),
+                    (370, True),
+                    (360, True),
+                    (350, True),
+                    (270, True),
+                    (190, True),
+                    (170, True),
+                    (90, True),
+                    (10, True),
+                    (-2, False),
+                    (-2, False),
+                    (20, True),
+                    (100, True),
+                    (179, True),
+                    (181, True),
+                    (260, True),
+                    (350, True),
+                    (370, True),
+                    *((deg, True) for deg in range(460, initial_degrees + 1, 90)),
+                )
+                saved = model.state()
+                initial = model.state()
+                solver.reset(initial)
+                initial_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, initial)]
+                for degrees, engaged in schedule:
+                    poses = state.body_q.numpy()
+                    poses[1, 3:] = wp.quat_from_axis_angle(
+                        wp.vec3(0, 1, 0), float(np.deg2rad(degrees - 180.0) * winding)
+                    )
+                    state.body_q.assign(poses)
+                    if wp.get_device(device).is_cuda:
+                        if id(state) not in graphs:
+                            with wp.ScopedCapture(device=device) as scope:
+                                solver.step(state, out, None, None, dt)
+                            graphs[id(state)] = scope.graph
+                        wp.capture_launch(graphs[id(state)])
+                    else:
+                        solver.step(state, out, None, None, dt)
+                    state, out = out, state
+                    test.assertEqual(bool(state.tendon_guide_active.numpy()[1]), engaged, msg=f"at {degrees} degrees")
+                    angle = float(state.tendon_guide_wrap_angle.numpy()[1])
+                    test.assertAlmostEqual(np.rad2deg(angle), degrees if engaged else 0.0, delta=0.002)
+                    rest = state.tendon_segment_rest_length.numpy()
+                    material = rest.sum() + 0.1 * angle if engaged else rest[0]
+                    test.assertAlmostEqual(material, expected_material, delta=2.0e-5)
+                    ratio = np.exp(0.1 * abs(angle)) if engaged else 1.0
+                    test.assertAlmostEqual(float(solver.tendon_guide_cap_ratio.numpy()[1]), ratio, places=5)
+                    if degrees == 190:
+                        saved.assign(state)
+                        saved_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, saved)]
+                    elif degrees == 10 or not engaged:
+                        for checkpoint, wrap, expected_lines in (
+                            (saved, 190, saved_lines),
+                            (initial, initial_degrees, initial_lines),
+                        ):
+                            test.assertAlmostEqual(
+                                get_tendon_total_lengths(solver, model, checkpoint)[0],
+                                4.0 + 0.1 * np.deg2rad(wrap),
+                                delta=2.0e-5,
+                            )
+                            lines = get_tendon_cable_lines(solver, model, checkpoint)
+                            for actual, expected in zip(lines, expected_lines, strict=True):
+                                np.testing.assert_allclose(actual.numpy(), expected, atol=1.0e-6)
+                            starts, ends = expected_lines
+                            np.testing.assert_allclose(ends[-1], starts[1], atol=1.0e-6)
+                solver.reset(state)
+                test.assertTrue(state.tendon_guide_active.numpy()[1])
+                test.assertAlmostEqual(
+                    np.rad2deg(state.tendon_guide_wrap_angle.numpy()[1]), initial_degrees, delta=0.002
+                )
+
+
+def test_dynamic_roller_winds_from_tangency(test, device):
+    """Keep a touching roller engaged when its two legs wind in opposite directions."""
+    axis = wp.vec3(0, 1, 0)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    left = builder.add_body(mass=0.0)
+    right = builder.add_body(mass=0.0)
+    builder.add_tendon(
+        [
+            newton.TendonGuide(body=left, offset=(-0.1, 0.0, -2.0)),
+            newton.TendonGuide(
+                body=-1,
+                guide_type=TendonGuideType.ROLLER,
+                axis=axis,
+                radius=0.1,
+                dynamic=True,
+                initial_turns=0,
+                rest_length=3.0,
+                compliance=0.01,
+            ),
+            newton.TendonGuide(body=right, offset=(-0.1, 0.0, 2.0), rest_length=3.0, compliance=0.01),
+        ]
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    for cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        with test.subTest(solver=cls.__name__):
+            solver = cls(model, iterations=1)
+            state, out = model.state(), model.state()
+            test.assertEqual(solver.tendon_guide_wrap_angle.numpy()[1], 0.0)
+            poses = state.body_q.numpy()
+            for body, degrees in ((left, -175), (right, 175)):
+                poses[body, 3:] = wp.quat_from_axis_angle(axis, float(np.deg2rad(degrees)))
+            state.body_q.assign(poses)
+            solver.step(state, out, None, None, 1.0 / 240.0)
+            test.assertTrue(out.tendon_guide_active.numpy()[1])
+            angle = out.tendon_guide_wrap_angle.numpy()[1]
+            test.assertAlmostEqual(np.rad2deg(angle), 350.0, delta=0.002)
+            test.assertAlmostEqual(out.tendon_segment_rest_length.numpy().sum() + 0.1 * angle, 6.0, delta=2.0e-5)
+
+            # Reverse the prescribed motions from a fresh tangent start. The
+            # potential bypass intersects the disk, so this negative wrap persists.
+            solver = cls(model, iterations=1)
+            state, out = model.state(), model.state()
+            for body, degrees in ((left, 175), (right, -175)):
+                poses[body, 3:] = wp.quat_from_axis_angle(axis, float(np.deg2rad(degrees)))
+            state.body_q.assign(poses)
+            capture = StdOutCapture()
+            wp.synchronize_device(device)
+            capture.begin()
+            try:
+                solver.step(state, out, None, None, 1.0 / 240.0)
+                solver.step(out, state, None, None, 1.0 / 240.0)
+                wp.synchronize_device(device)
+            finally:
+                message = capture.end()
+            test.assertTrue(state.tendon_guide_active.numpy()[1])
+            test.assertAlmostEqual(np.rad2deg(state.tendon_guide_wrap_angle.numpy()[1]), -350.0, delta=0.002)
+            if sys.platform != "win32":
+                test.assertIn("remains engaged with a negative wrap", message)
+
+
+@wp.kernel
+def _measure_engagement_split(lengths: wp.array[wp.vec2], out: wp.array[wp.vec2]):
+    i = wp.tid()
+    left, right = _split_free_material(2.1e-6, lengths[i][0], lengths[i][1], 1.0e-6)
+    out[i] = wp.vec2(left, right)
+
+
+def test_engagement_split_preserves_material(test, device):
+    """Leave enough material for both new segments when either hits its floor."""
+    legs = wp.array([(1.0, 9.0), (9.0, 1.0)], dtype=wp.vec2, device=device)
+    rest = wp.empty(2, dtype=wp.vec2, device=device)
+    wp.launch(_measure_engagement_split, dim=2, inputs=[legs], outputs=[rest], device=device)
+    np.testing.assert_allclose(rest.numpy(), [[1e-6, 1.1e-6], [1.1e-6, 1e-6]], rtol=2e-7, atol=0)
+
+
+def test_dynamic_roller_authored_long_arc(test, device):
+    """Distinguish bypass, 350-degree, and 710-degree routes with identical guides."""
+    for turns, degrees in ((None, 0), (0, 350), (1, 710)):
+        model = _winding_fixture(device, 1, turns, degrees=350.0, preload=True, dynamic=True)
+        for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+            with test.subTest(solver=solver_type.__name__, turns=turns):
+                solver = solver_type(model, iterations=3)
+                state, out = model.state(), model.state()
+                solver.step(state, out, None, None, 1.0 / 240.0)
+                test.assertEqual(bool(out.tendon_guide_active.numpy()[1]), turns is not None)
+                angle = out.tendon_guide_wrap_angle.numpy()[1]
+                test.assertAlmostEqual(np.rad2deg(angle), degrees, delta=0.002)
+                if turns is not None:
+                    # The preload ratio of two slips at 350 degrees but sticks at 710.
+                    tension = (2.0 - out.tendon_segment_rest_length.numpy()) / 0.01
+                    test.assertAlmostEqual(float(tension[0] / tension[1]), min(2, np.exp(0.1 * angle)), delta=0.002)
+
+
+def test_dynamic_roller_first_step_across_pi(test, device):
+    """Track a wrap that crosses 180 degrees on the engagement step."""
+    radius = 0.1
+    axis = wp.vec3(0.0, 1.0, 0.0)
+
+    def anchor(side, degrees):
+        rotation = wp.quat_from_axis_angle(axis, float(np.deg2rad(degrees)))
+        return np.asarray(wp.quat_rotate(rotation, wp.vec3(side * radius, 0.0, -2.0)), dtype=np.float32)
+
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    left, right = (
+        builder.add_body(xform=wp.transform(p=anchor(side, angle)), mass=1.0, inertia=wp.mat33(np.eye(3)))
+        for side, angle in ((-1, 0), (1, -182))
+    )
+    builder.add_tendon(
+        [
+            newton.TendonGuide(body=left),
+            newton.TendonGuide(
+                body=-1,
+                guide_type=TendonGuideType.ROLLER,
+                dynamic=True,
+                radius=radius,
+                axis=axis,
+                rest_length=3.0,
+                compliance=0.01,
+            ),
+            newton.TendonGuide(body=right, rest_length=3.0, compliance=0.01),
+        ]
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    dt = 1.0 / 120.0
+    for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        with test.subTest(solver=solver_type.__name__):
+            solver = solver_type(model, iterations=3)
+            state, out = model.state(), model.state()
+            test.assertFalse(solver.tendon_guide_active.numpy()[1])
+            poses, velocities = state.body_q.numpy(), state.body_qd.numpy()
+            for body, side, start, end in ((left, -1, 0, -96), (right, 1, -175, -79)):
+                poses[body, :3] = anchor(side, start)
+                velocities[body, :3] = (anchor(side, end) - anchor(side, start)) / dt
+            state.body_q.assign(poses)
+            state.body_qd.assign(velocities)
+            solver.step(state, out, None, None, dt)
+            test.assertTrue(out.tendon_guide_active.numpy()[1])
+            angle = out.tendon_guide_wrap_angle.numpy()[1]
+            test.assertAlmostEqual(np.rad2deg(angle), 197.0, delta=0.01)
+            test.assertAlmostEqual(out.tendon_segment_rest_length.numpy().sum() + radius * angle, 6.0, delta=1.0e-5)
+
+
+def test_fixed_roller_turns_capstan(test, device):
+    """Check the friction limit for a half turn and for multiple complete turns."""
+    for winding in (-1, 1):
+        for turns in (0, 1, 5):
+            model = _winding_fixture(device, winding, turns, preload=True)
+            theta = np.pi + 2.0 * np.pi * turns
+            for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+                for direct in (False, True):
+                    with test.subTest(solver=solver_type.__name__, turns=turns, winding=winding, direct=direct):
+                        solver = solver_type(model, iterations=3, tendon_material_direct=direct)
+                        state, output = model.state(), model.state()
+                        solver.step(state, output, None, None, 1.0 / 240.0)
+                        if direct:
+                            solver.check_tendon_material(output)
+                            test.assertEqual(int(solver.tendon_cone_sweep_count.numpy()[0]), 0)
+                        test.assertEqual(output.tendon_guide_wrap_angle.dtype, wp.float32)
+                        test.assertAlmostEqual(float(output.tendon_guide_wrap_angle.numpy()[1]), theta, delta=2.0e-5)
+                        np.testing.assert_allclose(
+                            solver.tendon_guide_cap_ratio.numpy()[1], np.exp(0.1 * theta), rtol=5e-7
+                        )
+                        test.assertAlmostEqual(
+                            float(solver.tendon_total_cable.numpy()[0]), 3.97 + 0.1 * theta, places=5
+                        )
+                        test.assertAlmostEqual(
+                            float(get_tendon_total_lengths(solver, model, output)[0]), 4.0 + 0.1 * theta, places=5
+                        )
+                        tensions = (2.0 - output.tendon_segment_rest_length.numpy()) / 0.01
+                        expected_ratio = min(2.0, np.exp(0.1 * theta))
+                        test.assertAlmostEqual(float(tensions[0] / tensions[1]), expected_ratio, delta=0.002)
+
+
+def test_fixed_roller_initial_long_arc(test, device):
+    """Distinguish the signed short arc from the authored forward arc."""
+    for winding in (-1, 1):
+        for turns, expected in ((None, -0.2), (0, 359.8), (2, 1079.8)):
+            model = _winding_fixture(device, winding, turns, degrees=359.8, axial_offset=1000.0)
+            for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+                with test.subTest(solver=solver_type.__name__, winding=winding, turns=turns):
+                    solver = solver_type(model, iterations=1)
+                    test.assertAlmostEqual(np.rad2deg(solver.tendon_guide_wrap_angle.numpy()[1]), expected, places=3)
+                    if turns is not None:
+                        state, out = model.state(), model.state()
+                        solver.reset(state)
+                        start, end = get_tendon_cable_lines(solver, model, state)
+                        chords = end.numpy()[2:] - start.numpy()[2:]
+                        # The renderer only draws overlapping complete turns once.
+                        visible = 359.8 if turns == 0 else 719.8
+                        test.assertAlmostEqual(
+                            np.linalg.norm(chords, axis=1).sum(), 0.1 * np.deg2rad(visible), delta=0.004
+                        )
+                        solver.step(state, out, None, None, 1.0 / 240.0)
+                        test.assertAlmostEqual(np.rad2deg(out.tendon_guide_wrap_angle.numpy()[1]), expected, places=3)
+                        test.assertAlmostEqual(
+                            solver.tendon_total_cable.numpy()[0], 4.0 + 0.1 * np.deg2rad(expected), places=5
+                        )
+                        test.assertAlmostEqual(
+                            solver.tendon_guide_cap_ratio.numpy()[1], np.exp(0.1 * np.deg2rad(expected)), places=5
+                        )
+
+
+def test_translated_roller_initial_wrap(test, device):
+    """Distinguish exact tangency from a nearly full turn after an in-plane translation."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_body(mass=0.0, xform=wp.transform(p=wp.vec3(-15.0, -7.0, 0.0)))
+    radius = 0.05
+    normal = np.array([0.3, 1.0, 0.2])
+    normal /= np.linalg.norm(normal)
+    direction = np.cross(normal, [1.0, 0.0, 0.0])
+    direction /= np.linalg.norm(direction)
+    contact = radius * np.cross(normal, direction)
+    end = contact + 0.9 * direction
+    expected = []
+    for dynamic in (False, True):
+        for turns, tilt_deg, wrap_deg in ((0, 0.0, 0.0), (1, 0.0, 360.0), (0, 0.2, 359.8)):
+            # Rotating the outgoing leg against the winding selects the long arc.
+            angle = np.deg2rad(tilt_deg)
+            rotated_end = np.cos(angle) * end + np.sin(angle) * np.cross(normal, end)
+            builder.add_tendon(
+                [
+                    newton.TendonGuide(body=body, offset=tuple(contact - 0.7 * direction)),
+                    newton.TendonGuide(
+                        body=body,
+                        guide_type=TendonGuideType.ROLLER,
+                        axis=tuple(normal),
+                        radius=radius,
+                        orientation=-1,
+                        initial_turns=turns,
+                        dynamic=dynamic,
+                        rest_length=0.7,
+                        compliance=0.01,
+                    ),
+                    newton.TendonGuide(body=body, offset=tuple(rotated_end), rest_length=0.9, compliance=0.01),
+                ]
+            )
+            expected.append(np.deg2rad(wrap_deg))
+    builder.color()
+    model = builder.finalize(device=device)
+    for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        with test.subTest(solver=solver_type.__name__):
+            solver = solver_type(model, iterations=1)
+            np.testing.assert_allclose(solver.tendon_guide_wrap_angle.numpy()[1::3], expected, atol=3.0e-5, rtol=0.0)
+            np.testing.assert_allclose(
+                solver.tendon_total_cable.numpy(), 1.6 + radius * np.array(expected), atol=2.0e-6
+            )
+
+
+def test_translated_axis_aligned_wraps(test, device):
+    """Keep short, axis-aligned legs on the correct winding branch after translation."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+
+    # At these offsets, rounding the neighboring anchors moves the tangents across 0 or pi.
+    def body_at(x):
+        return builder.add_body(mass=0.0, xform=wp.transform(p=wp.vec3(x, 0.0, 0.0)))
+
+    half, moving_end, tangent = body_at(7.0), body_at(7.0), body_at(15.0)
+    for body, end, end_point, turns, dynamic in (
+        (half, moving_end, (0.1, 0.0, -0.1), None, False),
+        (tangent, tangent, (-0.1, 0.0, 0.1), 0, False),
+        (tangent, tangent, (-0.1, 0.0, 0.1), 0, True),
+        (tangent, tangent, (-0.1, 0.0, 0.1), None, False),
+    ):
+        builder.add_tendon(
+            [
+                newton.TendonGuide(body=body, offset=(-0.1, 0.0, -0.1)),
+                newton.TendonGuide(
+                    body=body,
+                    guide_type=TendonGuideType.ROLLER,
+                    radius=0.1,
+                    axis=(0.0, 1.0, 0.0),
+                    mu=0.1,
+                    compliance=0.01,
+                    rest_length=0.1,
+                    initial_turns=turns,
+                    dynamic=dynamic,
+                ),
+                newton.TendonGuide(body=end, offset=end_point, compliance=0.01, rest_length=0.1),
+            ]
+        )
+    builder.color()
+    model = builder.finalize(device=device)
+    for cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        solver = cls(model, iterations=2)
+        initial = solver.tendon_guide_wrap_angle.numpy()[1::3].copy()
+        with test.subTest(solver=cls.__name__, case="explicit tangency"):
+            np.testing.assert_allclose(initial[1:3], 0.0, atol=1.0e-5)
+            np.testing.assert_allclose(solver.tendon_total_cable.numpy()[1:3], 0.2, atol=1.0e-6)
+
+        state, output = model.state(), model.state()
+        capture = StdOutCapture()
+        capture.begin()
+        try:
+            solver.step(state, output, None, None, 1.0 / 240.0)
+            poses = output.body_q.numpy()
+            poses[moving_end, 3:] = wp.quat_from_axis_angle(wp.vec3(0, 1, 0), math.radians(-30.0))
+            output.body_q.assign(poses)
+            solver.step(output, state, None, None, 1.0 / 240.0)
+            wp.synchronize_device(device)
+        finally:
+            message = capture.end()
+        with test.subTest(solver=cls.__name__, case="default tangency"):
+            test.assertNotIn("crossed the supported wrap range below zero", message)
+        with test.subTest(solver=cls.__name__, case="unwind half turn"):
+            test.assertAlmostEqual(initial[0], np.pi, delta=1.0e-5)
+            expected = math.radians(150.0)
+            test.assertAlmostEqual(state.tendon_guide_wrap_angle.numpy()[1], expected, delta=1.0e-5)
+            test.assertAlmostEqual(solver.tendon_guide_cap_ratio.numpy()[1], math.exp(0.1 * expected), delta=2.0e-6)
+
+
+def test_fixed_roller_wind_unwind(test, device):
+    """Cross pi and two pi in both directions, then replay a saved trajectory."""
+    for winding in (-1, 1):
+        model = _winding_fixture(device, winding, None, degrees=170.0)
+        for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+            with test.subTest(solver=solver_type.__name__, winding=winding):
+                solver = solver_type(model, iterations=3)
+                state, output, saved = model.state(), model.state(), model.state()
+                inventory = 4.0 + 0.1 * np.deg2rad(170.0)
+                graphs = {}
+                obs = solver.observables({solver.ObservableKind.TENDON_SEGMENT_TENSION})
+                outward = (170, 179.9, 180.1, 260, 359.9, 360.1, 370)
+                round_trip = (*outward, *reversed(outward[:-1]))
+                previous_tension = None
+                previous_angle = None
+                for frame, degrees in enumerate((*round_trip, 370, 300, 200, 100, 5, 0)):
+                    replay = frame == len(round_trip)
+                    if replay:
+                        state.assign(saved)
+                    poses = state.body_q.numpy()
+                    # Spin the roller under stationary legs when replaying the saved pose.
+                    for body, change in ((0, 30.0 if replay else 0.0), (1, degrees - 180.0)):
+                        poses[body, 3:] = wp.quat_from_axis_angle(wp.vec3(0, 1, 0), float(np.deg2rad(change) * winding))
+                    state.body_q.assign(poses)
+                    if wp.get_device(device).is_cuda:
+                        if id(state) not in graphs:
+                            with wp.ScopedCapture(device=device) as scope:
+                                solver.step(state, output, None, None, 1.0 / 240.0, observables=obs)
+                            graphs[id(state)] = scope.graph
+                        wp.capture_launch(graphs[id(state)])
+                    else:
+                        solver.step(state, output, None, None, 1.0 / 240.0, observables=obs)
+                    state, output = output, state
+                    wrap = float(state.tendon_guide_wrap_angle.numpy()[1])
+                    test.assertAlmostEqual(np.rad2deg(wrap), degrees, delta=0.002)
+                    test.assertAlmostEqual(
+                        float(np.sum(state.tendon_segment_rest_length.numpy())) + 0.1 * wrap, inventory, delta=2.0e-5
+                    )
+                    tension = obs.tendon_segment_tension.numpy()
+                    if previous_angle is not None and abs(degrees - previous_angle) < 0.3:
+                        # Moving 0.2 degrees feeds only 0.35 mm of material at this radius.
+                        np.testing.assert_allclose(tension, previous_tension, atol=0.04, rtol=0.0)
+                    previous_tension, previous_angle = tension.copy(), degrees
+                    if frame == len(outward) - 1:
+                        saved.assign(state)
+                solver.reset(state)
+                test.assertAlmostEqual(np.rad2deg(state.tendon_guide_wrap_angle.numpy()[1]), 170.0, delta=0.002)
 
 
 def test_fixed_half_turn_material_reference(test, device):
@@ -1993,8 +2489,10 @@ def _check_fixed_half_turn(test, device, world_attached, winding, radius, height
             test.assertAlmostEqual(
                 float(solver.tendon_total_cable.numpy()[0]), 2.0 * height + np.pi * radius, delta=1.0e-6
             )
+            initial = model.state()
+            solver.reset(initial)
             test.assertAlmostEqual(
-                float(get_tendon_total_lengths(solver, model, model.state())[0]),
+                float(get_tendon_total_lengths(solver, model, initial)[0]),
                 2.0 * height + np.pi * radius,
                 delta=1.0e-6,
             )
@@ -2066,7 +2564,10 @@ def test_xpbd_tendon_diagnostics_match_final_pose(test, device):
         state_0 = model.state()
         state_1 = model.state()
 
-        solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
+        obs = solver.observables(
+            {solver.ObservableKind.TENDON_SEGMENT_TENSION, solver.ObservableKind.TENDON_SEGMENT_LENGTH}
+        )
+        solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0, observables=obs)
 
         body_q = state_1.body_q.numpy()
         direction = body_q[body_r, :3] - body_q[body_l, :3]
@@ -2079,6 +2580,12 @@ def test_xpbd_tendon_diagnostics_match_final_pose(test, device):
         attachment_length = float(np.linalg.norm(attachment_r - attachment_l))
         expected_material_tension = max((final_length - rest_length) / compliance, 0.0)
 
+        test.assertAlmostEqual(float(obs.tendon_segment_length.numpy()[0]), final_length, delta=1.0e-6)
+        test.assertAlmostEqual(
+            float(obs.tendon_segment_tension.numpy()[0]),
+            max(expected_material_tension + expected_damping_tension, 0.0),
+            delta=1.0e-3,
+        )
         test.assertLess(final_length, 0.75, "The solve must move the endpoints enough to expose stale diagnostics")
         test.assertAlmostEqual(attachment_length, final_length, delta=1.0e-6)
         test.assertAlmostEqual(
@@ -2091,6 +2598,77 @@ def test_xpbd_tendon_diagnostics_match_final_pose(test, device):
             expected_damping_tension,
             delta=1.0e-3,
         )
+
+
+def test_xpbd_tendon_observables_after_rebound(test, device, *, direct=False):
+    """Balance differently damped segments at a frictionless pinhole after rebound."""
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        cfg = builder.ShapeConfig(restitution=1.0, mu=0.0)
+        builder.add_ground_plane(cfg=cfg)
+        ball = builder.add_body(xform=wp.transform(p=(0.0, 0.0, 0.05)), mass=1.0)
+        builder.add_shape_sphere(ball, radius=0.05, cfg=cfg)
+        material = {"compliance": 0.05, "rest_length": 0.48}
+        damping = (0.2, 0.8)
+        builder.add_tendon(
+            [
+                newton.TendonGuide(body=-1, offset=(0.0, 0.0, 1.05)),
+                newton.TendonGuide(
+                    body=-1, guide_type=TendonGuideType.PINHOLE, offset=(0.0, 0.0, 0.55), damping=damping[0], **material
+                ),
+                newton.TendonGuide(body=ball, damping=damping[1], **material),
+            ]
+        )
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        control = model.control()
+        dt = 1.0 / 60.0
+        for relaxation in (0.8, 1.0):
+            with test.subTest(rigid_contact_relaxation=relaxation):
+                solver = newton.solvers.SolverXPBD(
+                    model,
+                    iterations=2,
+                    enable_restitution=True,
+                    rigid_contact_relaxation=relaxation,
+                    tendon_material_direct=direct,
+                    tendon_settle_tol=1.0e-6,
+                )
+                k = solver.ObservableKind
+                obs = solver.observables({k.TENDON_SEGMENT_TENSION, k.TENDON_SEGMENT_ELONGATION})
+                state, out = model.state(), model.state()
+                state.body_qd.assign(np.array([[0.0, 0.0, -2.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+                pipeline.collide(state, contacts)
+                solver.step(state, out, control, contacts, dt, observables=obs)
+
+                if direct:
+                    solver.check_tendon_material(out)
+                rebound_speed = out.body_qd.numpy()[ball, 2]
+                test.assertGreater(rebound_speed, 1.0)
+                stretch = obs.tendon_segment_elongation.numpy()
+                test.assertTrue(np.all(stretch > 0.01))
+                # Both segments start 0.5 m long. On rebound the ball shortens
+                # the route at rebound_speed; the other two guides are fixed.
+                initial_stretch = 0.5 - material["rest_length"]
+                damping_rate = np.clip((stretch - initial_stretch) / dt, -rebound_speed, 0.0)
+                tension = obs.tendon_segment_tension.numpy()
+                np.testing.assert_allclose(
+                    tension, stretch / material["compliance"] + damping * damping_rate, atol=1e-5
+                )
+                test.assertAlmostEqual(float(tension[0]), float(tension[1]), delta=1e-5)
+                test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
+
+                # On the following steps the ball moves toward the pinhole, unloading
+                # the tendon. A redistribution of material must not create a second pull.
+                for _ in range(2):
+                    state, out = out, state
+                    pipeline.collide(state, contacts)
+                    solver.step(state, out, control, contacts, dt, observables=obs)
+                    if direct:
+                        solver.check_tendon_material(out)
+                    np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), 0.0, atol=1e-5)
+                    test.assertAlmostEqual(float(out.tendon_segment_rest_length.numpy().sum()), 0.96, delta=1e-6)
+                    test.assertAlmostEqual(float(out.body_qd.numpy()[ball, 2]), 2.0, delta=1e-4)
 
 
 def test_dynamic_route_neighbor_matrix_conserves_material(test, device):
@@ -2158,6 +2736,76 @@ def test_inactive_dynamic_route_preserves_authored_rest_length(test, device):
         test.assertFalse(solver.tendon_guide_active.numpy()[candidate_guide])
         active = solver.tendon_segment_active.numpy().astype(bool)
         test.assertAlmostEqual(float(np.sum(solver.tendon_segment_rest_length.numpy()[active])), 1.0, delta=1.0e-6)
+
+
+def test_segment_observables(test, device):
+    """Read a taut bypass and a slack segment in stable slots, including graph replay."""
+    with wp.ScopedDevice(device):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        body = builder.add_body(mass=0.0, is_kinematic=True)
+        anchor = newton.TendonGuide(body=body, offset=(0.0, 0.0, -0.5))
+        end = (0.0, 0.0, 0.5)
+        builder.add_tendon(
+            [
+                anchor,
+                newton.TendonGuide(body=-1, offset=end, rest_length=1.1, compliance=0.001),
+            ]
+        )
+        builder.add_tendon(
+            [
+                anchor,
+                newton.TendonGuide(
+                    body=-1,
+                    offset=(0.25, 0.0, 0.0),
+                    axis=(0.0, 1.0, 0.0),
+                    guide_type=TendonGuideType.ROLLER,
+                    radius=0.1,
+                    orientation=1,
+                    dynamic=True,
+                    rest_length=0.4,
+                    compliance=0.001,
+                ),
+                newton.TendonGuide(body=-1, offset=end, rest_length=0.5, compliance=0.001),
+            ]
+        )
+        builder.color()
+        model = builder.finalize(device=device)
+        np.testing.assert_array_equal(model.tendon_segment_start.numpy(), [0, 1, 3])
+        for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+            with test.subTest(solver=solver_type.__name__):
+                solver = solver_type(model, iterations=2)
+                k = solver.ObservableKind
+                obs = solver.observables(
+                    {
+                        k.TENDON_SEGMENT_LENGTH,
+                        k.TENDON_SEGMENT_ELONGATION,
+                        k.TENDON_SEGMENT_TENSION,
+                        k.TENDON_SEGMENT_ACTIVE,
+                    }
+                )
+                a, b, control = model.state(), model.state(), model.control()
+
+                solver.step(a, b, control, None, 1.0 / 60.0, observables=obs)
+                if model.device.is_cuda:
+                    with wp.ScopedCapture(device=model.device) as capture:
+                        solver.step(a, b, control, None, 1.0 / 60.0, observables=obs)
+                    obs.tendon_segment_length.fill_(-1.0)
+                    wp.capture_launch(capture.graph)
+                np.testing.assert_array_equal(b.tendon_guide_active.numpy(), [True, True, True, False, True])
+                np.testing.assert_array_equal(obs.tendon_segment_active.numpy(), [True, True, False])
+                np.testing.assert_allclose(obs.tendon_segment_length.numpy(), [1.0, 1.0, 0.0], atol=1e-6)
+                np.testing.assert_allclose(obs.tendon_segment_elongation.numpy(), [-0.1, 0.1, 0.0], atol=1e-6)
+                np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), [0.0, 50.0, 0.0], atol=1e-3)
+                obs.tendon_segment_length.fill_(-1.0)
+                obs.tendon_segment_tension.fill_(-1.0)
+                solver.step(b, a, control, None, 1.0 / 60.0, observables=obs.select({k.TENDON_SEGMENT_TENSION}))
+                np.testing.assert_array_equal(obs.tendon_segment_length.numpy(), [-1.0] * 3)
+                np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), [0.0, 50.0, 0.0], atol=1e-3)
+                if solver_type is newton.solvers.SolverVBD:
+                    solver.iterations = 0
+                    test.assertNotIn(k.TENDON_SEGMENT_TENSION, solver.supported_observables)
+                    with test.assertRaisesRegex(ValueError, "at least one iteration"):
+                        solver.step(a, b, control, None, 1.0 / 60.0, observables=obs)
 
 
 def test_inactive_dynamic_route_preserves_mixed_rest_length(test, device):
@@ -2926,7 +3574,7 @@ def test_slack_pinhole_does_not_redistribute(test, device):
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
-        collision_pipeline = newton.CollisionPipeline(model)
+        collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
         contacts = collision_pipeline.contacts()
 
         initial = solver.tendon_segment_rest_length.numpy().copy()
@@ -3403,7 +4051,7 @@ def test_pretension_during_pinhole_translation(test, device):
                         state, result = result, state
 
 
-def test_routed_damping_during_pull_and_slide(test, device):
+def test_routed_damping_during_pull_and_slide(test, device, *, direct=False):
     """Distinguish elastic elongation from cable translating through frictionless guides."""
     dt, compliance, damping, preload = 1.0 / 60.0, 0.01, 1.0, 5.0
 
@@ -3433,7 +4081,9 @@ def test_routed_damping_during_pull_and_slide(test, device):
                         builder.add_tendon(guides)
                         builder.color()
                         model = builder.finalize()
-                        solver = solver_cls(model, iterations=10, tendon_settle_tol=1.0e-6)
+                        solver = solver_cls(
+                            model, iterations=10, tendon_settle_tol=1.0e-6, tendon_material_direct=direct
+                        )
                         state, result, control = model.state(), model.state(), model.control()
                         velocities = state.body_qd.numpy()
                         velocities[right, 1] = -1.0
@@ -3443,6 +4093,10 @@ def test_routed_damping_during_pull_and_slide(test, device):
                         for step in range(40):
                             solver.step(state, result, control, None, dt)
                             if step in (0, 4, 39):
+                                if direct:
+                                    solver.check_tendon_material(result)
+                                    if step == 0 and n == 2:
+                                        test.assertEqual(int(solver.tendon_cone_sweep_count.numpy()[0]), 0)
                                 q = result.body_q.numpy()
                                 route = np.array(points, dtype=float)
                                 route[-1] = q[right, :3]
@@ -3687,7 +4341,7 @@ def test_xpbd_spin_reaction_bounds_accumulated_impulse(test, device):
                         dtype=int,
                     ),
                     wp.array([0.0, 1.0, 0.0], dtype=float),
-                    wp.array([0.0, mu, 0.0], dtype=float),
+                    wp.array([1.0, math.exp(min(mu * math.pi, 20.0)), 1.0], dtype=float),
                     wp.ones(3, dtype=bool),
                     wp.zeros(3, dtype=wp.vec3),
                     wp.array([[0.0, 1.0, 0.0]] * 3, dtype=wp.vec3),
@@ -3735,9 +4389,12 @@ def test_xpbd_spin_reaction_bounds_accumulated_impulse(test, device):
                     model, iterations=32, joint_linear_relaxation=1.0, joint_angular_relaxation=1.0
                 )
                 state, output = model.state(), model.state()
-                solver.step(state, output, model.control(), None, 1.0 / 60.0)
+                obs = solver.observables({solver.ObservableKind.TENDON_SEGMENT_TENSION})
+                dt = 1.0 / 60.0
+                solver.step(state, output, model.control(), None, dt, observables=obs)
                 lambdas = solver.tendon_segment_lambda.numpy()
                 test.assertTrue(np.all(lambdas < 0.0), "Both hard spans must carry load")
+                np.testing.assert_allclose(obs.tendon_segment_tension.numpy(), -lambdas / dt, rtol=1e-6)
                 rho = float(solver.tendon_guide_cap_ratio.numpy()[1])
                 bound = 0.15 * (rho - 1.0) / (rho + 1.0) * float(-lambdas.sum())
                 expected = np.clip(0.15 * float(lambdas[0] - lambdas[1]), -bound, bound)
@@ -3773,7 +4430,7 @@ def test_tendon_slip_uses_active_route_segments(test, device):
             dtype=int,
         )
         tendon_guide_radius = wp.array([0.0, 0.1, 1.0, 0.0], dtype=float)
-        tendon_guide_mu = wp.array([0.0, 0.0, mu, 0.0], dtype=float)
+        tendon_guide_cap_ratio = wp.array([1.0, 1.0, math.exp(mu * math.pi), 1.0], dtype=float)
         tendon_guide_active = wp.array([True, False, True, True], dtype=bool)
         tendon_guide_offset = wp.zeros(4, dtype=wp.vec3)
         tendon_guide_axis = wp.array([wp.vec3(0.0, 1.0, 0.0)] * 4, dtype=wp.vec3)
@@ -3798,7 +4455,7 @@ def test_tendon_slip_uses_active_route_segments(test, device):
                 tendon_guide_body,
                 tendon_guide_type,
                 tendon_guide_radius,
-                tendon_guide_mu,
+                tendon_guide_cap_ratio,
                 tendon_guide_active,
                 tendon_guide_offset,
                 tendon_guide_axis,
@@ -4775,6 +5432,7 @@ add_test(
     test_dynamic_route_activation_uses_accepted_pose,
 )
 add_test(TestTendonCapstan, "dynamic_route_signed_arc_inventory", devices, test_dynamic_route_signed_arc_inventory)
+add_test(TestTendonCapstan, "segment_observables", devices, test_segment_observables)
 add_test(
     TestTendonCapstan, "dynamic_route_deactivation_signed_arc", devices, test_dynamic_route_deactivation_signed_arc
 )
@@ -4785,6 +5443,16 @@ add_test(
     test_fixed_negative_wrap_keeps_unsigned_reference,
 )
 add_test(TestTendonCapstan, "fixed_half_turn_material_reference", devices, test_fixed_half_turn_material_reference)
+add_test(TestTendonCapstan, "fixed_roller_turns_capstan", devices, test_fixed_roller_turns_capstan)
+add_test(TestTendonCapstan, "dynamic_roller_wind_release_reengage", devices, test_dynamic_roller_wind_release_reengage)
+add_test(TestTendonCapstan, "dynamic_roller_winds_from_tangency", devices, test_dynamic_roller_winds_from_tangency)
+add_test(TestTendonCapstan, "engagement_split_preserves_material", devices, test_engagement_split_preserves_material)
+add_test(TestTendonCapstan, "dynamic_roller_first_step_across_pi", devices, test_dynamic_roller_first_step_across_pi)
+add_test(TestTendonCapstan, "dynamic_roller_authored_long_arc", devices, test_dynamic_roller_authored_long_arc)
+add_test(TestTendonCapstan, "fixed_roller_initial_long_arc", devices, test_fixed_roller_initial_long_arc)
+add_test(TestTendonCapstan, "translated_roller_initial_wrap", devices, test_translated_roller_initial_wrap)
+add_test(TestTendonCapstan, "translated_axis_aligned_wraps", devices, test_translated_axis_aligned_wraps)
+add_test(TestTendonCapstan, "fixed_roller_wind_unwind", devices, test_fixed_roller_wind_unwind)
 add_test(TestTendonCapstan, "circle_pair_tangents_match_geometry", devices, test_circle_pair_tangents_match_geometry)
 add_test(
     TestTendonCapstan,
@@ -4817,6 +5485,9 @@ add_test(
     "xpbd_tendon_diagnostics_match_final_pose",
     devices,
     test_xpbd_tendon_diagnostics_match_final_pose,
+)
+add_test(
+    TestTendonCapstan, "xpbd_tendon_observables_after_rebound", devices, test_xpbd_tendon_observables_after_rebound
 )
 add_test(
     TestTendonCapstan,

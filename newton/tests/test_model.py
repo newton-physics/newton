@@ -24,6 +24,7 @@ import newton
 import newton.utils
 from newton import ModelBuilder, NewtonDeprecationWarning
 from newton._src.geometry.utils import transform_points
+from newton._src.sim.builder import _ARRAY_BACKED_ATTRIBUTE_DTYPES, _ARRAY_BACKED_ATTRIBUTES_BY_FREQUENCY
 from newton._src.solvers.coupled.model_view import ModelView
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
 from newton._src.viewer.viewer_file import depointer_as_key, pointer_as_key, transfer_to_model
@@ -337,6 +338,59 @@ class TestModelAttributeSpecs(unittest.TestCase):
         ):
             with self.subTest(attribute=name):
                 self.assertEqual(model.get_attribute_frequency(name), expected_frequency)
+
+    def test_finalize_converts_array_backed_attributes(self):
+        """Finalize array-backed attributes to their dtypes, with gradients only for differentiable ones."""
+        builder = ModelBuilder()
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 1.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+            add_springs=True,
+        )
+        builder.add_soft_grid(
+            pos=wp.vec3(1.0, 0.0, 1.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=1,
+            dim_y=1,
+            dim_z=1,
+            cell_x=0.1,
+            cell_y=0.1,
+            cell_z=0.1,
+            density=100.0,
+            k_mu=1.0e3,
+            k_lambda=1.0e3,
+            k_damp=0.0,
+        )
+        body = builder.add_link()
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        joint = builder.add_joint_revolute(-1, body, axis=(0.0, 1.0, 0.0))
+        builder.add_articulation([joint])
+        model = builder.finalize(device="cpu", requires_grad=True)
+
+        conversions = {
+            name: (dtype, differentiable)
+            for entries in _ARRAY_BACKED_ATTRIBUTES_BY_FREQUENCY.values()
+            for name, dtype, differentiable in entries
+        }
+        self.assertEqual(set(conversions), set(_ARRAY_BACKED_ATTRIBUTE_DTYPES))
+        for name, (dtype, differentiable) in conversions.items():
+            with self.subTest(attribute=name):
+                array = getattr(model, name)
+                self.assertIsNotNone(array)
+                self.assertEqual(array.dtype, dtype)
+                self.assertEqual(array.requires_grad, differentiable)
+        # Display colors opt out of gradients.
+        for name in ("shape_color", "tri_opacity"):
+            self.assertFalse(getattr(model, name).requires_grad)
+        self.assertTrue(model.body_q.requires_grad)
+        self.assertFalse(model.joint_parent.requires_grad)
 
 
 class TestParallelJointWarning(unittest.TestCase):
@@ -2577,6 +2631,46 @@ class TestModelMesh(unittest.TestCase):
         pair = (min(mesh_shape, ground_shape), max(mesh_shape, ground_shape))
         self.assertNotIn(pair, builder.shape_collision_filter_pairs)
 
+    def test_collision_filter_collapsed_base_joint_to_world(self):
+        """A joint moved onto the world by collapse_fixed_joints() does not filter its link against static shapes,
+        whether they are added before or after the collapse, or before copying."""
+
+        def robot(kept_fixed, plane=False):
+            b = ModelBuilder()
+            if plane:
+                b.add_ground_plane()
+            base = b.add_link()
+            b.add_shape_box(base, hx=0.2, hy=0.2, hz=0.1)
+            link = b.add_link()
+            b.add_shape_sphere(link, radius=0.1)
+            root = b.add_joint_fixed(-1, base)
+            if kept_fixed:
+                joint = b.add_joint_fixed(base, link, collision_filter_parent=True, label="keep")
+            else:
+                joint = b.add_joint_revolute(base, link, axis=newton.Axis.Y)
+            b.add_articulation([root, joint])
+            b.collapse_fixed_joints(joints_to_keep=["keep"])
+            return b
+
+        for kept_fixed in (False, True):
+            plane_after = ModelBuilder()
+            plane_after.add_builder(robot(kept_fixed))
+            plane_after.add_ground_plane()
+            plane_before = ModelBuilder()
+            plane_before.add_ground_plane()
+            plane_before.replicate(robot(kept_fixed), 2)
+            cases = {
+                "plane before collapse": robot(kept_fixed, plane=True),
+                "plane after collapse": plane_after,
+                "plane before replicate": plane_before,
+            }
+            for case, builder in cases.items():
+                with self.subTest(kept_fixed=kept_fixed, case=case):
+                    plane = builder.shape_type.index(newton.GeoType.PLANE)
+                    for s, b in enumerate(builder.shape_body):
+                        if b >= 0:
+                            self.assertNotIn((min(s, plane), max(s, plane)), builder.shape_collision_filter_pairs)
+
     def test_validate_structure_invalid_shape_body(self):
         """Test that _validate_structure catches invalid shape_body references."""
         builder = ModelBuilder()
@@ -4356,7 +4450,195 @@ class TestModelJoints(unittest.TestCase):
         )
 
 
+class TestParticleInputTypes(unittest.TestCase):
+    POSITIONS = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.2), (0.3, 0.4, 1.0))
+
+    @staticmethod
+    def _build(convert):
+        builder = newton.ModelBuilder()
+        for position in TestParticleInputTypes.POSITIONS:
+            builder.add_particle(convert(position), convert((0.0, 0.0, 0.0)), 1.0)
+        builder.add_triangle(0, 1, 2)
+        builder.add_edge(0, 1, 2, 3)
+        return builder
+
+    def test_triangle_and_edge_after_cloth_grid(self):
+        """Triangles and edges can be added on particles created by add_cloth_grid."""
+        builder = newton.ModelBuilder()
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0, 0.0, 0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=1.0,
+            cell_y=1.0,
+            mass=1.0,
+        )
+        self.assertAlmostEqual(builder.add_triangle(0, 2, 6), 2.0)
+        edge = builder.add_edge(0, 8, 2, 6)
+        self.assertAlmostEqual(builder.edge_rest_length[edge], math.sqrt(8.0), places=6)
+
+    def test_triangle_and_edge_accept_any_vec3_particle_positions(self):
+        """Triangles and edges built on tuple, list, or NumPy particle positions match the wp.vec3 result."""
+        reference = self._build(lambda v: wp.vec3(*v))
+        converters = {
+            "tuple": tuple,
+            "list": list,
+            "numpy float32": lambda v: np.array(v, dtype=np.float32),
+            "numpy float64": lambda v: np.array(v, dtype=np.float64),
+        }
+        for name, convert in converters.items():
+            with self.subTest(positions=name):
+                builder = self._build(convert)
+                assert_np_equal(np.array(builder.tri_poses), np.array(reference.tri_poses), tol=1.0e-6)
+                assert_np_equal(np.array(builder.tri_areas), np.array(reference.tri_areas), tol=1.0e-6)
+                assert_np_equal(np.array(builder.edge_rest_angle), np.array(reference.edge_rest_angle), tol=1.0e-6)
+                assert_np_equal(np.array(builder.edge_rest_length), np.array(reference.edge_rest_length), tol=1.0e-6)
+
+    def test_grid_and_mesh_helpers_accept_any_vec3_and_quat(self):
+        """Particle grid and mesh helpers accept tuple, list, and NumPy pos/vel/rot and match the Warp-typed result."""
+        rot = (0.0, 0.0, math.sin(0.3), math.cos(0.3))
+        pos = (1.0, 2.0, 3.0)
+        vel = (0.1, 0.2, 0.3)
+        tet_vertices = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        tet_indices = [0, 1, 2, 3]
+
+        def cloth_grid(b, pos, rot, vel):
+            b.add_cloth_grid(pos=pos, rot=rot, vel=vel, dim_x=2, dim_y=2, cell_x=0.5, cell_y=0.5, mass=1.0)
+
+        def cloth_mesh(b, pos, rot, vel):
+            b.add_cloth_mesh(
+                pos=pos, rot=rot, scale=2.0, vel=vel, vertices=tet_vertices[:3], indices=[0, 1, 2], density=1.0
+            )
+
+        def particle_grid(b, pos, rot, vel):
+            b.add_particle_grid(
+                pos=pos,
+                rot=rot,
+                vel=vel,
+                dim_x=2,
+                dim_y=2,
+                dim_z=2,
+                cell_x=0.5,
+                cell_y=0.5,
+                cell_z=0.5,
+                mass=1.0,
+                jitter=0.0,
+            )
+
+        def soft_grid(b, pos, rot, vel):
+            b.add_soft_grid(
+                pos=pos, rot=rot, vel=vel, dim_x=1, dim_y=1, dim_z=1, cell_x=0.5, cell_y=0.5, cell_z=0.5,
+                density=1.0, k_mu=1.0, k_lambda=1.0, k_damp=0.0,
+            )  # fmt: skip
+
+        def soft_mesh(b, pos, rot, vel):
+            b.add_soft_mesh(
+                pos=pos, rot=rot, scale=2.0, vel=vel, vertices=tet_vertices, indices=tet_indices, density=1.0,
+                k_mu=1.0, k_lambda=1.0, k_damp=0.0,
+            )  # fmt: skip
+
+        converters = {
+            "tuple": tuple,
+            "list": list,
+            "numpy": lambda v: np.array(v, dtype=np.float64),
+        }
+        for helper in (cloth_grid, cloth_mesh, particle_grid, soft_grid, soft_mesh):
+            reference = newton.ModelBuilder()
+            helper(reference, wp.vec3(*pos), wp.quat(*rot), wp.vec3(*vel))
+            for name, convert in converters.items():
+                with self.subTest(helper=helper.__name__, inputs=name):
+                    builder = newton.ModelBuilder()
+                    helper(builder, convert(pos), convert(rot), convert(vel))
+                    assert_np_equal(np.array(builder.particle_q), np.array(reference.particle_q), tol=1.0e-6)
+                    assert_np_equal(np.array(builder.particle_qd), np.array(reference.particle_qd), tol=1.0e-6)
+
+
 class TestModelWorld(unittest.TestCase):
+    def test_material_ids_allocate_on_first_assignment(self):
+        """Keep shape material IDs implicit until a shape acquires a material."""
+        template = newton.ModelBuilder()
+        template.add_shape_sphere(-1, radius=0.1)
+        scene = newton.ModelBuilder()
+        scene.replicate(template, copy_count=3)
+        material = scene.add_material("surface")
+
+        self.assertIsNone(template._shape_material_id)
+        self.assertIsNone(scene._shape_material_id)
+        self.assertIsNone(scene.finalize(device="cpu").shape_material_id)
+        # Configured pairs allocate IDs so that solver pair lookups have an array to read.
+        paired = newton.ModelBuilder()
+        paired.add_builder(scene)
+        paired.set_material_pair("surface", "surface", mu=0.1)
+        np.testing.assert_array_equal(paired.finalize(device="cpu").shape_material_id.numpy(), [-1, -1, -1])
+
+        scene.add_shape_sphere(-1, radius=0.1, cfg=scene.ShapeConfig(material_id=material))
+        scene.add_shape_sphere(-1, radius=0.1)
+        model = scene.finalize(device="cpu")
+        np.testing.assert_array_equal(model.shape_material_id.numpy(), [-1, -1, -1, material, -1])
+        self.assertIsNone(model.material_pair_values)
+
+    def test_material_pair_registry_reused_across_builder_copies(self):
+        """Resolve same-source pairs consistently across batched, sequential, and multi-world copies."""
+        template = newton.ModelBuilder()
+        material = template.add_material("surface")
+        template.set_material_pair(material, material, mu=0.25)
+        template.add_shape_sphere(-1, radius=0.1, cfg=template.ShapeConfig(material_id=material))
+
+        for separate_worlds in (False, True):
+            with self.subTest(separate_worlds=separate_worlds):
+                sequential = newton.ModelBuilder()
+                sequential.add_material("surface")
+                for _ in range(4):
+                    if separate_worlds:
+                        fresh = newton.ModelBuilder()
+                        fresh_id = fresh.add_material("surface")
+                        fresh.set_material_pair(fresh_id, fresh_id, mu=0.25)
+                        fresh.add_shape_sphere(-1, radius=0.1, cfg=fresh.ShapeConfig(material_id=fresh_id))
+                        sequential.add_world(fresh)
+                    else:
+                        sequential.add_builder(template)
+                batched = newton.ModelBuilder()
+                batched.add_material("surface")
+                batched.replicate(template, copy_count=4, separate_worlds=separate_worlds)
+                actual = sequential.finalize(device="cpu", material_pairs_per_world=True)
+                expected = batched.finalize(device="cpu", material_pairs_per_world=True)
+                self.assertEqual(actual.material_names, ("surface",))
+                np.testing.assert_array_equal(actual.shape_material_id.numpy(), [0, 0, 0, 0])
+                first, second = actual.shape_material_id.numpy()[:2]
+                self.assertEqual(actual.get_material_pair_index(first, second), 0)
+                self.assertEqual(actual.get_material_pair_index(0, first), 0)
+                self.assertEqual(actual.material_pair_values.shape, (4 if separate_worlds else 1, 1))
+                np.testing.assert_array_equal(
+                    actual.material_pair_values.numpy(), expected.material_pair_values.numpy()
+                )
+
+        scene = newton.ModelBuilder()
+        scene.add_builder(template)
+        template.set_material_pair(material, material, mu=0.75)
+        # Different values for a merged named pair usually indicate a name clash.
+        with self.assertWarnsRegex(newton.NewtonWarning, r"\('surface', 'surface'\)"):
+            scene.add_builder(template)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            scene.add_builder(template)
+        other = newton.ModelBuilder()
+        other.add_material("unused")
+        other_material = other.add_material("surface")
+        other.set_material_pair("surface", "surface", mu=0.75)
+        other.add_shape_sphere(-1, radius=0.1, cfg=other.ShapeConfig(material_id=other_material))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            scene.add_builder(other)
+        model = scene.finalize(device="cpu")
+        np.testing.assert_array_equal(model.shape_material_id.numpy(), [0, 0, 0, 0])
+        np.testing.assert_array_equal(model.material_pair_values.numpy()["mu"], [[0.75]])
+        self.assertEqual(model.get_material_pair_index("surface", "surface"), 0)
+        self.assertEqual(model.get_material_pair_index("surface", "unused"), -1)
+        self.assertEqual(model.get_material_pair_index("unknown", "surface"), -1)
+        self.assertEqual(scene.add_material("surface"), 0)
+
     def test_add_world_with_open_edges(self):
         builder = ModelBuilder()
 

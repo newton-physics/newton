@@ -20,8 +20,6 @@ contacts. Body twists and Jacobian columns use Kamino's linear-first 6D
 convention. See :mod:`.projection` for the schedules that launch these kernels.
 """
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp

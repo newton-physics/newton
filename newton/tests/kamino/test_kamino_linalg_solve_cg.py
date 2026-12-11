@@ -21,8 +21,6 @@ from newton._src.solvers.kamino._src.linalg.linear import ConjugateGradientSolve
 from newton._src.solvers.kamino._src.linalg.sparse_matrix import (
     BlockDType,
     BlockSparseMatrices,
-    allocate_block_sparse_from_dense,
-    dense_to_block_sparse_copy_values,
 )
 from newton._src.solvers.kamino._src.linalg.utils.rand import random_spd_matrix
 from newton.tests.kamino import setup_test_output, setup_tests, test_context
@@ -434,89 +432,6 @@ class TestLinalgConjugate(NewtonTestCase):
             f"CG solve failed: {x_result} vs {x_ref}, error={np.abs(x_result - x_ref).max():.2e}",
         )
 
-    def test_dense_to_block_sparse_conversion(self):
-        """Test conversion from DenseLinearOperatorData to BlockSparseMatrices and back."""
-        if not wp.get_cuda_devices():
-            self.skipTest("No CUDA devices found")
-        device = wp.get_cuda_device()
-
-        rng = np.random.default_rng(self.seed)
-        n_worlds = 4
-        block_size = 4
-        dims = [12, 16, 8, 20]  # Different dimensions per world
-
-        # Create block-sparse matrices in numpy (some blocks are zero)
-        original_matrices = []
-        for dim in dims:
-            n_blocks = (dim + block_size - 1) // block_size
-            matrix = np.zeros((dim, dim), dtype=np.float32)
-
-            # Fill some blocks with random values, leave others as zero
-            for bi in range(n_blocks):
-                for bj in range(n_blocks):
-                    # ~60% chance of non-zero block
-                    if rng.random() < 0.6:
-                        row_start = bi * block_size
-                        col_start = bj * block_size
-                        row_end = min(row_start + block_size, dim)
-                        col_end = min(col_start + block_size, dim)
-                        block_rows = row_end - row_start
-                        block_cols = col_end - col_start
-                        matrix[row_start:row_end, col_start:col_end] = rng.standard_normal(
-                            (block_rows, block_cols)
-                        ).astype(np.float32)
-
-            original_matrices.append(matrix)
-
-        # Create DenseLinearOperatorData using canonical compact storage:
-        # - Offsets based on maxdim^2 (each world gets maxdim^2 slots)
-        # - Within each world, only dim*dim elements stored with stride=dim
-        max_dim = max(dims)
-
-        # Allocate with maxdim^2 per world, but only store dim*dim elements compactly
-        info = DenseSquareMultiLinearInfo()
-        info.finalize(dimensions=[max_dim] * n_worlds, dtype=wp.float32, device=device)
-        A_storage = make_dense_matrix_storage(info, original_matrices, fill_value=np.inf)
-        A_wp = wp.array(A_storage, dtype=wp.float32, device=device)
-        info.dim = wp.array(dims, dtype=wp.int32, device=device)
-        dense_op = DenseLinearOperatorData(info=info, mat=A_wp)
-
-        # Allocate BSM with threshold (allow for all blocks)
-        bsm = allocate_block_sparse_from_dense(
-            dense_op=dense_op,
-            block_size=block_size,
-            sparsity_threshold=1.0,
-            device=device,
-        )
-
-        # Convert dense to block sparse
-        dense_to_block_sparse_copy_values(
-            dense_op=dense_op,
-            bsm=bsm,
-            block_size=block_size,
-        )
-        wp.synchronize()
-
-        # Convert back to numpy and compare
-        recovered_matrices = bsm.numpy()
-
-        for w, (orig, recovered) in enumerate(zip(original_matrices, recovered_matrices, strict=False)):
-            dim = dims[w]
-            orig_trimmed = orig[:dim, :dim].astype(np.float32)
-            recovered_trimmed = recovered[:dim, :dim].astype(np.float32)
-
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug("World %s (dim=%s):", w, dim)
-                logger.debug("  Original non-zeros: %s", np.count_nonzero(orig_trimmed))
-                logger.debug("  Recovered non-zeros: %s", np.count_nonzero(recovered_trimmed))
-                max_diff = np.abs(orig_trimmed - recovered_trimmed).max()
-                logger.debug("  Max abs diff: %.2e", max_diff)
-
-            self.assertTrue(
-                np.allclose(orig_trimmed, recovered_trimmed, rtol=1e-5, atol=1e-6),
-                f"World {w}: matrices don't match, max diff={np.abs(orig_trimmed - recovered_trimmed).max():.2e}",
-            )
-
     @classmethod
     def _heterogeneous_problem_params(cls):
         problems = {
@@ -676,15 +591,14 @@ class TestLinalgConjugate(NewtonTestCase):
             with self.subTest(problem=problem_name, solver="CRSolver+Jacobi"):
                 self._test_solve_heterogeneous_jacobi(CRSolver, problem_params, device)
 
-    def _test_iterative_solver_heterogeneous(self, solver_cls, discover_sparse):
+    def _test_iterative_solver_heterogeneous(self, solver_cls):
         """Test iterative solver wrapper with heterogeneous dims."""
         if not wp.get_cuda_devices():
             self.skipTest("No CUDA devices found")
         device = wp.get_cuda_device()
 
         rng = np.random.default_rng(self.seed)
-        dims_list = [18, 24, 12]  # Heterogeneous dimensions, all multiples of block_size
-        block_size = 6
+        dims_list = [18, 24, 12]
 
         # Generate SPD matrices and RHS per world
         A_list, b_list, x_ref_list = [], [], []
@@ -712,10 +626,7 @@ class TestLinalgConjugate(NewtonTestCase):
         x_wp = wp.zeros(info.total_vec_size, dtype=wp.float32, device=device)
 
         # Solve
-        kwargs = {}
-        if discover_sparse:
-            kwargs = {"discover_sparse": True, "sparse_block_size": block_size, "sparse_threshold": 1.0}
-        solver = solver_cls(**kwargs, device=device)
+        solver = solver_cls(device=device)
         solver.finalize(dense_op)
         solver.compute(A_wp)
         solver.solve(b_wp, x_wp)
@@ -731,29 +642,13 @@ class TestLinalgConjugate(NewtonTestCase):
                 f"World {w}: solve failed, max error={np.abs(x_found - x_ref).max():.2e}",
             )
 
-        if discover_sparse:
-            # Also solve with discover_sparse=False and compare
-            x_dense_wp = wp.zeros(info.total_vec_size, dtype=wp.float32, device=device)
-            solver_dense = solver_cls(discover_sparse=False, device=device)
-            solver_dense.finalize(dense_op)
-            solver_dense.compute(A_wp)
-            solver_dense.solve(b_wp, x_dense_wp)
-
-            x_sparse = x_wp.numpy()
-            x_dense = x_dense_wp.numpy()
-            logger.debug("Sparse vs dense max diff: %.2e", np.abs(x_sparse - x_dense).max())
-            self.assertTrue(
-                np.allclose(x_sparse, x_dense, rtol=1e-5, atol=1e-6),
-                f"Sparse and dense solutions differ: max diff={np.abs(x_sparse - x_dense).max():.2e}",
-            )
-
-    def test_cg_solver_discover_sparse(self):
-        """Test ConjugateGradientSolver with discover_sparse=True and heterogeneous dims."""
-        self._test_iterative_solver_heterogeneous(ConjugateGradientSolver, discover_sparse=True)
+    def test_cg_solver_heterogeneous(self):
+        """Solve heterogeneous systems with ConjugateGradientSolver."""
+        self._test_iterative_solver_heterogeneous(ConjugateGradientSolver)
 
     def test_cr_solver_heterogeneous(self):
-        """Test ConjugateResidualSolver with heterogeneous dims."""
-        self._test_iterative_solver_heterogeneous(ConjugateResidualSolver, discover_sparse=False)
+        """Solve heterogeneous systems with ConjugateResidualSolver."""
+        self._test_iterative_solver_heterogeneous(ConjugateResidualSolver)
 
 
 if __name__ == "__main__":

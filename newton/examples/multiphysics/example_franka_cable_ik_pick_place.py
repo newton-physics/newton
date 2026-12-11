@@ -171,23 +171,20 @@ class Example:
         SolverVBD.register_custom_attributes(template)
         self._emit_template(template)
 
+        # Match the gripper side to the cable material without overwriting unrelated Franka shapes imported from URDF.
+        gripper_bodies = set(self.gripper_bodies)
+        for shape, body in enumerate(template.shape_body):
+            if body in gripper_bodies:
+                template.shape_material_ke[shape] = CABLE_CONTACT_KE
+                template.shape_material_kd[shape] = CABLE_CONTACT_KD
+                template.shape_material_mu[shape] = 1.0
+
         bodies_per_world = template.body_count
         joints_per_world = template.joint_count
         shapes_per_world = template.shape_count
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         builder.rigid_gap = template.rigid_gap
-        builder.replicate(template, copy_count=self.world_count)
-        self._expand_world_indices(bodies_per_world, joints_per_world, shapes_per_world)
-
-        # Match the gripper side to the cable material without overwriting
-        # unrelated Franka shapes imported from URDF.
-        gripper_bodies = set(self.gripper_bodies)
-        for shape, body in enumerate(builder.shape_body):
-            if body in gripper_bodies:
-                builder.shape_material_ke[shape] = CABLE_CONTACT_KE
-                builder.shape_material_kd[shape] = CABLE_CONTACT_KD
-                builder.shape_material_mu[shape] = 1.0
 
         # Working surface (cable rests on it).
         plane_cfg = newton.ModelBuilder.ShapeConfig(
@@ -200,6 +197,10 @@ class Example:
                 label="cable_ground_plane",
             )
         ]
+
+        shape_start = builder.shape_count
+        builder.replicate(template, copy_count=self.world_count)
+        self._expand_world_indices(bodies_per_world, joints_per_world, shapes_per_world, shape_start)
 
         builder.color()
         self.model = builder.finalize()
@@ -284,16 +285,20 @@ class Example:
         if not self.gripper_bodies:
             raise RuntimeError("Could not locate Franka gripper bodies for proxy coupling")
 
-    def _expand_world_indices(self, bodies_per_world: int, joints_per_world: int, shapes_per_world: int):
-        def expand(ids: list[int], stride: int) -> list[int]:
-            return [world * stride + id_ for world in range(self.world_count) for id_ in ids]
+    def _expand_world_indices(
+        self, bodies_per_world: int, joints_per_world: int, shapes_per_world: int, shape_start: int
+    ):
+        """Expand template ids to all worlds; replicated shapes begin at ``shape_start``."""
+
+        def expand(ids: list[int], stride: int, start: int = 0) -> list[int]:
+            return [start + world * stride + id_ for world in range(self.world_count) for id_ in ids]
 
         self.franka_bodies = expand(self.franka_bodies, bodies_per_world)
         self.franka_joints = expand(self.franka_joints, joints_per_world)
-        self.franka_shapes = expand(self.franka_shapes, shapes_per_world)
+        self.franka_shapes = expand(self.franka_shapes, shapes_per_world, shape_start)
         self.payload_bodies = expand(self.payload_bodies, bodies_per_world)
         self.payload_joints = expand(self.payload_joints, joints_per_world)
-        self.payload_shapes = expand(self.payload_shapes, shapes_per_world)
+        self.payload_shapes = expand(self.payload_shapes, shapes_per_world, shape_start)
         self.gripper_bodies = expand(self.gripper_bodies, bodies_per_world)
 
     # ------------------------------------------------------------------

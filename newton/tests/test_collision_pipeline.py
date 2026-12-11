@@ -382,8 +382,9 @@ class TestCollisionPipeline(unittest.TestCase):
         builder = newton.ModelBuilder()
         for _ in range(2):
             builder.begin_world()
-            for _ in range(2):
-                builder.add_shape_sphere(builder.add_body(), radius=0.1)
+            # A kinematic body makes the omitted include_static_kinematic_pairs inspect the pairs.
+            for is_kinematic in (True, False):
+                builder.add_shape_sphere(builder.add_body(is_kinematic=is_kinematic), radius=0.1)
             builder.end_world()
         for mode in ("explicit", "custom", "expert", "sap", "nxn"):
             with self.subTest(mode=mode):
@@ -988,7 +989,7 @@ add_function_test(
 
 @wp.kernel
 def _query_mesh_signs(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     max_dist: float,
     parity_sign: wp.array[float],
@@ -1006,7 +1007,7 @@ def _query_mesh_signs(
 
 @wp.kernel(enable_backward=False)
 def _sample_bounded_mesh_sdf(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     sign_method: int,
     boundary_flags: wp.array[wp.uint8],
@@ -1023,7 +1024,7 @@ def _sample_bounded_mesh_sdf(
 
 @wp.kernel
 def _query_mesh_sdf(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     max_dist: float,
     distances: wp.array[float],
@@ -1411,7 +1412,7 @@ def test_mixed_winding_convex_pile_contact_normal(test, device):
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([int(GeoType.CONVEX_MESH)], dtype=wp.int32, device=device),
             wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
-            wp.array([mesh.id], dtype=wp.uint64, device=device),
+            wp.array([mesh.id], dtype=wp.handle, device=device),
             # Tagged watertight so the sign method resolves to parity.
             wp.array([int(MeshProperties.WATERTIGHT)], dtype=wp.int32, device=device),
             wp.array([-1], dtype=wp.int32, device=device),
@@ -1641,7 +1642,7 @@ def _launch_open_box_soft_contact(test, device, mesh_id, points, mesh_properties
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([int(GeoType.MESH)], dtype=wp.int32, device=device),
             wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
-            wp.array([mesh_id], dtype=wp.uint64, device=device),
+            wp.array([mesh_id], dtype=wp.handle, device=device),
             wp.array([mesh_properties], dtype=wp.int32, device=device),
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([wp.vec3(-1.0)], dtype=wp.vec3, device=device),
@@ -3114,8 +3115,10 @@ class TestTrianglePairCapacityEstimator(unittest.TestCase):
         self.assertEqual(CollisionPipeline(model, max_triangle_pairs=4096).narrow_phase.max_triangle_pairs, 4096)
         self.assertEqual(CollisionPipeline(model).narrow_phase.max_triangle_pairs, _TRIANGLE_PAIRS_MIN_CAPACITY)
         with mock.patch("newton._src.sim.collide._TRIANGLE_PAIRS_PER_MESH_PAIR", 1 << 20):
-            with self.assertWarnsRegex(newton.NewtonWarning, "deterministic contact reduction"):
-                pipeline = CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+            # Lower the packing limit (16,777,215) to keep the allocation small.
+            with mock.patch("newton._src.sim.collide.MAX_DETERMINISTIC_CONTACTS", (1 << 20) - 1):
+                with self.assertWarnsRegex(newton.NewtonWarning, "deterministic contact reduction"):
+                    pipeline = CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             self.assertEqual(pipeline.narrow_phase.max_triangle_pairs, (1 << 20) - 1)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", newton.NewtonWarning)
@@ -3607,6 +3610,7 @@ class TestShapePairsMaxScaling(unittest.TestCase):
             model,
             broad_phase="explicit",
             shape_pairs_filtered=shape_pairs,
+            include_static_kinematic_pairs=True,
         )
         contacts = pipeline.contacts()
 

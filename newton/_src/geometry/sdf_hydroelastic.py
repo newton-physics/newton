@@ -538,8 +538,10 @@ class HydroelasticSDF:
         generate_damping: bool = False
         """Whether to generate hydroelastic contact damping from shape ``kd / ke``.
 
-        False preserves each solver's damping fallback. Set this when constructing
-        the pipeline; explicit penalty solvers may need smaller timesteps when enabled.
+        False exports zero damping. The :ref:`MuJoCo hydroelastic patch response
+        <mujoco-hydroelastic-patch-response>` honors this as zero material damping.
+        Set this when constructing the pipeline; explicit penalty solvers may need
+        smaller timesteps when enabled.
         See :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
         """
 
@@ -683,9 +685,10 @@ class HydroelasticSDF:
             self.max_num_face_contacts = max(int(face_contact_budget), 64)
             if deterministic:
                 max_det_contacts = (1 << int(CONTACT_ID_BITS)) - 1
-                # Contact IDs cannot represent a larger deterministic buffer.
-                # Bound the conservative estimate; runtime overflow reporting
-                # still catches a scene that genuinely reaches this limit.
+                # Keep the conservative estimate within the 20-bit contact IDs of the
+                # default deterministic packing, which a larger buffer would widen;
+                # runtime overflow reporting still catches a scene that genuinely
+                # reaches this limit.
                 self.max_num_face_contacts = min(self.max_num_face_contacts, max_det_contacts)
             self.grid_size = min(self.config.grid_size, self.max_num_face_contacts)
 

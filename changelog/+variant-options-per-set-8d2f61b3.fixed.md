@@ -1,0 +1,1 @@
+Avoid expanding every (variant body, variant shape) pair on the host when building a `CollisionPipeline` or validating Steel contact torsion for models with body variants, which made host memory and build time grow with the number of bodies times the number of variant shapes.

@@ -347,6 +347,18 @@ class SolverBase:
         SOLVER_RESIDUAL = "solver_residual"
         """Per-world convergence residual of the most recent step; see :ref:`solver_residual_observable`."""
 
+        TENDON_SEGMENT_TENSION = "tendon_segment_tension"
+        """Total transmitted axial tension [N], including damping; zero under compression."""
+
+        TENDON_SEGMENT_LENGTH = "tendon_segment_length"
+        """Length of the straight segment between its current attachment points [m]."""
+
+        TENDON_SEGMENT_ELONGATION = "tendon_segment_elongation"
+        """Straight segment length minus its current material rest length [m]; negative when slack."""
+
+        TENDON_SEGMENT_ACTIVE = "tendon_segment_active"
+        """Whether the authored segment slot represents a segment on the current route."""
+
         def __init_subclass__(cls, **kwargs: Any) -> None:
             """Reject invalid or conflicting kind declarations when a subclass is defined."""
             super().__init_subclass__(**kwargs)
@@ -445,6 +457,26 @@ class SolverBase:
             dtype=wp.spatial_vector, frequency=Model.AttributeFrequency.CONTACT
         )
         """Contact forces [N, N·m], shape ``(rigid_contact_max + soft_contact_max,)`` of the allocation contacts."""
+
+        tendon_segment_tension: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Total transmitted axial tension [N], including damping; zero under compression. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_length: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Length of the straight segment between its current attachment points [m]. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_elongation: wp.array[wp.float32] | None = field(  # noqa: RUF009
+            dtype=wp.float32, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Straight segment length minus its current material rest length [m]; negative when slack. Shape ``(tendon_segment_count,)``."""
+
+        tendon_segment_active: wp.array[wp.bool] | None = field(  # noqa: RUF009
+            dtype=wp.bool, frequency=Model.AttributeFrequency.TENDON_SEGMENT
+        )
+        """Whether the authored segment slot represents a segment on the current route. Shape ``(tendon_segment_count,)``."""
 
         solver_residual: wp.array[wp.float32] | None = field(  # noqa: RUF009
             dtype=wp.float32, frequency=Model.AttributeFrequency.WORLD
@@ -570,10 +602,6 @@ class SolverBase:
                 if declarations[kind][1].frequency in _CONTACT_FREQUENCIES
             }
 
-        def _has_contact_observables(self) -> bool:
-            """Identify containers that request contact-indexed arrays."""
-            return bool(self._contact_fields())
-
         def contacts_for_kind(self, kind: str) -> Contacts | None:
             """Return the contacts the array of ``kind`` was last produced with.
 
@@ -655,7 +683,8 @@ class SolverBase:
     supports_collision_pipeline: bool = False
     """Whether this solver can own a :class:`~newton.CollisionPipeline` and drive detection itself.
 
-    Currently only :class:`~newton.solvers.SolverVBD` opts in; passing
+    Currently only :class:`~newton.solvers.SolverVBD` and
+    :class:`~newton.solvers.SolverKamino` opt in; passing
     ``collision_pipeline`` to any other solver raises ``ValueError`` (drive
     detection externally instead).
     """
@@ -1438,10 +1467,9 @@ class SolverBase:
     def update_contacts(self, contacts: Contacts, state: State | None = None) -> None:
         """Write contact geometry detected by the solver's own collision backend into ``contacts``.
 
-        Only solvers with native contact detection, such as :class:`~newton.solvers.SolverMuJoCo`
-        and :class:`~newton.solvers.SolverKamino`, implement this method. Request
-        :attr:`ObservableKind.CONTACT_F` using :meth:`observables` and pass the resulting
-        container to :meth:`step` to obtain contact forces.
+        Only solvers with native contact detection, such as :class:`~newton.solvers.SolverMuJoCo`,
+        implement this method. Request :attr:`ObservableKind.CONTACT_F` using :meth:`observables`
+        and pass the resulting container to :meth:`step` to obtain contact forces.
 
         Args:
             contacts: The object to update from the solver state.
