@@ -3027,7 +3027,6 @@ def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, devi
         m_edit[0] *= 1.15
         model.body_mass.assign(m_edit)
         wp.capture_launch(cap_inertial.graph)
-        wp.synchronize_device(device)
         ch1 = solver._sleeping.changed.numpy()
         test.assertEqual(int(ch1[0]), 1)
         test.assertEqual(int(ch1[1:].sum()), 0)
@@ -3035,14 +3034,12 @@ def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, devi
         # Replay with no further edits: snapshot must have advanced inside the graph.
         solver._sleeping.changed.zero_()
         wp.capture_launch(cap_inertial.graph)
-        wp.synchronize_device(device)
         test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0)
 
         # Replay after editing body 2 only.
         m_edit[2] *= 1.15
         model.body_mass.assign(m_edit)
         wp.capture_launch(cap_inertial.graph)
-        wp.synchronize_device(device)
         ch3 = solver._sleeping.changed.numpy()
         test.assertEqual(int(ch3[2]), 1)
         test.assertEqual(int(ch3.sum()), 1)
@@ -3059,21 +3056,38 @@ def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, devi
         mu_edit[int(ground_shapes[0])] += 0.1
         model.shape_material_mu.assign(mu_edit)
         wp.capture_launch(cap_shape.graph)
-        wp.synchronize_device(device)
         test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
         test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
 
-        # 3) Variant swap (wake-all path) under CUDA graph capture.
-        slot_bodies = wp.array(np.array([0, 2, 4, 6], dtype=np.int32), dtype=wp.int32, device=device)
+        # Replay with no edit: the first replay advanced the shape snapshot, so nothing wakes.
+        solver._sleeping.art_awake.zero_()
+        solver._sleeping.body_awake.zero_()
+        wp.capture_launch(cap_shape.graph)
+        test.assertFalse(bool(np.any(solver._sleeping.art_awake.numpy())))
+        test.assertFalse(bool(np.any(solver._sleeping.body_awake.numpy())))
+
+        # 3) Variant swap (wake-all path) under CUDA graph capture, replayed with a selection changed in place.
+        slots = [0, 2, 4, 6]
+        slot_bodies = wp.array(np.array(slots, dtype=np.int32), dtype=wp.int32, device=device)
         sel = wp.array(np.array([1, 0, 1, 0], dtype=np.int32), dtype=wp.int32, device=device)
         wmask = wp.array(np.ones(5, dtype=bool), dtype=wp.bool, device=device)
         f = model.select_body_variants(sel, bodies=slot_bodies)
         solver.notify_model_changed(f, world_mask=wmask)
+        eager_mass = model.body_mass.numpy()[slots]
+        test.assertNotEqual(eager_mass[0], eager_mass[1])
         with wp.ScopedCapture(device=device) as capture:
             f = model.select_body_variants(sel, bodies=slot_bodies)
             solver.notify_model_changed(f, world_mask=wmask)
+        sel.assign(np.array([0, 1, 0, 1], dtype=np.int32))
+        solver._sleeping.art_awake.zero_()
+        solver._sleeping.body_awake.zero_()
+        solver._mass_update_requested.zero_()
         wp.capture_launch(capture.graph)
-        wp.synchronize_device(device)
+        np.testing.assert_array_equal(model.body_variant.numpy()[slots], [0, 1, 0, 1])
+        np.testing.assert_array_equal(model.body_mass.numpy()[slots], eager_mass[[1, 0, 3, 2]])
+        test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
+        test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
+        test.assertTrue(bool(np.all(solver._mass_update_requested.numpy() == 1)))
 
 
 def test_sleeping_notify_float16_attributes(test, device):
@@ -3150,7 +3164,6 @@ def test_sleeping_notify_float16_attributes(test, device):
     def _run_sequence(use_graph: bool):
         model, pipeline, solver, states = _build_f16_scene()
         flags = newton.ModelFlags.BODY_INERTIAL_PROPERTIES
-        ctrl = model.control()
         graph = None
         if use_graph:
             with wp.ScopedCapture(device=device) as cap:
@@ -3160,91 +3173,50 @@ def test_sleeping_notify_float16_attributes(test, device):
         def _notify():
             if graph is not None:
                 wp.capture_launch(graph)
-                wp.synchronize_device(device)
             else:
                 solver.notify_model_changed(flags)
+
+        def _pending_mask(arr, values):
+            # The mask the next step would consume; a step clears it.
+            solver._sleeping.changed.zero_()
+            arr.assign(values)
+            _notify()
+            return solver._sleeping.changed.numpy().copy()
 
         masks = []
         for attr_name in ("h_scalar", "h_vec", "h_mat"):
             arr = getattr(model.user, attr_name)
             base = np.full(arr.numpy().shape, pos_zero, dtype=np.float16)
-            arr.assign(base)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 400)
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
-
-            # +0.0 -> -0.0 must not wake sleepers.
+            edits = {}
+            for tag, value in (("neg_zero", neg_zero), ("nan1", nan1), ("nan2", nan2), ("edit", np.float16(1.5))):
+                edits[tag] = base.copy()
+                edits[tag].reshape(2, -1)[0, 0] = value
+            _pending_mask(arr, base)
+            # +0.0 -> -0.0 and a change of NaN payload must not wake sleepers; a numeric edit wakes only body 0.
+            masks.append((attr_name + "_signed_zero", _pending_mask(arr, edits["neg_zero"]), [0, 0]))
+            _pending_mask(arr, edits["nan1"])
+            masks.append((attr_name + "_nan_payload", _pending_mask(arr, edits["nan2"]), [0, 0]))
+            masks.append((attr_name + "_value_edit", _pending_mask(arr, edits["edit"]), [1, 0]))
+            _pending_mask(arr, base)
             solver._sleeping.changed.zero_()
-            neg = base.copy()
-            neg.reshape(2, -1)[0, 0] = neg_zero
-            arr.assign(neg)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 1)
-            masks.append(
-                (
-                    attr_name + "_signed_zero",
-                    solver._sleeping.changed.numpy().copy(),
-                    solver._sleeping.art_awake.numpy().copy(),
-                    solver._sleeping.body_awake.numpy().copy(),
-                )
-            )
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+        for tag, mask, expected in masks:
+            np.testing.assert_array_equal(mask, expected, err_msg=tag)
 
-            # Distinct NaN payloads must not wake sleepers.
-            n1 = base.copy()
-            n1.reshape(2, -1)[0, 0] = nan1
-            arr.assign(n1)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 400)
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
-
-            solver._sleeping.changed.zero_()
-            n2 = n1.copy()
-            n2.reshape(2, -1)[0, 0] = nan2
-            arr.assign(n2)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 1)
-            masks.append(
-                (
-                    attr_name + "_nan_payload",
-                    solver._sleeping.changed.numpy().copy(),
-                    solver._sleeping.art_awake.numpy().copy(),
-                    solver._sleeping.body_awake.numpy().copy(),
-                )
-            )
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
-
-            # Real numeric change on body 0 must wake only body 0.
-            solver._sleeping.changed.zero_()
-            edited = base.copy()
-            edited.reshape(2, -1)[0, 0] = np.float16(1.5)
-            arr.assign(edited)
-            _notify()
-            _advance(pipeline, solver, states, ctrl, 1)
-            masks.append(
-                (
-                    attr_name + "_value_edit",
-                    solver._sleeping.changed.numpy().copy(),
-                    solver._sleeping.art_awake.numpy().copy(),
-                    solver._sleeping.body_awake.numpy().copy(),
-                )
-            )
-            np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), [1, 0])
-            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0])
-
-            # Restore base value before next attribute.
-            arr.assign(base)
-            _notify()
+        # End to end: the numeric edit wakes only body 0 on the next step.
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+        arr.assign(edits["edit"])
+        _notify()
+        _advance(pipeline, solver, states, model.control(), 1)
+        np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), [1, 0])
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0])
         return masks
 
     eager_masks = _run_sequence(use_graph=False)
     if wp.get_device(device).is_cuda:
         graphed_masks = _run_sequence(use_graph=True)
-        for (e_tag, e_ch, e_art, e_body), (g_tag, g_ch, g_art, g_body) in zip(eager_masks, graphed_masks, strict=True):
+        for (e_tag, e_mask, _), (g_tag, g_mask, _) in zip(eager_masks, graphed_masks, strict=True):
             test.assertEqual(e_tag, g_tag)
-            np.testing.assert_array_equal(g_ch, e_ch, err_msg=f"{e_tag} changed")
-            np.testing.assert_array_equal(g_art, e_art, err_msg=f"{e_tag} art_awake")
-            np.testing.assert_array_equal(g_body, e_body, err_msg=f"{e_tag} body_awake")
+            np.testing.assert_array_equal(g_mask, e_mask, err_msg=e_tag)
 
 
 class TestSteelSleepingGraphNotify(unittest.TestCase):
