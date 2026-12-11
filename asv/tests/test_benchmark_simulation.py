@@ -182,7 +182,13 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 ("hulls_plane", 56),
                 ("mixed_plane", 16),
                 ("mixed_plane", 64),
+                ("penetrating_hulls", 8),
+                ("penetrating_large_hulls", 8),
             ),
+        )
+        self.assertEqual(
+            bench_contacts.PENETRATING_HULL_VERTEX_COUNTS,
+            {"penetrating_hulls": 64, "penetrating_large_hulls": 512},
         )
         self.assertEqual(
             {shape for pair in bench_contacts.MIXED_CONVEX_PAIR_TYPES for shape in pair},
