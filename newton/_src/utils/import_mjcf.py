@@ -355,121 +355,48 @@ def _undo_mesh_ref_pose(
     return (np.asarray(vertices, dtype=np.float64) / scaling) @ rotation.T + refpos
 
 
-def _compute_mjcf_primitive_shell_inertia(
-    geom_type: str,
-    size: tuple[float, ...] | list[float] | np.ndarray,
-    mass: float,
-) -> tuple[float, wp.mat33]:
-    """Compute primitive surface area and shell inertia using MuJoCo formulas."""
-    size = np.asarray(size, dtype=np.float64)
-
+def _mjcf_primitive_shell_inertia(geom_type: str, size: Sequence[float]) -> tuple[float, np.ndarray]:
+    """Return a primitive's surface area [m^2] and its shell's principal inertia per unit mass [m^2], as MuJoCo computes them."""
     if geom_type == "sphere":
-        radius = size[0]
-        area = 4.0 * np.pi * radius**2
-        inertia = np.full(3, 2.0 * mass * radius**2 / 3.0)
-    elif geom_type == "capsule":
-        radius, half_height = size[:2]
-        height = 2.0 * half_height
-        sphere_area = 4.0 * np.pi * radius**2
-        cylinder_area = 2.0 * np.pi * radius * height
-        area = sphere_area + cylinder_area
-        sphere_mass = mass * sphere_area / area
-        cylinder_mass = mass - sphere_mass
-        transverse = cylinder_mass * (6.0 * radius**2 + height**2) / 12.0
-        axial = cylinder_mass * radius**2
-        sphere_inertia = 2.0 * sphere_mass * radius**2 / 3.0
-        hemisphere_com = radius / 2.0
-        hemisphere_pos = half_height + hemisphere_com
-        transverse += sphere_inertia + sphere_mass * (hemisphere_pos**2 - hemisphere_com**2)
-        axial += sphere_inertia
-        inertia = np.array([transverse, transverse, axial])
-    elif geom_type == "cylinder":
-        radius, half_height = size[:2]
-        height = 2.0 * half_height
-        disk_area = np.pi * radius**2
-        cylinder_area = 2.0 * np.pi * radius * height
-        area = 2.0 * disk_area + cylinder_area
-        disk_mass = mass * disk_area / area
-        cylinder_mass = mass - 2.0 * disk_mass
-        transverse = cylinder_mass * (6.0 * radius**2 + height**2) / 12.0
-        axial = cylinder_mass * radius**2
-        transverse += 2.0 * disk_mass * (radius**2 / 4.0 + half_height**2)
-        axial += disk_mass * radius**2
-        inertia = np.array([transverse, transverse, axial])
-    elif geom_type == "ellipsoid":
-        rx, ry, rz = size[:3]
-        p = 1.6075
-        area = 4.0 * np.pi * ((rx * ry) ** p + (ry * rz) ** p + (rz * rx) ** p) ** (1.0 / p) / (3.0 ** (1.0 / p))
-        eps = 1.0e-6
-        expanded = np.array([rx + eps, ry + eps, rz + eps])
-        volume = 4.0 * np.pi * rx * ry * rz / 3.0
-        expanded_volume = 4.0 * np.pi * np.prod(expanded) / 3.0
-        shell_density = mass / (expanded_volume - volume)
-        inner_mass = volume * shell_density
-        outer_mass = expanded_volume * shell_density
-        inner_sq = np.square([rx, ry, rz])
-        outer_sq = np.square(expanded)
-        inner_inertia = (
-            inner_mass
-            * np.array([inner_sq[1] + inner_sq[2], inner_sq[0] + inner_sq[2], inner_sq[0] + inner_sq[1]])
-            / 5.0
-        )
-        outer_inertia = (
-            outer_mass
-            * np.array([outer_sq[1] + outer_sq[2], outer_sq[0] + outer_sq[2], outer_sq[0] + outer_sq[1]])
-            / 5.0
-        )
-        inertia = outer_inertia - inner_inertia
-    elif geom_type == "box":
-        hx, hy, hz = size[:3]
-        lx, ly, lz = 2.0 * hx, 2.0 * hy, 2.0 * hz
-        area_xy, area_yz, area_zx = lx * ly, ly * lz, lz * lx
-        area = 2.0 * (area_xy + area_yz + area_zx)
-        mass_xy = mass * area_xy / area
-        mass_yz = mass * area_yz / area
-        mass_zx = mass * area_zx / area
-        inertia = np.array(
-            [
-                2.0
-                * (
-                    mass_xy * hz**2
-                    + mass_zx * hy**2
-                    + mass_xy * ly**2 / 12.0
-                    + mass_yz * (ly**2 + lz**2) / 12.0
-                    + mass_zx * lz**2 / 12.0
-                ),
-                2.0
-                * (
-                    mass_xy * hz**2
-                    + mass_yz * hx**2
-                    + mass_xy * lx**2 / 12.0
-                    + mass_yz * lz**2 / 12.0
-                    + mass_zx * (lx**2 + lz**2) / 12.0
-                ),
-                2.0
-                * (
-                    mass_yz * hx**2
-                    + mass_zx * hy**2
-                    + mass_xy * (lx**2 + ly**2) / 12.0
-                    + mass_yz * ly**2 / 12.0
-                    + mass_zx * lx**2 / 12.0
-                ),
-            ]
-        )
-    else:
-        raise ValueError(f"Unsupported primitive shell inertia type: {geom_type}")
+        r = size[0]
+        return 4.0 * np.pi * r**2, np.full(3, 2.0 * r**2 / 3.0)
+    if geom_type in ("capsule", "cylinder"):
+        r, h = size[0], size[1]
+        # Caps: a sphere split into two hemispheres, or two disks; side: an open tube.
+        cap_area = (4.0 if geom_type == "capsule" else 2.0) * np.pi * r**2
+        area = cap_area + 4.0 * np.pi * r * h
+        m_cap, m_side = cap_area / area, 1.0 - cap_area / area
+        axial = m_side * r**2
+        transverse = m_side * (6.0 * r**2 + 4.0 * h**2) / 12.0
+        if geom_type == "capsule":
+            axial += 2.0 * m_cap * r**2 / 3.0
+            transverse += m_cap * (2.0 * r**2 / 3.0 + (h + r / 2.0) ** 2 - r**2 / 4.0)
+        else:
+            axial += m_cap * r**2 / 2.0
+            transverse += m_cap * (r**2 / 4.0 + h**2)
+        return area, np.array([transverse, transverse, axial])
+    if geom_type == "box":
+        l = 2.0 * np.asarray(size[:3], dtype=np.float64)
+        face_area = np.array([l[1] * l[2], l[0] * l[2], l[0] * l[1]])  # face pair normal to each axis
+        area = 2.0 * face_area.sum()
+        inertia = np.zeros(3)
+        for k in range(3):
+            m = 2.0 * face_area[k] / area
+            for a in range(3):
+                # Plate about its own centroid plus the offset of the face pair along k.
+                inertia[a] += m * ((l @ l - l[k] ** 2) / 12.0 if a == k else l[3 - a - k] ** 2 / 12.0 + l[k] ** 2 / 4.0)
+        return area, inertia
+    # Ellipsoid: MuJoCo's Thomsen area, and the inertia of a thin layer between two solid ellipsoids.
+    r = np.asarray(size[:3], dtype=np.float64)
+    p = 1.6075
+    area = 4.0 * np.pi * (((r[0] * r[1]) ** p + (r[1] * r[2]) ** p + (r[2] * r[0]) ** p) / 3.0) ** (1.0 / p)
 
-    return float(area), wp.mat33(
-        float(inertia[0]),
-        0.0,
-        0.0,
-        0.0,
-        float(inertia[1]),
-        0.0,
-        0.0,
-        0.0,
-        float(inertia[2]),
-    )
+    def solid(radii):
+        sq = radii**2
+        return np.prod(radii) * (sq.sum() - sq)
+
+    outer = r + 1.0e-6
+    return area, (solid(outer) - solid(r)) / (5.0 * (np.prod(outer) - np.prod(r)))
 
 
 def _default_path_resolver(base_dir: str | None, file_path: str) -> str:
@@ -2342,10 +2269,13 @@ def parse_mjcf(
                     shell_size = geom_size
                 # MuJoCo rejects non-positive sizes; leave them to the solid path rather than divide by zero area.
                 if min(shell_size) > 0.0:
-                    unit_area, unit_inertia = _compute_mjcf_primitive_shell_inertia(geom_type, shell_size, 1.0)
-                    shell_mass = geom_mass_explicit if geom_mass_explicit is not None else geom_density * unit_area
+                    unit_area, unit_inertia = _mjcf_primitive_shell_inertia(geom_type, shell_size)
+                    shell_mass = float(
+                        geom_mass_explicit if geom_mass_explicit is not None else geom_density * unit_area
+                    )
                     if shell_mass > 0.0:
-                        shape_builder._update_body_mass(link, shell_mass, unit_inertia * shell_mass, tf.p, tf.q)
+                        inertia = wp.mat33(np.diag(unit_inertia * shell_mass))
+                        shape_builder._update_body_mass(link, shell_mass, inertia, tf.p, tf.q)
                     explicit_mass_handled = geom_mass_explicit is not None
 
             # Handle explicit mass: compute inertia using existing functions, add to body.
