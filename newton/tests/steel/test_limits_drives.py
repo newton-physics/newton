@@ -831,6 +831,228 @@ def test_free_body_velocity_limits_hold(test, device):
     test.assertLessEqual(float(np.max(np.abs(final[3:6]))), 1.0 * LIMIT_TOL)
 
 
+def _free_boxes(device, limits, *, register=True):
+    """Free boxes without gravity, one per ``(max linear, max angular)`` pair, all moving at 5 m/s and 5 rad/s."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    if register:
+        SolverSteel.register_custom_attributes(builder)
+    for i, (linear, angular) in enumerate(limits):
+        attributes = {}
+        if linear is not None:
+            attributes = {
+                "steel:rigid_body_max_linear_velocity": linear,
+                "steel:rigid_body_max_angular_velocity": angular,
+            }
+        body = builder.add_body(
+            xform=wp.transform(wp.vec3(float(i), 0.0, 1.0), wp.quat_identity()), custom_attributes=attributes
+        )
+        builder.add_shape_box(body, hx=0.1, hy=0.2, hz=0.3)
+    return builder.finalize(device=device)
+
+
+def _step_free_boxes(model, solver, steps):
+    """Return the joint velocities after ``steps`` steps from 5 m/s along x and 5 rad/s about z."""
+    state_0, state_1 = model.state(), model.state()
+    qd = state_0.joint_qd.numpy().reshape(-1, 6)
+    qd[:, 0] = 5.0
+    qd[:, 5] = 5.0
+    state_0.joint_qd.assign(qd.reshape(-1))
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(steps):
+        solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
+        state_0, state_1 = state_1, state_0
+    return state_0.joint_q.numpy(), state_0.joint_qd.numpy().reshape(-1, 6)
+
+
+def test_unbounded_rigid_velocity_limits_add_no_rows(test, device):
+    """Registered limits left at their unbounded default add no rows and step like an unregistered model."""
+    model = _free_boxes(device, [(None, None), (np.inf, np.inf)])
+    solver = SolverSteel(model)
+    test.assertFalse(solver._has_rigid_body_velocity_limits)
+    test.assertIsNone(solver._rigid_velocity_limit_slot)
+    test.assertFalse(solver._internal_row_phases()[1])
+    q, qd = _step_free_boxes(model, solver, 5)
+    plain = _free_boxes(device, [(None, None), (None, None)], register=False)
+    q_plain, qd_plain = _step_free_boxes(plain, SolverSteel(plain), 5)
+    np.testing.assert_array_equal(q, q_plain)
+    np.testing.assert_array_equal(qd, qd_plain)
+
+
+def test_one_finite_rigid_velocity_limit_adds_rows(test, device):
+    """Bound the one box with a finite limit and leave the unbounded box at its speed."""
+    model = _free_boxes(device, [(np.inf, np.inf), (0.5, 1.0)])
+    solver = SolverSteel(model)
+    test.assertTrue(solver._has_rigid_body_velocity_limits)
+    _, qd = _step_free_boxes(model, solver, 10)
+    # The unbounded box keeps its speed under the default angular damping of 0.05.
+    np.testing.assert_allclose(qd[0, [0, 5]], [5.0, 5.0 * (1.0 - 0.05 / 60.0) ** 10], rtol=1.0e-5)
+    test.assertLessEqual(float(np.max(np.abs(qd[1, 0:3]))), 0.5 * LIMIT_TOL)
+    test.assertLessEqual(float(np.max(np.abs(qd[1, 3:6]))), 1.0 * LIMIT_TOL)
+
+
+def test_rigid_velocity_limit_edits_follow_body_notifications(test, device):
+    """Apply a notified edit of finite limits and reject a first finite limit on a solver built without one."""
+    model = _free_boxes(device, [(0.5, 1.0)])
+    for name in ("steel:rigid_body_max_linear_velocity", "steel:rigid_body_max_angular_velocity"):
+        test.assertEqual(model.get_attribute_notify_flags(name), newton.ModelFlags.BODY_PROPERTIES)
+    solver = SolverSteel(model)
+    model.steel.rigid_body_max_linear_velocity.fill_(2.0)
+    model.steel.rigid_body_max_angular_velocity.fill_(3.0)
+    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    _, qd = _step_free_boxes(model, solver, 10)
+    test.assertGreater(float(qd[0, 0]), 1.0)
+    test.assertLessEqual(float(np.max(np.abs(qd[0, 0:3]))), 2.0 * LIMIT_TOL)
+    test.assertLessEqual(float(np.max(np.abs(qd[0, 3:6]))), 3.0 * LIMIT_TOL)
+
+    unbounded = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(unbounded)
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    with test.assertRaisesRegex(ValueError, "velocity limits"):
+        solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+
+    # An infinite activation fraction turns the limits off, so a later finite limit is accepted and not enforced.
+    unbounded = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(unbounded, velocity_limit_activation_fraction=float("inf"))
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    _, qd = _step_free_boxes(unbounded, solver, 10)
+    np.testing.assert_allclose(qd[0, 0], 5.0, rtol=1.0e-5)
+
+
+def test_unnotified_finite_rigid_velocity_limit_flags_status_check(test, device):
+    """Writing a first finite velocity limit without notification latches check_constraint_capacity() until reset."""
+    unbounded = _free_boxes(device, [(np.inf, np.inf), (np.inf, np.inf)])
+    solver = SolverSteel(unbounded)
+    state_0, state_1 = unbounded.state(), unbounded.state()
+    ctrl = unbounded.control()
+    newton.eval_fk(unbounded, state_0.joint_q, state_0.joint_qd, state_0)
+
+    # Clean eager step leaves status clear.
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.check_constraint_capacity()
+
+    # Unnotified finite linear limits across multiple bodies latch until reset, even after a later clean step.
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
+    solver.reset(state_0)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.check_constraint_capacity()
+
+    # Unnotified finite angular limit is also reported through snapshot_constraint_status().
+    unbounded.steel.rigid_body_max_angular_velocity.fill_(1.0)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.snapshot_constraint_status()
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity(snapshot=True)
+    unbounded.steel.rigid_body_max_angular_velocity.fill_(np.inf)
+    solver.reset(state_0)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.snapshot_constraint_status()
+    solver.check_constraint_capacity(snapshot=True)
+
+    # Captured CUDA graph replay latches both direct and snapshot status checks until reset.
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as cap:
+            solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+        wp.capture_launch(cap.graph)
+        solver.check_constraint_capacity()
+        unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+        wp.capture_launch(cap.graph)
+        solver.snapshot_constraint_status()
+        with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+            solver.check_constraint_capacity(snapshot=True)
+        with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+            solver.check_constraint_capacity()
+        unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
+        solver.reset(state_0)
+        wp.capture_launch(cap.graph)
+        solver.check_constraint_capacity()
+
+    # Any reset clears the solver-wide flag, whatever its mask; a limit that is still there latches it again.
+    masked = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(masked)
+    state_0, state_1 = masked.state(), masked.state()
+    masked.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    solver.step(state_0, state_1, masked.control(), None, 1.0 / 60.0)
+    no_world = wp.zeros(masked.world_count + 1, dtype=wp.bool, device=device)
+    solver.reset(state_0, world_mask=no_world)
+    solver.check_constraint_capacity()
+    solver.step(state_0, state_1, masked.control(), None, 1.0 / 60.0)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
+
+    # An infinite activation fraction turns the limits off, so an unnotified finite limit is not flagged.
+    off = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(off, velocity_limit_activation_fraction=float("inf"))
+    off.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    state_0, state_1 = off.state(), off.state()
+    solver.step(state_0, state_1, off.control(), None, 1.0 / 60.0)
+    solver.check_constraint_capacity()
+
+
+def _kinematic_box_worlds(device, companion, *, second_world):
+    """A kinematic free box with unbounded limits, optionally with a ``"dynamic"`` or ``"link"`` companion."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(template)
+    unbounded = {
+        "steel:rigid_body_max_linear_velocity": np.inf,
+        "steel:rigid_body_max_angular_velocity": np.inf,
+    }
+    box = template.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), is_kinematic=True, custom_attributes=unbounded
+    )
+    template.add_shape_box(box, hx=0.1, hy=0.2, hz=0.3)
+    if companion == "dynamic":
+        other = template.add_body(
+            xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()), custom_attributes=unbounded
+        )
+        template.add_shape_box(other, hx=0.1, hy=0.1, hz=0.1)
+    elif companion == "link":
+        link = template.add_link(xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()))
+        template.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        template.add_articulation([template.add_joint_revolute(-1, link, axis=(0.0, 0.0, 1.0))])
+    if not second_world:
+        return template.finalize(device=device), box
+    first = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(first)
+    body = first.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), custom_attributes=unbounded)
+    first.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(builder)
+    builder.add_world(first)
+    builder.add_world(template)
+    return builder.finalize(device=device), first.body_count + box
+
+
+def test_kinematic_body_velocity_limit_edits_are_accepted(test, device):
+    """Accept a finite limit written on a kinematic free body, which has no velocity-limit rows."""
+    for companion, second_world in ((None, False), (None, True), ("dynamic", False), ("link", False)):
+        with test.subTest(companion=companion, second_world=second_world):
+            model, box = _kinematic_box_worlds(device, companion, second_world=second_world)
+            solver = SolverSteel(model)
+            test.assertFalse(solver._has_rigid_body_velocity_limits)
+            limits = model.steel.rigid_body_max_linear_velocity.numpy()
+            limits[box] = 0.5
+            model.steel.rigid_body_max_linear_velocity.assign(limits)
+            solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+            state_0, state_1 = model.state(), model.state()
+            solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
+            solver.check_constraint_capacity()
+
+
+def test_negative_infinite_activation_fraction_raises(test, device):
+    """Reject a negative infinite velocity_limit_activation_fraction; only positive inf turns the limits off."""
+    model = _free_boxes(device, [(0.5, 1.0)])
+    with test.assertRaisesRegex(ValueError, "velocity_limit_activation_fraction"):
+        SolverSteel(model, velocity_limit_activation_fraction=-np.inf)
+
+
 class TestSteelVelocityLimitActivationFraction(unittest.TestCase):
     pass
 
@@ -867,12 +1089,16 @@ for _name, _func in (
     )
 
 
-add_function_test(
-    TestSteelVelocityLimitActivationFraction,
-    "test_free_body_velocity_limits_hold",
+for _func in (
     test_free_body_velocity_limits_hold,
-    devices=get_test_devices(),
-)
+    test_unbounded_rigid_velocity_limits_add_no_rows,
+    test_one_finite_rigid_velocity_limit_adds_rows,
+    test_rigid_velocity_limit_edits_follow_body_notifications,
+    test_unnotified_finite_rigid_velocity_limit_flags_status_check,
+    test_kinematic_body_velocity_limit_edits_are_accepted,
+    test_negative_infinite_activation_fraction_raises,
+):
+    add_function_test(TestSteelVelocityLimitActivationFraction, _func.__name__, _func, devices=get_test_devices())
 
 
 def _max_arm_speed_and_fused_over_impact(
