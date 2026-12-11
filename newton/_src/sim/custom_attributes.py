@@ -186,6 +186,9 @@ class CustomAttribute:
     Mutually exclusive with :attr:`references`; the callback owns reference remapping.
     """
 
+    # Internal opt-in for cross-column transforms that can resolve unset rows.
+    _transform_unset_rows: bool = field(default=False, kw_only=True, repr=False)
+
     def __post_init__(self):
         """Initialize default values and validate dtype compatibility."""
         if self.references is not None and self.reference_value_transformer is not None:

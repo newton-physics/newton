@@ -10,7 +10,8 @@ import unittest
 import numpy as np
 import warp as wp
 
-from newton import JointTargetMode, ModelBuilder, ModelFlags
+from newton import JointTargetMode, ModelBuilder, ModelFlags, NewtonWarning
+from newton.selection import ArticulationView
 from newton.solvers import SolverMuJoCo
 from newton.solvers import mujoco as mujoco_helpers
 from newton.tests import get_asset
@@ -1644,6 +1645,45 @@ MJCF_SITE_ACTUATOR_WITH_REFSITE = """<?xml version="1.0" encoding="utf-8"?>
 </mujoco>
 """
 
+USD_SITE_ACTUATOR_WITH_REFSITE = """#usda 1.0
+def Xform "World"
+{
+    def Xform "base" (
+        apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsArticulationRootAPI"]
+    )
+    {
+        def Sphere "geom" (
+            apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double radius = 0.05
+        }
+        def Sphere "target_site" (
+            apiSchemas = ["MjcSiteAPI"]
+        )
+        {
+            double radius = 0.005
+            double3 xformOp:translate = (0.1, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "reference_site" (
+            apiSchemas = ["MjcSiteAPI"]
+        )
+        {
+            double radius = 0.005
+            double3 xformOp:translate = (0, 0.1, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+    def MjcActuator "relative_site_motor"
+    {
+        uniform double[] mjc:gear = [1, 0, 0, 0, 0, 0]
+        rel mjc:target = </World/base/target_site>
+        rel mjc:refSite = </World/base/reference_site>
+    }
+}
+"""
+
 
 class TestMuJoCoDamperActuators(unittest.TestCase):
     """Tests for controllable damper actuator shortcuts."""
@@ -2085,6 +2125,721 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
 
         solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, include_sites=False)
         np.testing.assert_array_equal(solver.mj_model.actuator_trnid[0], native_model.actuator_trnid[0])
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_site_actuator_refsite_from_usd_matches_mjcf(self):
+        """USD and MJCF site transmissions compile with the same reference site."""
+        from pxr import Usd
+
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(USD_SITE_ACTUATOR_WITH_REFSITE)
+        builder = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_usd(stage)
+        model = builder.finalize()
+        reference_shape = model.shape_label.index("/World/base/reference_site")
+        self.assertEqual(model.mujoco.actuator_trnid.numpy()[0, 1], reference_shape)
+
+        mjcf_builder = ModelBuilder()
+        mjcf_builder.add_mjcf(MJCF_SITE_ACTUATOR_WITH_REFSITE, ctrl_direct=True)
+        mjcf_model = mjcf_builder.finalize()
+        native_model = SolverMuJoCo.import_mujoco()[0].MjModel.from_xml_string(MJCF_SITE_ACTUATOR_WITH_REFSITE)
+        for include_sites in (True, False):
+            with self.subTest(include_sites=include_sites):
+                usd_solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                mjcf_solver = SolverMuJoCo(mjcf_model, disable_contacts=True, include_sites=include_sites)
+                self.assertEqual(usd_solver.mj_model.nu, 1)
+                np.testing.assert_array_equal(usd_solver.mj_model.actuator_trntype, native_model.actuator_trntype)
+                np.testing.assert_array_equal(usd_solver.mj_model.actuator_trnid, native_model.actuator_trnid)
+                np.testing.assert_array_equal(usd_solver.mj_model.actuator_trnid, mjcf_solver.mj_model.actuator_trnid)
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_site_actuator_refsite_from_usd_import_context(self):
+        """Resolve USD reference sites in the importing builder and tolerate imports without sites."""
+        from pxr import Gf, Sdf, Usd
+
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(USD_SITE_ACTUATOR_WITH_REFSITE)
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        native_model = mujoco.MjModel.from_xml_string(MJCF_SITE_ACTUATOR_WITH_REFSITE)
+
+        def site_id(solver, model, shape):
+            name = f"{model.shape_label[shape]}_{shape}"
+            result = mujoco.mj_name2id(solver.mj_model, mujoco.mjtObj.mjOBJ_SITE, name)
+            self.assertGreaterEqual(result, 0, name)
+            return result
+
+        def assert_exports_reference_site(model):
+            for include_sites in (True, False):
+                with self.subTest(include_sites=include_sites):
+                    solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                    np.testing.assert_array_equal(solver.mj_model.actuator_trntype, native_model.actuator_trntype)
+                    np.testing.assert_array_equal(solver.mj_model.actuator_trnid, native_model.actuator_trnid)
+
+        # Attributes registered on another builder reach the scene through add_builder().
+        robot = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(robot)
+        robot.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)), label="robot_body")
+        scene = ModelBuilder()
+        scene.add_builder(robot)
+        result = scene.add_usd(stage)
+        model = scene.finalize()
+        reference_shape = result["path_shape_map"]["/World/base/reference_site"]
+        self.assertEqual(model.mujoco.actuator_trntype.numpy()[0], int(SolverMuJoCo.TrnType.SITE))
+        self.assertEqual(model.mujoco.actuator_trnid.numpy()[0, 1], reference_shape)
+        assert_exports_reference_site(model)
+
+        # Reimporting the same prim paths must reference the second import's sites.
+        builder = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        first = builder.add_usd(stage)
+        second = builder.add_usd(stage)
+        model = builder.finalize()
+        first_reference = first["path_shape_map"]["/World/base/reference_site"]
+        second_reference = second["path_shape_map"]["/World/base/reference_site"]
+        self.assertNotEqual(first_reference, second_reference)
+        np.testing.assert_array_equal(model.mujoco.actuator_trnid.numpy()[:, 1], [first_reference, second_reference])
+        first_target = first["path_shape_map"]["/World/base/target_site"]
+        second_target = second["path_shape_map"]["/World/base/target_site"]
+        np.testing.assert_array_equal(model.mujoco.actuator_trnid.numpy()[:, 0], [first_target, second_target])
+        for include_sites in (True, False):
+            with self.subTest(repeated_import=True, include_sites=include_sites):
+                solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                ids = solver.mj_model.actuator_trnid
+                expected = [
+                    [site_id(solver, model, shape) for shape in (first_target, first_reference)],
+                    [site_id(solver, model, shape) for shape in (second_target, second_reference)],
+                ]
+                np.testing.assert_array_equal(ids, expected)
+
+        # Sites intentionally skipped by the import leave the reference unset instead of failing.
+        builder = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        with self.assertLogs("newton._src.solvers.mujoco.solver_mujoco", level="WARNING") as logs:
+            builder.add_usd(stage, load_sites=False)
+        self.assertIn("ignoring mjc:refSite", "\n".join(logs.output))
+        self.assertEqual(builder.finalize().mujoco.actuator_trnid.numpy()[0, 1], -1)
+
+        # mjc:refSite takes precedence over a namespaced reference site authored alongside it.
+        actuator = stage.GetPrimAtPath("/World/relative_site_motor")
+        trnid_attr = actuator.CreateAttribute("newton:mujoco:actuator_trnid", Sdf.ValueTypeNames.Int2)
+        builder = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        result = builder.add_usd(stage)
+        reference_shape = result["path_shape_map"]["/World/base/reference_site"]
+        target_shape = result["path_shape_map"]["/World/base/target_site"]
+        trnid_attr.Set(Gf.Vec2i(-1, target_shape))
+        builder = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_usd(stage)
+        self.assertEqual(builder.finalize().mujoco.actuator_trnid.numpy()[0, 1], reference_shape)
+
+        # A namespaced transmission ID authored without mjc:refSite is still imported.
+        actuator.GetRelationship("mjc:refSite").ClearTargets(True)
+        trnid_attr.Set(Gf.Vec2i(-1, reference_shape))
+        builder = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_usd(stage)
+        model = builder.finalize()
+        self.assertEqual(model.mujoco.actuator_trnid.numpy()[0, 1], reference_shape)
+        assert_exports_reference_site(model)
+
+        # An authored target ID beats mjc:target, while an imported mjc:refSite
+        # beats the authored reference ID. If the refsite is skipped, keep the
+        # authored reference instead.
+        actuator.CreateRelationship("mjc:refSite").SetTargets([Sdf.Path("/World/base/reference_site")])
+        for skip_reference in (False, True):
+            with self.subTest(skip_reference=skip_reference):
+                builder = ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)), label="authored_body")
+                authored_target = builder.add_site(body, label="authored_target")
+                authored_reference = builder.add_site(-1, label="authored_reference")
+                self.assertEqual(authored_target, 0)
+                trnid_attr.Set(Gf.Vec2i(authored_target, authored_reference))
+                if skip_reference:
+                    with self.assertLogs("newton._src.solvers.mujoco.solver_mujoco", level="WARNING") as logs:
+                        result = builder.add_usd(stage, ignore_paths=["/World/base/reference_site"])
+                    self.assertIn("ignoring mjc:refSite", "\n".join(logs.output))
+                    expected_reference = authored_reference
+                else:
+                    result = builder.add_usd(stage)
+                    expected_reference = result["path_shape_map"]["/World/base/reference_site"]
+                self.assertNotEqual(authored_target, result["path_shape_map"]["/World/base/target_site"])
+                model = builder.finalize(device="cpu")
+                np.testing.assert_array_equal(
+                    model.mujoco.actuator_trnid.numpy()[0], [authored_target, expected_reference]
+                )
+                for include_sites in (False,) if skip_reference else (True, False):
+                    with self.subTest(include_sites=include_sites):
+                        solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                        np.testing.assert_array_equal(
+                            solver.mj_model.actuator_trnid[0],
+                            [site_id(solver, model, authored_target), site_id(solver, model, expected_reference)],
+                        )
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_site_actuator_from_usd_deferred_target(self):
+        """Resolve a site label without mistaking the shape-zero sentinel for its target."""
+        from pxr import Usd
+
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(USD_SITE_ACTUATOR_WITH_REFSITE)
+        deferred_stage = Usd.Stage.CreateInMemory()
+        deferred_stage.GetRootLayer().ImportFromString(
+            USD_SITE_ACTUATOR_WITH_REFSITE.replace('"relative_site_motor"', '"deferred_site_motor"')
+        )
+        for separate_subtree in (True, False):
+            with self.subTest(separate_subtree=separate_subtree):
+                builder = ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)), label="unrelated_body")
+                self.assertEqual(builder.add_site(body, label="unrelated_site"), 0)
+                if separate_subtree:
+                    first = builder.add_usd(stage, root_path="/World/base")
+                else:
+                    first = builder.add_usd(stage)
+                target_shape = first["path_shape_map"]["/World/base/target_site"]
+                reference_shape = first["path_shape_map"]["/World/base/reference_site"]
+                self.assertNotEqual(target_shape, 0)
+
+                with self.assertLogs("newton._src.solvers.mujoco.solver_mujoco", level="WARNING") as logs:
+                    if separate_subtree:
+                        builder.add_usd(deferred_stage, root_path="/World/deferred_site_motor")
+                    else:
+                        builder.add_usd(deferred_stage, load_sites=False)
+                self.assertIn("ignoring mjc:refSite", "\n".join(logs.output))
+                model = builder.finalize(device="cpu")
+                deferred_label = "/World/deferred_site_motor"
+                self.assertEqual(model.mujoco.actuator_label.count(deferred_label), 1)
+                deferred_source = model.mujoco.actuator_label.index(deferred_label)
+                np.testing.assert_array_equal(model.mujoco.actuator_trnid.numpy()[deferred_source], [-1, -1])
+
+                for include_sites in (True, False):
+                    with self.subTest(include_sites=include_sites):
+                        solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                        mj_model = solver.mj_model
+                        self.assertEqual(mj_model.nu, 1 if separate_subtree else 2)
+                        source_indices = solver.mjc_actuator_to_newton_actuator_idx.numpy()
+                        deferred_matches = np.flatnonzero(source_indices == deferred_source)
+                        self.assertEqual(len(deferred_matches), 1)
+                        deferred_idx = int(deferred_matches[0])
+                        target_name = f"{model.shape_label[target_shape]}_{target_shape}"
+                        target_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SITE, target_name)
+                        self.assertGreaterEqual(target_id, 0)
+                        self.assertEqual(mj_model.actuator_trntype[deferred_idx], int(mujoco.mjtTrn.mjTRN_SITE))
+                        np.testing.assert_array_equal(mj_model.actuator_trnid[deferred_idx], [target_id, -1])
+                        if not separate_subtree:
+                            reference_name = f"{model.shape_label[reference_shape]}_{reference_shape}"
+                            reference_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SITE, reference_name)
+                            self.assertGreaterEqual(reference_id, 0)
+                            first_label = "/World/relative_site_motor"
+                            self.assertEqual(model.mujoco.actuator_label.count(first_label), 1)
+                            first_source = model.mujoco.actuator_label.index(first_label)
+                            first_matches = np.flatnonzero(source_indices == first_source)
+                            self.assertEqual(len(first_matches), 1)
+                            first_idx = int(first_matches[0])
+                            self.assertEqual(mj_model.actuator_trntype[first_idx], int(mujoco.mjtTrn.mjTRN_SITE))
+                            np.testing.assert_array_equal(mj_model.actuator_trnid[first_idx], [target_id, reference_id])
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_site_actuator_reference_before_target(self):
+        """Retain both sites and the target owner across deferred imports and composition."""
+        from pxr import Gf, Sdf, Usd
+
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        for reference_source in ("relationship", "authored", "external_target", "authored_external_target"):
+            for order in (
+                "direct",
+                "copy_before_target",
+                "copy_after_target",
+                "copy_then_duplicate_targets",
+                "prefixed_copy_after_target",
+                "duplicate_targets",
+                "interleaved_targets",
+            ):
+                with self.subTest(reference_source=reference_source, order=order):
+                    stage = Usd.Stage.CreateInMemory()
+                    stage.GetRootLayer().ImportFromString(USD_SITE_ACTUATOR_WITH_REFSITE)
+                    actuator = stage.GetPrimAtPath("/World/relative_site_motor")
+                    if reference_source in ("authored", "authored_external_target"):
+                        actuator.GetRelationship("mjc:refSite").ClearTargets(True)
+                        actuator.CreateAttribute("newton:mujoco:actuator_trnid", Sdf.ValueTypeNames.Int2).Set(
+                            Gf.Vec2i(-1, 0)
+                        )
+                    source_stage = stage
+                    if reference_source in ("external_target", "authored_external_target"):
+                        source_stage = Usd.Stage.CreateInMemory()
+                        source_stage.GetRootLayer().ImportFromString(stage.GetRootLayer().ExportToString())
+                        source_stage.RemovePrim("/World/base/target_site")
+
+                    builder = ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    first = builder.add_usd(source_stage, ignore_paths=["/World/base/target_site"])
+                    reference_shape = first["path_shape_map"]["/World/base/reference_site"]
+                    self.assertEqual(reference_shape, 0)
+
+                    def copy_with_decoy(source, order=order):
+                        destination = ModelBuilder()
+                        destination.add_site(-1, label="decoy")
+                        prefix = "copy" if order == "prefixed_copy_after_target" else None
+                        destination.add_builder(source, label_prefix=prefix)
+                        return destination
+
+                    if order == "copy_before_target":
+                        builder = copy_with_decoy(builder)
+                        reference_shape += 1
+                    if order == "interleaved_targets":
+                        bodies = []
+                        for name in ("first", "second"):
+                            body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label=name)
+                            joint = builder.add_joint_free(child=body)
+                            builder.add_articulation([joint], label=name)
+                            bodies.append(body)
+                        builder.add_site(bodies[1], label="/World/base/target_site")
+                        target_shape = builder.add_site(bodies[0], label="/World/base/target_site")
+                        target_owner = len(builder.articulation_label) - 2
+                    else:
+                        last = builder.add_usd(
+                            stage, root_path="/World/base", ignore_paths=["/World/base/reference_site"]
+                        )
+                        if order == "duplicate_targets":
+                            last = builder.add_usd(
+                                stage, root_path="/World/base", ignore_paths=["/World/base/reference_site"]
+                            )
+                        target_shape = last["path_shape_map"]["/World/base/target_site"]
+                        target_owner = len(builder.articulation_label) - 1
+                    if order in ("copy_after_target", "copy_then_duplicate_targets", "prefixed_copy_after_target"):
+                        builder = copy_with_decoy(builder)
+                        reference_shape += 1
+                        target_shape += 1
+                    if order == "copy_then_duplicate_targets":
+                        builder.add_usd(stage, root_path="/World/base", ignore_paths=["/World/base/reference_site"])
+
+                    model = builder.finalize(device="cpu")
+                    self.assertEqual(model.mujoco.actuator_trntype.numpy()[0], int(SolverMuJoCo.TrnType.SITE))
+                    stored_target = (
+                        target_shape
+                        if order in ("copy_after_target", "copy_then_duplicate_targets", "prefixed_copy_after_target")
+                        else -1
+                    )
+                    np.testing.assert_array_equal(
+                        model.mujoco.actuator_trnid.numpy()[0], [stored_target, reference_shape]
+                    )
+                    np.testing.assert_array_equal(model.mujoco.actuator_articulation.numpy(), [target_owner])
+                    view = ArticulationView(model, [target_owner])
+                    self.assertEqual(view.custom_frequency_counts["mujoco:actuator"], 1)
+                    control = model.control()
+                    view.set_attribute("mujoco.ctrl", control, np.array([[[0.7]]], dtype=np.float32))
+                    np.testing.assert_allclose(control.mujoco.ctrl.numpy(), [0.7])
+
+                    for include_sites in (True, False):
+                        with self.subTest(include_sites=include_sites):
+                            solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                            mj_model = solver.mj_model
+                            self.assertEqual(mj_model.nu, 1)
+                            self.assertEqual(mj_model.actuator_trntype[0], mujoco.mjtTrn.mjTRN_SITE)
+                            expected = [
+                                mujoco.mj_name2id(
+                                    mj_model,
+                                    mujoco.mjtObj.mjOBJ_SITE,
+                                    f"{model.shape_label[shape]}_{shape}",
+                                )
+                                for shape in (target_shape, reference_shape)
+                            ]
+                            self.assertTrue(all(site >= 0 for site in expected))
+                            np.testing.assert_array_equal(mj_model.actuator_trnid[0], expected)
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_site_actuator_authored_target_owns_control(self):
+        """Use the authored site for native transmission and articulation control."""
+        from pxr import Gf, Sdf, Usd
+
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        for add_decoy in (False, True):
+            with self.subTest(add_decoy=add_decoy):
+                stage = Usd.Stage.CreateInMemory()
+                stage.GetRootLayer().ImportFromString(USD_SITE_ACTUATOR_WITH_REFSITE)
+                builder = ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                if add_decoy:
+                    builder.add_site(-1, label="decoy")
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="indexed_body")
+                joint = builder.add_joint_free(child=body)
+                builder.add_articulation([joint], label="indexed")
+                target_shape = builder.add_site(body, label="indexed_site")
+                stage.GetPrimAtPath("/World/relative_site_motor").CreateAttribute(
+                    "newton:mujoco:actuator_trnid", Sdf.ValueTypeNames.Int2
+                ).Set(Gf.Vec2i(target_shape, -1))
+                result = builder.add_usd(stage)
+                reference_shape = result["path_shape_map"]["/World/base/reference_site"]
+                self.assertNotEqual(target_shape, result["path_shape_map"]["/World/base/target_site"])
+                mujoco_helpers.add_actuator_general(
+                    builder,
+                    mujoco_helpers.ActuatorTarget.site(target_shape, refsite=reference_shape),
+                    custom_attributes={
+                        "mujoco:actuator_label": "/builder_actuator",
+                        "mujoco:actuator_lengthrange": wp.vec2(0.0, 0.0),
+                    },
+                )
+                model = builder.finalize(device="cpu")
+                np.testing.assert_array_equal(
+                    model.mujoco.actuator_trnid.numpy(), [[target_shape, reference_shape]] * 2
+                )
+                np.testing.assert_array_equal(model.mujoco.actuator_articulation.numpy(), [0, 0])
+
+                target_view = ArticulationView(model, [0])
+                label_view = ArticulationView(model, [1])
+                self.assertEqual(target_view.custom_frequency_counts["mujoco:actuator"], 2)
+                self.assertEqual(label_view.custom_frequency_counts["mujoco:actuator"], 0)
+                control = model.control()
+                target_view.set_attribute("mujoco.ctrl", control, np.array([[[0.7, 0.9]]], dtype=np.float32))
+                np.testing.assert_allclose(control.mujoco.ctrl.numpy(), [0.7, 0.9])
+
+                for include_sites in (True, False):
+                    with self.subTest(include_sites=include_sites):
+                        solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                        mj_model = solver.mj_model
+                        self.assertEqual(mj_model.nu, 2)
+                        expected = [
+                            mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SITE, f"{model.shape_label[shape]}_{shape}")
+                            for shape in (target_shape, reference_shape)
+                        ]
+                        self.assertTrue(all(site >= 0 for site in expected))
+                        np.testing.assert_array_equal(mj_model.actuator_trnid, [expected, expected])
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_site_actuator_deferred_without_reference_survives_copy(self):
+        """Preserve a deferred target without a reference site when copying the builder."""
+        from pxr import Usd
+
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        for target_in_stage in (True, False):
+            with self.subTest(target_in_stage=target_in_stage):
+                stage = Usd.Stage.CreateInMemory()
+                stage.GetRootLayer().ImportFromString(USD_SITE_ACTUATOR_WITH_REFSITE)
+                stage.GetPrimAtPath("/World/relative_site_motor").GetRelationship("mjc:refSite").ClearTargets(True)
+                source_stage = stage
+                if not target_in_stage:
+                    source_stage = Usd.Stage.CreateInMemory()
+                    source_stage.GetRootLayer().ImportFromString(stage.GetRootLayer().ExportToString())
+                    source_stage.RemovePrim("/World/base/target_site")
+
+                source = ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(source)
+                source.add_usd(source_stage, ignore_paths=["/World/base/target_site"])
+                result = source.add_usd(stage, root_path="/World/base", ignore_paths=["/World/base/reference_site"])
+                target = result["path_shape_map"]["/World/base/target_site"]
+                owner = len(source.articulation_label) - 1
+                scene = ModelBuilder()
+                scene.add_site(-1, label="decoy")
+                scene.add_builder(source, label_prefix="copy")
+                target += 1
+                scene.add_usd(stage, root_path="/World/base", ignore_paths=["/World/base/reference_site"])
+                model = scene.finalize(device="cpu")
+                np.testing.assert_array_equal(model.mujoco.actuator_articulation.numpy(), [owner])
+                self.assertEqual(ArticulationView(model, [owner]).custom_frequency_counts["mujoco:actuator"], 1)
+                for include_sites in (True, False):
+                    with self.subTest(include_sites=include_sites):
+                        solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                        mj_model = solver.mj_model
+                        self.assertEqual(mj_model.nu, 1)
+                        target_id = mujoco.mj_name2id(
+                            mj_model, mujoco.mjtObj.mjOBJ_SITE, f"{model.shape_label[target]}_{target}"
+                        )
+                        self.assertGreaterEqual(target_id, 0)
+                        np.testing.assert_array_equal(mj_model.actuator_trnid[0], [target_id, -1])
+
+    @requires(*MUJOCO_MODULES)
+    def test_deferred_custom_site_with_default_type_survives_composition(self):
+        """Keep a default-typed deferred site and an indexed joint distinct when copying."""
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        for joint_control in ("absent", "default", "explicit"):
+            for omit_site_trnid in (False, True):
+                with self.subTest(joint_control=joint_control, omit_site_trnid=omit_site_trnid):
+                    source = ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(source)
+                    joint_body = source.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="joint_body")
+                    joint = source.add_joint_revolute(parent=-1, child=joint_body, label="joint")
+                    source.add_articulation([joint], label="joint_owner")
+                    site_body = source.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="site_body")
+                    site_joint = source.add_joint_revolute(parent=-1, child=site_body, label="site_joint")
+                    source.add_articulation([site_joint], label="site_owner")
+                    decoy_body = source.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="decoy_body")
+                    decoy_joint = source.add_joint_revolute(parent=-1, child=decoy_body, label="decoy_joint")
+                    source.add_articulation([decoy_joint], label="decoy_owner")
+                    source.add_site(-1, label="unrelated_site")
+                    target = source.add_site(site_body, label="target_site")
+
+                    if joint_control != "absent":
+                        joint_row = {
+                            "mujoco:actuator_trnid": wp.vec2i(0, -1),
+                            # An indexed joint must win over this site label.
+                            "mujoco:actuator_target_label": "target_site",
+                        }
+                        if joint_control == "explicit":
+                            joint_row["mujoco:actuator_trntype"] = int(SolverMuJoCo.TrnType.JOINT)
+                        source.add_custom_values(**joint_row)
+                    site_row = {"mujoco:actuator_target_label": "target_site"}
+                    if not omit_site_trnid:
+                        site_row["mujoco:actuator_trnid"] = wp.vec2i(-1, -1)
+                    source.add_custom_values(**site_row)
+
+                    scene = ModelBuilder()
+                    scene.add_site(-1, label="outer_decoy")
+                    scene.add_builder(source, label_prefix="copy")
+                    replicated = ModelBuilder()
+                    replicated.add_site(-1, label="outer_decoy")
+                    replicated.replicate(source, 2, label_prefixes=["first", "second"])
+
+                    single_owners = [1] if joint_control == "absent" else [0, 1]
+                    replicated_owners = [1, 4] if joint_control == "absent" else [0, 1, 3, 4]
+                    for kind, builder, target_shape, owners in (
+                        ("source", source, target, single_owners),
+                        ("copy", scene, target + 1, single_owners),
+                        ("replicate", replicated, target + 1, replicated_owners),
+                    ):
+                        if (
+                            builder is source
+                            and joint_control != "absent"
+                            and (joint_control == "explicit" or omit_site_trnid)
+                        ):
+                            with self.assertWarnsRegex(NewtonWarning, "Missing values will be filled with defaults"):
+                                model = builder.finalize(device="cpu")
+                        else:
+                            model = builder.finalize(device="cpu")
+                        if kind == "replicate":
+                            rows_per_world = 1 + int(joint_control != "absent")
+                            site_rows = [rows_per_world - 1, 2 * rows_per_world - 1]
+                            np.testing.assert_array_equal(
+                                model.mujoco.actuator_trntype.numpy()[site_rows],
+                                [int(SolverMuJoCo.TrnType.SITE)] * 2,
+                            )
+                            np.testing.assert_array_equal(
+                                model.mujoco.actuator_trnid.numpy()[site_rows],
+                                [[target_shape, -1], [target_shape + source.shape_count, -1]],
+                            )
+                        np.testing.assert_array_equal(model.mujoco.actuator_articulation.numpy(), owners)
+                        solver = SolverMuJoCo(
+                            model, disable_contacts=True, include_sites=False, use_mujoco_cpu=kind != "replicate"
+                        )
+                        mj_model = solver.mj_model
+                        source_indices = solver.mjc_actuator_to_newton_actuator_idx.numpy()
+                        has_joint_control = joint_control != "absent"
+                        self.assertEqual(
+                            mj_model.nu, 1 + int(has_joint_control), f"{kind}: source rows {source_indices}"
+                        )
+                        site_act = int(np.flatnonzero(source_indices == int(has_joint_control))[0])
+                        if has_joint_control:
+                            joint_act = int(np.flatnonzero(source_indices == 0)[0])
+                            self.assertEqual(mj_model.actuator_trntype[joint_act], mujoco.mjtTrn.mjTRN_JOINT)
+                            joint_id = mujoco.mj_name2id(
+                                mj_model, mujoco.mjtObj.mjOBJ_JOINT, model.joint_label[0].replace("/", "_")
+                            )
+                            self.assertGreaterEqual(joint_id, 0)
+                            self.assertEqual(mj_model.actuator_trnid[joint_act, 0], joint_id)
+                        self.assertEqual(mj_model.actuator_trntype[site_act], mujoco.mjtTrn.mjTRN_SITE)
+                        site_id = mujoco.mj_name2id(
+                            mj_model,
+                            mujoco.mjtObj.mjOBJ_SITE,
+                            f"{model.shape_label[target_shape]}_{target_shape}",
+                        )
+                        self.assertGreaterEqual(site_id, 0)
+                        np.testing.assert_array_equal(mj_model.actuator_trnid[site_act], [site_id, -1])
+
+    @requires(*MUJOCO_MODULES)
+    def test_deferred_default_type_reference_before_target(self):
+        """Retain a default-typed reference when its target is added after copying."""
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        for order in ("direct", "copy_before_target", "copy_after_target"):
+            with self.subTest(order=order):
+                builder = ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="reference_body")
+                joint = builder.add_joint_free(child=body)
+                builder.add_articulation([joint], label="reference")
+                reference = builder.add_site(body, label="reference_site")
+                builder.add_custom_values(
+                    **{
+                        "mujoco:actuator_target_label": "late_target",
+                        "mujoco:actuator_trnid": wp.vec2i(-1, reference),
+                    }
+                )
+
+                def copy_with_decoy(source):
+                    destination = ModelBuilder()
+                    destination.add_site(-1, label="decoy")
+                    destination.add_builder(source)
+                    return destination
+
+                if order == "copy_before_target":
+                    builder = copy_with_decoy(builder)
+                    reference += 1
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="target_body")
+                joint = builder.add_joint_free(child=body)
+                builder.add_articulation([joint], label="target")
+                target = builder.add_site(body, label="late_target")
+                if order == "copy_after_target":
+                    builder = copy_with_decoy(builder)
+                    target += 1
+                    reference += 1
+
+                model = builder.finalize(device="cpu")
+                np.testing.assert_array_equal(model.mujoco.actuator_articulation.numpy(), [1])
+                self.assertEqual(ArticulationView(model, [0]).custom_frequency_counts["mujoco:actuator"], 0)
+                target_view = ArticulationView(model, [1])
+                self.assertEqual(target_view.custom_frequency_counts["mujoco:actuator"], 1)
+                control = model.control()
+                target_view.set_attribute("mujoco.ctrl", control, np.array([[[0.7]]], dtype=np.float32))
+                np.testing.assert_allclose(control.mujoco.ctrl.numpy(), [0.7])
+
+                for include_sites in (True, False):
+                    with self.subTest(include_sites=include_sites):
+                        solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                        mj_model = solver.mj_model
+                        self.assertEqual(mj_model.nu, 1)
+                        self.assertEqual(mj_model.actuator_trntype[0], mujoco.mjtTrn.mjTRN_SITE)
+                        expected = [
+                            mujoco.mj_name2id(
+                                mj_model,
+                                mujoco.mjtObj.mjOBJ_SITE,
+                                f"{model.shape_label[shape]}_{shape}",
+                            )
+                            for shape in (target, reference)
+                        ]
+                        self.assertTrue(all(site >= 0 for site in expected))
+                        np.testing.assert_array_equal(mj_model.actuator_trnid[0], expected)
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_site_actuator_deferred_target_replicated_worlds(self):
+        """Preserve deferred target and reference identities through world replication."""
+        from pxr import Usd
+
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(USD_SITE_ACTUATOR_WITH_REFSITE)
+        source = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(source)
+        first = source.add_usd(stage, ignore_paths=["/World/base/target_site"])
+        reference_shape = first["path_shape_map"]["/World/base/reference_site"]
+        body = source.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="late_body")
+        joint = source.add_joint_free(child=body)
+        source.add_articulation([joint], label="late")
+        target_shape = source.add_site(body, label="/World/base/target_site")
+        source_shape_count = source.shape_count
+        source_articulation_count = source.articulation_count
+
+        scene = ModelBuilder()
+        scene.add_site(-1, label="decoy")
+        scene.replicate(source, copy_count=2)
+        model = scene.finalize(device="cpu")
+        first_target = target_shape + 1
+        first_reference = reference_shape + 1
+        np.testing.assert_array_equal(
+            model.mujoco.actuator_trnid.numpy(),
+            [
+                [first_target, first_reference],
+                [first_target + source_shape_count, first_reference + source_shape_count],
+            ],
+        )
+        np.testing.assert_array_equal(model.mujoco.actuator_articulation.numpy(), [1, 1 + source_articulation_count])
+        view = ArticulationView(model, "late")
+        self.assertEqual(view.custom_frequency_counts["mujoco:actuator"], 1)
+        control = model.control()
+        view.set_attribute("mujoco.ctrl", control, np.array([[[0.3]], [[0.8]]], dtype=np.float32))
+        np.testing.assert_allclose(control.mujoco.ctrl.numpy(), [0.3, 0.8])
+
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        for include_sites in (True, False):
+            with self.subTest(include_sites=include_sites):
+                solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                mj_model = solver.mj_model
+                self.assertEqual(mj_model.nu, 1)
+                expected = [
+                    mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SITE, f"{model.shape_label[shape]}_{shape}")
+                    for shape in (first_target, first_reference)
+                ]
+                self.assertTrue(all(site >= 0 for site in expected))
+                np.testing.assert_array_equal(mj_model.actuator_trnid[0], expected)
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_site_actuator_target_added_after_copy_in_each_world(self):
+        """Resolve late targets in their own worlds after copying unresolved actuators."""
+        from pxr import Usd
+
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(USD_SITE_ACTUATOR_WITH_REFSITE)
+        source = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(source)
+        result = source.add_usd(stage, ignore_paths=["/World/base/target_site"])
+        reference = result["path_shape_map"]["/World/base/reference_site"]
+
+        target_builder = ModelBuilder()
+        body = target_builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), label="late_body")
+        joint = target_builder.add_joint_free(child=body)
+        target_builder.add_articulation([joint], label="late")
+        target = target_builder.add_site(body, label="/World/base/target_site")
+
+        scene = ModelBuilder()
+        scene.add_site(-1, label="decoy")
+        for _ in range(2):
+            scene.begin_world()
+            scene.add_builder(source)
+            scene.add_builder(target_builder)
+            scene.end_world()
+        model = scene.finalize(device="cpu")
+        first_reference = reference + 1
+        first_target = target + source.shape_count + 1
+        shapes_per_world = source.shape_count + target_builder.shape_count
+        np.testing.assert_array_equal(
+            model.mujoco.actuator_trnid.numpy(),
+            [[-1, first_reference], [-1, first_reference + shapes_per_world]],
+        )
+        np.testing.assert_array_equal(model.mujoco.actuator_articulation.numpy(), [1, 3])
+        view = ArticulationView(model, "late")
+        self.assertEqual(view.custom_frequency_counts["mujoco:actuator"], 1)
+        control = model.control()
+        view.set_attribute("mujoco.ctrl", control, np.array([[[0.3]], [[0.8]]], dtype=np.float32))
+        np.testing.assert_allclose(control.mujoco.ctrl.numpy(), [0.3, 0.8])
+
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        for include_sites in (True, False):
+            with self.subTest(include_sites=include_sites):
+                solver = SolverMuJoCo(model, disable_contacts=True, include_sites=include_sites)
+                mj_model = solver.mj_model
+                self.assertEqual(mj_model.nu, 1)
+                expected = [
+                    mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SITE, f"{model.shape_label[shape]}_{shape}")
+                    for shape in (first_target, first_reference)
+                ]
+                self.assertTrue(all(site >= 0 for site in expected))
+                np.testing.assert_array_equal(mj_model.actuator_trnid[0], expected)
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_site_actuator_authored_global_target_is_unowned(self):
+        """Do not assign a global authored target to the label's articulation."""
+        from pxr import Gf, Sdf, Usd
+
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(USD_SITE_ACTUATOR_WITH_REFSITE)
+        builder = ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        target = builder.add_site(-1, label="global_target")
+        stage.GetPrimAtPath("/World/relative_site_motor").CreateAttribute(
+            "newton:mujoco:actuator_trnid", Sdf.ValueTypeNames.Int2
+        ).Set(Gf.Vec2i(target, -1))
+        builder.add_usd(stage)
+        model = builder.finalize(device="cpu")
+        np.testing.assert_array_equal(model.mujoco.actuator_articulation.numpy(), [-1])
+        self.assertEqual(ArticulationView(model, [0]).custom_frequency_counts["mujoco:actuator"], 0)
+
+        solver = SolverMuJoCo(model, disable_contacts=True, include_sites=False)
+        mujoco = SolverMuJoCo.import_mujoco()[0]
+        target_id = mujoco.mj_name2id(
+            solver.mj_model, mujoco.mjtObj.mjOBJ_SITE, f"{model.shape_label[target]}_{target}"
+        )
+        self.assertGreaterEqual(target_id, 0)
+        self.assertEqual(solver.mj_model.actuator_trnid[0, 0], target_id)
 
     @requires(*MUJOCO_MODULES)
     def test_site_actuator_with_include_sites_false(self):
