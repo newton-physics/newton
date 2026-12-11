@@ -4613,12 +4613,14 @@ def _chain_solver(model):
 
 
 def _chain_rollout(solver, state_0, state_1, steps, dt):
-    """World 0's joint state [8 coordinates, 7 velocities] after each of ``steps`` eager steps."""
+    """Each world's joint state [8 coordinates, 7 velocities] after each of ``steps`` eager steps, shaped
+    [steps, worlds, 15]."""
     out = []
     for _ in range(steps):
         solver.step(state_0, state_1, None, None, dt)
         state_0, state_1 = state_1, state_0
-        out.append(np.concatenate([state_0.joint_q.numpy()[:8], state_0.joint_qd.numpy()[:7]]))
+        q, qd = state_0.joint_q.numpy().reshape(-1, 8), state_0.joint_qd.numpy().reshape(-1, 7)
+        out.append(np.concatenate([q, qd], axis=1))
     return np.asarray(out)
 
 
@@ -4635,25 +4637,39 @@ def test_velocity_terms_theta_reset_drops_the_delayed_correction(test, device):
     World 0 of two spinning floating chains is moved to a new pose with its velocity kept and reset, with a full and
     with a one-world mask. The velocity guard cannot see the change, so a correction measured at the old pose would
     reach the next step; after the reset world 0 matches a fresh solver started from the same state, bit for bit.
+    With the one-world mask, world 1 keeps its correction and steps like the same solver without a reset.
     """
     dt = 0.002
+
+    def teleported():
+        model, state_0, state_1 = _two_floating_chains(device)
+        solver = _chain_solver(model)
+        for _ in range(15):
+            solver.step(state_0, state_1, None, None, dt)
+            solver.step(state_1, state_0, None, None, dt)
+        # Teleport world 0: turn the base and bend the hinge; joint_qd stays the published one.
+        q = state_0.joint_q.numpy()
+        q[3:7] = [*wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 1.0)]
+        q[7] += 0.8
+        state_0.joint_q.assign(q)
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        return model, solver, state_0, state_1
+
     for mask in (None, [True, False, False]):
         with test.subTest(world_mask=mask):
-            model, state_0, state_1 = _two_floating_chains(device)
-            solver = _chain_solver(model)
-            for _ in range(15):
-                solver.step(state_0, state_1, None, None, dt)
-                solver.step(state_1, state_0, None, None, dt)
-            # Teleport world 0: turn the base and bend the hinge; joint_qd stays the published one.
-            q = state_0.joint_q.numpy()
-            q[3:7] = [*wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 1.0)]
-            q[7] += 0.8
-            state_0.joint_q.assign(q)
-            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            model, solver, state_0, state_1 = teleported()
             solver.reset(state_0, None if mask is None else _mask(mask, device))
             fresh_0 = _copy_state(model, state_0)
             fresh = _chain_rollout(_chain_solver(model), fresh_0, model.state(), 20, dt)
-            np.testing.assert_array_equal(_chain_rollout(solver, state_0, state_1, 20, dt), fresh)
+            rollout = _chain_rollout(solver, state_0, state_1, 20, dt)
+            np.testing.assert_array_equal(rollout[:, 0], fresh[:, 0])
+            if mask is None:
+                np.testing.assert_array_equal(rollout[:, 1], fresh[:, 1])
+            else:
+                _, kept_solver, kept_0, kept_1 = teleported()
+                kept = _chain_rollout(kept_solver, kept_0, kept_1, 20, dt)
+                np.testing.assert_array_equal(rollout[:, 1], kept[:, 1])
+                test.assertGreater(float(np.abs(rollout[:, 1] - fresh[:, 1]).max()), 0.0)
 
 
 def test_velocity_terms_theta_drops_the_correction_after_a_velocity_write(test, device):
@@ -4688,13 +4704,13 @@ def test_velocity_terms_theta_drops_the_correction_after_a_velocity_write(test, 
     for _ in range(25):
         wp.capture_launch(capture.graph)
         captured.append(np.concatenate([state_0.joint_q.numpy()[:8], state_0.joint_qd.numpy()[:7]]))
-    np.testing.assert_array_equal(np.asarray(captured), fresh[1::2])
+    np.testing.assert_array_equal(np.asarray(captured), fresh[1::2, 0])
 
 
 _RH_L, _RH_R = 0.2, 0.02  # rhombus bar half length and capsule radius [m]
 
 
-def _dropped_rhombus(device, theta, dt, steps, record=1):
+def _dropped_rhombus(device, theta, dt, steps, record=1, velocity_iterations=0):
     """Drop a free-floating planar rhombus (four capsule bars, hinges about y, one BALL closure) corner first,
     spinning and opening. Returns the rhombus angle [rad], the loop gap [m] and the deepest bar-end penetration [m]
     after every ``record``-th step; ``theta=None`` constructs the solver without ``velocity_terms_theta``."""
@@ -4730,6 +4746,7 @@ def _dropped_rhombus(device, theta, dt, steps, record=1):
         baumgarte=0.2,
         update_mass_matrix_interval=1,
         articulation_constraint_max=64,
+        velocity_iterations=velocity_iterations,
         **options,
     )
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=64)
@@ -4757,13 +4774,14 @@ def _dropped_rhombus(device, theta, dt, steps, record=1):
 
 
 def test_velocity_terms_theta_keeps_loop_and_contact_targets(test, device):
-    """Keep the loop closure and the contacts on target with the velocity-terms weight through impacts.
+    """Keep the loop closure and the contacts as close to target with the velocity-terms weight through impacts.
 
     A rhombus with a loop closure falls corner first onto the ground at a 2.5 ms step. Applied after the constraint
     solve, the correction ``theta dt H^-1 D (v - v0)`` moved the closure off its velocity target at every impact: the
     loop gap reached 0.45 mm at theta 0.5, against 0.07 mm at theta 0. Added to the next step's predictor instead, it
-    is projected by that step's constraint solve, so the gap and the penetration stay at theta 0's, and the rhombus
-    angle stays as close to a small-step reference (theta 0 at dt / 16).
+    is projected by that step's constraint solve, so the gap and the penetration stay near theta 0's, also with
+    velocity-only iterations, and the rhombus angle stays as close to a small-step reference (theta 0 at dt / 16).
+    By default the step is bit for bit that of ``velocity_terms_theta=0``.
     """
     dt, steps, div = 0.0025, 240, 16
     ref, _, _ = _dropped_rhombus(device, 0.0, dt / div, steps * div, record=div)
@@ -4774,21 +4792,16 @@ def test_velocity_terms_theta_keeps_loop_and_contact_targets(test, device):
     test.assertLess(gap_h.max(), 1.5 * gap_0.max() + 1.0e-5)
     test.assertLess(pen_h.max(), max(1.5 * pen_0.max(), 0.0) + 1.0e-4)
     test.assertLess(np.abs(angle_h - ref).max(), 1.1 * np.abs(angle_0 - ref).max())
-
-
-def test_velocity_terms_theta_default_keeps_the_explicit_step(test, device):
-    """Leave the step untouched by default: no delayed correction, bitwise the same as ``velocity_terms_theta=0``.
-
-    The dropped rhombus exercises the loop closure, the contacts and the free root; a nonzero weight moves it, so the
-    bitwise match is not vacuous.
-    """
-    dt, steps = 0.0025, 120
-    default = _dropped_rhombus(device, None, dt, steps)
-    zero = _dropped_rhombus(device, 0.0, dt, steps)
-    half = _dropped_rhombus(device, 0.5, dt, steps)
-    for a, b in zip(default, zero, strict=True):
-        np.testing.assert_array_equal(a, b)
-    test.assertGreater(float(np.abs(half[0] - zero[0]).max()), 1.0e-6)
+    with test.subTest("default"):
+        for a, b in zip(_dropped_rhombus(device, None, dt, steps), (angle_0, gap_0, pen_0), strict=True):
+            np.testing.assert_array_equal(a, b)
+        test.assertGreater(float(np.abs(angle_h - angle_0).max()), 1.0e-6)
+    with test.subTest(velocity_iterations=4):
+        angle_0, gap_0, pen_0 = _dropped_rhombus(device, 0.0, dt, steps, velocity_iterations=4)
+        angle_h, gap_h, pen_h = _dropped_rhombus(device, 0.5, dt, steps, velocity_iterations=4)
+        test.assertTrue(np.isfinite(angle_h).all())
+        test.assertLess(gap_h.max(), 1.5 * gap_0.max() + 1.0e-5)
+        test.assertLess(pen_h.max(), max(1.5 * pen_0.max(), 0.0) + 1.0e-4)
 
 
 def _branched_tree_rollout(device, kernel, theta, steps=200, dt=0.002, worlds=3):
@@ -4881,12 +4894,6 @@ add_function_test(
     TestSteelVelocityTermsTheta,
     "test_velocity_terms_theta_level_kernel_matches_serial",
     test_velocity_terms_theta_level_kernel_matches_serial,
-    devices=get_cuda_test_devices(),
-)
-add_function_test(
-    TestSteelVelocityTermsTheta,
-    "test_velocity_terms_theta_default_keeps_the_explicit_step",
-    test_velocity_terms_theta_default_keeps_the_explicit_step,
     devices=get_cuda_test_devices(),
 )
 add_function_test(
