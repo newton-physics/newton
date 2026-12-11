@@ -470,6 +470,23 @@ the step, or the last stage with RK4. The solver writes observables only during 
 and :meth:`~newton.solvers.SolverMuJoCo.reset` leaves them unchanged, so zero
 them for reset worlds if a consumer reads them before the next step.
 
+MuJoCo Warp also exports ``QACC_SMOOTH``, MuJoCo's pre-constraint joint
+acceleration ``qacc_smooth`` [m/s² or rad/s²]: the acceleration from all
+forces except constraints such as contacts, joint limits, and equalities. It is
+expressed as the time derivative of :attr:`~newton.State.joint_qd` and
+evaluated at the input state of the step. For hinge and slide DOFs this is
+MuJoCo's value in Newton DOF order; DOFs without a MuJoCo DOF, such as those of
+loop joints, report zero. Free and ball joints follow Newton's velocity
+convention rather than MuJoCo's: the linear acceleration is that of the child's
+center of mass, and angular accelerations are expressed in the joint's parent
+frame.
+
+``QACC_SMOOTH`` is supported only when the solver is constructed with
+``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
+``qacc_smooth``. RK4 evaluates it at an intermediate stage, so it is not
+supported with RK4 either, and stepping with the deprecated
+``update_data_interval`` raises :class:`ValueError` when it is requested.
+
 The constants are strings, so literal names work too:
 
 .. code-block:: python
