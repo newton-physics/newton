@@ -3714,6 +3714,10 @@ def _accumulate_angular_jacobian_row(
         curr = joint_ancestor[curr]
 
 
+CONNECT_PHI_MAX = wp.constant(0.5)
+"""Bound on a closure row's normalized ``phi``, a numerical safeguard for gaps along nearly degenerate rows."""
+
+
 @wp.func
 def _finish_connect_row(
     group_idx: int,
@@ -3731,7 +3735,7 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    A degenerate row is left inert and returns zero.
+    A row with ``|J|^2 <= 1e-8`` or a NaN norm is left inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -3756,6 +3760,27 @@ def _finish_connect_row(
     world_phi[world, slot] = row_phi
     world_target_velocity[world, slot] = row_target
     return inv_norm
+
+
+@wp.func
+def _saturate_closure_phi(world: int, base_slot: int, rows: int, peak: float, world_phi: wp.array2d[float]):
+    """Scale a closure's finite normalized errors together when the largest, ``peak``, exceeds ``CONNECT_PHI_MAX``."""
+    if peak > CONNECT_PHI_MAX:
+        scale = CONNECT_PHI_MAX / peak
+        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
+        for i in range(rows):
+            phi = world_phi[world, base_slot + i]
+            if wp.isfinite(phi):
+                world_phi[world, base_slot + i] = phi * scale
+
+
+@wp.func
+def _finite_peak(peak: float, phi: float, inv_norm: float) -> float:
+    """Return the larger of ``peak`` and a finite ``|phi * inv_norm|``."""
+    a = wp.abs(phi * inv_norm)
+    if wp.isfinite(a) and a > peak:
+        return a
+    return peak
 
 
 @wp.func
@@ -3841,7 +3866,14 @@ def populate_connect_J_for_size(
     tree (``|J|`` around ``1e-4``), and an unnormalized row would relax a real velocity
     error against a near-zero diagonal. Degenerate rows are left inert (zero ``J``,
     ``phi`` and target). ``connect_row_inv_norm`` keeps each row's factor (zero when
-    inert) so a solved impulse maps back to a force.
+    inert) so a solved impulse maps back to a force. The normalized error is ``phi / |J|``;
+    near a singular configuration ``|J|`` is small, and an open gap along that row asks for a
+    joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates each
+    closure's finite normalized errors together: all of its rows (point, hinge and weld rows alike)
+    are scaled by one factor so the largest is at most that bound, which bounds the closure's
+    Baumgarte position correction and keeps its direction; ``J``, the target velocity and the force
+    mapping are unchanged. On a row that is not degenerate, a non-finite normalized error passes
+    through unscaled.
     """
     group_idx = wp.tid()
     art = group_to_art[group_idx]
@@ -3887,6 +3919,7 @@ def populate_connect_J_for_size(
             rel_a = (p_a - 0.5 * delta) - origin
             rel_b = rel_a
 
+        phi_peak = float(0.0)
         for axis in range(3):
             slot = base_slot + axis
             e = wp.vec3(0.0, 0.0, 0.0)
@@ -3914,7 +3947,7 @@ def populate_connect_J_for_size(
                     J_group[group_idx, slot, d - dof_start] -= wp.dot(e, lin + wp.cross(ang, rel_b))
                 curr = joint_ancestor[curr]
 
-            connect_row_inv_norm[k, axis] = _finish_connect_row(
+            inv_norm = _finish_connect_row(
                 group_idx,
                 slot,
                 n_dofs,
@@ -3928,9 +3961,12 @@ def populate_connect_J_for_size(
                 world_phi,
                 world_target_velocity,
             )
+            connect_row_inv_norm[k, axis] = inv_norm
+            phi_peak = _finite_peak(phi_peak, delta[axis], inv_norm)
 
         rows = connect_rows[k]
         if rows < 5:
+            _saturate_closure_phi(world, base_slot, rows, phi_peak, world_phi)
             continue
         dirs, phis = _connect_rotation_rows(
             rows, body_p, body_c, joint, joint_axis, joint_qd_start, joint_X_p, joint_X_c, body_q
@@ -3972,7 +4008,7 @@ def populate_connect_J_for_size(
                 slot,
                 J_group,
             )
-            connect_row_inv_norm[k, 3 + i] = _finish_connect_row(
+            inv_norm = _finish_connect_row(
                 group_idx,
                 slot,
                 n_dofs,
@@ -3986,6 +4022,9 @@ def populate_connect_J_for_size(
                 world_phi,
                 world_target_velocity,
             )
+            connect_row_inv_norm[k, 3 + i] = inv_norm
+            phi_peak = _finite_peak(phi_peak, phis[i], inv_norm)
+        _saturate_closure_phi(world, base_slot, rows, phi_peak, world_phi)
 
 
 # =============================================================================

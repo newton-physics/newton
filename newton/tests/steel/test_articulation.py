@@ -32,6 +32,7 @@ from newton.tests.steel._fixtures import (
     _build_four_bar,
     _build_two_revolute_chain,
     _loop_anchor_gap,
+    _tree,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
@@ -132,6 +133,108 @@ def test_loop_closure_is_enforced(test, device):
     test.assertTrue(np.isfinite(state.body_q.numpy()).all())
     gap = _loop_anchor_gap(model, state)
     test.assertLess(gap, 2.0e-3, f"loop anchor gap {gap * 1e3:.2f} mm: four-bar not closed")
+
+
+def test_open_closure_at_a_singular_pose_closes(test, device):
+    """Close a loop authored 1.9 m open along the axis of a straight chain, which the tree cannot move to first order."""
+    model = _tree(device, 7, loop=True)
+    for preelimination in (False, True):
+        with test.subTest(enable_bilateral_preelimination=preelimination):
+            solver = SolverSteel(model, enable_bilateral_preelimination=preelimination)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            peak = 0.0
+            for _ in range(120):
+                solver.step(state_0, state_1, control, None, DT)
+                state_0, state_1 = state_1, state_0
+                peak = max(peak, float(np.abs(state_0.body_qd.numpy()).max()))
+            test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertTrue(np.isfinite(state_0.body_qd.numpy()).all())
+            test.assertLess(peak, 100.0)
+            test.assertLess(_loop_anchor_gap(model, state_0), 1.0e-3)
+
+
+def test_far_open_hinge_closure_closes(test, device):
+    """Close a REVOLUTE loop authored 1.9 m open, whose point and hinge rows saturate by different amounts."""
+    model = _tree(device, 7, loop=True, loop_hinge=True, loop_anchor=(0.1656, 0.0, -0.0928))
+    for preelimination in (False, True):
+        with test.subTest(enable_bilateral_preelimination=preelimination):
+            solver = SolverSteel(model, enable_bilateral_preelimination=preelimination, baumgarte=0.2)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            control = model.control()
+            for _ in range(240):
+                solver.step(state_0, state_1, control, None, 1.0 / 60.0)
+                state_0, state_1 = state_1, state_0
+            test.assertTrue(np.isfinite(state_0.body_q.numpy()).all())
+            test.assertLess(_loop_anchor_gap(model, state_0, newton.JointType.REVOLUTE), 1.0e-3)
+
+
+def _two_link_pendulum_with_world_closure(device, closure, parent_xform, child_xform):
+    """Two revolute links hanging from the world, with a BALL or REVOLUTE closure from the world to the second."""
+    b = newton.ModelBuilder()
+    links = [b.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01)) for _ in range(2)]
+    joints = [
+        b.add_joint_revolute(
+            -1 if i == 0 else links[0],
+            link,
+            axis=(0.0, 1.0, 0.0) if i == 0 else (1.0, 0.0, 0.0),
+            parent_xform=wp.transform((0.0, 0.0, 1.5) if i == 0 else (0.0, 0.0, -0.1), wp.quat_identity()),
+            child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+        )
+        for i, link in enumerate(links)
+    ]
+    b.add_articulation(joints)
+    if closure == "ball":
+        b.add_joint_ball(-1, links[1], parent_xform=parent_xform, child_xform=child_xform)
+    else:
+        b.add_joint_revolute(-1, links[1], axis=(0.0, 0.0, 1.0), parent_xform=parent_xform, child_xform=child_xform)
+    return b.finalize(device=device)
+
+
+def test_nan_world_anchor_reaches_the_state(test, device):
+    """Carry a NaN in a world-parent closure anchor into the state, where finiteness checks see it.
+
+    A BALL closure's NaN anchor position reaches its point rows; a REVOLUTE closure's NaN child anchor rotation reaches
+    only its hinge rows.
+    """
+    nan = float("nan")
+    ident = wp.quat_identity()
+    anchors = {
+        "ball": (wp.transform((nan, 0.0, 1.2), ident), wp.transform((0.0, 0.0, -0.1), ident)),
+        "revolute": (wp.transform((0.0, 0.0, 1.2), ident), wp.transform((0.0, 0.0, -0.1), wp.quat(nan, 0.0, 0.0, 1.0))),
+    }
+    for closure, (parent_xform, child_xform) in anchors.items():
+        with test.subTest(closure=closure):
+            model = _two_link_pendulum_with_world_closure(device, closure, parent_xform, child_xform)
+            solver = SolverSteel(model)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            solver.step(state_0, state_1, model.control(), None, DT)
+            test.assertFalse(np.isfinite(state_1.body_qd.numpy()).all())
+
+
+def test_nan_closure_jacobian_leaves_the_row_inert(test, device):
+    """Leave a world-parent closure row inert when a NaN anchor makes its Jacobian non-finite, as a degenerate row.
+
+    A NaN child anchor position (BALL) reaches the point rows' lever arms, and a NaN parent anchor rotation (REVOLUTE)
+    the hinge rows' directions; both rows are dropped, so the state stays finite.
+    """
+    nan = float("nan")
+    ident = wp.quat_identity()
+    anchors = {
+        "ball": (wp.transform((0.0, 0.0, 1.2), ident), wp.transform((nan, 0.0, -0.1), ident)),
+        "revolute": (wp.transform((0.0, 0.0, 1.2), wp.quat(nan, 0.0, 0.0, 1.0)), wp.transform((0.0, 0.0, -0.1), ident)),
+    }
+    for closure, (parent_xform, child_xform) in anchors.items():
+        with test.subTest(closure=closure):
+            model = _two_link_pendulum_with_world_closure(device, closure, parent_xform, child_xform)
+            solver = SolverSteel(model)
+            state_0, state_1 = model.state(), model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            solver.step(state_0, state_1, model.control(), None, DT)
+            test.assertTrue(np.isfinite(state_1.body_qd.numpy()).all())
 
 
 def test_rocker_follows_crank(test, device):
@@ -1161,6 +1264,15 @@ for _name in (
     "test_open_closure_from_kinematic_root_pulls_at_child_anchor",
 ):
     add_function_test(TestSteelConnect, _name, globals()[_name], devices=cuda_devices)
+
+
+for _name in (
+    "test_open_closure_at_a_singular_pose_closes",
+    "test_far_open_hinge_closure_closes",
+    "test_nan_world_anchor_reaches_the_state",
+    "test_nan_closure_jacobian_leaves_the_row_inert",
+):
+    add_function_test(TestSteelConnect, _name, globals()[_name], devices=get_test_devices())
 
 
 for _name in (
