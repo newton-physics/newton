@@ -158,6 +158,8 @@ def mjc_add_equality_loop_joint(
     enabled: bool,
     custom_attrs: dict[str, Any],
     world_xform: wp.transform | None = None,
+    *,
+    collision_filter_parent: bool | None = None,
 ) -> tuple[int, int]:
     """Add a Newton loop joint and its authoritative MuJoCo equality row.
 
@@ -167,6 +169,7 @@ def mjc_add_equality_loop_joint(
     ``torquescale`` only selects BALL or FIXED, and ``solref``/``solimp`` are not used. SolverMuJoCo enforces the
     original equality row, so it keeps all of them. ``world_xform`` places a weld's world-side frame, as in
     :func:`mjc_loop_joint_xforms`; the equality row keeps the values as given.
+    ``collision_filter_parent`` is passed to the loop joint; ``None`` retains the builder's default.
     """
     weld = eq_type == EqType.WELD
     parent, child, parent_xform, child_xform = mjc_loop_joint_xforms(
@@ -197,6 +200,7 @@ def mjc_add_equality_loop_joint(
         parent_xform=parent_xform,
         child_xform=child_xform,
         label=label,
+        collision_filter_parent=collision_filter_parent,
         enabled=enabled,
     )
     # For WELD, torquescale (beyond choosing BALL or FIXED) and the solref/solimp softness remain on the
