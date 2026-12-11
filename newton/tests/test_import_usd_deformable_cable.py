@@ -29,7 +29,7 @@ from newton.tests.unittest_utils import get_test_devices, requires
 from newton.usd import SchemaResolverPhysx
 
 
-@requires("pxr.Usd")
+@requires("pxr.Usd", "newton_usd_schemas")
 class TestUSDDeformableCable(unittest.TestCase):
     """Curve-deformable (cable) parsing into capsule bodies joined by rod joints."""
 
@@ -174,6 +174,326 @@ class TestUSDDeformableCable(unittest.TestCase):
     def _filtered(builder, body_a, body_b):
         s1, s2 = builder.body_shapes[body_a][0], builder.body_shapes[body_b][0]
         return (min(s1, s2), max(s1, s2)) in set(builder.shape_collision_filter_pairs)
+
+    def test_welded_cable_joint_custom_attributes(self):
+        """Use the first curve's material and joint settings when welded curves differ."""
+        from pxr import Gf, Sdf, UsdShade
+
+        stage = self._author_attached_cable_pair(gap=0.0)
+        scene = stage.GetPrimAtPath("/PhysicsScene")
+        label = scene.CreateAttribute("newton:test:material_label", Sdf.ValueTypeNames.String)
+        label.Set("dry")
+        label.SetCustomDataByKey("assignment", "model")
+        label.SetCustomDataByKey("frequency", "joint")
+        for suffix, ratio in (("A", 2.0), ("B", 3.0)):
+            prim = stage.GetPrimAtPath(f"/World/Cable{suffix}")
+            material = _bind_deformable_material(stage, prim, f"/World/Material{suffix}").GetPrim()
+            material.AddAppliedSchema("NewtonCurvesDeformableMaterialAPI")
+            material.CreateAttribute("newton:curvesStretchRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
+                Gf.Vec4f(ratio, 0, 0, 0)
+            )
+            material.CreateAttribute("newton:curvesRelaxationTime", Sdf.ValueTypeNames.Float4).Set(
+                Gf.Vec4f(0.5, 0, 0, 0)
+            )
+            material.CreateAttribute("newton:curvesDahlMaxPersistentCurvature", Sdf.ValueTypeNames.Float).Set(0.125)
+            prim.CreateAttribute("newton:test:tuple_vec", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(1.0, 2.0, 3.0))
+            prim.CreateAttribute("newton:test:material_label", Sdf.ValueTypeNames.String).Set("rubber")
+        single = _add_cable_curve(stage, "/World/Bundle/SingleCable", [(0, 2, 1), (0.1, 2, 1), (0.2, 2, 1)]).GetPrim()
+        shared_material = UsdShade.Material.Get(stage, "/World/MaterialA")
+        UsdShade.MaterialBindingAPI.Apply(single.GetParent()).Bind(shared_material, materialPurpose="physics")
+        single.CreateAttribute("newton:test:material_label", Sdf.ValueTypeNames.String).Set("rope")
+        single.CreateAttribute("newton:vbd:visco_twist_reference", Sdf.ValueTypeNames.Float).Set(2.5)
+        single.CreateAttribute("newton:vbd:visco_history", Sdf.ValueTypeNames.Matrix4d).Set(Gf.Matrix4d(3.0))
+        shared_material.GetPrim().CreateAttribute("newton:curvesBendRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
+            Gf.Vec4f(4.0, 0, 0, 0), 1.0
+        )
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverVBD.register_custom_attributes(builder)
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="tuple_vec",
+                frequency=newton.Model.AttributeFrequency.JOINT,
+                dtype=wp.vec3,
+                default=wp.vec3(0.0),
+                namespace="test",
+                usd_attribute_name="newton:test:tuple_vec",
+                usd_value_transformer=lambda value, _ctx: (float(value[0]), float(value[1]), float(value[2])),
+            )
+        )
+        with self.assertLogs("newton", level="WARNING") as logs:
+            result = builder.add_usd(stage, return_deformable_results=True)
+        self.assertTrue(any("differing rod material or joint custom attributes" in message for message in logs.output))
+        for path, ratio in (("/World/CableA", 2.0), ("/World/CableB", 3.0), (str(single.GetPath()), 2.0)):
+            material = result["path_cable_attrs"][path]["material"]
+            self.assertEqual(material["curvesStretchRelaxationRatio"], (ratio, 0.0, 0.0, 0.0))
+            self.assertEqual(material["curvesDahlMaxPersistentCurvature"], 0.125)
+            self.assertNotIn("curvesBendRelaxationRatio", material)  # Time sample only.
+        model = builder.finalize(device="cpu")
+        single_joints = set(result["path_cable_map"][str(single.GetPath())][1])
+        rods = model.joint_type.numpy() == int(newton.JointType.ROD)
+        welded_rods = np.array([rod and i not in single_joints for i, rod in enumerate(rods)])
+        self.assertGreater(np.count_nonzero(welded_rods), 0)
+        self.assertTrue(single_joints)
+        np.testing.assert_array_equal(model.rod.material_index.numpy()[rods], 0)
+        np.testing.assert_array_equal(model.rod.material_index.numpy()[~rods], -1)
+        np.testing.assert_array_equal(model.rod.stretch_relaxation_ratio.numpy(), [[2.0, 0.0, 0.0, 0.0]])
+        np.testing.assert_array_equal(model.rod.relaxation_time.numpy(), [[0.5, 0.0, 0.0, 0.0]])
+        np.testing.assert_array_equal(model.test.tuple_vec.numpy()[welded_rods], [[1.0, 2.0, 3.0]] * welded_rods.sum())
+        expected_labels = ["rope" if i in single_joints else ("rubber" if rod else "dry") for i, rod in enumerate(rods)]
+        self.assertEqual(model.test.material_label, expected_labels)
+        np.testing.assert_array_equal(model.rod.dahl_max_persistent_curvature.numpy(), [0.125])
+        np.testing.assert_array_equal(model.rod.bend_relaxation_ratio.numpy(), 0.0)
+        state = model.state()
+        np.testing.assert_array_equal(state.vbd.visco_twist_reference.numpy(), 0.0)
+        np.testing.assert_array_equal(state.vbd.visco_history.numpy(), 0.0)
+
+        # A different joint label must also warn when both curves share the same material.
+        other = stage.GetPrimAtPath("/World/CableB")
+        UsdShade.MaterialBindingAPI(other).Bind(shared_material, materialPurpose="physics")
+        other.GetAttribute(label.GetName()).Set("braided")
+        builder = newton.ModelBuilder()
+        with self.assertLogs("newton._src.utils.import_usd_deformable_cable", level="WARNING") as logs:
+            builder.add_usd(stage)
+        self.assertTrue(any("differing rod material or joint custom attributes" in message for message in logs.output))
+        self.assertEqual(builder.finalize(device="cpu").test.material_label, expected_labels)
+
+    def test_cable_relaxation_material_reserves_only_authored_values(self):
+        """Reserve relaxation only for an authored material value and keep other registrations on the curve."""
+        from pxr import Gf, Sdf
+
+        stage = _deformable_stage()
+        curve = _add_cable_curve(stage, "/World/Cable", [(0, 0, 1), (0.1, 0, 1), (0.2, 0, 1)]).GetPrim()
+        material = _bind_deformable_material(stage, curve, "/World/Material").GetPrim()
+        material.AddAppliedSchema("NewtonCurvesDeformableMaterialAPI")
+        name = "newton:curvesRelaxationTime"
+        curve.CreateAttribute(name, Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(1.0))
+        material.CreateAttribute("newton:curvesBendRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(2), 1.0)
+        material.CreateAttribute("newton:curvesTwistRelaxationStiffness", Sdf.ValueTypeNames.Float4).Block()
+        for author_zero in (False, True):
+            with self.subTest(author_zero=author_zero):
+                if author_zero:
+                    material.CreateAttribute(name, Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0.0))
+                builder = newton.ModelBuilder()
+                builder.add_custom_attribute(
+                    newton.ModelBuilder.CustomAttribute(
+                        name="curve_tau",
+                        dtype=wp.float32,
+                        frequency=newton.Model.AttributeFrequency.JOINT,
+                        usd_attribute_name=name,
+                        usd_value_transformer=lambda value, _context: value[0],
+                    )
+                )
+                with self.assertLogs("newton", level="WARNING") as logs:
+                    result = builder.add_usd(stage, return_deformable_results=True)
+                self.assertEqual(len(logs.records), 1)
+                self.assertIn(f"/World/Cable: rod material property '{name}'", logs.output[0])
+                metadata = result["path_cable_attrs"]["/World/Cable"]["material"]
+                self.assertNotIn("curvesTwistRelaxationStiffness", metadata)
+                self.assertEqual(metadata.get("curvesRelaxationTime"), (0.0,) * 4 if author_zero else None)
+                model = builder.finalize(device="cpu")
+                rods = model.joint_type.numpy() == newton.JointType.ROD
+                np.testing.assert_array_equal(model.curve_tau.numpy()[rods], [1.0])
+                self.assertEqual("rod:material_index" in model.attribute_specs, author_zero)
+                if author_zero:
+                    np.testing.assert_array_equal(model.rod.relaxation_time.numpy(), [[0.0] * 4])
+
+        # Like damping, the coefficients need the Newton material API, and an invalid value counts as unauthored.
+        curve.RemoveProperty(name)
+        material.RemoveAppliedSchema("NewtonCurvesDeformableMaterialAPI")
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage)
+        self.assertNotIn("rod:material_index", builder.custom_attributes)
+        material.AddAppliedSchema("NewtonCurvesDeformableMaterialAPI")
+        material.GetAttribute(name).Set(Gf.Vec4f(0.5, 0.0, -1.0, 0.0))
+        curvature = "newton:curvesDahlMaxPersistentCurvature"
+        material.CreateAttribute(curvature, Sdf.ValueTypeNames.Float).Set(0.125)
+        builder = newton.ModelBuilder()
+        with self.assertLogs("newton", level="WARNING") as logs:
+            result = builder.add_usd(stage, return_deformable_results=True)
+        self.assertEqual(len(logs.records), 1)
+        self.assertRegex(logs.output[0], rf"/World/Material: invalid {name} .*four finite values >= 0.*unauthored")
+        metadata = result["path_cable_attrs"]["/World/Cable"]["material"]
+        self.assertNotIn("curvesRelaxationTime", metadata)
+        self.assertEqual(metadata["curvesDahlMaxPersistentCurvature"], 0.125)
+        material.RemoveProperty(curvature)
+        material.GetAttribute(name).Set(Gf.Vec4f(0.5, 0.0, 0.0, 0.0))
+        material.RemoveAppliedSchema("PhysicsCurvesDeformableMaterialAPI")
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage)
+        self.assertNotIn("rod:material_index", builder.custom_attributes)
+
+        # Author the wrong type before applying the schema, as in a layer written by an older client.
+        material.AddAppliedSchema("PhysicsCurvesDeformableMaterialAPI")
+        for wire, dtype, value, expected in (
+            (name, Sdf.ValueTypeNames.Float, 0.5, "float4"),
+            (name, Sdf.ValueTypeNames.StringArray, ["1", "2", "3", "4"], "float4"),
+            ("newton:curvesDahlTransitionCurvature", Sdf.ValueTypeNames.Bool, True, "float"),
+        ):
+            with self.subTest(wire=wire, dtype=dtype):
+                material.RemoveProperty(name)
+                material.RemoveAppliedSchema("NewtonCurvesDeformableMaterialAPI")
+                material.CreateAttribute(wire, dtype).Set(value)
+                material.AddAppliedSchema("NewtonCurvesDeformableMaterialAPI")
+                builder = newton.ModelBuilder()
+                with self.assertLogs("newton", level="WARNING") as logs:
+                    builder.add_usd(stage)
+                self.assertEqual(len(logs.records), 1)
+                self.assertRegex(
+                    logs.output[0], rf"/World/Material: invalid {wire} \(expected {expected}, got .*unauthored"
+                )
+                self.assertNotIn("rod:material_index", builder.custom_attributes)
+
+        # Two valid values that specify the same branch cannot both apply. The error names the material.
+        material.RemoveProperty("newton:curvesDahlTransitionCurvature")
+        for form in ("Ratio", "Stiffness"):
+            attr = material.CreateAttribute(f"newton:curvesTwistRelaxation{form}", Sdf.ValueTypeNames.Float4)
+            attr.Set(Gf.Vec4f(1.0, 0.0, 0.0, 0.0))
+        with self.assertRaisesRegex(
+            ValueError,
+            "/World/Material: Use either newton:curvesTwistRelaxationRatio or newton:curvesTwistRelaxationStiffness",
+        ):
+            newton.ModelBuilder().add_usd(stage)
+
+    def test_cable_material_indices_require_a_binding(self):
+        """Keep an unbound cable and an ordinary joint independent of existing builder material rows."""
+        from pxr import Sdf, UsdGeom, UsdPhysics
+
+        stage = _deformable_stage()
+        curve = _add_cable_curve(stage, "/World/Cable", [(0, 0, 0), (0, 0, 1), (0, 0, 2)]).GetPrim()
+        body = UsdGeom.Xform.Define(stage, "/World/Body").GetPrim()
+        UsdPhysics.RigidBodyAPI.Apply(body)
+        hinge = UsdPhysics.RevoluteJoint.Define(stage, "/World/Hinge")
+        hinge.CreateBody1Rel().SetTargets([body.GetPath()])
+        for prim in (curve, hinge.GetPrim()):
+            prim.CreateAttribute("newton:rod:material_index", Sdf.ValueTypeNames.Int).Set(0)
+        builder = newton.ModelBuilder()
+        builder.add_rod_material(relaxation_time=(1, 0, 0, 0))
+        builder.add_usd(stage)
+        model = builder.finalize(device="cpu")
+        self.assertIn("/World/Hinge", builder.joint_label)
+        self.assertIn(newton.JointType.ROD, builder.joint_type)
+        np.testing.assert_array_equal(model.rod.material_index.numpy(), -1)
+
+    def test_cable_material_namespace_conflict_preserves_topology(self):
+        """Reject a conflicting custom declaration before adding a material-bearing rod or welded graph."""
+        from pxr import Gf, Sdf, UsdShade
+
+        for welded in (False, True):
+            with self.subTest(welded=welded):
+                if welded:
+                    stage = self._author_attached_cable_pair(gap=0.0)
+                    curve = stage.GetPrimAtPath("/World/CableA")
+                else:
+                    stage = _deformable_stage()
+                    curve = _add_cable_curve(stage, "/World/Cable", [(0, 0, 0), (0, 0, 1), (0, 0, 2)]).GetPrim()
+                bound = _bind_deformable_material(stage, curve, "/World/Material")
+                if welded:
+                    UsdShade.MaterialBindingAPI.Apply(stage.GetPrimAtPath("/World/CableB")).Bind(
+                        bound, materialPurpose="physics"
+                    )
+                material = bound.GetPrim()
+                material.AddAppliedSchema("NewtonCurvesDeformableMaterialAPI")
+                material.CreateAttribute("newton:curvesDahlTransitionCurvature", Sdf.ValueTypeNames.Float).Set(0.25)
+                scene = stage.GetPrimAtPath("/PhysicsScene")
+                custom = scene.CreateAttribute("newton:rod:dual_length", Sdf.ValueTypeNames.Float)
+                custom.Set(1.0)
+                custom.SetCustomDataByKey("frequency", "joint")
+                custom.SetCustomDataByKey("assignment", "model")
+                for has_material in (False, True):
+                    builder = newton.ModelBuilder()
+                    if has_material:
+                        builder.add_rod_material()
+                    with self.assertRaisesRegex(ValueError, "conflicts|incompatible spec"):
+                        builder.add_usd(stage)
+                    self.assertEqual((builder.body_count, builder.shape_count, builder.joint_count), (0, 0, 0))
+
+                scene.RemoveProperty(custom.GetName())
+                builder = newton.ModelBuilder()
+                builder.add_custom_attribute(
+                    newton.ModelBuilder.CustomAttribute(
+                        name="vbd", dtype=wp.float32, frequency=newton.Model.AttributeFrequency.JOINT
+                    )
+                )
+                time = material.CreateAttribute("newton:curvesRelaxationTime", Sdf.ValueTypeNames.Float4)
+                time.Set(Gf.Vec4f(0))
+                with self.assertRaisesRegex(ValueError, "history requires the 'vbd' namespace"):
+                    builder.add_usd(stage)
+                self.assertEqual((builder.body_count, builder.shape_count, builder.joint_count), (0, 0, 0))
+                time.Clear()
+                builder.add_usd(stage)
+                model = builder.finalize(device="cpu")
+                self.assertNotIn("vbd:visco_history", model.attribute_specs)
+                np.testing.assert_array_equal(model.rod.dahl_transition_curvature.numpy(), [0.25])
+
+    def test_welded_cable_joint_custom_attribute_retry(self):
+        """Reject malformed curve data before adding the graph and import matching boolean values on retry."""
+        from pxr import Sdf
+
+        stage = self._author_attached_cable_pair(gap=0.0)
+        name = "newton:tag"
+        stage.GetPrimAtPath("/World/CableA").CreateAttribute(name, Sdf.ValueTypeNames.Bool).Set(True)
+        prim = stage.GetPrimAtPath("/World/CableB")
+        prim.CreateAttribute(name, Sdf.ValueTypeNames.Token).Set("invalid")
+        builder = newton.ModelBuilder()
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="tag", frequency=newton.Model.AttributeFrequency.JOINT, dtype=wp.bool
+            )
+        )
+        with self.assertRaises(TypeError):
+            builder.add_usd(stage)
+        self.assertEqual((builder.body_count, builder.shape_count, builder.joint_count), (0, 0, 0))
+
+        prim.RemoveProperty(name)
+        prim.CreateAttribute(name, Sdf.ValueTypeNames.Bool).Set(True)
+        with self.assertNoLogs("newton._src.utils.import_usd_deformable_cable", level="WARNING"):
+            builder.add_usd(stage)
+        tags = builder.custom_attributes["tag"].values
+        rods = {i for i, kind in enumerate(builder.joint_type) if kind == newton.JointType.ROD}
+        self.assertTrue(rods)
+        self.assertEqual({i: bool(tag) for i, tag in tags.items()}, dict.fromkeys(rods, True))
+
+    def test_cable_dahl_conflict_and_same_path_across_imports(self):
+        """Reject conflicting legacy curve opinions and resolve material identities independently on repeated imports."""
+        from pxr import Gf, Sdf
+
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverVBD.register_custom_attributes(builder)
+        builder.custom_attributes["vbd:dahl_tau"].default = 0.75
+        for i, value in enumerate((0.0, 0.5)):
+            stage = _deformable_stage()
+            curve = _add_cable_curve(stage, "/World/Cable", [(0, 0, 0), (0, 0, 1), (0, 0, 2)]).GetPrim()
+            material = _bind_deformable_material(stage, curve, "/World/Material").GetPrim()
+            material.AddAppliedSchema("NewtonCurvesDeformableMaterialAPI")
+            curvature = material.CreateAttribute("newton:curvesDahlTransitionCurvature", Sdf.ValueTypeNames.Float)
+            local = curve.CreateAttribute("newton:vbd:dahl_tau", Sdf.ValueTypeNames.Float)
+            if not value:
+                material.CreateAttribute("newton:curvesRelaxationTime", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(1))
+                local.Set(-1.0)
+                with self.assertRaisesRegex(ValueError, "dahl_tau.*finite and nonnegative"):
+                    builder.add_usd(stage)
+                self.assertEqual((builder.body_count, builder.shape_count, builder.joint_count), (0, 0, 0))
+            curvature.Set(value)
+            if value:
+                count = builder.joint_count
+                with self.assertRaisesRegex(ValueError, "conflicts with the Dahl coefficients of its bound material"):
+                    builder.add_usd(stage)
+                self.assertEqual(builder.joint_count, count)
+                # Even equal numbers have different units on the curve and on the material.
+                local.Set(value)
+                with self.assertRaisesRegex(ValueError, "conflicts with the Dahl coefficients of its bound material"):
+                    builder.add_usd(stage)
+                self.assertEqual(builder.joint_count, count)
+            # A material without Dahl coefficients leaves the curve's per-joint inputs in effect.
+            local.Set(0.0 if value else 0.25)
+            joints = builder.add_usd(stage, return_deformable_results=True)["path_cable_map"]["/World/Cable"][1]
+            self.assertEqual(len(joints), 1)
+            self.assertEqual(builder.custom_attributes["rod:material_index"].values[joints[0]], i)
+        model = builder.finalize(device="cpu")
+        np.testing.assert_array_equal(model.rod.dahl_transition_curvature.numpy(), [0.0, 0.5])
+        np.testing.assert_array_equal(
+            model.vbd.dahl_tau.numpy()[model.joint_type.numpy() == newton.JointType.ROD], [0.25, 0.0]
+        )
 
     def test_cable_self_collision_flag(self):
         """Verify that an authored newton:selfCollisionEnabled overrides enable_self_collisions per curve."""
@@ -706,25 +1026,6 @@ class TestUSDDeformableCable(unittest.TestCase):
             self.assertEqual(builder.joint_target_ke[dof0 + 2], 0.0)
             self.assertEqual(builder.joint_target_mode[dof0 + 2], int(newton.JointTargetMode.NONE))
             self.assertEqual(result["path_cable_attrs"]["/World/Cable"]["material"]["curvesStretchStiffness"], 0.0)
-
-    def test_rod_material_gain_setter_rejects_incompatible_joint(self):
-        """Verify that local rod material-gain assignment rejects incompatible joints."""
-        builder = newton.ModelBuilder()
-        rod = builder.add_joint_rod(-1, builder.add_link())
-        fixed = builder.add_joint_fixed(-1, builder.add_link())
-        stiffnesses = {
-            "stretch_stiffness": 1.0,
-            "shear_stiffness": 1.0,
-            "bend_stiffness": 1.0,
-            "twist_stiffness": 1.0,
-        }
-
-        with self.assertRaisesRegex(ValueError, "expected the six-DOF ROD layout"):
-            builder._set_joint_rod_material_gains(fixed, **stiffnesses)
-
-        builder.joint_dof_dim[rod] = (2, 2)
-        with self.assertRaisesRegex(ValueError, "expected the six-DOF ROD layout"):
-            builder._set_joint_rod_material_gains(rod, **stiffnesses)
 
     def test_curve_damping_import_is_per_mode_and_honors_sentinel(self):
         """Verify independent damping import, sentinel/default preservation, local discretization, and target modes."""
@@ -1336,17 +1637,30 @@ class TestUSDDeformableCable(unittest.TestCase):
         mat.GetPrim().CreateAttribute("physics:curvesStretchStiffness", Sdf.ValueTypeNames.Float).Set(200.0)
         mat.GetPrim().CreateAttribute("physics:curvesThickness", Sdf.ValueTypeNames.Float).Set(0.02)
         mat.GetPrim().CreateAttribute("newton:curvesStretchDamping", Sdf.ValueTypeNames.Float).Set(20.0)
+        transition = mat.GetPrim().CreateAttribute("newton:curvesDahlTransitionCurvature", Sdf.ValueTypeNames.Float)
+        transition.Set(0.25)
         UsdShade.MaterialBindingAPI.Apply(curves.GetPrim()).Bind(mat, materialPurpose="physics")
+        second = _add_cable_curve(stage, "/World/Second", pts, thickness=None)
+        UsdShade.MaterialBindingAPI.Apply(second.GetPrim()).Bind(mat, materialPurpose="physics")
 
         builder = newton.ModelBuilder()
         # The family-less material is ignored, so the cable uses the schema's default thickness.
-        result = builder.add_usd(stage, return_deformable_results=True)
+        with self.assertLogs("newton._src.utils.import_usd_deformable_cable", level="WARNING") as logs:
+            result = builder.add_usd(stage, return_deformable_results=True)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("/World/Mat: ignoring rod material coefficients", logs.output[0])
+        self.assertIn("Apply PhysicsCurvesDeformableMaterialAPI", logs.output[0])
         # Without the family API the material is ignored: no attrs, default rod stiffness.
         self.assertEqual(result["path_cable_attrs"]["/World/Cable"]["material"], {})
+        self.assertNotIn("rod:material_index", builder.custom_attributes)
         joint = result["path_cable_map"]["/World/Cable"][1][0]
         dof0 = builder.joint_qd_start[joint]
         self.assertEqual(builder.joint_target_ke[dof0 + 2], 1.0e5)  # add_rod default stretch stiffness
         self.assertEqual(builder.joint_target_kd[dof0 + 2], 0.0)
+
+        transition.Block()
+        with self.assertNoLogs("newton._src.utils.import_usd_deformable_cable", level="WARNING"):
+            newton.ModelBuilder().add_usd(stage)
 
     def test_geometry_authored_material_attrs_warn_on_standalone_import(self):
         """Verify that standalone import warns about and ignores geometry-authored material attributes."""
@@ -2370,13 +2684,20 @@ class TestUSDDeformableCable(unittest.TestCase):
 
     def test_two_point_curves(self):
         """Verify open two-point curves are skipped and periodic curves warn on parallel joints."""
+        from pxr import Gf, Sdf
+
         with self.subTest(wrap="open"):
             stage = _deformable_stage()
-            _add_cable_curve(stage, "/World/Two", [(0.0, 0.0, 1.0), (0.2, 0.0, 1.0)])
+            curve = _add_cable_curve(stage, "/World/Two", [(0.0, 0.0, 1.0), (0.2, 0.0, 1.0)])
+            material = _bind_deformable_material(stage, curve.GetPrim(), "/World/Material").GetPrim()
+            material.AddAppliedSchema("NewtonCurvesDeformableMaterialAPI")
+            for name in ("newton:curvesTwistRelaxationRatio", "newton:curvesTwistRelaxationStiffness"):
+                material.CreateAttribute(name, Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(1))
+            _add_cable_curve(stage, "/World/Viable", [(0, 0, 0), (0, 0, 1), (0, 0, 2)])
             builder = newton.ModelBuilder()
             with self.assertWarnsRegex(UserWarning, "need >= 3"):
                 builder.add_usd(stage)
-            self.assertEqual(builder.body_count, 0)
+            self.assertEqual(group_labels(builder, "cable"), ["/World/Viable"])
 
         with self.subTest(wrap="periodic"):
             stage = _deformable_stage()

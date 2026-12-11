@@ -18,6 +18,61 @@ from ..math import quat_between_vectors_robust
 # where k ~= 0.9. Newton uses k = 0.9.
 _CIRCULAR_SECTION_TRANSVERSE_SHEAR_CORRECTION = 0.9
 
+# These solver-independent coefficients are authored on a curve's bound physics material.
+ROD_MATERIAL_ATTRIBUTES = {
+    "relaxation_time": "newton:curvesRelaxationTime",
+    "bend_relaxation_ratio": "newton:curvesBendRelaxationRatio",
+    "twist_relaxation_ratio": "newton:curvesTwistRelaxationRatio",
+    "stretch_relaxation_ratio": "newton:curvesStretchRelaxationRatio",
+    # USD calls a section rigidity a stiffness, as in physics:curvesBendStiffness.
+    "bend_relaxation_rigidity": "newton:curvesBendRelaxationStiffness",
+    "twist_relaxation_rigidity": "newton:curvesTwistRelaxationStiffness",
+    "stretch_relaxation_rigidity": "newton:curvesStretchRelaxationStiffness",
+    "dahl_max_persistent_curvature": "newton:curvesDahlMaxPersistentCurvature",
+    "dahl_transition_curvature": "newton:curvesDahlTransitionCurvature",
+}
+
+
+def _ignore_imported_rod_field(_value, _context) -> None:
+    """Material bindings and initial rod history are supplied by Newton."""
+    return None
+
+
+def _normalize_rod_material(values: dict) -> dict:
+    """Validate a material before its table row or any rod joint is created."""
+    normalized = {
+        name: _normalize_rod_material_value(name, value) for name, value in values.items() if value is not None
+    }
+    _validate_rod_relaxation_branches(normalized)
+    return normalized
+
+
+def _normalize_rod_material_value(name: str, value) -> float | wp.vec4:
+    """Convert one authored coefficient to the scalar or four-branch material storage type."""
+    if name not in ROD_MATERIAL_ATTRIBUTES:
+        raise ValueError(f"Unknown rod material coefficient {name!r}")
+    scalar = name.startswith("dahl_")
+    try:
+        array = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must contain finite, nonnegative float32 values") from exc
+    if array.shape != (() if scalar else (4,)):
+        raise ValueError(f"{name} must be a scalar" if scalar else f"{name} must contain four branch values")
+    if not np.all(np.isfinite(array) & (array >= 0.0) & (array <= np.finfo(np.float32).max)):
+        raise ValueError(f"{name} must contain finite, nonnegative float32 values")
+    return float(np.float32(array)) if scalar else wp.vec4(*array)
+
+
+def _validate_rod_relaxation_branches(values: dict, property_names: dict[str, str] | None = None) -> None:
+    """Reject two stiffness inputs for the same branch, naming them as the caller authored them."""
+    for mode in ("bend", "twist", "stretch"):
+        ratio_name, rigidity_name = f"{mode}_relaxation_ratio", f"{mode}_relaxation_rigidity"
+        ratio, rigidity = values.get(ratio_name), values.get(rigidity_name)
+        if ratio is not None and rigidity is not None and np.any((np.asarray(ratio) > 0) & (np.asarray(rigidity) > 0)):
+            if property_names is not None:
+                ratio_name, rigidity_name = property_names[ratio_name], property_names[rigidity_name]
+            raise ValueError(f"Use either {ratio_name} or {rigidity_name} for each branch.")
+
 
 def _validate_nonnegative_float(name: str, value: float) -> float:
     """Validate and normalize a finite, nonnegative float."""

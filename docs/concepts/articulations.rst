@@ -107,11 +107,11 @@ through the same rigidity path. Automatic conversion supports ordered chains
 and non-branching explicit graphs. Cyclic explicit graphs require
 ``wrap_in_articulation=False`` so every adjacency joint is retained. If needed,
 form an articulation from a spanning-tree subset of the returned joints,
-leaving closure joints outside it. Automatic material or section-rigidity
-conversion is not defined for branched graphs. At a branch,
+leaving closure joints outside it. For branched graphs, specify the equilibrium
+joint stiffnesses directly. At a branch,
 segment incidence alone does not determine unique parent-child joint pairings,
 and different star or spanning-tree choices can produce different discrete
-energies. Supply explicit per-joint builder stiffnesses instead.
+energies.
 
 :attr:`newton.JointType.ROD` uses the same kinematic state layout as a
 :attr:`~newton.JointType.FREE` joint: seven ``joint_q`` coordinates for relative
@@ -120,6 +120,14 @@ position and orientation, and six ``joint_qd`` entries for relative twist.
 state. :class:`newton.solvers.SolverVBD` and :class:`newton.solvers.SolverKamino`
 evaluate the rod's constitutive response; see :ref:`kamino-rod-joints` for the
 rod joint properties that Kamino supports.
+
+Only :class:`~newton.solvers.SolverVBD` supports rod stress relaxation and Dahl
+hysteresis. Use :meth:`~newton.ModelBuilder.add_rod_material` (experimental) to
+define a material for these responses. See :ref:`vbd-cable-relaxation`.
+
+Dahl curvature and absolute relaxation rigidity use the joint's *dual rest length*.
+For each generated joint, including at a fork, this is half the sum of its two
+segments' rest lengths. Relaxation ratios scale the joint's equilibrium stiffness directly.
 
 In :class:`newton.Rod`, ``points`` and ``quaternions`` define the initial
 centerline and segment orientations. Optional ``rest_points`` and

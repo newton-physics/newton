@@ -163,7 +163,7 @@ def _zero_reset_view_rows_kernel(
 
 # Overloads instantiated lazily on launch change the module hash, making the
 # compiled module depend on launch order; declare the common dtypes up front.
-for _dtype in (wp.float32, wp.vec3, wp.mat33, wp.transform, wp.spatial_vector):
+for _dtype in (wp.float32, wp.vec3, wp.mat33, wp.mat44d, wp.transform, wp.spatial_vector):
     wp.overload(_copy_reset_view_rows_kernel, {"src": wp.array[_dtype], "dst": wp.array[_dtype]})
     wp.overload(_scatter_reset_owned_rows_kernel, {"src": wp.array[_dtype], "dst": wp.array[_dtype]})
     wp.overload(_zero_reset_view_rows_kernel, {"values": wp.array[_dtype], "zero_value": _dtype})
@@ -2695,6 +2695,28 @@ class SolverCoupled(SolverBase, CouplingInterface):
     def _iteration_restarts_possible(self) -> bool:
         """Return whether :meth:`step` may re-solve an entry within one step."""
         return False
+
+    @staticmethod
+    def _has_vbd_rod_history(solver: SolverBase) -> bool:
+        if isinstance(solver, SolverCoupled):
+            return any(SolverCoupled._has_vbd_rod_history(entry.solver) for entry in solver._entries.values())
+
+        from ..vbd.solver_vbd import SolverVBD  # noqa: PLC0415
+
+        return (
+            isinstance(solver, SolverVBD)
+            and solver._integrates_rigid_bodies  # pyright: ignore[reportPrivateUsage]
+            and (solver._enable_rod_visco or solver.enable_dahl_friction)  # pyright: ignore[reportPrivateUsage]
+        )
+
+    @override
+    def coupling_notify_iteration_restarts(self, enabled: bool) -> None:
+        """Reject outer iteration restarts when a nested VBD entry owns rod history."""
+        if enabled and self._has_vbd_rod_history(self):
+            raise ValueError(
+                "A nested SolverCoupled cannot restart rod relaxation or Dahl history. "
+                "Use a direct VBD entry or a single outer coupling iteration."
+            )
 
     def _after_entry_states_created(self) -> None:
         """Hook called after per-entry states and scratch buffers are allocated."""

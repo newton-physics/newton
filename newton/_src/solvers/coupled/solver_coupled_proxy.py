@@ -777,6 +777,14 @@ class SolverCoupledProxy(SolverCoupled):
         return int(self._coupling.iterations) > 1
 
     def _after_entries_constructed(self) -> None:
+        # With at most two entries, separate directed groups advance both over the same interval twice.
+        if len(self._proxy_groups) > 1:
+            for entry in self._entries.values():
+                if self._has_vbd_rod_history(entry.solver):
+                    raise ValueError(
+                        f"Rod relaxation or Dahl history in entry {entry.name!r} would advance twice per interval "
+                        "with bidirectional proxy groups; use a proxy in one direction."
+                    )
         self._refresh_proxy_view_maps()
         self._validate_in_place_proxy_entries()
         self._apply_proxy_effective_masses()

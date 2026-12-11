@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import weakref
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +36,20 @@ def _types_compatible(current, value) -> bool:
     return isinstance(value, type(current))
 
 
+def _arrays_overlap(a: wp.array[Any], b: wp.array[Any] | None) -> bool:
+    """Check whether two one-dimensional model buffers can write to the same bytes."""
+    if b is None or a.device != b.device or not a.size or not b.size:
+        return False
+
+    def bounds(array):
+        offset = (array.shape[0] - 1) * array.strides[0]
+        return array.ptr + min(offset, 0), array.ptr + max(offset, 0) + wp.types.type_size_in_bytes(array.dtype)
+
+    start_a, end_a = bounds(a)
+    start_b, end_b = bounds(b)
+    return start_a < end_b and start_b < end_a
+
+
 def _type_summary(value) -> str:
     if isinstance(value, wp.array):
         return f"wp.array[dtype={value.dtype}, ndim={value.ndim}, device={value.device}]"
@@ -44,11 +59,12 @@ def _type_summary(value) -> str:
 
 
 class _AttributeNamespaceView(Model.AttributeNamespace):
-    """Copy-on-write namespace overlay used by compact model views."""
+    """Copy-on-write namespace overlay used by model views."""
 
     def __init__(self, parent: Model.AttributeNamespace, view: ModelView) -> None:
         super().__init__(object.__getattribute__(parent, "_name"))
         object.__setattr__(self, "_parent_namespace", parent)
+        object.__setattr__(self, "_view_ref", weakref.ref(view))
         for name, (getter, message) in parent._deprecated_aliases.items():
             spec = view.parent._attribute_spec(f"{self._name}:{name}")
             view_getter = (
@@ -377,7 +393,15 @@ class ModelView:
         """Delegate custom attribute creation with this view as the model."""
         from ...sim import Model  # noqa: PLC0415
 
-        Model._add_custom_attributes(self, destination, assignment, requires_grad, clone_arrays)
+        # State and Control templates may still have rows from a more distant ancestor view.
+        Model._add_custom_attributes(
+            self,
+            destination,
+            assignment,
+            requires_grad,
+            clone_arrays,
+            frequency_limits={Model.AttributeFrequency.JOINT: self.joint_count},
+        )
 
     # ------------------------------------------------------------------
     # Helpers for common overrides
@@ -392,11 +416,21 @@ class ModelView:
         overrides. Direct writes through a returned Warp array are not
         intercepted.
         """
-        parent = object.__getattribute__(self, "_parent")
-        overrides = object.__getattribute__(self, "_overrides")
+        source = parent = self.parent
+        overrides = self._overrides
+        if ":" in name:
+            namespace_name, name = name.split(":", 1)
+            parent = getattr(parent, namespace_name)
+            namespace = overrides.get(namespace_name) or self._cache.pop(namespace_name, None) or parent
+            if not isinstance(namespace, _AttributeNamespaceView) or namespace._view_ref() is not self:
+                namespace = _AttributeNamespaceView(namespace, self)
+            overrides[namespace_name] = namespace
+            source = namespace
+            overrides = vars(namespace)
+
         array = overrides.get(name)
-        if array is None:
-            array = wp.clone(getattr(parent, name))
+        if array is None or _arrays_overlap(array, getattr(parent, name)):
+            array = wp.clone(getattr(source, name) if array is None else array)
             overrides[name] = array
         return array
 
@@ -712,8 +746,9 @@ class ModelView:
     def disable_joints(self, joint_indices: wp.array[int]) -> None:
         """Disable the given joints in this view.
 
-        Creates view-local copies of ``joint_enabled`` and ``joint_type`` on
-        first write. The parent model is never mutated.
+        Creates view-local copies of ``joint_enabled``, ``joint_type``, and
+        ``rod.material_index`` (when rod materials are present) on first write.
+        The parent model is never mutated.
 
         Args:
             joint_indices: 1-D int array of joint indices to disable.
@@ -736,6 +771,13 @@ class ModelView:
             inputs=[joint_indices, joint_type, int(JointType.ROD), int(JointType.FREE)],
             device=parent.device,
         )
+        if parent._has_rod_materials:  # pyright: ignore[reportPrivateUsage]
+            wp.launch(
+                _fill_indexed_int_kernel,
+                dim=joint_indices.shape[0],
+                inputs=[joint_indices, -1, self._cow_array("rod:material_index")],
+                device=parent.device,
+            )
         if parent._has_rod_joints:  # pyright: ignore[reportPrivateUsage]
             self._has_rod_joints = bool(np.any(self.joint_type.numpy() == int(JointType.ROD)))
 
@@ -1007,6 +1049,16 @@ def _replace_joint_type_kernel(
     idx = indices[i]
     if joint_type[idx] == from_type:
         joint_type[idx] = to_type
+
+
+@wp.kernel(enable_backward=False)
+def _fill_indexed_int_kernel(
+    indices: wp.array[int],
+    value: int,
+    target: wp.array[int],
+):
+    i = wp.tid()
+    target[indices[i]] = value
 
 
 @wp.kernel(enable_backward=False)

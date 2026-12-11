@@ -83,8 +83,10 @@ class Example:
         "twist_dahl": 0.48,
     }
 
-    DAHL_EPS_MAX = 0.10
-    DAHL_TAU = 0.05
+    # Dahl coefficients of the rod material [rad/m]. With 0.10 m segments each joint
+    # resolves them to 0.10 rad and 0.05 rad.
+    DAHL_MAX_PERSISTENT_CURVATURE = 1.0
+    DAHL_TRANSITION_CURVATURE = 0.5
 
     PHASE_DURATION = 3.0
     NUM_PHASES = 4
@@ -108,7 +110,10 @@ class Example:
         self.cycle_duration = self.NUM_PHASES * self.PHASE_DURATION
 
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        newton.solvers.SolverVBD.register_custom_attributes(builder)
+        dahl_material = builder.add_rod_material(
+            dahl_max_persistent_curvature=self.DAHL_MAX_PERSISTENT_CURVATURE,
+            dahl_transition_curvature=self.DAHL_TRANSITION_CURVATURE,
+        )
 
         self.cases: list[dict] = []
         for name, mode, has_dahl in (
@@ -117,7 +122,7 @@ class Example:
             ("twist_elastic", "twist", False),
             ("twist_dahl", "twist", True),
         ):
-            bodies, joint_range = self._add_cantilever(builder, name, mode)
+            bodies, joint_range = self._add_cantilever(builder, name, mode, dahl_material if has_dahl else None)
             self.cases.append(
                 {
                     "name": name,
@@ -133,7 +138,6 @@ class Example:
 
         builder.color()
         self.model = builder.finalize()
-        self._configure_dahl_attributes()
         self.solver = newton.solvers.SolverVBD(self.model, iterations=self.sim_iterations)
 
         self.state_0 = self.model.state()
@@ -198,7 +202,7 @@ class Example:
         self.graph = None
         self.capture()
 
-    def _add_cantilever(self, builder, name: str, mode: str) -> tuple[list[int], tuple[int, int]]:
+    def _add_cantilever(self, builder, name: str, mode: str, material: int | None) -> tuple[list[int], tuple[int, int]]:
         start = wp.vec3(0.0, self.CASE_Y[name], 0.0)
         rod = newton.Rod.create_straight(
             start=start,
@@ -211,6 +215,7 @@ class Example:
         joint_count_before = builder.joint_count
         rod_bodies, _ = builder.add_rod(
             rod=rod,
+            material=material,
             stretch_stiffness=self.STRETCH_STIFFNESS,
             stretch_damping=0.0,
             bend_stiffness=self.BEND_STIFFNESS,
@@ -244,18 +249,6 @@ class Example:
             "twist_dahl": (0.25, 0.62, 1.0),
         }
         return colors[name]
-
-    def _configure_dahl_attributes(self) -> None:
-        eps_max = np.zeros(self.model.joint_count, dtype=np.float32)
-        tau = np.full(self.model.joint_count, 1.0, dtype=np.float32)
-        for case in self.cases:
-            if not case["has_dahl"]:
-                continue
-            s, e = case["joint_range"]
-            eps_max[s:e] = self.DAHL_EPS_MAX
-            tau[s:e] = self.DAHL_TAU
-        self.model.vbd.dahl_eps_max.assign(eps_max)
-        self.model.vbd.dahl_tau.assign(tau)
 
     def _drive_at_time(self, t: float) -> float:
         if t >= self.cycle_duration:
@@ -529,8 +522,8 @@ class Example:
             "cable_length": self.cable_length,
             "tip_force_max": self.TIP_FORCE_MAX,
             "twist_target_max": self.TWIST_TARGET_MAX,
-            "dahl_eps_max": self.DAHL_EPS_MAX,
-            "dahl_tau": self.DAHL_TAU,
+            "dahl_max_persistent_curvature": self.DAHL_MAX_PERSISTENT_CURVATURE,
+            "dahl_transition_curvature": self.DAHL_TRANSITION_CURVATURE,
         }
 
     def render(self) -> None:

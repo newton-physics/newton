@@ -187,7 +187,7 @@ Deformable Bodies
    compatibility fallbacks for proposal names Newton has already released; using one emits
    a ``DeprecationWarning`` that names its replacement.
 
-   The packaged ``newton-usd-schemas`` 0.9.x dependency registers Newton's extension schemas,
+   The ``newton-usd-schemas`` package registers Newton's extension schemas,
    but not these proposed core deformable APIs. Until AOUSD publishes them, the importer
    discovers their applied-schema tokens and attributes directly; no package upgrade is needed
    for this proposal revision.
@@ -268,6 +268,14 @@ The first release deliberately supports a narrow, predictable set of inputs:
     force times time; bend and twist use force times distance squared and force times distance
     squared times time. Newton damping requires the base
     ``PhysicsCurvesDeformableMaterialAPI``; without it, the damping is ignored.
+    With both material APIs, cables also support :ref:`rod relaxation and Dahl hysteresis
+    <vbd-cable-relaxation>`, read at USD default time. With a ``newton-usd-schemas`` release that
+    does not define these properties, author relaxation properties as ``custom float4`` and Dahl
+    curvatures as ``custom float``. The importer logs and skips those coefficients if the base
+    API is missing. As for structural stiffness and damping, a malformed rod property is logged
+    and treated as unauthored. An invalid component drops the entire ``float4``. Other properties
+    still apply. Positive values for both ratio and absolute stiffness on the same branch and mode
+    raise ``ValueError``, as in :meth:`~newton.ModelBuilder.add_rod_material`.
   * For surfaces, ``physics:surfaceStretchStiffness`` and
     ``physics:surfaceBendStiffness`` map directly to Newton's isotropic membrane and bending
     modes. An unauthored structural mode is derived independently from the shared isotropic
@@ -584,6 +592,15 @@ directly from the curve; no articulation API schema needs to be applied to it. I
 any member curve authoring self-collision off disables it for the whole graph. A cable joined to
 a rigid body's articulation follows that articulation's setting.
 
+.. _usd_cable_joint_attributes:
+
+Registered :ref:`joint custom attributes <custom_attributes>` authored on a cable
+curve apply to every rod joint generated from that curve. Wildcard attributes,
+which derive their values from joint prims, are not read from curves. A welded
+graph takes these values from its first curve in sorted path order, as it does
+the material, also when that curve authors none, and warns when member curves
+differ.
+
 .. code-block:: python
 
     from newton.selection import DeformableCurveView
@@ -602,7 +619,9 @@ independent of any solver. Cable and cloth entries expose validated authored ``m
 and ``resolved_density``; valid geometry ``masses`` / ``thicknesses`` arrays are preserved under
 ``simulation`` with their element type. The volume entry exposes ``resolved_density`` and typed
 masses (a volume material's ``youngsModulus`` / ``poissonsRatio`` are applied to the built soft
-body and not repeated there). Cable material metadata includes structural stiffness and damping.
+body and not repeated there). Each cable's ``material`` includes its authored stiffness, damping,
+relaxation and Dahl properties, even when another curve represents its welded graph. Keys omit
+the USD namespace; for example, ``curvesRelaxationTime`` holds a four-float tuple.
 Removed thickness names and earlier unprefixed material attributes remain in ``material`` when
 authored during their deprecation windows; a cloth entry also keeps moduli its isotropic membrane
 cannot express. This lets another solver rebuild the supported state without re-parsing the stage.
@@ -613,8 +632,9 @@ see :ref:`deformable-objects-welded-usd-graphs` for per-curve lookup.
 
 .. note::
 
-   Solver tuning that is not part of the supported AOUSD schemas or a documented Newton schema
-   extension is not imported; supply it on the builder or model after import.
+   Unregistered solver tuning that is not part of the supported AOUSD schemas or a documented Newton
+   schema extension is not imported; register solver custom attributes before import (see
+   :ref:`custom_attributes`) or supply settings on the builder or model afterward.
 
 Reading a deformable bind pose
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1162,7 +1182,8 @@ Custom attributes enable users to:
 
 **Declaration-First Pattern:**
 
-Custom attributes must be declared on the ``PhysicsScene`` prim with metadata before being used on individual prims:
+If the attribute is already registered on the builder, skip the scene declaration and
+set its value directly on individual prims. To define an attribute entirely in USD:
 
 1. **Declare on PhysicsScene**: Define attributes with ``customData`` metadata specifying assignment and frequency
 2. **Assign on individual prims**: Override default values using shortened attribute names
@@ -1187,7 +1208,9 @@ Where:
 
 **Supported Data Types:**
 
-The system automatically infers data types from authored USD values. The following table shows the mapping between USD types and Warp types used internally by Newton:
+Newton uses the default value on the first ``PhysicsScene`` declaration to choose the
+storage type. For example, use ``custom string newton:label = ""`` for a text label.
+If the declaration has no default value, Newton uses ``wp.float32``.
 
 .. list-table:: Custom Attribute Data Types
    :header-rows: 1
@@ -1205,6 +1228,9 @@ The system automatically infers data types from authored USD values. The followi
    * - ``int``
      - ``wp.int32``
      - Integer values
+   * - ``string``/``token``
+     - ``str``
+     - Text labels stored as Python strings
    * - ``float2``
      - ``wp.vec2``
      - 2D vectors

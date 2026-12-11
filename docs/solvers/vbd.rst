@@ -171,6 +171,146 @@ the hard-contact switch ``rigid_contact_hard``, and the hard/soft joint API
 (``vbd:joint_is_hard``, ``SolverVBD.set_joint_constraint_mode()``, and
 ``SolverVBD.JointSlot``).
 
+.. _vbd-cable-relaxation:
+
+Cable relaxation
+^^^^^^^^^^^^^^^^
+
+VBD rod joints support experimental relaxation in bending, twist and axial
+stretch; shear retains its elastic response. At a fixed deformation the
+resisting force or moment decays, and under a sustained load the cable creeps.
+The authored row stiffness :math:`k` is the long-time stiffness. Each Maxwell
+branch adds a transient stiffness :math:`k_b`, giving an instantaneous
+stiffness of :math:`k + \sum_b k_b`. One branch with positive :math:`k` and
+zero row damping gives a standard linear solid (SLS). At fixed deformation,
+backward Euler multiplies each branch's stress by
+:math:`\tau/(\tau + \Delta t)` per substep, so use a substep short compared
+with the shortest relaxation time you want to resolve. Ordinary row damping
+and Dahl hysteresis act independently.
+
+Create a shared material with :meth:`~newton.ModelBuilder.add_rod_material`.
+Matching slots in ``relaxation_time`` [s] and the bend, twist and stretch
+coefficients define up to four branches. For each mode, give a stiffness ratio
+or an absolute branch rigidity (N·m² in bend and twist, N in stretch). A ratio
+multiplies the joint's equilibrium stiffness and can exceed one; for Prony
+coefficients :math:`g_i` given as fractions of the instantaneous stiffness,
+use :math:`g_i / (1 - \sum_j g_j)` when the equilibrium stiffness is positive.
+A rigidity is divided by the joint's dual rest length, like the section
+rigidities of :class:`~newton.Rod`, and also works when the equilibrium
+stiffness is zero.
+
+This material adds a bending branch with twice the equilibrium stiffness and
+a relaxation time of 0.5 s:
+
+.. code-block:: python
+
+   import warp as wp
+
+   import newton
+
+   builder = newton.ModelBuilder()
+   material = builder.add_rod_material(
+       relaxation_time=(0.5, 0.0, 0.0, 0.0),
+       bend_relaxation_ratio=(2.0, 0.0, 0.0, 0.0),
+   )
+   rod = newton.Rod.create_straight(
+       start=wp.vec3(0.0, 0.0, 1.0),
+       direction=wp.vec3(1.0, 0.0, 0.0),
+       length=0.4,
+       segment_count=20,
+       radius=0.0032,
+   )
+   builder.add_rod(rod=rod, material=material, stretch_stiffness=1.0e5, bend_stiffness=0.6)
+   builder.color()
+   model = builder.finalize()
+   solver = newton.solvers.SolverVBD(model)
+   state_in, state_out = model.state(), model.state()
+   solver.step(state_in, state_out, None, None, 1.0 / 240.0)
+
+Rods that share a material index share its settings; each joint keeps its own
+history. :meth:`~newton.ModelBuilder.add_joint_rod` also accepts ``material``.
+Binding with :meth:`~newton.ModelBuilder.add_rod` records half the sum of the
+two adjacent segment rest lengths in ``model.rod.dual_length``. For a manually
+assembled joint, pass ``dual_length`` to
+:meth:`~newton.ModelBuilder.add_joint_rod`; for a joint first bound after
+finalization, set its length before using Dahl curvature or an absolute branch
+rigidity. To reserve State history for later material edits, author a
+relaxation field on a material used by a rod before finalizing.
+
+:meth:`~newton.ModelBuilder.add_usd` reads the same settings from the material
+bound with ``rel material:binding:physics = </CableMaterial>``, at USD default
+time:
+
+.. code-block:: usda
+
+   def Material "CableMaterial" (
+       prepend apiSchemas = ["PhysicsCurvesDeformableMaterialAPI", "NewtonCurvesDeformableMaterialAPI"]
+   )
+   {
+       uniform float4 newton:curvesRelaxationTime = (0.5, 0, 0, 0)
+       uniform float4 newton:curvesBendRelaxationRatio = (2, 0, 0, 0)
+   }
+
+Apply both material APIs. Use ``newton:curvesTwistRelaxationRatio`` or
+``newton:curvesStretchRelaxationRatio`` for twist or axial stretch, and
+``newton:curvesBendRelaxationStiffness``, ``newton:curvesTwistRelaxationStiffness``
+or ``newton:curvesStretchRelaxationStiffness`` for a branch rigidity, in the
+units of the corresponding ``physics:curves*Stiffness`` property. For Dahl
+hysteresis, author ``newton:curvesDahlMaxPersistentCurvature`` and
+``newton:curvesDahlTransitionCurvature`` in radians per stage distance unit.
+With a ``newton-usd-schemas`` release that does not define these properties,
+declare the relaxation properties as ``custom float4`` and the two Dahl
+curvatures as ``custom float``. For welded cables, see
+:ref:`how a welded cable selects its material and joint attributes
+<usd_cable_joint_attributes>`.
+
+**Live edits and CUDA graphs.** After editing the material of an enabled
+model, call
+``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
+outside CUDA graph capture; existing graphs replay with the updated material.
+Relaxation or Dahl friction that was inactive at solver construction needs a
+new :class:`~newton.solvers.SolverVBD` and newly captured graphs. When
+replaying a standalone CUDA graph with an odd number of substeps, use
+``state_0.assign(state_1)`` instead of swapping the States after the final
+substep, so that the next replay reads the current history from its input
+buffer.
+
+**State history and restarts.** A bound material that authors relaxation
+reserves two experimental State attributes, which may change without notice.
+``state.vbd.visco_history[joint][branch, component]`` (``wp.mat44d``) stores
+the viscous deformation of each branch: components 0 to 3 hold bend x and y
+[dimensionless], twist [rad] and axial extension [m].
+``state.vbd.visco_twist_reference`` stores the previous principal twist angle
+[rad] of each joint. A new State has zero viscous history, so with bending
+relaxation a curved rod built with ``rest_straight=True`` starts with loaded
+transient bend springs. For a cable already relaxed in a deformed pose, set
+the pose and call ``solver.relax_rod_history(state, world_mask=mask)`` before
+stepping. In standalone VBD, ``state.assign(source)`` restores the history
+from a saved State; do so after any :meth:`~newton.solvers.SolverVBD.reset`
+and before the first step of a rebuilt solver. A new solver also starts with
+fresh constraint multipliers and Dahl history, which can change the subsequent
+trajectory. Transient twist tracks crossings of :math:`\pm\pi` as long as the
+change stays below half a turn per joint between sampled poses and within a
+step. The equilibrium twist spring uses the principal angle.
+
+**Precision.** History uses float64 to retain small changes under preload.
+The body solve uses float32. When shear stiffness is much larger than stretch
+stiffness, stretch can lose accuracy at some rod orientations. A smaller
+timestep can help.
+
+**Coupled solves.** VBD must integrate the rod bodies. A
+:class:`~newton.solvers.experimental.coupled.SolverCoupled` entry keeps its own
+history, so neither a saved parent State nor an entry State alone can resume
+it. To start from a relaxed pose, call ``coupled.sync_entry_states(state)``,
+then
+``coupled.solver(name).relax_rod_history(coupled.entry_state(name, "input"))``;
+``coupled.reset(state)`` restores the model default.
+Use one proxy direction when a VBD entry advances rod relaxation or Dahl
+history. For multiple proxy or ADMM iterations, make VBD a direct entry of
+the iterating coupler. A nested coupler cannot replay the rod's history.
+
+See the :ref:`cable examples <vbd-cable-examples>` for runnable examples.
+
 Scene-authored settings
 ^^^^^^^^^^^^^^^^^^^^^^^
 

@@ -822,9 +822,13 @@ add_example_batch(
     TestCableExamples,
     name="cable.example_cable_bundle_hysteresis",
     variants=[
-        {"devices": test_devices, "test_options": {"num-frames": 20}},
         {
             "devices": test_devices,
+            "test_options": {"num-frames": 20, "max-persistent-curvature": 12.0, "transition-curvature": 2.5},
+        },
+        {
+            "devices": test_devices,
+            # The earlier per-joint options [rad] still run and convert to the material's curvatures.
             "test_options": {"num-frames": 150, "eps-max": 2.0, "tau": 0.1},
             "test_suffix": "dahl_retention",
         },
@@ -833,6 +837,30 @@ add_example_batch(
             "test_options": {"num-frames": 150, "no-dahl": True},
             "test_suffix": "no_dahl_recovery",
         },
+    ],
+)
+add_example_test(
+    TestCableExamples,
+    name="vbd.example_cable_viscoelastic_release",
+    devices=test_devices,
+    use_viewer=True,
+    variants=[
+        {
+            "test_suffix": name,
+            "test_options": {"num-frames": 60, "release-time": 0.1, **options},
+            "expect_output_regexes": [
+                (
+                    INFO_LOG_PREFIX_RE
+                    + r"Peak tip drop over 0\.20 s: equilibrium [\d.]+ mm, relaxing [\d.]+ mm, instantaneous [\d.]+ mm\. "
+                    + rf"{criterion}:[^\n]*\n?",
+                    "stdout",
+                )
+            ],
+        }
+        for name, criterion, options in (
+            ("reference", "Reference motion", {}),
+            ("fast_limit", "Fast relaxation", {"visco-tau": [1e-8, 1e-8]}),
+        )
     ],
 )
 add_example_test(
