@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-import ctypes
 import inspect
 import threading
 import unittest
@@ -18,7 +17,6 @@ import newton
 import newton.examples
 from newton._src.viewer.optix_recording import LiveMp4Recorder
 from newton._src.viewer.picking import Picking
-from newton._src.viewer.viewer_optix import _load_cuda_stream_driver
 from newton.tests.unittest_utils import requires
 from newton.viewer import ViewerBase, ViewerGL, ViewerOptix
 
@@ -99,7 +97,7 @@ class TestViewerOptix(unittest.TestCase):
         builder = newton.ModelBuilder()
         builder.replicate(world, 4)
         model = builder.finalize(device="cpu")
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=_FakeOptixApi())
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi())
         try:
             # Exercise the backend picking initialization without building an OptiX scene.
             viewer.model = model
@@ -123,7 +121,7 @@ class TestViewerOptix(unittest.TestCase):
                         state.clear_forces()
                         reference.pick(state, origin, direction)
                         reference.update(origin, direction)
-                        reference._apply_picking_force(state)
+                        reference.apply_force(state)
                         np.testing.assert_allclose(actual, state.body_f.numpy(), atol=1.0e-6)
                         np.testing.assert_array_equal(np.delete(actual, index, axis=0), 0.0)
                         if speed:
@@ -140,7 +138,7 @@ class TestViewerOptix(unittest.TestCase):
                         actual = state.body_f.numpy().copy()
                         state.clear_forces()
                         reference.update(moved_origin, direction)
-                        reference._apply_picking_force(state)
+                        reference.apply_force(state)
                         np.testing.assert_allclose(actual, state.body_f.numpy(), atol=1.0e-6)
                         self.assertGreater(actual[index, 0], 0.0)
         finally:
@@ -304,73 +302,6 @@ class TestViewerOptix(unittest.TestCase):
             viewer.log_state(state)
             log_lines.assert_called_with("picking_line", None, None, None)
 
-    def test_snapshot_wait_does_not_drain_physics(self):
-        """Rendering waits for the snapshot, while the next step remains asynchronous."""
-        calls = []
-        render_stream, simulation_stream = SimpleNamespace(wait_stream=calls.append), object()
-        viewer = SimpleNamespace(
-            supports_simulation_render_overlap=True,
-            _deferred_simulation_in_flight=False,
-            _deferred_simulation_stream=simulation_stream,
-            device=object(),
-        )
-        with (
-            mock.patch.object(wp, "get_stream", return_value=render_stream),
-            mock.patch.object(wp, "ScopedStream", side_effect=lambda *args, **kwargs: nullcontext()),
-            mock.patch.object(wp, "wait_stream", side_effect=calls.append),
-        ):
-            ViewerOptix.launch_simulation_step(
-                viewer,
-                lambda: calls.append("step"),
-                prepare_render_state=lambda: calls.append("snapshot"),
-            )
-        self.assertEqual(calls, ["snapshot", simulation_stream, "step"])
-        self.assertTrue(viewer._deferred_simulation_in_flight)
-
-    @requires("warp_optix")
-    @unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
-    def test_simulation_stream_uses_highest_available_priority(self):
-        """Verify snapshot ordering and the installed driver's nonblocking stream flags."""
-        viewer = ViewerOptix(width=64, height=48, device="cuda:0", headless=True, enable_dlss_rr=False)
-        self.addCleanup(viewer.close)
-        self.assertTrue(viewer.supports_simulation_render_overlap)
-        values = wp.full(1, 3, dtype=wp.int32, device=viewer.device)
-        snapshot = wp.zeros_like(values)
-        wp.synchronize_device(viewer.device)  # the snapshot copy runs on another stream
-        viewer.launch_simulation_step(lambda: values.fill_(7), prepare_render_state=lambda: wp.copy(snapshot, values))
-        np.testing.assert_array_equal(snapshot.numpy(), [3])
-        viewer.synchronize_simulation_step()
-        np.testing.assert_array_equal(values.numpy(), [7])
-
-        driver = _load_cuda_stream_driver()
-        pointer = ctypes.c_void_p(viewer._deferred_simulation_stream.cuda_stream)
-        flags = ctypes.c_uint()
-        priority = ctypes.c_int()
-        highest = ctypes.c_int()
-        with wp.ScopedDevice(viewer.device):
-            self.assertEqual(driver.cuStreamGetFlags(pointer, ctypes.byref(flags)), 0)
-            self.assertEqual(driver.cuStreamGetPriority(pointer, ctypes.byref(priority)), 0)
-            self.assertEqual(driver.cuCtxGetStreamPriorityRange(None, ctypes.byref(highest)), 0)
-        self.assertEqual(flags.value, 1)
-        self.assertEqual(priority.value, highest.value)
-
-    def test_failed_simulation_callback_keeps_stream_in_flight(self):
-        """A callback that raises can leave queued GPU work for the next synchronization."""
-        viewer = SimpleNamespace(
-            supports_simulation_render_overlap=True,
-            _deferred_simulation_in_flight=False,
-            _deferred_simulation_stream=object(),
-            device=object(),
-        )
-        with (
-            mock.patch.object(wp, "get_stream", return_value=object()),
-            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
-            mock.patch.object(wp, "wait_stream"),
-            self.assertRaisesRegex(RuntimeError, "failed step"),
-        ):
-            ViewerOptix.launch_simulation_step(viewer, mock.Mock(side_effect=RuntimeError("failed step")))
-        self.assertTrue(viewer._deferred_simulation_in_flight)
-
     def test_recording_drops_frames_without_waiting_on_render_thread(self):
         """The capture path only queues GPU work, even when the writer has not consumed a slot."""
         recorder = LiveMp4Recorder()
@@ -497,6 +428,32 @@ class TestViewerOptix(unittest.TestCase):
         self.assertEqual(optix_parameters["direct_light_samples"].default, 1)
         self.assertEqual(optix_parameters["samples_per_frame"].default, 1)
         self.assertEqual(optix_parameters["ground_checker_size"].default, 1.0)
+        # Only the arguments shared with ViewerGL are positional; OptiX options are keyword-only.
+        positional = [
+            name
+            for name, parameter in optix_parameters.items()
+            if parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        ]
+        self.assertEqual(positional, ["width", "height", "vsync", "headless", "paused"])
+        self.assertFalse(
+            any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in optix_parameters.values())
+        )
+
+    @requires("warp_optix")
+    def test_inherited_renderer_controls_keep_viewer_state(self):
+        """Route inherited renderer controls through Newton's viewer state or reject them."""
+        with self.assertRaisesRegex(ValueError, "denoiser"):
+            ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi(), denoiser="fast")
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi())
+        try:
+            with self.assertRaises(NotImplementedError):
+                viewer.set_time_of_day("noon")
+            self.assertEqual(viewer.time_of_day, 12.0)
+            with mock.patch.object(viewer, "clear_model") as clear_model:
+                viewer.clear()
+            clear_model.assert_called_once_with()
+        finally:
+            viewer.close()
 
     def test_ground_checker_subdivisions_use_metric_plane_extents(self):
         """Size plane checker subdivisions in meters and support disabling them."""
@@ -524,7 +481,7 @@ class TestViewerOptix(unittest.TestCase):
     def test_manually_logged_plane_uses_metric_checkers(self):
         """Apply metric checkers to planes logged outside the active model."""
         api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=api)
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api)
         try:
             xforms = wp.array([wp.transform_identity()], dtype=wp.transform, device="cpu")
             materials = wp.array([wp.vec4(0.8, 0.2, 0.0, 0.0)], dtype=wp.vec4, device="cpu")
@@ -546,7 +503,7 @@ class TestViewerOptix(unittest.TestCase):
     def test_set_camera_updates_backend_pose(self):
         """Keep the configured camera pose through the first input update."""
         api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=api)
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api)
         try:
             viewer.set_camera(wp.vec3(1.2, 0.75, 0.4), pitch=-12.0, yaw=180.0)
             viewer._update_camera_from_input(0.0)
@@ -566,7 +523,7 @@ class TestViewerOptix(unittest.TestCase):
     def test_set_camera_look_at_updates_shared_camera(self):
         """Apply authored look-at cameras through the shared Newton camera."""
         api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=api)
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api)
         try:
             viewer.set_up_axis("Y")
             viewer.camera.up_axis = newton.Axis.Y
@@ -585,7 +542,7 @@ class TestViewerOptix(unittest.TestCase):
     def test_usd_load_syncs_converted_up_axis(self):
         """Use renderer Y-up after converting the authored USD stage axis."""
         api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=api)
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api)
         backend_type = ViewerOptix.__mro__[1]
         try:
             viewer.set_up_axis("Z")
@@ -602,7 +559,7 @@ class TestViewerOptix(unittest.TestCase):
     def test_default_color_palette(self):
         """Remap automatic colors while preserving explicit and authored colors."""
         api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=api)
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api)
         try:
             default_colors = np.asarray([ViewerBase._shape_color_map(i) for i in range(3)], dtype=np.float32)
             explicit_color = np.array((0.21, 0.43, 0.65), dtype=np.float32)
@@ -628,7 +585,7 @@ class TestViewerOptix(unittest.TestCase):
     def test_time_of_day_updates_sky(self):
         """Move the procedural sun and reset temporal history when time changes."""
         api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=api)
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api)
         try:
             self.assertAlmostEqual(viewer.time_of_day, 12.0)
             self.assertAlmostEqual(viewer.sky_azimuth, 0.0)
@@ -673,7 +630,7 @@ class TestViewerOptix(unittest.TestCase):
     def test_headlight_and_bounce_options(self):
         """Keep the requested bounces and validate the opt-in camera headlight."""
         api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=api, max_bounces=5)
+        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api, max_bounces=5)
         try:
             self.assertEqual(api.max_bounces, 5)
             self.assertEqual(viewer.headlight_intensity, 0.0)
@@ -688,7 +645,7 @@ class TestViewerOptix(unittest.TestCase):
         finally:
             viewer.close()
         with self.assertRaises(ValueError):
-            ViewerOptix(device="cpu", headless=True, enable_imgui=False, api=_FakeOptixApi(), max_bounces=0)
+            ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi(), max_bounces=0)
 
     @unittest.skipIf(warp_optix is not None, "Exercise the missing-dependency path only without warp_optix")
     def test_missing_backend_error(self):
@@ -707,7 +664,7 @@ class TestViewerOptix(unittest.TestCase):
             headless=True,
             paused=True,
             enable_imgui=False,
-            api=api,
+            _api=api,
         )
         try:
             self.assertFalse(viewer.should_step())
@@ -753,7 +710,7 @@ class TestViewerOptix(unittest.TestCase):
         api = _FakeOptixApi()
         api.render_frame = mock.Mock()
         viewer = ViewerOptix(
-            width=api.width, height=api.height, device="cpu", headless=True, enable_imgui=False, api=api
+            width=api.width, height=api.height, device="cpu", headless=True, enable_imgui=False, _api=api
         )
         try:
             viewer.model = model

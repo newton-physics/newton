@@ -6,9 +6,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import math
-import sys
 from collections.abc import Callable, Sequence
-from functools import cache
 from typing import Any, Literal
 
 import numpy as np
@@ -70,20 +68,6 @@ except ImportError as error:
 
 else:
     _WARP_OPTIX_IMPORT_ERROR = None
-
-
-@cache
-def _load_cuda_stream_driver():
-    """Load the stream entry points from the driver that OptiX already uses."""
-    try:
-        driver = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
-        driver.cuCtxGetStreamPriorityRange.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
-        driver.cuStreamCreateWithPriority.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint, ctypes.c_int)
-        driver.cuStreamDestroy_v2.argtypes = (ctypes.c_void_p,)
-        driver.cuStreamSynchronize.argtypes = (ctypes.c_void_p,)
-    except (OSError, AttributeError):
-        return None
-    return driver
 
 
 def _make_picking(model, **_backend_gains) -> Picking:
@@ -179,9 +163,18 @@ class _OptixOverlayRenderer:
 class ViewerOptix(_OptixViewerBackend, ViewerBase):
     """Interactive OptiX path-tracing viewer with DLSS Ray Reconstruction.
 
+    .. experimental::
+        :class:`ViewerOptix` and its OptiX-specific options may change without
+        the normal deprecation period while the Warp OptiX renderer is at a
+        0.x release.
+
     This viewer adapts Warp OptiX to Newton's common viewer interface. It
     supports model and state logging, camera navigation, body picking, an
     ImGui overlay, and headless frame extraction. Install the ``optix`` extra.
+
+    The supported interface is :class:`~newton.viewer.ViewerBase` plus the
+    members documented on this class. Other attributes inherited from the
+    Warp OptiX renderer are implementation details.
     """
 
     _DEFAULT_COLOR_PALETTE = (
@@ -208,6 +201,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         vsync: bool = False,
         headless: bool = False,
         paused: bool = False,
+        *,
         fps: int = 0,
         num_frames: int | None = None,
         enable_dlss_rr: bool = True,
@@ -234,9 +228,10 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         contrast: float = 1.08,
         saturation: float = 1.1,
         headlight_intensity: float = 0.0,
-        *,
+        denoiser: Literal["auto", "dlss", "optix", "none"] | None = None,
+        enable_texture_mipmaps: bool = False,
         device: Devicelike = None,
-        **kwargs: Any,
+        _api: Any = None,
     ):
         """Initialize the OptiX path-tracing viewer.
 
@@ -289,9 +284,12 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             headlight_intensity: Brightness of a small light that follows the
                 camera, as the irradiance it adds 1 m in front of the camera.
                 ``0`` adds no light.
+            denoiser: Denoiser to use: ``"auto"``, ``"dlss"``, ``"optix"``, or
+                ``"none"``. ``None`` prefers DLSS Ray Reconstruction when
+                ``enable_dlss_rr`` is set and the GPU supports it, and otherwise
+                selects automatically.
+            enable_texture_mipmaps: Generate full mip chains for mesh textures.
             device: CUDA device for rendering. Defaults to the current CUDA device.
-            **kwargs: Additional arguments forwarded to Warp OptiX's
-                ``ViewerBackend``, including explicit denoiser selection.
         """
         if _WARP_OPTIX_IMPORT_ERROR is not None:
             raise ImportError(_INSTALL_OPTIX) from _WARP_OPTIX_IMPORT_ERROR
@@ -354,17 +352,24 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._overlay_depth_pbo = None
         self._overlay_depth_cuda = None
         self._overlay_depth_size = (0, 0)
-        kwargs.setdefault("picking_factory", _make_picking)
+        if denoiser is not None and denoiser not in ("auto", "dlss", "optix", "none"):
+            raise ValueError(f"Unsupported denoiser {denoiser!r}")
+        # ``_api`` injects a renderer stand-in for tests; it is not public API.
+        kwargs: dict[str, Any] = {
+            "picking_factory": _make_picking,
+            "enable_texture_mipmaps": bool(enable_texture_mipmaps),
+        }
+        if _api is not None:
+            kwargs["api"] = _api
+        if denoiser is not None:
+            kwargs["denoiser"] = denoiser
         # Shift+R includes the current viewer FPS in the recording.
         self._recorder = LiveMp4Recorder()
-        self._deferred_simulation_stream: wp.Stream | None = None
-        self._deferred_simulation_in_flight = False
         render_device = wp.get_device("cuda" if device is None else device)
-        api = kwargs.get("api")
-        if api is None and not render_device.is_cuda:
+        if _api is None and not render_device.is_cuda:
             raise ValueError("ViewerOptix requires a CUDA device.")
         prefer_dlss = False
-        if "denoiser" not in kwargs and api is None:
+        if denoiser is None and _api is None:
             kwargs["denoiser"] = "none"
             if enable_dlss_rr:
                 support = dlss_rr_requirements(render_device)
@@ -549,96 +554,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         if self.renderer is None:
             return 1.0
         return self.renderer.joint_scale
-
-    @property
-    def supports_simulation_render_overlap(self) -> bool:
-        """Whether nonblocking CUDA simulation can overlap OptiX rendering."""
-        return self.device.is_cuda and _load_cuda_stream_driver() is not None
-
-    def synchronize_simulation_step(self) -> None:
-        """Wait for a previously deferred simulation step to complete."""
-        if self._deferred_simulation_in_flight:
-            with wp.ScopedDevice(self.device):
-                error = _load_cuda_stream_driver().cuStreamSynchronize(self._deferred_simulation_stream.cuda_stream)
-            if error:
-                raise RuntimeError(f"Failed to synchronize the deferred simulation stream: CUDA error {error}")
-            self._deferred_simulation_in_flight = False
-
-    def _destroy_simulation_stream(self) -> None:
-        """Drain and release the nonblocking simulation stream."""
-        self.synchronize_simulation_step()
-        stream = self._deferred_simulation_stream
-        if stream is None:
-            return
-        pointer = stream.cuda_stream
-        with wp.ScopedDevice(self.device):
-            stream.device.runtime.core.wp_cuda_stream_unregister(stream.device.context, pointer)
-            # This Warp wrapper does not own the driver stream. Unregister it only once.
-            stream.cuda_stream = None
-            self._deferred_simulation_stream = None
-            error = _load_cuda_stream_driver().cuStreamDestroy_v2(pointer)
-        if error:
-            raise RuntimeError(f"Failed to destroy the nonblocking CUDA stream: CUDA error {error}")
-
-    def launch_simulation_step(
-        self,
-        callback: Callable[[], None],
-        *,
-        prepare_render_state: Callable[[], None] | None = None,
-    ) -> None:
-        """Launch a simulation step concurrently with subsequent rendering.
-
-        The simulation stream has higher scheduling priority than the default
-        render stream. Priorities do not preempt running GPU work.
-
-        When supplied, the callback copies a render snapshot on the simulation
-        stream. It must wait for the last reader before reusing a snapshot buffer.
-        Rendering waits only for that copy; the simulation step then
-        continues on the same stream without waiting for rendering.
-
-        Args:
-            callback: Simulation step to enqueue on a nonblocking CUDA stream.
-            prepare_render_state: Optional render-state snapshot callback.
-        """
-        if not self.supports_simulation_render_overlap:
-            raise RuntimeError(f"Simulation/render overlap is unavailable for {type(self).__name__}.")
-        if self._deferred_simulation_in_flight:
-            raise RuntimeError("The previous deferred simulation step must be synchronized first.")
-        if self._deferred_simulation_stream is None:
-            driver = _load_cuda_stream_driver()
-            with wp.ScopedDevice(self.device):
-                priority = ctypes.c_int()
-                error = driver.cuCtxGetStreamPriorityRange(None, ctypes.byref(priority))
-                if error:
-                    raise RuntimeError(f"Failed to query CUDA stream priorities: CUDA error {error}")
-                pointer = ctypes.c_void_p()
-                nonblocking = 1  # CU_STREAM_NON_BLOCKING
-                error = driver.cuStreamCreateWithPriority(ctypes.byref(pointer), nonblocking, priority.value)
-                if error:
-                    raise RuntimeError(f"Failed to create a nonblocking CUDA stream: CUDA error {error}")
-                try:
-                    self._deferred_simulation_stream = wp.Stream(self.device, cuda_stream=pointer.value)
-                except Exception:
-                    driver.cuStreamDestroy_v2(pointer)
-                    raise
-
-        render_stream = wp.get_stream(self.device)
-        simulation_stream = self._deferred_simulation_stream
-        # A snapshot or step callback can raise after enqueueing GPU work.
-        self._deferred_simulation_in_flight = True
-        if prepare_render_state is not None:
-            with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
-                prepare_render_state()
-            # Order the viewer device's render stream, not the default device's stream.
-            render_stream.wait_stream(simulation_stream)
-        else:
-            # Preserve the original API for callers that snapshot on the
-            # render stream before launching the deferred step.
-            with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
-                wp.wait_stream(render_stream)
-
-        with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
-            callback()
 
     def _shape_update_signature(self) -> tuple:
         """Return host-side state that invalidates the packed instance mapping."""
@@ -1098,12 +1013,31 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         if self.gui is not None:
             self.gui.clear_example_callbacks()
         if hasattr(self, "_mesh_ids") and (self._mesh_ids or self._batches):
-            self.clear()
+            _OptixViewerBackend.clear(self)
         if hasattr(self, "_picking"):
             self._picking = None
         if hasattr(self, "_last_state"):
             self._last_state = None
         ViewerBase.clear_model(self)
+
+    def clear(self) -> None:
+        """Remove the model and all logged geometry; same as :meth:`clear_model`."""
+        self.clear_model()
+
+    def set_time_of_day(self, preset: str) -> None:
+        """Reject the renderer's sky presets; set :attr:`time_of_day` instead."""
+        raise NotImplementedError("Set ViewerOptix.time_of_day [h] instead of a sky preset.")
+
+    @override
+    def apply_forces(self, state) -> None:
+        """Apply the picking force to a simulation state.
+
+        Args:
+            state: The current simulation state.
+        """
+        self._last_state = state
+        if self.picking_enabled and self._picking is not None:
+            self._picking.apply_force(state)
 
     @override
     def activate(self, layer_id: str) -> Layer:
@@ -1113,6 +1047,9 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     @override
     def set_model(self, model) -> None:
         """Set the active model and synchronize shared UI state."""
+        if getattr(self, "_mesh_ids", None) or getattr(self, "_batches", None):
+            # Replace the previous scene without the model-level cleanup of clear().
+            _OptixViewerBackend.clear(self)
         super().set_model(model)
         if model is not None:
             self.camera.up_axis = model.up_axis
@@ -1838,23 +1775,19 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         path = self._recorder.stop()
         if path is not None:
             logger.info("Recording saved to %s", path)
-        try:
-            self._destroy_simulation_stream()
-        finally:
-            # A failed stream teardown must not leak the window and GPU resources.
-            ui = self.ui
-            if ui is not None:
-                ui.shutdown()
-            if self._presenter is not None:
-                self._presenter.set_draw_overlay(None)
-                for batches in (self.lines, self.arrows):
-                    for batch in batches.values():
-                        batch.destroy()
-                    batches.clear()
-                self._destroy_overlay_depth_resources()
-            self.gui = None
-            with wp.ScopedDevice(self.device):
-                super().close()
+        ui = self.ui
+        if ui is not None:
+            ui.shutdown()
+        if self._presenter is not None:
+            self._presenter.set_draw_overlay(None)
+            for batches in (self.lines, self.arrows):
+                for batch in batches.values():
+                    batch.destroy()
+                batches.clear()
+            self._destroy_overlay_depth_resources()
+        self.gui = None
+        with wp.ScopedDevice(self.device):
+            super().close()
 
     @override
     def get_frame(

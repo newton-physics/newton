@@ -559,6 +559,13 @@ Editing, history, and rebuilding
 OptiX Viewer
 ~~~~~~~~~~~~
 
+.. experimental::
+    :class:`~newton.viewer.ViewerOptix` and its OptiX-specific options may change
+    without the normal deprecation period while the Warp OptiX renderer is at a 0.x
+    release. The supported interface is :class:`~newton.viewer.ViewerBase` plus the
+    members documented on :class:`~newton.viewer.ViewerOptix`; other attributes
+    inherited from the Warp OptiX renderer are implementation details.
+
 :class:`~newton.viewer.ViewerOptix` provides interactive path-traced rendering through
 NVIDIA OptiX, with DLSS Ray Reconstruction when it is available on the system. It uses
 the same Newton model/state logging interface as :class:`~newton.viewer.ViewerGL` and
@@ -578,12 +585,6 @@ setup to replace it; explicit and authored colors remain unchanged. Un-authored
 primitive materials use a moderately rough dielectric with a subtle clearcoat; tune
 it with ``default_roughness=``, ``default_ior=``, ``default_specular=``,
 ``default_clearcoat=``, and ``default_clearcoat_roughness=``.
-
-Examples can opt into simulation/render overlap with ``overlap_simulation_render = True``
-and a ``prepare_render_state()`` method that snapshots render data in a separate buffer.
-The viewer renders that snapshot while the next physics step runs on a nonblocking
-CUDA stream. Example code is responsible for snapshotting any data it logs, such as
-body transforms or debug contacts, and ordering reuse after the renderer finishes.
 
 Install Newton's ``optix`` extra to use the packaged Warp OptiX renderer. Include
 the ``examples`` extra to run examples and enable the Newton GUI:
