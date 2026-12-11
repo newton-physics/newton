@@ -75,7 +75,7 @@ def solve_material_case(
         wp.array(np.arange(count + 1), dtype=int, device=device),
         wp.array(guide_types, dtype=int, device=device),
         wp.ones(count + 1, device=device),
-        wp.ones(count + 1, dtype=int, device=device),
+        wp.zeros(count + 1, dtype=float, device=device),
         wp.zeros(count + 1, dtype=wp.vec3, device=device),
         wp.array([[0, 0, 1]] * (count + 1), dtype=wp.vec3, device=device),
         rest_gpu,
@@ -236,7 +236,7 @@ def test_provisional_wrap_exhaustion(test, device):
     state, trial = model.state(), model.state()
     solver.tendon_segment_rest_length.fill_(0.0005)
     solver._snapshot_tendon_step_state()
-    solver._prepare_tendon_route(model, state.body_q)
+    solver._prepare_tendon_route(model)
 
     poses = trial.body_q.numpy()
     poses[model.tendon_guide_body.numpy()[2], :3] = (0.4 * math.cos(0.02), 0.4 * math.sin(0.02), 0.0)

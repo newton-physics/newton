@@ -540,6 +540,7 @@ class Model:
         "tendon_guide_type": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_radius": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_orientation": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "tendon_guide_initial_turns": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_mu": AttributeSpec(AttributeFrequency.TENDON_GUIDE, notify_flags=ModelFlags.TENDON_PROPERTIES),
         "tendon_guide_flags": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_offset": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
@@ -556,6 +557,7 @@ class Model:
         "tendon_segment_attachment_l_local": AttributeSpec(AttributeFrequency.TENDON_SEGMENT),
         "tendon_segment_attachment_r_local": AttributeSpec(AttributeFrequency.TENDON_SEGMENT),
         "tendon_guide_active": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
+        "tendon_guide_wrap_angle": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "_tendon_initialized": AttributeSpec(AttributeFrequency.TENDON),
         "_tendon_material_failure": AttributeSpec(AttributeFrequency.TENDON),
         # particles
@@ -1419,6 +1421,8 @@ class Model:
         """Contact radius [m] for each tendon guide, shape [tendon_guide_count], float."""
         self.tendon_guide_orientation: wp.array[wp.int32] | None = None
         """Winding direction (+1 or -1) for each tendon guide, shape [tendon_guide_count], int."""
+        self.tendon_guide_initial_turns: wp.array[wp.int32] | None = None
+        """Initial extra roller turns (-1 for the signed short arc), shape [tendon_guide_count]."""
         self.tendon_guide_mu: wp.array[wp.float32] | None = None
         """Friction coefficient [dimensionless] at each tendon guide, shape [tendon_guide_count], float."""
         self.tendon_guide_flags: wp.array[wp.int32] | None = None
@@ -2908,6 +2912,7 @@ class Model:
             s.tendon_segment_attachment_l_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_segment_attachment_r_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_guide_active = wp.ones(self.tendon_guide_count, dtype=wp.bool, device=self.device)
+            s.tendon_guide_wrap_angle = wp.zeros(self.tendon_guide_count, dtype=float, device=self.device)
             s._tendon_initialized = wp.zeros(self.tendon_count, dtype=wp.bool, device=self.device)
             s._tendon_rebaseline = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)
             s._tendon_material_failure = wp.full(self.tendon_count, wp.vec2i(0, -1), dtype=wp.vec2i, device=self.device)
