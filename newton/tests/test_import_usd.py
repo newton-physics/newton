@@ -1304,8 +1304,9 @@ def Xform "World" {{
         I_principal = np.diag([2.0, 4.0, 6.0])
         I_body_expected = R @ I_principal @ R.T
 
-        # Verify the parsed inertia matches our calculated body frame inertia
-        np.testing.assert_allclose(inertia_parsed.reshape(3, 3), I_body_expected, rtol=1e-5, atol=1e-8)
+        # Verify the parsed inertia matches our calculated body frame inertia. The expected
+        # tensor uses a float32 rotation, so its off-diagonal zeros carry float32 rounding.
+        np.testing.assert_allclose(inertia_parsed.reshape(3, 3), I_body_expected, rtol=1e-5, atol=1e-6)
 
     @requires("pxr.Usd")
     def test_force_limits(self):
@@ -7466,11 +7467,21 @@ def Xform "Articulation" (
         UsdPhysics.MaterialAPI.Apply(material.GetPrim()).CreateDensityAttr().Set(density)
         UsdShade.MaterialBindingAPI.Apply(collider_prim).Bind(material, "physics")
 
+        # Without a material, the builder's default density applies in stage units as well.
+        default_body = UsdGeom.Xform.Define(stage, "/World/DefaultBody")
+        UsdPhysics.RigidBodyAPI.Apply(default_body.GetPrim())
+        UsdPhysics.MassAPI.Apply(default_body.GetPrim())
+        default_collider = UsdGeom.Cube.Define(stage, "/World/DefaultBody/Collider")
+        default_collider.CreateSizeAttr().Set(2.0)
+        UsdPhysics.CollisionAPI.Apply(default_collider.GetPrim())
+
         builder = newton.ModelBuilder()
         with self.assertWarnsRegex(UserWarning, "non-unit linear units are not supported"):
             result = builder.add_usd(stage)
 
         self.assertAlmostEqual(result["linear_unit"], 0.01, places=7)
+        default_idx = result["path_body_map"]["/World/DefaultBody"]
+        self.assertAlmostEqual(builder.body_mass[default_idx], builder.default_shape_cfg.density * 8.0, places=2)
 
         body_idx = result["path_body_map"]["/World/Body"]
         expected_mass = density * 8.0  # 2^3 stage units
@@ -8561,6 +8572,7 @@ def Xform "Articulation" (
             ("VisualOnly", 1.0, "visual", None),
             ("Cube", 1.0, "collider", None),
             ("Authored", 1.0, None, Gf.Vec3f(1.0, 2.0, 3.0)),
+            ("InvalidInertia", 1.0, None, Gf.Vec3f(-1.0, 1.0, 1.0)),
         ):
             body = UsdGeom.Xform.Define(stage, f"/World/{name}")
             UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
@@ -8586,6 +8598,8 @@ def Xform "Articulation" (
         # Solid cube of unit mass and edge 2: I = m * s**2 / 6.
         np.testing.assert_allclose(inertia("Cube"), np.eye(3) * 2.0**2 / 6.0, rtol=1e-5)
         np.testing.assert_allclose(np.diag(inertia("Authored")), [1.0, 2.0, 3.0], rtol=1e-6)
+        # Invalid diagonal inertia is unspecified, as if only the mass were authored.
+        np.testing.assert_allclose(inertia("InvalidInertia"), np.eye(3) * 0.4 * 1.0 * 0.1**2, rtol=1e-6)
 
     @requires("pxr.Usd")
     def test_massapi_authored_mass_without_inertia_scales_to_uniform_density(self):
@@ -8716,6 +8730,69 @@ def Xform "Articulation" (
         # Cone COM should also rotate from local -Z to world -X.
         body_com = np.array(builder.body_com[body_idx], dtype=np.float32)
         np.testing.assert_allclose(body_com, np.array([-0.5, 0.0, 0.0], dtype=np.float32), atol=1e-5, rtol=1e-5)
+
+    @requires("pxr.Usd")
+    def test_massapi_body_mass_scales_collider_mass_properties(self):
+        """An authored body mass rescales the colliders' own mass properties.
+
+        Collider MassAPI values are in the collider prim's frame, also for axial shapes,
+        and a body density is ignored when the body authors its mass.
+        """
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdShade
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+
+        axial = UsdGeom.Xform.Define(stage, "/World/Axial")
+        UsdPhysics.RigidBodyAPI.Apply(axial.GetPrim())
+        UsdPhysics.MassAPI.Apply(axial.GetPrim()).CreateMassAttr().Set(2.0)
+        capsule = UsdGeom.Capsule.Define(stage, "/World/Axial/Collider")
+        capsule.CreateRadiusAttr().Set(0.05)
+        capsule.CreateHeightAttr().Set(0.2)
+        capsule.CreateAxisAttr().Set(UsdGeom.Tokens.x)
+        UsdPhysics.CollisionAPI.Apply(capsule.GetPrim())
+        collider_mass = UsdPhysics.MassAPI.Apply(capsule.GetPrim())
+        collider_mass.CreateMassAttr().Set(1.0)
+        collider_mass.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(0.01, 0.02, 0.03))
+        collider_mass.CreateCenterOfMassAttr().Set(Gf.Vec3f(0.05, 0.0, 0.0))
+
+        dense = UsdGeom.Xform.Define(stage, "/World/Dense")
+        UsdPhysics.RigidBodyAPI.Apply(dense.GetPrim())
+        body_mass = UsdPhysics.MassAPI.Apply(dense.GetPrim())
+        body_mass.CreateMassAttr().Set(3.0)
+        body_mass.CreateDensityAttr().Set(500.0)
+        cube = UsdGeom.Cube.Define(stage, "/World/Dense/Cube")
+        cube.CreateSizeAttr().Set(0.2)
+        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+        material = UsdShade.Material.Define(stage, "/World/Materials/Dense")
+        UsdPhysics.MaterialAPI.Apply(material.GetPrim()).CreateDensityAttr().Set(2500.0)
+        UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(material, "physics")
+        sphere = UsdGeom.Sphere.Define(stage, "/World/Dense/Sphere")
+        sphere.CreateRadiusAttr().Set(0.1)
+        sphere.AddTranslateOp().Set(Gf.Vec3d(0.3, 0.0, 0.0))
+        UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+
+        builder = newton.ModelBuilder()
+        with self.assertWarnsRegex(UserWarning, "Ignoring body-level density"):
+            result = builder.add_usd(stage)
+
+        axial_idx = result["path_body_map"]["/World/Axial"]
+        self.assertAlmostEqual(builder.body_mass[axial_idx], 2.0, places=6)
+        np.testing.assert_allclose(np.array(builder.body_com[axial_idx]), [0.05, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(
+            np.array(builder.body_inertia[axial_idx]).reshape(3, 3), np.diag([0.02, 0.04, 0.06]), atol=1e-6
+        )
+
+        # The material and default densities, not the body density, distribute the authored mass.
+        cube_mass = 2500.0 * 0.2**3
+        sphere_mass = builder.default_shape_cfg.density * 4.0 / 3.0 * np.pi * 0.1**3
+        dense_idx = result["path_body_map"]["/World/Dense"]
+        self.assertAlmostEqual(builder.body_mass[dense_idx], 3.0, places=6)
+        np.testing.assert_allclose(
+            np.array(builder.body_com[dense_idx]), [0.3 * sphere_mass / (cube_mass + sphere_mass), 0.0, 0.0], atol=1e-6
+        )
 
     @requires("pxr.Usd")
     def test_massapi_partial_body_mesh_uses_cached_mesh_loading(self):

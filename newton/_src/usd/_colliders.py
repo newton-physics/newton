@@ -21,8 +21,9 @@ from ..exceptions import NewtonWarning
 from ..geometry import ShapeFlags
 from ..sim.builder import ModelBuilder
 from . import utils as usd
+from ._body_mass import MassInputCollider
 from ._collision_filters import _collect_filtered_pairs
-from ._mass_properties import _is_enabled_collider
+from ._mass_properties import _is_enabled_collider, _read_mass_api
 from ._resolution_policy import (
     _resolve_physics_material,
     _resolve_shape_contact,
@@ -39,7 +40,6 @@ if TYPE_CHECKING:
     from pxr import Usd, UsdGeom, UsdPhysics
 
     from ..sim.enums import ShapeFrictionMode
-    from ._mass_properties import _UsdMassProperties
     from ._resolution_policy import _PhysicsMaterial
     from ._visuals import _UsdVisuals
     from .schema_resolver import SchemaResolverManager
@@ -77,7 +77,7 @@ def _parse_colliders(
     ret_dict: dict[Any, Any],
     R: SchemaResolverManager,
     visuals: _UsdVisuals,
-    mass_properties: _UsdMassProperties,
+    collider_masses: list[MassInputCollider],
     material_specs: dict[str, _PhysicsMaterial],
     default_shape_density: float,
     path_body_map: dict[str, int],
@@ -332,15 +332,6 @@ def _parse_colliders(
                 if shape_already_added:
                     builder.shape_collision_group[path_shape_map[path]] = collision_group
                     imported_rigid_collider_groups[path] = collision_groups
-                    mass_properties.record_collider(
-                        path,
-                        prim,
-                        shape_spec,
-                        key,
-                        density=shape_density,
-                        is_solid=shape_is_solid,
-                        thickness=inertia_margin,
-                    )
                     if verbose:
                         logger.info("Shape at %s already added; skipping duplicate geometry.", path)
                     continue
@@ -353,7 +344,8 @@ def _parse_colliders(
                         friction_mode=collider_properties.friction_mode,
                         margin=inertia_margin,
                         gap=gap_val,
-                        density=shape_density,
+                        # Body mass is resolved after all colliders are added; see _body_mass.
+                        density=0.0,
                         collision_group=collision_group,
                         is_visible=collider_is_visible,
                         has_shape_collision=collider_is_enabled,
@@ -529,16 +521,21 @@ def _parse_colliders(
                 if shell_thickness_val is not None and math.isfinite(float(shell_thickness_val)) and shape_id >= 0:
                     builder.shape_margin[shape_id] = margin_val
 
-                mass_properties.record_collider(
-                    path,
-                    prim,
-                    shape_spec,
-                    key,
-                    density=shape_density,
-                    is_solid=shape_is_solid,
-                    thickness=inertia_margin,
-                    mesh_source=mesh if key == UsdPhysics.ObjectType.MeshShape else None,
-                )
+                if collider_is_enabled and body_id >= 0:
+                    # Captured before mesh approximation replaces the shape source.
+                    collider_masses.append(
+                        MassInputCollider.from_shape(
+                            builder,
+                            shape_id,
+                            label=path,
+                            density=shape_density,
+                            thickness=inertia_margin,
+                            # A collider on the body prim shares the body's MassAPI.
+                            mass_api=None if path == body_path else _read_mass_api(prim),
+                            prim_xform=local_xform,
+                            prim_scale=tuple(shape_spec.localScale),
+                        )
+                    )
 
                 _collect_filtered_pairs(prim, authored_filtered_path_pairs)
 
