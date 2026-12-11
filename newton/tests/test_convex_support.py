@@ -78,6 +78,8 @@ def _warp_support_kernel(
     shape.center = wp.vec3(0.0)
     shape.shape_index = -1
     provider = SupportMapDataProvider()
+    # A one-thread block exercises the serial fallback.
+    provider.scan_lanes = wp.block_dim()
     point = _warp_support(shape, directions[query], provider)
     if tid % wp.block_dim() == 0:
         warp_result[query] = point

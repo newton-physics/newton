@@ -1866,13 +1866,16 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                             provider,
                             max_dist=gjk_separation_cutoff(query.contact_threshold, query.position_a, query.position_b),
                         )
-                if resolved and signed_distance <= query.contact_threshold:
+                if resolved:
                     result = ConvexQueryResult()
                     result.point_a = point_a
                     result.point_b = point_b
                     result.normal = normal
                     result.signed_distance = signed_distance
                     contact_template, skip_multi_contact = contact_template_for(query)
+                    # As in the fused kernel, the writer's gap check decides
+                    # whether a single contact beyond the threshold is kept.
+                    skip_multi_contact = skip_multi_contact or signed_distance > query.contact_threshold
                     wp.static(warp_write_result)(
                         query.geom_a,
                         query.geom_b,
