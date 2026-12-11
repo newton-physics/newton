@@ -53,6 +53,10 @@ class Example:
     CASE_COLORS = ((0.95, 0.64, 0.16), (0.22, 0.68, 0.95), (0.70, 0.36, 0.90))
 
     def __init__(self, viewer, args):
+        if args.segments < 2:
+            raise ValueError("--segments must be at least 2 to create a rod joint.")
+        if args.iterations < 1 or args.substeps < 1:
+            raise ValueError("--iterations and --substeps must both be positive.")
         self.viewer = viewer
         self.args = args
 
@@ -278,7 +282,7 @@ class Example:
         if self.reference_case:
             gap = min(gold - blue, blue - purple)
             return gap > 5.0 and purple > 10.0, (
-                f"Smaller gap: {gap:.1f} mm (need > 5 mm).\nPurple must also drop more than 10 mm."
+                f"Reference motion: smaller gap {gap:.1f} mm (need > 5 mm).\nPurple must also drop more than 10 mm."
             )
         if self.fast_limit_case:
             gap = abs(blue - gold)
@@ -317,7 +321,8 @@ class Example:
         elif passed is None:
             status = "MEASURED   |   Custom material"
         else:
-            status = ("PASS" if passed else "FAIL") + "   |   First 200 ms after release"
+            period = "First 200 ms after release" if self.bend_branches.size else "Entire run"
+            status = ("PASS" if passed else "FAIL") + "   |   " + period
         if self.has_plot_window and elapsed >= self.DROP_WINDOW - 1.0e-9 and passed is not None:
             ui.text_colored((0.48, 0.88, 0.60, 1.0) if passed else (1.0, 0.48, 0.40, 1.0), status)
         else:
@@ -391,13 +396,15 @@ class Example:
             assert passed, rule
         else:
             self._check_bend_history()
+            rule = "Bend history follows the backward-Euler update."
 
         logger.info(
-            "Peak tip drop over %.2f s: equilibrium %.1f mm, relaxing %.1f mm, instantaneous %.1f mm.",
+            "Peak tip drop over %.2f s: equilibrium %.1f mm, relaxing %.1f mm, instantaneous %.1f mm. %s",
             self.DROP_WINDOW,
             equilibrium * 1000.0,
             relaxing * 1000.0,
             instantaneous * 1000.0,
+            " ".join(rule.splitlines()),
         )
 
     def _check_bend_history(self):

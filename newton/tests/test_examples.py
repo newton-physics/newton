@@ -824,7 +824,7 @@ add_example_batch(
     variants=[
         {
             "devices": test_devices,
-            "test_options": {"num-frames": 20, "max-persistent-curvature": 20.0, "transition-curvature": 1.0},
+            "test_options": {"num-frames": 20, "max-persistent-curvature": 12.0, "transition-curvature": 2.5},
         },
         {
             "devices": test_devices,
@@ -851,14 +851,15 @@ add_example_test(
             "expect_output_regexes": [
                 (
                     INFO_LOG_PREFIX_RE
-                    + r"Peak tip drop over 0\.20 s: equilibrium [\d.]+ mm, relaxing [\d.]+ mm, instantaneous [\d.]+ mm\.\n?",
+                    + r"Peak tip drop over 0\.20 s: equilibrium [\d.]+ mm, relaxing [\d.]+ mm, instantaneous [\d.]+ mm\. "
+                    + rf"{criterion}:[^\n]*\n?",
                     "stdout",
                 )
             ],
         }
-        for name, options in (
-            ("reference", {}),
-            ("fast_limit", {"visco-tau": [1e-8, 1e-8]}),
+        for name, criterion, options in (
+            ("reference", "Reference motion", {}),
+            ("fast_limit", "Fast relaxation", {"visco-tau": [1e-8, 1e-8]}),
         )
     ],
 )

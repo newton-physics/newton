@@ -647,6 +647,26 @@ class _CableJointSettings:
     custom: dict[str, Any]
     material: _CableRodMaterial | None
 
+    def validate_binding(self, builder: ModelBuilder, path: str) -> None:
+        """Validate the effective joint values before adding the cable that will use them."""
+        if self.material is None:
+            return
+        coefficients = self.material.coefficients
+        builder._validate_rod_material_namespace(bound_coefficients=coefficients)
+        legacy_keys = ("vbd:dahl_eps_max", "vbd:dahl_tau")
+        if not all(key in builder.custom_attributes for key in legacy_keys):
+            return
+        shared = False
+        for key in ("dahl_max_persistent_curvature", "dahl_transition_curvature"):
+            spec = builder.custom_attributes.get(f"rod:{key}")
+            shared |= bool(coefficients.get(key, spec.default if spec else 0.0))
+        for key in legacy_keys:
+            value = float(self.custom.get(key, builder.custom_attributes[key].default))
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{path}: '{key}' must be finite and nonnegative")
+            if shared and value:
+                raise ValueError(f"{path}: '{key}' conflicts with the Dahl coefficients of its bound material")
+
     def material_metadata(self, curve_material: dict[str, float] | None) -> dict[str, float | tuple[float, ...]]:
         """Return this curve's authored material values by USD property name, without the namespace."""
         metadata: dict[str, float | tuple[float, ...]] = dict(curve_material or {})
@@ -747,22 +767,7 @@ def _read_cable_joint_settings(ctx: _DeformableImportContext, prim: Usd.Prim) ->
     path = str(bound.GetPath())
     if path not in ctx.rod_materials:
         ctx.rod_materials[path] = _read_rod_material(bound)
-    material = ctx.rod_materials[path]
-    dahl_keys = ("dahl_max_persistent_curvature", "dahl_transition_curvature")
-    if material is not None and any(key in material.coefficients for key in dahl_keys):
-        # One source per cable: the bound material or the deprecated per-joint attributes on the curve.
-        shared = any(material.coefficients.get(key) for key in dahl_keys)
-        for legacy in ("vbd:dahl_eps_max", "vbd:dahl_tau"):
-            if legacy not in custom:
-                continue
-            local = float(custom[legacy])
-            if not math.isfinite(local) or local < 0.0:
-                raise ValueError(f"{prim.GetPath()}: '{legacy}' must be finite and nonnegative")
-            if shared and local:
-                raise ValueError(
-                    f"{prim.GetPath()}: '{legacy}' conflicts with the Dahl coefficients of its bound material"
-                )
-    return _CableJointSettings(custom, material)
+    return _CableJointSettings(custom, ctx.rod_materials[path])
 
 
 def _cable_attribute_values_equal(left: Any, right: Any) -> bool:
@@ -1210,8 +1215,7 @@ def _deformable_prepare_cable_topology(
         # Convert member attributes before adding topology so a rejected value leaves no partial graph.
         settings = [_read_cable_joint_settings(ctx, curve_recs[p].prim) for p in comp_paths]
         reference = settings[0]
-        if reference.material is not None:
-            builder._validate_rod_material_namespace()
+        reference.validate_binding(builder, comp_paths[0])
         body_ids, graph_joint_ids = builder.add_rod(
             rod=rod,
             cfg=cfg,
@@ -1460,7 +1464,7 @@ def _deformable_import_cable(
         # after rod construction.
         cable_mat = usd._get_curve_deformable_material(prim, deformable_read)
         _warn_legacy_curve_material(path, cable_mat)
-        joint_settings = _read_cable_joint_settings(ctx, prim)
+        joint_settings: _CableJointSettings | None = None
         fallback_radius = _cable_radius_from_material(cable_mat, linear_unit)
         vertex_counts_int = [int(count) for count in vertex_counts]
         authored_segment_count = sum(count if closed else max(0, count - 1) for count in vertex_counts_int)
@@ -1579,8 +1583,9 @@ def _deformable_import_cable(
                 radius=curve_radii[0],
                 closed=closed,
             )
-            if joint_settings.material is not None:
-                builder._validate_rod_material_namespace()
+            if joint_settings is None:
+                joint_settings = _read_cable_joint_settings(ctx, prim)
+                joint_settings.validate_binding(builder, path)
             if articulation_root is None:
                 # One deformable object per USD prim is recorded below; a multi-curve prim spans
                 # several add_rod calls, so per-call recording would split it.
@@ -1681,7 +1686,7 @@ def _deformable_import_cable(
 
             flat_segment_index += curve_segment_count
 
-        if cable_bodies:
+        if cable_bodies and joint_settings is not None:
             authored_masses = _apply_cable_masses(
                 builder,
                 prim,

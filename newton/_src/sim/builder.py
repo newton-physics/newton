@@ -17,7 +17,7 @@ import warnings
 import weakref
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from os import PathLike
@@ -8237,8 +8237,10 @@ class ModelBuilder:
             is ModelBuilder._finalize_rod_relaxation_history
         )
 
-    def _validate_rod_material_namespace(self) -> None:
+    def _validate_rod_material_namespace(self, *, bound_coefficients: Collection[str] | None = None) -> None:
         """Reject collisions before creating material rows, imported joints, or world copies."""
+        if bound_coefficients is not None and "vbd" in self.custom_attributes:
+            self._validate_rod_history_reservation(authored=bound_coefficients)
         if self._has_rod_materials:
             return
         keys = (
@@ -8280,23 +8282,32 @@ class ModelBuilder:
         used.discard(-1)
         if not used:
             return
-        for name in ROD_MATERIAL_ATTRIBUTES:
-            if name.startswith("dahl_"):
-                continue
-            spec = self.custom_attributes[f"rod:{name}"]
-            if np.any(spec.default) or any(0 <= i < len(spec.values) and spec.values[i] is not None for i in used):
-                break
-        else:
+        if not self._validate_rod_history_reservation(used):
             return
-        if "vbd" in self.custom_attributes:
-            raise ValueError(
-                "Rod relaxation history requires the 'vbd' namespace, which is occupied by a custom attribute."
-            )
         for name in ("visco_history", "visco_twist_reference"):
             spec = self.custom_attributes[f"vbd:{name}"]
             array = spec.build_array(model.joint_count, model.device, model.requires_grad)
             model.add_attribute(name, array, spec.frequency, spec.assignment, spec.namespace)
             model._set_attribute_spec(spec.key, replace(model.attribute_specs[spec.key], default=spec.default))
+
+    def _validate_rod_history_reservation(self, used: Collection[int] = (), *, authored: Collection[str] = ()) -> bool:
+        """Return whether bound materials reserve history, rejecting a collision in its namespace."""
+        for name in ROD_MATERIAL_ATTRIBUTES:
+            if name.startswith("dahl_"):
+                continue
+            spec = self.custom_attributes.get(f"rod:{name}") if self._has_rod_materials else None
+            if name in authored or (
+                spec is not None
+                and (
+                    np.any(spec.default) or any(0 <= i < len(spec.values) and spec.values[i] is not None for i in used)
+                )
+            ):
+                if "vbd" in self.custom_attributes:
+                    raise ValueError(
+                        "Rod relaxation history requires the 'vbd' namespace, which is occupied by a custom attribute."
+                    )
+                return True
+        return False
 
     def _bind_rod_material(
         self, material: int, bodies: list[int], joints: list[int], segment_rest_lengths: Sequence[float]

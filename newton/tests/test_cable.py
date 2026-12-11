@@ -4755,7 +4755,10 @@ def _eval_rod_stretch_shear_parent_hessian_error(errors: wp.array[wp.vec2]):
     # Unequal stretch/shear stiffness, so extracting the maximum rather than the minimum common
     # coefficient is observable; equal stiffness cannot distinguish them.
     k_shear = float(7.0)
-    k_stretch = float(11.0)
+    with_relaxation = wp.tid() == 1
+    k_stretch = wp.where(with_relaxation, 0.0, 11.0)
+    # An axial branch can make the total tangent isotropic while its strain reference follows the material frame.
+    visco_gain = wp.where(with_relaxation, k_shear, 0.0)
     damping = float(3.0)
     dt = float(0.25)
 
@@ -4779,12 +4782,14 @@ def _eval_rod_stretch_shear_parent_hessian_error(errors: wp.array[wp.vec2]):
         wp.vec3(damping),
         True,
         dt,
+        visco_gain,
+        0.02,
     )
 
     identity = wp.identity(3, float)
     t = wp.quat_rotate(wp.transform_get_rotation(X_wp), wp.vec3(0.0, 0.0, 1.0))
     h_s = k_shear + damping / dt
-    h_z = k_stretch + damping / dt
+    h_z = k_stretch + visco_gain + damping / dt
     K_eff = h_s * identity + (h_z - h_s) * wp.outer(t, t)
     k_iso = wp.min(k_shear, k_stretch)
     K_material = K_eff - k_iso * identity
@@ -4797,7 +4802,7 @@ def _eval_rod_stretch_shear_parent_hessian_error(errors: wp.array[wp.vec2]):
     H_aa_ref = H_aa_ref + wp.transpose(rx_material) * K_material * rx_material
     H_al_error = H_al - H_al_ref
     H_aa_error = H_aa - H_aa_ref
-    errors[0] = wp.vec2(
+    errors[wp.tid()] = wp.vec2(
         wp.sqrt(wp.ddot(H_al_error, H_al_error)),
         wp.sqrt(wp.ddot(H_aa_error, H_aa_error)),
     )
@@ -6583,11 +6588,11 @@ def _notify_joint_dof_properties_refreshes_rod_structural_k(test, device):
 
 
 def _split_cable_parent_hessian_separates_elastic_and_damping_arms(test, device):
-    """Verify isotropic elasticity and damping use their intended parent lever arms."""
-    errors = wp.zeros(1, dtype=wp.vec2, device=device)
+    """Verify equilibrium elasticity, damping, and relaxation use their intended parent lever arms."""
+    errors = wp.zeros(2, dtype=wp.vec2, device=device)
     wp.launch(
         _eval_rod_stretch_shear_parent_hessian_error,
-        dim=1,
+        dim=2,
         outputs=[errors],
         device=device,
     )

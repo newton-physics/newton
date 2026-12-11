@@ -423,6 +423,11 @@ class Example:
 
     def test_final(self):
         """Test cable bundle hysteresis simulation for stability and correctness (called after simulation)."""
+        if self.with_dahl:
+            for name in ("max_persistent_curvature", "transition_curvature"):
+                override = getattr(self.args, name)
+                if override is not None:
+                    np.testing.assert_allclose(getattr(self.model.rod, f"dahl_{name}").numpy(), [override])
         if self.sim_time < self.obstacle_release_time + 0.4:
             return
 

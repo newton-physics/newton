@@ -1779,11 +1779,11 @@ def evaluate_rod_stretch_shear_force_hessian(
 
     k_s = k_diag[0]
     k_z = k_diag[2]
-    if visco_gain > 0.0:
-        psi[2] += visco_center_force + visco_gain * (u[2] - visco_center)
-        k_z += visco_gain
     h_s = k_s
     h_z = k_z
+    if visco_gain > 0.0:
+        psi[2] += visco_center_force + visco_gain * (u[2] - visco_center)
+        h_z += visco_gain
     if damping_active:
         inv_dt = 1.0 / dt
         x_p_prev = wp.transform_get_translation(X_wp_prev)
@@ -1806,7 +1806,7 @@ def evaluate_rod_stretch_shear_force_hessian(
     if is_parent:
         # Isotropic elastic energy is frame-invariant, so it takes the parent-anchor arm that
         # evaluate_linear_constraint_force_hessian also uses; min() extracts the largest such block
-        # leaving a PSD remainder. Damping keeps the material arm: u_prev is frozen one step back.
+        # leaving a PSD remainder. Damping and relaxation keep the material arm because their references are frozen.
         k_iso = wp.min(k_s, k_z)
         K_material = K_eff - k_iso * identity
         r_elastic = x_p - com_w

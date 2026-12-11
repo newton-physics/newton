@@ -36,7 +36,7 @@ def _types_compatible(current, value) -> bool:
     return isinstance(value, type(current))
 
 
-def _arrays_overlap(a: wp.array, b: wp.array | None) -> bool:
+def _arrays_overlap(a: wp.array[Any], b: wp.array[Any] | None) -> bool:
     """Check whether two one-dimensional model buffers can write to the same bytes."""
     if b is None or a.device != b.device or not a.size or not b.size:
         return False
@@ -393,12 +393,14 @@ class ModelView:
         """Delegate custom attribute creation with this view as the model."""
         from ...sim import Model  # noqa: PLC0415
 
-        # Per-joint State and Control templates may still have all of the parent's rows.
-        limits = (
-            {Model.AttributeFrequency.JOINT: self.joint_count} if self.joint_count < self.parent.joint_count else None
-        )
+        # State and Control templates may still have rows from a more distant ancestor view.
         Model._add_custom_attributes(
-            self, destination, assignment, requires_grad, clone_arrays, frequency_limits=limits
+            self,
+            destination,
+            assignment,
+            requires_grad,
+            clone_arrays,
+            frequency_limits={Model.AttributeFrequency.JOINT: self.joint_count},
         )
 
     # ------------------------------------------------------------------
