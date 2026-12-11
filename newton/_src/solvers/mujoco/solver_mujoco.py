@@ -635,7 +635,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         QACC_SMOOTH = "qacc_smooth"
         """Pre-constraint joint accelerations in Newton generalized-coordinate order.
 
-        MuJoCo Warp only, not with RK4, and only with ``run_qacc_smooth=True``.
+        MuJoCo Warp only, not with RK4 or sleeping, and only with ``run_qacc_smooth=True``.
         """
 
         OVERFLOW = "overflow"
@@ -702,7 +702,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         :attr:`State.joint_qd <newton.State.joint_qd>`. Evaluated at the input
         state of the step, so it is unavailable with RK4 and requires data
         synchronization on every step. MuJoCo Warp computes ``qacc_smooth`` only
-        with ``run_qacc_smooth=True``, so the observable requires it. DOFs
+        with ``run_qacc_smooth=True``, so the observable requires it. It is also
+        unavailable with sleeping, which zeroes ``qacc_smooth`` of sleeping
+        trees. DOFs
         without a MuJoCo DOF, such as those of loop joints, report zero.
         """
 
@@ -776,9 +778,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if not self.use_mujoco_cpu and (
             not self.mjw_model.opt.run_qacc_smooth
             or self.mjw_model.opt.integrator == self._mujoco.mjtIntegrator.mjINT_RK4
+            or self.enable_sleeping
         ):
-            # MuJoCo Warp skips qacc_smooth unless run_qacc_smooth=True, and RK4
-            # evaluates it at an intermediate stage whose state is not retained.
+            # MuJoCo Warp skips qacc_smooth unless run_qacc_smooth=True, RK4
+            # evaluates it at an intermediate stage whose state is not retained,
+            # and sleeping trees get zero instead of their acceleration.
             kinds = kinds.difference({self.ObservableKind.QACC_SMOOTH})
         if self.use_mujoco_cpu:
             kinds = kinds.difference({self.ObservableKind.OVERFLOW, self.ObservableKind.QACC_SMOOTH})

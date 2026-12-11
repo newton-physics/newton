@@ -165,6 +165,7 @@ class TestMuJoCoQaccSmooth(unittest.TestCase):
             {},
             {"run_qacc_smooth": False},
             {"run_qacc_smooth": True, "integrator": "rk4"},
+            {"run_qacc_smooth": True, "enable_sleeping": True},
             {"run_qacc_smooth": True, "use_mujoco_cpu": True},
         ):
             with self.subTest(**kwargs):
