@@ -97,6 +97,10 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd`, and
           :attr:`~newton.Control.joint_f` are supported.
           Joint limits are enforced as hard positional constraints (``joint_limit_ke``/``joint_limit_kd`` are not used).
+          The angle of a REVOLUTE joint (or a D6 joint with one angular axis) comes from the bodies' orientations, so
+          it is only known modulo ``2 * pi``. If the joint's limits span less than ``2 * pi``, it is read in the
+          ``2 * pi`` window centered on them. Wider limits are not enforced reliably: the angle is read in
+          ``[-pi, pi]``, so one past ``+-pi`` can read as a violation of the other limit.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
           :attr:`~newton.Model.joint_effort_limit`, :attr:`~newton.Model.joint_velocity_limit`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
