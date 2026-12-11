@@ -8054,6 +8054,7 @@ class ModelBuilder:
         """Adds a free joint to the model.
         It has 7 positional degrees of freedom (first 3 linear and then 4 angular dimensions for the orientation quaternion in `xyzw` notation) and 6 velocity degrees of freedom (see :ref:`Twist conventions in Newton <Twist conventions>`).
         The positional dofs are initialized so that forward kinematics reproduces the child body's transform, accounting for the parent body and both joint anchor transforms (see :attr:`body_q` and the ``xform`` argument to :meth:`add_body`).
+        :attr:`joint_target_q` is initialized to the same coordinates, so a default :class:`~newton.Control` targets the authored pose.
 
         Args:
             child: The index of the child body.
@@ -8092,6 +8093,9 @@ class ModelBuilder:
             custom_attributes=custom_attributes,
         )
         self._init_joint_q_from_body_poses(joint_id, parent, child)
+        # Start the position target at the authored pose, so a default Control holds it.
+        q_start = self.joint_q_start[joint_id]
+        self.joint_target_q[q_start : q_start + 7] = self.joint_q[q_start : q_start + 7]
         return joint_id
 
     def add_joint_distance(
