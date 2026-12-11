@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import weakref
 
 import numpy as np
 import warp as wp
@@ -794,9 +795,12 @@ def test_intersect_ray(test: TestRaycast, device: str, backend: str = "warp"):
         masks = shapes.instances.numpy()["visibility_mask"]
         np.testing.assert_array_equal(masks[np.argsort(shapes.instance_shapes.numpy())], [255, 0])
         test.assertEqual(shapes.out_of_cell.numpy()[0], 1)
+        old_shapes = weakref.ref(shapes)
+        del shapes
 
         # A larger extent leaves room for the move.
         model.bvh_build_shapes(state, backend="optix", optix_extent=200.0)
+        test.assertIsNone(old_shapes(), "A cached raycast kernel retained the previous OptiX shapes")
         far = wp.array([[100.0, 0.0, 2.0]], dtype=wp.vec3, device=device)
         newton.intersect_ray(
             model,
