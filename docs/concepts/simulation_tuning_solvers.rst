@@ -267,7 +267,8 @@ repository examples spend tuning effort, not a shared solver API.
        ``propagation_color_order``,
        ``contact_shared_anchor``, ``contact_friction_shared_anchor``,
        ``row_watermark``, ``row_schedule``, ``use_parallel_streams``,
-       ``double_buffer``, ``friction_mode``, ``nesterov_momentum``.
+       ``double_buffer``, ``friction_mode``, ``nesterov_momentum``,
+       ``velocity_terms_theta``.
      - Experimental. The solve is matrix-free; ``solve_mode`` selects its
        Gauss-Seidel sweep order: ``"serial"`` (the default) sweeps each world's rows
        in order, ``"colored"`` solves the propagation contact rows in parallel
@@ -318,6 +319,17 @@ repository examples spend tuning effort, not a shared solver API.
        ``row_schedule="interleaved"``, and every world then runs the general
        sweep with dense factors; the specialized sparse-factor, diagonal,
        articulation-local and paired-factor solves are skipped.
+       The opt-in ``velocity_terms_theta`` (in ``[0, 0.5]``) weights the
+       end-of-step velocity in the Coriolis, centrifugal and gyroscopic forces
+       of articulations. ``0.5`` cancels the first-order frequency error the
+       explicit bias leaves on fast closed loops, which can allow a larger
+       ``dt``; each step's correction enters the next step's prediction, so
+       loop closures and contacts keep their velocity targets. That delay
+       makes the step only conditionally stable, so it can still diverge at a
+       large ``dt`` times angular rate, and weights above ``0.5`` (which add
+       energy on fast loops) are rejected. On slow loops it can cost some
+       phase accuracy. It costs one more inverse-dynamics pass and mass solve
+       per step.
        Experimental contact torsion adds spin friction to the contacts of
        articulated bodies whose shapes carry a positive
        ``steel:min_torsional_patch_radius`` (imported from
