@@ -1886,7 +1886,6 @@ def parse_mjcf(
                 "ellipsoid",
                 "box",
             }
-            shell_density = geom_density
 
             shape_cfg = builder.default_shape_cfg.copy()
             # Keep floor colliders in MuJoCo's default visible groups.
@@ -1894,8 +1893,6 @@ def parse_mjcf(
             shape_cfg.has_shape_collision = not just_visual
             shape_cfg.has_particle_collision = not just_visual
             shape_cfg.density = 0.0 if primitive_shell_inertia else geom_density
-            if primitive_shell_inertia:
-                shape_cfg.is_solid = False
 
             # Respect MJCF contype/conaffinity=0: disable automatic broadphase contacts
             # while keeping the shape as a collider for explicit <pair> contacts.
@@ -2341,7 +2338,7 @@ def parse_mjcf(
                 # MuJoCo rejects non-positive sizes; leave them to the solid path rather than divide by zero area.
                 if min(shell_size) > 0.0:
                     unit_area, unit_inertia = _compute_mjcf_primitive_shell_inertia(geom_type, shell_size, 1.0)
-                    shell_mass = geom_mass_explicit if geom_mass_explicit is not None else shell_density * unit_area
+                    shell_mass = geom_mass_explicit if geom_mass_explicit is not None else geom_density * unit_area
                     if shell_mass > 0.0:
                         shape_builder._update_body_mass(link, shell_mass, unit_inertia * shell_mass, tf.p, tf.q)
                     explicit_mass_handled = geom_mass_explicit is not None
