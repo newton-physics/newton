@@ -3,8 +3,6 @@
 
 """Host-side graph utilities shared by the Kamino solvers."""
 
-from __future__ import annotations
-
 import numpy as np
 
 ###

@@ -17,6 +17,7 @@ This module provides a front-end defined by:
 """
 
 from .euler import IntegratorEuler
+from .integrator import ContactDetector
 from .moreau import IntegratorMoreauJean
 
 ##
@@ -24,6 +25,7 @@ from .moreau import IntegratorMoreauJean
 ##
 
 __all__ = [
+    "ContactDetector",
     "IntegratorEuler",
     "IntegratorMoreauJean",
 ]

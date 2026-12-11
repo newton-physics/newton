@@ -244,33 +244,6 @@ def distance_point_to_plane(point, plane_pos, plane_normal):
     return np.dot(point - plane_pos, plane_normal)
 
 
-def distance_point_to_ellipsoid(point, ellipsoid_pos, ellipsoid_rot, semi_axes):
-    """Calculate approximate distance from a point to an ellipsoid surface.
-
-    Args:
-        point: Point to check (world space)
-        ellipsoid_pos: Ellipsoid center position
-        ellipsoid_rot: Ellipsoid rotation matrix (3x3)
-        semi_axes: Semi-axes (a, b, c) along local x, y, z
-
-    Returns:
-        Approximate distance to ellipsoid surface
-    """
-    # Transform point to ellipsoid local coordinates
-    local_point = np.dot(ellipsoid_rot.T, point - ellipsoid_pos)
-
-    # Scale to unit sphere
-    a, b, c = semi_axes
-    scaled_point = local_point / np.array([a, b, c])
-
-    # Distance from unit sphere surface
-    dist_to_unit_sphere = np.linalg.norm(scaled_point) - 1.0
-
-    # Approximate distance (this is not exact but good enough for tests)
-    avg_scale = (a + b + c) / 3.0
-    return dist_to_unit_sphere * avg_scale
-
-
 def check_surface_reconstruction(contact_pos, normal, penetration_depth, dist_func_a, dist_func_b, tolerance=0.08):
     """Verify that contact position is at midpoint between surfaces.
 

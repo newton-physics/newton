@@ -1,1 +1,0 @@
-Add `Model.get_attribute_notify_flags()` to look up the `ModelFlags` to pass to `notify_model_changed()` after editing a built-in or custom model attribute, the `ModelBuilder.CustomAttribute.notify_flags` field and `Model.AttributeSpec.notify_flags` that declare them, and `ModelFlags.NONE`.
