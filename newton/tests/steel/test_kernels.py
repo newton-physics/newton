@@ -2442,7 +2442,8 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
     world_J[0, :chain_rows, :n], world_Y[0, :chain_rows, :n] = J, J * inverse_mass
     if deferred:
         block = np.eye(idle_dofs) + 1 / idle_dofs
-        world_J[0, chain_rows:, -idle_dofs:], world_Y[0, chain_rows:, -idle_dofs:] = block, block
+        idle = slice(used_dofs - idle_dofs, used_dofs)
+        world_J[0, chain_rows:rows, idle], world_Y[0, chain_rows:rows, idle] = block, block
     row_types = np.full((1, row_capacity), connect, np.int32)
     velocity = np.zeros(dofs)
     velocity[:n] = v_in
