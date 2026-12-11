@@ -364,7 +364,11 @@ def build_group_reduction_config(
         voxel_grids = build_group_voxel_grids(model, shape_group)
         # Automatic coverage keys a pair by bin, voxel and depth bucket, so each pair owns several entries.
         voxels = int(np.prod(voxel_grids["group_resolution"], axis=1).max(initial=1))
-        pair_entries = GROUP_AUTO_BINS_PER_PAIR * voxels * GROUP_AUTO_DEPTH_BUCKETS
+        # Single-collider pairs supply one manifold each. Keep their original sizing heuristic and
+        # reserve the full depth fan-out only when a group can aggregate multiple manifolds.
+        primitive_group_sizes = np.bincount(shape_group[primitive_shapes], minlength=group_count)
+        depth_budget = GROUP_AUTO_DEPTH_BUCKETS if primitive_group_sizes.max(initial=0) > 1 else 2
+        pair_entries = GROUP_AUTO_BINS_PER_PAIR * voxels * depth_budget
     # Cap in float: an extreme size factor would overflow the integer conversion.
     capacity_request = min(
         float(max(group_pair_bound * pair_entries, group_budget)) * float(hashtable_size_factor), staging_capacity

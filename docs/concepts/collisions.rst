@@ -1456,7 +1456,8 @@ or the group table was too small and frames skipped reduction. Such a pass sets
 ``BodyPairReductionConfig.hashtable_size_factor`` to fit the table, and read
 :meth:`~CollisionPipeline.body_pair_reduction_stats` for how close it runs to full.
 With automatic coverage the table reserves several entries per body pair (one
-per budgeted normal bin, voxel and depth bucket); lower ``hashtable_size_factor``
+per budgeted normal bin, voxel and depth bucket). Scenes with compound collider
+groups budget for the full depth fan-out. Lower ``hashtable_size_factor``
 when :meth:`~CollisionPipeline.body_pair_reduction_stats` shows a table far
 larger than ``max_hashtable_entries``.
 
