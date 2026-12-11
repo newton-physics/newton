@@ -1,0 +1,407 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""MuJoCo Warp collision regressions adapted to Newton-generated contacts.
+
+Upstream MuJoCo Warp revision d3c196cf5ca7d3a6c0eb7549b8c733319f982c5a.
+The fixture file identifies the source test for each imported MJCF scene.
+"""
+
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton.solvers import SolverMuJoCo
+from newton.tests.unittest_utils import MUJOCO_MODULES, requires
+
+_FIXTURES = Path(__file__).resolve().parents[1] / "assets" / "mjwarp_collision.xml"
+
+
+def _has_distinct_matches(matches):
+    """Find a distinct reference contact for every Newton contact."""
+    assigned = {}
+
+    def assign(contact, visited):
+        for reference in np.flatnonzero(matches[contact]):
+            if reference in visited:
+                continue
+            visited.add(reference)
+            if reference not in assigned or assign(assigned[reference], visited):
+                assigned[reference] = contact
+                return True
+        return False
+
+    return all(assign(contact, set()) for contact in range(len(matches)))
+
+
+def _builder(xml=None):
+    builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+    builder.default_shape_cfg.gap = 0.0
+    if xml is not None:
+        builder.add_mjcf(xml)
+    return builder
+
+
+@unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
+@requires(*MUJOCO_MODULES)
+class TestMuJoCoWarpCollision(unittest.TestCase):
+    def _step(self, builder, *, velocities=None, speculative=False, reduce_contacts=True, dt=0.001):
+        model = builder.finalize(device="cuda:0")
+        solver = SolverMuJoCo(
+            model,
+            use_mujoco_contacts=False,
+            use_speculative_contacts=speculative,
+            integrator="euler",
+            nconmax=64,
+            njmax=256,
+        )
+        pipeline = newton.CollisionPipeline(
+            model,
+            broad_phase="explicit",
+            reduce_contacts=reduce_contacts,
+            speculative_contact_gap_max=0.6 if speculative else 0.0,
+        )
+        state, next_state = model.state(), model.state()
+        if velocities is not None:
+            state.joint_qd.assign(np.asarray(velocities, dtype=np.float32).ravel())
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts, dt=dt)
+        solver.step(state, next_state, model.control(), contacts, dt)
+
+        data = solver.mjw_data
+        count = int(data.nacon.numpy()[0])
+        self.assertEqual(count, int(contacts.rigid_contact_count.numpy()[0]))
+        self.assertLess(count, data.naconmax)
+        self.assertTrue(np.isfinite(next_state.joint_q.numpy()).all())
+        self.assertTrue(np.isfinite(next_state.joint_qd.numpy()).all())
+        dist = data.contact.dist.numpy()[:count]
+        pos = data.contact.pos.numpy()[:count]
+        normals = data.contact.frame.numpy()[:count, 0]
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.0, atol=2e-5)
+        self.assertTrue(np.isfinite(dist).all())
+        self.assertTrue(np.isfinite(pos).all())
+        return solver, next_state, dist, pos, normals
+
+    def _reference(self, xml):
+        import mujoco
+
+        model = mujoco.MjModel.from_xml_string(xml)
+        data = mujoco.MjData(model)
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_collision(model, data)
+        return data
+
+    @requires("scipy")
+    def test_contact_geometry_against_mujoco(self):
+        """Compare mesh, heightfield, and cylinder witnesses after solver contact conversion."""
+        cases = ET.parse(_FIXTURES).findall("./suite/case")
+        self.assertTrue(cases)
+        for case in cases:
+            with self.subTest(case=case.attrib["name"]):
+                xml = ET.tostring(case.find("mujoco"), encoding="unicode")
+                builder = _builder(xml)
+                if case.get("hull") == "true":
+                    builder.approximate_meshes(raise_on_failure=True)
+                _, _, dist, pos, normals = self._step(builder)
+                self._check_fixture(case, self._reference(xml), dist, pos, normals)
+
+    def _check_fixture(self, case, ref, dist, pos, normals):
+        if "count" in case.attrib:
+            self.assertEqual(len(dist), int(case.attrib["count"]))
+        self.assertEqual(bool(len(dist)), bool(ref.ncon))
+        if len(dist) == 0:
+            return
+        atol = float(case.get("atol", "5e-5"))
+        np.testing.assert_allclose(dist.min(), ref.contact.dist.min(), atol=atol, rtol=0)
+        check = case.get("check")
+        if check == "depth":
+            return
+
+        # Compare normals independently of collider and geom ordering.
+        ref_normals = ref.contact.frame[:, :3]
+        agreement = np.abs(normals @ ref_normals.T)
+        np.testing.assert_allclose(agreement.max(axis=1), 1.0, atol=2e-3, rtol=0)
+        if check == "side_witness":
+            self._check_cylinder_box_side_witnesses(case, dist, pos, normals, atol)
+        if check == "manifold":
+            self.assertEqual(len(dist), ref.ncon)
+            distance_error = np.abs(dist[:, None] - ref.contact.dist)
+            position_error = np.linalg.norm(pos[:, None] - ref.contact.pos, axis=2)
+            matches = (distance_error <= atol) & (position_error <= 4 * atol) & (agreement >= 0.998)
+            self.assertTrue(_has_distinct_matches(matches), f"No one-to-one contact pairing:\n{matches}")
+
+    def _check_cylinder_box_side_witnesses(self, case, dist, pos, normals, atol):
+        cylinder = case.find("./mujoco/worldbody/geom")
+        box = case.find("./mujoco/worldbody/body/geom")
+        radius, half_height = np.fromstring(cylinder.attrib["size"], sep=" ")
+        box_center = np.fromstring(box.attrib["pos"], sep=" ")
+        box_half_size = np.fromstring(box.attrib["size"], sep=" ")
+
+        # Orient the normals from the box's +X face toward the cylinder.
+        half_delta = 0.5 * dist[:, None] * normals * np.sign(normals[:, :1])
+        box_witnesses = pos - half_delta - box_center
+        cylinder_witnesses = pos + half_delta
+        np.testing.assert_allclose(box_witnesses[:, 0], box_half_size[0], atol=atol, rtol=0)
+        self.assertTrue((np.abs(box_witnesses[:, 1:]) <= box_half_size[1:] + atol).all())
+        np.testing.assert_allclose(np.linalg.norm(cylinder_witnesses[:, :2], axis=1), radius, atol=atol, rtol=0)
+        overlap = (
+            max(-half_height, box_center[2] - box_half_size[2]),
+            min(half_height, box_center[2] + box_half_size[2]),
+        )
+        np.testing.assert_allclose(np.sort(cylinder_witnesses[:, 2]), overlap, atol=atol, rtol=0)
+
+    def test_heightfield_sparse_subgrid_worlds(self):
+        """Keep contacts on the narrow diagonal of a heightfield in the overlapping world."""
+        # MuJoCo Warp collision_driver_test.py::CollisionTest.test_hfield_sparse_subgrid_{contacts,no_overflow}.
+        for resolution in (9, 40):
+            with self.subTest(resolution=resolution):
+                template = _builder(f"""
+                    <mujoco>
+                      <asset><hfield name="terrain" nrow="{resolution}" ncol="{resolution}" size="1 1 .1 .1"/></asset>
+                      <worldbody>
+                        <body pos="0 0 .095" euler="0 0 45">
+                          <freejoint/><geom type="box" size=".9 .02 .1"/>
+                        </body>
+                        <geom type="hfield" hfield="terrain"/>
+                      </worldbody>
+                    </mujoco>
+                    """)
+                raised = wp.transform(wp.vec3(0.0, 0.0, 1.0))
+                builder = _builder()
+                builder.add_world(template)
+                template.joint_q[:3] = (0.0, 0.0, 1.095)
+                template.body_q[0] = raised * template.body_q[0]
+                builder.add_world(template)
+                with self.assertWarnsRegex(newton.NewtonWarning, "Heightfield-vs-heightfield"):
+                    solver, _, dist, pos, normals = self._step(builder)
+                self.assertGreaterEqual(len(dist), 4)
+                np.testing.assert_array_equal(solver.mjw_data.contact.worldid.numpy()[: len(dist)], 0)
+                np.testing.assert_allclose(dist.min(), -0.005, atol=1e-6)
+                np.testing.assert_allclose(np.abs(normals[:, 2]), 1.0, atol=1e-6)
+                self.assertLess(pos[:, 0].min(), -0.5)
+                self.assertGreater(pos[:, 0].max(), 0.5)
+
+    @requires("scipy")
+    def test_fast_convex_geoms(self):
+        """Arrest six fast convex shapes at a thin support with Newton speculative contacts."""
+        # MuJoCo Warp collision_speculative_test.py::CollisionSpeculativeTest.test_high_speed_convex_geoms_no_tunnel.
+        xml = """
+        <mujoco>
+          <option gravity="0 0 0"/>
+          <asset><mesh name="octa" vertex=".04 0 0 -.04 0 0 0 .04 0 0 -.04 0 0 0 .04 0 0 -.04"/></asset>
+          <worldbody>
+            <geom name="wall" type="box" size="3 1 .02"/>
+            <body pos="-1.5 0 .25"><freejoint/><geom type="sphere" size=".04" mass="1"/></body>
+            <body pos="-.9 0 .25"><freejoint/><geom type="box" size=".04 .04 .04" mass="1"/></body>
+            <body pos="-.3 0 .25"><freejoint/><geom type="capsule" size=".03 .02" mass="1"/></body>
+            <body pos=".3 0 .25"><freejoint/><geom type="cylinder" size=".04 .04" mass="1"/></body>
+            <body pos=".9 0 .25"><freejoint/><geom type="ellipsoid" size=".04 .03 .04" mass="1"/></body>
+            <body pos="1.5 0 .25"><freejoint/><geom type="mesh" mesh="octa" mass="1"/></body>
+          </worldbody>
+        </mujoco>
+        """
+        builder = _builder(xml)
+        velocities = [(0.0, 0.0, -50.0, 0.0, 0.0, 0.0)] * 6
+        _, state, dist, _, _ = self._step(builder, velocities=velocities, dt=0.01)
+        self.assertEqual(len(dist), 0)
+        np.testing.assert_allclose(state.body_q.numpy()[:, 2], -0.25, atol=1e-6)
+
+        solver, state, dist, _, normals = self._step(builder, velocities=velocities, speculative=True, dt=0.01)
+        self.assertGreaterEqual(len(dist), 6)
+        self.assertTrue((dist > 0).all())
+        self.assertTrue((state.body_q.numpy()[:, 2] > 0.02).all())
+        self.assertTrue((state.body_q.numpy()[:, 2] < 0.25).all())
+        np.testing.assert_allclose(np.abs(normals[:, 2]), 1.0, atol=2e-3)
+        np.testing.assert_array_equal(solver.mjw_data.contact.dim.numpy()[: len(dist)], 1)
+
+    def test_speculative_large_world_offset(self):
+        """Preserve thin-card collision geometry after translating both boxes by 200 m."""
+        # MuJoCo Warp collision_speculative_test.py::CollisionSpeculativeTest.test_large_world_offset_invariance.
+        samples = []
+        for offset in (0, 200):
+            builder = _builder(f"""
+                <mujoco>
+                  <option gravity="0 0 0"/>
+                  <worldbody>
+                    <geom type="box" pos="{offset} {offset} {offset}" size=".026 .014 .0032"/>
+                    <body pos="{offset} {offset} {offset + 0.00385}" euler=".2 .1 0">
+                      <freejoint/><geom type="box" size=".032 .047 .00035" mass=".002"/>
+                    </body>
+                  </worldbody>
+                </mujoco>
+                """)
+            _, _, dist, pos, normals = self._step(builder, velocities=[(0, 0, -2, 0, 0, 0)], speculative=True, dt=0.008)
+            self.assertTrue((dist > 0).all())
+            local_pos = pos - offset
+            # A refined witness can coincide with a clipped corner.
+            corners, indices = np.unique(np.sign(local_pos[:, :2]), axis=0, return_index=True)
+            np.testing.assert_array_equal(corners, [[-1, -1], [-1, 1], [1, -1], [1, 1]])
+            samples.append((dist[indices], local_pos[indices], normals[indices]))
+        (near_dist, near_pos, near_normals), (far_dist, far_pos, far_normals) = samples
+        np.testing.assert_allclose(far_dist, near_dist, atol=3e-5)
+        np.testing.assert_allclose(far_pos, near_pos, atol=3e-5)
+        np.testing.assert_allclose(far_normals, near_normals, atol=1e-5)
+
+    def test_box_triangle_symmetry(self):
+        """Preserve contact depth and corner witnesses under box symmetry rotations."""
+        # MuJoCo Warp collision_primitive_core_test.py::BoxTriangleTest.test_box_contacts_invariant_to_box_symmetry.
+        triangle = newton.Mesh([[-1, -1, 0], [1, -1, 0], [0, 1.5, 0]], [0, 1, 2], compute_inertia=False)
+        reference_corners = None
+        # Use exact half-turn quaternions so the coplanar face stays level.
+        for rotation in (wp.quat_identity(), wp.quat(1, 0, 0, 0), wp.quat(0, 0, 1, 0)):
+            with self.subTest(rotation=rotation):
+                builder = _builder()
+                cfg = builder.ShapeConfig(margin=0.0, gap=0.001)
+                builder.add_shape_mesh(-1, mesh=triangle, cfg=cfg)
+                body = builder.add_body(xform=wp.transform(wp.vec3(0, 0, 0.1005), rotation))
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg)
+                # Equally deep corners can tie during mesh contact reduction.
+                _, _, dist, pos, normals = self._step(builder, reduce_contacts=False)
+                self.assertEqual(len(dist), 4)
+                np.testing.assert_allclose(dist, 0.0005, atol=1e-6)
+                np.testing.assert_allclose(np.abs(pos[:, :2]), 0.1, atol=1e-6)
+                corners = {tuple(signs) for signs in np.sign(pos[:, :2])}
+                self.assertEqual(len(corners), len(pos), "Duplicate contact corners")
+                if reference_corners is None:
+                    reference_corners = corners
+                else:
+                    self.assertSetEqual(corners, reference_corners)
+                np.testing.assert_allclose(pos[:, 2], 0.00025, atol=1e-6)
+                np.testing.assert_allclose(normals, [[0, 0, 1]] * len(dist), atol=1e-6)
+
+    def test_speculative_rotating_capsule(self):
+        """Keep a capsule above a plane when only angular velocity drives the impact."""
+        # MuJoCo Warp collision_speculative_test.py::CollisionSpeculativeTest.test_moving_pair_and_rotational_sweep.
+        builder = _builder("""
+            <mujoco>
+              <option gravity="0 0 0"/>
+              <worldbody>
+                <geom type="plane" pos="0 0 -1" size="0 0 .01"/>
+                <body pos="-2 0 -.90">
+                  <freejoint/>
+                  <geom type="capsule" size=".02 .2" quat=".70710678 0 .70710678 0"/>
+                </body>
+              </worldbody>
+            </mujoco>
+            """)
+        dt = 0.01
+        velocities = [(0, 0, 0, 0, 100, 0)]
+        for speculative in (False, True):
+            with self.subTest(speculative=speculative):
+                solver, state, dist, _, normals = self._step(
+                    builder, velocities=velocities, speculative=speculative, dt=dt
+                )
+                pose = state.body_q.numpy()[0]
+                capsule_axis = wp.quat_rotate(wp.quat(*pose[3:]), wp.vec3(1, 0, 0))
+                lowest_z = float(pose[2]) - 0.2 * abs(capsule_axis[2]) - 0.02
+                if speculative:
+                    np.testing.assert_allclose(dist, [0.08], atol=1e-6)
+                    np.testing.assert_allclose(np.abs(normals), [[0, 0, 1]], atol=1e-6)
+                    self.assertEqual(int(solver.mjw_data.nefc.numpy()[0]), 1)
+                    self.assertGreater(lowest_z, -1.0)
+                else:
+                    self.assertEqual(len(dist), 0)
+                    self.assertLess(lowest_z, -1.05)
+
+    def test_capsule_triangle_shaft_features(self):
+        """Resolve shaft contact with a triangle edge, a vertex, and a coplanar face."""
+        # MuJoCo Warp collision_primitive_core_test.py::CapsuleTriangleTest.
+        for label, center, angle, vertices, half_height, expected_dist, expected_pos, expected_normal in (
+            (
+                "edge",
+                (0.5, -0.03, 0),
+                0.0,
+                [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+                0.5,
+                [-0.02],
+                [[0.5, 0.01, 0]],
+                [[0, -1, 0]],
+            ),
+            (
+                "vertex",
+                (0, 0, 0.1),
+                np.pi / 2,
+                [[0, 0, 0.06], [-0.05, 0, -0.2], [0.05, 0, -0.2]],
+                0.5,
+                [-0.01],
+                [[0, 0, 0.055]],
+                [[0, 0, 1]],
+            ),
+            (
+                "coplanar",
+                (0.5, 0.3, 0),
+                np.pi / 2,
+                [[0, 0, 0], [1, 0, 0], [0.5, 1, 0]],
+                0.15,
+                [-0.05, -0.05],
+                [[0.35, 0.3, -0.025], [0.65, 0.3, -0.025]],
+                [[0, 0, 1]] * 2,
+            ),
+        ):
+            with self.subTest(feature=label):
+                builder = _builder()
+                cfg = builder.ShapeConfig(margin=0.0, gap=0.005)
+                triangle = newton.Mesh(vertices, [0, 1, 2], compute_inertia=False)
+                builder.add_shape_mesh(-1, mesh=triangle, cfg=cfg)
+                rot = wp.quat_from_axis_angle(wp.vec3(0, 1, 0), angle)
+                body = builder.add_body(xform=wp.transform(wp.vec3(*center), rot))
+                builder.add_shape_capsule(body, radius=0.05, half_height=half_height, cfg=cfg)
+                _, _, dist, pos, normals = self._step(builder)
+                order = np.argsort(pos[:, 0])
+                np.testing.assert_allclose(dist[order], expected_dist, atol=1e-6)
+                np.testing.assert_allclose(pos[order], expected_pos, atol=1e-6)
+                np.testing.assert_allclose(normals[order], expected_normal, atol=1e-6)
+
+    def test_clipped_convex_contact_witnesses(self):
+        """Keep each clipped near-contact witness on its own cube surface."""
+        # MuJoCo Warp collision_driver_test.py::CollisionTest.test_clipped_contact_distance.
+        half = 0.01
+        mesh = newton.Mesh.create_box(half, half, half, duplicate_vertices=False)
+        corners = [wp.vec3(x, y, z) for x in (-half, half) for y in (-half, half) for z in (-half, half)]
+        builder = _builder()
+        poses = []
+        for tilt, axis, gap, x, y in (
+            (4.49, 5.676, 0.000885, 0.00213, 0.00364),
+            (4.43, 4.010, 0.000881, 0.00353, -0.00031),
+            (2.5, 3 * np.pi / 4 + 0.05, 0.0001, 0.001, -0.002),
+        ):
+            rotation = wp.quat_from_axis_angle(wp.vec3(np.cos(axis), np.sin(axis), 0), float(np.deg2rad(tilt)))
+            bottom = min(wp.quat_rotate(rotation, corner)[2] for corner in corners)
+            position = np.array([x, y, half - bottom + gap])
+            world = _builder()
+            cfg = world.ShapeConfig(margin=0.0005, gap=0.0)
+            world.add_shape_convex_hull(-1, mesh=mesh, cfg=cfg)
+            body = world.add_body(xform=wp.transform(wp.vec3(*position), rotation))
+            world.add_shape_convex_hull(body, mesh=mesh, cfg=cfg)
+            builder.add_world(world)
+            poses.append((position, rotation, gap))
+
+        solver, _, dist, midpoint, normals = self._step(builder)
+        worlds = solver.mjw_data.contact.worldid.numpy()[: len(dist)]
+        counts = np.bincount(worlds, minlength=len(poses))
+        np.testing.assert_array_equal(counts[:2], [1, 1])
+        self.assertGreaterEqual(counts[2], 2)
+        for world, (position, rotation, gap) in enumerate(poses):
+            with self.subTest(world=world):
+                select = worlds == world
+                distances = dist[select]
+                self.assertGreaterEqual(float(distances.min()), gap - 5e-7)
+                if len(distances) == 1:
+                    self.assertAlmostEqual(float(distances[0]), gap, delta=5e-7)
+                else:
+                    self.assertGreater(float(np.ptp(distances)), 1e-6)
+                self.assertTrue(np.all(distances < 0.001))
+                normals_up = normals[select] * np.sign(normals[select, 2:])
+                half_delta = 0.5 * distances[:, None] * normals_up
+                lower = midpoint[select] - half_delta
+                upper = midpoint[select] + half_delta
+                upper_local = np.array([wp.quat_rotate_inv(rotation, wp.vec3(*(p - position))) for p in upper])
+                np.testing.assert_allclose(lower[:, 2], half, atol=1e-7)
+                np.testing.assert_allclose(upper_local[:, 2], -half, atol=1e-7)
+                self.assertTrue(np.all(np.abs(lower[:, :2]) <= half + 1e-7))
+                self.assertTrue(np.all(np.abs(upper_local[:, :2]) <= half + 1e-7))
