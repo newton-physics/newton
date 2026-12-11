@@ -2405,6 +2405,9 @@ def test_momentum_chain_keeps_accuracy_at_intermediate_budgets(test, device):
 
 # Two bilateral rows that make the adjacent velocities of a three-DOF chain agree.
 _CHAIN_J = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
+# Padded (rows, dofs) capacities of the momentum sweep tests, so that they compile two kernels: one within a warp,
+# which keeps the eager rebuild at compile time, and one wide enough to defer it.
+_MOMENTUM_CAPACITIES = ((32, 32), (64, 64))
 
 
 def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False):
@@ -2416,7 +2419,9 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
     chain_rows, n = J.shape
     idle_dofs = 33 if deferred else 0  # One more than a CUDA warp.
     rows = chain_rows + idle_dofs
-    dofs = max(9, n + 6 * free_body + idle_dofs)
+    used_dofs = n + 6 * free_body + idle_dofs
+    # Rows past the world's count are never visited, and padded DOFs map to no velocity.
+    row_capacity, dofs = next((r, d) for r, d in _MOMENTUM_CAPACITIES if rows <= r and used_dofs <= d)
 
     def arr(value, dtype=float):
         return wp.array(np.asarray(value), dtype=dtype, device=device)
@@ -2425,7 +2430,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         return wp.zeros(shape, dtype=dtype, device=device)
 
     kernel = _get_pgs_solve_mf_gs_kernel(
-        rows,
+        row_capacity,
         1,
         dofs,
         wp.get_device(device).arch,
@@ -2433,23 +2438,23 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         shared_metadata=True,
         nesterov_momentum=True,
     )
-    world_J, world_Y = np.zeros((1, rows, dofs)), np.zeros((1, rows, dofs))
+    world_J, world_Y = np.zeros((1, row_capacity, dofs)), np.zeros((1, row_capacity, dofs))
     world_J[0, :chain_rows, :n], world_Y[0, :chain_rows, :n] = J, J * inverse_mass
     if deferred:
         block = np.eye(idle_dofs) + 1 / idle_dofs
         world_J[0, chain_rows:, -idle_dofs:], world_Y[0, chain_rows:, -idle_dofs:] = block, block
-    row_types = np.full((1, rows), connect, np.int32)
+    row_types = np.full((1, row_capacity), connect, np.int32)
     velocity = np.zeros(dofs)
     velocity[:n] = v_in
     dof_indices = np.full((1, dofs), -1, np.int32)
-    dof_indices[0, : n + 6 * free_body + idle_dofs] = np.arange(n + 6 * free_body + idle_dofs)
+    dof_indices[0, :used_dofs] = np.arange(used_dofs)
     meta = np.zeros((1, 4), np.int32)
     J_a, MiJt_a = np.zeros((1, 1, 6)), np.zeros((1, 1, 6))
     if free_body:
         velocity[5] = -1.0
         J_a[0, 0, 2], MiJt_a[0, 0, 2] = 1.0, 0.5
         meta[0] = (3 << 16) | 0xFFFF, np.float32(2.0).view(np.int32), 0, contact | (-1 << 8)
-    impulses = zeros((1, rows))
+    impulses = zeros((1, row_capacity))
     v_out = arr(velocity.astype(np.float32))
     wp.launch_tiled(
         kernel,
@@ -2457,15 +2462,15 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         inputs=[
             arr([rows], int),
             arr(dof_indices, int),
-            zeros((1, rows)),
+            zeros((1, row_capacity)),
             arr(np.einsum("wrd,wrd->wr", world_J, world_Y).astype(np.float32)),
             impulses,
             arr(world_J.astype(np.float32)),
             arr(world_Y.astype(np.float32)),
             arr(row_types, int),
-            arr(np.full((1, rows), -1, np.int32), int),
-            zeros((1, rows)),
-            *(zeros((1, rows)) for _ in range(5)),
+            arr(np.full((1, row_capacity), -1, np.int32), int),
+            zeros((1, row_capacity)),
+            *(zeros((1, row_capacity)) for _ in range(5)),
             arr([int(free_body)], int),
             arr([int(free_body)], int),
             arr(meta, int),
@@ -2475,13 +2480,13 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
             arr(MiJt_a.astype(np.float32)),
             zeros((1, 1, 6)),
             zeros((1, 1)),
-            arr(np.ones((1, rows), np.float32)),
+            arr(np.ones((1, row_capacity), np.float32)),
             zeros((1, 1)),
-            arr(np.full((1, rows), -1, np.int32), int),
-            zeros((1, rows)),
-            zeros((1, rows)),
+            arr(np.full((1, row_capacity), -1, np.int32), int),
+            zeros((1, row_capacity)),
+            zeros((1, row_capacity)),
             zeros((1, 1)),
-            zeros((1, 2 * (rows + 1))),
+            zeros((1, 2 * (row_capacity + 1))),
             iterations,
             1.0,
             0,
