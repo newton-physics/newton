@@ -6089,18 +6089,20 @@ def test_edge_face_passes_box(test, device):
     face_fallback_tids = wp.empty(len(face_pairs), dtype=wp.int32, device=device)
     face_fallback_count = wp.zeros(1, dtype=wp.int32, device=device)
     # Isolated launch (no particle pass), so this pass's tids start at 0.
-    launch_soft_ef_contacts(
-        model=model,
-        state=state,
-        contacts=contacts,
-        margin=0.1,
-        device=device,
-        edge_pairs=edge_pairs,
-        face_pairs=face_pairs,
-        sdf_fallback_tids=face_fallback_tids,
-        sdf_fallback_count=face_fallback_count,
-        n_particle_pairs=0,
-    )
+    with wp.Tape() as tape:
+        launch_soft_ef_contacts(
+            model=model,
+            state=state,
+            contacts=contacts,
+            margin=0.1,
+            device=device,
+            edge_pairs=edge_pairs,
+            face_pairs=face_pairs,
+            sdf_fallback_tids=face_fallback_tids,
+            sdf_fallback_count=face_fallback_count,
+            n_particle_pairs=0,
+        )
+    test.assertEqual(tape.launches, [])
     # Small candidate sets stay fused instead of paying compaction launch overhead.
     test.assertEqual(int(face_fallback_count.numpy()[0]), 0)
 
