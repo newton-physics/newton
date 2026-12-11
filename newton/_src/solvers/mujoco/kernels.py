@@ -10,6 +10,7 @@ from typing import Any
 import warp as wp
 
 from ...core.types import vec5
+from ...geometry.heightfield_recovery import heightfield_recovery_speed
 from ...geometry.inertia import _eig_inertia
 from ...geometry.sdf_planar_recovery import (
     MeshRecoveryData,
@@ -556,6 +557,32 @@ def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) ->
 
 
 @wp.func
+def _limit_heightfield_solref(
+    solref: wp.vec2, solimp: vec5, depth: float, speed: float, dt: float, refsafe: bool
+) -> wp.vec2:
+    """Cap penetration recovery by reducing stiffness while retaining contact damping."""
+    if depth <= 0.0 or not wp.isfinite(speed):
+        return solref
+    stiffness = -solref[0]
+    damping = -solref[1]
+    if solref[0] > 0.0:
+        timeconst = solref[0]
+        if refsafe:
+            timeconst = wp.max(timeconst, 2.0 * dt)
+        stiffness = 1.0 / (timeconst * timeconst * solref[1] * solref[1])
+        damping = 2.0 / timeconst
+    imp_max = wp.clamp(solimp[1], 0.0001, 0.9999)
+    # MuJoCo scales stiffness by 1/dmax^2 and damping by 1/dmax.
+    # Bound their ratio times depth, the spring-damper's separating speed.
+    bound = damping * speed * imp_max / depth
+    if stiffness <= bound:
+        return solref
+    if damping <= 0.0:
+        damping = imp_max / dt
+    return wp.vec2(-wp.min(stiffness, damping * speed * imp_max / depth), -damping)
+
+
+@wp.func
 def kinematic_point_velocity(
     body_rootid: wp.array[int],
     body_mocapid: wp.array[int],
@@ -601,6 +628,7 @@ def kinematic_surface_velocity(
 def convert_newton_contacts_to_mjwarp_kernel(
     body_q: wp.array[wp.transform],
     shape_body: wp.array[int],
+    shape_types: wp.array[int],
     body_flags: wp.array[int],
     # Model:
     geom_bodyid: wp.array[int],
@@ -964,6 +992,15 @@ def convert_newton_contacts_to_mjwarp_kernel(
             dt = world_timestep[worldid % world_timestep.shape[0]]
             solref = _recovery_solref(recovery.contacts[recovery_slot].thickness, margin - dist, dt, solimp)
 
+        solref = _limit_heightfield_solref(
+            solref,
+            solimp,
+            margin - dist,
+            heightfield_recovery_speed(shape_types, shape_a, shape_b),
+            world_timestep[worldid % world_timestep.shape[0]],
+            refsafe and not is_discrete,
+        )
+
         cid = wp.atomic_add(nacon_out, 0, 1)
         if cid >= naconmax:
             tid_to_cid[tid] = -1
@@ -1085,6 +1122,14 @@ def convert_newton_contacts_to_mjwarp_kernel(
             frame = contact_frame_out[cid]
             contact_surfacevel_out[cid] = wp.vec3(
                 wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
+            )
+        speed = heightfield_recovery_speed(shape_types, shape_a, shape_b)
+        depth = contact_includemargin_out[cid] - dist
+        if wp.isfinite(speed):
+            world = contact_worldid_out[cid]
+            dt = world_timestep[world % world_timestep.shape[0]]
+            contact_solref_out[cid] = _limit_heightfield_solref(
+                contact_solref_out[cid], contact_solimp_out[cid], depth, speed, dt, refsafe and not is_discrete
             )
         if recovery.keys.shape[0]:
             slot = active_recovery_contact(recovery, gen, shape_a, shape_b, X_wb_a, X_wb_b, n)

@@ -18,7 +18,18 @@ HEIGHTFIELD_RECOVERY_DEPTH = wp.constant(2.0)
 """Downward extension [m] of the heightfield's collision broad-phase bounds."""
 
 HEIGHTFIELD_RECOVERY_SPEED = wp.constant(1.0)
-"""XPBD target speed limit [m/s] for heightfield push-out."""
+"""Per-contact target speed limit [m/s] for heightfield penetration recovery."""
+
+
+@wp.func
+def heightfield_recovery_speed(shape_types: wp.array[int], shape_a: int, shape_b: int) -> float:
+    """Return the penetration recovery limit for a shape pair."""
+    if shape_a >= 0 and shape_types[shape_a] == GeoType.HFIELD:
+        return HEIGHTFIELD_RECOVERY_SPEED
+    if shape_b >= 0 and shape_types[shape_b] == GeoType.HFIELD:
+        return HEIGHTFIELD_RECOVERY_SPEED
+    return wp.inf
+
 
 _CAST_TOLERANCE = wp.constant(1.0e-5)
 _FOOTPRINT_TOLERANCE = wp.constant(1.0e-5)
@@ -87,17 +98,17 @@ def _mean_normal(field: HeightfieldData, elevations: wp.array[float], cells: wp.
     return wp.normalize(total)
 
 
-def create_heightfield_recovery(support_func: Any, writer_func: Any):
-    """Create recovery contacts that cast a buried shape out of a heightfield top triangle.
+@wp.struct
+class HeightfieldRecovery:
+    """Cache the shared escape direction and owning triangle of one shape pair."""
 
-    The shape is cast along an escape direction chosen per shape pair, either the mean
-    normal of the faces under it or the heightfield's local +Z.
-    """
-    # Callers cache convex-hull interior points in ``shape.center``; reuse them
-    # instead of rescanning the hull vertices on every GJK call of the cast.
-    solve_gjk = create_solve_closest_distance(
-        support_func, create_support_map_function(support_func, use_precomputed_center=True)
-    )
+    escape: wp.vec3
+    owner: int
+    # -2: ordinary prism contacts; -1: outside the grid; otherwise the owning triangle.
+
+
+def create_heightfield_recovery_prepare(support_func: Any):
+    """Create the burial and escape-direction query run once per broad-phase pair."""
 
     @wp.func
     def sweep_travel(
@@ -138,6 +149,129 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
                     )
                     travel = wp.max(travel, wp.dot(corner - position - deepest, normal) / wp.dot(normal, escape))
         return travel
+
+    @wp.func
+    def prepare(
+        shape: Any,
+        field: HeightfieldData,
+        elevations: wp.array[float],
+        field_transform: wp.transform,
+        position: wp.vec3,
+        orientation: wp.quat,
+        provider: Any,
+    ) -> HeightfieldRecovery:
+        result = HeightfieldRecovery()
+        result.owner = -2
+        result.escape = wp.vec3(0.0, 0.0, 1.0)
+        if shape.shape_type == GeoType.PLANE:
+            return result
+        field_rotation = wp.transform_get_rotation(field_transform)
+        local_position = wp.quat_rotate_inv(field_rotation, position - wp.transform_get_translation(field_transform))
+        center = local_position
+        if shape.shape_type == GeoType.CONVEX_MESH:
+            center += wp.quat_rotate_inv(field_rotation, wp.quat_rotate(orientation, shape.center))
+        rim = wp.abs(center[0]) > field.hx or wp.abs(center[1]) > field.hy
+        if not rim:
+            if not heightfield_point_below(field, elevations, center):
+                return result
+            world_up = wp.quat_rotate(field_rotation, wp.vec3(0.0, 0.0, 1.0))
+            local_up = wp.quat_rotate_inv(orientation, world_up)
+            highest = support_func(shape, local_up, provider)
+            highest = local_position + wp.quat_rotate_inv(field_rotation, wp.quat_rotate(orientation, highest))
+            # Test the highest point both over the center and over its own
+            # footprint position: on a slope a long shape can be buried
+            # everywhere while its top rises above the surface over the center.
+            top_over_center = wp.vec3(center[0], center[1], highest[2])
+            top_in_footprint = wp.vec3(
+                wp.clamp(highest[0], -field.hx, field.hx), wp.clamp(highest[1], -field.hy, field.hy), highest[2]
+            )
+            if not heightfield_point_below(field, elevations, top_over_center) and not heightfield_point_below(
+                field, elevations, top_in_footprint
+            ):
+                return result
+
+            # Bounds of the shape in heightfield-local space.
+            lower = local_position
+            upper = local_position
+            for axis in range(3):
+                local_axis = wp.vec3(0.0)
+                local_axis[axis] = 1.0
+                world_axis = wp.quat_rotate(field_rotation, local_axis)
+                shape_axis = wp.quat_rotate_inv(orientation, world_axis)
+                upper[axis] += wp.dot(support_func(shape, shape_axis, provider), shape_axis)
+                lower[axis] += wp.dot(support_func(shape, -shape_axis, provider), shape_axis)
+
+            # The triangle under the interior point always yields a contact.
+            dx = 2.0 * field.hx / wp.float32(field.ncol - 1)
+            dy = 2.0 * field.hy / wp.float32(field.nrow - 1)
+            col_f = (center[0] + field.hx) / dx
+            row_f = (center[1] + field.hy) / dy
+            col = wp.min(wp.int32(col_f), field.ncol - 2)
+            row = wp.min(wp.int32(row_f), field.nrow - 2)
+            sub = int(0)
+            if col_f - wp.float32(col) < row_f - wp.float32(row):
+                sub = 1
+            result.owner = (row * (field.ncol - 1) + col) * 2 + sub
+
+            # A contact pushed along ``u`` reports the penetration below a face
+            # with normal ``n`` as ``depth / dot(n, u)``. Prefer the mean normal
+            # of the faces under the shape over +Z when its worst ``dot(n, u)``
+            # is larger: on a planar slope it is the face normal and the depth is
+            # exact, while in a symmetric valley it is +Z itself.
+            cells = _cell_range(field, lower, upper)
+            if _cell_count(cells) <= _ESCAPE_MAX_CELLS:
+                mean = _mean_normal(field, elevations, cells)
+                worst_mean, worst_up = _escape_margins(field, elevations, cells, mean)
+                if worst_mean > worst_up:
+                    # A tilted push also moves the shape sideways, through terrain
+                    # outside its footprint. Bound that travel over every face
+                    # under the shape, as the reported depths can come from any
+                    # of them, and keep the tilt only if it still beats
+                    # +Z over every cell the shape sweeps and the path stays on
+                    # the grid. Along +Z the footprint does not move, and every
+                    # face has n.z > 0, so the shape always leaves the terrain.
+                    travel = sweep_travel(
+                        field,
+                        elevations,
+                        cells,
+                        shape,
+                        local_position,
+                        wp.quat_inverse(field_rotation) * orientation,
+                        mean,
+                        provider,
+                    )
+                    shift = travel * wp.vec3(mean[0], mean[1], 0.0)
+                    swept_lower = wp.min(lower, lower + shift)
+                    swept_upper = wp.max(upper, upper + shift)
+                    on_grid = (
+                        swept_lower[0] >= -field.hx
+                        and swept_upper[0] <= field.hx
+                        and swept_lower[1] >= -field.hy
+                        and swept_upper[1] <= field.hy
+                    )
+                    swept = _cell_range(field, swept_lower, swept_upper)
+                    if on_grid and _cell_count(swept) <= _ESCAPE_MAX_CELLS:
+                        worst_mean, worst_up = _escape_margins(field, elevations, swept, mean)
+                        if worst_mean > worst_up:
+                            result.escape = mean
+        if rim:
+            result.owner = -1
+        return result
+
+    return prepare
+
+
+def create_heightfield_recovery(support_func: Any, writer_func: Any):
+    """Create recovery contacts that cast a buried shape out of a heightfield top triangle.
+
+    The shape is cast along an escape direction chosen per shape pair, either the mean
+    normal of the faces under it or the heightfield's local +Z.
+    """
+    # Callers cache convex-hull interior points in ``shape.center``; reuse them
+    # instead of rescanning the hull vertices on every GJK call of the cast.
+    solve_gjk = create_solve_closest_distance(
+        support_func, create_support_map_function(support_func, use_precomputed_center=True)
+    )
 
     @_cast_func
     def recover(
@@ -287,105 +421,20 @@ def create_heightfield_recovery(support_func: Any, writer_func: Any):
         position: wp.vec3,
         orientation: wp.quat,
         pair: wp.vec3i,
+        recovery: HeightfieldRecovery,
         margin_a: float,
         margin_b: float,
         gap: float,
         provider: Any,
         writer: Any,
     ) -> bool:
-        if shape.shape_type == GeoType.PLANE:
+        if recovery.owner == -2:
             return False
         field_rotation = wp.transform_get_rotation(field_transform)
         local_position = wp.quat_rotate_inv(field_rotation, position - wp.transform_get_translation(field_transform))
-        center = local_position
-        if shape.shape_type == GeoType.CONVEX_MESH:
-            center += wp.quat_rotate_inv(field_rotation, wp.quat_rotate(orientation, shape.center))
-        rim = wp.abs(center[0]) > field.hx or wp.abs(center[1]) > field.hy
-        owner = bool(False)
-        escape = wp.vec3(0.0, 0.0, 1.0)
-        if not rim:
-            if not heightfield_point_below(field, elevations, center):
-                return False
-            world_up = wp.quat_rotate(field_rotation, wp.vec3(0.0, 0.0, 1.0))
-            local_up = wp.quat_rotate_inv(orientation, world_up)
-            highest = support_func(shape, local_up, provider)
-            highest = local_position + wp.quat_rotate_inv(field_rotation, wp.quat_rotate(orientation, highest))
-            # Test the highest point both over the center and over its own
-            # footprint position: on a slope a long shape can be buried
-            # everywhere while its top rises above the surface over the center.
-            top_over_center = wp.vec3(center[0], center[1], highest[2])
-            top_in_footprint = wp.vec3(
-                wp.clamp(highest[0], -field.hx, field.hx), wp.clamp(highest[1], -field.hy, field.hy), highest[2]
-            )
-            if not heightfield_point_below(field, elevations, top_over_center) and not heightfield_point_below(
-                field, elevations, top_in_footprint
-            ):
-                return False
-
-            # Bounds of the shape in heightfield-local space.
-            lower = local_position
-            upper = local_position
-            for axis in range(3):
-                local_axis = wp.vec3(0.0)
-                local_axis[axis] = 1.0
-                world_axis = wp.quat_rotate(field_rotation, local_axis)
-                shape_axis = wp.quat_rotate_inv(orientation, world_axis)
-                upper[axis] += wp.dot(support_func(shape, shape_axis, provider), shape_axis)
-                lower[axis] += wp.dot(support_func(shape, -shape_axis, provider), shape_axis)
-
-            # The triangle under the interior point always yields a contact.
-            dx = 2.0 * field.hx / wp.float32(field.ncol - 1)
-            dy = 2.0 * field.hy / wp.float32(field.nrow - 1)
-            col_f = (center[0] + field.hx) / dx
-            row_f = (center[1] + field.hy) / dy
-            col = wp.min(wp.int32(col_f), field.ncol - 2)
-            row = wp.min(wp.int32(row_f), field.nrow - 2)
-            sub = int(0)
-            if col_f - wp.float32(col) < row_f - wp.float32(row):
-                sub = 1
-            owner = pair[2] == (row * (field.ncol - 1) + col) * 2 + sub
-
-            # A contact pushed along ``u`` reports the penetration below a face
-            # with normal ``n`` as ``depth / dot(n, u)``. Prefer the mean normal
-            # of the faces under the shape over +Z when its worst ``dot(n, u)``
-            # is larger: on a planar slope it is the face normal and the depth is
-            # exact, while in a symmetric valley it is +Z itself.
-            cells = _cell_range(field, lower, upper)
-            if _cell_count(cells) <= _ESCAPE_MAX_CELLS:
-                mean = _mean_normal(field, elevations, cells)
-                worst_mean, worst_up = _escape_margins(field, elevations, cells, mean)
-                if worst_mean > worst_up:
-                    # A tilted push also moves the shape sideways, through terrain
-                    # outside its footprint. Bound that travel over every face
-                    # under the shape, as the reported depths can come from any
-                    # of them, and keep the tilt only if it still beats
-                    # +Z over every cell the shape sweeps and the path stays on
-                    # the grid. Along +Z the footprint does not move, and every
-                    # face has n.z > 0, so the shape always leaves the terrain.
-                    travel = sweep_travel(
-                        field,
-                        elevations,
-                        cells,
-                        shape,
-                        local_position,
-                        wp.quat_inverse(field_rotation) * orientation,
-                        mean,
-                        provider,
-                    )
-                    shift = travel * wp.vec3(mean[0], mean[1], 0.0)
-                    swept_lower = wp.min(lower, lower + shift)
-                    swept_upper = wp.max(upper, upper + shift)
-                    on_grid = (
-                        swept_lower[0] >= -field.hx
-                        and swept_upper[0] <= field.hx
-                        and swept_lower[1] >= -field.hy
-                        and swept_upper[1] <= field.hy
-                    )
-                    swept = _cell_range(field, swept_lower, swept_upper)
-                    if on_grid and _cell_count(swept) <= _ESCAPE_MAX_CELLS:
-                        worst_mean, worst_up = _escape_margins(field, elevations, swept, mean)
-                        if worst_mean > worst_up:
-                            escape = mean
+        rim = recovery.owner == -1
+        owner = recovery.owner == pair[2]
+        escape = recovery.escape
         relative_position = wp.quat_rotate_inv(field_rotation, position - origin)
         triangle_top = wp.max(0.0, wp.max(terrain.scale[2], terrain.auxiliary[2]))
         if rim and relative_position[2] >= triangle_top:

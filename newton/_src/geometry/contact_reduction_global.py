@@ -90,7 +90,7 @@ from .contact_reduction import (
     get_spatial_direction_2d,
     project_point_to_plane,
 )
-from .heightfield_recovery import create_heightfield_recovery
+from .heightfield_recovery import HeightfieldRecovery, create_heightfield_recovery
 from .support_function import (
     AcceleratedSupportMapDataProvider,
     closest_point_on_triangle,
@@ -3162,6 +3162,8 @@ def mesh_triangle_contacts_to_reducer_kernel(
     heightfield_elevations: wp.array[wp.float32],
     triangle_pairs: wp.array[wp.vec3i],
     triangle_pairs_count: wp.array[int],
+    triangle_pair_indices: wp.array[int],
+    heightfield_recovery: wp.array[HeightfieldRecovery],
     reducer_data: GlobalContactReducerData,
     total_num_threads: int,
 ):
@@ -3287,6 +3289,7 @@ def mesh_triangle_contacts_to_reducer_kernel(
             pos_b,
             quat_b,
             triple,
+            heightfield_recovery[triangle_pair_indices[i]],
             margin_offset_a,
             margin_offset_b,
             gap_sum,

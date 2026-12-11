@@ -493,7 +493,9 @@ def heightfield_vs_convex_midphase(
     shape_gap: wp.array[float],
     triangle_pairs: wp.array[wp.vec3i],
     triangle_pairs_count: wp.array[int],
-    reject_cells: bool = True,
+    reject_cells: bool,
+    pair_index: int,
+    triangle_pair_indices: wp.array[int],
 ):
     """Find heightfield triangles that overlap with a convex shape's AABB.
 
@@ -524,6 +526,8 @@ def heightfield_vs_convex_midphase(
         triangle_pairs: Output buffer for ``(hfield_shape, other_shape, tri_idx)`` triples.
         triangle_pairs_count: Atomic counter for emitted triangle pairs.
         reject_cells: Disable for planes whose cached local AABB does not bound their surface.
+        pair_index: Index of the source shape pair.
+        triangle_pair_indices: Source shape pair for each emitted triangle pair.
     """
     X_hfield_ws = shape_transform[hfield_shape]
     X_other_ws = shape_transform[other_shape]
@@ -604,3 +608,4 @@ def heightfield_vs_convex_midphase(
                 out_idx = base_idx + tri_sub
                 if out_idx < triangle_pairs.shape[0]:
                     triangle_pairs[out_idx] = wp.vec3i(hfield_shape, other_shape, tri_idx)
+                    triangle_pair_indices[out_idx] = pair_index

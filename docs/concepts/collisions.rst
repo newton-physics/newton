@@ -1045,18 +1045,26 @@ often be improved by attaching a precomputed SDF to the mesh (``mesh.build_sdf(.
    shape gets no prism contacts. Instead, each triangle under it yields one contact along a
    shared escape direction, whose depth is the distance the shape must travel along that
    direction to clear the triangle. The escape direction is the mean normal of the faces
-   under the shape, provided every face makes a smaller angle with it than with the
-   heightfield's local +Z, both under the shape and along the whole path it travels, and
-   the path stays on the grid. On a planar slope that is the face normal and the depth is
-   exact. Otherwise, for example in a narrow valley, it is +Z, along which the shape always
-   leaves the terrain. Outside the grid footprint, recovery pushes along +Z, and only when
+   under the shape when its smallest dot product with any face normal exceeds the
+   smallest dot product for the heightfield's local +Z. This worst-face comparison
+   must hold both under the shape and over its bounded sweep, which must stay on the
+   grid. Each rectangle may cover at most 64 cells; larger footprints or sweeps use
+   +Z. When a planar slope passes these checks, recovery follows the face normal
+   and reports the exact depth. Otherwise, for example in a narrow valley, it uses
+   +Z, along which the shape always leaves the terrain. Outside the grid footprint,
+   recovery pushes along +Z, and only when
    the shape intersects the top triangle, since the terrain has no side walls there. The
    heightfield's broad-phase bounds extend 2 m below its lowest sample, so shapes buried
    deeper than that receive no heightfield contacts.
-   :class:`~newton.solvers.SolverXPBD` limits each heightfield contact's push-out target to
-   1 m/s. The corrections of several contacts on one body can add up beyond that when
-   ``rigid_contact_con_weighting`` is disabled. Other solvers resolve the reported depth
-   according to their own contact model.
+   :class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverKamino`, and
+   :class:`~newton.solvers.SolverMuJoCo` with ``use_mujoco_contacts=False`` limit each
+   heightfield contact's penetration recovery target to 1 m/s. Kamino also respects
+   a smaller configured ``contact_recovery_speed`` in SCC and PADMM. MuJoCo reduces
+   the contact stiffness when needed to bound recovery relative to its damping;
+   its native collision path retains MuJoCo's contact settings. These are contact
+   targets rather than bounds on body speed. In XPBD, corrections from several
+   contacts can add up beyond the target when ``rigid_contact_con_weighting`` is
+   disabled.
 
 .. note::
    **SDF** in this table refers to shapes with precomputed SDF data. There is no

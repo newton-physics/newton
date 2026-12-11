@@ -990,23 +990,74 @@ class TestHeightfield(unittest.TestCase):
 
     def test_heightfield_xpbd_limits_push_out_speed(self):
         """Lift a buried sphere without launching it in a single step."""
+        self._check_heightfield_push_out_speed(newton.solvers.SolverXPBD)
+
+    def test_heightfield_recovery_refreshes_shape_pairs(self):
+        """Refresh recovery eligibility independently for multiple terrain pairs."""
+        builder = newton.ModelBuilder()
+        bodies = []
+        for x in (-2.0, 2.0):
+            self._add_flat_heightfield(builder, xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()))
+            body = builder.add_body(xform=wp.transform((x, 0.0, -0.2), wp.quat_identity()))
+            builder.add_shape_sphere(body=body, radius=0.05)
+            bodies.append(body)
+        model = builder.finalize()
+        state = model.state()
+        for reduced in (False, True):
+            pipeline = newton.CollisionPipeline(model, reduce_contacts=reduced)
+            contacts = pipeline.contacts()
+            for buried in (0, 1, 0):
+                with self.subTest(reduced=reduced, buried=buried):
+                    poses = state.body_q.numpy()
+                    poses[bodies[buried], 2] = -0.2
+                    poses[bodies[1 - buried], 2] = 0.5
+                    state.body_q.assign(poses)
+                    pipeline.collide(state, contacts)
+                    count = int(contacts.rigid_contact_count.numpy()[0])
+                    self.assertGreater(count, 0)
+                    shapes = contacts.rigid_contact_shape1.numpy()[:count]
+                    np.testing.assert_array_equal(model.shape_body.numpy()[shapes], bodies[buried])
+                    np.testing.assert_allclose(
+                        contacts.rigid_contact_normal.numpy()[:count],
+                        np.tile((0.0, 0.0, 1.0), (count, 1)),
+                        atol=1.0e-6,
+                    )
+
+    def test_heightfield_kamino_limits_push_out_speed(self):
+        """Bound heightfield penetration recovery in every Kamino backend."""
+        for backend in ("scc", "padmm", "lox"):
+            with self.subTest(backend=backend):
+                self._check_heightfield_push_out_speed(
+                    newton.solvers.SolverKamino,
+                    config=newton.solvers.SolverKamino.Config(dynamics_solver=backend),
+                )
+
+    @requires(*MUJOCO_MODULES)
+    def test_heightfield_mujoco_limits_push_out_speed(self):
+        """Bound MuJoCo recovery from Newton heightfield contacts across substeps."""
+        self._check_heightfield_push_out_speed(SolverMuJoCo, use_mujoco_contacts=False)
+
+    def _check_heightfield_push_out_speed(self, solver_type, **kwargs):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         self._add_flat_heightfield(builder)
-        depth = 0.06
+        depth = 1.1
         body = builder.add_body(xform=wp.transform((0.037, 0.012, -depth), wp.quat_identity()))
         builder.add_shape_sphere(body=body, radius=0.034)
         model = builder.finalize()
         pipeline = newton.CollisionPipeline(model, reduce_contacts=False)
         contacts = pipeline.contacts()
-        solver = newton.solvers.SolverXPBD(model)
+        solver = solver_type(model, **kwargs)
         state_0, state_1 = model.state(), model.state()
         dt = 1.0 / 240.0
 
         pipeline.collide(state_0, contacts)
-        solver.step(state_0, state_1, None, contacts, dt)
-        lift = float(state_1.body_q.numpy()[body, 2]) + depth
-        self.assertGreater(lift, 0.0)
-        self.assertLessEqual(lift / dt, 1.001)
+        for _ in range(2):
+            start_z = float(state_0.body_q.numpy()[body, 2])
+            solver.step(state_0, state_1, None, contacts, dt)
+            lift = float(state_1.body_q.numpy()[body, 2]) - start_z
+            self.assertGreater(lift, 0.0)
+            self.assertLessEqual(lift / dt, 1.001)
+            state_0, state_1 = state_1, state_0
 
     def test_heightfield_rotated_penetration_uses_surface(self):
         """Verify penetration follows a transformed heightfield surface normal."""
