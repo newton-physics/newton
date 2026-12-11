@@ -989,7 +989,7 @@ add_function_test(
 
 @wp.kernel
 def _query_mesh_signs(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     max_dist: float,
     parity_sign: wp.array[float],
@@ -1007,7 +1007,7 @@ def _query_mesh_signs(
 
 @wp.kernel(enable_backward=False)
 def _sample_bounded_mesh_sdf(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     sign_method: int,
     boundary_flags: wp.array[wp.uint8],
@@ -1024,7 +1024,7 @@ def _sample_bounded_mesh_sdf(
 
 @wp.kernel
 def _query_mesh_sdf(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     max_dist: float,
     distances: wp.array[float],
@@ -1412,7 +1412,7 @@ def test_mixed_winding_convex_pile_contact_normal(test, device):
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([int(GeoType.CONVEX_MESH)], dtype=wp.int32, device=device),
             wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
-            wp.array([mesh.id], dtype=wp.uint64, device=device),
+            wp.array([mesh.id], dtype=wp.handle, device=device),
             # Tagged watertight so the sign method resolves to parity.
             wp.array([int(MeshProperties.WATERTIGHT)], dtype=wp.int32, device=device),
             wp.array([-1], dtype=wp.int32, device=device),
@@ -1642,7 +1642,7 @@ def _launch_open_box_soft_contact(test, device, mesh_id, points, mesh_properties
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([int(GeoType.MESH)], dtype=wp.int32, device=device),
             wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
-            wp.array([mesh_id], dtype=wp.uint64, device=device),
+            wp.array([mesh_id], dtype=wp.handle, device=device),
             wp.array([mesh_properties], dtype=wp.int32, device=device),
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([wp.vec3(-1.0)], dtype=wp.vec3, device=device),

@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 @wp.func
-def _distance(p: wp.vec3, kind: int, scale: wp.vec3, mesh: wp.uint64, lower: wp.vec3, upper: wp.vec3) -> float:
+def _distance(p: wp.vec3, kind: int, scale: wp.vec3, mesh: wp.handle, lower: wp.vec3, upper: wp.vec3) -> float:
     if kind == GeoType.SPHERE:
         return wp.length(p) - scale[0]
     if kind == GeoType.BOX:
@@ -55,7 +55,7 @@ def _selection_distance(
     indices: wp.array[int],
     types: wp.array[int],
     scales: wp.array[wp.vec3],
-    meshes: wp.array[wp.uint64],
+    meshes: wp.array[wp.handle],
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     parents: wp.array[int],
@@ -83,7 +83,7 @@ def _selection_distance(
 
 
 @wp.kernel
-def _surface_distance(mesh: wp.uint64, start: wp.vec3, result: wp.array[float]) -> None:
+def _surface_distance(mesh: wp.handle, start: wp.vec3, result: wp.array[float]) -> None:
     distance = _distance(start, int(GeoType.MESH), wp.vec3(1.0), mesh, wp.vec3(0.0), wp.vec3(0.0))
     wp.atomic_min(result, 0, wp.abs(distance))
 

@@ -1621,7 +1621,7 @@ class TestViewerShapeProperties(unittest.TestCase):
             read.assert_not_called()
             self.assertTrue(tree.has_children(("shape", 0)))
             self.assertEqual(tree.resources.shape_sdf(1), 259)
-            self.assertEqual(read.call_count, 2)  # Bounded mesh-pointer and SDF-index pages.
+            self.assertEqual(read.call_count, 2)  # One page of geometry source IDs and one page of SDF indices.
             self.assertEqual(
                 set(tree.children[("shape", 0)]),
                 {("shape_bvh", 0), ("shape_sdf", 0), ("mesh_sdf", 0), ("shape_texture", 0)},
