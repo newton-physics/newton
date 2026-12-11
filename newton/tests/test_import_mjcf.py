@@ -3608,6 +3608,7 @@ class TestImportMjcfGeometry(unittest.TestCase):
             for geom_type, size in sizes.items()
             for name, attribute in (("mass", 'mass="2"'), ("density", 'density="3"'))
         }
+        cases["sphere_unused_sizes"] = '<geom type="sphere" size="0.2 0 0" density="3" shellinertia="true"/>'
         cases["posed_with_solid"] = (
             '<geom type="box" size="0.1 0.2 0.3" pos="0.1 0.2 0" euler="30 40 50" density="7" shellinertia="true"/>'
             '<geom type="sphere" size="0.1" pos="-0.2 0 0.1" density="3"/>'
@@ -3636,6 +3637,10 @@ class TestImportMjcfGeometry(unittest.TestCase):
             '<mujoco><worldbody><body><geom type="capsule" size="0 0.2" mass="2" shellinertia="true"/></body></worldbody></mujoco>'
         )
         self.assertTrue(np.isfinite(np.array(builder.body_inertia[0])).all())
+        with self.assertRaises(ValueError):
+            newton.ModelBuilder().add_mjcf(
+                '<mujoco><worldbody><body><geom type="sphere" size="0.2" density="-1" shellinertia="true"/></body></worldbody></mujoco>'
+            )
 
     @requires("trimesh")
     def test_explicit_small_mesh_geom_mass(self):

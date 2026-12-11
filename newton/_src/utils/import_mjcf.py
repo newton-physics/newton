@@ -1886,6 +1886,9 @@ def parse_mjcf(
                 "ellipsoid",
                 "box",
             }
+            if primitive_shell_inertia and not (np.isfinite(geom_density) and geom_density >= 0.0):
+                # The shape gets no density below, so validate it here like ShapeConfig would.
+                raise ValueError(f"density must be finite and >= 0 (got {geom_density}).")
 
             shape_cfg = builder.default_shape_cfg.copy()
             # Keep floor colliders in MuJoCo's default visible groups.
@@ -2333,6 +2336,8 @@ def parse_mjcf(
             if primitive_shell_inertia and link >= 0 and not shape_builder.body_lock_inertia[link]:
                 if geom_type in {"capsule", "cylinder"}:
                     shell_size = (geom_radius, geom_height)
+                elif geom_type == "sphere":
+                    shell_size = geom_size[:1]
                 else:
                     shell_size = geom_size
                 # MuJoCo rejects non-positive sizes; leave them to the solid path rather than divide by zero area.
