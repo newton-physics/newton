@@ -194,8 +194,8 @@ def _two_link_pendulum_with_world_closure(device, closure, parent_xform, child_x
 def test_nan_world_anchor_reaches_the_state(test, device):
     """Carry a NaN in a world-parent closure anchor into the state, where finiteness checks see it.
 
-    The closure error is clamped only when finite, so the NaN does not turn into a finite pull. A BALL closure's NaN
-    anchor position reaches its point rows; a REVOLUTE closure's NaN child anchor rotation reaches only its hinge rows.
+    A BALL closure's NaN anchor position reaches its point rows; a REVOLUTE closure's NaN child anchor rotation reaches
+    only its hinge rows.
     """
     nan = float("nan")
     ident = wp.quat_identity()
