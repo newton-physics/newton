@@ -555,6 +555,7 @@ Editing, history, and rebuilding
   relevant component setters again. Rebinding clears scene-owned selection,
   caches, and history while keeping display preferences. Runtime inspector
   edits are in-memory only and are not written back to USD.
+
 OptiX Viewer
 ~~~~~~~~~~~~
 
@@ -567,7 +568,7 @@ and :meth:`~newton.viewer.ViewerOptix.get_frame`. Plane geometry uses a light ne
 gray by default. Pass ``ground_color=`` to change it, or ``exposure=``, ``contrast=``,
 and ``saturation=`` to adjust tone mapping without remapping authored material inputs.
 The rendering panel provides procedural-sky time-of-day and intensity controls, plus a
-``Grayscale Sky`` checkbox that removes sky chroma while retaining the brightest RGB
+``Grayscale Sky`` slider that removes sky chroma while retaining the brightest RGB
 component. These controls are also available through ``time_of_day=``,
 ``sky_intensity=``, and ``grayscale_sky=``. Automatically
 colored shapes use a saturated rainbow palette without pink. Pass
@@ -629,7 +630,7 @@ Or construct it directly:
     viewer.close()
 
 .. note::
-    The OptiX backend currently ignores textures passed directly to ``log_mesh()``,
+    The OptiX backend uses a single scene layer. It currently ignores textures passed directly to ``log_mesh()``,
     debug points, image windows, and transform gizmos. Examples relying on those
     features still run, but those elements are not rendered.
 

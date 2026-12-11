@@ -27,6 +27,8 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
+from .kernels import pack_rgb8_frame
+
 logger = logging.getLogger(__name__)
 
 OUTPUT_DIRECTORY = Path.home() / "Videos" / "NewtonRecordings"
@@ -57,15 +59,6 @@ class _FpsOverlay:
         h, w = self.badge.shape
         patch = frame[self.margin : self.margin + h, self.margin : self.margin + w]
         patch[:] = self.badge[: patch.shape[0], : patch.shape[1], None]
-
-
-@wp.kernel(enable_backward=False)
-def _pack_rgb8_kernel(ldr: wp.array2d[wp.vec4], rgb: wp.array3d[wp.uint8]):
-    """Linear-to-byte RGB with the top row first (the renderer's rows start at the bottom)."""
-    i, j = wp.tid()
-    c = ldr[ldr.shape[0] - 1 - i, j]
-    for k in range(3):
-        rgb[i, j, k] = wp.uint8(wp.clamp(c[k], 0.0, 1.0) * 255.0 + 0.5)
 
 
 class _Slot:
@@ -125,7 +118,7 @@ class LiveMp4Recorder:
     def start(self, width: int, height: int, fps: float = 60.0, *, show_fps: bool = False) -> Path | None:
         """Start recording to a timestamped file in :data:`OUTPUT_DIRECTORY`.
 
-        Returns the output path, or ``None`` without imageio-ffmpeg.
+        Returns the output path, or ``None`` if FFmpeg could not be started.
         """
         if self.is_recording:
             return self._output_path
@@ -218,7 +211,7 @@ class LiveMp4Recorder:
         slot.viewer_fps = viewer_fps
         # Only the cheap pack runs on the render stream; the next frame may overwrite ``ldr``.
         with wp.ScopedStream(stream, sync_enter=False):
-            wp.launch(_pack_rgb8_kernel, dim=self._shape, inputs=[ldr], outputs=[slot.gpu])
+            wp.launch(pack_rgb8_frame, dim=self._shape, inputs=[ldr, 0.5], outputs=[slot.gpu])
         stream.record_event(slot.packed)
         self._copy_stream.wait_event(slot.packed)
         wp.copy(slot.host, slot.gpu, stream=self._copy_stream)

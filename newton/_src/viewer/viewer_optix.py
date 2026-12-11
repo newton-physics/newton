@@ -16,10 +16,10 @@ from ..core.types import Devicelike, override
 from ..geometry.types import GeoType
 from .camera import Camera
 from .gui.viewer_gui import ViewerGui
-from .kernels import update_shape_xforms
+from .kernels import pack_rgb8_frame, update_shape_xforms
 from .optix_recording import LiveMp4Recorder
 from .picking import Picking
-from .viewer import _DEFAULT_LAYER_ID, Layer, ViewerBase
+from .viewer import Layer, ViewerBase
 
 logger = logging.getLogger(__name__)
 
@@ -311,9 +311,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._optix_palette_device_metadata: dict[str, tuple[wp.array, wp.array, wp.array]] = {}
         self._optix_palette_color_arrays: dict[str, wp.array[wp.vec3]] = {}
         self._optix_palette_array: wp.array[wp.vec3] | None = None
-        self._shape_update_graphs = {}
         self._packed_shape_updates = {}
-        self._shape_update_graph_signature = None
         self._default_color_palette = self._validate_color_palette(
             self._DEFAULT_COLOR_PALETTE if default_color_palette is None else default_color_palette
         )
@@ -325,6 +323,11 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._headlight_index: int | None = None
         if int(max_bounces) < 1:
             raise ValueError("max_bounces must be at least 1")
+        if num_frames is not None:
+            if not isinstance(num_frames, int) or isinstance(num_frames, bool):
+                raise TypeError("num_frames must be an integer or None")
+            if num_frames < 0:
+                raise ValueError("num_frames must be non-negative")
         self.lines = {}
         self._material_arrays: dict[tuple[int, float, float, float], wp.array[wp.vec4]] = {}
         self.arrows = {}
@@ -338,6 +341,10 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         kwargs.setdefault("picking_factory", _make_picking)
         # Shift+R includes the current viewer FPS in the recording.
         self._recorder = LiveMp4Recorder()
+        self._deferred_simulation_stream: wp.Stream | None = None
+        self._deferred_simulation_raw_stream: Any | None = None
+        self._deferred_simulation_cuda_runtime: Any | None = None
+        self._deferred_simulation_in_flight = False
         render_device = wp.get_device("cuda" if device is None else device)
         api = kwargs.get("api")
         if api is None and not render_device.is_cuda:
@@ -530,20 +537,108 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         return self.renderer.joint_scale
 
     @property
-    @override
     def supports_simulation_render_overlap(self) -> bool:
         """Whether nonblocking CUDA simulation can overlap OptiX rendering."""
         return self._supports_cuda_simulation_render_overlap()
 
-    def _invalidate_shape_update_graphs(self) -> None:
-        """Discard captured shape updates after scene topology changes."""
-        self._shape_update_graphs.clear()
-        self._shape_update_graph_signature = None
+    def _supports_cuda_simulation_render_overlap(self) -> bool:
+        """Return whether nonblocking CUDA streams are available."""
+        if not self.device.is_cuda:
+            return False
+        try:
+            from cuda.bindings import runtime as cuda_runtime  # noqa: PLC0415
+        except ImportError:
+            return False
+        return hasattr(cuda_runtime, "cudaStreamCreateWithPriority")
+
+    def synchronize_simulation_step(self) -> None:
+        """Wait for a previously deferred simulation step to complete."""
+        if self._deferred_simulation_in_flight:
+            error = self._deferred_simulation_cuda_runtime.cudaStreamSynchronize(self._deferred_simulation_raw_stream)[
+                0
+            ]
+            if int(error) != 0:
+                raise RuntimeError(f"Failed to synchronize the deferred simulation stream: {error}")
+            self._deferred_simulation_in_flight = False
+
+    def _destroy_simulation_stream(self) -> None:
+        """Drain and release the nonblocking simulation stream."""
+        self.synchronize_simulation_step()
+        stream = self._deferred_simulation_stream
+        if stream is None:
+            return
+        stream.device.runtime.core.wp_cuda_stream_unregister(stream.device.context, stream.cuda_stream)
+        stream.cuda_stream = None
+        self._deferred_simulation_stream = None
+        error = self._deferred_simulation_cuda_runtime.cudaStreamDestroy(self._deferred_simulation_raw_stream)[0]
+        self._deferred_simulation_raw_stream = None
+        self._deferred_simulation_cuda_runtime = None
+        if int(error) != 0:
+            raise RuntimeError(f"Failed to destroy the nonblocking CUDA stream: {error}")
+
+    def launch_simulation_step(
+        self,
+        callback: Callable[[], None],
+        *,
+        prepare_render_state: Callable[[], None] | None = None,
+    ) -> None:
+        """Launch a simulation step concurrently with subsequent rendering.
+
+        The simulation stream has higher scheduling priority than the default
+        render stream. Priorities do not preempt running GPU work.
+
+        When supplied, the callback copies a render snapshot on the simulation
+        stream. It must wait for the last reader before reusing a snapshot buffer.
+        Rendering waits only for that copy; the simulation step then
+        continues on the same stream without waiting for rendering.
+
+        Args:
+            callback: Simulation step to enqueue on a nonblocking CUDA stream.
+            prepare_render_state: Optional render-state snapshot callback.
+        """
+        if not self.supports_simulation_render_overlap:
+            raise RuntimeError(f"Simulation/render overlap is unavailable for {type(self).__name__}.")
+        if self._deferred_simulation_in_flight:
+            raise RuntimeError("The previous deferred simulation step must be synchronized first.")
+        if self._deferred_simulation_stream is None:
+            from cuda.bindings import runtime as cuda_runtime  # noqa: PLC0415
+
+            with wp.ScopedDevice(self.device):
+                error, _least_priority, greatest_priority = cuda_runtime.cudaDeviceGetStreamPriorityRange()
+                if int(error) != 0:
+                    raise RuntimeError(f"Failed to query CUDA stream priorities: {error}")
+                error, raw_stream = cuda_runtime.cudaStreamCreateWithPriority(
+                    cuda_runtime.cudaStreamNonBlocking, greatest_priority
+                )
+                if int(error) != 0:
+                    raise RuntimeError(f"Failed to create a nonblocking CUDA stream: {error}")
+                try:
+                    self._deferred_simulation_stream = wp.Stream(self.device, cuda_stream=int(raw_stream))
+                except Exception:
+                    cuda_runtime.cudaStreamDestroy(raw_stream)
+                    raise
+            self._deferred_simulation_raw_stream = raw_stream
+            self._deferred_simulation_cuda_runtime = cuda_runtime
+
+        render_stream = wp.get_stream(self.device)
+        simulation_stream = self._deferred_simulation_stream
+        # A snapshot or step callback can raise after enqueueing GPU work.
+        self._deferred_simulation_in_flight = True
+        if prepare_render_state is not None:
+            with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
+                prepare_render_state()
+            wp.wait_stream(simulation_stream)
+        else:
+            # Preserve the original API for callers that snapshot on the
+            # render stream before launching the deferred step.
+            with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
+                wp.wait_stream(render_stream)
+
+        with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
+            callback()
 
     def _shape_update_signature(self) -> tuple:
-        """Return host-side state that changes the captured shape update."""
-        layer_xform = self.layer.xform
-        world_offsets = self.world_offsets
+        """Return host-side state that invalidates the packed instance mapping."""
         return (
             id(self.model),
             self._active_layer_id,
@@ -552,8 +647,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             bool(self.show_visual),
             bool(self.show_ground),
             bool(self.show_static),
-            tuple(float(value) for value in (*layer_xform.p, *layer_xform.q)),
-            0 if world_offsets is None else int(world_offsets.ptr),
             len(self._shape_instances),
         )
 
@@ -655,37 +748,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             properties,
         )
 
-    def _log_shapes_graphed(self, state) -> None:
-        """Replay stable CUDA shape updates with one host launch."""
-        signature = self._shape_update_signature()
-        signature_changed = signature != self._shape_update_graph_signature
-        appearance_changed = any(
-            shapes.colors_changed or shapes.opacities_changed for shapes in self._shape_instances.values()
-        )
-        stable = self.device.is_cuda and not self._scene_dirty and not self.model_changed and not appearance_changed
-        if not stable or signature_changed:
-            self._invalidate_shape_update_graphs()
-            self._shape_update_graph_signature = signature
-
-        graph_key = int(state.body_q.ptr)
-        graph = self._shape_update_graphs.get(graph_key) if stable else None
-        if graph is not None:
-            wp.capture_launch(graph)
-            self._transforms_dirty = True
-            return
-
-        # A visibility or layer change can make the renderer rebuild its scene
-        # buffers in end_frame(). Capturing this transition would retain the
-        # old device pointers and replay them after the rebuild. Update the
-        # transition frame normally, then capture against stable buffers on
-        # following frames.
-        if stable and not signature_changed:
-            with wp.ScopedCapture() as capture:
-                ViewerBase._log_shapes(self, state)
-            self._shape_update_graphs[graph_key] = capture.graph
-        else:
-            ViewerBase._log_shapes(self, state)
-
     @override
     def log_state(self, state) -> None:
         """Update shapes efficiently while leaving debug geometry live."""
@@ -694,7 +756,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             # A paused image skips the upload; resuming logs the then-current state.
             return
         if not self._log_shapes_packed(state):
-            self._log_shapes_graphed(state)
+            self._log_shapes(state)
         self._log_gaussian_shapes(state)
         self._log_non_shape_state(state)
         self._log_picking_line()
@@ -1009,7 +1071,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     @override
     def clear_model(self) -> None:
         """Clear the active Newton model and its OptiX scene resources."""
-        self._invalidate_shape_update_graphs()
         owns = self._is_layer_owned_path
         for batches in (getattr(self, "lines", {}), getattr(self, "arrows", {})):
             for name in list(batches):
@@ -1042,15 +1103,9 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         ViewerBase.clear_model(self)
 
     @override
-    def clear_all_layers(self) -> None:
-        """Clear all Newton layers and reset the complete OptiX scene."""
-        if hasattr(self, "_mesh_ids") and (self._mesh_ids or self._batches):
-            self.clear()
-        for layer_id in [layer_id for layer_id in self._layers if layer_id != _DEFAULT_LAYER_ID]:
-            del self._layers[layer_id]
-        self._active_layer_id = _DEFAULT_LAYER_ID
-        self._layers[_DEFAULT_LAYER_ID] = Layer(_DEFAULT_LAYER_ID)
-        self.clear_model()
+    def activate(self, layer_id: str) -> Layer:
+        """Reject additional layers because the OptiX backend owns one scene."""
+        raise NotImplementedError("ViewerOptix supports a single scene layer.")
 
     @override
     def set_model(self, model) -> None:
@@ -1060,6 +1115,25 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             self.camera.up_axis = model.up_axis
         if self.gui is not None:
             self.gui.update_shape_counts(model)
+        self._camera_dirty = True
+
+    @override
+    def set_visible_worlds(self, worlds: Sequence[int] | None, *, reflow: bool = True) -> None:
+        """Filter visible worlds and keep picking consistent with their layout."""
+        ViewerBase.set_visible_worlds(self, worlds, reflow=reflow)
+        if self.picking is not None:
+            self.picking.visible_worlds_mask = self._visible_worlds_mask
+            self.picking.world_offsets = self.world_offsets
+
+    @override
+    def _select_shape_instances(self) -> None:
+        """Refresh OptiX appearance data when visible worlds or variants change."""
+        ViewerBase._select_shape_instances(self)
+        batches = {shapes.name: shapes for shapes in self._shape_instances.values()}
+        for name in self._optix_model_shape_batches.keys() - batches.keys():
+            if name in self._batches:
+                self.log_instances(name, self._batches[name].mesh_name, None, None, None, None, hidden=True)
+        self._optix_model_shape_batches = batches
         self._optix_ground_meshes = {
             shapes.mesh for shapes in self._shape_instances.values() if int(shapes.geo_type) == int(GeoType.PLANE)
         }
@@ -1069,10 +1143,9 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._optix_default_material_meshes = {
             shapes.mesh
             for shapes in self._shape_instances.values()
-            if int(shapes.geo_type) != int(GeoType.PLANE) and not self._has_authored_mesh_material(model, shapes)
+            if int(shapes.geo_type) != int(GeoType.PLANE) and not self._has_authored_mesh_material(self.model, shapes)
         }
         self._packed_shape_updates.pop(self._active_layer_id, None)
-        self._optix_model_shape_batches = {shapes.name: shapes for shapes in self._shape_instances.values()}
         self._optix_palette_metadata.clear()
         self._optix_palette_device_metadata.clear()
         for shapes in self._shape_instances.values():
@@ -1084,7 +1157,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                 wp.array(metadata[2].astype(np.int32), dtype=wp.int32, device=self.device),
             )
         self._optix_palette_color_arrays.clear()
-        self._camera_dirty = True
 
     def _checker_subdivisions_for_mesh(self, mesh: str) -> tuple[float, float]:
         """Return subdivisions that produce world-meter checkers on a plane mesh."""
@@ -1425,17 +1497,19 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._sync_camera()
 
     @override
-    def set_camera(self, pos: wp.vec3, pitch: float, yaw: float) -> None:
+    def set_camera(self, pos: wp.vec3, pitch: float | None = None, yaw: float | None = None) -> None:
         """Set camera pose using the same convention as :class:`ViewerGL`.
 
         Args:
             pos: Camera position [m].
-            pitch: Camera pitch in degrees.
-            yaw: Camera yaw in degrees.
+            pitch: Camera pitch [deg]. If None, keep the current pitch.
+            yaw: Camera yaw [deg]. If None, keep the current yaw.
         """
         self.camera.pos = self.camera._as_vec3(pos)
-        self.camera.pitch = max(min(float(pitch), 89.0), -89.0)
-        self.camera.yaw = (float(yaw) + 180.0) % 360.0 - 180.0
+        if pitch is not None:
+            self.camera.pitch = max(min(float(pitch), 89.0), -89.0)
+        if yaw is not None:
+            self.camera.yaw = (float(yaw) + 180.0) % 360.0 - 180.0
         self.camera.sync_pivot_to_view()
         self._camera_dirty = True
         self._sync_camera()
@@ -1525,13 +1599,13 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             if symbol == key.R:
                 path = self._recorder.start(self.width, self.height, show_fps=bool(modifiers & key.MOD_SHIFT))
                 if path is not None:
-                    print(f"Recording to {path} (press T to stop)")  # noqa: T201
+                    logger.info("Recording to %s (press T to stop)", path)
                 return
             if symbol == key.T:
                 path = self._recorder.stop()
                 if path is not None:
                     dropped = f" ({self._recorder.dropped} frames dropped)" if self._recorder.dropped else ""
-                    print(f"Recording saved to {path}{dropped}")  # noqa: T201
+                    logger.info("Recording saved to %s%s", path, dropped)
                 return
         if self.gui is not None:
             key = self._presenter.pyglet.window.key
@@ -1603,20 +1677,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             materials = self._material_arrays[key]
         return super().log_instances(name, mesh, xforms, scales, colors, materials, hidden=hidden)
 
-    @override
-    def log_capsules(
-        self,
-        name,
-        mesh,
-        xforms,
-        scales,
-        colors,
-        materials,
-        hidden: bool = False,
-        opacities: wp.array[wp.float32] | None = None,
-    ):
-        """Log capsule mesh batches through the common instance adapter."""
-        return self.log_instances(name, mesh, xforms, scales, colors, materials, hidden=hidden, opacities=opacities)
+    log_capsules = ViewerBase.log_capsules
 
     @override
     def log_lines(
@@ -1676,10 +1737,9 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             # title-bar FPS reports the loop rate without the rendering cost.
             if self._presenter is not None:
                 self._presenter.render_once(_keep_presented_image)
+            self.frame_index += 1
             self._update_fps()
             return
-        if self._scene_dirty:
-            self._invalidate_shape_update_graphs()
         # Warp OptiX closes at its frame limit. Newton callers may still need
         # to read the final image, then close the viewer themselves.
         frame_limit = self.num_frames
@@ -1754,7 +1814,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             return
         path = self._recorder.stop()
         if path is not None:
-            print(f"Recording saved to {path}")  # noqa: T201
+            logger.info("Recording saved to %s", path)
         self._destroy_simulation_stream()
         ui = self.ui
         if ui is not None:
@@ -1773,26 +1833,21 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     @override
     def get_frame(
         self,
-        target_image: wp.array3d[wp.uint8] | None = None,
-        render_ui: bool = False,
         *,
         output: wp.array3d[wp.uint8] | None = None,
+        render_ui: bool = False,
     ) -> wp.array3d[wp.uint8]:
         """Return the latest rendered RGB frame as a Warp array.
 
         Args:
-            target_image: Compatibility alias for ``output``.
-            render_ui: Reserved for compatibility with :class:`ViewerGL`.
             output: Optional ``(height, width, 3)`` uint8 array on the viewer device.
+            render_ui: Must be False. The returned image excludes the UI and debug overlays.
 
         Returns:
             RGB image with a top-left origin.
         """
-        del render_ui
-        if target_image is not None:
-            if output is not None:
-                raise TypeError("Pass only one of output and target_image.")
-            output = target_image
+        if render_ui:
+            raise NotImplementedError("OptiX frame extraction does not include the UI.")
         if self._closed:
             raise RuntimeError("Cannot capture a frame from a closed OptiX viewer.")
         expected_shape = (self.height, self.width, 3)
@@ -1800,6 +1855,18 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             output.shape != expected_shape or output.dtype != wp.uint8 or output.device != self.device
         ):
             raise ValueError(f"output must be a uint8 array of shape {expected_shape} on {self.device}.")
+        if self.device.is_cuda:
+            self._ensure_initialized()
+            renderer = self._api.viewer
+            image = renderer.tonemapped_output
+            if image.shape != expected_shape[:2]:
+                raise RuntimeError(f"OptiX returned image shape {image.shape}, expected {expected_shape[:2]}")
+            if output is None:
+                output = wp.empty(expected_shape, dtype=wp.uint8, device=self.device)
+            stream = renderer._render_stream
+            wp.launch(pack_rgb8_frame, dim=image.shape, inputs=[image, 0.0], outputs=[output], stream=stream)
+            wp.synchronize_stream(stream)
+            return output
         frame = np.ascontiguousarray(self._api.get_frame_uint8()[::-1, :, :3])
         if frame.shape != expected_shape:
             raise RuntimeError(f"OptiX returned frame shape {frame.shape}, expected {expected_shape}")
