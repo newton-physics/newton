@@ -263,28 +263,38 @@ def _get_body_collision_shapes(model: newton.Model, body_index: int):
     return body_shape_ids[(shape_flags[body_shape_ids] & newton.ShapeFlags.COLLIDE_PARTICLES) > 0]
 
 
-def _get_shape_collision_materials(model: newton.Model, shape_ids: list[int]):
-    """Returns the collision materials from the model for a list of shapes"""
-    thicknesses = model.shape_margin.numpy()[shape_ids]
-    friction = model.shape_material_mu.numpy()[shape_ids]
+def _get_shape_collision_materials(model: newton.Model):
+    """Resolve all shape materials once for collider setup."""
+    thicknesses = model.shape_margin.numpy()
+    friction = model.shape_material_mu.numpy()
     if model.shape_material_friction_mode is not None:
-        frictionless = model.shape_material_friction_mode.numpy()[shape_ids] == int(newton.ShapeFrictionMode.NONE)
+        frictionless = model.shape_material_friction_mode.numpy() == int(newton.ShapeFrictionMode.NONE)
         friction = np.where(frictionless, 0.0, friction)
 
-    # Adhesion and projection threshold are optional ``mpm:*`` shape attributes
+    # MPM shape attributes override the corresponding rigid contact properties when provided.
     mpm_attributes = getattr(model, "mpm", None)
+    shape_margin = getattr(mpm_attributes, "collider_margin", None)
+    if shape_margin is not None:
+        mpm_margin = shape_margin.numpy()
+        thicknesses = np.where(mpm_margin >= 0.0, mpm_margin, thicknesses)
+
+    shape_friction = getattr(mpm_attributes, "collider_friction", None)
+    if shape_friction is not None:
+        mpm_friction = shape_friction.numpy()
+        friction = np.where(mpm_friction >= 0.0, mpm_friction, friction)
+
     shape_adhesion = getattr(mpm_attributes, "collider_adhesion", None)
     if shape_adhesion is None:
-        adhesion = np.full(len(shape_ids), _DEFAULT_ADHESION)
+        adhesion = np.full(model.shape_count, _DEFAULT_ADHESION)
     else:
-        adhesion = shape_adhesion.numpy()[shape_ids]
+        adhesion = shape_adhesion.numpy()
 
     # A negative value selects the solver default, which scales with the voxel size
     shape_projection_threshold = getattr(mpm_attributes, "collider_projection_threshold", None)
     if shape_projection_threshold is None:
-        projection_threshold = np.full(len(shape_ids), -1.0)
+        projection_threshold = np.full(model.shape_count, -1.0)
     else:
-        projection_threshold = shape_projection_threshold.numpy()[shape_ids]
+        projection_threshold = shape_projection_threshold.numpy()
 
     return thicknesses, friction, adhesion, projection_threshold
 
@@ -895,12 +905,14 @@ class ImplicitMPMModel:
                 collider_projection_threshold[collider_id],
             )
 
+        if any(body_id is not None for body_id in collider_body_ids):
+            shape_materials = _get_shape_collision_materials(model)
         for collider_id, body_id in enumerate(collider_body_ids):
             if body_id is not None:
                 shape_count = len(collider_shapes[collider_id])
                 for material_id, shape_margin, shape_friction, shape_adhesion, shape_projection_threshold in zip(
                     collider_material_ids[collider_id][:shape_count],
-                    *_get_shape_collision_materials(model, collider_shapes[collider_id]),
+                    *(values[collider_shapes[collider_id]] for values in shape_materials),
                     strict=True,
                 ):
                     # use material from shapes as default
