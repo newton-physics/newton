@@ -3816,25 +3816,10 @@ class NarrowPhase:
         # Without caller-supplied points, integrate each hull's unscaled centroid once per
         # shape set, then apply the current scale each launch so runtime rescaling stays valid.
         if shape_interior_point is None and self._needs_interior_point:
-            num_shapes = shape_types.shape[0]
-            key = (shape_types.ptr, shape_source.ptr, num_shapes)
-            if self._hull_centroid is None or self._hull_centroid.shape[0] != num_shapes:
-                self._hull_centroid = wp.zeros(num_shapes, dtype=wp.vec3, device=device)
-                self._shape_interior_point = wp.zeros(num_shapes, dtype=wp.vec3, device=device)
-                self._hull_centroid_key = None
-            if self._hull_centroid_key != key:
-                wp.launch(
-                    kernel=compute_hull_centroids_kernel,
-                    dim=num_shapes,
-                    inputs=[shape_types, shape_source],
-                    outputs=[self._hull_centroid],
-                    device=device,
-                    record_tape=False,
-                )
-                self._hull_centroid_key = key
+            self.prepare_hull_centroids(shape_types, shape_source, device)
             wp.launch(
                 kernel=scale_hull_centroids_kernel,
-                dim=num_shapes,
+                dim=shape_types.shape[0],
                 inputs=[self._hull_centroid, shape_data],
                 outputs=[self._shape_interior_point],
                 device=device,
@@ -4448,6 +4433,29 @@ class NarrowPhase:
     # CollisionPipeline clears the same counters in its shape-bounds kernel.
     _launch_with_prepared_counters = _launch_custom_write
     launch_custom_write = _with_counter_reset(launch_custom_write)
+
+    def prepare_hull_centroids(self, shape_types: wp.array, shape_source: wp.array, device) -> None:
+        """Allocate the centroid buffers and integrate each hull's unscaled centroid, once per shape set.
+
+        :meth:`launch` calls this on every launch but only does work the first time. Call it
+        ahead of time, outside a CUDA graph capture, so the captured launch only rescales.
+        """
+        num_shapes = shape_types.shape[0]
+        key = (shape_types.ptr, shape_source.ptr, num_shapes)
+        if self._hull_centroid is None or self._hull_centroid.shape[0] != num_shapes:
+            self._hull_centroid = wp.zeros(num_shapes, dtype=wp.vec3, device=device)
+            self._shape_interior_point = wp.zeros(num_shapes, dtype=wp.vec3, device=device)
+            self._hull_centroid_key = None
+        if self._hull_centroid_key != key:
+            wp.launch(
+                kernel=compute_hull_centroids_kernel,
+                dim=num_shapes,
+                inputs=[shape_types, shape_source],
+                outputs=[self._hull_centroid],
+                device=device,
+                record_tape=False,
+            )
+            self._hull_centroid_key = key
 
     def launch(
         self,

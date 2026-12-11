@@ -4321,9 +4321,8 @@ add_function_test(
 
 @requires("scipy")
 def test_convex_hull_centroids_fallback_computed_once(test, device):
-    """Integrate hull centroids once per shape set when no interior points are supplied."""
+    """Integrate hull centroids when the pipeline is built, so collide() never rescans the hulls."""
     model = _hull_pair_model(device, _slab_hulls(), ((1.0, 1.0, 1.0),) * 2, (0.153, 0.150, 0.061))
-    model._shape_interior_point = None
     state = model.state()
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
@@ -4332,7 +4331,7 @@ def test_convex_hull_centroids_fallback_computed_once(test, device):
         for _ in range(3):
             pipeline.collide(state, contacts)
     centroid_launches = [c for c in spy.call_args_list if c.kwargs.get("kernel") is compute_hull_centroids_kernel]
-    test.assertEqual(len(centroid_launches), 1)
+    test.assertEqual(len(centroid_launches), 0)
     test.assertEqual(pipeline.narrow_phase._shape_interior_point.shape[0], model.shape_count)
 
 
