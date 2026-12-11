@@ -5,8 +5,6 @@
 Provides an implementation of a Semi-Implicit Euler time-integrator.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 
 import warp as wp
@@ -22,9 +20,8 @@ from ..core.math import (
 from ..core.model import ModelKamino
 from ..core.state import StateKamino
 from ..geometry.contacts import ContactsKamino
-from ..geometry.detector import CollisionDetector
 from ..kinematics.limits import LimitsKamino
-from .integrator import IntegratorBase
+from .integrator import ContactDetector, IntegratorBase
 
 ###
 # Module interface
@@ -75,7 +72,8 @@ def euler_semi_implicit_with_logmap(
         )
 
         # Apply damping to angular velocity
-        omega_i_n *= 1.0 - alpha * dt
+        # Clamped at zero so that `alpha * dt > 1` stops the spin instead of reversing and amplifying it
+        omega_i_n *= wp.max(1.0 - alpha * dt, 0.0)
 
     # Integrate the body pose using the updated twist
     p_i_n = compute_body_pose_update_with_logmap(
@@ -256,7 +254,7 @@ class IntegratorEuler(IntegratorBase):
         control: ControlKamino,
         limits: LimitsKamino | None = None,
         contacts: ContactsKamino | None = None,
-        detector: CollisionDetector | None = None,
+        detector: ContactDetector | None = None,
     ):
         """
         Solves the time integration sub-problem using a Semi-Implicit Euler scheme
@@ -273,7 +271,7 @@ class IntegratorEuler(IntegratorBase):
                 If `None`, no joint limits are considered for the current time-step.
             contacts: The set of active contacts of the system at the current time-step.
                 If `None`, no contacts are considered for the current time-step.
-            detector: The collision detector to use for generating the set of active contacts at the current time-step.
+            detector: The contact detector to use for generating the set of active contacts at the current time-step.
                 If `None`, no collision detection is performed for the current time-step,
                 and active contacts must be provided via the `contacts` argument.
         """

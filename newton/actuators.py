@@ -3,7 +3,7 @@
 
 """GPU-accelerated actuator models for physics simulations.
 
-This module provides a modular library of actuator components — drives,
+This module provides a modular library of actuator components — controls,
 clamping, motors, command interfaces such as delay, sensors and transmissions — that compute joint effort from
 simulation state and control targets. Components are composed into an :class:`Actuator` instance
 and registered with :meth:`~newton.ModelBuilder.add_actuator` during model
@@ -20,26 +20,26 @@ from typing import TYPE_CHECKING
 
 from ._src.actuators import (
     Actuator,
+    ActuatorControlBase,
+    ActuatorControlNeuralGRU,
+    ActuatorControlNeuralLSTM,
+    ActuatorControlNeuralMLP,
+    ActuatorControlPD,
+    ActuatorControlPID,
     ActuatorParsed,
     ActuatorSensorBase,
     ActuatorSensorEncoder,
     ClampingBase,
     ClampingCurrentDuty,
-    ClampingDCMotor,
+    ClampingEffortSpeed,
     ClampingMaxEffort,
     ClampingPositionBased,
     CommandInterfaceBase,
     CommandInterfaceDelay,
     ComponentKind,
-    DriveBase,
-    DriveNeuralGRU,
-    DriveNeuralLSTM,
-    DriveNeuralMLP,
-    DriveOutputSpace,
-    DrivePD,
-    DrivePID,
     JointSpaceResponse,
     MotorDC,
+    OutputSpace,
     PowerSupplyBase,
     PowerSupplyBattery,
     PowerSupplyDCSource,
@@ -47,6 +47,7 @@ from ._src.actuators import (
     TransmissionBase,
     TransmissionDirect,
     TransmissionFixed,
+    get_actuator_schemas,
     parse_actuator_prim,
     register_actuator_component,
 )
@@ -54,26 +55,26 @@ from ._src.exceptions import NewtonDeprecationWarning
 
 __all__ = [
     "Actuator",
+    "ActuatorControlBase",
+    "ActuatorControlNeuralGRU",
+    "ActuatorControlNeuralLSTM",
+    "ActuatorControlNeuralMLP",
+    "ActuatorControlPD",
+    "ActuatorControlPID",
     "ActuatorParsed",
     "ActuatorSensorBase",
     "ActuatorSensorEncoder",
     "ClampingBase",
     "ClampingCurrentDuty",
-    "ClampingDCMotor",
+    "ClampingEffortSpeed",
     "ClampingMaxEffort",
     "ClampingPositionBased",
     "CommandInterfaceBase",
     "CommandInterfaceDelay",
     "ComponentKind",
-    "DriveBase",
-    "DriveNeuralGRU",
-    "DriveNeuralLSTM",
-    "DriveNeuralMLP",
-    "DriveOutputSpace",
-    "DrivePD",
-    "DrivePID",
     "JointSpaceResponse",
     "MotorDC",
+    "OutputSpace",
     "PowerSupplyBase",
     "PowerSupplyBattery",
     "PowerSupplyDCSource",
@@ -81,19 +82,34 @@ __all__ = [
     "TransmissionBase",
     "TransmissionDirect",
     "TransmissionFixed",
+    "get_actuator_schemas",
     "parse_actuator_prim",
     "register_actuator_component",
 ]
 
 if TYPE_CHECKING:
+    ClampingDCMotor = ClampingEffortSpeed
     Delay = CommandInterfaceDelay
+    DriveBase = ActuatorControlBase
+    DriveNeuralGRU = ActuatorControlNeuralGRU
+    DriveNeuralLSTM = ActuatorControlNeuralLSTM
+    DriveNeuralMLP = ActuatorControlNeuralMLP
+    DrivePD = ActuatorControlPD
+    DrivePID = ActuatorControlPID
 
 _DEPRECATED_SYMBOLS = {
+    "ClampingDCMotor": ClampingEffortSpeed,
     "Delay": CommandInterfaceDelay,
+    "DriveBase": ActuatorControlBase,
+    "DriveNeuralGRU": ActuatorControlNeuralGRU,
+    "DriveNeuralLSTM": ActuatorControlNeuralLSTM,
+    "DriveNeuralMLP": ActuatorControlNeuralMLP,
+    "DrivePD": ActuatorControlPD,
+    "DrivePID": ActuatorControlPID,
 }
 
 __deprecated_symbols__ = {
-    "Delay": "Deprecated in 1.9; use CommandInterfaceDelay instead.",
+    name: f"Deprecated in 1.9; use {value.__name__} instead." for name, value in _DEPRECATED_SYMBOLS.items()
 }
 
 

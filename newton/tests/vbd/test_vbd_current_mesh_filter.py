@@ -131,7 +131,6 @@ def _evaluate(solver, state, contacts, gather, buffers):
                     state.particle_q,
                     solver.friction_epsilon,
                     False,
-                    False,
                     model.particle_radius,
                     contacts.soft_contact_indices,
                     solver._particle_contact_head,
@@ -153,7 +152,6 @@ def _evaluate(solver, state, contacts, gather, buffers):
                     state.particle_q,
                     model.particle_colors,
                     solver.friction_epsilon,
-                    False,
                     False,
                     model.particle_radius,
                     contacts.soft_contact_indices,
@@ -183,7 +181,6 @@ def _evaluate(solver, state, contacts, gather, buffers):
             model.body_inv_mass,
             model.shape_body,
             solver.friction_epsilon,
-            False,
             False,
             solver.body_particle_contact_material_ke,
             solver.body_particle_contact_material_kd,
@@ -490,7 +487,7 @@ def test_mesh_contacts_reused_by_particle_pipeline(test, device):
             particle_only.collide(state, contacts)
         test.assertEqual(int(contacts.soft_contact_count.numpy()[0]), 1)
         test.assertEqual(int(contacts.soft_contact_shape.numpy()[0]), 1)
-        # Check before solving: a stale tag would query the sphere's null mesh pointer.
+        # Check before solving. A stale tag would use the sphere's zero source ID in a mesh query.
         np.testing.assert_array_equal(features.numpy(), -1)
         solver.step(state, output, None, contacts, 0.001)
         test.assertTrue(np.isfinite(output.particle_q.numpy()).all())

@@ -567,30 +567,23 @@ class TestSolverObservables(unittest.TestCase):
         mujoco = object.__new__(newton.solvers.SolverMuJoCo)
         newton.solvers.SolverBase.__init__(mujoco, self.model)
         mujoco.use_mujoco_cpu = False
-        mujoco.mjw_model = SimpleNamespace(opt=SimpleNamespace(run_collision_detection=True))
+        mujoco.mjw_model = SimpleNamespace(
+            opt=SimpleNamespace(run_collision_detection=True, run_qacc_smooth=False, integrator=0)
+        )
+        mujoco._mujoco = SimpleNamespace(mjtIntegrator=SimpleNamespace(mjINT_RK4=1))
         mujoco.mjw_data = SimpleNamespace(naconmax=3)
-        kamino = object.__new__(newton.solvers.SolverKamino)
-        newton.solvers.SolverBase.__init__(kamino, self.model)
-        kamino._config = newton.solvers.SolverKamino.Config()
-        kamino._contact_observable_state = None
-        kamino._collision_detector_kamino = object()
-        kamino._contacts_kamino = SimpleNamespace(model_max_contacts_host=3)
-        for solver in (mujoco, kamino):
-            with self.subTest(solver=type(solver).__name__):
-                with self.assertRaisesRegex(ValueError, "exceeds Contacts capacity"):
-                    solver.observables(contacts=contacts, kinds=self.kinds)
+        with self.assertRaisesRegex(ValueError, "exceeds Contacts capacity"):
+            mujoco.observables(contacts=contacts, kinds=self.kinds)
         # A larger buffer from another pipeline satisfies the budget.
         pipeline = newton.CollisionPipeline(self.model, rigid_contact_max=3, soft_contact_max=0)
         large = pipeline.contacts()
-        for solver in (mujoco, kamino):
-            with self.subTest(solver=type(solver).__name__):
-                observables = solver.observables(contacts=large, kinds=self.kinds)
-                self.assertEqual(observables.contact_f.shape, (3,))
-                # Steps reject a smaller buffer before launching work or recording it.
-                with self.assertRaisesRegex(ValueError, "exceeds Contacts capacity"):
-                    solver.validate_observables(observables, contacts)
-                self.assertIs(observables.contacts, large)
-                solver.validate_observables(observables.select(set()), contacts)
+        observables = mujoco.observables(contacts=large, kinds=self.kinds)
+        self.assertEqual(observables.contact_f.shape, (3,))
+        # Steps reject a smaller buffer before launching work or recording it.
+        with self.assertRaisesRegex(ValueError, "exceeds Contacts capacity"):
+            mujoco.validate_observables(observables, contacts)
+        self.assertIs(observables.contacts, large)
+        mujoco.validate_observables(observables.select(set()), contacts)
 
     def test_graph_reuses_preallocated_output(self):
         """Reuse a preallocated output across CUDA graph replays."""
@@ -798,12 +791,10 @@ def test_native_solvers_follow_step_contacts(test, device):
     builder.end_world()
     model = builder.finalize(device=device)
     sensor = SensorContact(model, sensing_shapes="ball")
-    kamino_native = newton.solvers.SolverKamino.Config(use_collision_detector=True)
     for native, make_solver in (
         (False, lambda: newton.solvers.SolverMuJoCo(model, use_mujoco_contacts=False)),
         (True, lambda: newton.solvers.SolverMuJoCo(model)),
         (False, lambda: newton.solvers.SolverKamino(model)),
-        (True, lambda: newton.solvers.SolverKamino(model, config=kamino_native)),
     ):
         solver = make_solver()
         with test.subTest(solver=type(solver).__name__, native=native):

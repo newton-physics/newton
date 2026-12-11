@@ -51,6 +51,7 @@ from newton._src.solvers.vbd.interval_arithmetic import (
     rigid_point_plane_signed_distance_interval,
 )
 
+from ..tendon_kernels import TendonElasticity
 from .tendon_kernels import TendonForceElementAdjacencyInfo, evaluate_tendon_force_hessians
 
 wp.set_module_options({"enable_backward": False})
@@ -1878,7 +1879,6 @@ def _evaluate_rigid_contact_for_body(
     friction_c0: wp.vec3,
     X_wa: wp.transform,
     X_wb: wp.transform,
-    contact_damping_bidirectional: bool,
 ):
     """Evaluate normal/sliding contact force, torque, and 3x3 Hessian blocks for one body of an active contact.
 
@@ -1916,7 +1916,7 @@ def _evaluate_rigid_contact_for_body(
     n_outer = wp.outer(contact_normal, contact_normal)
     f_n_vec = contact_normal * f_n
     K_n = normal_primal_k * n_outer
-    if contact_kd > 0.0 and f_n > 0.0 and (contact_damping_bidirectional or v_dot_n < 0.0):
+    if contact_kd > 0.0 and f_n > 0.0 and v_dot_n < 0.0:
         f_n_vec = f_n_vec - contact_kd * v_dot_n * contact_normal
         K_n = K_n + (contact_kd / dt) * n_outer
 
@@ -1980,13 +1980,11 @@ def evaluate_rigid_contact_normal_sliding(
     friction_mu: float,
     dt: float,
     friction_c0: wp.vec3,
-    contact_damping_bidirectional: bool,
 ):
     """Compute normal/sliding contact forces and 3x3 Hessian blocks for a contact pair.
 
     Contacts use displacement-based projected Coulomb friction.
-    Normal damping acts on a closing gap only, or in both directions when
-    ``contact_damping_bidirectional`` is set.
+    Normal damping acts only while the gap closes.
 
     Torsional and rolling friction contribute separate pure torques;
     see :func:`evaluate_rigid_contact_angular_friction`.
@@ -2056,7 +2054,6 @@ def evaluate_rigid_contact_normal_sliding(
         friction_c0,
         X_wa,
         X_wb,
-        contact_damping_bidirectional,
     )
     force_b, torque_b, _h_ll_b, h_al_b, h_aa_b = _evaluate_rigid_contact_for_body(
         False,
@@ -2081,7 +2078,6 @@ def evaluate_rigid_contact_normal_sliding(
         friction_c0,
         X_wa,
         X_wb,
-        contact_damping_bidirectional,
     )
 
     return (
@@ -2142,21 +2138,19 @@ def _compute_body_particle_contact_force(
     friction_epsilon: float,
     dt: float,
     use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
 ):
     """Pure force law for body-particle contacts: normal elasticity + damping + friction.
 
     All geometry and kinematics (distance, contact radius, normal, relative displacement) are
     resolved by the caller.  This function only computes the contact force and
-    Hessian from those scalar/vector inputs. Damping acts on a closing gap only, or in both
-    directions when ``contact_damping_bidirectional`` is set.
+    Hessian from those scalar/vector inputs. Damping acts only while the gap closes.
     """
     dE_dD, d2E_dDdD = _evaluate_rigid_soft_contact_force_norm(distance, collision_radius, ke, use_log_barrier)
     f_n = -dE_dD
     force = n * f_n
     hessian = d2E_dDdD * wp.outer(n, n)
 
-    if contact_damping_bidirectional or wp.dot(n, relative_translation) < 0.0:
+    if wp.dot(n, relative_translation) < 0.0:
         damping_hessian = (kd / dt) * wp.outer(n, n)
         hessian = hessian + damping_hessian
         force = force - damping_hessian * relative_translation
@@ -2192,7 +2186,6 @@ def _eval_body_particle_contact(
     shape_margin: wp.array[float],
     dt: float,
     use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
 ):
     """Particle-rigid contact force/Hessian - resolves geometry from arrays then
     delegates to ``_compute_body_particle_contact_force``.
@@ -2247,7 +2240,6 @@ def _eval_body_particle_contact(
             friction_epsilon,
             dt,
             use_log_barrier,
-            contact_damping_bidirectional,
         )
     else:
         return wp.vec3(0.0), wp.mat33(0.0)
@@ -2277,7 +2269,6 @@ def _eval_soft_ef_contact(
     shape_margin: wp.array[float],
     dt: float,
     use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
 ):
     """Soft-contact force/Hessian at a barycentric contact point over a record's soft particles.
 
@@ -2358,68 +2349,9 @@ def _eval_soft_ef_contact(
             friction_epsilon,
             dt,
             use_log_barrier,
-            contact_damping_bidirectional,
         )
 
     return force, hessian, bx
-
-
-@wp.func
-def _eval_body_particle_contact_mixed_mu(
-    particle_index: int,
-    particle_pos: wp.vec3,
-    particle_prev_pos: wp.vec3,
-    contact_index: int,
-    body_particle_contact_ke: float,
-    body_particle_contact_kd: float,
-    friction_mu: float,
-    friction_epsilon: float,
-    particle_radius: wp.array[float],
-    shape_material_mu: wp.array[float],
-    shape_body: wp.array[int],
-    body_q: wp.array[wp.transform],
-    body_q_prev: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-    body_com: wp.array[wp.vec3],
-    contact_shape: wp.array[int],
-    contact_body_pos: wp.array[wp.vec3],
-    contact_body_vel: wp.array[wp.vec3],
-    contact_normal: wp.array[wp.vec3],
-    shape_margin: wp.array[float],
-    dt: float,
-    contact_damping_bidirectional: bool,
-):
-    """Particle-rigid contact force/Hessian with per-shape mu mixing and the quadratic normal law.
-
-    ``contact_damping_bidirectional`` selects damping on both directions of the
-    normal gap rate (True) or closing-only damping (False).
-    """
-    shape_index = contact_shape[contact_index]
-    mixed_mu = wp.sqrt(friction_mu * shape_material_mu[shape_index])
-    return _eval_body_particle_contact(
-        particle_index,
-        particle_pos,
-        particle_prev_pos,
-        contact_index,
-        body_particle_contact_ke,
-        body_particle_contact_kd,
-        mixed_mu,
-        friction_epsilon,
-        particle_radius,
-        shape_body,
-        body_q,
-        body_q_prev,
-        body_qd,
-        body_com,
-        contact_shape,
-        contact_body_pos,
-        contact_body_vel,
-        contact_normal,
-        shape_margin,
-        dt,
-        False,
-        contact_damping_bidirectional,
-    )
 
 
 @wp.func
@@ -2453,17 +2385,18 @@ def evaluate_body_particle_contact(
     that pass raw mu and need per-shape mixing. It keeps the quadratic
     normal law and one-sided (closing only) damping.
     """
-    return _eval_body_particle_contact_mixed_mu(
+    shape_index = contact_shape[contact_index]
+    mixed_mu = wp.sqrt(friction_mu * shape_material_mu[shape_index])
+    return _eval_body_particle_contact(
         particle_index,
         particle_pos,
         particle_prev_pos,
         contact_index,
         body_particle_contact_ke,
         body_particle_contact_kd,
-        friction_mu,
+        mixed_mu,
         friction_epsilon,
         particle_radius,
-        shape_material_mu,
         shape_body,
         body_q,
         body_q_prev,
@@ -5215,7 +5148,6 @@ def create_accumulate_body_body_contacts_per_body():
         body_q_prev: wp.array[wp.transform],
         body_q: wp.array[wp.transform],
         body_com: wp.array[wp.vec3],
-        contact_damping_bidirectional: bool,
         contact_normal_rho: wp.array[float],
         contact_material_ke: wp.array[float],
         contact_material_kd: wp.array[float],
@@ -5381,7 +5313,6 @@ def create_accumulate_body_body_contacts_per_body():
                 friction_c0,
                 X_wa,
                 X_wb,
-                contact_damping_bidirectional,
             )
 
             # Contacts without angular friction skip its rho and multiplier loads.
@@ -5458,7 +5389,6 @@ def _evaluate_body_body_contact_slot(
     recovery: MeshRecoveryData,
     contact_generation: wp.array[int],
     stab_alpha: float,
-    contact_damping_bidirectional: bool,
 ):
     """Evaluate one active body-body contact slot at the given poses.
 
@@ -5558,7 +5488,6 @@ def _evaluate_body_body_contact_slot(
         friction_mu[0],
         dt,
         friction_c0,
-        contact_damping_bidirectional,
     )
 
     # The evaluator above supplies normal/sliding moments only. Report the solved angular
@@ -5612,7 +5541,6 @@ def create_compute_rigid_contact_forces():
         recovery: MeshRecoveryData,
         contact_generation: wp.array[int],
         stab_alpha: float,
-        contact_damping_bidirectional: bool,
         # Outputs (length = rigid_contact_max)
         out_body0: wp.array[wp.int32],
         out_body1: wp.array[wp.int32],
@@ -5663,7 +5591,6 @@ def create_compute_rigid_contact_forces():
             recovery,
             contact_generation,
             stab_alpha,
-            contact_damping_bidirectional,
         )
         out_body0[contact_idx] = b0
         out_body1[contact_idx] = b1
@@ -5712,7 +5639,6 @@ def compute_body_body_contact_forces(
     recovery: MeshRecoveryData,
     contact_generation: wp.array[int],
     stab_alpha: float,
-    contact_damping_bidirectional: bool,
     # Output (length >= rigid_contact_max)
     contact_force: wp.array[wp.spatial_vector],
 ):
@@ -5758,7 +5684,6 @@ def compute_body_body_contact_forces(
         recovery,
         contact_generation,
         stab_alpha,
-        contact_damping_bidirectional,
     )
     contact_force[contact_idx] = wp.spatial_vector(force_0, torque_0)
 
@@ -5890,7 +5815,6 @@ def accumulate_body_particle_contacts_per_body(
     # Body-particle contact material properties
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
     body_particle_contact_material_ke: wp.array[float],
     body_particle_contact_material_kd: wp.array[float],
     body_particle_contact_material_mu: wp.array[float],
@@ -6018,7 +5942,6 @@ def accumulate_body_particle_contacts_per_body(
                 friction_epsilon,
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
-                contact_damping_bidirectional,
             )
         else:
             # Edge/face: barycentric contact point over the record's 2-3 soft particles. Uses the
@@ -6047,7 +5970,6 @@ def accumulate_body_particle_contacts_per_body(
                 shape_margin,
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
-                contact_damping_bidirectional,
             )
 
         # Equal-and-opposite reaction on the body at the rigid contact point (shared by both kinds).
@@ -6084,7 +6006,6 @@ def compute_body_particle_contact_forces(
     # Body-particle contact material properties
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
     body_particle_contact_material_ke: wp.array[float],
     body_particle_contact_material_kd: wp.array[float],
     body_particle_contact_material_mu: wp.array[float],
@@ -6160,7 +6081,6 @@ def compute_body_particle_contact_forces(
             shape_margin,
             dt,
             rigid_body_particle_contact_use_log_barrier,
-            contact_damping_bidirectional,
         )
         cp_world = wp.transform_point(X_wb, body_particle_contact_body_pos[tid])
     else:
@@ -6188,7 +6108,6 @@ def compute_body_particle_contact_forces(
             shape_margin,
             dt,
             rigid_body_particle_contact_use_log_barrier,
-            contact_damping_bidirectional,
         )
 
     f_body = -f_soft
@@ -6298,10 +6217,10 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
         tendon_guide_cone_seg_l: wp.array[int],
         tendon_guide_cone_seg_r: wp.array[int],
         tendon_guide_cap_ratio: wp.array[float],
-        tendon_segment_rest_length: wp.array[float],
+        tendon_segment_material_length: wp.array[float],
         tendon_segment_attachment_l_local: wp.array[wp.vec3],
         tendon_segment_attachment_r_local: wp.array[wp.vec3],
-        tendon_segment_active_compliance: wp.array[float],
+        tendon_elasticity: TendonElasticity,
         tendon_segment_active_damping: wp.array[float],
         tendon_extension_start: wp.array[float],
         tendon_other_rates: wp.array[wp.vec2],
@@ -6470,10 +6389,10 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
                 tendon_guide_cone_seg_l,
                 tendon_guide_cone_seg_r,
                 tendon_guide_cap_ratio,
-                tendon_segment_rest_length,
+                tendon_segment_material_length,
                 tendon_segment_attachment_l_local,
                 tendon_segment_attachment_r_local,
-                tendon_segment_active_compliance,
+                tendon_elasticity,
                 tendon_segment_active_damping,
                 tendon_extension_start,
                 tendon_other_rates,
@@ -8151,7 +8070,7 @@ def apply_rigid_soft_truncation(
     shape_body: wp.array[wp.int32],
     shape_transform: wp.array[wp.transform],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     pos_prev_collision_detection: wp.array[wp.vec3],
     particle_displacements: wp.array[wp.vec3],
     body_q_ref: wp.array[wp.transform],

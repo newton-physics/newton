@@ -369,16 +369,14 @@ Per-World Reset Masks
 The optional ``world_mask`` passed to :meth:`~newton.solvers.SolverBase.reset`
 is a one-dimensional Warp boolean array on the solver device with shape
 ``(world_count + 1,)``. Entries ``[0, world_count)`` select local worlds, and
-the final entry selects global entities whose world index is ``-1``. An
-all-true mask therefore selects the same entities as ``None``. ``None`` remains
-the full-reset form, however, so a solver may also clear bookkeeping or caches
-that have no per-world ownership. Solvers that do not support global dynamic
-objects accept the final entry as a no-op.
-
-.. deprecated:: 1.5
-   The legacy shape ``(world_count,)`` remains available during its
-   deprecation period. It selects local worlds only and leaves global entities
-   unselected.
+the final entry selects global entities whose world index is ``-1``. Set the
+final entry to ``False`` to reset only local worlds. An all-true mask selects
+the same entities as ``None``. ``None`` remains the full-reset form, however, so
+a solver may also clear bookkeeping or caches that have no per-world ownership.
+Solvers that do not support global dynamic objects accept the final entry as a
+no-op. :class:`~newton.solvers.SolverKamino` simulates the entities of a model
+built without :meth:`~newton.ModelBuilder.begin_world` in world ``0``, so entry
+``0`` resets them.
 
 .. _Per-world attributes:
 
@@ -512,8 +510,7 @@ Collision detection, sensors, and viewers are sized at construction for every va
 select. Current limitations:
 
 - Contacts must come from :class:`~newton.CollisionPipeline` for models with variants:
-  ``SolverMuJoCo`` requires ``use_mujoco_contacts=False``, ``SolverKamino`` requires
-  ``use_collision_detector=False``, and ``SolverImplicitMPM`` is unsupported. ``SolverMuJoCo``
+  ``SolverMuJoCo`` requires ``use_mujoco_contacts=False`` and ``SolverImplicitMPM`` is unsupported. ``SolverMuJoCo``
   compiles one geom layout for all worlds, so construct it before selecting different variants per
   world. It follows per-world ``solref``, ``solimp``, and friction after a selection, but
   ``condim`` and ``priority`` stay as compiled, all worlds use world 0's site sizes, spatial tendons

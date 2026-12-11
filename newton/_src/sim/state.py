@@ -74,17 +74,22 @@ class State:
         ``state_in`` and never writes it, so forces written once persist across substeps until the caller
         clears them."""
 
-        self.tendon_segment_rest_length: wp.array[float] | None = None
-        """Material rest lengths [m], shape (tendon_segment_count,). Initialized on the first solver step."""
+        self.tendon_segment_material_length: wp.array[float] | None = None
+        """Current unstretched material length [m] in each segment, shape (tendon_segment_count,)."""
         self.tendon_segment_attachment_l_local: wp.array[wp.vec3] | None = None
         """Previous left tangent points in body-local coordinates [m], shape (tendon_segment_count,)."""
         self.tendon_segment_attachment_r_local: wp.array[wp.vec3] | None = None
         """Previous right tangent points in body-local coordinates [m], shape (tendon_segment_count,)."""
         self.tendon_guide_active: wp.array[wp.bool] | None = None
         """Accepted routing activity, shape (tendon_guide_count,). Initialized on the first solver step."""
+        self.tendon_guide_wrap_angle: wp.array[float] | None = None
+        """Signed wrap [rad] for active rollers, zero otherwise, shape (tendon_guide_count,)."""
         # Initialization/reset bookkeeping is copied by assign() along with physical history.
         self._tendon_initialized: wp.array[wp.bool] | None = None
         self._tendon_rebaseline: wp.array[wp.bool] | None = None
+        # First rejected accepted-pose material solve: (status, component segment).
+        # Travels with the trajectory; cleared only by a tendon-history reset.
+        self._tendon_material_failure: wp.array[wp.vec2i] | None = None
 
         self.body_q: wp.array | None = None
         """Rigid body transforms (7-DOF) [m, unitless quaternion], shape (body_count,), dtype :class:`transform`."""
