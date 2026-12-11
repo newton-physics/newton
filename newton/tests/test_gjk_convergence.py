@@ -230,6 +230,29 @@ def test_converged_box_normal_ignores_earlier_simplex(test, device):
     test.assertGreater(float(normal.numpy()[0][2]), np.cos(np.radians(0.1)))
 
 
+def test_exhausted_capsule_query_stays_separated(test, device):
+    """Skip stalled simplices whose support plane does not separate when MAX_ITER runs out."""
+    distance = wp.zeros(1, dtype=float, device=device)
+    normal = wp.zeros(1, dtype=wp.vec3, device=device)
+    wp.launch(
+        _query_pairs,
+        dim=1,
+        inputs=[
+            int(GeoType.CAPSULE),
+            wp.array(
+                [(1.424383998, 5.213102341, 0.0), (0.1925865263, 0.9903565049, 0.0)], dtype=wp.vec3, device=device
+            ),
+            wp.array([wp.quat(1.513210555e-5, -5.264378342e-5, 2.392686838e-5, 1.0)], dtype=wp.quat, device=device),
+            wp.array([wp.vec3(1.617106318, -8.065867405e-6, -0.8336963654)], dtype=wp.vec3, device=device),
+        ],
+        outputs=[distance, normal],
+        device=device,
+    )
+    # The gap is 31.5 um; GJK cycles above it, so only separation and the normal's side are checked.
+    test.assertGreater(float(distance.numpy()[0]), 0.0)
+    test.assertGreater(float(normal.numpy()[0][0]), 0.99)
+
+
 class TestGJKConvergence(unittest.TestCase):
     """Validate convergence independently of simplex degeneracy and overlap thresholds."""
 
@@ -254,6 +277,12 @@ add_function_test(
     TestGJKConvergence,
     "test_converged_box_normal_ignores_earlier_simplex",
     test_converged_box_normal_ignores_earlier_simplex,
+    devices,
+)
+add_function_test(
+    TestGJKConvergence,
+    "test_exhausted_capsule_query_stays_separated",
+    test_exhausted_capsule_query_stays_separated,
     devices,
 )
 add_function_test(
