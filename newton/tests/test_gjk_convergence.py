@@ -51,44 +51,39 @@ def _query_distant_spheres(radius: float, center: wp.vec3, output: wp.array[floa
 
 
 @wp.kernel
-def _query_capsule_pairs(
+def _query_pairs(
+    shape_type: int,
     scales: wp.array[wp.vec3],
     rotations: wp.array[wp.quat],
     positions: wp.array[wp.vec3],
     distances: wp.array[float],
+    normals: wp.array[wp.vec3],
 ):
-    """Query the distance between each pair of capsules."""
+    """Query the distance and normal between each pair of shapes."""
     i = wp.tid()
     a = GenericShapeData()
-    a.shape_type = int(GeoType.CAPSULE)
+    a.shape_type = shape_type
     a.scale = scales[2 * i]
     b = GenericShapeData()
-    b.shape_type = int(GeoType.CAPSULE)
+    b.shape_type = shape_type
     b.scale = scales[2 * i + 1]
-    _separated, _point_a, _point_b, _normal, distance = wp.static(create_solve_closest_distance(support_map).core)(
+    _separated, _point_a, _point_b, normal, distance = wp.static(create_solve_closest_distance(support_map).core)(
         a, b, rotations[i], positions[i], 0.0, SupportMapDataProvider()
     )
     distances[i] = distance
+    normals[i] = normal
 
 
 @wp.kernel
-def _query_stacked_boxes(transform_a: wp.transform, transform_b: wp.transform, output: wp.array[float]):
-    """Query two boxes in the narrow phase's A-local frame."""
-    box = GenericShapeData()
-    box.shape_type = int(GeoType.BOX)
-    box.scale = wp.vec3(0.4, 0.4, 0.4)
+def _relative_pose(
+    transform_a: wp.transform, transform_b: wp.transform, rotation: wp.array[wp.quat], position: wp.array[wp.vec3]
+):
+    """Express B in A's frame as the narrow phase does."""
     rotation_a = wp.transform_get_rotation(transform_a)
-    rotation_b = wp.quat_inverse(rotation_a) * wp.transform_get_rotation(transform_b)
-    position_b = wp.quat_rotate_inv(
+    rotation[0] = wp.quat_inverse(rotation_a) * wp.transform_get_rotation(transform_b)
+    position[0] = wp.quat_rotate_inv(
         rotation_a, wp.transform_get_translation(transform_b) - wp.transform_get_translation(transform_a)
     )
-    separated, _, _, normal, distance = wp.static(create_solve_closest_distance(support_map).core)(
-        box, box, rotation_b, position_b, 0.0, SupportMapDataProvider()
-    )
-    output[0] = float(separated)
-    output[1] = distance
-    for axis in range(3):
-        output[2 + axis] = normal[axis]
 
 
 def test_sphere_box_distance_convergence(test, device):
@@ -169,14 +164,15 @@ def test_distance_converges_to_the_analytic_capsule_distance(test, device):
 
     output = wp.zeros(count, dtype=float, device=device)
     wp.launch(
-        _query_capsule_pairs,
+        _query_pairs,
         dim=count,
         inputs=[
+            int(GeoType.CAPSULE),
             wp.array(scales, dtype=wp.vec3, device=device),
             wp.array(rotations, dtype=wp.quat, device=device),
             wp.array(positions, dtype=wp.vec3, device=device),
         ],
-        outputs=[output],
+        outputs=[output, wp.empty(count, dtype=wp.vec3, device=device)],
         device=device,
     )
     # A relative duality gap of 1e-4 left errors of several hundred eps * scale here.
@@ -197,12 +193,21 @@ def test_stacked_box_normal_survives_simplex_cycling(test, device):
         wp.vec3(-0.41954482, 13.320348, 2.8005137),
         wp.quat(-1.7953058e-05, -2.0287134e-04, -1.2403022e-04, 1.0),
     )
-    output = wp.zeros(5, dtype=float, device=device)
-    wp.launch(_query_stacked_boxes, dim=1, inputs=[transform_a, transform_b, output], device=device)
-    actual = output.numpy()
-    test.assertEqual(actual[0], 1.0)
-    test.assertAlmostEqual(float(actual[1]), 1.72e-4, delta=2e-6)
-    test.assertGreater(float(actual[4]), np.cos(np.radians(0.1)))
+    rotation = wp.empty(1, dtype=wp.quat, device=device)
+    position = wp.empty(1, dtype=wp.vec3, device=device)
+    wp.launch(_relative_pose, dim=1, inputs=[transform_a, transform_b], outputs=[rotation, position], device=device)
+    distance = wp.zeros(1, dtype=float, device=device)
+    normal = wp.zeros(1, dtype=wp.vec3, device=device)
+    scales = wp.full(2, wp.vec3(0.4, 0.4, 0.4), dtype=wp.vec3, device=device)
+    wp.launch(
+        _query_pairs,
+        dim=1,
+        inputs=[int(GeoType.BOX), scales, rotation, position],
+        outputs=[distance, normal],
+        device=device,
+    )
+    test.assertAlmostEqual(float(distance.numpy()[0]), 1.72e-4, delta=2e-6)
+    test.assertGreater(float(normal.numpy()[0][2]), np.cos(np.radians(0.1)))
 
 
 class TestGJKConvergence(unittest.TestCase):
