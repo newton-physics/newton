@@ -6740,6 +6740,11 @@ def _two_particle_tile_solve_matches_scalar(test, device):
         outputs=[scalar_displacements, None],
         device=device,
     )
+    # The solve kernels clear the external force and Hessian entries they consume.
+    np.testing.assert_array_equal(forces_device.numpy(), 0.0)
+    np.testing.assert_array_equal(hessians_device.numpy(), 0.0)
+    forces_device.assign(particle_forces)
+    hessians_device.assign(particle_hessians)
     wp.launch(
         legacy_kernel,
         dim=model.particle_count * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
@@ -6748,6 +6753,10 @@ def _two_particle_tile_solve_matches_scalar(test, device):
         outputs=[legacy_displacements, None],
         device=device,
     )
+    np.testing.assert_array_equal(forces_device.numpy(), 0.0)
+    np.testing.assert_array_equal(hessians_device.numpy(), 0.0)
+    forces_device.assign(particle_forces)
+    hessians_device.assign(particle_hessians)
     wp.launch(
         packed_kernel,
         dim=((model.particle_count + 1) // 2) * (2 * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE),
@@ -6756,6 +6765,8 @@ def _two_particle_tile_solve_matches_scalar(test, device):
         outputs=[packed_displacements, None],
         device=device,
     )
+    np.testing.assert_array_equal(forces_device.numpy(), 0.0)
+    np.testing.assert_array_equal(hessians_device.numpy(), 0.0)
     # The tiles sum element contributions in a different order than the scalar kernel.
     expected = scalar_displacements.numpy()
     test.assertTrue(np.isfinite(expected).all())
@@ -7007,6 +7018,11 @@ def _tet_only_tile_solve_matches_scalar(test, device):
         outputs=[scalar_displacements, None],
         device=device,
     )
+    # The solve kernels clear the external force and Hessian entries they consume.
+    np.testing.assert_array_equal(forces_device.numpy(), 0.0)
+    np.testing.assert_array_equal(hessians_device.numpy(), 0.0)
+    forces_device.assign(particle_forces)
+    hessians_device.assign(particle_hessians)
     wp.launch(
         legacy_kernel,
         dim=model.particle_count * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
@@ -7015,6 +7031,10 @@ def _tet_only_tile_solve_matches_scalar(test, device):
         outputs=[legacy_displacements, None],
         device=device,
     )
+    np.testing.assert_array_equal(forces_device.numpy(), 0.0)
+    np.testing.assert_array_equal(hessians_device.numpy(), 0.0)
+    forces_device.assign(particle_forces)
+    hessians_device.assign(particle_hessians)
     wp.launch(
         specialized_kernel,
         dim=model.particle_count * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
@@ -7023,6 +7043,8 @@ def _tet_only_tile_solve_matches_scalar(test, device):
         outputs=[specialized_displacements, None],
         device=device,
     )
+    np.testing.assert_array_equal(forces_device.numpy(), 0.0)
+    np.testing.assert_array_equal(hessians_device.numpy(), 0.0)
 
     expected = scalar_displacements.numpy()
     test.assertTrue(np.isfinite(expected).all())

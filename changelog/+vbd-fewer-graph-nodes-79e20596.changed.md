@@ -1,0 +1,1 @@
+Speed up `SolverVBD` particle steps captured in CUDA graphs by clearing the external force and Hessian accumulators in the elasticity solve kernels instead of zero-filling them every iteration, and by copying particle positions to the output state once per step instead of once per iteration. Simulation results are unchanged. No migration is required.
