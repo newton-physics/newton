@@ -706,7 +706,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 # Route activation is based on the accepted pose at the start
                 # of the step, before the inertial predictor is solved.
                 self._update_tendon_guide_active(model, state_in.body_q)
-                self._prepare_tendon_route(model, state_in.body_q)
+                self._prepare_tendon_route(model)
                 self._rebaseline_tendon_geometry(state_in.body_q)
                 self._snapshot_tendon_extension(state_in.body_q, state_in.body_qd, dt)
                 self.tendon_segment_lambda.zero_()
@@ -1118,7 +1118,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 model.tendon_guide_body,
                                 model.tendon_guide_type,
                                 model.tendon_guide_radius,
-                                model.tendon_guide_mu,
+                                self.tendon_guide_cap_ratio,
                                 self.tendon_guide_active,
                                 model.tendon_guide_offset,
                                 model.tendon_guide_axis,

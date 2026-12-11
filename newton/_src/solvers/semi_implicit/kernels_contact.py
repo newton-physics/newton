@@ -42,7 +42,7 @@ def particle_force(n: wp.vec3, v: wp.vec3, c: float, k_n: float, k_d: float, k_f
 
 @wp.kernel
 def eval_particle_contact(
-    grid: wp.uint64,
+    grid: wp.handle,
     particle_x: wp.array[wp.vec3],
     particle_v: wp.array[wp.vec3],
     particle_radius: wp.array[float],
