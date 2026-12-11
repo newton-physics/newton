@@ -2824,13 +2824,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 energy, so a mechanism that flexes on impact and springs back loses rebound energy in
                 proportion to ``dt``. For other values the loss in a single step depends on the state;
                 while ``w * dt < 2 / (1 - theta)`` the step's eigenvalues are complex and the
-                amplitude envelope decays by ``c^(-1/2)`` per step; above that the slower of two real
-                eigenvalues sets a slower decay. ``0`` is symplectic Euler, as MuJoCo integrates
+                amplitude envelope decays by ``c^(-1/2)`` per step; above that two real eigenvalues set
+                the response, which decays more slowly inside the stability bound below and grows outside
+                it. ``0`` is symplectic Euler, as MuJoCo integrates
                 position actuators, and conserves a modified energy in its stable range. Values of at
                 least ``0.5`` are unconditionally stable; below ``0.5`` the step needs
                 ``w * dt < 2 / sqrt(1 - 2 * theta)``, which is ``w * dt < 2`` at ``0``. A drive whose
-                diagonal ``theta * ke * dt^2 + kd * dt`` plus its passive damping term is not positive,
-                which takes a negative ``kd``, adds nothing to the mass matrix and acts explicitly.
+                diagonal ``theta * ke * dt^2 + kd * dt`` plus its passive damping term is zero (``theta = 0``
+                with no damping) or negative (a negative ``kd``) adds nothing to the mass matrix, and its
+                force acts explicitly.
                 Values other than ``1`` require ``drive_mode="augmented"``; other values raise
                 :class:`ValueError`. Construction-only.
 

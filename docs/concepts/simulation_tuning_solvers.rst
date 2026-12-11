@@ -353,8 +353,9 @@ repository examples spend tuning effort, not a shared solver API.
        values are stable for any ``dt`` at ``0.5`` or more and need
        ``w * dt < 2 / sqrt(1 - 2 * theta)`` below ``0.5``; while
        ``w * dt < 2 / (1 - theta)`` they decay the mode's oscillation envelope
-       by ``1 / sqrt(1 + theta * (w * dt)^2)`` per step, and above that bound
-       the mode decays more slowly. Damping, contacts and effort limits still change the
+       by ``1 / sqrt(1 + theta * (w * dt)^2)`` per step; above that bound two
+       real eigenvalues set the response, which decays more slowly inside
+       the stability bound and grows outside it. Damping, contacts and effort limits still change the
        energy, and these bounds do not cover a whole constrained mechanism.
        ``drive_mode="rows"`` solves
        them as PGS rows together with contacts and limits instead, and each
