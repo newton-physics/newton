@@ -4594,11 +4594,15 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
 
     def prismatic_root(x):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        root = builder.add_link(mass=1.0, inertia=inertia)
         link = builder.add_link(mass=1.0, inertia=inertia)
-        joint = builder.add_joint_prismatic(
-            -1, link, axis=(1.0, 0.0, 0.0), parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())
-        )
-        builder.add_articulation([joint])
+        joints = [
+            builder.add_joint_prismatic(
+                -1, root, axis=(1.0, 0.0, 0.0), parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())
+            ),
+            builder.add_joint_fixed(root, link),
+        ]
+        builder.add_articulation(joints)
         builder.add_joint_ball(
             -1,
             link,
@@ -4650,16 +4654,17 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
         ("roots under a jointless link", roots_under_a_jointless_link, 4096.0),
         ("anchor on a hinge axis", anchor_on_a_hinge_axis, 4096.0),
     ):
-        results = []
+        active = []
         for x in (0.0, far):
+            gaps, inv_norm = _first_step_closure_gaps(*build(x))
+            active.append(inv_norm > 0.0)
             with test.subTest(mechanism=name, x=x):
-                gaps, inv_norm = _first_step_closure_gaps(*build(x))
-                results.append(inv_norm > 0.0)
                 if name == "anchor on a hinge axis":
                     np.testing.assert_array_equal(inv_norm, 0.0)
                 else:
                     np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-9)
-        np.testing.assert_array_equal(results[1], results[0])
+        with test.subTest(mechanism=name):
+            np.testing.assert_array_equal(active[1], active[0])
 
 
 class TestSteelRevoluteLoop(unittest.TestCase):
