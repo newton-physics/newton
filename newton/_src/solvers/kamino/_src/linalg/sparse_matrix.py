@@ -8,8 +8,6 @@ This module provides data structures and utilities for managing multiple
 independent linear systems, including rectangular and square systems.
 """
 
-from __future__ import annotations
-
 import functools
 from dataclasses import dataclass
 from typing import Any, Generic
@@ -554,11 +552,11 @@ def _make_masked_zero_kernel(block_type: BlockDType, index_dtype: IntType):
     @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
     def masked_zero_kernel(
         # Inputs
-        nzb_start: wp.array[Any],  # wp.array[index_dtype],
-        max_nzb: wp.array[Any],  # wp.array[index_dtype],
+        nzb_start: wp.array[index_dtype],
+        max_nzb: wp.array[index_dtype],
         matrix_mask: wp.array[wp.bool],
         # Outputs
-        nzb_values: wp.array[Any],  # wp.array[block_type.warp_type],
+        nzb_values: wp.array[block_type.warp_type],
     ):
         mat_id, nzb_id_loc = wp.tid()
         if not matrix_mask[mat_id] or nzb_id_loc >= max_nzb[mat_id]:

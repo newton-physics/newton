@@ -95,7 +95,7 @@ def eval_triangles_contact(
 @wp.kernel
 def vertex_triangle_collision_detection_brute_force(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     vertex_colliding_triangles: wp.array[wp.int32],
@@ -144,7 +144,7 @@ def vertex_triangle_collision_detection_brute_force(
 @wp.kernel
 def vertex_triangle_collision_detection_brute_force_no_triangle_buffers(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     vertex_colliding_triangles: wp.array[wp.int32],
@@ -188,7 +188,7 @@ def vertex_triangle_collision_detection_brute_force_no_triangle_buffers(
 @wp.kernel
 def validate_vertex_collisions(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     vertex_colliding_triangles: wp.array[wp.int32],
@@ -233,7 +233,7 @@ def validate_vertex_collisions(
 @wp.kernel
 def validate_triangle_collisions(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     triangle_colliding_vertices: wp.array[wp.int32],
@@ -273,7 +273,7 @@ def validate_triangle_collisions(
 @wp.kernel
 def edge_edge_collision_detection_brute_force(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[wp.int32],
     edge_colliding_edges_offsets: wp.array[wp.int32],
@@ -328,7 +328,7 @@ def edge_edge_collision_detection_brute_force(
 @wp.kernel
 def validate_edge_collisions(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[wp.int32],
     edge_colliding_edges_offsets: wp.array[wp.int32],
@@ -1070,6 +1070,53 @@ def test_edge_edge_collision_cross_world_rejected(test, device):
     test.assertEqual(model.world_count, 2)
 
 
+def test_triangle_triangle_intersection_world_filtering(test, device):
+    def add_triangle(builder, vertices):
+        builder.add_cloth_mesh(
+            pos=wp.vec3(0.0),
+            rot=wp.quat_identity(),
+            scale=1.0,
+            vertices=[wp.vec3(vertex) for vertex in vertices],
+            indices=[0, 1, 2],
+            vel=wp.vec3(0.0),
+            density=0.02,
+        )
+
+    def vertical(x):
+        return [(x, 0.25, -0.5), (x, 0.25, 0.5), (x, 0.75, 0.0)]
+
+    def horizontal(z):
+        return [(0.0, 0.0, z), (1.0, 0.0, z), (0.0, 1.0, z)]
+
+    # Both horizontal triangles intersect both vertical ones geometrically.
+    # The second local world must see the global triangle but not world 0's.
+    builder = newton.ModelBuilder()
+    add_triangle(builder, vertical(0.25))
+    builder.begin_world()
+    add_triangle(builder, horizontal(0.0))
+    add_triangle(builder, vertical(0.5))
+    builder.end_world()
+    builder.begin_world()
+    add_triangle(builder, horizontal(0.125))
+    builder.end_world()
+
+    model = builder.finalize(device=device)
+    detector = TriMeshCollisionDetector(model)
+    detector.triangle_triangle_intersection_detection()
+
+    counts = detector.triangle_intersecting_triangles_count.numpy()
+    offsets = detector.triangle_intersecting_triangles_offsets.numpy()
+    intersections = detector.triangle_intersecting_triangles.numpy()
+    test.assertEqual(counts.tolist(), [2, 2, 1, 1])
+    test.assertEqual(
+        [
+            sorted(intersections[offset : offset + count].tolist())
+            for offset, count in zip(offsets[:-1], counts, strict=True)
+        ],
+        [[1, 3], [0, 2], [1], [0]],
+    )
+
+
 def test_global_soft_primitives_filter_compatible_worlds(test, device):
     vertices = np.array(
         [
@@ -1555,7 +1602,6 @@ def test_edge_topology_reciprocity(test, device):
                         0.1,
                         1.5,
                         0.001,
-                        False,
                         1.0e-5,
                     ],
                     outputs=[forces, hessians],
@@ -1888,6 +1934,12 @@ add_function_test(
     TestCollision,
     "test_edge_edge_collision_same_world_in_multiworld_detected",
     test_edge_edge_collision_same_world_in_multiworld_detected,
+    devices=devices,
+)
+add_function_test(
+    TestCollision,
+    "test_triangle_triangle_intersection_world_filtering",
+    test_triangle_triangle_intersection_world_filtering,
     devices=devices,
 )
 add_function_test(

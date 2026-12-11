@@ -17,9 +17,12 @@ import warp as wp
 from ..core.types import Axis
 from ..geometry import Mesh
 from . import utils as usd
+from ._mesh_loading import _UNMATERIALED_VISUAL_COLOR, _udim_sample_uvs, _UdimTexture
 
 if TYPE_CHECKING:
     from pxr import Usd
+
+    from ..sim.builder import ModelBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -58,11 +61,27 @@ def _material_key(material_props: dict[str, Any]) -> tuple:
     return _freeze(material_props)
 
 
+def _set_udim_display_color(meshes: list[Mesh], textured: set[int]) -> None:
+    """Give UDIM meshes the importer's display color once the atlas pass has decided their texture.
+
+    A textured mesh gets white so the texture is not tinted. Another keeps its material color, or
+    the unmaterialed grey if it has none.
+    """
+    for mesh in meshes:
+        if id(mesh) in textured:
+            mesh.color = (1.0, 1.0, 1.0)
+        elif mesh.color is None:
+            mesh.color = _UNMATERIALED_VISUAL_COLOR
+
+
 class _UsdVisuals:
     """Keep material and mesh reads cached for one import."""
 
     def __init__(self, stage: Usd.Stage):
         self.stage = stage
+        # Meshes waiting for each shared atlas, with the UVs that choose their tiles if they carry none.
+        self._udim_meshes: dict[_UdimTexture, list[tuple[Mesh, np.ndarray | None]]] = {}
+        self._udim_resolved = False
         self.material_props_cache: dict[str, dict[str, Any]] = {}
         self.mesh_cache: dict[tuple[str, bool, bool], Mesh] = {}
         self.material_mesh_cache: dict[tuple[str | None, ...], Mesh] = {}
@@ -112,10 +131,19 @@ class _UsdVisuals:
         self.mesh_cache[key] = mesh
         return mesh
 
-    def apply_visual_material(self, mesh: Mesh, material_props: dict[str, Any]) -> None:
-        """Apply one resolved USD visual material to its owning mesh."""
+    def apply_visual_material(
+        self, mesh: Mesh, material_props: dict[str, Any], *, sample_uvs: np.ndarray | None = None
+    ) -> None:
+        """Apply one resolved USD visual material to its owning mesh.
+
+        Args:
+            mesh: Mesh to receive the material.
+            material_props: Resolved material properties.
+            sample_uvs: UVs that choose a UDIM texture's tiles when ``mesh`` carries none, or ``None``.
+        """
         texture = material_props.get("texture")
-        if texture is not None:
+        udim = texture if isinstance(texture, _UdimTexture) else None
+        if texture is not None and udim is None:
             mesh.texture = texture
         if mesh.texture is not None:
             # Textures provide albedo; do not tint them with the shape palette.
@@ -127,6 +155,39 @@ class _UsdVisuals:
             value = material_props.get(key)
             if value is not None:
                 setattr(mesh, key, value)
+
+        # The atlas sets the final texture, transform, and color once all meshes sharing it are known.
+        if udim is not None:
+            if self._udim_resolved:
+                # Registered after the shared atlases were built: give this mesh its own.
+                _set_udim_display_color([mesh], udim.apply_to([mesh], [sample_uvs]))
+            else:
+                self._udim_meshes.setdefault(udim, []).append((mesh, sample_uvs))
+
+    def resolve_udim_textures(self, builder: ModelBuilder) -> None:
+        """Share one atlas across the meshes using each UDIM texture and color space in this import.
+
+        Shapes copy their color from their mesh when added, so the shapes of these meshes take the
+        color the atlas pass settles on. Meshes registered afterwards are resolved immediately.
+
+        Args:
+            builder: Builder holding the shapes added so far in this import.
+        """
+        meshes = {id(mesh) for group in self._udim_meshes.values() for mesh, _ in group}
+        for texture, group in self._udim_meshes.items():
+            group_meshes = [mesh for mesh, _ in group]
+            textured = texture.apply_to(group_meshes, [sample_uvs for _, sample_uvs in group])
+            _set_udim_display_color(group_meshes, textured)
+        self._udim_meshes.clear()
+        self._udim_resolved = True
+        if meshes:
+            for shape, source in enumerate(builder.shape_source):
+                if id(source) in meshes:
+                    builder.shape_color[shape] = (
+                        float(source.color[0]),
+                        float(source.color[1]),
+                        float(source.color[2]),
+                    )
 
     def get_mesh_with_material(
         self,
@@ -154,7 +215,11 @@ class _UsdVisuals:
         mesh = self.material_mesh_cache.get(key)
         if mesh is None:
             mesh = self.get_mesh_cached(prim, load_uvs=load_uvs, load_normals=load_normals).copy()
-            self.apply_visual_material(mesh, material_props)
+            sample_uvs = None
+            if not load_uvs and isinstance(material_props.get("texture"), _UdimTexture):
+                # Choose the tiles from the material's UVs without unwelding the collision geometry.
+                sample_uvs = _udim_sample_uvs(prim)
+            self.apply_visual_material(mesh, material_props, sample_uvs=sample_uvs)
             if maxhullvert is not None:
                 mesh.maxhullvert = maxhullvert
             self.material_mesh_cache[key] = mesh
@@ -400,10 +465,6 @@ class _UsdVisuals:
         width = usd.get_float(prim, "width", 0.0) * width_scale
         length = usd.get_float(prim, "length", 0.0) * length_scale
         return width, length
-
-    def has_visual_material_properties(self, material_props: dict[str, Any]) -> bool:
-        # Require PBR-like material cues to avoid promoting generic displayColor-only colliders.
-        return any(material_props.get(key) is not None for key in ("texture", "roughness", "metallic"))
 
     def is_effectively_visible(self, prim: Usd.Prim) -> bool:
         """Return whether ``prim`` is effectively visible in USD.

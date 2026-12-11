@@ -20,7 +20,7 @@ from newton._src.geometry.support_function import (
     support_map,
     support_map_lean,
 )
-from newton.tests.unittest_utils import add_function_test, get_test_devices, requires
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices, requires
 
 
 def _surface_error(vertices, indices, point):
@@ -77,8 +77,8 @@ def _create_witness_kernel(distance_query=None, *, refinement_normal=None):
 
     @wp.kernel(module="unique", enable_backward=False)
     def kernel(
-        mesh_a: wp.uint64,
-        mesh_b: wp.uint64,
+        mesh_a: wp.handle,
+        mesh_b: wp.handle,
         rotation: wp.quat,
         position: wp.vec3,
         max_iter: int,
@@ -578,8 +578,6 @@ def test_convex_contact_witness_margin(test, device):
 
 def test_convex_contact_split_witness(test, device):
     """Refine penetrating portals through captured split queues and reuse their slots."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_convex_contact_witness(test, device, capture=True)
         test_convex_contact_witness(test, device, swap=True, capture=True)
@@ -598,9 +596,16 @@ for function in (
     test_convex_contact_tilted_edge,
     test_convex_contact_near_planar_face,
     test_convex_contact_witness_margin,
-    test_convex_contact_split_witness,
 ):
     add_function_test(TestConvexContactWitness, function.__name__, function, devices=get_test_devices())
+
+
+add_function_test(
+    TestConvexContactWitness,
+    "test_convex_contact_split_witness",
+    test_convex_contact_split_witness,
+    devices=get_cuda_test_devices(),
+)
 
 
 @wp.kernel(enable_backward=False)
@@ -718,14 +723,22 @@ def test_convex_contact_shallow_cubes(test, device, *, split=False):
 
 def test_convex_contact_shallow_cubes_split(test, device):
     """Report no contact deeper than the minimum through the split CUDA collision kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_convex_contact_shallow_cubes(test, device, split=True)
 
 
-for function in (test_convex_contact_shallow_cubes, test_convex_contact_shallow_cubes_split):
-    add_function_test(TestConvexContactWitness, function.__name__, function, devices=get_test_devices())
+add_function_test(
+    TestConvexContactWitness,
+    "test_convex_contact_shallow_cubes",
+    test_convex_contact_shallow_cubes,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestConvexContactWitness,
+    "test_convex_contact_shallow_cubes_split",
+    test_convex_contact_shallow_cubes_split,
+    devices=get_cuda_test_devices(),
+)
 
 
 def test_convex_contact_witness_swapped(test, device):

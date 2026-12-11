@@ -1902,7 +1902,7 @@ def test_mesh_complete_rigid_indices_and_reuse(test, device):
 
 
 @wp.kernel(enable_backward=False)
-def _mesh_nearest_query_results(mesh: wp.uint64, point: wp.vec3, radius: float, results: wp.array[wp.int32]):
+def _mesh_nearest_query_results(mesh: wp.handle, point: wp.vec3, radius: float, results: wp.array[wp.int32]):
     """Probe the two nearest-face routines used by the production sign query."""
     normal_query = wp.mesh_query_point_sign_normal(mesh, point, radius)
     parity_query = wp.mesh_query_point_sign_parity(mesh, point, radius)
@@ -1963,7 +1963,6 @@ def test_mesh_vertex_fallback_sign(test, device):
                 state.body_qd,
                 model.body_com,
                 0.01,
-                False,
                 False,
                 penalty,
                 zero_material,

@@ -32,7 +32,7 @@ from ..geometry.contact_reduction_body_pairs import (
     build_group_reduction_config,
     build_reduction_groups,
 )
-from ..geometry.contact_reduction_global import CONTACT_ID_BITS, MAX_GROUP_ID
+from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.kernels import create_soft_contacts
@@ -105,10 +105,8 @@ class _VariantOptions:
     """
 
     shape_count: int
-    row_shapes: np.ndarray
-    """Variant row of each option."""
-    variant_shapes: np.ndarray
-    """Variant shape of each option."""
+    set_options: list[tuple[np.ndarray, np.ndarray, np.ndarray]]
+    """Per variant set, its bodies' first rows and each option's row offset and variant shape."""
     variant_types: np.ndarray
     """Shape type of each variant shape."""
     variant_collides: np.ndarray
@@ -119,7 +117,8 @@ class _VariantOptions:
     def any(self, variant_mask: np.ndarray) -> np.ndarray:
         """Per shape, whether it is a variant row that can hold a variant shape in ``variant_mask``."""
         mask = np.zeros(self.shape_count, dtype=bool)
-        mask[self.row_shapes[variant_mask[self.variant_shapes]]] = True
+        for row_starts, offsets, options in self.set_options:
+            mask[row_starts[:, None] + np.unique(offsets[variant_mask[options]])] = True
         return mask
 
     def may_be(self, shape_types: np.ndarray, types: tuple[int, ...], colliding_only: bool = True) -> np.ndarray:
@@ -132,18 +131,23 @@ class _VariantOptions:
     def reachable(self, shape_mask: np.ndarray) -> np.ndarray:
         """Per variant shape, whether a variant row in ``shape_mask`` can hold it."""
         mask = np.zeros(len(self.variant_types), dtype=bool)
-        mask[self.variant_shapes[shape_mask[self.row_shapes]]] = True
+        for row_starts, offsets, options in self.set_options:
+            offset_values, option_offset = np.unique(offsets, return_inverse=True)
+            offset_in_mask = shape_mask[row_starts[:, None] + offset_values].any(axis=0)
+            mask[options[offset_in_mask[option_offset]]] = True
         return mask
 
     def type_bits(self) -> tuple[np.ndarray, np.ndarray]:
         """Variant rows and, for each, a bit per type of the colliding variant shapes it can hold."""
         bits = np.zeros(self.shape_count, dtype=np.int64)
-        option_bits = np.where(
-            self.variant_collides[self.variant_shapes],
-            np.left_shift(1, self.variant_types[self.variant_shapes].astype(np.int64)),
-            0,
-        )
-        np.bitwise_or.at(bits, self.row_shapes, option_bits)
+        for row_starts, offsets, options in self.set_options:
+            option_bits = np.where(
+                self.variant_collides[options], np.left_shift(1, self.variant_types[options].astype(np.int64)), 0
+            )
+            offset_values, option_offset = np.unique(offsets, return_inverse=True)
+            offset_bits = np.zeros(len(offset_values), dtype=np.int64)
+            np.bitwise_or.at(offset_bits, option_offset, option_bits)
+            bits[row_starts[:, None] + offset_values] |= offset_bits
         rows = np.flatnonzero(self.row_mask)
         return rows, bits[rows]
 
@@ -152,14 +156,14 @@ def _variant_options(model: Model) -> _VariantOptions | None:
     """The variant shapes the model's variant rows can hold, or ``None`` without variant rows."""
     if not model._has_variant_rows:
         return None
-    row_shapes, variant_shapes = model._variant_row_options()
+    set_options = model._variant_set_options()
     row_mask = np.zeros(model.shape_count, dtype=bool)
-    row_mask[row_shapes] = True
+    for row_starts, offsets, _options in set_options:
+        row_mask[row_starts[:, None] + np.unique(offsets)] = True
     geometry = model._variant_shape_geometry
     return _VariantOptions(
         shape_count=model.shape_count,
-        row_shapes=row_shapes,
-        variant_shapes=variant_shapes,
+        set_options=set_options,
         variant_types=geometry["shape_type"].numpy(),
         variant_collides=(geometry["shape_flags"].numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0,
         row_mask=row_mask,
@@ -378,7 +382,7 @@ def _mesh_surface_velocity(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
 ) -> wp.vec3:
     """Interpolate a mesh shape's local surface velocity at a world-space point."""
@@ -386,7 +390,7 @@ def _mesh_surface_velocity(
         return wp.vec3(0.0)
 
     mesh_id = shape_source_ptr[shape]
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return wp.vec3(0.0)
 
     scale = shape_scale[shape]
@@ -412,7 +416,7 @@ def eval_rigid_contact_surface_velocities(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
     contact_surface_velocity: wp.array[wp.vec3],
 ):
@@ -475,7 +479,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
         shape_collision_radius: wp.array[float],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_margin: wp.array[float],
         shape_gap: wp.array[float],
         shape_collision_aabb_lower: wp.array[wp.vec3],
@@ -692,7 +696,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             shape_data.auxiliary = wp.vec3(0.0, 0.0, 0.0)
             shape_data.center = wp.vec3(0.0, 0.0, 0.0)
 
-            # For CONVEX_MESH, pack the mesh pointer
+            # For CONVEX_MESH, pack the mesh ID.
             if geo_type == GeoType.CONVEX_MESH:
                 shape_data.auxiliary = pack_mesh_ptr(shape_source_ptr[shape_id])
 
@@ -1326,8 +1330,8 @@ def _resolve_auto_triangle_pairs(
 ) -> int:
     """Apply route limits to an automatic estimate and warn about clipping or large allocations."""
     capacity = estimate.capacity
-    # Deterministic reduction packs reducer buffer indices into CONTACT_ID_BITS.
-    packing_limit = (1 << int(CONTACT_ID_BITS)) - 1
+    # Deterministic reduction packs reducer buffer indices into at most MAX_CONTACT_ID_BITS.
+    packing_limit = MAX_DETERMINISTIC_CONTACTS
     if has_reducer and deterministic and capacity > packing_limit:
         warnings.warn(
             f"CollisionPipeline estimated max_triangle_pairs={capacity:,} but deterministic contact reduction "
@@ -1965,10 +1969,11 @@ class CollisionPipeline:
                 The estimate never falls below 1,000,000 and warns when its
                 buffers require at least 256 MiB. With deterministic contact
                 reduction (``deterministic=RUN_TO_RUN`` or contact matching) it is
-                limited to ``2**20 - 1`` and warns when that drops part of the
-                estimate. It is a heuristic that assumes small contact patches,
-                so dense meshes under convex shapes may still need an explicit
-                value. Ignored when ``narrow_phase`` is provided.
+                limited to ``2**24 - 1`` (16,777,215), the largest buffer that the
+                24-bit contact IDs of the deterministic packing can index, and warns
+                when that drops part of the estimate. It is a heuristic that assumes
+                small contact patches, so dense meshes under convex shapes may still
+                need an explicit value. Ignored when ``narrow_phase`` is provided.
             contact_reduction_hashtable_size_factor: Multiplier applied to
                 ``max_triangle_pairs`` when allocating the global contact
                 reduction hashtable. Increase this if hashtable fill/failure
@@ -2022,7 +2027,7 @@ class CollisionPipeline:
                 kinematic-kinematic pairs, which contacts cannot move. Set to ``False`` to filter
                 those pairs. Static-static pairs are always filtered. ``None`` (default) generates them.
 
-                .. deprecated:: 1.10
+                .. deprecated:: 1.9
                     Omitting the argument is deprecated for a model that has such pairs when the
                     pipeline is constructed: the default will change to ``False``. Pass ``True``
                     to keep their contacts.
@@ -2695,7 +2700,7 @@ class CollisionPipeline:
                 warn_deprecation(
                     "CollisionPipeline generates contacts for static-kinematic and kinematic-kinematic shape pairs "
                     f"({immovable_pair_count} in this model) because include_static_kinematic_pairs was omitted, "
-                    "which is deprecated in Newton 1.10: the default will change to False. Pass "
+                    "which is deprecated in Newton 1.9: the default will change to False. Pass "
                     "include_static_kinematic_pairs=True to keep these contacts, or False to filter them."
                 )
 
