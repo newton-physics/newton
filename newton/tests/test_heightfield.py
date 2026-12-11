@@ -1041,6 +1041,41 @@ class TestHeightfield(unittest.TestCase):
         """Bound MuJoCo recovery from Newton heightfield contacts across substeps."""
         self._check_heightfield_push_out_speed(SolverMuJoCo, use_mujoco_contacts=False)
 
+    @requires(*MUJOCO_MODULES)
+    def test_heightfield_mujoco_reused_contact_restores_stiffness(self):
+        """Limit a reused MuJoCo contact from its material stiffness at the current depth."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        self._add_flat_heightfield(builder)
+        radius = 0.034
+        body = builder.add_body(xform=wp.transform((0.037, 0.012, -1.1), wp.quat_identity()))
+        builder.add_shape_sphere(body=body, radius=radius)
+        model = builder.finalize()
+        pipeline = newton.CollisionPipeline(model, reduce_contacts=False)
+        contacts = pipeline.contacts()
+
+        def converted_solref(solver, state):
+            solver.step(state, model.state(), None, contacts, 1.0 / 240.0)
+            count = int(solver.mjw_data.nacon.numpy()[0])
+            self.assertGreater(count, 0)
+            return solver.mjw_data.contact.solref.numpy()[:count]
+
+        deep = model.state()
+        pipeline.collide(deep, contacts)
+        shallow = model.state()
+        poses = shallow.body_q.numpy()
+        poses[body, 2] = radius - 0.005
+        shallow.body_q.assign(poses)
+
+        # Without a new collide() call, the solver reuses the deep contacts.
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False)
+        deep_solref = converted_solref(solver, deep)
+        reused_solref = converted_solref(solver, shallow)
+        # A new solver fully converts the same contacts at the shallow pose.
+        full_solref = converted_solref(SolverMuJoCo(model, use_mujoco_contacts=False), shallow)
+
+        self.assertFalse(np.allclose(deep_solref, full_solref))
+        np.testing.assert_allclose(reused_solref, full_solref, rtol=1.0e-5)
+
     def _check_heightfield_push_out_speed(self, solver_type, **kwargs):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         self._add_flat_heightfield(builder)

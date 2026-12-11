@@ -695,6 +695,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
     tid_to_cid: wp.array[wp.int32],
+    unlimited_solref: wp.array[wp.vec2],
     contact_buffer_id: wp.int64,
     converted_set: wp.array[ConvertedContactSet],
     hydroelastic_shape_enabled: wp.array[bool],
@@ -992,6 +993,9 @@ def convert_newton_contacts_to_mjwarp_kernel(
             dt = world_timestep[worldid % world_timestep.shape[0]]
             solref = _recovery_solref(recovery.contacts[recovery_slot].thickness, margin - dist, dt, solimp)
 
+        # Reused contacts limit this value again at their new depth; limiting
+        # their own limited output could only ever lower the stiffness.
+        unlimited_solref[tid] = solref
         solref = _limit_heightfield_solref(
             solref,
             solimp,
@@ -1129,7 +1133,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
             world = contact_worldid_out[cid]
             dt = world_timestep[world % world_timestep.shape[0]]
             contact_solref_out[cid] = _limit_heightfield_solref(
-                contact_solref_out[cid], contact_solimp_out[cid], depth, speed, dt, refsafe and not is_discrete
+                unlimited_solref[tid], contact_solimp_out[cid], depth, speed, dt, refsafe and not is_discrete
             )
         if recovery.keys.shape[0]:
             slot = active_recovery_contact(recovery, gen, shape_a, shape_b, X_wb_a, X_wb_b, n)
