@@ -1368,12 +1368,17 @@ _SEARCHED_ROOT_BLOCKS = {
 
 
 def test_bisection_reaches_the_root_of_a_slowly_rising_residual(test, device):
-    """Reach the root where the normal residual rises slowly or a probe within rounding precedes the root."""
-    for name, block in _SEARCHED_ROOT_BLOCKS.items():
+    """Reach the root where the normal residual rises slowly or a probe within rounding precedes the root.
+
+    The reference solves the float32 block; float32 rounding of the residual bounds the load's accuracy where its
+    slope is small.
+    """
+    for name, values in _SEARCHED_ROOT_BLOCKS.items():
         with test.subTest(block=name):
+            block = tuple(float(v) for v in np.array(values, dtype=np.float32))
             expected = _bisection_reference(block, False)
             result = _mf_block(device, np.array(block, dtype=np.float32), "bisection")
-            test.assertAlmostEqual(float(result[0]), expected[0], delta=2.0e-3 * expected[0])
+            test.assertAlmostEqual(float(result[0]), expected[0], delta=1.0e-2 * expected[0])
             tangent_block = np.array([[block[6], block[7]], [block[7], block[8]]])
             slip = np.array(block[1:3]) + np.array(block[4:6]) * float(result[0])
             pair = _disk_minimizer(tangent_block, slip, block[9] * float(result[0]))
@@ -1515,6 +1520,53 @@ def test_bisection_reports_no_friction_without_tangential_mobility(test, device)
             test.assertLess(float(np.linalg.norm(force - pressed * normal)), 1.0e-3)
 
 
+def test_coupled_modes_report_friction_from_a_sliding_wall(test, device):
+    """Report sliding friction on a slider pressed into a wall that slides past it, its axis nearly along the normal.
+
+    The slider barely moves along the wall, but the wall slides at 1 m/s, so friction saturates at mu times the load.
+    """
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    builder.default_shape_cfg.mu = 0.5
+    radius, half_thickness = 0.05, 0.05
+    wall = builder.add_body(xform=wp.transform(wp.vec3(radius + half_thickness, 0.0, 0.3), wp.quat_identity()))
+    builder.add_shape_box(wall, hx=half_thickness, hy=2.0, hz=0.5)
+    builder.body_flags[wall] = int(newton.BodyFlags.KINEMATIC)
+    axis = wp.normalize(wp.vec3(1.0, 0.0005, 0.0))
+    frame = wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_between_vectors(wp.vec3(1.0, 0.0, 0.0), axis))
+    link = builder.add_link(xform=frame)
+    builder.add_shape_sphere(link, radius=radius)
+    builder.add_articulation([builder.add_joint_prismatic(-1, link, axis=newton.Axis.X, parent_xform=frame)])
+    model = builder.finalize(device=device)
+    # The wall's free joint comes first; its second coordinate is the velocity along y.
+    joint_qd = np.zeros(model.joint_dof_count, dtype=np.float32)
+    joint_qd[1] = 1.0
+    joint_f = np.zeros(model.joint_dof_count, dtype=np.float32)
+    joint_f[-1] = 1.0
+    for response in ("immediate", "colored"):
+        for mode in ("fixed_normal", "coulomb_newton", "bisection", "bisection_desaxce"):
+            with test.subTest(response=response, mode=mode):
+                solver = SolverSteel(model, friction_mode=mode, friction_anchor_beta=0.0, **_response_options(response))
+                pipeline = newton.CollisionPipeline(model)
+                contacts = pipeline.contacts()
+                observables = solver.observables(
+                    {newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=contacts
+                )
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                state_0.joint_qd.assign(joint_qd)
+                newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+                control.joint_f.assign(joint_f)
+                forces = []
+                for _ in range(120):
+                    pipeline.collide(state_0, contacts)
+                    solver.step(state_0, state_1, control, contacts, DT, observables=observables)
+                    state_0, state_1 = state_1, state_0
+                    count = int(contacts.rigid_contact_count.numpy()[0])
+                    forces.append(observables.contact_f.numpy()[:count, :3].sum(axis=0))
+                force = np.mean(forces[-30:], axis=0)
+                test.assertAlmostEqual(abs(float(force[0])), 1.0, delta=1.0e-2)
+                test.assertAlmostEqual(float(np.linalg.norm(force[1:])), 0.5, delta=1.0e-2)
+
+
 class TestSteelFrictionMode(unittest.TestCase):
     pass
 
@@ -1544,6 +1596,7 @@ for _fn in (
     test_bisection_finds_the_root_of_a_jam_whose_slip_turns,
     test_bisection_bounds_the_normal_force_on_a_hinged_rod,
     test_bisection_reports_no_friction_without_tangential_mobility,
+    test_coupled_modes_report_friction_from_a_sliding_wall,
 ):
     add_function_test(TestSteelFrictionMode, _fn.__name__, _fn, devices=cuda_devices)
 

@@ -2511,7 +2511,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 larger of its first load and the load whose friction disk could stop its slip,
                 or a jammed contact that sticks where its normal response is at float32
                 rounding, keeps its first load and that load's disk pair, which can leave it
-                approaching. A non-monotone residual can hide a root between probes.
+                approaching. A non-monotone residual can hide a root between probes, and a
+                one-DoF link that friction does not lock can report a normal load above its
+                frictionless one.
                 ``"bisection_desaxce"`` adds the de Saxce maximum-dissipation bias
                 ``mu * |c_T|`` to the normal target velocity of free-body contacts (Le Lidec and
                 Carpentier, 2024); on sliding, spinning contacts it is less accurate than
