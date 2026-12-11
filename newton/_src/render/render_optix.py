@@ -3,9 +3,8 @@
 
 """Camera traversal of :attr:`Model.optix_shapes`, with the Warp traversal signatures.
 
-``bvh_shapes_id`` is the ``wp.uint64`` traversable ID of the OptiX instance structure.
-``bvh_shapes_group_roots`` holds flattened :attr:`OptixShapes.world_planes`.
-The other Warp BVH arguments are unused.
+``bvh_shapes_id`` is the OptiX instance structure and ``bvh_shapes_group_roots`` holds
+:attr:`OptixShapes.world_planes`; the other Warp BVH arguments are unused.
 """
 
 from __future__ import annotations
@@ -63,7 +62,7 @@ def create_closest_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function
         hit: raytrace.ClosestHit,
         bvh_shapes_size: wp.int32,
         bvh_shapes_id: wp.uint64,
-        bvh_shapes_group_roots: wp.array[wp.int32],
+        bvh_shapes_group_roots: wp.array2d[wp.int32],
         world_index: wp.int32,
         shape_enabled: wp.array[wp.uint32],
         shape_types: wp.array[wp.int32],
@@ -82,7 +81,7 @@ def create_closest_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function
             for p in range(wp.static(len(global_planes))):
                 hit = plane_hit(hit, wp.static(global_planes[p]), shape_sizes, shape_transforms, origin, direction)
         for p in range(wp.static(planes_per_world)):
-            si = bvh_shapes_group_roots[world_index * wp.static(planes_per_world) + p]
+            si = bvh_shapes_group_roots[world_index, p]
             if si >= 0:
                 hit = plane_hit(hit, si, shape_sizes, shape_transforms, origin, direction)
         # Unrolled: dynamic traversal loops miscompile with warp-optix 0.3.0.
@@ -171,7 +170,7 @@ def create_first_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function:
     def first_hit_shape(
         bvh_shapes_size: wp.int32,
         bvh_shapes_id: wp.uint64,
-        bvh_shapes_group_roots: wp.array[wp.int32],
+        bvh_shapes_group_roots: wp.array2d[wp.int32],
         world_index: wp.int32,
         shape_enabled: wp.array[wp.uint32],
         shape_types: wp.array[wp.int32],
@@ -189,7 +188,7 @@ def create_first_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function:
                 ):
                     return True
         for p in range(wp.static(planes_per_world)):
-            si = bvh_shapes_group_roots[world_index * wp.static(planes_per_world) + p]
+            si = bvh_shapes_group_roots[world_index, p]
             if si >= 0:
                 if plane_blocks(si, shape_sizes, shape_transforms, origin, direction, max_dist):
                     return True

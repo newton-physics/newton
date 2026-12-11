@@ -2145,6 +2145,55 @@ class TestSensorCamera(unittest.TestCase):
         self.assertGreater(float(depth_a.numpy()[0, height // 2, width // 2]), 0.0)
         self.assertGreater(float(depth_b.numpy()[0, height // 2, width // 2]), 0.0)
 
+    def test_shape_filter_selects_rendered_and_shadowing_shapes(self) -> None:
+        """Render and shadow only the shapes a camera's shape filter selects."""
+        builder = self._sphere_world_builder()
+        box = builder.add_shape_box(
+            builder.add_body(xform=wp.transform(p=wp.vec3(0.0, 0.0, -5.0), q=wp.quat_identity())),
+            hx=2.0,
+            hy=2.0,
+            hz=0.1,
+        )
+        # Off the view ray, between the light and the box.
+        occluder = builder.add_shape_sphere(
+            builder.add_body(xform=wp.transform(p=wp.vec3(2.0, 0.0, -1.0), q=wp.quat_identity())), radius=0.3
+        )
+        builder.add_shape_group("markers", shapes=[0, occluder])
+        no_markers = builder.add_shape_filter(
+            newton.ShapeFilter(flags=newton.ShapeFlags.VISIBLE, exclude_groups=["markers"])
+        )
+        with_occluder = builder.add_shape_filter(
+            newton.ShapeFilter(flags=newton.ShapeFlags.VISIBLE, exclude_shapes=[0])
+        )
+        model = builder.finalize(device="cpu")
+        rays = SensorCamera.compute_camera_rays_pinhole(1, 1, fov=0.8, device="cpu")
+
+        def render_center(shape_filter: int | None) -> tuple[int, np.ndarray]:
+            camera = SensorCamera(model, shape_filter=shape_filter)
+            camera.create_default_light(enable_shadows=True, direction=wp.normalize(wp.vec3(-2.0, 0.0, -4.0)))
+            shape_index = camera.allocate_image_shape_index(1, 1, 1)
+            hdr = camera.allocate_image_color_hdr(1, 1, 1)
+            camera.update(
+                model.state(),
+                self._identity_transforms(1),
+                rays,
+                shape_index_image=shape_index,
+                hdr_color_image=hdr,
+                render_config=camera.RenderConfig(enable_shadows=True),
+            )
+            return int(shape_index.numpy().flat[0]), hdr.numpy().reshape(-1)[:3]
+
+        self.assertEqual(render_center(None)[0], 0)
+        lit_index, lit = render_center(no_markers)
+        shadowed_index, shadowed = render_center(with_occluder)
+        self.assertEqual((lit_index, shadowed_index), (box, box))
+        self.assertTrue(np.all(shadowed < lit))
+
+        with self.assertRaisesRegex(ValueError, "Unknown shape filter id 3"):
+            SensorCamera(model, shape_filter=3)
+        with self.assertRaisesRegex(ValueError, "shape_filter requires backend='warp'"):
+            SensorCamera(model, shape_filter=no_markers, backend="optix")
+
     # --- Rendering output channels ---
 
     @staticmethod

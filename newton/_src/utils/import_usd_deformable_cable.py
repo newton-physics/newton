@@ -680,6 +680,8 @@ def _deformable_prepare_cable_topology(
 
     from ..usd import utils as usd  # noqa: PLC0415
 
+    shape_groups = usd.ShapeGroupResolver()
+
     builder = ctx.builder
     root_prim = ctx.root_prim
     ignore_paths = ctx.ignore_paths
@@ -1039,6 +1041,8 @@ def _deformable_prepare_cable_topology(
             **contact_properties[comp_paths[0]],
             density=0.0,
             is_solid=True,
+            # One shape config per graph, so it gets every member curve's groups.
+            groups=tuple(dict.fromkeys(g for p in comp_paths for g in shape_groups(curve_recs[p].prim))),
             has_shape_collision=collision_enabled,
             has_particle_collision=collision_enabled,
         )
@@ -1225,6 +1229,8 @@ def _deformable_import_cable(
 
     from ..usd import utils as usd  # noqa: PLC0415
 
+    shape_groups = usd.ShapeGroupResolver()
+
     builder = ctx.builder
     root_prim = ctx.root_prim
     ignore_paths = ctx.ignore_paths
@@ -1334,6 +1340,7 @@ def _deformable_import_cable(
             **_resolve_cable_contact(ctx, prim),
             density=0.0,
             is_solid=True,
+            groups=shape_groups(prim),
             has_shape_collision=collision_enabled,
             has_particle_collision=collision_enabled,
         )

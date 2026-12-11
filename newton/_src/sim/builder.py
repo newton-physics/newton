@@ -63,6 +63,7 @@ from ..geometry import (
     GeoType,
     Mesh,
     ParticleFlags,
+    ShapeFilter,
     ShapeFlags,
     _convex_cache,
     compute_inertia_shape,
@@ -84,6 +85,7 @@ from ..geometry.inertia import (
 from ..geometry.materials import MaterialPairProperties, material_pair_key
 from ..geometry.rest_shape import _dihedral_angles, _tet_rest_geometry, _triangle_rest_geometry
 from ..geometry.sdf_utils import _resolve_paired_samples_flag
+from ..geometry.shape_filter import SHAPE_GROUP_MAX_COUNT, ShapeSelector, _shape_selector_mask
 from ..geometry.support_function import _CONVEX_HULL_VALID
 from ..geometry.types import Heightfield, _ConvexSupportData, _normalize_texture_input
 from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex_hull, remesh_mesh
@@ -1407,6 +1409,8 @@ class ModelBuilder:
         """Indicates whether the shape is visible in the simulation. Defaults to True."""
         is_site: bool = False
         """Indicates whether the shape is a site (non-colliding reference point). Directly setting this to True will NOT enforce site invariants. Use `mark_as_site()` or set via the `flags` property to ensure invariants. Defaults to False."""
+        groups: tuple[str, ...] = ()
+        """Names of the shape groups the shape joins; unknown names are registered."""
         sdf_narrow_band_range: tuple[float, float] | list[float] = (-0.1, 0.1)
         """The narrow band distance range (inner, outer) for primitive SDF computation."""
         sdf_target_voxel_size: float | None = None
@@ -1953,6 +1957,12 @@ class ModelBuilder:
         """Body indices accumulated for :attr:`Model.shape_body`."""
         self.shape_flags: list[int] = []
         """Shape flags accumulated for :attr:`Model.shape_flags`."""
+        self.shape_groups: list[int] = []
+        """Shape group bit masks accumulated for :attr:`Model.shape_groups`."""
+        self.shape_group_names: list[str] = []
+        """Shape group names, indexed by bit of :attr:`shape_groups`."""
+        self._shape_filters: list[ShapeFilter] = []
+        """Registered shape filters; filter id ``i`` is entry ``i - 1``."""
         self.shape_type: list[int] = []
         """Geometry type ids accumulated for :attr:`Model.shape_type`."""
         self.shape_scale: list[Vec3] = []
@@ -4339,6 +4349,12 @@ class ModelBuilder:
             t = 2.0 * np.cross(xyz, vectors)
             vectors += np.cross(xyz, t) + w * t
 
+        if builder._shape_filters:
+            raise ValueError(
+                "Cannot add a builder with registered shape filters; register shape filters with "
+                "add_shape_filter() on the builder that is finalized."
+            )
+
         def rotate_copies(values: np.ndarray) -> None:
             # Rotate the (..., 3) rows of each rotated copy in place, in float32 like Warp.
             rows = values.reshape((copy_count, -1, 3))
@@ -4352,6 +4368,8 @@ class ModelBuilder:
         for full_key, attr in builder.custom_attributes.items():
             if attr.frequency == Model.AttributeFrequency.WORLD:
                 self._check_merged_world_values(full_key, attr.values)
+        # Registers the source's groups, so it must raise before any entity is copied.
+        shape_groups = self._remap_shape_groups(source_list("shape_groups"), builder.shape_group_names)
         attribute_specs = self._builder_merge_attribute_specs()
         bases = self._builder_merge_counts(self)
         copy_range = np.arange(copy_count, dtype=np.int64)
@@ -4500,6 +4518,8 @@ class ModelBuilder:
                     material_ids[material] if material >= 0 else -1 for material in shape_material_ids
                 ]
             self.shape_material_id.extend(shape_material_ids * copy_count)
+        attribute_specs.pop("shape_groups")
+        self.shape_groups.extend(shape_groups * copy_count)
 
         attribute_specs.pop("shape_transform")
         shape_transform_start = array_starts.get("shape_transform", int(bases["shape"]))
@@ -5785,6 +5805,7 @@ class ModelBuilder:
         path_resolver: Callable[[str | None, str], str] | None = None,
         override_root_xform: bool = False,
         legacy_margin_gap: bool = False,
+        geom_groups_as_shape_groups: bool = False,
     ):
         """
         Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
@@ -5944,6 +5965,8 @@ class ModelBuilder:
                 where ``shape_margin`` is computed as ``mj_margin - mj_gap``.
                 Use for MJCF files authored against MuJoCo <= 3.8. Defaults
                 to False (identity translation matching MuJoCo 3.9 semantics).
+            geom_groups_as_shape_groups: Add each geom to the shape group ``"mujoco_group_<g>"`` of its
+                MuJoCo ``group`` ``g``.
         """
         from ..solvers.mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
         from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
@@ -5985,6 +6008,7 @@ class ModelBuilder:
             path_resolver=path_resolver,
             override_root_xform=override_root_xform,
             legacy_margin_gap=legacy_margin_gap,
+            geom_groups_as_shape_groups=geom_groups_as_shape_groups,
         )
 
     # endregion
@@ -7220,7 +7244,8 @@ class ModelBuilder:
         opacity, materials, and model-assigned shape custom attributes. It keeps its label, world,
         collision group, friction mode, and filter pairs, so the i-th colliders of all variants must
         share a collision group and a :attr:`~ShapeConfig.friction_mode`, as must shapes that
-        collide with particles only. An
+        collide with particles only. A row belongs to the shape groups of all the variant shapes it
+        can hold. An
         empty row has its collision and visibility flags cleared, so it neither collides nor
         renders. Variant shapes are expressed in the variant body's frame, which maps onto
         ``body``'s frame; the variant body's pose, joints, and other entities are ignored, as are
@@ -7249,7 +7274,7 @@ class ModelBuilder:
                 colliders held by the same row have different collision groups or friction modes, a shape custom
                 attribute is declared differently than here or in another variant, shapes of a later
                 world or trailing global shapes were added after ``body``'s world, or a variant
-                builder is this builder, declares variants itself, uses a different up axis, does
+                builder is this builder, declares variants or shape filters itself, uses a different up axis, does
                 not contain exactly one body, contains shapes not attached to it, contains planes,
                 heightfields, Gaussians, or hydroelastic shapes, or has values for shape custom
                 attributes not assigned to the model.
@@ -7281,6 +7306,12 @@ class ModelBuilder:
         for variant in variants:
             _validate_variant_builder(self, variant)
         variant_set = _snapshot_variants(variants, labels, self._shape_row_attributes())
+        for variant, snapshot in zip(variants, variant_set.variants, strict=True):
+            groups = [shape.values["shape_groups"] for shape in snapshot.shapes]
+            for shape, remapped in zip(
+                snapshot.shapes, self._remap_shape_groups(groups, variant.shape_group_names), strict=True
+            ):
+                shape.values["shape_groups"] = remapped
         rows = _plan_variant_rows(variant_set, initial, self.body_label[body])
         # Merge the declarations into copies, so the variants' own declarations keep their notify flags.
         declarations: dict[str, ModelBuilder.CustomAttribute] = {}
@@ -7323,10 +7354,13 @@ class ModelBuilder:
             if material_id >= 0:
                 self.shape_material_id[shape] = material_ids[material_id]
             flags = 0
+            groups = 0
             for candidate in row.candidates:
                 flags |= int(candidate.values["shape_flags"])
+                groups |= int(candidate.values["shape_groups"])
             self.shape_flags[shape] = flags
             self.shape_material_friction_mode[shape] = row.friction_mode
+            self.shape_groups[shape] = groups
             self.body_shapes[body].append(shape)
             if flags & ShapeFlags.COLLIDE_SHAPES:
                 self._add_joint_collision_filter_pairs(shape, body)
@@ -10054,6 +10088,71 @@ class ModelBuilder:
 
     # region shapes
 
+    def add_shape_group(self, name: str, *, shapes: ShapeSelector | None = None) -> None:
+        """Register a shape group, or extend an existing one, with the shapes matching ``shapes``.
+
+        Args:
+            name: Group name.
+            shapes: Label glob, list of globs, compiled regex, or list of shape indices; see
+                :ref:`label-matching`. ``None`` adds no shapes.
+        """
+        bit = self._shape_group_bits((name,))
+        if shapes is not None:
+            for shape in np.flatnonzero(_shape_selector_mask(shapes, self.shape_label)).tolist():
+                self.shape_groups[shape] |= bit
+
+    def add_shape_filter(self, shape_filter: ShapeFilter) -> int:
+        """Register a filter for shape queries of the finalized model; see :ref:`shape-filtering`.
+
+        Args:
+            shape_filter: Filter to register.
+
+        Returns:
+            Filter id for queries; equal filters share an id, and ``0`` is the default filter.
+        """
+        if not isinstance(shape_filter, ShapeFilter):
+            raise TypeError(f"Expected a ShapeFilter, got {type(shape_filter).__name__}.")
+        for index, registered in enumerate(self._shape_filters):
+            if registered == shape_filter:
+                return index + 1
+        self._shape_filters.append(shape_filter)
+        return len(self._shape_filters)
+
+    def _shape_group_bits(self, names: Iterable[str]) -> int:
+        """Bit mask of ``names``, registering unknown names."""
+        if isinstance(names, str):
+            raise TypeError(f"Expected a sequence of shape group names, got the string {names!r}.")
+        bits = 0
+        for name in names:
+            if name not in self.shape_group_names:
+                if not isinstance(name, str) or not name:
+                    raise ValueError(f"Shape group names must be non-empty strings, got {name!r}.")
+                if len(self.shape_group_names) == SHAPE_GROUP_MAX_COUNT:
+                    raise ValueError(
+                        f"Cannot register shape group {name!r}: a builder holds at most {SHAPE_GROUP_MAX_COUNT} "
+                        f"shape groups ({', '.join(self.shape_group_names)})."
+                    )
+                self.shape_group_names.append(name)
+            bits |= 1 << self.shape_group_names.index(name)
+        return bits
+
+    def _remap_shape_groups(self, groups: Sequence[int], group_names: Sequence[str]) -> list[int]:
+        """Map another builder's group masks into this builder's groups by name."""
+        if not group_names or list(group_names) == self.shape_group_names[: len(group_names)]:
+            return list(groups)
+        new_names = [name for name in dict.fromkeys(group_names) if name not in self.shape_group_names]
+        if len(self.shape_group_names) + len(new_names) > SHAPE_GROUP_MAX_COUNT:
+            raise ValueError(
+                f"Cannot add shape groups {new_names}: a builder holds at most {SHAPE_GROUP_MAX_COUNT} shape groups "
+                f"({', '.join(self.shape_group_names)})."
+            )
+        targets = [self._shape_group_bits((name,)) for name in group_names]
+        source = np.asarray(groups, dtype=np.int64)
+        remapped = np.zeros_like(source)
+        for bit, target in enumerate(targets):
+            remapped |= np.where(source & (1 << bit), target, 0)
+        return remapped.tolist()
+
     def add_shape(
         self,
         *,
@@ -10192,6 +10291,7 @@ class ModelBuilder:
         shape_mass_props = None
         if not is_static and cfg.density > 0.0 and body >= 0 and not self.body_lock_inertia[body]:
             shape_mass_props = compute_inertia_shape(type, scale, src, cfg.density, cfg.is_solid, cfg.margin)
+        shape_groups = self._shape_group_bits(cfg.groups)
 
         self.shape_body.append(body)
         shape = self.shape_count
@@ -10212,6 +10312,7 @@ class ModelBuilder:
             resolved_color = ModelBuilder._shape_palette_color(shape)
 
         self.shape_flags.append(shape_flags)
+        self.shape_groups.append(shape_groups)
         self.shape_type.append(type)
         self.shape_scale.append((float(scale[0]), float(scale[1]), float(scale[2])))
         self.shape_source.append(src)
@@ -11328,7 +11429,7 @@ class ModelBuilder:
                     has_particle_collision=False,
                     is_visible=True,
                 )
-                self.add_shape_mesh(
+                visual = self.add_shape_mesh(
                     body=body,
                     xform=xform,
                     cfg=cfg,
@@ -11339,6 +11440,7 @@ class ModelBuilder:
                     scale=self.shape_scale[shape],
                     custom_attributes=custom_attributes,
                 )
+                self.shape_groups[visual] = self.shape_groups[shape]
 
                 # disable visibility of the original shape
                 self.shape_flags[shape] &= ~ShapeFlags.VISIBLE
@@ -11504,6 +11606,7 @@ class ModelBuilder:
                                 label=f"{self.shape_label[shape]}_convex_{i}",
                                 custom_attributes=custom_attributes,
                             )
+                            self.shape_groups[extra_shape] = self.shape_groups[shape]
                             for filtered_shape in filtered_shapes:
                                 self.add_shape_collision_filter_pair(filtered_shape, extra_shape)
                                 for filtered_part in convex_parts_by_shape.get(filtered_shape, ()):
@@ -16443,6 +16546,9 @@ class ModelBuilder:
 
             m.shape_label = self.shape_label
             m.shape_flags = wp.array(self.shape_flags, dtype=wp.int32)
+            m.shape_groups = wp.array(self.shape_groups, dtype=wp.uint32)
+            m.shape_group_names = list(self.shape_group_names)
+            m._shape_filters = list(self._shape_filters)
             m.body_shapes = self.body_shapes
 
             def _shape_requests_planar_sdf(shape_idx: int) -> bool:

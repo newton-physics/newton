@@ -230,6 +230,7 @@ class SensorCamera:
         load_textures: bool = True,
         backend: Literal["warp", "optix"] = "warp",
         deformable_surface_mode: DeformableSurfaceMode = DeformableSurfaceMode.BOTH,
+        shape_filter: int | None = None,
     ):
         """Construct a camera sensor for a model.
 
@@ -294,6 +295,9 @@ class SensorCamera:
                 .. experimental::
                     This deformable-visual option may change without a formal
                     deprecation cycle.
+            shape_filter: Id from :meth:`~newton.ModelBuilder.add_shape_filter` selecting the rendered
+                shapes, or ``None`` for the default filter. Requires ``backend="warp"``; see
+                :ref:`shape-filtering`.
         """
         self.default_clear_data: ClearData = default_clear_data if default_clear_data is not None else ClearData()
         """Clear values used by :meth:`update` when its ``clear_data`` argument is ``None``."""
@@ -327,6 +331,7 @@ class SensorCamera:
             load_textures=load_textures,
             backend=backend,
             deformable_surface_mode=DeformableSurfaceMode(deformable_surface_mode),
+            shape_filter=shape_filter,
         )
         self._bound = cameras is not None or sites is not None
         if self._bound:

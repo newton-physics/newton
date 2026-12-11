@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import warp as wp
@@ -175,30 +176,48 @@ def is_supported_shape_type(shape_type: wp.int32) -> wp.bool:
     return False
 
 
+BVH_SUPPORTED_SHAPE_TYPES = (
+    GeoType.BOX,
+    GeoType.CAPSULE,
+    GeoType.CYLINDER,
+    GeoType.ELLIPSOID,
+    GeoType.PLANE,
+    GeoType.SPHERE,
+    GeoType.CONE,
+    GeoType.MESH,
+    GeoType.CONVEX_MESH,
+    GeoType.HFIELD,
+    GeoType.GAUSSIAN,
+)
+"""Shape types the shape BVH holds."""
+
+
 BVH_SHAPE_INACTIVE = wp.constant(wp.uint32(0xFFFFFFFF))
-"""BVH leaf entry of an empty variant row in ``Model._bvh_shape_active_leaves``; ray queries skip it."""
+"""Leaf entry of a variant row a shape filter currently skips."""
 
 
 @wp.kernel(enable_backward=False)
 def mark_inactive_bvh_shapes(
     bvh_shape_leaves: wp.array[wp.uint32],
     shape_variant_row: wp.array[wp.bool],
+    shape_variant_shape: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_flags_mask: wp.int32,
     shape_opacity: wp.array[wp.float32],
     out_shape_enabled: wp.array[wp.uint32],
 ):
-    """Copy the BVH leaf shapes, replacing variant rows that :func:`compute_enabled_shapes` would
-    exclude now, such as empty or fully transparent rows, by :data:`BVH_SHAPE_INACTIVE`."""
+    """Copy the leaf shapes, marking empty variant rows and rows missing a nonzero flag mask inactive."""
     tid = wp.tid()
     shape = bvh_shape_leaves[tid]
     s = wp.int32(shape)
     active = True
     if shape_variant_row[s]:
-        flags = shape_flags[s]
-        if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
-            flags = flags & ~_SHAPE_FLAG_VISIBLE
-        active = (flags & shape_flags_mask) != 0
+        active = shape_variant_shape[s] >= 0
+        if active and shape_flags_mask != 0:
+            flags = shape_flags[s]
+            if shape_opacity.shape[0] > 0 and shape_opacity[s] <= 0.0:
+                flags = flags & ~_SHAPE_FLAG_VISIBLE
+            active = (flags & shape_flags_mask) != 0
     out_shape_enabled[tid] = wp.where(active, shape, BVH_SHAPE_INACTIVE)
 
 
@@ -304,6 +323,8 @@ def compute_shape_bvh_bounds(
     world_count: wp.int32,
     shape_world_index: wp.array[wp.int32],
     shape_enabled: wp.array[wp.uint32],
+    shape_class: wp.array[wp.int32],
+    class_count: wp.int32,
     shape_types: wp.array[wp.int32],
     shape_sizes: wp.array[wp.vec3f],
     shape_transforms: wp.array[wp.transformf],
@@ -359,7 +380,7 @@ def compute_shape_bvh_bounds(
 
     out_bvh_lowers[bvh_index_local] = lower
     out_bvh_uppers[bvh_index_local] = upper
-    out_bvh_groups[bvh_index_local] = world_index
+    out_bvh_groups[bvh_index_local] = world_index * class_count + shape_class[bvh_index_local]
 
 
 @wp.kernel(enable_backward=False)
@@ -400,6 +421,32 @@ def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.
     out_bvh_group_roots[tid] = wp.bvh_get_group_root(bvh_id, tid)
 
 
+@wp.kernel(enable_backward=False)
+def compute_shape_filter_roots(
+    bvh_id: wp.handle,
+    class_count: wp.int32,
+    filter_classes: wp.array[wp.int32],
+    out_roots: wp.array2d[wp.int32],
+):
+    """Gather the root of each (world, class) group a shape filter traverses."""
+    world, i = wp.tid()
+    out_roots[world, i] = wp.bvh_get_group_root(bvh_id, world * class_count + filter_classes[i])
+
+
+@dataclass
+class ShapeFilterBvh:
+    """Shape BVH traversal data of one shape filter."""
+
+    roots: wp.array2d[wp.int32]
+    """Group roots per world and class, shape ``[world_count + 1, class_count]``; ``-1`` if empty."""
+    leaves: wp.array[wp.uint32]
+    """Shape of each leaf, or :data:`BVH_SHAPE_INACTIVE` if the filter skips it."""
+    flags_mask: int
+    """Flags a variant row must hold to keep its leaf, ``0`` for any held shape."""
+    world_leaves: wp.array[wp.int32] | None
+    """Leaf of the filter's only shape per world (``-1`` if none), or ``None`` if a world has several."""
+
+
 def compute_shape_bvh_bounds_launch(
     model: Model,
     lowers: wp.array[wp.vec3f],
@@ -415,6 +462,8 @@ def compute_shape_bvh_bounds_launch(
             model.world_count + 1,
             model.shape_world,
             model.bvh_shape_enabled,
+            model._bvh_shape_class,
+            model._bvh_shape_class_count,
             model.shape_type,
             model.shape_scale,
             model.bvh_shape_world_transforms,

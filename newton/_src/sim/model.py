@@ -19,6 +19,7 @@ import warp as wp
 
 from ..core.types import Devicelike
 from ..exceptions import NewtonDeprecationWarning, NewtonWarning
+from ..geometry.bvh import ShapeFilterBvh
 from ..geometry.deformable_visual import DeformableVisualMesh, _DeformableVisualSkinBatches
 from ..geometry.flags import ShapeFlags
 from ..geometry.inertia import _inverse_inertia_wp
@@ -27,6 +28,7 @@ from ..geometry.materials import (
     MaterialPairTable,
     material_pair_key,
 )
+from ..geometry.shape_filter import ShapeFilter
 from ..utils.deprecation import warn_deprecation
 from ..utils.mesh import MeshAdjacency, MeshAdjacencyData
 from .control import Control
@@ -35,6 +37,11 @@ from .shape_contact_pairs import _ShapeContactPairs
 from .state import State
 
 logger = logging.getLogger(__name__)
+
+_SHAPE_FILTER_DEPRECATION_MSG = (
+    "Model.shape_filter is deprecated in Newton 1.9 and will be removed in a future release. It was never "
+    "populated; it now aliases Model.shape_groups, the shape group membership that newton.ShapeFilter selects by."
+)
 
 _COLLISION_EDGE_DEPRECATION_MSG = (
     "Model.{name} is deprecated in Newton 1.8 and will be removed in Newton 1.9. "
@@ -87,6 +94,25 @@ _SHAPE_VARIANT_ATTRIBUTES = (
 data derived from it in :meth:`ModelBuilder.finalize`, flags, color, opacity, and materials. Everything
 else, such as body, world, label, and collision group, belongs to the row. Model-assigned shape
 custom attributes are copied as well."""
+
+
+def _shape_classes(selected: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Filters of each class and class of each shape, grouping shapes by the filters that select them."""
+    shape_count, filter_count = selected.shape
+    if filter_count == 1:
+        return np.ones((min(shape_count, 1), 1), dtype=bool), np.zeros(shape_count, dtype=np.int32)
+    if filter_count <= 16:
+        # Index classes by their filter bits in linear time.
+        keys = selected.astype(np.int64) @ (np.int64(1) << np.arange(filter_count, dtype=np.int64))
+        signatures = np.flatnonzero(np.bincount(keys, minlength=1 << filter_count))
+        lookup = np.zeros(1 << filter_count, dtype=np.int32)
+        lookup[signatures] = np.arange(len(signatures), dtype=np.int32)
+        class_filters = (signatures[:, None] >> np.arange(filter_count)) & 1 != 0
+        return class_filters, lookup[keys]
+    classes, shape_class = np.unique(np.packbits(selected, axis=1), axis=0, return_inverse=True)
+    class_filters = np.unpackbits(classes, axis=1, count=filter_count).astype(bool)
+    return class_filters, shape_class.reshape(-1).astype(np.int32)
+
 
 _EMPTY_ROW_CLEARED_FLAGS = wp.constant(
     int(ShapeFlags.COLLIDE_SHAPES) | int(ShapeFlags.COLLIDE_PARTICLES) | int(ShapeFlags.VISIBLE)
@@ -632,6 +658,9 @@ class Model:
             references=AttributeFrequency.BODY,
         ),
         "shape_flags": AttributeSpec(AttributeFrequency.SHAPE),
+        "shape_groups": AttributeSpec(AttributeFrequency.SHAPE),
+        "shape_group_names": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
+        "_shape_filters": AttributeSpec(AttributeFrequency.ONCE, compaction_policy="passthrough"),
         "shape_material_ke": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_material_kd": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_material_kf": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
@@ -655,7 +684,7 @@ class Model:
         "shape_scale": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_color": AttributeSpec(AttributeFrequency.SHAPE),
         "shape_opacity": AttributeSpec(AttributeFrequency.SHAPE),
-        "shape_filter": AttributeSpec(AttributeFrequency.SHAPE),
+        "shape_filter": AttributeSpec(AttributeFrequency.SHAPE, alias_of="shape_groups", deprecated=True),
         "shape_collision_group": AttributeSpec(AttributeFrequency.SHAPE),
         "shape_collision_radius": AttributeSpec(AttributeFrequency.SHAPE, notify_flags=ModelFlags.SHAPE_PROPERTIES),
         "shape_world": AttributeSpec(AttributeFrequency.SHAPE, references=AttributeFrequency.WORLD),
@@ -1104,6 +1133,12 @@ class Model:
         """Rigid shape body index, shape [shape_count], int."""
         self.shape_flags: wp.array[wp.int32] | None = None
         """Rigid shape flags, shape [shape_count], int."""
+        self.shape_groups: wp.array[wp.uint32] | None = None
+        """Shape group bit masks, indexed by :attr:`shape_group_names`, shape [shape_count], uint32."""
+        self.shape_group_names: list[str] = []
+        """Names of the shape groups, indexed by bit of :attr:`shape_groups`."""
+        self._shape_filters: list[ShapeFilter] = []
+        """Registered shape filters; filter id ``i`` is entry ``i - 1``."""
         self.body_shapes: dict[int, list[int]] = {}
         """Mapping from body index to list of attached shape indices."""
 
@@ -1204,8 +1239,6 @@ class Model:
         """Shape display colors [0, 1], shape [shape_count], vec3."""
         self.shape_opacity: wp.array[wp.float32] | None = None
         """Shape display opacity [0, 1], shape [shape_count], float."""
-        self.shape_filter: wp.array[wp.int32] | None = None
-        """Shape filter group, shape [shape_count], int."""
 
         self.shape_collision_group: wp.array[wp.int32] | None = None
         """Collision group of each shape, shape [shape_count], int. Array populated during finalization."""
@@ -1247,16 +1280,19 @@ class Model:
         self.bvh_shapes: wp.Bvh | None = None
         """BVH over selected shapes, indexed by ``bvh_shape_enabled``. Built by :meth:`ModelBuilder.finalize`."""
         self.bvh_shapes_group_roots: wp.array[wp.int32] | None = None
-        """Per-world BVH group roots for shapes, shape ``[world_count + 1]`` (last slot is global)."""
+        """Shape BVH group roots, entry ``world * class_count + class``, shape ``[(world_count + 1) * class_count]``.
+
+        Shapes selected by the same shape filters share a class; without registered filters there is one."""
         self.bvh_shape_enabled: wp.array[wp.uint32] | None = None
         """Shape indices included in the shape BVH, shape ``[bvh_shape_count_enabled]``."""
-        self._bvh_shape_active_leaves: wp.array[wp.uint32] | None = None
-        """:attr:`bvh_shape_enabled` with empty variant rows (see :meth:`select_body_variants`) replaced by ``0xFFFFFFFF``,
-        which ray queries skip; updated by :meth:`bvh_build_shapes` and :meth:`bvh_refit_shapes`."""
         self.bvh_shape_count_enabled: int = 0
         """Number of shapes included in the shape BVH."""
-        self._bvh_shape_flags_mask: int = int(ShapeFlags.VISIBLE)
-        """Shape flags mask the shape BVH was built with."""
+        self._bvh_shape_class: wp.array[wp.int32] | None = None
+        """Shape class of each shape BVH leaf."""
+        self._bvh_shape_class_count: int = 1
+        """Number of shape classes in the shape BVH."""
+        self._bvh_shape_filters: list[ShapeFilterBvh] = []
+        """Traversal data per shape filter id."""
         self.bvh_shape_bounds: wp.array2d[wp.vec3f] | None = None
         """Local-space AABB per shape (min/max) for mesh and gaussian shapes, shape ``[shape_count, 2]`` [m]."""
         self.bvh_shape_world_transforms: wp.array[wp.transformf] | None = None
@@ -2349,6 +2385,22 @@ class Model:
         self._shape_edge_range = value
 
     @property
+    def shape_filter(self) -> wp.array[wp.uint32] | None:
+        """Alias of :attr:`shape_groups`.
+
+        .. deprecated:: 1.9
+            Never populated; use :attr:`shape_groups`.
+        """
+        warn_deprecation(_SHAPE_FILTER_DEPRECATION_MSG)
+        return self.shape_groups
+
+    @shape_filter.setter
+    def shape_filter(self, value: wp.array[wp.uint32] | None) -> None:
+        """Set :attr:`shape_groups` through the deprecated alias."""
+        warn_deprecation(_SHAPE_FILTER_DEPRECATION_MSG)
+        self.shape_groups = value
+
+    @property
     def joint_target_q_start(self) -> wp.array | None:
         """Per-joint start index into :attr:`joint_target_q`, shape
         ``(joint_count + 1,)``. Aliases :attr:`joint_q_start`.
@@ -2369,7 +2421,8 @@ class Model:
         Allocates :attr:`bvh_shapes` and related fields from the current
         shape data and *state*. :meth:`ModelBuilder.finalize` calls this for
         the initial model state. Call it again to rebuild with a custom
-        ``bvh_constructor`` or after structural changes. For ordinary state
+        ``bvh_constructor`` or after structural changes, such as edits to
+        :attr:`shape_flags` or :attr:`shape_groups`. For ordinary state
         changes, use :meth:`bvh_refit_shapes`.
 
         With ``backend="optix"``, builds :attr:`optix_shapes` instead, which ``backend="optix"``
@@ -2385,8 +2438,7 @@ class Model:
             bvh_constructor: Warp BVH construction algorithm. Valid choices
                 are ``"sah"``, ``"median"``, ``"lbvh"``, or ``None`` to use
                 Warp's device-dependent default. Must be ``None`` with ``backend="optix"``.
-            shape_flags: Mask of :class:`~newton.ShapeFlags`; a shape is
-                included in the BVH if any of its flags are set in the mask.
+            shape_flags: :class:`~newton.ShapeFlags` mask of the default shape filter.
             backend: ``"warp"`` builds :attr:`bvh_shapes`; ``"optix"`` builds
                 :attr:`optix_shapes` (experimental).
             optix_extent: Half-width [m] of the region each world's shapes may occupy with
@@ -2415,13 +2467,15 @@ class Model:
         if optix_extent is not None:
             raise ValueError("optix_extent requires backend='optix'")
         from ..geometry.bvh import (  # noqa: PLC0415
+            BVH_SUPPORTED_SHAPE_TYPES,
             SHAPE_BOUNDS_BLOCK_DIM,
             compute_bvh_group_roots,
-            compute_enabled_shapes,
             compute_shape_bvh_bounds_launch,
+            compute_shape_filter_roots,
             compute_shape_local_bounds,
             compute_shape_world_transforms_launch,
         )
+        from ..geometry.shape_filter import _shape_filter_mask  # noqa: PLC0415
 
         if self.shape_count == 0:
             return
@@ -2444,36 +2498,34 @@ class Model:
             device=device,
         )
 
-        # Variant rows get a leaf if any variant shape they can hold would, whatever the opacity of the
-        # one they hold now; ray queries skip rows that are empty or transparent at the last refit.
-        enabled_flags = self.shape_flags
-        enabled_opacity = self.shape_opacity
-        if self._has_variant_rows:
-            enabled_flags = wp.array(self._shape_option_flags(), dtype=wp.int32, device=device)
-            if enabled_opacity is not None:
-                opacity = enabled_opacity.numpy().copy()
-                opacity[self._variant_row_shapes.numpy()] = 1.0
-                enabled_opacity = wp.array(opacity, dtype=wp.float32, device=device)
-        self._bvh_shape_flags_mask = int(shape_flags)
-        self.bvh_shape_enabled = wp.empty(shape_count, dtype=wp.uint32, device=device)
-        num_enabled = wp.zeros(1, dtype=wp.int32, device=device)
-        wp.launch(
-            kernel=compute_enabled_shapes,
-            dim=shape_count,
-            inputs=[
-                self.shape_type,
-                enabled_flags,
-                int(shape_flags),
-                enabled_opacity if enabled_opacity is not None else wp.empty(0, dtype=wp.float32, device=device),
-                self.bvh_shape_enabled,
-                num_enabled,
+        flags = self._shape_filter_flags()
+
+        # Shapes selected by the same filters form a class; each (world, class) is one BVH group.
+        shape_filters = [ShapeFilter(flags=shape_flags), *self._shape_filters]
+        groups = self.shape_groups.numpy() if self.shape_groups is not None else None
+        selected = np.stack(
+            [
+                _shape_filter_mask(
+                    shape_filter,
+                    flags=flags,
+                    groups=groups,
+                    labels=self.shape_label,
+                    group_names=self.shape_group_names,
+                )
+                for shape_filter in shape_filters
             ],
-            device=device,
+            axis=1,
         )
-        self.bvh_shape_count_enabled = int(num_enabled.numpy()[0])
+        selected &= np.isin(self.shape_type.numpy(), [int(t) for t in BVH_SUPPORTED_SHAPE_TYPES])[:, None]
+        enabled = np.flatnonzero(selected.any(axis=1))
+        class_filters, shape_class = _shape_classes(selected[enabled])
+        filter_classes = [np.flatnonzero(class_filters[:, i]).astype(np.int32) for i in range(len(shape_filters))]
+
+        self.bvh_shape_count_enabled = len(enabled)
+        self.bvh_shape_enabled = wp.array(enabled, dtype=wp.uint32, device=device)
+        self._bvh_shape_class = wp.array(shape_class, dtype=wp.int32, device=device)
+        self._bvh_shape_class_count = max(len(class_filters), 1)
         self.bvh_shape_world_transforms = wp.empty(shape_count, dtype=wp.transformf, device=device)
-        # Leaves of empty shapes stay in the BVH; ray queries read a copy masked per refit.
-        self._bvh_shape_active_leaves = wp.empty_like(self.bvh_shape_enabled)
         if self._has_variant_rows:
             self._bvh_variant_bounds = wp.empty((self._variant_shape_count, 2), dtype=wp.vec3f, ndim=2, device=device)
             wp.launch_tiled(
@@ -2493,6 +2545,15 @@ class Model:
             # drop any BVH from a previous build, it would index stale shapes
             self.bvh_shapes = None
             self.bvh_shapes_group_roots = None
+            self._bvh_shape_filters = [
+                ShapeFilterBvh(
+                    roots=wp.empty((world_count_total, 0), dtype=wp.int32, device=device),
+                    leaves=self.bvh_shape_enabled,
+                    flags_mask=0,
+                    world_leaves=None,
+                )
+                for _ in shape_filters
+            ]
             return
 
         compute_shape_world_transforms_launch(self, state)
@@ -2503,13 +2564,53 @@ class Model:
         compute_shape_bvh_bounds_launch(self, lowers, uppers, groups)
         self.bvh_shapes = wp.Bvh(lowers, uppers, constructor=bvh_constructor, groups=groups)
 
-        self.bvh_shapes_group_roots = wp.zeros(world_count_total, dtype=wp.int32, device=device)
+        self.bvh_shapes_group_roots = wp.zeros(
+            world_count_total * self._bvh_shape_class_count, dtype=wp.int32, device=device
+        )
         wp.launch(
             kernel=compute_bvh_group_roots,
-            dim=world_count_total,
+            dim=self.bvh_shapes_group_roots.shape[0],
             inputs=[self.bvh_shapes.id, self.bvh_shapes_group_roots],
             device=device,
         )
+
+        # A filter with at most one shape per world, such as a terrain, skips the BVH in ray queries.
+        leaf_world = self.shape_world.numpy()[enabled]
+        leaf_world = np.where(leaf_world < 0, self.world_count, leaf_world)
+
+        self._bvh_shape_filters = []
+        for filter_index, (shape_filter, classes_of_filter) in enumerate(
+            zip(shape_filters, filter_classes, strict=True)
+        ):
+            filter_leaves = np.flatnonzero(class_filters[shape_class, filter_index])
+            flags_mask = int(shape_filter.flags) if shape_filter.flags is not None else 0
+            world_leaves = None
+            if np.bincount(leaf_world[filter_leaves], minlength=world_count_total).max(initial=0) <= 1:
+                table = np.full(world_count_total, -1, dtype=np.int32)
+                table[leaf_world[filter_leaves]] = filter_leaves
+                world_leaves = wp.array(table, dtype=wp.int32, device=device)
+            roots = wp.empty((world_count_total, len(classes_of_filter)), dtype=wp.int32, device=device)
+            if len(classes_of_filter):
+                wp.launch(
+                    kernel=compute_shape_filter_roots,
+                    dim=roots.shape,
+                    inputs=[
+                        self.bvh_shapes.id,
+                        self._bvh_shape_class_count,
+                        wp.array(classes_of_filter, dtype=wp.int32, device=device),
+                    ],
+                    outputs=[roots],
+                    device=device,
+                )
+            # Without variant rows, all filters share the leaves.
+            self._bvh_shape_filters.append(
+                ShapeFilterBvh(
+                    roots=roots,
+                    leaves=wp.empty_like(self.bvh_shape_enabled) if self._has_variant_rows else self.bvh_shape_enabled,
+                    flags_mask=flags_mask,
+                    world_leaves=world_leaves,
+                )
+            )
         self._mark_inactive_bvh_shapes()
 
     def bvh_refit_shapes(self, state: State, *, backend: Literal["warp", "optix"] = "warp") -> None:
@@ -2563,29 +2664,49 @@ class Model:
         self._mark_inactive_bvh_shapes()
 
     def _mark_inactive_bvh_shapes(self) -> None:
-        """Mark the BVH leaves of empty or transparent variant rows on the device, so it also works in CUDA graphs."""
+        """Mark each filter's leaves of variant rows it skips now, on the device so it works in CUDA graphs."""
         from ..geometry.bvh import mark_inactive_bvh_shapes  # noqa: PLC0415
 
-        if self.bvh_shape_count_enabled == 0:
+        if self.bvh_shape_count_enabled == 0 or not self._has_variant_rows:
             return
-        if not self._has_variant_rows:
-            wp.copy(self._bvh_shape_active_leaves, self.bvh_shape_enabled)
-            return
-        wp.launch(
-            mark_inactive_bvh_shapes,
-            dim=self.bvh_shape_count_enabled,
-            inputs=[
-                self.bvh_shape_enabled,
-                self._shape_variant_row,
-                self.shape_flags,
-                self._bvh_shape_flags_mask,
-                self.shape_opacity
-                if self.shape_opacity is not None
-                else wp.empty(0, dtype=wp.float32, device=self.device),
-            ],
-            outputs=[self._bvh_shape_active_leaves],
-            device=self.device,
+        opacity = (
+            self.shape_opacity if self.shape_opacity is not None else wp.empty(0, dtype=wp.float32, device=self.device)
         )
+        for shape_filter in self._bvh_shape_filters:
+            wp.launch(
+                mark_inactive_bvh_shapes,
+                dim=self.bvh_shape_count_enabled,
+                inputs=[
+                    self.bvh_shape_enabled,
+                    self._shape_variant_row,
+                    self._shape_variant_shape,
+                    self.shape_flags,
+                    shape_filter.flags_mask,
+                    opacity,
+                ],
+                outputs=[shape_filter.leaves],
+                device=self.device,
+            )
+
+    def _shape_filter_index(self, shape_filter: int | None) -> int:
+        """Validated shape filter id; ``None`` is the default filter ``0``."""
+        index = 0 if shape_filter is None else operator.index(shape_filter)
+        if not 0 <= index <= len(self._shape_filters):
+            raise ValueError(
+                f"Unknown shape filter id {shape_filter}; this model has {len(self._shape_filters)} shape "
+                "filters registered with ModelBuilder.add_shape_filter()."
+            )
+        return index
+
+    def _bvh_shape_filter(self, shape_filter: int | None) -> ShapeFilterBvh:
+        """Traversal data of a shape filter id."""
+        index = self._shape_filter_index(shape_filter)
+        if not self._bvh_shape_filters:
+            raise RuntimeError(
+                "Shape queries require a shape BVH built for the queried state. ModelBuilder.finalize() builds "
+                "one for the initial state; call model.bvh_build_shapes(state) for manually populated models."
+            )
+        return self._bvh_shape_filters[index]
 
     def _optix_build_shapes(self, state: State, shape_flags: ShapeFlags, extent: float | None) -> None:
         """Build :attr:`optix_shapes`; see :meth:`bvh_build_shapes`."""
@@ -2652,6 +2773,8 @@ class Model:
                 self.world_count + 1,
                 self.shape_world,
                 enabled,
+                wp.zeros(enabled.shape[0], dtype=wp.int32, device=device),
+                1,
                 self.shape_type,
                 self.shape_scale,
                 transforms,
@@ -2765,6 +2888,19 @@ class Model:
             offsets = (np.arange(len(entries)) % rows[body, 1])[held]
             set_options.append((rows[set_bodies, 0].astype(np.int64), offsets, entries[held]))
         return set_options
+
+    def _shape_filter_flags(self) -> np.ndarray:
+        """Shape flags that shape filters match: :meth:`_shape_option_flags` without VISIBLE on transparent shapes."""
+        flags = self._shape_option_flags()
+        if self.shape_opacity is not None:
+            # Variant rows get a leaf if any variant shape they can hold would, whatever the opacity of the
+            # one they hold now; ray queries skip rows that are empty or transparent at the last refit.
+            transparent = self.shape_opacity.numpy() <= 0.0
+            if self._has_variant_rows:
+                transparent[self._variant_row_shapes.numpy()] = False
+            # Fully transparent shapes must not occlude; clear only VISIBLE so other flags still select them.
+            flags = np.where(transparent, flags & ~int(ShapeFlags.VISIBLE), flags)
+        return flags
 
     def _shape_option_flags(self) -> np.ndarray:
         """Shape flags with each variant row's replaced by the flags it was finalized with.
