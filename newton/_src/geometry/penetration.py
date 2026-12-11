@@ -23,6 +23,11 @@ from .types import GeoType
 # cannot pin down fall back to the exact scan.
 _CERTIFICATE_TILT = wp.constant(0.003)
 
+# Squared sine [unitless] of the angle between two edges below which a mesh
+# triangle counts as a segment or a point. Float32 cross products of parallel
+# edges reach about 1e-7 of the product of the edge lengths.
+_DEGENERATE_TRIANGLE_SIN_SQ = wp.constant(1.0e-10)
+
 
 @wp.func
 def box_polyhedron_pair(a: Any, b: Any) -> bool:
@@ -69,8 +74,9 @@ def _box_triangle_depth(
 ) -> tuple[float, wp.vec3]:
     """Return the penetration depth of a box and a triangle of partner points.
 
-    The triangle may degenerate to a segment or a point. The returned unit
-    direction moves the triangle out of the box by the returned depth.
+    The triangle may degenerate to a segment or a point, which has no front
+    side and is treated as two-sided. The returned unit direction moves the
+    triangle out of the box by the returned depth.
     For a one-sided mesh triangle, directions must not move the box behind
     the triangle's front side, unless the box can slide off an edge of the
     triangle: a candidate that leans behind it still wins when the travel
@@ -82,7 +88,13 @@ def _box_triangle_depth(
     """
     front = wp.vec3(0.0)
     if one_sided:
-        front = wp.normalize(wp.cross(second - first, third - first))
+        edge = second - first
+        other = third - first
+        area = wp.cross(edge, other)
+        # A triangle without area has no front side: the cross product of its
+        # parallel edges is rounding noise, and can be a box axis exactly.
+        if wp.length_sq(area) > _DEGENERATE_TRIANGLE_SIN_SQ * wp.length_sq(edge) * wp.length_sq(other):
+            front = wp.normalize(area)
     depth = float(1.0e30)
     direction = wp.vec3(1.0, 0.0, 0.0)
     slide = float(1.0e30)

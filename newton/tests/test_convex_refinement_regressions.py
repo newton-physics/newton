@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.penetration import _box_triangle_depth
 from newton._src.geometry.support_function import _CONVEX_HULL_VALID
 from newton.tests.test_convex_contact_witness import (
     _create_witness_kernel,
@@ -434,6 +435,35 @@ def test_refinement_triangle_inside_wide_box(test, device):
             np.testing.assert_allclose(pa[:, 2], half[2], atol=1.0e-5)
 
 
+@wp.kernel(enable_backward=False)
+def _mesh_triangle_box_depth_kernel(
+    half: wp.vec3, first: wp.vec3, second: wp.vec3, third: wp.vec3, result: wp.array[wp.vec4]
+):
+    depth, direction = _box_triangle_depth(half, first, second, third, True)
+    result[0] = wp.vec4(direction[0], direction[1], direction[2], depth)
+
+
+def test_refinement_zero_area_triangle_box_depth(test, device):
+    """Resolve a zero-area mesh triangle just inside a box face through that face.
+
+    The triangle was captured in the frame of a wide box from a mesh with duplicated
+    vertices: a segment 0.02 to 0.24 mm below the top face. With fused multiply-adds
+    the cross product of its two equal edges is not zero but rounding noise along +z
+    alone, which made the segment a triangle facing the top face exactly, and its only
+    front-side exit crossed the box.
+    """
+    half = wp.vec3(0.55, 0.7, 0.025)
+    low = wp.vec3(-0.126405776, 0.311390579, 0.0247639418)
+    high = wp.vec3(-0.126712084, 0.31161353, 0.0249829292)
+    result = wp.zeros(1, dtype=wp.vec4, device=device)
+    for triangle in ((high, low, low), (low, high, low), (high, high, low)):
+        with test.subTest(triangle=triangle):
+            wp.launch(_mesh_triangle_box_depth_kernel, dim=1, inputs=[half, *triangle], outputs=[result], device=device)
+            direction_depth = result.numpy()[0]
+            np.testing.assert_allclose(direction_depth[:3], [0.0, 0.0, 1.0], atol=1.0e-6)
+            test.assertAlmostEqual(float(direction_depth[3]), half[2] - low[2], delta=1.0e-6)
+
+
 def test_refinement_triangle_above_wide_ground(test, device):
     """Report the true gap for a small triangle hovering above a wide ground.
 
@@ -652,6 +682,7 @@ for function in (
     test_refinement_triangle_thin_box_face,
     test_refinement_triangle_box_tilted_face,
     test_refinement_triangle_inside_wide_box,
+    test_refinement_zero_area_triangle_box_depth,
     test_refinement_triangle_above_wide_ground,
     test_refinement_resting_box_stack,
     test_refinement_box_hull_depth,
