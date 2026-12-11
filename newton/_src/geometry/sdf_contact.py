@@ -194,7 +194,7 @@ def scale_sdf_result_to_world(
 
 
 @wp.func
-def _mesh_edge_is_boundary(mesh_id: wp.uint64, a: wp.vec3, b: wp.vec3) -> bool:
+def _mesh_edge_is_boundary(mesh_id: wp.handle, a: wp.vec3, b: wp.vec3) -> bool:
     """Identify uncovered edge intervals, including split seams and duplicate indices."""
     padding = 1.0e-6 * wp.max(wp.max(wp.length(a), wp.length(b)), wp.length(b - a))
     mesh = wp.mesh_get(mesh_id)
@@ -266,7 +266,7 @@ def _mesh_edge_is_boundary(mesh_id: wp.uint64, a: wp.vec3, b: wp.vec3) -> bool:
 
 
 @wp.kernel(enable_backward=False)
-def _mesh_edge_boundary_kernel(mesh_id: wp.uint64, edges: wp.array[wp.vec2i], boundary: wp.array[wp.int32]):
+def _mesh_edge_boundary_kernel(mesh_id: wp.handle, edges: wp.array[wp.vec2i], boundary: wp.array[wp.int32]):
     i = wp.tid()
     mesh = wp.mesh_get(mesh_id)
     edge = edges[i]
@@ -347,7 +347,7 @@ def _boundary_feature_bit(u: float, v: float, w: float) -> int:
 
 @wp.func
 def _query_mesh_sdf(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     point: wp.vec3,
     max_dist: float,
     sign_method: int,
@@ -376,7 +376,7 @@ def _query_mesh_sdf(
 
 @wp.func
 def sample_sdf_using_mesh(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     world_pos: wp.vec3,
     max_dist: float,
     sign_method: int,
@@ -414,7 +414,7 @@ def sample_sdf_using_mesh(
 
 @wp.func
 def sample_mesh_sdf_for_culling(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     point: wp.vec3,
     max_dist: float,
     sign_method: int,
@@ -441,7 +441,7 @@ def sample_mesh_sdf_for_culling(
 
 @wp.func
 def sample_sdf_grad_using_mesh(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     world_pos: wp.vec3,
     max_dist: float,
     sign_method: int,
@@ -507,7 +507,7 @@ def sample_sdf_grad_using_mesh(
 
 @wp.func
 def _scaled_feature_normal(
-    mesh_id: wp.uint64, witness: wp.vec3, scale: wp.vec3, extent: wp.vec3, tolerance: float
+    mesh_id: wp.handle, witness: wp.vec3, scale: wp.vec3, extent: wp.vec3, tolerance: float
 ) -> wp.vec3:
     """Sum angle-weighted incident normals at an edge or vertex in the baked metric."""
     mesh = wp.mesh_get(mesh_id)
@@ -541,7 +541,7 @@ def _scaled_feature_normal(
 
 @wp.func
 def _scaled_texture_witness(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     point_local: wp.vec3,
     scale: wp.vec3,
     inv_scale: wp.vec3,
@@ -593,7 +593,7 @@ def _scaled_texture_witness(
 
 @wp.func
 def _recover_flat_texture_contact(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     texture: TextureSDFData,
     point_unscaled: wp.vec3,
     mesh_scale: wp.vec3,
@@ -603,7 +603,7 @@ def _recover_flat_texture_contact(
     boundary_start: int,
 ) -> wp.vec3:
     """Find a surface witness when an interior texture sample has no usable normal."""
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return wp.vec3()
 
     # A coarse interior cell can underestimate depth by much more than a
@@ -642,7 +642,7 @@ def _recover_flat_texture_contact(
 
 @wp.func
 def get_edge_from_mesh(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     mesh_edge_indices: wp.array[wp.vec2i],
     edge_range: wp.vec2i,
     mesh_scale: wp.vec3,
@@ -710,7 +710,7 @@ def _create_mesh_edge_accessor_func(use_precomputed_edge_data: bool):
 
     @wp.func
     def get_edge_from_mesh_func(
-        mesh_id: wp.uint64,
+        mesh_id: wp.handle,
         mesh_edge_indices: wp.array[wp.vec2i],
         mesh_edge_centers: wp.array[wp.vec4],
         mesh_edge_halves: wp.array[wp.vec4],
@@ -831,7 +831,7 @@ def _create_get_mesh_edge_bounding_sphere_func(use_precomputed_edge_data: bool):
 
     @wp.func
     def get_mesh_edge_bounding_sphere_func(
-        mesh_id: wp.uint64,
+        mesh_id: wp.handle,
         mesh_edge_indices: wp.array[wp.vec2i],
         mesh_edge_centers: wp.array[wp.vec4],
         edge_range: wp.vec2i,
@@ -888,7 +888,7 @@ def _create_sdf_contact_funcs(
     @wp.func
     def _sample_sdf_at_t(
         texture_sdf: TextureSDFData,
-        sdf_mesh_id: wp.uint64,
+        sdf_mesh_id: wp.handle,
         v0: wp.vec3,
         edge_dir: wp.vec3,
         tt: float,
@@ -926,7 +926,7 @@ def _create_sdf_contact_funcs(
     @wp.func
     def do_edge_sdf_collision_func(
         texture_sdf: TextureSDFData,
-        sdf_mesh_id: wp.uint64,
+        sdf_mesh_id: wp.handle,
         v0: wp.vec3,
         v1: wp.vec3,
         midpoint_sdf: float,
@@ -1363,7 +1363,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         sdf_is_hfield: bool,
         hfd_sdf: HeightfieldData,
         heightfield_elevations: wp.array[float],
-        mesh_id_sdf: wp.uint64,
+        mesh_id_sdf: wp.handle,
         mesh_scale_sdf: wp.vec3,
         sdf_mesh_query_type: int,
         mesh_boundary_flags: wp.array[wp.uint8],
@@ -1448,7 +1448,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     def mesh_sdf_collision_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         texture_sdf_table: wp.array[TextureSDFData],
         shape_sdf_index: wp.array[wp.int32],
         shape_mesh_properties: wp.array[wp.int32],
@@ -1520,7 +1520,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 mesh_id_sdf = shape_source[sdf_shape]
 
                 # Edge carriers need a mesh source unless they are heightfields.
-                if not tri_is_hfield and mesh_id_tri == wp.uint64(0):
+                if not tri_is_hfield and not mesh_id_tri:
                     continue
 
                 hfd_tri = HeightfieldData()
@@ -1541,7 +1541,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         use_bvh_for_sdf = sdf_idx < 0 or sdf_idx >= texture_sdf_table.shape[0]
                         if not use_bvh_for_sdf:
                             use_bvh_for_sdf = texture_sdf_table[sdf_idx].coarse_texture.width == 0
-                        if use_bvh_for_sdf and mesh_id_sdf == wp.uint64(0):
+                        if use_bvh_for_sdf and not mesh_id_sdf:
                             continue
 
                 scale_data_tri = shape_data[tri_shape]
@@ -1878,7 +1878,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     def mesh_sdf_collision_global_reduce_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         texture_sdf_table: wp.array[TextureSDFData],
         shape_sdf_index: wp.array[wp.int32],
         shape_mesh_properties: wp.array[wp.int32],
@@ -1979,7 +1979,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 mesh_id_tri = shape_source[tri_shape]
                 mesh_id_sdf = shape_source[sdf_shape]
 
-                if not tri_is_hfield and mesh_id_tri == wp.uint64(0):
+                if not tri_is_hfield and not mesh_id_tri:
                     continue
 
                 hfd_tri = HeightfieldData()
@@ -1999,7 +1999,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                         use_bvh_for_sdf = sdf_idx < 0 or sdf_idx >= texture_sdf_table.shape[0]
                         if not use_bvh_for_sdf:
                             use_bvh_for_sdf = texture_sdf_table[sdf_idx].coarse_texture.width == 0
-                        if use_bvh_for_sdf and mesh_id_sdf == wp.uint64(0):
+                        if use_bvh_for_sdf and not mesh_id_sdf:
                             continue
 
                 scale_data_tri = shape_data[tri_shape]

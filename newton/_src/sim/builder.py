@@ -16542,7 +16542,7 @@ class ModelBuilder:
                         generated_sdf_edge_meshes.append(unit_box_edge_mesh)
                     generated_shape_sources[shape_idx] = unit_box_edge_mesh
 
-            # build array of ids for geometry sources (meshes, sdfs, heightfields)
+            # Stage mesh IDs and Gaussian indices in NumPy before uploading as wp.handle.
             geo_sources = np.zeros(n_shapes, dtype=np.uint64)
             finalized_geos = {}  # content hash -> finalized geometry
             finalized_geos_by_identity = {}  # object id -> finalized geometry
@@ -16650,7 +16650,7 @@ class ModelBuilder:
                 shape_mesh_properties[collidable_mesh_indices] = group_mesh_properties[shape_group]
 
             m.shape_type = wp.array(shape_type_arr, dtype=wp.int32)
-            m.shape_source_ptr = wp.array(geo_sources, dtype=wp.uint64)
+            m.shape_source_ptr = wp.array(geo_sources, dtype=wp.handle)
             m.heightfield_meshes = heightfield_meshes
             m._mesh_keep_alive = mesh_keep_alive
 
