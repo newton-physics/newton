@@ -2166,7 +2166,7 @@ class TestSensorCamera(unittest.TestCase):
             newton.ShapeFilter(flags=newton.ShapeFlags.VISIBLE, exclude_shapes=[0])
         )
         model = builder.finalize(device="cpu")
-        rays = SensorCamera.compute_camera_rays_pinhole(1, 1, camera_fov=0.8, device="cpu")
+        rays = SensorCamera.compute_camera_rays_pinhole(1, 1, fov=0.8, device="cpu")
 
         def render_center(shape_filter: int | None) -> tuple[int, np.ndarray]:
             camera = SensorCamera(model, shape_filter=shape_filter)

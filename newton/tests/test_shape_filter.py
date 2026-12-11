@@ -105,6 +105,7 @@ class TestShapeGroups(unittest.TestCase):
         with self.assertWarns(newton.NewtonDeprecationWarning):
             self.assertIs(model.shape_filter, model.shape_groups)
 
+    @requires("scipy")
     def test_groups_follow_mesh_approximation(self):
         """Copy groups to the visual and convex shapes of an approximated mesh."""
         builder = newton.ModelBuilder()
