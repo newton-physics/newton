@@ -2017,11 +2017,16 @@ class ForwardKinematicsSolver:
                 self.data.joints.dof_type,
                 self.data.joints.d6_layout,
                 self.data.joints.act_type,
+                self.data.joints.bid_B,
+                self.data.joints.bid_F,
+                self.data.joints.F_r_Fj,
+                self.data.joints.X_Bj,
                 self.data.dimensions.actuated_coords_offset,
                 self.data.dimensions.actuated_dofs_offset,
                 self.data.dimensions.constraint_full_to_red_map,
                 self.data.problem.actuator_q_next,
                 fk_actuator_u,
+                body_q,
                 world_mask,
                 target_cts_u,
             ],
@@ -2293,7 +2298,8 @@ class ForwardKinematicsSolver:
             body_q: Body poses (FK solution given the target relative transforms), with shape ``(num_bodies,)``.
             body_u: Body velocities (twists) written out by the solver, with shape ``(batch_size, num_bodies)``,
                 or a 1D array if batch_size = 1.
-            base_u: Base body twist per world, in the base joint frame if applicable, absolute otherwise.
+            base_u: Base body twist per world. If a base joint is set, this is its joint velocity, i.e. the
+                center-of-mass twist of the base body in the base joint frame; otherwise it is absolute.
                 Shape of ``(batch_size, num_worlds)``, or a 1D array if batch_size = 1.
                 Defaults to zero; ignored when no base body/joint is set.
                 A single row is broadcast across the batch.
@@ -2387,7 +2393,8 @@ class ForwardKinematicsSolver:
                 base body pose; ignored when no base body/joint is set.
             actuator_u: Actuated joint velocities, shape ``(num_fk_actuated_dofs,)``. Required
                 when solving for velocities (``body_u`` provided).
-            base_u: Base body twist per world, in the base joint frame if applicable, absolute otherwise.
+            base_u: Base body twist per world. If a base joint is set, this is its joint velocity, i.e. the
+                center-of-mass twist of the base body in the base joint frame; otherwise it is absolute.
                 Shape of ``(num_worlds,)``. Defaults to zero; ignored when no base body/joint is set.
             body_u: Body velocities (twists) written out by the solver if provided, shape ``(num_bodies,)``.
             world_mask: Per-world boolean flags selecting which worlds to process, shape ``(num_worlds,)``.
@@ -2515,7 +2522,8 @@ class ForwardKinematicsSolver:
                 base body pose; ignored when no base body/joint is set.
             actuator_u: Actuated joint velocities, shape ``(num_fk_actuated_dofs,)``. Required
                 when solving for velocities (``body_u`` provided).
-            base_u: Base body twist per world, in the base joint frame if applicable, absolute otherwise.
+            base_u: Base body twist per world. If a base joint is set, this is its joint velocity, i.e. the
+                center-of-mass twist of the base body in the base joint frame; otherwise it is absolute.
                 Shape of ``(num_worlds,)``. Defaults to zero; ignored when no base body/joint is set.
             body_u: Body velocities (twists) written out by the solver if provided, shape ``(num_bodies,)``.
             world_mask: Per-world boolean flags selecting which worlds to process, shape ``(num_worlds,)``.

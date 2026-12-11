@@ -82,6 +82,8 @@ class State:
         """Previous right tangent points in body-local coordinates [m], shape (tendon_segment_count,)."""
         self.tendon_guide_active: wp.array[wp.bool] | None = None
         """Accepted routing activity, shape (tendon_guide_count,). Initialized on the first solver step."""
+        self.tendon_guide_wrap_angle: wp.array[float] | None = None
+        """Signed wrap [rad] for active rollers, zero otherwise, shape (tendon_guide_count,)."""
         # Initialization/reset bookkeeping is copied by assign() along with physical history.
         self._tendon_initialized: wp.array[wp.bool] | None = None
         self._tendon_rebaseline: wp.array[wp.bool] | None = None

@@ -4,6 +4,7 @@
 import inspect
 import math
 import unittest
+import weakref
 
 import numpy as np
 import warp as wp
@@ -791,17 +792,18 @@ class TestSensorCamera(unittest.TestCase):
         self.assertAlmostEqual(float(depth.numpy()[0, 4, 4]), 2.5, delta=0.05)
 
     def test_camera_inside_box_sees_its_walls(self, device: str = "cpu", backend: str = "warp") -> None:
-        """A camera inside a box sees the box's walls with the default backface culling."""
+        """See the box's walls from inside and release old OptiX shapes after rebuilding."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         box = builder.add_shape_box(body=-1, hx=1.0, hy=1.0, hz=1.0)
         model = builder.finalize(device=device)
+        state = model.state()
         if backend == "optix":
-            model.bvh_build_shapes(model.state(), backend="optix")
+            model.bvh_build_shapes(state, backend="optix")
         camera = SensorCamera(model, backend=backend)
         depth = wp.zeros((1, 8, 8), dtype=wp.float32, device=device)
         shape_index = wp.zeros((1, 8, 8), dtype=wp.uint32, device=device)
         camera.update(
-            model.state(),
+            state,
             self._identity_transforms(1, device),
             self._rays(8, 8, fov=math.radians(40.0), device=device),
             depth_image=depth,
@@ -810,6 +812,11 @@ class TestSensorCamera(unittest.TestCase):
 
         np.testing.assert_array_equal(shape_index.numpy(), box)
         self.assertAlmostEqual(float(depth.numpy()[0, 4, 4]), 1.0, delta=0.05)
+
+        if backend == "optix":
+            old_shapes = weakref.ref(model.optix_shapes)
+            model.bvh_build_shapes(state, backend="optix")
+            self.assertIsNone(old_shapes(), "A cached camera kernel retained the previous OptiX shapes")
 
     def test_update_renders_from_camera_transforms(self) -> None:
         """Verify SensorCamera renders from the camera transforms passed to update."""

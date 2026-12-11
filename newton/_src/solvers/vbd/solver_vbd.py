@@ -725,8 +725,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
                 Tendons outside its size or compliance range, or without a verified direct result,
                 use sweeps with the configured count and stopping tolerances.
-                Call :meth:`check_tendon_material` on the output State after stepping or CUDA graph replay.
-                Requires at least one iteration and internal rigid-body integration. Not differentiable.
+                Direct mode requires at least one iteration and internal rigid-body integration.
+                The direct solve is not differentiable.
+
+                In either mode, call :meth:`check_tendon_material` on the output state after stepping
+                or replaying a CUDA graph.
 
             collision_pipeline: Optional :class:`~newton.CollisionPipeline`
                 owned by this solver. When given, the solver allocates its own
@@ -2789,7 +2792,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._load_tendon_history(state_in)
             self._snapshot_tendon_step_state()
             self._update_tendon_guide_active(self.model, state_in.body_q)
-            self._prepare_tendon_route(self.model, state_in.body_q, 1.0e-8)
+            self._prepare_tendon_route(self.model, 1.0e-8)
             self._rebaseline_tendon_geometry(state_in.body_q)
             self.tendon_segment_material_tension.zero_()
             if self.iterations == 0 or self.integrate_with_external_rigid_solver:

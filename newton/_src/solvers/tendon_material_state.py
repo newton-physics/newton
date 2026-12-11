@@ -138,6 +138,7 @@ def _project_tendon_material(
     segment_end: int,
     guide_type: wp.array[int],
     guide_active: wp.array[bool],
+    guide_active_step: wp.array[bool],
     cone_segment_l: wp.array[int],
     cone_segment_r: wp.array[int],
     cap_ratio: wp.array[float],
@@ -203,7 +204,8 @@ def _project_tendon_material(
         workspace.incoming[right] = guide
         if not wp.isfinite(cap_ratio[guide]) or cap_ratio[guide] < 1.0:
             return _reject_material(workspace, tendon, segment_start, int(TendonMaterialStatus.BAD_INPUT))
-        if rolling:
+        if rolling and guide_active_step[guide]:
+            # A newly engaged guide already reserved its arc during the material split.
             # Preserve the validated float32 order for common arc exchange and
             # differential transport. Do not clip this trial before projection.
             common = 0.5 * (rolling_delta_r[left] + rolling_delta_l[right])
@@ -291,7 +293,7 @@ def solve_tendon_material_direct(
     tendon_guide_body: wp.array[int],
     tendon_guide_type: wp.array[int],
     tendon_guide_radius: wp.array[float],
-    tendon_guide_orientation: wp.array[int],
+    tendon_guide_wrap_angle: wp.array[float],
     tendon_guide_offset: wp.array[wp.vec3],
     tendon_guide_axis: wp.array[wp.vec3],
     seg_rest_length: wp.array[float],
@@ -353,7 +355,7 @@ def solve_tendon_material_direct(
         tendon_guide_body,
         tendon_guide_type,
         tendon_guide_radius,
-        tendon_guide_orientation,
+        tendon_guide_wrap_angle,
         tendon_guide_offset,
         tendon_guide_axis,
         seg_rest_length,
@@ -422,6 +424,7 @@ def solve_tendon_material_direct(
             segment_end,
             tendon_guide_type,
             tendon_guide_active,
+            tendon_guide_active_step,
             tendon_guide_cone_seg_l,
             tendon_guide_cone_seg_r,
             tendon_guide_cap_ratio,
@@ -530,6 +533,7 @@ def solve_tendon_material_direct(
                     dt,
                     tendon_guide_type,
                     tendon_guide_active,
+                    tendon_guide_active_step,
                     seg_length,
                     seg_rolling_delta_l,
                     seg_rolling_delta_r,

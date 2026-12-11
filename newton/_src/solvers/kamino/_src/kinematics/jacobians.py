@@ -167,10 +167,10 @@ def build_full_joint_jacobian(
                     JT_F_j[3 + i, column] = angular[i, axis - 3]
 
     elif dof_type == JointDoFType.FREE:
-        # By Newton's convention, a free joint's twist and wrench (specified in `joint_qd` and
-        # `joint_f`) are both defined at the child's center of mass, with world-aligned axes. Since
-        # Kamino avoids a conversion, the change of reference frame needs to be taken into account
-        # in the Jacobian.
+        # By Newton's convention, a free joint's wrench (`joint_f`) acts at the child's center of mass,
+        # with world-aligned axes. Since Kamino avoids a conversion, the change of reference point
+        # needs to be taken into account in the Jacobian. The joint velocity (`joint_qd`) is the
+        # child's center-of-mass twist too, but in the parent joint frame (see `com_relative_twist`).
         JT_F_j = wp.identity(n=6, dtype=wp.float32)
         JT_B_j = -screw_transform_matrix_from_points(r_F_j, r_B_j)
 

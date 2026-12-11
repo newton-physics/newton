@@ -2087,11 +2087,16 @@ def _eval_target_constraint_velocities(
     joint_dof_type: wp.array[wp.int32],
     joint_d6_layout: wp.array[wp.int32],
     joint_act_type: wp.array[wp.int32],
+    joint_bid_B: wp.array[wp.int32],
+    joint_bid_F: wp.array[wp.int32],
+    joint_F_r_Fj: wp.array[wp.vec3f],
+    joint_X_Bj: wp.array[wp.mat33f],
     actuated_coords_offset: wp.array[wp.int32],
     actuated_dofs_offset: wp.array[wp.int32],
     ct_full_to_red_map: wp.array[wp.int32],
     actuator_q: wp.array[wp.float32],
     actuator_u: wp.array2d[wp.float32],
+    body_q: wp.array[wp.transformf],
     world_mask: wp.array[wp.bool],
     # Outputs
     target_cts_u: wp.array3d[wp.float32],
@@ -2107,9 +2112,14 @@ def _eval_target_constraint_velocities(
         joints_offset: First joint id per world
         joint_dof_type: Joint dof type (i.e. revolute, spherical, ...)
         joint_act_type: Joint actuation type (i.e. passive or actuated)
+        joint_bid_B: Joint base body id
+        joint_bid_F: Joint follower body id
+        joint_F_r_Fj: Joint anchor on the follower body, relative to its center of mass
+        joint_X_Bj: Joint local frame on base body
         actuated_dofs_offset: Joint first actuated dof id, among all actuated dofs in all worlds
         ct_full_to_red_map: Map from full to reduced constraint id
         actuator_u: Actuated joint velocities, with shape ``(batch_size, num_fk_actuated_dofs)``
+        body_q: Current body poses, at the center of mass.
         world_mask: Per-world boolean flag to perform the computation (False = skip)
     Outputs:
         target_cts_u: Target constraint velocities, with shape ``(num_worlds, num_cts_max, batch_size)``
@@ -2130,8 +2140,21 @@ def _eval_target_constraint_velocities(
     offset_cts_j = ct_full_to_red_map[6 * jt_id_tot]
 
     if dof_type_j == FKJointDoFType.FREE:
-        for i in range(6):
-            target_cts_u[wd_id, offset_cts_j + i, batch_id] = actuator_u[batch_id, offset_u_j + i]
+        # The dof velocity is the follower's center-of-mass twist relative to the base body, whereas the
+        # translational constraint velocity is that of the joint anchor: add omega x (anchor - com).
+        omega = wp.vec3f(
+            actuator_u[batch_id, offset_u_j + 3],
+            actuator_u[batch_id, offset_u_j + 4],
+            actuator_u[batch_id, offset_u_j + 5],
+        )
+        bid_B = joint_bid_B[jt_id_tot]
+        q_B = wp.quatf(0.0, 0.0, 0.0, 1.0) if bid_B < 0 else wp.transform_get_rotation(body_q[bid_B])
+        R_Bj = wp.quat_to_matrix(q_B) @ joint_X_Bj[jt_id_tot]
+        lever = wp.transpose(R_Bj) @ wp.transform_vector(body_q[joint_bid_F[jt_id_tot]], joint_F_r_Fj[jt_id_tot])
+        v = wp.cross(omega, lever)
+        for i in range(3):
+            target_cts_u[wd_id, offset_cts_j + i, batch_id] = actuator_u[batch_id, offset_u_j + i] + v[i]
+            target_cts_u[wd_id, offset_cts_j + 3 + i, batch_id] = omega[i]
     elif dof_type_j == FKJointDoFType.SPHERICAL:
         for i in range(3):
             target_cts_u[wd_id, offset_cts_j + 3 + i, batch_id] = actuator_u[batch_id, offset_u_j + i]
