@@ -1696,6 +1696,33 @@ class ViewerBase(ABC):
         self._log_joints(state)
         self._log_com(state)
 
+    def _log_picking_line(self):
+        """Log the line from the picked body point to the mouse picking target.
+
+        Viewers that support picking call this from :meth:`log_state` so the
+        line is drawn consistently through :meth:`log_lines`. The line is
+        cleared while nothing is picked.
+        """
+        picking = getattr(self, "picking", None)
+        if not self.picking_enabled or picking is None or not picking.is_picking():
+            self.log_lines("picking_line", None, None, None)
+            return
+
+        # Pick points are in physics space; shift them by the picked body's world offset.
+        pick_target = picking.pick_target
+        picked_point = picking.pick_point
+        if self.world_offsets is not None and self.world_offsets.shape[0] > 0 and self.model.body_world is not None:
+            body_world_idx = self.model.body_world.numpy()[picking.pick_body]
+            if 0 <= body_world_idx < self.world_offsets.shape[0]:
+                world_offset = wp.vec3(*self.world_offsets.numpy()[body_world_idx])
+                pick_target = pick_target + world_offset
+                picked_point = picked_point + world_offset
+
+        starts = wp.array([picked_point], dtype=wp.vec3, device=self.device)
+        ends = wp.array([pick_target], dtype=wp.vec3, device=self.device)
+        colors = wp.array([wp.vec3(0.0, 1.0, 1.0)], dtype=wp.vec3, device=self.device)
+        self.log_lines("picking_line", starts, ends, colors, hidden=False)
+
     def _get_contact_shape_mask(self) -> wp.array[int] | None:
         """Return the backend's selected-shape mask, or show contacts from every shape."""
         return None
@@ -3196,13 +3223,12 @@ class ViewerBase(ABC):
             and geo_scale[0] * geo_scale[1] * geo_scale[2] < 0.0
         )
 
-        # check whether we can instance an already created shape with the same geometry.
-        # For the mirrored variant of a mesh-class shape, the cached geometry is
-        # independent of the actual scale magnitude (scale is applied at instance
-        # time), so we collapse the magnitude in the cache key. Combined with the
-        # ``mirror`` bit this guarantees at most one extra cached entry per source
-        # mesh, irrespective of how many distinct signed scales share that source.
-        hash_scale = (1.0, 1.0, 1.0) if mirror else tuple(geo_scale)
+        # Mesh scale belongs to the instance, not its uploaded vertices. Share
+        # each source across scales, with one extra winding-flipped prototype
+        # for mirrored instances. Primitive dimensions remain baked in geometry.
+        hash_scale = (
+            (1.0, 1.0, 1.0) if geo_type in (newton.GeoType.MESH, newton.GeoType.CONVEX_MESH) else tuple(geo_scale)
+        )
         geo_hash = self._hash_geometry(
             int(geo_type),
             hash_scale,
@@ -3338,12 +3364,19 @@ class ViewerBase(ABC):
                 np.fromiter(map(id, shape_geo_src), dtype=np.uint64, count=shape_count), return_inverse=True
             )
             sdf = shape_sdf_index[shapes] >= 0 if shape_sdf_index is not None else np.zeros(len(shapes), bool)
+            geo_types = shape_geo_type[shapes]
+            mesh = (geo_types == int(newton.GeoType.MESH)) | (geo_types == int(newton.GeoType.CONVEX_MESH))
+            render_scales = shape_geo_scale[shapes].astype(np.float64)
+            # Mesh geometry is shared across instance scales of the same handedness.
+            mirrored = np.prod(render_scales[mesh], axis=1) < 0.0
+            render_scales[mesh] = 1.0
+            render_scales[mesh, 0] = np.where(mirrored, -1.0, 1.0)
             key = (
                 np.column_stack(
                     (
                         source_index[shapes],
-                        shape_geo_type[shapes],
-                        shape_geo_scale[shapes],
+                        geo_types,
+                        render_scales,
                         shape_geo_thickness[shapes],
                         shape_geo_is_solid[shapes],
                         shape_flags[shapes],
