@@ -1597,15 +1597,24 @@ def _warn_ignored_free_joint_friction(
 
 
 def _validate_joint_friction_load(model: Model | ModelView, joint_dof_type: np.ndarray) -> None:
-    """Reject load-dependent friction without a revolute joint friction constraint."""
+    """Validate the load coefficient, friction constraint, and optional force cap."""
     if not hasattr(model, "joint_friction_load") or model.joint_count == 0:
         return
-    loaded = np.flatnonzero(model.joint_friction_load.numpy() > 0.0)
+    load = model.joint_friction_load.numpy()
+    loaded = np.flatnonzero(load != 0.0)
     if loaded.size == 0:
         return
     joint_of_dof = np.searchsorted(model.joint_qd_start.numpy(), loaded, side="right") - 1
+    active_load = load[loaded]
+    invalid_load = np.flatnonzero(~np.isfinite(active_load) | (active_load < 0.0))
+    if invalid_load.size:
+        jid = int(joint_of_dof[invalid_load[0]])
+        raise ValueError(
+            f"Joint {jid} ({model.joint_label[jid]!r}) sets joint_friction_load, which must be finite and non-negative."
+        )
+
     revolute = joint_dof_type[joint_of_dof] == JointDoFType.REVOLUTE
-    invalid = ~revolute | (model.joint_friction.numpy()[loaded] <= 0.0)
+    invalid = ~revolute | ~(model.joint_friction.numpy()[loaded] > 0.0)
     if np.any(invalid):
         jid = int(joint_of_dof[np.flatnonzero(invalid)[0]])
         raise ValueError(

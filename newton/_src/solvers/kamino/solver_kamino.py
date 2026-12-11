@@ -1532,7 +1532,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         This method also registers ``joint_friction_load`` on the model. For PADMM and SCC,
         a revolute DoF with positive :attr:`~newton.Model.joint_friction` can use this coefficient
         [m] to add the previous step's radial pin force times the coefficient to its Coulomb
-        friction torque bound. Its default of zero leaves the friction bound unchanged.
+        friction torque bound. The coefficient must be finite and non-negative, and defaults
+        to zero, which leaves the bound unchanged. LOX only accepts the default zero coefficient.
         ``joint_friction_radial_force_limit`` caps the radial force [N] used in this
         calculation; it must be positive and defaults to infinity (no cap).
 
@@ -1651,6 +1652,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         - muscles
         - distance joints, and rod joints with the FK solver, or with
           armature, joint damping, joint friction, finite limits, or target modes
+        - nonzero load-dependent joint friction with the LOX backend
         - bodies with singular inertial properties that are attached to movable bodies for non-LOX backends
 
         Args:
@@ -1693,6 +1695,8 @@ class SolverKamino(SolverBase, CouplingInterface):
             if len(unsupported_joint_types) > 0:
                 joint_desc = [f"{name} ({count} instances)" for name, count in unsupported_joint_types.items()]
                 unsupported_features.append("joint types: " + ", ".join(joint_desc))
+            if use_lox and hasattr(model, "joint_friction_load") and np.any(model.joint_friction_load.numpy() != 0.0):
+                unsupported_features.append("LOX with nonzero joint_friction_load (supported by PADMM and SCC)")
 
         if not use_lox:
             singular_bodies = SolverKamino._find_unsupported_singular_inertia_bodies(model)
