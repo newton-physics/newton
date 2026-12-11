@@ -1386,11 +1386,21 @@ def test_bisection_reaches_the_root_of_a_slowly_rising_residual(test, device):
 
 
 def test_bisection_bounds_the_load_of_a_block_without_a_root(test, device):
-    """Keep the first load of a block whose normal and weak tangent move together, so no load zeroes u_n."""
+    """Keep the first load of a block with no root within the search bound.
+
+    One block's normal moves with a weak tangent, so no load zeroes u_n. The other's root, near 54300, lies between
+    the bound, 2^15 times its slip load of 1.4, and the next doubling of its first load.
+    """
     weak = 2.0**-22
-    block = (-weak, 0.0, 2.0**-10, weak, 0.0, weak, 1.0, 0.0, weak, 2.0)
-    result = _mf_block(device, np.array(block, dtype=np.float32), "bisection")
-    np.testing.assert_allclose(result, _first_load_reference(block, False), rtol=1.0e-4, atol=1.0e-5)
+    blocks = {
+        "normal_moves_with_a_weak_tangent": (-weak, 0.0, 2.0**-10, weak, 0.0, weak, 1.0, 0.0, weak, 2.0),
+        "root_past_the_bound": (-1.0, 2.8, 0.0, 1.00007, 1.0, 0.0, 1.0, 0.0, 0.0, 2.0),
+    }
+    for name, values in blocks.items():
+        with test.subTest(block=name):
+            block = tuple(float(v) for v in np.array(values, dtype=np.float32))
+            result = _mf_block(device, np.array(block, dtype=np.float32), "bisection")
+            np.testing.assert_allclose(result, _first_load_reference(block, False), rtol=1.0e-4, atol=1.0e-5)
 
 
 # Blocks whose tangent directions barely respond but slip well above rounding: a heavy or nearly locked link pressed

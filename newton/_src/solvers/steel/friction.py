@@ -392,7 +392,7 @@ BISECTION_BLOCK_CUDA = """
             // A rank-one jam whose normal complement is above float32 rounding keeps searching past a sticking probe.
             const bool flat_jam = !rank_one || G_nn * axis_tt - axis_nt * axis_nt <= 1.0e-6f * G_nn * axis_tt;
             // The search pursues a root up to 2^15 times the larger of its first load and the load whose friction disk
-            // could stop the slip; without one it keeps the first load.
+            // could stop the slip, its last doubling clamped to that bound; without one it keeps the first load.
             const float x_first = x, gap = fabsf(f_lo);
             const float slip_load = mu * axis_tt > 0.0f ? sqrtf(u_t1 * u_t1 + u_t2 * u_t2) / (mu * axis_tt) : 0.0f;
             const float x_cap = 32768.0f * fmaxf(x_first, slip_load);
@@ -439,7 +439,7 @@ BISECTION_BLOCK_CUDA = """
                 // Until a jammed search brackets a root, a residual within four float32 epsilons of its terms certifies
                 // neither a root nor a sign change, so it bounds neither side.
                 if (f_x >= 0.0f && f_x < noise) {
-                    x *= 2.0f;
+                    x = fminf(2.0f * x, x_cap);
                     continue;
                 }
                 if (f_x < 0.0f) {
@@ -455,7 +455,7 @@ BISECTION_BLOCK_CUDA = """
                     last_side = 1;
                 }
                 if (!bracketed) {
-                    x *= 2.0f;
+                    x = fminf(2.0f * x, x_cap);
                 } else if (hi - lo <= 1.0e-5f * hi || _it >= 62) {
                     x = lo - f_lo * (hi - lo) / (f_hi - f_lo);
                     last_probe = true;
