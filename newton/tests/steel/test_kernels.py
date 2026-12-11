@@ -2300,6 +2300,245 @@ add_function_test(
 )
 
 
+def test_momentum_early_exit_returns_a_converged_velocity(test, device):
+    """Stop a momentum solve only when the velocity it returns satisfies its bilateral rows.
+
+    A stationary sweep may still owe the dense velocity rebuild, which can move the velocity off the rows.
+    """
+    # The mass ratio makes plain sweeps slow.
+    inverse_mass = np.array([0.2, 25.0, 2.0])
+    v_in = np.array([25.0, 3.0, -12.0])
+    # Without free-body rows the dense rows determine the velocity; a free body falling onto the ground
+    # adds a contact row, which selects the mixed velocity update.
+    for free_body, deferred in ((False, False), (False, True), (True, False)):
+        v, impulses = _solve_momentum_chain(device, inverse_mass, v_in, 60, free_body, deferred=deferred)
+        with test.subTest(free_body=free_body, deferred=deferred):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 5.0e-5)
+            if free_body:
+                test.assertEqual(v[5], 0.0)
+            else:
+                # The returned velocity is the one this launch's impulses produce.
+                v_impulses = v_in + (_CHAIN_J * inverse_mass).T @ impulses
+                test.assertLess(np.abs(v[:3] - v_impulses).max(), 1.0e-5)
+
+
+def test_momentum_continues_from_a_rebuilt_velocity(test, device):
+    """Resume a momentum solve from a rebuilt velocity and settle well within the sweep budget.
+
+    In both chains a stationary sweep owes a rebuild that moves the velocity. The first stalls if the next sweep
+    extrapolates that repair; the second if later sweeps go on from velocities that were not rebuilt.
+    """
+    chains = (([1.0, 2.0, 1.0], [1.0, 2.0, 3.0]), ([1.0, 0.5, 1.0], [3.0, 2.0, 1.0]))
+    for (inverse_mass, v_in), deferred in itertools.product(chains, (False, True)):
+        v, impulses = _solve_momentum_chain(device, np.array(inverse_mass), np.array(v_in), 60, deferred=deferred)
+        # A solve that stops before its last sweep returns the same state for any larger budget.
+        v_short, impulses_short = _solve_momentum_chain(
+            device, np.array(inverse_mass), np.array(v_in), 30, deferred=deferred
+        )
+        with test.subTest(inverse_mass=inverse_mass, v_in=v_in, deferred=deferred):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 1.0e-6)
+            np.testing.assert_array_equal(v_short, v)
+            np.testing.assert_array_equal(impulses_short, impulses)
+
+
+def test_momentum_accuracy_holds_as_the_budget_grows(test, device):
+    """Keep a momentum solve that cycles on rounding at its accuracy however many sweeps it is given.
+
+    The chain never makes a stationary sweep, so the dense rebuild must keep its velocity on the impulses' own.
+    """
+    inverse_mass = np.array([2.0, 2.0, 0.5])
+    v_in = np.array([5.0, 0.0, 6.0])
+    for iterations, deferred in itertools.product((60, 150), (False, True)):
+        v, impulses = _solve_momentum_chain(device, inverse_mass, v_in, iterations, deferred=deferred)
+        with test.subTest(iterations=iterations, deferred=deferred):
+            test.assertLess(np.abs(_CHAIN_J @ v[:3]).max(), 2.0e-6)
+            v_impulses = v_in + (_CHAIN_J * inverse_mass).T @ impulses
+            test.assertLess(np.abs(v[:3] - v_impulses).max(), 2.0e-6)
+
+
+def test_momentum_solve_at_the_rounding_floor_keeps_its_budget(test, device):
+    """Keep sweeping a momentum solve that has reached the rounding floor until it is stationary or out of sweeps.
+
+    The skewed rows leave the floor again after reaching it; the free DOF, which no row touches, scales the floor.
+    """
+    skew = np.array([[1.0, 0.0], [np.cos(0.04), np.sin(0.04)]])
+    mimic = np.array([[1.0, -1.0, 0.0, 0.0], [0.0, -1.0, 1.0, 0.0]])
+    cases = (
+        (skew, [2.0, 0.5], [1.0, 2.0], 1024),
+        (mimic, [0.02, 5.0, 0.02, 1.0], [1.0, 2.0, 3.0, 0.0], 300),
+        (mimic, [0.02, 5.0, 0.02, 1.0], [1.0, 2.0, 3.0, 10.0], 300),
+    )
+    for (J, inverse_mass, v_in, iterations), deferred in itertools.product(cases, (False, True)):
+        v, impulses = _solve_momentum_chain(
+            device, np.array(inverse_mass), np.array(v_in), iterations, J=J, deferred=deferred
+        )
+        with test.subTest(J=J.tolist(), v_in=v_in, deferred=deferred):
+            test.assertLess(np.abs(J @ v[: len(v_in)]).max(), 2.0e-5)
+            v_impulses = np.array(v_in) + (J * inverse_mass).T @ impulses
+            test.assertLess(np.abs(v[: len(v_in)] - v_impulses).max(), 2.0e-6)
+
+
+def test_small_momentum_solve_stops_at_its_fixed_point(test, device):
+    """The three-slider drive reaches the same fixed point with idle DOFs or independent copies in its world."""
+    for drives, idle in ((1, 0), (1, 30), (17, 0)):
+        with test.subTest(drives=drives, idle=idle):
+            J = np.pad(np.kron(np.eye(drives), _CHAIN_J), ((0, 0), (0, idle)))
+            mass = np.pad(np.tile([2.0, 2.0, 0.5], drives), (0, idle), constant_values=1.0)
+            entry = np.pad(np.tile([5.0, 0.0, 6.0], drives), (0, idle))
+            v_short, impulses_short = _solve_momentum_chain(device, mass, entry, 30, J=J)
+            v, impulses = _solve_momentum_chain(device, mass, entry, 150, J=J)
+            np.testing.assert_array_equal(v, v_short)
+            np.testing.assert_array_equal(impulses, impulses_short)
+            test.assertEqual(np.abs(J @ v[: J.shape[1]]).max(), 0.0)
+
+
+def test_momentum_chain_keeps_accuracy_at_intermediate_budgets(test, device):
+    """Keep eight adjacent equalities accurate as a larger sweep budget approaches convergence."""
+    inverse_mass = np.array([0.25, 0.5, 0.25, 2, 4, 2, 16, 0.5, 8])
+    entry = np.array([10, -8, 6, -10, 9, 2, 4, 6, -7])
+    J = np.diff(np.eye(len(entry)), axis=0)
+    for deferred, iterations in itertools.product((False, True), (96, 256, 512)):
+        with test.subTest(deferred=deferred, iterations=iterations):
+            v, _ = _solve_momentum_chain(device, inverse_mass, entry, iterations, J=J, deferred=deferred)
+            test.assertLess(np.abs(J @ v[: len(entry)]).max(), 2.0e-5)
+
+
+# Two bilateral rows that make the adjacent velocities of a three-DOF chain agree.
+_CHAIN_J = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
+
+
+def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False):
+    """Run one serial momentum sweep launch on bilateral rows from zero impulses and return velocity and impulses.
+
+    ``deferred`` adds an independent dense block at rest, so the same chain exercises the deferred rebuild.
+    """
+    connect, contact = steel_kernels.PGS_CONSTRAINT_TYPE_CONNECT, steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT
+    chain_rows, n = J.shape
+    idle_dofs = 33 if deferred else 0  # One more than a CUDA warp.
+    rows = chain_rows + idle_dofs
+    dofs = max(9, n + 6 * free_body + idle_dofs)
+
+    def arr(value, dtype=float):
+        return wp.array(np.asarray(value), dtype=dtype, device=device)
+
+    def zeros(shape, dtype=float):
+        return wp.zeros(shape, dtype=dtype, device=device)
+
+    kernel = _get_pgs_solve_mf_gs_kernel(
+        rows,
+        1,
+        dofs,
+        wp.get_device(device).arch,
+        has_dense_velocity_limit_rows=False,
+        shared_metadata=True,
+        nesterov_momentum=True,
+    )
+    world_J, world_Y = np.zeros((1, rows, dofs)), np.zeros((1, rows, dofs))
+    world_J[0, :chain_rows, :n], world_Y[0, :chain_rows, :n] = J, J * inverse_mass
+    if deferred:
+        block = np.eye(idle_dofs) + 1 / idle_dofs
+        world_J[0, chain_rows:, -idle_dofs:], world_Y[0, chain_rows:, -idle_dofs:] = block, block
+    row_types = np.full((1, rows), connect, np.int32)
+    velocity = np.zeros(dofs)
+    velocity[:n] = v_in
+    dof_indices = np.full((1, dofs), -1, np.int32)
+    dof_indices[0, : n + 6 * free_body + idle_dofs] = np.arange(n + 6 * free_body + idle_dofs)
+    meta = np.zeros((1, 4), np.int32)
+    J_a, MiJt_a = np.zeros((1, 1, 6)), np.zeros((1, 1, 6))
+    if free_body:
+        velocity[5] = -1.0
+        J_a[0, 0, 2], MiJt_a[0, 0, 2] = 1.0, 0.5
+        meta[0] = (3 << 16) | 0xFFFF, np.float32(2.0).view(np.int32), 0, contact | (-1 << 8)
+    impulses = zeros((1, rows))
+    v_out = arr(velocity.astype(np.float32))
+    wp.launch_tiled(
+        kernel,
+        dim=[1],
+        inputs=[
+            arr([rows], int),
+            arr(dof_indices, int),
+            zeros((1, rows)),
+            arr(np.einsum("wrd,wrd->wr", world_J, world_Y).astype(np.float32)),
+            impulses,
+            arr(world_J.astype(np.float32)),
+            arr(world_Y.astype(np.float32)),
+            arr(row_types, int),
+            arr(np.full((1, rows), -1, np.int32), int),
+            zeros((1, rows)),
+            *(zeros((1, rows)) for _ in range(5)),
+            arr([int(free_body)], int),
+            arr([int(free_body)], int),
+            arr(meta, int),
+            zeros((1, 1)),
+            arr(J_a.astype(np.float32)),
+            zeros((1, 1, 6)),
+            arr(MiJt_a.astype(np.float32)),
+            zeros((1, 1, 6)),
+            zeros((1, 1)),
+            arr(np.ones((1, rows), np.float32)),
+            zeros((1, 1)),
+            arr(np.full((1, rows), -1, np.int32), int),
+            zeros((1, rows)),
+            zeros((1, rows)),
+            zeros((1, 1)),
+            zeros((1, 2 * (rows + 1))),
+            iterations,
+            1.0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        outputs=[v_out],
+        block_dim=32,
+        device=device,
+    )
+    return v_out.numpy().astype(np.float64), impulses.numpy()[0, :chain_rows].astype(np.float64)
+
+
+class TestSteelMatrixFreeMomentumExit(unittest.TestCase):
+    pass
+
+
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_early_exit_returns_a_converged_velocity",
+    test_momentum_early_exit_returns_a_converged_velocity,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_continues_from_a_rebuilt_velocity",
+    test_momentum_continues_from_a_rebuilt_velocity,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_accuracy_holds_as_the_budget_grows",
+    test_momentum_accuracy_holds_as_the_budget_grows,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_solve_at_the_rounding_floor_keeps_its_budget",
+    test_momentum_solve_at_the_rounding_floor_keeps_its_budget,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_small_momentum_solve_stops_at_its_fixed_point",
+    test_small_momentum_solve_stops_at_its_fixed_point,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_momentum_chain_keeps_accuracy_at_intermediate_budgets",
+    test_momentum_chain_keeps_accuracy_at_intermediate_budgets,
+    devices=get_cuda_test_devices(),
+)
+
+
 def test_world_row_slot_reservation_matches_prefix_sums(test, device):
     """Give each element its world's counter plus the earlier row counts of that world, in world-element order.
 
