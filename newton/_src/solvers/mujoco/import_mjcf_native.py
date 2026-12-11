@@ -1052,17 +1052,14 @@ def _validate(spec: mujoco.MjSpec) -> None:
 
 
 def _parse_spec(
-    builder: ModelBuilder, source: str, scale: float, gravity_rotation: wp.quat
+    builder: ModelBuilder, source: str, scale: float
 ) -> tuple[mujoco.MjSpec, set[mujoco.MjsJoint], set[mujoco.MjsGeom], set[mujoco.MjsGeom], bool]:
     import mujoco
 
     is_xml = source.lstrip().removeprefix("\ufeff").lstrip().startswith("<")
     root = ET.fromstring(sanitize_xml_content(source)) if is_xml else ET.parse(source).getroot()
     # Let authored flags override builder settings, including flags from earlier imports.
-    gravity = builder.world_gravity[builder.current_world] if builder.current_world >= 0 else builder.gravity
-    if gravity_rotation != wp.quat_identity():
-        gravity = wp.quat_rotate(wp.quat_inverse(gravity_rotation), wp.vec3(gravity))
-    options = ET.Element("option", gravity=" ".join(map(str, gravity)))
+    options = ET.Element("option")
     flags = ET.SubElement(options, "flag")
     for name, default in _FLAG_DEFAULTS.items():
         attr = builder.custom_attributes.get(f"mujoco:flag_{name}")
@@ -1102,7 +1099,7 @@ def _parse_spec(
     joint_defaults.set("springref", "1")
     geom_defaults.set("friction", "2")
     geom_defaults.set("condim", "1")
-    options.set("gravity", "0 0 0" if np.any(spec.option.gravity) else "1 1 1")
+    options.set("gravity", "0 0 0")
     probe = parse()
     gravity_authored = np.array_equal(spec.option.gravity, probe.option.gravity, equal_nan=True)
     default_limits = {
@@ -1198,7 +1195,7 @@ def parse_mjcf(
         source = ET.tostring(root, encoding="unicode")
     try:
         spec, default_limits, default_friction, default_friction_modes, gravity_authored = _parse_spec(
-            builder, source, scale, gravity_rotation
+            builder, source, scale
         )
     except (ValueError, ET.ParseError) as exc:
         raise ValueError(f"Native MJCF parsing failed: {exc}") from exc
