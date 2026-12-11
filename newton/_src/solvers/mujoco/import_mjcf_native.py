@@ -92,6 +92,7 @@ def _extract_custom_attributes(builder, spec, scale, parse_options):
         frequency.SHAPE: [*spec.geoms, *spec.sites],
         frequency.JOINT: spec.joints,
         frequency.JOINT_DOF: spec.joints,
+        frequency.CAMERA: spec.cameras,
         frequency.WORLD: [spec] if parse_options else [],
         frequency.ONCE: [spec] if parse_options else [],
         "mujoco:actuator": spec.actuators,
@@ -133,6 +134,8 @@ def _scale_spec(spec: mujoco.MjSpec, scale: float) -> None:
         body.fullinertia[:] *= scale**2
     for frame in spec.frames:
         frame.pos[:] *= scale
+    for camera in spec.cameras:
+        camera.pos[:] *= scale
     for element in [*spec.geoms, *spec.sites]:
         element.pos[:] *= scale
         element.size[:] *= scale
@@ -320,6 +323,7 @@ def _import_joint_parameters(
     *,
     armature_scale,
     limit_mode,
+    label,
 ) -> None:
     import mujoco
 
@@ -374,7 +378,11 @@ def _import_joint_parameters(
     )
     if count == 1:
         dof_values.update(_attributes(builder, dof_ref=float(model.qpos0[model.jnt_qposadr[native_joint]])))
+    axes = ("transX", "transY", "transZ", "rotX", "rotY", "rotZ")[-count:]
     for k in range(count):
+        builder.custom_attributes["mujoco:joint_dof_label"].values[dof + k] = (
+            label if count == 1 else f"{label}:{axes[k]}"
+        )
         for key, value in dof_values.items():
             builder.custom_attributes[key].values[dof + k] = value
         builder._process_custom_attributes(
@@ -475,7 +483,7 @@ def _shape_geometry(model, spec, i, meshes, mesh_maxhullvert) -> tuple[np.ndarra
     return size, src
 
 
-def _import_options(builder, spec):
+def _import_options(builder, spec, gravity_rotation):
     import mujoco
 
     values = _attributes(
@@ -496,11 +504,13 @@ def _import_options(builder, spec):
         builder.custom_attributes[f"mujoco:flag_{name}"].values[0] = not bool(
             spec.option.disableflags & int(getattr(mujoco.mjtDisableBit, f"mjDSBL_{name.upper()}"))
         )
+    gravity = wp.quat_rotate(gravity_rotation, wp.vec3(spec.option.gravity))
     if spec.option.disableflags & int(mujoco.mjtDisableBit.mjDSBL_GRAVITY):
-        if builder.current_world >= 0:
-            builder.world_gravity[builder.current_world] = wp.vec3()
-        else:
-            builder.gravity = wp.vec3()
+        gravity = wp.vec3()
+    if builder.current_world >= 0:
+        builder.world_gravity[builder.current_world] = gravity
+    else:
+        builder.gravity = gravity
 
     for attr in builder.get_custom_attributes_by_frequency(
         [Model.AttributeFrequency.WORLD, Model.AttributeFrequency.ONCE]
@@ -1009,7 +1019,7 @@ def _validate(spec: mujoco.MjSpec) -> None:
             reject(f"spring plasticity on {kind}")
     omitted = [
         field
-        for field in ("sensors", "cameras", "lights", "keys", "skins", "numerics", "texts", "tuples")
+        for field in ("sensors", "lights", "keys", "skins", "numerics", "texts", "tuples")
         if len(getattr(spec, field))
     ]
     if omitted:
@@ -1039,14 +1049,16 @@ def _validate(spec: mujoco.MjSpec) -> None:
 
 
 def _parse_spec(
-    builder: ModelBuilder, source: str, scale: float
+    builder: ModelBuilder, source: str, scale: float, gravity_rotation: wp.quat
 ) -> tuple[mujoco.MjSpec, set[mujoco.MjsJoint], set[mujoco.MjsGeom], set[mujoco.MjsGeom]]:
     import mujoco
 
     is_xml = source.lstrip().removeprefix("\ufeff").lstrip().startswith("<")
     root = ET.fromstring(sanitize_xml_content(source)) if is_xml else ET.parse(source).getroot()
     # Let authored flags override builder settings, including flags from earlier imports.
-    options = ET.Element("option")
+    gravity = builder.world_gravity[builder.current_world] if builder.current_world >= 0 else builder.gravity
+    gravity = wp.quat_rotate(wp.quat_inverse(gravity_rotation), wp.vec3(gravity))
+    options = ET.Element("option", gravity=" ".join(map(str, gravity)))
     flags = ET.SubElement(options, "flag")
     for name, default in _FLAG_DEFAULTS.items():
         attr = builder.custom_attributes.get(f"mujoco:flag_{name}")
@@ -1134,6 +1146,7 @@ def parse_mjcf(
     parse_visuals_as_colliders: bool = False,
     parse_meshes: bool = True,
     parse_sites: bool = True,
+    parse_cameras: bool = True,
     parse_visuals: bool = True,
     parse_mujoco_options: bool = True,
     up_axis: AxisType = Axis.Z,
@@ -1166,13 +1179,20 @@ def parse_mjcf(
     if scale <= 0 or not np.isfinite(scale):
         raise ValueError("scale must be positive and finite")
     source = os.fspath(source)
+    placement = wp.transform_identity() if xform is None else wp.transform(*xform)
+    gravity_rotation = quat_between_axes(up_axis, builder.up_axis)
+    if not override_root_xform:
+        gravity_rotation = placement.q * gravity_rotation
+    placement = placement * wp.transform(wp.vec3(), quat_between_axes(up_axis, builder.up_axis))
     if path_resolver is not None:
         from ...utils.import_mjcf import _load_and_expand_mjcf  # noqa: PLC0415
 
         root, _ = _load_and_expand_mjcf(source, path_resolver)
         source = ET.tostring(root, encoding="unicode")
     try:
-        spec, default_limits, default_friction, default_friction_modes = _parse_spec(builder, source, scale)
+        spec, default_limits, default_friction, default_friction_modes = _parse_spec(
+            builder, source, scale, gravity_rotation
+        )
     except (ValueError, ET.ParseError) as exc:
         raise ValueError(f"Native MJCF parsing failed: {exc}") from exc
     custom_values = _extract_custom_attributes(builder, spec, scale, parse_mujoco_options)
@@ -1211,7 +1231,7 @@ def parse_mjcf(
         "site": {frequency.SHAPE},
         "tendon": {"mujoco:tendon"},
         "actuator": {"mujoco:actuator"},
-        "cam": set(),
+        "cam": {frequency.CAMERA} if parse_cameras else set(),
         "sensor": set(),
     }
     if any(
@@ -1237,7 +1257,7 @@ def parse_mjcf(
     _register_native_attributes(builder)
 
     if parse_mujoco_options:
-        _import_options(builder, spec)
+        _import_options(builder, spec, gravity_rotation)
         for freq, row in ((frequency.ONCE, 0), (frequency.WORLD, builder.current_world)):
             builder._process_custom_attributes(row, custom_values.get((freq, spec), {}), freq)
     disableflags = builder.custom_attributes["mujoco:native_option_disableflags"]
@@ -1252,8 +1272,6 @@ def parse_mjcf(
     start_shape = builder.shape_count
     domain_attr = builder.custom_attributes["mujoco:collision_mask_domain"]
     domain = max(domain_attr.values.values(), default=-1) + 1
-    placement = wp.transform_identity() if xform is None else wp.transform(*xform)
-    placement = placement * wp.transform(wp.vec3(), quat_between_axes(up_axis, builder.up_axis))
     bodies = [parent_body]
     joints = {}
     joint_ids = {}
@@ -1356,6 +1374,7 @@ def parse_mjcf(
                     custom_values,
                     armature_scale=armature_scale,
                     limit_mode=default_limit_mode if spec.joints[native_joint] in default_limits else SOLREF_MODE_RAW,
+                    label=f"{label}/{model.joint(native_joint).name or f'joint_{native_joint}'}",
                 )
             if selected:
                 builder._process_custom_attributes(
@@ -1500,6 +1519,52 @@ def parse_mjcf(
                 label=f"{body_labels[native_body]}/{sanitize_name(model.site(i).name or f'site_{i}')}",
                 custom_attributes=custom_values.get((frequency.SHAPE, spec.sites[i]), {}),
             )
+
+    if parse_cameras:
+        tracking = []
+        for i in range(model.ncam):
+            native_body = int(model.cam_bodyid[i])
+            camera = spec.cameras[i]
+            name = model.camera(i).name or f"camera_{i}"
+            if (
+                bodies[native_body] == -2
+                or matches(name, ignore_names)
+                or matches(camera.classname.name, ignore_classes)
+            ):
+                continue
+            if model.cam_projection[i] == mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC:
+                logger.warning("MJCF camera '%s' is orthographic, which is not supported; skipping.", name)
+                continue
+            if model.cam_mode[i] != mujoco.mjtCamLight.mjCAMLIGHT_FIXED:
+                tracking.append(name)
+            pose = _transform(model.cam_pos[i], model.cam_quat[i])
+            if native_body == 0:
+                pose = placement * pose
+            intrinsics = {"fov": float(np.radians(model.cam_fovy[i]))}
+            sensor = model.cam_sensorsize[i]
+            if np.all(sensor > 0):
+                fx, fy, px, py = model.cam_intrinsic[i]
+                x_to_y = fy / fx
+                # Newton stores one focal length; preserve both projection ratios and the Y offset convention.
+                resolution = model.cam_resolution[i]
+                pixel_grid = sensor if np.all(resolution == 1) else resolution
+                intrinsics = {
+                    "focal_length": float(fy) * scale,
+                    "horizontal_aperture": float(sensor[0] * x_to_y) * scale,
+                    "vertical_aperture": float(sensor[1]) * scale,
+                    "horizontal_aperture_offset": float(px * x_to_y) * scale,
+                    "vertical_aperture_offset": -float(py) * scale,
+                    "pixel_aspect_ratio": float(sensor[0] * x_to_y * pixel_grid[1] / (sensor[1] * pixel_grid[0])),
+                }
+            builder.add_camera(
+                bodies[native_body],
+                xform=pose,
+                label=f"{body_labels[native_body]}/{name}",
+                custom_attributes=custom_values.get((frequency.CAMERA, camera), {}),
+                **intrinsics,
+            )
+        if tracking:
+            logger.debug("MJCF cameras with tracking modes import as fixed mounts: %s", ", ".join(tracking))
 
     tendons = _tendons(builder, spec, model, joint_ids, joints, geoms, sites, custom_values, scale=scale)
 

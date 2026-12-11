@@ -99,6 +99,8 @@ def _model_camera_pinhole_kernel(
 
 
 class TestImportMjcfBasic(unittest.TestCase):
+    importer = "add_mjcf"
+
     @requires(*MUJOCO_MODULES)
     def test_cameras_match_native_mujoco(self):
         """Match native MuJoCo camera intrinsics and mounts through frames and moving bodies."""
@@ -130,7 +132,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         native = mujoco.MjModel.from_xml_string(mjcf)
         data = mujoco.MjData(native)
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf)
+        getattr(builder, self.importer)(mjcf)
         self.assertEqual(builder.camera_count, native.ncam)
         cameras = {label.rsplit("/", 1)[-1]: index for index, label in enumerate(builder.camera_label)}
 
@@ -186,7 +188,7 @@ class TestImportMjcfBasic(unittest.TestCase):
                     )
 
         disabled = newton.ModelBuilder()
-        disabled.add_mjcf(mjcf, parse_cameras=False)
+        getattr(disabled, self.importer)(mjcf, parse_cameras=False)
         self.assertEqual(disabled.camera_count, 0)
 
     @requires(*MUJOCO_MODULES)
@@ -217,7 +219,8 @@ class TestImportMjcfBasic(unittest.TestCase):
         data = mujoco.MjData(native)
         mujoco.mj_forward(native, data)
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf)
+        getattr(builder, self.importer)(mjcf)
+        self.assertEqual(builder.camera_count, native.ncam)
         for index, label in enumerate(builder.camera_label):
             camera_id = native.camera(label.rsplit("/", 1)[-1]).id
             with self.subTest(camera=label):
@@ -248,7 +251,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         data = mujoco.MjData(native)
         mujoco.mj_forward(native, data)
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf)
+        getattr(builder, self.importer)(mjcf)
         focal = builder.camera_focal_length[0]
         center, extent = _native_view_frustum(native, data, 0)
         np.testing.assert_allclose(np.asarray(builder.camera_aperture_offset[0]) / focal, center, atol=1e-6)
@@ -279,7 +282,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         data = mujoco.MjData(native)
         mujoco.mj_forward(native, data)
         builder = newton.ModelBuilder()
-        builder.add_mjcf(mjcf)
+        getattr(builder, self.importer)(mjcf)
         cameras = {label.rsplit("/", 1)[-1]: index for index, label in enumerate(builder.camera_label)}
 
         def projection(name):
@@ -328,7 +331,7 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertEqual(native.cam_projection[0], mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC)
         builder = newton.ModelBuilder()
         with self.assertLogs("newton", level="WARNING") as logs:
-            builder.add_mjcf(mjcf)
+            getattr(builder, self.importer)(mjcf)
         self.assertEqual(builder.camera_count, 0)
         self.assertTrue(any("'ortho' is orthographic" in line for line in logs.output))
 
@@ -353,7 +356,7 @@ class TestImportMjcfBasic(unittest.TestCase):
 """
         builder = newton.ModelBuilder()
         with self.assertLogs("newton", level="DEBUG") as logs:
-            builder.add_mjcf(mjcf)
+            getattr(builder, self.importer)(mjcf)
         tracking = [line for line in logs.output if "tracking modes" in line]
         self.assertTrue(all(line.startswith("DEBUG:") for line in tracking))
         self.assertEqual(len(tracking), 1)

@@ -1503,6 +1503,72 @@ class TestImportMjcfNative(unittest.TestCase):
         for field in ("enableflags", "disableactuator", "o_margin", "o_solref", "o_solimp", "o_friction"):
             np.testing.assert_allclose(getattr(omitted_options, field), getattr(defaults, field))
 
+    def test_native_gravity(self):
+        """Apply authored gravity in the import frame while preserving unauthored world defaults."""
+        rotation = wp.quat_rpy(0.3, -0.5, 0.7)
+        placement = wp.transform((1.0, 2.0, 3.0), rotation)
+        for world, override in product((False, True), (False, True)):
+            with self.subTest(world=world, override=override):
+                builder = newton.ModelBuilder(gravity=(1.0, 2.0, 3.0), up_axis=newton.Axis.Y)
+                if world:
+                    builder.begin_world(gravity=(4.0, 5.0, 6.0))
+                original = np.array(builder.world_gravity[0] if world else builder.gravity)
+
+                def import_gravity(options, expected, builder=builder, world=world, override=override, **kwargs):
+                    builder.add_mjcf_native(
+                        f"<mujoco>{options}</mujoco>", xform=placement, override_root_xform=override, **kwargs
+                    )
+                    actual = builder.world_gravity[0] if world else builder.gravity
+                    np.testing.assert_allclose(actual, expected, atol=2e-6)
+                    if world:
+                        np.testing.assert_array_equal(builder.gravity, (1.0, 2.0, 3.0))
+
+                import_gravity("", original)
+                import_gravity('<option gravity="0 0 -3"/>', original, parse_mujoco_options=False)
+                expected = wp.vec3(0.0, -3.0, 0.0)
+                if not override:
+                    expected = wp.quat_rotate(rotation, expected)
+                import_gravity('<option gravity="9 9 9"/><option gravity="0 0 -3"/>', expected)
+                import_gravity("", expected)
+                import_gravity('<option gravity="1 2 3"><flag gravity="disable"/></option>', (0.0, 0.0, 0.0))
+                import_gravity('<option gravity="0 0 0"><flag gravity="enable"/></option>', (0.0, 0.0, 0.0))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "options.xml").write_text('<mujocoinclude><option gravity="-4 4 -10"/></mujocoinclude>')
+            (path / "scene.xml").write_text('<mujoco><include file="options.xml"/></mujoco>')
+            builder = newton.ModelBuilder()
+            builder.add_mjcf_native(path / "scene.xml")
+            np.testing.assert_allclose(builder.gravity, (-4.0, 4.0, -10.0))
+
+    def test_native_joint_source_labels(self):
+        """Preserve raw joint names in DOF order across compound, ball and free joints."""
+        xml = """<mujoco><worldbody>
+            <body name="compound"><joint name="a-b"/><joint name="a_b" type="slide"/>
+                <geom size=".1"/></body>
+            <body name="ball"><joint name="rotation" type="ball"/><geom size=".1"/></body>
+            <body name="free"><freejoint name="root"/><geom size=".1"/></body>
+            </worldbody></mujoco>"""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf_native(xml)
+        expected = ["worldbody/compound/a_b", "worldbody/compound/a-b"]
+        expected += [f"worldbody/ball/rotation:{axis}" for axis in ("rotX", "rotY", "rotZ")]
+        expected += [f"worldbody/free/root:{axis}" for axis in ("transX", "transY", "transZ", "rotX", "rotY", "rotZ")]
+        self.assertEqual(list(builder.finalize().mujoco.joint_dof_label), expected)
+        for floating in (None, True):
+            builder = newton.ModelBuilder()
+            builder.add_mjcf_native(
+                '<mujoco><worldbody><body><joint name="x" axis="1 0 0"/>'
+                '<joint name="y" axis="0 1 0"/><joint name="z"/>'
+                '<geom size=".1"/></body></worldbody></mujoco>',
+                convert_3d_hinge_to_ball_joints=True,
+                floating=floating,
+            )
+            labels = list(builder.finalize().mujoco.joint_dof_label)
+            self.assertEqual(
+                labels,
+                ["worldbody/body_0/x", "worldbody/body_0/y", "worldbody/body_0/z"] if floating is None else [""] * 6,
+            )
+
     def test_native_option_flags_unsupported_by_solver(self):
         """Preserve valid flags while exposing the solver's Warp dependency in both modes."""
         import mujoco
@@ -2595,6 +2661,69 @@ class TestImportMjcfNative(unittest.TestCase):
                 builder.add_mjcf_native(source, path_resolver=resolve)
             self.assertEqual(builder.body_count, 0)
             self.assertEqual(builder.shape_count, 0)
+
+
+@requires("mujoco")
+class TestImportMjcfNativeCameras(unittest.TestCase):
+    """Apply the shared MJCF camera contract to native import."""
+
+    importer = "add_mjcf_native"
+
+    def test_camera_composition(self):
+        """Keep scaled camera mounts and custom data through attachment, filtering and collapse."""
+        xml = """<mujoco><default><default class="skip"><camera/></default></default><worldbody>
+            <frame pos="0 0 1"><camera name="world" pos=".5 0 0" user="2"/></frame>
+            <camera name="ignored"/><camera class="skip"/>
+            <body name="mount" pos="0 0 2"><camera name="body" pos=".5 0 0" user="3"/>
+                <geom size=".1"/></body></worldbody></mujoco>"""
+        placement = wp.transform((0.0, 0.0, 0.2), wp.quat_rpy(0.0, 0.0, 0.5))
+        for collapse in (False, True):
+            with self.subTest(collapse=collapse):
+                builder = newton.ModelBuilder()
+                builder.add_custom_attribute(
+                    newton.ModelBuilder.CustomAttribute(
+                        name="tag",
+                        dtype=float,
+                        frequency=newton.Model.AttributeFrequency.CAMERA,
+                        mjcf_native_value_transformer=lambda camera, context: (
+                            camera.userdata[0] if len(camera.userdata) else 0.0
+                        ),
+                    )
+                )
+                builder.add_mjcf_native(
+                    '<mujoco><worldbody><body pos="1 2 3"><freejoint/><geom size=".1"/></body></worldbody></mujoco>'
+                )
+                parent_pose = builder.body_q[0]
+                builder.add_mjcf_native(
+                    xml,
+                    parent_body=0,
+                    xform=placement,
+                    scale=2.0,
+                    ignore_names=("ignored",),
+                    ignore_classes=("skip",),
+                    collapse_fixed_joints=collapse,
+                )
+                self.assertEqual(builder.camera_count, 2)
+                for camera, height in enumerate((2.0, 4.0)):
+                    actual = builder.body_q[builder.camera_body[camera]] * builder.camera_transform[camera]
+                    expected = parent_pose * placement * wp.transform((1.0, 0.0, height), wp.quat_identity())
+                    np.testing.assert_allclose(actual, expected, atol=1e-6)
+                self.assertEqual(builder.custom_attributes["tag"].values, {0: 2.0, 1: 3.0})
+
+    test_cameras_match_native_mujoco = test_import_mjcf.TestImportMjcfBasic.test_cameras_match_native_mujoco
+    test_camera_pixel_intrinsics_take_precedence = (
+        test_import_mjcf.TestImportMjcfBasic.test_camera_pixel_intrinsics_take_precedence
+    )
+    test_camera_pixel_intrinsics_without_resolution = (
+        test_import_mjcf.TestImportMjcfBasic.test_camera_pixel_intrinsics_without_resolution
+    )
+    test_camera_omitted_resolution_renders_authored_frustum = (
+        test_import_mjcf.TestImportMjcfBasic.test_camera_omitted_resolution_renders_authored_frustum
+    )
+    test_orthographic_camera_is_skipped = test_import_mjcf.TestImportMjcfBasic.test_orthographic_camera_is_skipped
+    test_camera_tracking_modes_import_as_fixed_mounts = (
+        test_import_mjcf.TestImportMjcfBasic.test_camera_tracking_modes_import_as_fixed_mounts
+    )
 
 
 if __name__ == "__main__":

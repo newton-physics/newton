@@ -6528,6 +6528,7 @@ class ModelBuilder:
         parse_visuals_as_colliders: bool = False,
         parse_meshes: bool = True,
         parse_sites: bool = True,
+        parse_cameras: bool = True,
         parse_visuals: bool = True,
         parse_mujoco_options: bool = True,
         up_axis: AxisType = Axis.Z,
@@ -6555,8 +6556,7 @@ class ModelBuilder:
 
         .. experimental::
 
-        Accepts the arguments of :meth:`add_mjcf` except ``parse_cameras``; cameras
-        are omitted. Requires the optional
+        Accepts the arguments of :meth:`add_mjcf`. Requires the optional
         MuJoCo dependency (``uv sync --extra sim``). See :ref:`native-mjcf-import`
         for supported features and differences. Native objects exist only during
         import; the builder owns the resulting data.
@@ -6594,6 +6594,7 @@ class ModelBuilder:
             parse_visuals_as_colliders=parse_visuals_as_colliders,
             parse_meshes=parse_meshes,
             parse_sites=parse_sites,
+            parse_cameras=parse_cameras,
             parse_visuals=parse_visuals,
             parse_mujoco_options=parse_mujoco_options,
             up_axis=up_axis,

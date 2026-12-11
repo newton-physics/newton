@@ -51,8 +51,7 @@ Choose the importer explicitly:
    builder.add_mjcf_native("robot.xml")  # Native MuJoCo parser and compiler
 
 The native method requires MuJoCo (``uv sync --extra sim``) and accepts the
-same keyword arguments except ``parse_cameras``; cameras are omitted with a
-warning. The existing method has no new dependency.
+same keyword arguments. The existing method has no new dependency.
 MuJoCo resolves defaults, includes, frames, replication, meshes, and inertia;
 the importer copies the result into Newton and retains no ``MjSpec`` or
 ``MjModel``. Each source must compile independently before attachment.
@@ -65,7 +64,7 @@ the importer copies the result into Newton and retains no ``MjSpec`` or
      - Supported features
    * - Bodies and geometry
      - Mass and inertia, mocap, gravity compensation, primitives, meshes,
-       heightfields, materials, textures, sites, fluid coefficients,
+       heightfields, materials, textures, sites, perspective cameras, fluid coefficients,
        surface velocity, and adhesion.
    * - Joints
      - Free, ball, scalar, and compound joints; references, limits,
@@ -87,15 +86,22 @@ the importer copies the result into Newton and retains no ``MjSpec`` or
 Unsupported features raise errors: ball joints combined with other joints on
 one body, flexes, plugins, SDF geoms, actuator callbacks, PID dynamics,
 multi-input actuators, and joint/tendon spring plasticity (positive
-``springyield``). Sensors, cameras, lights, keyframes, skins, custom elements,
+``springyield``). Sensors, lights, keyframes, skins, custom elements,
 and unhandled MuJoCo user data are omitted with a warning.
+
+Cameras use fixed mounts, including tracking cameras; orthographic cameras are skipped,
+as with :meth:`ModelBuilder.add_mjcf`. Source joint names are retained in
+``model.mujoco.joint_dof_label`` in Newton DOF order, with axis suffixes for ball
+and free joints. Synthetic base joints have no source labels.
 
 Defaults and composition
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
 For joint damping and armature and geom gap and friction, precedence is:
 explicit MJCF values, inherited MJCF defaults, then builder defaults.
-Explicit zeros take precedence. Authored sliding friction sets both Newton
+Explicit zeros take precedence. Authored gravity replaces the current world or builder
+gravity after coordinate rotation; omitted gravity preserves the existing value.
+Disabling ``parse_mujoco_options`` preserves it as well. Authored sliding friction sets both Newton
 friction coefficients; omitted friction keeps the builder's static/dynamic
 pair. Authored ``condim`` sets the shape's friction mode; otherwise the builder's
 ``friction_mode`` applies. The fallback gap is ``default_shape_cfg.gap`` when set, otherwise
