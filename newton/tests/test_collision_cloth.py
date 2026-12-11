@@ -4,6 +4,7 @@
 import os
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -1894,6 +1895,241 @@ class TestCollision(unittest.TestCase):
             with self.subTest(edge_count=edge_count):
                 detector.model.edge_count = edge_count
                 self.assertEqual(detector._edge_collision_block_size(), expected)
+
+    def test_n_ring_filter_equivalence_and_replicated_worlds(self):
+        """Verify precomputed n-ring builders and replicated-world CSR fast path match direct BFS."""
+        from newton._src.geometry.tri_mesh_collision import (  # noqa: PLC0415
+            _as_numpy,
+            _broadcast_replicated_csr,
+            _compute_vertex_n_ring_sets,
+            build_edge_n_ring_edge_collision_filter,
+            build_vertex_n_ring_tris_collision_filter,
+            one_ring_vertices,
+        )
+
+        def ref_filters(model, ring, ext_vt=None, ext_ee=None):
+            adj = model.soft_mesh_adjacency.init_vertex_adjacency(model.particle_count)
+            edge_idx = _as_numpy(model.edge_indices)
+            v_adj_e = _as_numpy(adj.v_adj_edges)
+            v_adj_eo = _as_numpy(adj.v_adj_edges_offsets)
+            v_adj_t = _as_numpy(adj.v_adj_tris)
+            v_adj_to = _as_numpy(adj.v_adj_tris_offsets)
+
+            def end_edges(v):
+                row = v_adj_e[v_adj_eo[v] : v_adj_eo[v + 1]]
+                return row[::2][row[1::2] >= 2]
+
+            vt_sets = []
+            for v in range(model.particle_count):
+                nbrs = (
+                    one_ring_vertices(v, edge_idx, v_adj_e, v_adj_eo)
+                    if ring == 2
+                    else leq_n_ring_vertices(v, edge_idx, ring - 1, v_adj_e, v_adj_eo)
+                )
+                inc_t = set(v_adj_t[v_adj_to[v] : v_adj_to[v + 1]][::2])
+                s = set()
+                for nb in nbrs:
+                    if nb != v:
+                        s.update(v_adj_t[v_adj_to[nb] : v_adj_to[nb + 1]][::2])
+                s.difference_update(inc_t)
+                vt_sets.append(s)
+            if ext_vt is not None:
+                for vid, extra in ext_vt.items():
+                    vt_sets[vid].update(extra)
+
+            ee_sets = []
+            for e in range(edge_idx.shape[0]):
+                v0, v1 = int(edge_idx[e, 2]), int(edge_idx[e, 3])
+                n0 = (
+                    one_ring_vertices(v0, edge_idx, v_adj_e, v_adj_eo)
+                    if ring == 2
+                    else leq_n_ring_vertices(v0, edge_idx, ring - 1, v_adj_e, v_adj_eo)
+                )
+                n1 = (
+                    one_ring_vertices(v1, edge_idx, v_adj_e, v_adj_eo)
+                    if ring == 2
+                    else leq_n_ring_vertices(v1, edge_idx, ring - 1, v_adj_e, v_adj_eo)
+                )
+                nbrs = set(n0) | set(n1)
+                inc0, inc1 = set(end_edges(v0)), set(end_edges(v1))
+                s = set()
+                for nb in nbrs:
+                    if nb != v0 and nb != v1:
+                        s.update(end_edges(nb))
+                s.difference_update(inc0)
+                s.difference_update(inc1)
+                ee_sets.append(s)
+            if ext_ee is not None:
+                for eid, extra in ext_ee.items():
+                    ee_sets[eid].update(extra)
+            return set_to_csr(vt_sets), set_to_csr(ee_sets)
+
+        def build_and_record_fast_path(model, **kwargs):
+            recorded = []
+            orig = TriMeshCollisionDetector._try_build_replicated_world_filters
+
+            def spy(det_self, *args, **kw):
+                res = orig(det_self, *args, **kw)
+                recorded.append(res)
+                return res
+
+            with mock.patch.object(TriMeshCollisionDetector, "_try_build_replicated_world_filters", spy):
+                det = TriMeshCollisionDetector(model, **kwargs)
+            self.assertEqual(len(recorded), 1)
+            return det, recorded[0]
+
+        def assert_matches_ref(det, ref_vt, ref_ee):
+            np.testing.assert_array_equal(det.vertex_triangle_filtering_list.numpy(), ref_vt[0])
+            np.testing.assert_array_equal(det.vertex_triangle_filtering_list_offsets.numpy(), ref_vt[1])
+            np.testing.assert_array_equal(det.edge_filtering_list.numpy(), ref_ee[0])
+            np.testing.assert_array_equal(det.edge_filtering_list_offsets.numpy(), ref_ee[1])
+
+        # 1. Single world: ring 2 and ring 3
+        b1 = newton.ModelBuilder()
+        b1.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 0.5),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=6,
+            dim_y=6,
+            cell_x=0.05,
+            cell_y=0.05,
+            mass=0.01,
+        )
+        m1 = b1.finalize(device="cpu")
+        for ring in (2, 3):
+            with self.subTest(case="single", ring=ring):
+                ref_vt, ref_ee = ref_filters(m1, ring)
+                det, fast = build_and_record_fast_path(m1, topological_contact_filter_threshold=ring)
+                self.assertEqual(fast, (False, False))
+                assert_matches_ref(det, ref_vt, ref_ee)
+
+        # 2. Replicated multi-world: fast CSR broadcast taken for both ring=2 and ring=3
+        b_rep = newton.ModelBuilder()
+        sub = newton.ModelBuilder()
+        sub.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 0.5),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=5,
+            dim_y=5,
+            cell_x=0.05,
+            cell_y=0.05,
+            mass=0.01,
+        )
+        b_rep.replicate(sub, 4)
+        m_rep = b_rep.finalize(device="cpu")
+        for ring in (2, 3):
+            with self.subTest(case="replicated", ring=ring):
+                det_rep, fast = build_and_record_fast_path(m_rep, topological_contact_filter_threshold=ring)
+                self.assertEqual(fast, (True, True))
+                ref_vt_rep, ref_ee_rep = ref_filters(m_rep, ring)
+                assert_matches_ref(det_rep, ref_vt_rep, ref_ee_rep)
+                # Direct builder helpers match reference bit-for-bit
+                adj_rep = det_rep._extract_filter_adjacency()
+                gen_vt = set_to_csr(build_vertex_n_ring_tris_collision_filter(ring, m_rep.particle_count, *adj_rep))
+                gen_ee = set_to_csr(build_edge_n_ring_edge_collision_filter(ring, adj_rep[0], adj_rep[1], adj_rep[2]))
+                np.testing.assert_array_equal(gen_vt[0], ref_vt_rep[0])
+                np.testing.assert_array_equal(gen_vt[1], ref_vt_rep[1])
+                np.testing.assert_array_equal(gen_ee[0], ref_ee_rep[0])
+                np.testing.assert_array_equal(gen_ee[1], ref_ee_rep[1])
+
+        # 3. Heterogeneous multi-world fallback
+        b_het = newton.ModelBuilder()
+        for dim in (5, 3):
+            w = newton.ModelBuilder()
+            w.add_cloth_grid(
+                pos=wp.vec3(0.0, 0.0, 0.5),
+                rot=wp.quat_identity(),
+                vel=wp.vec3(0.0),
+                dim_x=dim,
+                dim_y=dim,
+                cell_x=0.05,
+                cell_y=0.05,
+                mass=0.01,
+            )
+            b_het.add_world(w)
+        m_het = b_het.finalize(device="cpu")
+        det_het, fast_het = build_and_record_fast_path(m_het, topological_contact_filter_threshold=2)
+        self.assertEqual(fast_het, (False, False))
+        ref_vt_het, ref_ee_het = ref_filters(m_het, 2)
+        assert_matches_ref(det_het, ref_vt_het, ref_ee_het)
+
+        # 3b. Equal-size heterogeneous multi-world fallback (same counts, flipped interior diagonal)
+        b_eq = newton.ModelBuilder()
+        verts_sq = [
+            wp.vec3(0.0, 0.0, 0.5),
+            wp.vec3(0.1, 0.0, 0.5),
+            wp.vec3(0.1, 0.1, 0.5),
+            wp.vec3(0.0, 0.1, 0.5),
+        ]
+        for tri_indices in ([0, 1, 2, 0, 2, 3], [0, 1, 3, 1, 2, 3]):
+            w = newton.ModelBuilder()
+            w.add_cloth_mesh(
+                pos=wp.vec3(0.0),
+                rot=wp.quat_identity(),
+                scale=1.0,
+                vel=wp.vec3(0.0),
+                vertices=verts_sq,
+                indices=tri_indices,
+                density=1.0,
+            )
+            b_eq.add_world(w)
+        m_eq = b_eq.finalize(device="cpu")
+        det_eq, fast_eq = build_and_record_fast_path(m_eq, topological_contact_filter_threshold=2)
+        self.assertEqual(fast_eq, (False, False))
+        ref_vt_eq, ref_ee_eq = ref_filters(m_eq, 2)
+        assert_matches_ref(det_eq, ref_vt_eq, ref_ee_eq)
+
+        # 4. External filter maps (both sides and one-side-only) on replicated worlds
+        ext_vt = {0: {m_rep.tri_count - 1}}
+        ext_ee = {0: {m_rep.edge_count - 1}}
+        for case_name, vt_map, ee_map, expected_fast in (
+            ("both_external", ext_vt, ext_ee, (False, False)),
+            ("vt_external_only", ext_vt, None, (False, True)),
+            ("ee_external_only", None, ext_ee, (True, False)),
+        ):
+            with self.subTest(case=case_name):
+                det_ext, fast_ext = build_and_record_fast_path(
+                    m_rep,
+                    topological_contact_filter_threshold=2,
+                    external_vertex_triangle_filtering_map=vt_map,
+                    external_edge_edge_filtering_map=ee_map,
+                )
+                self.assertEqual(fast_ext, expected_fast)
+                ref_vt_ext, ref_ee_ext = ref_filters(m_rep, 2, ext_vt=vt_map, ext_ee=ee_map)
+                assert_matches_ref(det_ext, ref_vt_ext, ref_ee_ext)
+
+        # 5. Edge case n=0 for _compute_vertex_n_ring_sets and configured capacity-limit checks
+        self.assertEqual(_compute_vertex_n_ring_sets(0, [{1}, {0}]), [set(), set()])
+        with self.subTest(case="capacity_total_entries_exceeded"):
+            with self.assertRaisesRegex(ValueError, r"entries across .* exceeding int32 capacity"):
+                _broadcast_replicated_csr(
+                    np.array([0, 1, 0, 1], dtype=np.int32),
+                    np.array([0, 2, 4], dtype=np.int32),
+                    n_worlds=3,
+                    id_stride=2,
+                    max_entries=10,
+                )
+        with self.subTest(case="capacity_shifted_id_exceeded"):
+            with self.assertRaisesRegex(ValueError, r"index exceeds int32 capacity"):
+                _broadcast_replicated_csr(
+                    np.array([0, 2], dtype=np.int32),
+                    np.array([0, 1, 2], dtype=np.int32),
+                    n_worlds=3,
+                    id_stride=5,
+                    max_entries=10,
+                )
+        with self.subTest(case="capacity_exact_limit_succeeds"):
+            vals_ok, offs_ok = _broadcast_replicated_csr(
+                np.array([0, 1, 2, 3, 4], dtype=np.int32),
+                np.array([0, 2, 5], dtype=np.int32),
+                n_worlds=2,
+                id_stride=5,
+                max_entries=10,
+            )
+            np.testing.assert_array_equal(vals_ok, np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], dtype=np.int32))
+            np.testing.assert_array_equal(offs_ok, np.array([0, 2, 5, 7, 10], dtype=np.int32))
 
 
 add_function_test(TestCollision, "test_vertex_triangle_collision", test_vertex_triangle_collision, devices=devices)
