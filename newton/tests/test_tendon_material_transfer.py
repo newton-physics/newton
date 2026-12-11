@@ -346,6 +346,7 @@ def test_uniform_material_notification(test, device):
 
 
 def test_large_segment_compliance(test, device):
+    """Reject overflowing compliance and check that a very soft tendon still applies damping."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     tip = builder.add_body(xform=wp.transform(p=(20.0, 0.0, 0.0)), mass=1.0, inertia=wp.mat33(np.eye(3)))
     builder.add_tendon(
@@ -354,6 +355,7 @@ def test_large_segment_compliance(test, device):
     builder.color()
     model = builder.finalize(device=device)
     for cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        model.tendon_damping.fill_(0.0)
         model.tendon_compliance.fill_(1e38)
         with test.assertRaisesRegex(ValueError, "available material length"):
             cls(model)
@@ -364,6 +366,16 @@ def test_large_segment_compliance(test, device):
         test.assertTrue(np.isfinite(state.body_q.numpy()).all())
         # A 16 m extension on 4 m of material has strain 4, so T = 4 / (4e37).
         np.testing.assert_allclose(solver.tendon_segment_material_tension.numpy(), 1e-37, atol=1e-42, rtol=0)
+
+        model.tendon_damping.fill_(1.0)
+        solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)
+        moving = model.state()
+        moving.body_qd.fill_(wp.spatial_vector(1.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        dt = 1 / 60
+        solver.step(moving, state, None, None, dt)
+        # At 1 m/s the strain rate is 1/4 per second: damping exerts 0.25 N on the 1 kg tip.
+        test.assertAlmostEqual(state.body_qd.numpy()[0, 0], 1.0 - 0.25 * dt, delta=0.001)
+
         model.tendon_compliance.fill_(1e38)
         with test.assertRaisesRegex(ValueError, "available material length"):
             solver.notify_model_changed(newton.ModelFlags.TENDON_PROPERTIES)

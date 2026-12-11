@@ -1709,12 +1709,10 @@ def snapshot_tendon_extension(
             wrap_at_start[split] = arc / guide_radius[split]
         a, b = _split_free_material(rest[left] - arc, length[left], length[left + 1], 1.0e-6)
         material = a if seg == left else b
-    if active_damping[seg] > 0.0 or viscosity > 0.0:
-        extension[seg] = wp.max(length[seg] - material, 0.0)
     if viscosity > 0.0:
         initial_rest = wp.max(material, 1.0e-6)
-        extension[seg] = extension[seg] / initial_rest
-        # Route preparation precedes this snapshot: use the post-split rest length for the body-motion damping bounds.
+        extension[seg] = wp.max(length[seg] - material, 0.0) / initial_rest
+        # Use the post-split material length for the body-motion damping bounds.
         active_damping[seg] = viscosity / initial_rest
 
 
