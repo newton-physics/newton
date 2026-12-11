@@ -1170,6 +1170,12 @@ def _first_load_reference(block, desaxce):
     return np.array([normal, *tangent])
 
 
+def _with_normal_impulse(block, normal):
+    """``block`` with the normal impulse ``normal`` already applied, as the colored sweep's contact row leaves it."""
+    velocity = np.array(block[:3], dtype=np.float64) + np.array(block[3:6], dtype=np.float64) * normal
+    return (*velocity, *block[3:10], normal, 0.0, 0.0)
+
+
 def test_bisection_solves_the_tangent_pair_on_the_disk(test, device):
     """Match the bisection modes' coupled update to the disk minimizer at the root normal impulse."""
     for mode in ("bisection", "bisection_desaxce"):
@@ -1233,15 +1239,21 @@ _JAMMED_BLOCKS = {
 
 
 def test_bisection_keeps_a_jammed_contact_near_the_frictionless_load(test, device):
-    """Stop the bisection search at most at the frictionless load on a block that has no root."""
+    """Keep the frictionless load and its disk pair on a block that has no root.
+
+    The colored route keeps the load its contact row solved on a singular tangent block, so that route starts there.
+    """
     for mode in ("bisection", "bisection_desaxce"):
         for name, block in _JAMMED_BLOCKS.items():
-            for route, solve in (("colored", _colored_block), ("serial", _mf_block)):
+            expected = _first_load_reference(block, mode == "bisection_desaxce")
+            singular = block[6] * block[8] - block[7] ** 2 <= 1.0e-6 * (block[6] + block[8]) ** 2
+            for route, solve, start in (
+                ("colored", _colored_block, _with_normal_impulse(block, expected[0]) if singular else block),
+                ("serial", _mf_block, block),
+            ):
                 with test.subTest(mode=mode, block=name, route=route):
-                    normal, *tangent = solve(device, np.array(block, dtype=np.float32), mode)
-                    bias = block[9] * float(np.linalg.norm(block[1:3])) if mode == "bisection_desaxce" else 0.0
-                    test.assertLessEqual(normal, (bias - block[0]) / block[3] * (1.0 + 1.0e-5))
-                    test.assertLessEqual(float(np.linalg.norm(tangent)), block[9] * normal * (1.0 + 1.0e-6))
+                    result = solve(device, np.array(start, dtype=np.float32), mode)
+                    np.testing.assert_allclose(result, expected, rtol=1.0e-4, atol=1.0e-5 * expected[0])
 
 
 # The slipping jam with a positive normal complement s has a root near 0.95 / s times its first load. Roots up to
@@ -1269,6 +1281,9 @@ def test_bisection_solves_a_jammed_root_within_the_cap(test, device):
                 residual = block[0] + block[3] * normal + block[4] * tangent1 + block[5] * tangent2 - bias
                 test.assertGreater(normal, 1.0e3)
                 test.assertLessEqual(abs(residual), 1.0e-6 * normal)
+                slip = np.array(block[1:3]) + np.array(block[4:6]) * normal
+                pair = _disk_minimizer(np.array([[block[6], block[7]], [block[7], block[8]]]), slip, block[9] * normal)
+                np.testing.assert_allclose((tangent1, tangent2), pair, rtol=1.0e-4, atol=1.0e-5 * normal)
 
 
 def test_bisection_keeps_the_first_load_past_the_root_cap(test, device):
@@ -1334,6 +1349,78 @@ def test_bisection_keeps_friction_on_a_stiff_slipping_direction(test, device):
                 expected = _bisection_reference(block, mode == "bisection_desaxce")
                 result = _mf_block(device, np.array(block, dtype=np.float32), mode)
                 np.testing.assert_allclose(result, expected, rtol=1.0e-4, atol=1.0e-5)
+
+
+# Blocks whose residual has a root the search must reach. Values as in _JAMMED_BLOCKS.
+_SEARCHED_ROOT_BLOCKS = {
+    # Sliding at mu = 1/G_nt1 cancels all but 1e-5 of the normal response: the root is 1e5 times the frictionless load.
+    "nearly_cancelled_slope": (-1.0e-5, 3.0, 0.0, 1.0, 0.5, 0.0, 1.0, 0.0, 1.0, 1.99998),
+    # A rank-one jam whose normal complement, 2^-14, is far above float32 rounding: its sticking residual has a root
+    # near 16384 times the first load.
+    "rank_one_sticking_complement_2^-14": (-(2.0**-16), 0.0, 0.0, 1.0 + 2.0**-14, 1.0, 0.0, 1.0, 0.0, 0.0, 2.0),
+    # A rank-one jam whose first probe of the doubling sees a positive residual within rounding.
+    "rank_one_rounding_residual_below_the_root": (
+        *(-0.00022939014888834208, 0.0, 0.0003245621337555349),
+        *(1.0000028610229492, 0.9999995231628418, 0.0, 1.0, 0.0, 0.0),
+        1.7983139753341675,
+    ),
+}
+
+
+def test_bisection_reaches_the_root_of_a_slowly_rising_residual(test, device):
+    """Reach the root where the normal residual rises slowly or a probe within rounding precedes the root."""
+    for name, block in _SEARCHED_ROOT_BLOCKS.items():
+        with test.subTest(block=name):
+            expected = _bisection_reference(block, False)
+            result = _mf_block(device, np.array(block, dtype=np.float32), "bisection")
+            test.assertAlmostEqual(float(result[0]), expected[0], delta=2.0e-3 * expected[0])
+            tangent_block = np.array([[block[6], block[7]], [block[7], block[8]]])
+            slip = np.array(block[1:3]) + np.array(block[4:6]) * float(result[0])
+            pair = _disk_minimizer(tangent_block, slip, block[9] * float(result[0]))
+            np.testing.assert_allclose(result[1:], pair, rtol=1.0e-4, atol=1.0e-5 * float(result[0]))
+
+
+def test_bisection_bounds_the_load_of_a_block_without_a_root(test, device):
+    """Keep the first load of a block whose normal and weak tangent move together, so no load zeroes u_n."""
+    weak = 2.0**-22
+    block = (-weak, 0.0, 2.0**-10, weak, 0.0, weak, 1.0, 0.0, weak, 2.0)
+    result = _mf_block(device, np.array(block, dtype=np.float32), "bisection")
+    np.testing.assert_allclose(result, _first_load_reference(block, False), rtol=1.0e-4, atol=1.0e-5)
+
+
+# Blocks whose tangent directions barely respond but slip well above rounding: a heavy or nearly locked link pressed
+# on a moving surface. Friction must oppose the slip on both routes. Values as in _STIFF_SLIPPING_BLOCKS.
+_WEAK_TANGENT_BLOCKS = {
+    "both_directions_weak": (-1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0e-7, 0.0, 1.0e-7, 0.5),
+    "both_directions_at_float32_rounding": (-1.0, 0.0, 0.01, 1.0, 0.0, 0.0, 2.0**-22, 0.0, 2.0**-22, 1.0),
+    "one_direction_at_float32_rounding": (-1.0, 0.0, 2.0**-15, 1.0, 0.0, 0.0, 1.0, 0.0, 2.0**-22, 1.0),
+    "one_locked_one_weak": (-1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 2.5e-7, 0.0, 0.0, 0.5),
+}
+
+
+def test_bisection_keeps_friction_on_weak_tangent_slip(test, device):
+    """Oppose slip above rounding however weakly the tangent directions respond, on both routes.
+
+    The colored route keeps the load its contact row solved, so it starts from the root load.
+    """
+    for mode in ("bisection", "bisection_desaxce"):
+        for name, block in _WEAK_TANGENT_BLOCKS.items():
+            expected = _bisection_reference(block, mode == "bisection_desaxce")
+            for route, solve, seeded in (
+                ("serial", _mf_block, block),
+                ("colored", _colored_block, _with_normal_impulse(block, expected[0])),
+            ):
+                with test.subTest(mode=mode, block=name, route=route):
+                    result = solve(device, np.array(seeded, dtype=np.float32), mode)
+                    np.testing.assert_allclose(result, expected, rtol=1.0e-4, atol=1.0e-5)
+
+
+def test_coulomb_newton_keeps_friction_on_weak_tangent_slip(test, device):
+    """Leave the colored coulomb_newton update on a weakly responding contact to the fixed_normal pair."""
+    block = _WEAK_TANGENT_BLOCKS["one_locked_one_weak"]
+    seeded = _with_normal_impulse(block, 1.0)
+    result = _colored_block(device, np.array(seeded, dtype=np.float32), "coulomb_newton")
+    np.testing.assert_allclose(result, (1.0, -0.5, 0.0), rtol=1.0e-5, atol=1.0e-6)
 
 
 def _one_dof_contact_force(model, mode, joint_f=None, steps=120, **solver_kwargs):
@@ -1447,6 +1534,10 @@ for _fn in (
     test_bisection_leaves_an_ill_conditioned_sticking_contact_at_rest,
     test_bisection_keeps_a_jammed_contact_near_the_frictionless_load,
     test_bisection_keeps_friction_on_a_stiff_slipping_direction,
+    test_bisection_keeps_friction_on_weak_tangent_slip,
+    test_coulomb_newton_keeps_friction_on_weak_tangent_slip,
+    test_bisection_reaches_the_root_of_a_slowly_rising_residual,
+    test_bisection_bounds_the_load_of_a_block_without_a_root,
     test_bisection_solves_a_jammed_root_within_the_cap,
     test_bisection_keeps_the_first_load_past_the_root_cap,
     test_bisection_keeps_the_first_load_of_a_sticking_jam,

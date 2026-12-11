@@ -259,13 +259,9 @@ _COUPLED_CONTACT_HEAD = """
             new_lambda_t2 = pair.y * scale;
         };
         const float tangent_trace = G_t1t1 + G_t2t2;
-        // A contact with no tangential mobility carries no friction.
-        const bool tangent_free = tangent_trace <= 1.0e-6f * G_nn;
-        if (tangent_free) {
-            new_lambda_t1 = 0.0f;
-            new_lambda_t2 = 0.0f;
-            return;
-        }
+"""
+
+_COUPLED_CONTACT_SINGULAR = """
         if (G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2 <= 1.0e-6f * tangent_trace * tangent_trace) {
             fixed_normal_pair();
             return;
@@ -275,6 +271,14 @@ _COUPLED_CONTACT_HEAD = """
 # The bisection modes' coupled update of one contact on its 3x3 Delassus block G, from the velocities u (impulses old
 # included), the normal target velocity, and the coefficient mu. The dense, free-body and colored sweeps all call it.
 BISECTION_BLOCK_CUDA = """
+    // A contact whose tangent response and slip are both at rounding level has no tangential mobility for friction to
+    // act on. Slip above rounding keeps its friction, however weak the response.
+    const auto slip_is_rounding = [](
+        float u_n, float u_t1, float u_t2, float G_nn, float G_t1t1, float G_t2t2, float target_vel_n,
+        float old_lambda_n) {
+        const float noise = 1.0e-5f * (fabsf(u_n) + fabsf(target_vel_n) + G_nn * fabsf(old_lambda_n));
+        return G_t1t1 + G_t2t2 <= 1.0e-6f * G_nn && u_t1 * u_t1 + u_t2 * u_t2 <= noise * noise;
+    };
     const auto bisection_block_solve = [&](
         float u_n, float u_t1, float u_t2,
         float G_nn, float G_nt1, float G_nt2, float G_t1t1, float G_t1t2, float G_t2t2,
@@ -292,8 +296,8 @@ BISECTION_BLOCK_CUDA = """
             new_lambda_t2 = 0.0f;
             return;
         }
-        // A contact with no tangential mobility carries no friction.
-        const bool tangent_free = G_t1t1 + G_t2t2 <= 1.0e-6f * G_nn;
+        const bool tangent_free = slip_is_rounding(
+            u_n, u_t1, u_t2, G_nn, G_t1t1, G_t2t2, target_vel_n, old_lambda_n);
         // A contact whose coupled sticking solution lies inside the cone needs no search. The cofactor solve is
         // refined once and accepted only if it leaves the contact at rest; ill-conditioned blocks fall back.
         const float minor_nn = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
@@ -346,7 +350,7 @@ BISECTION_BLOCK_CUDA = """
             const bool clamp_axis = rank_one
                 && fabsf(pair_vx * G_nt2 - pair_vy * G_nt1) <= 1.0e-4f * (fabsf(axis_nt) + mu * axis_tt)
                 && fabsf(pair_vx * u_t2 - pair_vy * u_t1)
-                    <= 1.0e-4f * (fabsf(pair_vx * u_t1 + pair_vy * u_t2) + mu * axis_tt * load_scale);
+                    <= 1.0e-5f * (fabsf(pair_vx * u_t1 + pair_vy * u_t2) + mu * axis_tt * load_scale);
             const auto probe = [&](float lambda_n, float& tangent1, float& tangent2) {
                 const float d_n = lambda_n - old_lambda_n;
                 const float radius = tangent_free ? 0.0f : fmaxf(mu * lambda_n, 0.0f);
@@ -385,23 +389,31 @@ BISECTION_BLOCK_CUDA = """
                     && G_nn * axis_tt - axis_nt * axis_nt <= 1.0e-4f * G_nn * axis_tt
                 : minor_nn > 0.0f && det_block <= 1.0e-6f * G_nn * minor_nn
                     && minor_n1 * minor_n1 + minor_n2 * minor_n2 <= mu * mu * minor_nn * minor_nn * (1.0f + 2.0e-5f));
-            // A jammed search pursues a root up to 2^15 times its first load; without one it keeps that load.
+            // A rank-one jam whose normal complement is above float32 rounding keeps searching past a sticking probe.
+            const bool flat_jam = !rank_one || G_nn * axis_tt - axis_nt * axis_nt <= 1.0e-6f * G_nn * axis_tt;
+            // The search pursues a root up to 2^15 times the larger of its first load and the load whose friction disk
+            // could stop the slip; without one it keeps the first load.
             const float x_first = x, gap = fabsf(f_lo);
+            const float slip_load = mu * axis_tt > 0.0f ? sqrtf(u_t1 * u_t1 + u_t2 * u_t2) / (mu * axis_tt) : 0.0f;
+            const float x_cap = 32768.0f * fmaxf(x_first, slip_load);
+            float x_prev = 0.0f, f_prev = f_lo;
             for (int _it = 0; _it < 64; _it++) {
                 const float f_x = probe(x, new_lambda_t1, new_lambda_t2);
                 new_lambda_n = x;
-                // Until a jammed search brackets a root, a residual within four float32 epsilons of its terms certifies
-                // neither a root nor a sign change, so it counts as below the root.
                 const float noise = jammed && !bracketed
                     ? 4.8e-7f * (fabsf(u_n - target_vel_n) + G_nn * fabsf(x - old_lambda_n)
                         + fabsf(G_nt1 * (new_lambda_t1 - old_lambda_t1)) + fabsf(G_nt2 * (new_lambda_t2 - old_lambda_t2)))
                     : 0.0f;
-                // Within what a 1e-5 relative error in the load would leave. A jammed block, whose load can grow without
-                // approaching a root, is held to its starting gap instead.
-                if (last_probe || fabsf(f_x) + noise <= (jammed ? 1.0e-5f * gap : 1.0e-5f * G_nn * x)) break;
-                if (jammed && f_x < noise) {
-                    bool sticks_here = false;
-                    if (clamp_axis || !rank_one) {
+                // Within what a 1e-5 relative error in the load would leave at the residual's slope between the last two
+                // probes, at most G_nn. A jammed block, whose load can grow without approaching a root, is held to its
+                // starting gap instead.
+                const float slope = x != x_prev ? fminf(fmaxf((f_x - f_prev) / (x - x_prev), 0.0f), G_nn) : G_nn;
+                x_prev = x;
+                f_prev = f_x;
+                if (last_probe || fabsf(f_x) + noise <= (jammed ? 1.0e-5f * gap : 1.0e-5f * slope * x)) break;
+                if (f_x < noise) {
+                    bool keep_first = !bracketed && x >= x_cap;
+                    if (!keep_first && jammed && flat_jam && (clamp_axis || !rank_one)) {
                         // The probe sticks if its unconstrained tangent pair lies in the cone, within rounding.
                         const float r_t1 = u_t1 + G_nt1 * (x - old_lambda_n), r_t2 = u_t2 + G_nt2 * (x - old_lambda_n);
                         float stick_t1, stick_t2;
@@ -413,18 +425,24 @@ BISECTION_BLOCK_CUDA = """
                             stick_t1 = old_lambda_t1 - (G_t2t2 * r_t1 - G_t1t2 * r_t2) / minor_nn;
                             stick_t2 = old_lambda_t2 - (G_t1t1 * r_t2 - G_t1t2 * r_t1) / minor_nn;
                         }
-                        sticks_here = stick_t1 * stick_t1 + stick_t2 * stick_t2 <= mu * mu * x * x * (1.0f + 2.0e-5f);
+                        // A sticking jam keeps its first load, even when its Schur complement is slightly positive: on a
+                        // flat jam that complement is at float32 rounding, so no root above the probe can be certified.
+                        keep_first = stick_t1 * stick_t1 + stick_t2 * stick_t2 <= mu * mu * x * x * (1.0f + 2.0e-5f);
                     }
-                    // A sticking jam keeps its first load, even when its Schur complement is slightly positive: on a jammed block that
-                    // complement is at float32 rounding, so no root above the probe can be certified. Past the cap, the same.
-                    if (sticks_here || (!bracketed && x >= 32768.0f * x_first)) {
+                    if (keep_first) {
                         if (_it >= 63 || x <= x_first) break;
                         x = x_first;
                         last_probe = true;
                         continue;
                     }
                 }
-                if (f_x < noise) {
+                // Until a jammed search brackets a root, a residual within four float32 epsilons of its terms certifies
+                // neither a root nor a sign change, so it bounds neither side.
+                if (f_x >= 0.0f && f_x < noise) {
+                    x *= 2.0f;
+                    continue;
+                }
+                if (f_x < 0.0f) {
                     lo = x;
                     f_lo = f_x;
                     if (last_side < 0) f_hi *= 0.5f;
@@ -450,12 +468,23 @@ BISECTION_BLOCK_CUDA = """
     };
 """
 
-_COUPLED_CONTACT_BISECTION = """
+_COUPLED_CONTACT_BISECTION = (
+    """
+        // A contact with no tangential mobility for its slip carries no friction.
+        if (slip_is_rounding(u_n, u_t1, u_t2, G_nn, G_t1t1, G_t2t2, target_vel_n, old_lambda_n)) {
+            new_lambda_t1 = 0.0f;
+            new_lambda_t2 = 0.0f;
+            return;
+        }
+"""
+    + _COUPLED_CONTACT_SINGULAR
+    + """
         bisection_block_solve(
             u_n, u_t1, u_t2, G_nn, G_nt1, G_nt2, G_t1t1, G_t1t2, G_t2t2, target_vel_n, mu,
             old_lambda_n, old_lambda_t1, old_lambda_t2, new_lambda_n, new_lambda_t1, new_lambda_t2);
     };
 """
+)
 
 # Repeats the arithmetic of _MF_COULOMB_NEWTON_FRICTION_SOURCE in solver_steel.py; change both together.
 _COUPLED_CONTACT_COULOMB_NEWTON = """
@@ -558,7 +587,7 @@ def coupled_contact_cuda(friction_mode: str) -> str:
     The arithmetic is the matrix-free Gauss-Seidel kernel's for its free-rigid contact rows.
     """
     if friction_mode == "coulomb_newton":
-        return _COUPLED_CONTACT_HEAD + _COUPLED_CONTACT_COULOMB_NEWTON
+        return _COUPLED_CONTACT_HEAD + _COUPLED_CONTACT_SINGULAR + _COUPLED_CONTACT_COULOMB_NEWTON
     if friction_mode == "bisection_desaxce":
         # de Saxce: the normal target velocity gains mu times the tangential speed.
         bias = "        target_vel_n = target_vel_n + mu * sqrtf(u_t1 * u_t1 + u_t2 * u_t2);\n"
