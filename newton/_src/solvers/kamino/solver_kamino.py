@@ -1533,6 +1533,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         a revolute DoF with positive :attr:`~newton.Model.joint_friction` can use this coefficient
         [m] to add the previous step's radial pin force times the coefficient to its Coulomb
         friction torque bound. Its default of zero leaves the friction bound unchanged.
+        ``joint_friction_radial_force_limit`` caps the radial force [N] used in this
+        calculation; it must be positive and defaults to infinity (no cap).
 
         Args:
             builder: The model builder to register the custom attributes to.
@@ -1591,6 +1593,15 @@ class SolverKamino(SolverBase, CouplingInterface):
                 frequency=Model.AttributeFrequency.JOINT_DOF,
                 dtype=wp.float32,
                 default=0.0,
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="joint_friction_radial_force_limit",
+                assignment=Model.AttributeAssignment.MODEL,
+                frequency=Model.AttributeFrequency.JOINT_DOF,
+                dtype=wp.float32,
+                default=float("inf"),
             )
         )
         # Register FK custom actuation types

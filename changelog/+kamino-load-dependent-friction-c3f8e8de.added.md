@@ -1,1 +1,1 @@
-Add load-dependent Coulomb friction for revolute joints in Kamino PADMM and SCC.
+Add load-dependent Coulomb friction with an optional radial force cap for revolute joints in Kamino PADMM and SCC.

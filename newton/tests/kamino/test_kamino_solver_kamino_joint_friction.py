@@ -729,7 +729,9 @@ class TestSolverKaminoJointFrictionDominantArmature(NewtonTestCase):
                     np.testing.assert_allclose(velocities[stop_steps + 1 :], 0.0, atol=1.0e-2 * decrement)
 
 
-def _build_loaded_pin(friction: float, friction_load: float) -> newton.Model:
+def _build_loaded_pin(
+    friction: float, friction_load: float, *, radial_force_limit: float = float("inf")
+) -> newton.Model:
     """Create a horizontal pin that is loaded radially by gravity, without any gravitational torque."""
     builder = newton.ModelBuilder()
     SolverKamino.register_custom_attributes(builder)
@@ -754,6 +756,7 @@ def _build_loaded_pin(friction: float, friction_load: float) -> newton.Model:
     builder.end_world()
     model = builder.finalize(device=test_context.device)
     model.joint_friction_load.assign([friction_load])
+    model.joint_friction_radial_force_limit.assign([radial_force_limit])
     return model
 
 
@@ -786,6 +789,18 @@ class TestSolverKaminoJointFrictionLoad(NewtonTestCase):
                 )
                 self.assertTrue(np.all(velocities > 0.0))
                 np.testing.assert_allclose(friction_torques[:, 0], -bound, atol=1.0e-2, rtol=0.0)
+
+    def test_radial_force_limit_caps_the_friction_bound(self):
+        """Cap the friction contribution of the radial force at the configured limit."""
+        friction, friction_load, radial_force_limit = 0.1, 0.1, 2.0
+        bound = friction + friction_load * radial_force_limit
+        model = _build_loaded_pin(friction, friction_load, radial_force_limit=radial_force_limit)
+        solver = SolverKamino(model, make_scc_sparse_config())
+        state = _initialize_state(model)
+        state, *_ = _rollout(solver, model, state, steps=5, dt=DT, joint_force=0.0)
+        _, _, velocities, friction_torques = _rollout(solver, model, state, steps=5, dt=DT, joint_force=bound + 0.2)
+        self.assertTrue(np.all(velocities > 0.0))
+        np.testing.assert_allclose(friction_torques[:, 0], -bound, atol=1.0e-2, rtol=0.0)
 
     def test_friction_load_needs_a_friction_constraint(self):
         """Reject a positive load coefficient when the joint has no friction constraint."""
