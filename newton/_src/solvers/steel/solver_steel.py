@@ -2851,7 +2851,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 group's rows over the articulation's responding DOFs), and a row is also inert below ``1e-5`` of the
                 largest row norm of its group, which drops such a direction in every orientation of the loop: the
                 plane normal of a planar loop, or on a spatial loop such as a Sarrus linkage a hinge normal that no
-                joint of the loop turns. Its trajectories differ from ``"world"`` on every loop-closed model. The
+                joint of the loop turns. Its trajectories differ from ``"world"`` on every loop-closed model, and it
+                is less robust on some: a closure ladder resting on the ground, which the default sweep does not hold
+                in either basis, went non-finite with ``"eig"`` where ``"world"`` stayed finite. Check a scene before
+                switching it. The
                 basis applies to the matrix-free and pre-elimination closure rows, and the closure forces in
                 :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` use each row's direction. Other values
                 raise :class:`ValueError`. Construction-only.
