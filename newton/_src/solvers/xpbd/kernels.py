@@ -1538,12 +1538,18 @@ def solve_body_joints(
         k_11 = dt * wp.dot(axis_1, inv_inertia * axis_1) + angular_compliance / dt
         k_12 = dt * wp.dot(axis_1, inv_inertia * axis_2)
         k_22 = dt * wp.dot(axis_2, inv_inertia * axis_2) + angular_compliance / dt
-        det = k_11 * k_22 - k_12 * k_12
-        if det > 0.0:
-            d_lambda_1 = (k_12 * errs[2] - k_22 * errs[1]) / det * angular_relaxation
-            d_lambda_2 = (k_12 * errs[1] - k_11 * errs[2]) / det * angular_relaxation
-            ang_delta_p -= axis_1 * d_lambda_1 + axis_2 * d_lambda_2
-            ang_delta_c += axis_1 * d_lambda_1 + axis_2 * d_lambda_2
+        # scale by the largest diagonal so k_11 * k_22 stays in float32 range for tiny and huge inertias
+        k_max = wp.max(k_11, k_22)
+        if k_max > 0.0:
+            s_11 = k_11 / k_max
+            s_12 = k_12 / k_max
+            s_22 = k_22 / k_max
+            det = s_11 * s_22 - s_12 * s_12
+            if det > 0.0:
+                d_lambda_1 = (s_12 * errs[2] - s_22 * errs[1]) / det / k_max * angular_relaxation
+                d_lambda_2 = (s_12 * errs[1] - s_11 * errs[2]) / det / k_max * angular_relaxation
+                ang_delta_p -= axis_1 * d_lambda_1 + axis_2 * d_lambda_2
+                ang_delta_c += axis_1 * d_lambda_1 + axis_2 * d_lambda_2
 
     if id_p >= 0:
         wp.atomic_add(deltas, id_p, wp.spatial_vector(lin_delta_p, ang_delta_p))

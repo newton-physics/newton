@@ -445,10 +445,14 @@ def test_revolute_joint_holds_its_plane_under_load(test, device):
         "Z": (0.0, 0.0, 1.0),
         "oblique": (-1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0),
     }
+    # the Z arm again with mass, inertia and gains scaled down alike, so it moves the same on tiny inertias
+    arms = [(name, axis, 1.0) for name, axis in axes.items()] + [("tiny Z", axes["Z"], 1.0e-20)]
 
     # the default gravity along world Z pulls along every hinge
     builder = newton.ModelBuilder()
-    for axis in axes.values():
+    # let validation keep the tiny arm's inertias
+    builder.inertia_absolute_tolerance = 1.0e-30
+    for _, axis, scale in arms:
         # every arm lies along world X and hinges about world Z
         frame = wp.quat_between_vectors(wp.vec3(*axis), wp.vec3(0.0, 0.0, 1.0))
         parent = -1
@@ -457,8 +461,8 @@ def test_revolute_joint_holds_its_plane_under_load(test, device):
         for link in range(2):
             body = builder.add_link(
                 xform=wp.transform(wp.vec3((2.0 * link + 1.0) * half_length, 0.0, 0.0)),
-                mass=mass,
-                inertia=wp.mat33(np.diag((mass * side**2 / 6.0, inertia, inertia))),
+                mass=scale * mass,
+                inertia=wp.mat33(scale * np.diag((mass * side**2 / 6.0, inertia, inertia))),
             )
             joints.append(
                 builder.add_joint_revolute(
@@ -467,8 +471,8 @@ def test_revolute_joint_holds_its_plane_under_load(test, device):
                     parent_xform=wp.transform(parent_anchor, frame),
                     child_xform=wp.transform(wp.vec3(-half_length, 0.0, 0.0), frame),
                     axis=axis,
-                    target_ke=20.0,
-                    target_kd=0.05,
+                    target_ke=scale * 20.0,
+                    target_kd=scale * 0.05,
                 )
             )
             parent = body
@@ -480,14 +484,14 @@ def test_revolute_joint_holds_its_plane_under_load(test, device):
     state1 = model.state()
     control = model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state0)
-    control.joint_target_q.assign(np.tile(np.array((-0.8, 0.6), dtype=np.float32), len(axes)))
+    control.joint_target_q.assign(np.tile(np.array((-0.8, 0.6), dtype=np.float32), len(arms)))
 
     solver = newton.solvers.SolverXPBD(model)
-    sag = np.zeros((len(axes), 2))
+    sag = np.zeros((len(arms), 2))
     for _ in range(100):
         solver.step(state0, state1, control, None, 0.002)
         state0, state1 = state1, state0
-        body_q = state0.body_q.numpy().reshape(len(axes), 2, 7)
+        body_q = state0.body_q.numpy().reshape(len(arms), 2, 7)
         qx, qy, qz, qw = (body_q[..., i] for i in range(3, 7))
         # height of each link's far end, which starts in the hinge plane z = 0
         sag = np.maximum(sag, np.abs(body_q[..., 2] + 2.0 * half_length * (qx * qz - qw * qy)))
@@ -495,7 +499,7 @@ def test_revolute_joint_holds_its_plane_under_load(test, device):
     joint_q = wp.zeros_like(model.joint_q)
     joint_qd = wp.zeros_like(model.joint_qd)
     newton.eval_ik(model, state0, joint_q, joint_qd)
-    for name, link_sag, q in zip(axes, sag, joint_q.numpy().reshape(len(axes), 2), strict=True):
+    for (name, _, _), link_sag, q in zip(arms, sag, joint_q.numpy().reshape(len(arms), 2), strict=True):
         with test.subTest(axis=name):
             test.assertLess(link_sag.max(), 0.01, msg="Arm sagged out of its hinge plane")
             np.testing.assert_allclose(q, (-0.8, 0.6), atol=0.1, err_msg="Arm did not turn to its targets")
