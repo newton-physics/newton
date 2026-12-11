@@ -359,7 +359,8 @@ name = "Fixed"
 showcontent = true
 
 [tool.typos]
-files.extend-exclude = ["/examples/assets", "*.urdf", "*.usd", "*.usda", "*.mjcf", "*.js"]
+# PUBLICATIONS.md is full of author names and paper titles, not project prose.
+files.extend-exclude = ["/examples/assets", "*.urdf", "*.usd", "*.usda", "*.mjcf", "*.js", "/PUBLICATIONS.md"]
 
 [tool.typos.default.extend-words]
 arange = "arange"

@@ -1256,6 +1256,8 @@ class TestPreeliminationKernels(unittest.TestCase):
                 arr([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], wp.spatial_vector),
                 wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: body_q sits at the origin
                 wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
+                wp.zeros(1, dtype=wp.vec3, device=device),  # joint pivot: the hinge at the origin
+                arr([int(newton.JointType.REVOLUTE)]),  # joint_type
                 arr([0]),  # articulation_start
                 arr([0]),  # joint_child
                 0,  # defer
@@ -1270,6 +1272,7 @@ class TestPreeliminationKernels(unittest.TestCase):
                 inv_norm,
                 wp.zeros(1, dtype=int, device=device),
                 wp.zeros((1, 6), dtype=wp.vec3, device=device),
+                wp.zeros((1, 2), dtype=wp.vec3, device=device),
             ],
             device=device,
         )
@@ -4556,9 +4559,19 @@ def test_closure_rows_do_not_depend_on_the_launch_shape(test, device):
         state.joint_qd.assign(np.random.default_rng(5).uniform(-0.5, 0.5, model.joint_dof_count).astype(np.float32))
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
         control = model.control()
-        for _ in range(6):
+        for step in range(6):
             solver.step(state, out, control, None, 1.0 / 120.0)
             state, out = out, state
+            if step == 0:
+                # Every closure of both size groups, the welds' six rows included, wrote its rows. A correctly built
+                # row may be inert, so check the row types rather than the Jacobians.
+                slots, worlds = solver._connect_slot.numpy(), solver._connect_world.numpy()
+                row_type = solver._row_type.numpy()
+                for k, rows in enumerate(solver._connect_rows.numpy()):
+                    test.assertGreaterEqual(slots[k], 0)
+                    np.testing.assert_array_equal(
+                        row_type[worlds[k], slots[k] : slots[k] + rows], PGS_CONSTRAINT_TYPE_CONNECT
+                    )
         return state.joint_q.numpy(), state.joint_qd.numpy()
 
     reference = run(None)
@@ -5014,6 +5027,112 @@ def test_closure_row_basis_rejects_unknown_values(test, device):
             SolverSteel(model, closure_row_basis=value)
 
 
+def _first_step_closure_gaps(model, joint_q=None):
+    """Step once; return each closure's three point-row gaps [m] (zero for an inert row) and their ``inv_norm``."""
+    solver = SolverSteel(model, iterations=1)
+    state, out = model.state(), model.state()
+    if joint_q is not None:
+        state.joint_q.assign(np.asarray(joint_q, dtype=np.float32))
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    solver.step(state, out, model.control(), None, 1.0 / 240.0)
+    slots, worlds = solver._connect_slot.numpy(), solver._connect_world.numpy()
+    inv_norm = solver._connect_row_inv_norm.numpy()[:, :3]
+    phi = np.stack([solver._phi.numpy()[worlds[k], slots[k] : slots[k] + 3] for k in range(len(slots))])
+    gaps = np.divide(phi, inv_norm, out=np.zeros_like(phi), where=inv_norm > 0.0)
+    return gaps, inv_norm
+
+
+def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
+    """Closure rows keep offsets below float32 spacing at the articulation's world position.
+
+    Each mechanism is built at the origin and far out, where its small offset is below the float32 spacing of the
+    world position, and its closure anchors coincide, so every row must report zero gap, and a row that cannot move
+    the anchors must be inert, in both placements:
+
+    - a PRISMATIC root to the world translated by ``q = 1e-5`` m at x = 256 m: the root's reference point rounds
+      ``256 + q``, which the rows must keep;
+    - two root hinges under a link without a joint at x = 4096 m, the second 0.2 mm along x: composing that offset
+      with the link's world position rounds it away;
+    - a hinge 0.2 mm from a fixed root at x = 4096 m with the closure's child anchor on its axis: the hinge's motion
+      subspace sits at the rounded world position, so the rows take its pivot from the relative poses.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+
+    def prismatic_root(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        root = builder.add_link(mass=1.0, inertia=inertia)
+        link = builder.add_link(mass=1.0, inertia=inertia)
+        joints = [
+            builder.add_joint_prismatic(
+                -1, root, axis=(1.0, 0.0, 0.0), parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())
+            ),
+            builder.add_joint_fixed(root, link),
+        ]
+        builder.add_articulation(joints)
+        builder.add_joint_ball(
+            -1,
+            link,
+            parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform((-1.0e-5, 0.0, 0.0), wp.quat_identity()),
+        )
+        return builder.finalize(device=device), [1.0e-5]
+
+    def roots_under_a_jointless_link(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        carrier = builder.add_link(mass=0.0, xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()))
+        joints, links = [], []
+        for offset in (0.0, 2.0e-4):
+            links.append(builder.add_link(mass=1.0, inertia=inertia))
+            joints.append(
+                builder.add_joint_revolute(
+                    carrier,
+                    links[-1],
+                    axis=(0.0, 1.0, 0.0),
+                    parent_xform=wp.transform((offset, 0.0, 0.0), wp.quat_identity()),
+                )
+            )
+        builder.add_articulation(joints)
+        builder.add_joint_ball(
+            links[0],
+            links[1],
+            parent_xform=wp.transform((2.0e-4, 0.0, 0.1), wp.quat_identity()),
+            child_xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()),
+        )
+        return builder.finalize(device=device), None
+
+    def anchor_on_a_hinge_axis(x):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        root = builder.add_link(mass=1.0, inertia=inertia)
+        link = builder.add_link(mass=1.0, inertia=inertia)
+        joints = [
+            builder.add_joint_fixed(-1, root, parent_xform=wp.transform((x, 0.0, 0.0), wp.quat_identity())),
+            builder.add_joint_revolute(
+                root, link, axis=(0.0, 0.0, 1.0), parent_xform=wp.transform((2.0e-4, 0.0, 0.0), wp.quat_identity())
+            ),
+        ]
+        builder.add_articulation(joints)
+        # The world anchor sits 1 mm off the hinge axis along y, which turning the hinge cannot close.
+        builder.add_joint_ball(-1, link, parent_xform=wp.transform((x + 2.0e-4, 1.0e-3, 0.0), wp.quat_identity()))
+        return builder.finalize(device=device), None
+
+    for name, build, far in (
+        ("prismatic root", prismatic_root, 256.0),
+        ("roots under a jointless link", roots_under_a_jointless_link, 4096.0),
+        ("anchor on a hinge axis", anchor_on_a_hinge_axis, 4096.0),
+    ):
+        active = []
+        for x in (0.0, far):
+            gaps, inv_norm = _first_step_closure_gaps(*build(x))
+            active.append(inv_norm > 0.0)
+            with test.subTest(mechanism=name, x=x):
+                if name == "anchor on a hinge axis":
+                    np.testing.assert_array_equal(inv_norm, 0.0)
+                else:
+                    np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-9)
+        with test.subTest(mechanism=name):
+            np.testing.assert_array_equal(active[1], active[0])
+
+
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass
 
@@ -5034,6 +5153,7 @@ for _name in (
     "test_world_parent_closure_rows_are_translation_invariant",
     "test_second_root_closure_rows_are_translation_invariant",
     "test_closure_rows_do_not_depend_on_the_launch_shape",
+    "test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin",
 ):
     add_function_test(TestSteelRevoluteLoop, _name, globals()[_name], devices=get_cuda_test_devices())
 
