@@ -619,11 +619,16 @@ class TestGeometryContacts(NewtonTestCase):
         self.assertEqual(contacts.world_contacts_dropped.numpy().tolist(), [0, 0, 0])
         self.assertEqual(len(contacts.wid), 3)
 
-        # Skip allocations when every world has a zero capacity
+        # Allocate only the counters when every world has a zero capacity
         contacts = ContactsKamino(capacity=[0] * 10, device=self.default_device, remappable=True)
         self.assertEqual(contacts.model_max_contacts_host, 0)
+        self.assertEqual(contacts.world_contacts_dropped.numpy().tolist(), [0] * 10)
+        self.assertIsNone(contacts.wid)
+        self.assertIsNone(contacts.remap)
+
+        # Reject access before allocation
         with self.assertRaises(RuntimeError):
-            _ = contacts.data
+            _ = ContactsKamino().data
 
     def test_multiple_custom_allocations(self):
         capacities = [10, 20, 30, 40, 50, 60]

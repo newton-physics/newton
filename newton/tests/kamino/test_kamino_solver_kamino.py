@@ -814,6 +814,23 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         np.testing.assert_array_equal(solver.contacts_dropped.numpy(), [0, 0])
         solver.check_contact_capacity()
 
+    def test_dropped_contacts_are_counted_without_capacity(self):
+        """Count the dropped contacts when no world has a contact capacity."""
+        expect_contact_capacity_warning(self)
+        model = self._make_two_box_model()
+        solver = SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=0))
+        self.assertIsNone(solver._contacts_kamino)
+        pipeline = newton.CollisionPipeline(model)
+        contacts = pipeline.contacts()
+        state_in, state_out = model.state(), model.state()
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, None, contacts, SIM_DT)
+        self.assertTrue(np.all(solver.contacts_dropped.numpy() > 0))
+        with self.assertRaisesRegex(RuntimeError, "capacity 0"):
+            solver.check_contact_capacity()
+        solver.reset(state_in)
+        solver.check_contact_capacity()
+
     def test_simulator_reset_clears_dropped_contacts(self):
         """Clear the dropped-contact counters of the worlds that the Simulator resets."""
         expect_contact_capacity_warning(self)
@@ -1038,6 +1055,7 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
 
     def test_moreau_detects_without_kamino_capacity(self):
         """Keep the mid-point detection of an owned pipeline when no world has a contact capacity."""
+        expect_contact_capacity_warning(self)
         # Start the sphere surface 0.3 m above the zero-gap ground plane.
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         SolverKamino.register_custom_attributes(builder)
@@ -1053,13 +1071,15 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         pipeline.collide(state_in, solver.contacts)
         self.assertEqual(int(solver.contacts.rigid_contact_count.numpy()[0]), 0)
 
-        # Detect the Newton contacts at the mid-point, without solving them, and report zero forces
+        # Detect the Newton contacts at the mid-point, count them as dropped, and report zero forces
         observables = solver.observables(kinds={SolverKamino.ObservableKind.CONTACT_F}, contacts=solver.contacts)
         observables.contact_f.fill_(1.0)
         state_in.body_qd.assign(np.array([[0.0, 0.0, -7.0, 0.0, 0.0, 0.0]], dtype=np.float32))
         solver.step(state_in, state_out, None, None, dt=0.1, observables=observables)
         self.assertGreater(int(solver.contacts.rigid_contact_count.numpy()[0]), 0)
         np.testing.assert_array_equal(observables.contact_f.numpy(), 0.0)
+        with self.assertRaisesRegex(RuntimeError, r"world 0: \d+ dropped, capacity 0"):
+            solver.check_contact_capacity()
 
         # Mid-point detection cannot be skipped
         solver_base = newton.solvers.SolverBase

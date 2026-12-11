@@ -25,7 +25,7 @@ supporting both a Z-up and X-up convention.
 
 import functools
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import Literal
 
@@ -828,7 +828,8 @@ class ContactsKamino:
         Finalizes the contacts data allocations based on the specified capacity.
 
         The model capacity is the sum of the world capacities, so a contact that fits in
-        its world always fits in the model buffer.
+        its world always fits in the model buffer. If it is zero, only the per-world
+        counters are allocated, which still count the dropped contacts.
 
         Args:
             capacity:
@@ -867,13 +868,7 @@ class ContactsKamino:
         else:
             raise TypeError("`capacity` must be an integer or a list of integers")
 
-        # Skip allocation if there are no contacts to allocate
-        if model_max_contacts == 0:
-            logger.debug("ContactsKamino: Skipping contact data allocations since total requested capacity was `0`.")
-            self._data = ContactsKaminoData()
-            return
-
-        # Allocate the contacts data on the specified device
+        # Allocate the per-world counters on the specified device
         with wp.ScopedDevice(self._device):
             self._data = ContactsKaminoData(
                 model_max_contacts_host=model_max_contacts,
@@ -884,6 +879,17 @@ class ContactsKamino:
                 world_active_contacts=wp.zeros(shape=len(world_max_contacts), dtype=wp.int32),
                 world_contacts_dropped=wp.zeros(shape=len(world_max_contacts), dtype=wp.int32),
                 _contact_overflow_warning_emitted=wp.zeros(shape=1, dtype=wp.int32),
+            )
+
+        # Keep only the counters if every world has a zero capacity
+        if model_max_contacts == 0:
+            logger.debug("ContactsKamino: Skipping contact data allocations since total requested capacity was `0`.")
+            return
+
+        # Allocate the contacts data on the specified device
+        with wp.ScopedDevice(self._device):
+            self._data = replace(
+                self._data,
                 wid=wp.full(value=-1, shape=(model_max_contacts,), dtype=wp.int32),
                 cid=wp.full(value=-1, shape=(model_max_contacts,), dtype=wp.int32),
                 gid_AB=wp.full(value=wp.vec2i(-1, -1), shape=(model_max_contacts,), dtype=wp.vec2i),
@@ -924,7 +930,7 @@ class ContactsKamino:
     ###
 
     def _assert_has_data(self):
-        if self._data.model_max_contacts_host == 0:
+        if self._data.world_max_contacts is None:
             raise RuntimeError("ContactsKaminoData has not been allocated. Call `finalize()` before accessing data.")
 
 
@@ -1450,8 +1456,9 @@ def convert_contacts_newton_to_kamino(
         reach_scale: The safety factor on the approach velocity of the contact points.
         reach_speed: The approach velocity margin [m/s].
     """
-    # Skip conversion if there are no contacts to convert or no capacity to store them.
-    if contacts_out.model_max_contacts_host == 0 or contacts_in.rigid_contact_max == 0:
+    # Skip conversion if there are no contacts to convert or no allocated output.
+    # NOTE: Output with zero capacity still counts the dropped contacts.
+    if contacts_out._data.world_max_contacts is None or contacts_in.rigid_contact_max == 0:
         return
 
     # Ensure that the model, state, contacts_in and

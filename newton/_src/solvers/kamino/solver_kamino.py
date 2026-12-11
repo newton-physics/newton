@@ -168,10 +168,9 @@ class _PipelineDetector:
         if self._state.body_qd is not None:
             wp.copy(self._state.body_qd, data.bodies.u_i)
 
-        # Detect with Newton and convert to Kamino contacts, if any world has capacity
+        # Detect with Newton and convert to Kamino contacts
         solver._run_rigid_collision(self._state, self._horizon)
-        if contacts is not None:
-            solver._convert_newton_contacts(self._state, solver.contacts, contacts, self._horizon)
+        solver._convert_newton_contacts(self._state, solver.contacts, solver._contacts_converted, self._horizon)
 
     def rebase_to_input(self):
         """Express the contacts detected at the intermediate poses in the input body frames."""
@@ -403,6 +402,10 @@ class SolverKamino(SolverBase, CouplingInterface):
           explicit capacity, and a large enough pipeline capacity, for those.
         - An integer for every world, or a sequence with one entry per world.
 
+        Both estimates count the shape pairs of :attr:`~newton.Model.shape_contact_pairs`, or
+        those that a solver-owned pipeline emits. They miss the pairs of a pipeline that is not
+        owned and lists its own pairs, and edits of the collision groups or flags after
+        finalization; set explicit capacities in these cases.
         No capacity exceeds the rigid-contact capacity of the collision pipeline.
         See :meth:`SolverKamino.check_contact_capacity` to detect dropped contacts.\n
         Defaults to ``"estimate"``.
@@ -1055,13 +1058,13 @@ class SolverKamino(SolverBase, CouplingInterface):
         world_max_contacts = _world_contact_capacity(
             model, collision_pipeline, config.max_contacts_per_world, rigid_contact_max
         )
-        self._contacts_kamino = None
-        if sum(world_max_contacts) > 0:
-            self._contacts_kamino = self._kamino.ContactsKamino(
-                capacity=world_max_contacts,
-                device=self.model.device,
-                remappable=True,
-            )
+        self._contacts_converted = self._kamino.ContactsKamino(
+            capacity=world_max_contacts,
+            device=self.model.device,
+            remappable=True,
+        )
+        # NOTE: Without any capacity, the converted contacts only count the dropped ones.
+        self._contacts_kamino = self._contacts_converted if sum(world_max_contacts) > 0 else None
 
         # Run the owned pipeline at the mid-point when integrating with Moreau-Jean
         midpoint_detection = collision_pipeline is not None and config.integrator == "moreau" and model.body_count > 0
@@ -1166,22 +1169,17 @@ class SolverKamino(SolverBase, CouplingInterface):
     @property
     def world_contact_capacity(self) -> list[int]:
         """The contact capacity of each world, resolved from :attr:`Config.max_contacts_per_world`."""
-        if self._contacts_kamino is None:
-            return [0] * self.model.world_count
-        return list(self._contacts_kamino.world_max_contacts_host)
+        return list(self._contacts_converted.world_max_contacts_host)
 
     @property
-    def contacts_dropped(self) -> wp.array[wp.int32] | None:
+    def contacts_dropped(self) -> wp.array[wp.int32]:
         """Per-world number of contacts dropped because their world's contact capacity was full.
 
         Counts accumulate over steps until :meth:`reset` resets the world. The array aliases
         the solver's device-resident storage, so kernels can read it without host
-        synchronization, also under CUDA graph capture. Shape ``(world_count,)``, or ``None``
-        when no world has a contact capacity.
+        synchronization, also under CUDA graph capture. Shape ``(world_count,)``.
         """
-        if self._contacts_kamino is None:
-            return None
-        return self._contacts_kamino.world_contacts_dropped
+        return self._contacts_converted.world_contacts_dropped
 
     def check_contact_capacity(self) -> None:
         """Raise if any world dropped contacts since its last :meth:`reset`.
@@ -1197,13 +1195,11 @@ class SolverKamino(SolverBase, CouplingInterface):
         """
         if self.model.device.is_capturing:
             raise RuntimeError("check_contact_capacity() must run outside CUDA graph capture")
-        if self._contacts_kamino is None:
-            return
-        dropped = self._contacts_kamino.world_contacts_dropped.numpy()
+        dropped = self.contacts_dropped.numpy()
         worlds = np.flatnonzero(dropped)
         if worlds.size == 0:
             return
-        capacity = np.asarray(self._contacts_kamino.world_max_contacts_host)
+        capacity = np.asarray(self.world_contact_capacity)
         shown = ", ".join(f"world {w}: {dropped[w]} dropped, capacity {capacity[w]}" for w in worlds[:5])
         more = f", and {worlds.size - 5} more worlds" if worlds.size > 5 else ""
         raise RuntimeError(
@@ -1314,8 +1310,7 @@ class SolverKamino(SolverBase, CouplingInterface):
                 config=config,
                 success_mask=success_mask,
             )
-            if self._contacts_kamino is not None:
-                self._contacts_kamino.clear_contacts_dropped(local_world_mask)
+            self._contacts_converted.clear_contacts_dropped(local_world_mask)
         finally:
             self._kamino.convert_body_com_to_origin(
                 body_com=self._model_kamino.bodies.i_r_com_i,
@@ -1419,8 +1414,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         elif contacts is not None:
             if rigid_mode == SolverBase.CollisionFrequencyType.PRE_INIT:
                 self._run_rigid_collision(state_in, dt)
-            if self.model.body_count > 0 and self._contacts_kamino is not None:
-                self._convert_newton_contacts(state_in, contacts, self._contacts_kamino, dt)
+            if self.model.body_count > 0:
+                self._convert_newton_contacts(state_in, contacts, self._contacts_converted, dt)
         elif self._contacts_kamino is not None:
             # Clear the internal contacts container to avoid using stale contacts from previous steps.
             self._contacts_kamino.clear()
