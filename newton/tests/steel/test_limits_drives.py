@@ -1554,13 +1554,11 @@ def test_drive_force_is_clamped_to_the_effort_limit(test, device):
 
 
 def test_passive_joint_damping_is_applied(test, device):
-    """Apply Model.joint_damping as a passive joint force."""
-    np.testing.assert_allclose(
-        _solver_trajectory(_build_slider_augmented_drives(device, damping=3.0), 120),
-        _reference_trajectory(120, damping=3.0),
-        rtol=1.0e-4,
-        atol=1.0e-5,
-    )
+    """Apply Model.joint_damping as a passive joint force; an explicit ``drive_stiffness_theta=1`` is bit-identical."""
+    model = _build_slider_augmented_drives(device, damping=3.0)
+    default = _solver_trajectory(model, 120)
+    np.testing.assert_allclose(default, _reference_trajectory(120, damping=3.0), rtol=1.0e-4, atol=1.0e-5)
+    np.testing.assert_array_equal(default, _solver_trajectory(model, 120, drive_stiffness_theta=1.0))
 
 
 def test_drive_stiffness_theta_matches_theta_reference(test, device):
@@ -1584,7 +1582,7 @@ def test_undamped_drive_matches_closed_form_discrete_response(test, device):
     ``(x, v)`` by a matrix of determinant ``1 / c`` and trace ``(2 + (theta - 1) (w dt)^2) / c``, so
     ``x_n = r^n (x_0 cos(n phi) + b sin(n phi))`` with ``r = c^(-1/2)`` and ``cos(phi) = trace / (2 r)``:
     the amplitude decays by ``c^(-1/2)`` per step (backward Euler at ``theta = 1``) and stays constant
-    (symplectic Euler) at ``theta = 0``.
+    (symplectic Euler) at ``theta = 0``. The eigenvalues are complex here: ``w dt < 2 / (1 - theta)``.
     """
     steps = 360  # 3 s, 6.6 periods
     x0 = -TARGET_POS  # the slider starts at rest at q = 0
@@ -1602,14 +1600,6 @@ def test_undamped_drive_matches_closed_form_discrete_response(test, device):
             q = _solver_trajectory(model, steps, drive_stiffness_theta=theta)[:, 0]
             np.testing.assert_allclose(q, expected, rtol=0.0, atol=2.0e-5)
     test.assertLess((1.0 + w2dt2) ** (-steps / 2), 0.1, "backward Euler must visibly decay over the window")
-
-
-def test_default_drive_stiffness_theta_is_backward_euler(test, device):
-    """Keep backward Euler by default: the default and an explicit ``theta = 1`` step bit-identically."""
-    model = _build_slider_augmented_drives(device, damping=3.0)
-    default = _solver_trajectory(model, 120)
-    np.testing.assert_array_equal(default, _solver_trajectory(model, 120, drive_stiffness_theta=1.0))
-    np.testing.assert_allclose(default, _reference_trajectory(120, damping=3.0), rtol=1.0e-4, atol=1.0e-5)
 
 
 def test_passive_damping_with_changing_timestep(test, device, solve_mode="serial"):
@@ -1768,7 +1758,6 @@ for _name, _func in (
         "test_undamped_drive_matches_closed_form_discrete_response",
         test_undamped_drive_matches_closed_form_discrete_response,
     ),
-    ("test_default_drive_stiffness_theta_is_backward_euler", test_default_drive_stiffness_theta_is_backward_euler),
     ("test_near_singular_passive_damping", test_near_singular_passive_damping),
     ("test_passive_damping_with_changing_timestep", test_passive_damping_with_changing_timestep),
 ):

@@ -349,11 +349,12 @@ repository examples spend tuning effort, not a shared solver API.
        position actuators, which removes that numerical damping of the
        stiffness and can improve rebound. For an undamped, unsaturated drive
        mode of constant ``w = sqrt(ke / m_eff)`` at fixed ``dt``, ``0``
-       conserves a modified energy and needs ``w * dt < 2``; intermediate
-       values decay the mode's oscillation envelope by
-       ``1 / sqrt(1 + theta * (w * dt)^2)`` per step, are stable for any
-       ``dt`` at ``0.5`` or more, and need ``w * dt < 2 / sqrt(1 - 2 * theta)``
-       below ``0.5``. Damping, contacts and effort limits still change the
+       conserves a modified energy and needs ``w * dt < 2``. Intermediate
+       values are stable for any ``dt`` at ``0.5`` or more and need
+       ``w * dt < 2 / sqrt(1 - 2 * theta)`` below ``0.5``; while
+       ``w * dt < 2 / (1 - theta)`` they decay the mode's oscillation envelope
+       by ``1 / sqrt(1 + theta * (w * dt)^2)`` per step, and above that bound
+       the mode decays more slowly. Damping, contacts and effort limits still change the
        energy, and these bounds do not cover a whole constrained mechanism.
        ``drive_mode="rows"`` solves
        them as PGS rows together with contacts and limits instead, and each
