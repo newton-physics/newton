@@ -4101,7 +4101,34 @@ add_function_test(
     TestImplicitMPM, "test_flow_rule_empty_node_viscosity", test_flow_rule_empty_node_viscosity, devices=devices
 )
 
+
+def test_ellipsoid_collider_impulse(test, device):
+    """Support ``GeoType.ELLIPSOID`` colliders and accumulate finite contact impulses."""
+    builder = _make_mpm_particle_builder(gravity=(0.0, -9.81, 0.0), velocity=(0.0, -1.0, 0.0))
+    body = builder.add_body(xform=wp.transform((0.05, -0.12, 0.05), wp.quat_identity()), mass=1.0)
+    builder.add_shape_ellipsoid(body, rx=0.35, ry=0.12, rz=0.25)
+    model = builder.finalize(device=device)
+
+    config = _make_mpm_config(grid_type="sparse")
+    solver, state = _step_mpm(model, config, step_count=8, dt=0.01)
+
+    end_pos = state.particle_q.numpy()
+    test.assertTrue(np.isfinite(end_pos).all())
+    test.assertGreater(float(np.min(end_pos[:, 1])), -0.05)
+
+    impulses, _positions, collider_ids = solver.collect_collider_impulses(state)
+    impulses_np = impulses.numpy()
+    collider_ids_np = collider_ids.numpy()
+    active = np.flatnonzero(collider_ids_np == body)
+    test.assertGreater(active.size, 0)
+    test.assertTrue(np.isfinite(impulses_np[active]).all())
+    test.assertLess(float(np.sum(impulses_np[active, 1])), 0.0)
+
+
 add_function_test(TestImplicitMPM, "test_inactive_viscous_particles", test_inactive_viscous_particles, devices=devices)
+add_function_test(
+    TestImplicitMPM, "test_ellipsoid_collider_impulse", test_ellipsoid_collider_impulse, devices=basic_devices
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)
