@@ -475,11 +475,11 @@ acceleration ``qacc_smooth`` [m/s² or rad/s²]: the acceleration from all
 forces except constraints such as contacts, joint limits, and equalities. It is
 expressed as the time derivative of :attr:`~newton.State.joint_qd` and
 evaluated at the input state of the step. For hinge and slide DOFs this is
-MuJoCo's value in Newton DOF order; DOFs without a MuJoCo DOF, such as those of
-loop joints, report zero. Free and ball joints follow Newton's velocity
-convention rather than MuJoCo's: the linear acceleration is that of the child's
-center of mass, and angular accelerations are expressed in the joint's parent
-frame.
+MuJoCo's value in Newton DOF order. DOFs of loop joints, which have no MuJoCo
+DOF, and of kinematic bodies, whose motion the user prescribes, report zero.
+Free and ball joints follow Newton's velocity convention rather than MuJoCo's:
+the linear acceleration is that of the child's center of mass, and angular
+accelerations are expressed in the joint's parent frame.
 
 ``QACC_SMOOTH`` is supported only when the solver is constructed with
 ``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing

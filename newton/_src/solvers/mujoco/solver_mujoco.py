@@ -704,8 +704,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         synchronization on every step. MuJoCo Warp computes ``qacc_smooth`` only
         with ``run_qacc_smooth=True``, so the observable requires it. It is also
         unavailable with sleeping, which zeroes ``qacc_smooth`` of sleeping
-        trees. DOFs
-        without a MuJoCo DOF, such as those of loop joints, report zero.
+        trees. DOFs of loop joints and kinematic bodies report zero.
         """
 
         overflow: wp.array[wp.int32] | None = SolverBase.Observables.field(  # noqa: RUF009
@@ -7122,6 +7121,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     model.joint_X_p,
                     model.joint_X_c,
                     model.body_com,
+                    model.body_flags,
                     state_prev.joint_q,
                     state_prev.joint_qd,
                     self.mj_q_start,

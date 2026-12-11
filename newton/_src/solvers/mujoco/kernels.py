@@ -3769,6 +3769,7 @@ def convert_qacc_from_mj_kernel(
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
+    body_flags: wp.array[wp.int32],
     joint_q: wp.array[wp.float32],
     joint_qd: wp.array[wp.float32],
     mj_q_start: wp.array[wp.int32],
@@ -3781,14 +3782,15 @@ def convert_qacc_from_mj_kernel(
     FREE and BALL frames come from the Newton state ``joint_q``/``joint_qd`` at
     which MuJoCo evaluated the acceleration, since MuJoCo's ``qpos``/``qvel``
     have advanced by the time the step returns. Other joints are copied
-    directly, and loop joints, which have no MuJoCo DOFs, report zero.
+    directly. Loop joints, which have no MuJoCo DOFs, and kinematic bodies,
+    whose motion the user prescribes, report zero.
     """
     worldid, jntid = wp.tid()
     joint_id = joints_per_world * worldid + jntid
     wq_i = joint_q_start[joint_id]
     wqd_i = joint_qd_start[joint_id]
 
-    if mj_q_start[jntid] < 0:
+    if mj_q_start[jntid] < 0 or (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) != 0:
         for i in range(wqd_i, joint_qd_start[joint_id + 1]):
             qacc[i] = 0.0
         return

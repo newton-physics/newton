@@ -111,6 +111,17 @@ class TestMuJoCoQaccSmooth(unittest.TestCase):
             np.abs(qacc_smooth[np.concatenate(_dof_ranges(free_model, newton.JointType.BALL))]).max(), 1.0
         )
 
+        # Kinematic bodies report zero, although MuJoCo's free-joint qacc_smooth is free fall.
+        free_dofs = np.concatenate(_dof_ranges(free_model, newton.JointType.FREE))
+        flags = free_model.body_flags.numpy()
+        flags[free_model.joint_child.numpy()[free_model.joint_type.numpy() == newton.JointType.FREE]] |= int(
+            newton.BodyFlags.KINEMATIC
+        )
+        free_model.body_flags.assign(flags)
+        solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+        solver.step(free_model.state(), free_model.state(), free_model.control(), None, dt, observables=observables)
+        np.testing.assert_array_equal(observables.qacc_smooth.numpy()[free_dofs], 0.0)
+
         # In-place stepping reads the same input frames, and loop-joint DOFs report zero.
         loop_model = _build_model(loop=True)
         results = []
