@@ -21,12 +21,10 @@ kernel per matrix block. Other devices use a staged fallback with a fixed
 Layout assumptions
 ------------------
 
-- ``A_flat``: a flat ``wp.array`` containing all block matrices concatenated
-  in row-major order. Block ``b``'s matrix starts at offset ``mio[b]`` with
-  size ``dims[b] * dims[b]``.
+- ``A_flat``: one flattened matrix per row.
 - ``perm_flat``: flat wp.int32 permutation output. Block ``b``'s output starts
   at offset ``vio[b]`` with size ``dims[b]``.
-- ``dims``, ``mio``, ``vio``: ``wp.array[wp.int32]`` of length
+- ``dims``, ``vio``: ``wp.array[wp.int32]`` of length
   ``num_blocks``, precomputed on the device.
 
 API
@@ -42,7 +40,6 @@ API
         A_flat=A,
         perm_flat=P,
         dims=dims,
-        mio=mio,
         vio=vio,
         num_blocks=B,
         max_dim=max(dims_host),
@@ -129,18 +126,18 @@ def _make_rcm_batch_kernels(dtype):
         permutation_dim: wp.array[wp.int32],
         reorder_active: wp.array[wp.int32],
     ):
-        """Mark blocks whose permutation must be computed."""
+        """Mark the non-empty blocks whose permutation must be computed."""
         b = wp.tid()
         cached = permutation_valid[b] != int(0) and permutation_dim[b] == dims[b]
-        reorder_active[b] = wp.where(reuse_permutation and cached, int(0), int(1))
+        reorder_active[b] = wp.where(dims[b] > int(0) and not (reuse_permutation and cached), int(1), int(0))
 
     @wp.kernel(module=module)
     def init_and_degree_kernel(
         num_blocks: int,
         tol: dtype,  # type: ignore[valid-type]
-        A: wp.array[dtype],  # type: ignore[valid-type]
+        A: wp.array2d[dtype],  # type: ignore[valid-type]
         dims: wp.array[wp.int32],  # type: ignore[valid-type]
-        mio: wp.array[wp.int32],  # type: ignore[valid-type]
+        ld: wp.array[wp.int32],  # type: ignore[valid-type]
         vio: wp.array[wp.int32],  # type: ignore[valid-type]
         degree: wp.array[wp.int32],  # type: ignore[valid-type]
         level: wp.array[wp.int32],  # type: ignore[valid-type]
@@ -165,18 +162,18 @@ def _make_rcm_batch_kernels(dtype):
             return
 
         vb = vio[b]
-        mb = mio[b]
+        A_world = A[b]
 
         # Per-vertex init.
         level[vb + i] = int(-1)
 
         # Degree row scan.
         d = int(0)
-        base = mb + i * n_b
+        base = i * ld[b]
         for j in range(n_b):
             if j == i:
                 continue
-            av = wp.abs(A[base + j])
+            av = dtype(wp.abs(A_world[base + j]))
             if av > tol:
                 d += int(1)
         degree[vb + i] = d
@@ -224,9 +221,9 @@ def _make_rcm_batch_kernels(dtype):
     def bfs_step_kernel(
         num_blocks: int,
         tol: dtype,  # type: ignore[valid-type]
-        A: wp.array[dtype],  # type: ignore[valid-type]
+        A: wp.array2d[dtype],  # type: ignore[valid-type]
         dims: wp.array[wp.int32],  # type: ignore[valid-type]
-        mio: wp.array[wp.int32],  # type: ignore[valid-type]
+        ld: wp.array[wp.int32],  # type: ignore[valid-type]
         vio: wp.array[wp.int32],  # type: ignore[valid-type]
         level: wp.array[wp.int32],  # type: ignore[valid-type]
         order_buf: wp.array[wp.int32],  # type: ignore[valid-type]
@@ -250,18 +247,18 @@ def _make_rcm_batch_kernels(dtype):
             return
 
         vb = vio[b]
-        mb = mio[b]
+        A_world = A[b]
         cur = current_level[b]
 
         if level[vb + i] != cur:
             return
 
-        base = mb + i * n_b
+        base = i * ld[b]
         next_lvl = cur + int(1)
         for j in range(n_b):
             if j == i:
                 continue
-            av = wp.abs(A[base + j])
+            av = dtype(wp.abs(A_world[base + j]))
             if av > tol:
                 if level[vb + j] == int(-1):
                     old = wp.atomic_cas(level, vb + j, int(-1), next_lvl)
@@ -317,9 +314,9 @@ def _make_rcm_batch_kernels(dtype):
     def complete_cuda_kernel(
         num_blocks: int,
         tol: dtype,  # type: ignore[valid-type]
-        A: wp.array[dtype],  # type: ignore[valid-type]
+        A: wp.array2d[dtype],  # type: ignore[valid-type]
         dims: wp.array[wp.int32],
-        mio: wp.array[wp.int32],
+        ld: wp.array[wp.int32],  # type: ignore[valid-type]
         vio: wp.array[wp.int32],
         degree: wp.array[wp.int32],
         level: wp.array[wp.int32],
@@ -337,7 +334,7 @@ def _make_rcm_batch_kernels(dtype):
 
         n_b = dims[b]
         vb = vio[b]
-        mb = mio[b]
+        A_world = A[b]
 
         if lane == int(0):
             best_deg = int(2147483647)
@@ -360,10 +357,10 @@ def _make_rcm_batch_kernels(dtype):
             pos = frontier_begin
             while pos < frontier_end:
                 source = order_buf[vb + pos]
-                base = mb + source * n_b
+                base = source * ld[b]
                 j = lane
                 while j < n_b:
-                    if j != source and wp.abs(A[base + j]) > tol:
+                    if j != source and dtype(wp.abs(A_world[base + j])) > tol:
                         wp.atomic_cas(level, vb + j, int(-1), next_level)
                     j += block_dim
                 pos += int(1)
@@ -477,14 +474,14 @@ def _persistent_block_dim(max_dim: int) -> int:
 
 
 def create_rcm_batch_launch(
-    A_flat: wp.array[wp.float32],
+    A_flat: wp.array2d[wp.float32],
     perm_flat: wp.array[wp.int32],
     dims: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
     vio: wp.array[wp.int32],
     scratch: dict,
     num_blocks: int,
     max_dim: int,
+    ld: wp.array[wp.int32] | None = None,
     tol: float = 0.0,
     max_bfs_iters: int | None = None,
     use_cuda_graph: bool = True,
@@ -496,10 +493,14 @@ def create_rcm_batch_launch(
 
     Parameters
     ----------
-    A_flat, perm_flat:
-        Flat buffers for the concatenated block matrices and output permutations.
-    dims, mio, vio:
-        ``wp.int32`` arrays describing the per-block sizes and flat offsets.
+    A_flat:
+        Matrix blocks stored one per row.
+    perm_flat:
+        Flat buffer of concatenated output permutations.
+    dims, vio:
+        Per-block sizes and packed vector offsets.
+    ld:
+        Optional per-block matrix row strides; defaults to ``dims``.
     scratch:
         Caller-owned scratch buffers from :func:`allocate_rcm_batch_scratch`.
         The caller must keep this dict alive for the lifetime of the returned
@@ -526,6 +527,8 @@ def create_rcm_batch_launch(
         max_bfs_iters = min(max(0, max_bfs_iters), max_dim)
 
     K = _make_rcm_batch_kernels(dtype)
+    if ld is None:
+        ld = dims
 
     prepare_reorder_launch = wp.launch(
         K["prepare_reorder"],
@@ -549,7 +552,7 @@ def create_rcm_batch_launch(
             float(tol),
             A_flat,
             dims,
-            mio,
+            ld,
             vio,
             scratch["degree"],
             scratch["level"],
@@ -587,7 +590,7 @@ def create_rcm_batch_launch(
             float(tol),
             A_flat,
             dims,
-            mio,
+            ld,
             vio,
             scratch["level"],
             scratch["order_buf"],
@@ -630,7 +633,7 @@ def create_rcm_batch_launch(
                 float(tol),
                 A_flat,
                 dims,
-                mio,
+                ld,
                 vio,
                 scratch["degree"],
                 scratch["level"],
@@ -683,6 +686,10 @@ def create_rcm_batch_launch(
 
     def callback():
         prepare_reorder_launch.launch()
+
+        # Skip the staged traversal on CPU when all permutations are cached
+        if not device.is_cuda and not scratch["reorder_active"].numpy().any():
+            return
         init_and_degree_launch.launch()
         if complete_cuda_launch is not None:
             complete_cuda_launch.launch()

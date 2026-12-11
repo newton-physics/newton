@@ -6,8 +6,6 @@ Provides an implementation of a Semi-Implicit Moreau-Jean
 mid-point integration scheme for non-smooth dynamical systems.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 
 import warp as wp
@@ -15,13 +13,16 @@ import warp as wp
 from .....core.types import override
 from ..core.control import ControlKamino
 from ..core.data import DataKamino
-from ..core.math import compute_body_pose_update_with_logmap, compute_body_twist_update_with_eom
+from ..core.math import (
+    compute_body_pose_update_with_logmap,
+    compute_body_twist_update_with_eom,
+    has_singular_inertia,
+)
 from ..core.model import ModelKamino
 from ..core.state import StateKamino
 from ..geometry.contacts import ContactsKamino
-from ..geometry.detector import CollisionDetector
 from ..kinematics.limits import LimitsKamino
-from .integrator import IntegratorBase
+from .integrator import ContactDetector, IntegratorBase
 
 ###
 # Module interface
@@ -47,6 +48,7 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 @wp.func
 def moreau_jean_semi_implicit_with_logmap(
     alpha: wp.float32,
+    prescribed: bool,
     dt: wp.float32,
     g: wp.vec3f,
     inv_m_i: wp.float32,
@@ -56,19 +58,22 @@ def moreau_jean_semi_implicit_with_logmap(
     u_i: wp.spatial_vectorf,
     w_i: wp.spatial_vectorf,
 ) -> tuple[wp.transformf, wp.spatial_vectorf]:
-    # Integrate the body twist using the maximal coordinate forward dynamics equations
-    v_i_n, omega_i_n = compute_body_twist_update_with_eom(
-        dt=dt,
-        g=g,
-        inv_m_i=inv_m_i,
-        I_i=I_i,
-        inv_I_i=inv_I_i,
-        u_i=u_i,
-        w_i=w_i,
-    )
+    v_i_n = wp.spatial_top(u_i)
+    omega_i_n = wp.spatial_bottom(u_i)
+    if not prescribed:
+        # Integrate the body twist using the maximal coordinate forward dynamics equations
+        v_i_n, omega_i_n = compute_body_twist_update_with_eom(
+            dt=dt,
+            g=g,
+            inv_m_i=inv_m_i,
+            I_i=I_i,
+            inv_I_i=inv_I_i,
+            u_i=u_i,
+            w_i=w_i,
+        )
 
-    # Apply damping to angular velocity
-    omega_i_n *= 1.0 - alpha * dt
+        # Apply damping to angular velocity
+        omega_i_n *= 1.0 - alpha * dt
 
     # Integrate the body pose using the updated twist
     p_i_n = compute_body_pose_update_with_logmap(
@@ -90,6 +95,7 @@ def moreau_jean_semi_implicit_with_logmap(
 @wp.kernel
 def _integrate_moreau_jean_first_inplace(
     # Inputs:
+    integrate_singular_bodies: bool,
     model_dt: wp.array[wp.float32],
     model_bodies_wid: wp.array[wp.int32],
     model_bodies_inv_m: wp.array[wp.float32],
@@ -100,7 +106,7 @@ def _integrate_moreau_jean_first_inplace(
     # Retrieve the thread index
     tid = wp.tid()
 
-    if model_bodies_inv_m[tid] <= 0.0:
+    if model_bodies_inv_m[tid] <= 0.0 and not integrate_singular_bodies:
         return
 
     # Retrieve the world index
@@ -129,11 +135,13 @@ def _integrate_moreau_jean_first_inplace(
 def _integrate_moreau_jean_second_inplace(
     # Inputs:
     alpha: float,
+    integrate_singular_bodies: bool,
     model_dt: wp.array[wp.float32],
     model_gravity: wp.array[wp.vec3f],
     model_bodies_wid: wp.array[wp.int32],
     model_bodies_inv_m: wp.array[wp.float32],
     model_bodies_I: wp.array[wp.mat33f],
+    model_bodies_inv_i_I: wp.array[wp.mat33f],
     model_bodies_inv_I: wp.array[wp.mat33f],
     state_bodies_w: wp.array[wp.spatial_vectorf],
     # Outputs:
@@ -153,10 +161,13 @@ def _integrate_moreau_jean_second_inplace(
 
     # Retrieve the model data
     inv_m_i = model_bodies_inv_m[tid]
-    if inv_m_i <= 0.0:
+    if inv_m_i <= 0.0 and not integrate_singular_bodies:
         return
     I_i = model_bodies_I[tid]
     inv_I_i = model_bodies_inv_I[tid]
+    prescribed = False
+    if integrate_singular_bodies:
+        prescribed = has_singular_inertia(inv_m_i, model_bodies_inv_i_I[tid])
 
     # Retrieve the current state of the body
     q_i_m = state_bodies_q[tid]
@@ -166,6 +177,7 @@ def _integrate_moreau_jean_second_inplace(
     # Compute the next pose and twist
     q_i_n, u_i_n = moreau_jean_semi_implicit_with_logmap(
         alpha,
+        prescribed,
         dt,
         g,
         inv_m_i,
@@ -226,13 +238,20 @@ class IntegratorMoreauJean(IntegratorBase):
     at the mid-point from the forward dynamics sub-problem.
     """
 
-    def __init__(self, model: ModelKamino, alpha: float | None = None):
+    def __init__(
+        self,
+        model: ModelKamino,
+        alpha: float | None = None,
+        *,
+        integrate_singular_bodies: bool = False,
+    ):
         """
         Initializes the semi-implicit Moreau-Jean integrator with the given :class:`ModelKamino` instance.
 
         Args:
             model: The model container holding the time-invariant parameters of the system being simulated.
             alpha: The angular damping coefficient. Defaults to 0.0 if `None` is provided.
+            integrate_singular_bodies: Whether singular bodies carry a velocity supplied by the dynamics solver.
         """
         super().__init__(model)
 
@@ -241,6 +260,7 @@ class IntegratorMoreauJean(IntegratorBase):
         Damping coefficient for angular velocity used to improve numerical stability of the integrator.
         Defaults to `0.0`, corresponding to no damping being applied.
         """
+        self._integrate_singular_bodies = integrate_singular_bodies
 
     ###
     # Operations
@@ -257,7 +277,7 @@ class IntegratorMoreauJean(IntegratorBase):
         control: ControlKamino,
         limits: LimitsKamino | None = None,
         contacts: ContactsKamino | None = None,
-        detector: CollisionDetector | None = None,
+        detector: ContactDetector | None = None,
     ):
         """
         Solves the time integration sub-problem using a semi-implicit Moreau-Jean
@@ -274,7 +294,7 @@ class IntegratorMoreauJean(IntegratorBase):
                 If `None`, no joint limits are considered for the current time-step.
             contacts: The set of active contacts of the system at the current time-step.
                 If `None`, no contacts are considered for the current time-step.
-            detector: The collision detector to use for generating the set of active contacts at the current time-step.
+            detector: The contact detector to use for generating the set of active contacts at the current time-step.
                 If `None`, no collision detection is performed for the current time-step,
                 and active contacts must be provided via the `contacts` argument.
         """
@@ -320,6 +340,7 @@ class IntegratorMoreauJean(IntegratorBase):
             dim=model.size.sum_of_num_bodies,
             inputs=[
                 # Inputs:
+                self._integrate_singular_bodies,
                 model.time.dt,
                 model.bodies.wid,
                 model.bodies.inv_m_i,
@@ -347,11 +368,13 @@ class IntegratorMoreauJean(IntegratorBase):
             inputs=[
                 # Inputs:
                 self._alpha,
+                self._integrate_singular_bodies,
                 model.time.dt,
-                model.gravity.vector,
+                model.gravity,
                 model.bodies.wid,
                 model.bodies.inv_m_i,
                 data.bodies.I_i,
+                model.bodies.inv_i_I_i,
                 data.bodies.inv_I_i,
                 data.bodies.w_i,
                 # Outputs:

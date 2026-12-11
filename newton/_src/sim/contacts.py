@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import warnings
 from typing import Literal
 
 import warp as wp
@@ -13,38 +12,6 @@ from ..geometry.tri_mesh_collision import TriMeshCollisionInfo, build_tri_mesh_c
 
 GENERATION_SENTINEL = -1
 """Value reserved as an impossible generation; the increment kernel skips it."""
-
-_RIGID_CONTACT_DIFF_REPLACEMENTS = {
-    "rigid_contact_diff_distance": (
-        "allocate an output array and pass it as out_distance to newton.eval_rigid_contact_kinematics()"
-    ),
-    "rigid_contact_diff_normal": "use Contacts.rigid_contact_normal",
-    "rigid_contact_diff_point0_world": (
-        "allocate an output array and pass it as out_point0_world to newton.eval_rigid_contact_kinematics()"
-    ),
-    "rigid_contact_diff_point1_world": (
-        "allocate an output array and pass it as out_point1_world to newton.eval_rigid_contact_kinematics()"
-    ),
-}
-
-
-def _warn_rigid_contact_diff_deprecated(name: str) -> None:
-    replacement = _RIGID_CONTACT_DIFF_REPLACEMENTS[name]
-    warnings.warn(
-        f"Contacts.{name} is deprecated in Newton 1.6 and will be removed in a future release; {replacement}.",
-        DeprecationWarning,
-        stacklevel=3,
-    )
-
-
-@wp.kernel(enable_backward=False)
-def _increment_contact_generation(generation: wp.array[wp.int32]):
-    g = generation[0]
-    if g == 2147483647:
-        g = 0
-    else:
-        g = g + 1
-    generation[0] = g
 
 
 @wp.kernel(enable_backward=False)
@@ -129,39 +96,6 @@ class Contacts:
         prior notice.
     """
 
-    EXTENDED_ATTRIBUTES: frozenset[str] = frozenset(("force",))
-    """
-    Names of optional extended contact attributes that are not allocated by default.
-
-    These can be requested via :meth:`newton.ModelBuilder.request_contact_attributes` or
-    :meth:`newton.Model.request_contact_attributes` before calling
-    :meth:`newton.CollisionPipeline.contacts`. When constructing :class:`newton.Contacts` directly,
-    pass the names via ``requested_attributes``.
-
-    See :ref:`extended_contact_attributes` for details and usage.
-    """
-
-    @classmethod
-    def validate_extended_attributes(cls, attributes: tuple[str, ...]) -> None:
-        """Validate names passed to request_contact_attributes().
-
-        Only extended contact attributes listed in :attr:`EXTENDED_ATTRIBUTES` are accepted.
-
-        Args:
-            attributes: Tuple of attribute names to validate.
-
-        Raises:
-            ValueError: If any attribute name is not in :attr:`EXTENDED_ATTRIBUTES`.
-        """
-        if not attributes:
-            return
-
-        invalid = sorted(set(attributes).difference(cls.EXTENDED_ATTRIBUTES))
-        if invalid:
-            allowed = ", ".join(sorted(cls.EXTENDED_ATTRIBUTES))
-            bad = ", ".join(invalid)
-            raise ValueError(f"Unknown extended contact attribute(s): {bad}. Allowed: {allowed}.")
-
     def __init__(
         self,
         rigid_contact_max: int,
@@ -172,7 +106,6 @@ class Contacts:
         device: Devicelike = None,
         per_contact_shape_properties: bool = False,
         clear_buffers: bool = False,
-        requested_attributes: set[str] | None = None,
         contact_matching: bool = False,
         contact_report: bool = False,
         rigid_contact_surface_velocity: bool = False,
@@ -198,18 +131,14 @@ class Contacts:
             requires_grad: Whether contact arrays require gradients for differentiable
                 simulation. When ``True``, soft contact arrays (body_pos, body_vel, normal)
                 are allocated with gradients so that gradient-based optimization can flow
-                through particle-shape contacts. For compatibility, the deprecated
-                rigid-contact distance and point outputs are also allocated; new code
-                should provide selected outputs to
-                :func:`newton.eval_rigid_contact_kinematics`.
+                through particle-shape contacts. Rigid-contact gradients come from
+                :func:`newton.eval_rigid_contact_kinematics` and do not depend on this flag.
             device: Device to allocate buffers on
             per_contact_shape_properties: Enable per-contact stiffness/damping/friction arrays
             clear_buffers: If True, clear() will zero all contact buffers (slower but conservative).
                 If False (default), clear() only resets counts in a single fused kernel launch,
                 relying on collision detection to overwrite active contacts. This is much faster
                 than the conservative path and safe since solvers only read up to contact_count.
-            requested_attributes: Set of extended contact attribute names to allocate.
-                See :attr:`EXTENDED_ATTRIBUTES` for available options.
             contact_matching: Allocate a per-contact match index array
                 (:attr:`rigid_contact_match_index`) that stores frame-to-frame
                 contact correspondences filled by the collision pipeline.
@@ -246,16 +175,27 @@ class Contacts:
         self.per_contact_shape_properties = per_contact_shape_properties
         self.clear_buffers = clear_buffers
         self._contact_matching_mode: Literal["disabled", "latest", "sticky"] = "disabled"
+        self._mesh_recovery_contacts = None
         with wp.ScopedDevice(device):
-            # One int32[2] array holding two independent contact counts: [0] rigid, [1] soft.
+            # Two contact counts, [0] rigid and [1] soft, plus flags: overflow in [2] global
+            # contact reduction and [3] a coupled source's soft-contact buffer, and
+            # [4] a body-pair reduction pass that skipped reduction.
             # rigid_contact_count (the [0:1] view) and soft_contact_count (the [1:2] view) index
             # into this same array, so each remains a separate count; they share one array only so
-            # a single kernel can reset both to zero in one launch instead of two. The reset
+            # a single kernel can reset all slots to zero in one launch. The reset
             # happens at the start of every collision pass -- folded into the first kernel that
             # runs, compute_shape_aabbs -- and clear() resets them as well.
-            self.contact_counters = wp.zeros(2, dtype=wp.int32)
+            self.contact_counters = wp.zeros(5, dtype=wp.int32)
             # Sliced view for the rigid counter (no additional allocation)
             self.rigid_contact_count = self.contact_counters[0:1]
+            # Nonzero when the collision pass that filled this buffer dropped contact candidates
+            # inside global contact reduction (reducer buffer or hashtable full). Owned by this
+            # contact stream rather than aliased to a pipeline's reusable reducer counters.
+            self._reduction_overflow = self.contact_counters[2:3]
+            # Coupling packs stored rows and loses the source count's overflow sentinel.
+            # Preserve that loss so force consumers keep the source's overflow policy.
+            self._soft_contact_source_overflow = self.contact_counters[3:4]
+            self._body_pair_reduction_fallback = self.contact_counters[4:5]
 
             self.contact_generation = wp.zeros(1, dtype=wp.int32)
             """Device-side generation counter, incremented each time :meth:`clear` is called.
@@ -302,25 +242,6 @@ class Contacts:
             self.rigid_contact_force = wp.zeros(rigid_contact_max, dtype=wp.vec3)
             """Contact force [N], shape (rigid_contact_max,), dtype :class:`vec3`."""
 
-            # Deprecated compatibility outputs, retained for one deprecation cycle.
-            if requires_grad:
-                self._rigid_contact_diff_distance = wp.zeros(rigid_contact_max, dtype=wp.float32, requires_grad=True)
-                """Differentiable signed distance [m], shape (rigid_contact_max,), dtype float."""
-                self._rigid_contact_diff_point0_world = wp.zeros(rigid_contact_max, dtype=wp.vec3, requires_grad=True)
-                """World-space contact point on shape 0 [m], shape (rigid_contact_max,), dtype :class:`vec3`."""
-                self._rigid_contact_diff_point1_world = wp.zeros(rigid_contact_max, dtype=wp.vec3, requires_grad=True)
-                """World-space contact point on shape 1 [m], shape (rigid_contact_max,), dtype :class:`vec3`."""
-            else:
-                self._rigid_contact_diff_distance = None
-                """Differentiable signed distance [m], shape (rigid_contact_max,), dtype float."""
-                self._rigid_contact_diff_point0_world = None
-                """World-space contact point on shape 0 [m], shape (rigid_contact_max,), dtype :class:`vec3`."""
-                self._rigid_contact_diff_point1_world = None
-                """World-space contact point on shape 1 [m], shape (rigid_contact_max,), dtype :class:`vec3`."""
-            # The deprecated normal output aliases rigid_contact_normal by
-            # default; retain a separate array only if a caller assigns one.
-            self._rigid_contact_diff_normal_override = None
-
             # contact stiffness/damping/friction (only allocated if per_contact_shape_properties is enabled)
             if self.per_contact_shape_properties:
                 self.rigid_contact_stiffness = wp.zeros(rigid_contact_max, dtype=wp.float32)
@@ -348,8 +269,18 @@ class Contacts:
                 Non-negative elements index matching contacts in the previous sorted contact buffer.
                 Negative elements indicate new or broken contacts.
                 Shape (rigid_contact_max,), dtype int32."""
+                self.rigid_contact_match_generation = wp.full(1, GENERATION_SENTINEL, dtype=wp.int32)
+                """:attr:`contact_generation` of this buffer's contact set that
+                :attr:`rigid_contact_match_index` refers to.
+
+                ``-1`` when the indices refer to no earlier contact set of this buffer:
+                the pipeline's previous collision pass wrote another buffer, or wrote none,
+                or the buffer was written without matching. Consumers that carry
+                per-contact state across frames can compare it with the generation they
+                saved. Shape (1,), dtype int32."""
             else:
                 self.rigid_contact_match_index = None
+                self.rigid_contact_match_generation = None
 
             if contact_report:
                 self.rigid_contact_new_indices = wp.zeros(rigid_contact_max, dtype=wp.int32)
@@ -393,6 +324,31 @@ class Contacts:
             Particle contact ``(p, -1, -1)``, edge contact ``(v0, v1, -1)``, face contact
             ``(v0, v1, v2)``. Pair with :attr:`soft_contact_barycentric` to recover the contact
             point over the non-negative slots."""
+            self.soft_contact_rigid_indices = wp.full(soft_contact_max, wp.vec3i(-1, -1, -1), dtype=wp.vec3i)
+            """Rigid mesh primitive corners per contact [dimensionless], shape (soft_contact_max,), dtype :class:`vec3i`.
+
+            Entries are offsets into the rigid mesh's triangle index buffer, as
+            accepted by ``warp.mesh_get_point``, for the shape identified by
+            :attr:`soft_contact_shape`. ``(i0, i1, i2)`` identifies a triangle,
+            ``(i0, i1, -1)`` an edge, and ``(i0, -1, -1)`` a vertex. These describe
+            the complete primitive, including corners with zero contact weight.
+            Analytic, particle-only, and penetration-recovery point records use
+            ``(-1, -1, -1)``. Preserve this geometry when copying contact records,
+            independently of contact force eligibility.
+
+            .. experimental::
+
+                Full-surface mesh primitive metadata may change without prior notice.
+            """
+            # Detected mesh feature IDs are discrete and unchanged through backward replay.
+            # Records use the final contact slots, never an intermediate candidate pool. The
+            # parameter holds a detection-time soft-edge parameter for penetration recovery.
+            # Detection reports every feature pair. Force evaluation uses these
+            # records and the topology reference to test the current configuration.
+            self._soft_contact_mesh_features = None
+            self._soft_contact_mesh_params = None
+            self._soft_contact_mesh_state = None
+            self._soft_contact_mesh_data = None
             # Particle-only view kept for solvers that consume particle contacts exclusively (XPBD,
             # semi-implicit, Style3D). Holds the particle id for particle contacts; -1 for edge/face.
             self.soft_contact_particle = wp.full(soft_contact_max, -1, dtype=int)
@@ -425,19 +381,6 @@ class Contacts:
             # silently misreading edge/face records -- the pipeline is solver-agnostic, so the check
             # lives at the consuming solver. Kept private to avoid a public API/deprecation surface.
             self._enable_rigid_soft_full_surface_contact = False
-
-            # Extended contact attributes (optional, allocated on demand)
-            self.force: wp.array | None = None
-            """Contact forces (spatial) [N, N·m], shape (rigid_contact_max + soft_contact_max,), dtype :class:`spatial_vector`.
-            Force and torque exerted on body0 by body1, referenced to the center of mass (COM) of body0, and in world frame, where body0 and body1 are the bodies of shape0 and shape1.
-            First three entries: linear force [N]; last three entries: torque (moment) [N·m].
-            When both rigid and soft contacts are present, soft contact forces follow rigid contact forces.
-
-            This is an extended contact attribute; see :ref:`extended_contact_attributes` for more information.
-            """
-            if requested_attributes and "force" in requested_attributes:
-                total_contacts = rigid_contact_max + soft_contact_max
-                self.force = wp.zeros(total_contacts, dtype=wp.spatial_vector, requires_grad=requires_grad)
 
         self.soft_self_contact_data: TriMeshCollisionInfo | None = None
         """Tri-mesh self-contact results owned by this container, written by the
@@ -473,6 +416,7 @@ class Contacts:
 
         self.rigid_contact_max = rigid_contact_max
         self.soft_contact_max = soft_contact_max
+        self._rigid_contact_body_pair_reduced = False
 
     def clear(self, bump_generation: bool = True):
         """
@@ -510,16 +454,6 @@ class Contacts:
             self.rigid_contact_tids.fill_(-1)
             self.rigid_contact_force.zero_()
 
-            if self.force is not None:
-                self.force.zero_()
-
-            if self._rigid_contact_diff_distance is not None:
-                self._rigid_contact_diff_distance.zero_()
-                self._rigid_contact_diff_point0_world.zero_()
-                self._rigid_contact_diff_point1_world.zero_()
-            if self._rigid_contact_diff_normal_override is not None:
-                self._rigid_contact_diff_normal_override.zero_()
-
             if self.per_contact_shape_properties:
                 self.rigid_contact_stiffness.zero_()
                 self.rigid_contact_damping.zero_()
@@ -527,14 +461,46 @@ class Contacts:
 
             if self.rigid_contact_match_index is not None:
                 self.rigid_contact_match_index.fill_(-1)
+                self.rigid_contact_match_generation.fill_(GENERATION_SENTINEL)
 
-            self.soft_contact_indices.fill_(wp.vec3i(-1, -1, -1))
+            self.soft_contact_indices.view(wp.int32).fill_(-1)
+            self.soft_contact_rigid_indices.view(wp.int32).fill_(-1)
             self.soft_contact_particle.fill_(-1)
             self.soft_contact_shape.fill_(-1)
             self.soft_contact_tids.fill_(-1)
+            if self._soft_contact_mesh_features is not None:
+                self._soft_contact_mesh_features.view(wp.int32).fill_(-1)
         # else: Optimized path (default) - only counter clear needed
         #   Collision detection overwrites all active contacts [0, contact_count)
         #   Solvers only read [0, contact_count), so stale data is never accessed
+
+    @property
+    def rigid_contact_body_pair_reduced(self) -> bool:
+        """Whether this buffer holds body-pair-reduced rigid contacts.
+
+        Fixed when :meth:`newton.CollisionPipeline.contacts` allocates the buffer
+        from a pipeline with body-pair reduction whose scene has primitive or
+        convex contact pairs. The stamp records pipeline ownership and selection;
+        the kept rows use the ordinary contact layout accepted by built-in
+        Newton-contact consumers, eagerly and under CUDA graph capture alike.
+
+        .. experimental::
+        """
+        return self._rigid_contact_body_pair_reduced
+
+    @property
+    def body_pair_reduction_fallback(self) -> wp.array:
+        """Device flag, nonzero when the pass that filled this buffer skipped body-pair reduction.
+
+        A pass falls back when the body-pair group table saturates: it then writes the
+        primitive and convex contacts it staged within the contact gap, unreduced, so the
+        staging and ``rigid_contact_max`` capacities still bound what it keeps. Raise
+        :attr:`newton.CollisionPipeline.BodyPairReductionConfig.hashtable_size_factor`
+        when it is set. Reset at the start of every collision pass.
+
+        .. experimental::
+        """
+        return self._body_pair_reduction_fallback
 
     @property
     def device(self):
@@ -542,73 +508,6 @@ class Contacts:
         Returns the device on which the contact buffers are allocated.
         """
         return self.rigid_contact_count.device
-
-    @property
-    def rigid_contact_diff_distance(self) -> wp.array[float] | None:
-        """Differentiable signed distance [m].
-
-        .. deprecated:: 1.6
-            Allocate an output array and pass it as ``out_distance`` to
-            :func:`newton.eval_rigid_contact_kinematics`.
-        """
-        _warn_rigid_contact_diff_deprecated("rigid_contact_diff_distance")
-        return self._rigid_contact_diff_distance
-
-    @rigid_contact_diff_distance.setter
-    def rigid_contact_diff_distance(self, value: wp.array[float] | None) -> None:
-        _warn_rigid_contact_diff_deprecated("rigid_contact_diff_distance")
-        self._rigid_contact_diff_distance = value
-
-    @property
-    def rigid_contact_diff_normal(self) -> wp.array[wp.vec3] | None:
-        """Frozen world-space contact normal.
-
-        .. deprecated:: 1.6
-            Use :attr:`rigid_contact_normal`, which contains the same values.
-        """
-        _warn_rigid_contact_diff_deprecated("rigid_contact_diff_normal")
-        if self._rigid_contact_diff_normal_override is not None:
-            return self._rigid_contact_diff_normal_override
-        if self.requires_grad:
-            return self.rigid_contact_normal
-        return None
-
-    @rigid_contact_diff_normal.setter
-    def rigid_contact_diff_normal(self, value: wp.array[wp.vec3] | None) -> None:
-        _warn_rigid_contact_diff_deprecated("rigid_contact_diff_normal")
-        self._rigid_contact_diff_normal_override = value
-
-    @property
-    def rigid_contact_diff_point0_world(self) -> wp.array[wp.vec3] | None:
-        """Differentiable world-space contact point on shape 0 [m].
-
-        .. deprecated:: 1.6
-            Allocate an output array and pass it as ``out_point0_world`` to
-            :func:`newton.eval_rigid_contact_kinematics`.
-        """
-        _warn_rigid_contact_diff_deprecated("rigid_contact_diff_point0_world")
-        return self._rigid_contact_diff_point0_world
-
-    @rigid_contact_diff_point0_world.setter
-    def rigid_contact_diff_point0_world(self, value: wp.array[wp.vec3] | None) -> None:
-        _warn_rigid_contact_diff_deprecated("rigid_contact_diff_point0_world")
-        self._rigid_contact_diff_point0_world = value
-
-    @property
-    def rigid_contact_diff_point1_world(self) -> wp.array[wp.vec3] | None:
-        """Differentiable world-space contact point on shape 1 [m].
-
-        .. deprecated:: 1.6
-            Allocate an output array and pass it as ``out_point1_world`` to
-            :func:`newton.eval_rigid_contact_kinematics`.
-        """
-        _warn_rigid_contact_diff_deprecated("rigid_contact_diff_point1_world")
-        return self._rigid_contact_diff_point1_world
-
-    @rigid_contact_diff_point1_world.setter
-    def rigid_contact_diff_point1_world(self, value: wp.array[wp.vec3] | None) -> None:
-        _warn_rigid_contact_diff_deprecated("rigid_contact_diff_point1_world")
-        self._rigid_contact_diff_point1_world = value
 
     @property
     def contact_matching_mode(self) -> Literal["disabled", "latest", "sticky"]:

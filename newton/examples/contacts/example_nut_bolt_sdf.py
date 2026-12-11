@@ -1,15 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example SDF Mesh Collision
-#
-# Demonstrates nut/bolt mesh collision using SDF (Signed Distance Field).
-#
-# Command: python -m newton.examples nut_bolt_sdf
-#
-###########################################################################
+"""Example SDF Mesh Collision
 
+Demonstrates nut/bolt mesh collision using SDF (Signed Distance Field).
+
+Success criteria:
+- Nut-and-bolt assemblies appear, with the count matching the selected world count.
+- The nuts rotate and descend along the threads toward the ends of the bolts.
+- All documented solver variants show the same qualitative thread-engagement outcome; exact
+  trajectories need not match.
+
+Runs:
+- `python -m newton.examples nut_bolt_sdf --world-count 4 --solver xpbd`
+  - Four nut-and-bolt assemblies appear.
+- `python -m newton.examples nut_bolt_sdf --world-count 4 --solver mujoco`
+  - Four nut-and-bolt assemblies appear.
+- `python -m newton.examples nut_bolt_sdf`
+- `python -m newton.examples nut_bolt_sdf --solver kamino`
+"""
+
+import logging
 import tempfile
 from pathlib import Path
 
@@ -19,6 +30,8 @@ import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 # Assembly type for the nut and bolt
 ASSEMBLY_STR = "m20_loose"
@@ -94,10 +107,12 @@ class Example:
         self.fps = 120
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
-        self.sim_substeps = 5
+        self.sim_substeps = 3 if args.solver == "kamino" else 5
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         self.world_count = args.world_count
+        if self.world_count is None:
+            self.world_count = 16 if args.solver == "kamino" else 100
         self.viewer = viewer
         self.solver_type = args.solver
         self.test_mode = args.test
@@ -117,7 +132,7 @@ class Example:
         self.grid_y = int(np.ceil(self.num_per_world / self.grid_x))
 
         # Maximum number of rigid contacts to allocate (limits memory usage).
-        # Use a per-world budget so default world_count=100 scales appropriately.
+        # Use a per-world budget so the batched defaults scale appropriately.
         self.rigid_contact_max = 500 * self.world_count
 
         # Broad phase mode: NXN (O(N²)), SAP (O(N log N)), EXPLICIT (precomputed pairs)
@@ -126,6 +141,8 @@ class Example:
         world_builder = self._build_nut_bolt_scene()
 
         main_scene = newton.ModelBuilder()
+        if self.solver_type == "kamino":
+            newton.solvers.SolverKamino.register_custom_attributes(main_scene)
         main_scene.default_shape_cfg.gap = 0.001 * self.scene_scale
         # Add ground plane at z = ground_plane_offset.
         # For plane equation n·x + d = 0, with n=(0,0,1): z + d = 0, so z = -d.
@@ -136,7 +153,7 @@ class Example:
             length=0.0,
             label="ground_plane",
         )
-        main_scene.replicate(world_builder, world_count=self.world_count)
+        main_scene.replicate(world_builder, copy_count=self.world_count)
 
         self.model = main_scene.finalize()
 
@@ -171,8 +188,14 @@ class Example:
                 ls_iterations=100,
                 impratio=1.0,
             )
+        elif self.solver_type == "kamino":
+            solver_config = newton.solvers.SolverKamino.Config.from_model(
+                self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
+            )
+            solver_config.scc.max_alternating_iterations = 4
+            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
         else:
-            raise ValueError(f"Unknown solver type: {self.solver_type}. Choose from 'xpbd' or 'mujoco'.")
+            raise ValueError(f"Unknown solver type: {self.solver_type}. Choose from 'xpbd', 'mujoco', or 'kamino'.")
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -195,9 +218,9 @@ class Example:
         self.capture()
 
     def _build_nut_bolt_scene(self) -> newton.ModelBuilder:
-        print("Downloading nut/bolt assets...")
+        logger.info("Downloading nut/bolt assets...")
         asset_path = newton.examples.download_external_git_folder(ISAACGYM_ENVS_REPO_URL, ISAACGYM_NUT_BOLT_FOLDER)
-        print(f"Assets downloaded to: {asset_path}")
+        logger.info("Assets downloaded to: %s", asset_path)
 
         world_builder = newton.ModelBuilder()
         world_builder.default_shape_cfg.gap = 0.001 * self.scene_scale
@@ -299,19 +322,10 @@ class Example:
             self.nut_body_indices = None
             return
 
-        # Find bolt and nut body indices by key
-        self.bolt_body_indices = []
-        self.nut_body_indices = []
-
-        for i in range(self.grid_x):
-            for j in range(self.grid_y):
-                bolt_key = f"bolt_{i}_{j}"
-                nut_key = f"nut_{i}_{j}"
-
-                if bolt_key in self.model.body_label:
-                    self.bolt_body_indices.append(self.model.body_label.index(bolt_key))
-                if nut_key in self.model.body_label:
-                    self.nut_body_indices.append(self.model.body_label.index(nut_key))
+        # Replication preserves assembly order, so the lists stay paired across worlds.
+        self.bolt_body_indices = [i for i, label in enumerate(self.model.body_label) if label.startswith("bolt_")]
+        self.nut_body_indices = [i for i, label in enumerate(self.model.body_label) if label.startswith("nut_")]
+        assert len(self.bolt_body_indices) == len(self.nut_body_indices) == self.world_count * self.num_per_world
 
         # Store initial transforms
         body_q = self.state_0.body_q.numpy()
@@ -387,13 +401,13 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
-        parser.set_defaults(world_count=100)
+        parser.set_defaults(world_count=None)
         parser.add_argument(
             "--solver",
             type=str,
-            choices=["xpbd", "mujoco"],
+            choices=["xpbd", "mujoco", "kamino"],
             default="mujoco",
-            help="Solver to use: 'xpbd' (Extended Position-Based Dynamics) or 'mujoco' (MuJoCo constraint solver).",
+            help="Solver to use: 'xpbd', 'mujoco', or 'kamino'.",
         )
         parser.add_argument("--num-per-world", type=int, default=1, help="Number of assemblies per world.")
         return parser

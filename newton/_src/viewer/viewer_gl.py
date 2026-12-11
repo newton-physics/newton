@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import ctypes
 import enum
-import re
+import functools
+import inspect
 import time
-from collections.abc import Callable, Sequence
-from importlib import metadata
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Any, Literal
 
 import numpy as np
@@ -19,58 +20,26 @@ import newton as nt
 from ..core.types import Axis, override
 from ..utils.render import copy_rgb_frame_uint8
 from .camera import Camera
-from .gl.image_logger import ImageLogger
+from .gl.frame_cache import FrameCache
 from .gl.opengl import LinesGL, MeshGL, MeshInstancerGL, RendererGL
+from .gui.viewer_gui import ViewerGui
+from .image_logger import ImageLogger
 from .picking import Picking
 from .plot_logger import PlotLogger
-from .utils import OPAQUE_OPACITY_THRESHOLD
-from .viewer import _DEFAULT_LAYER_ID, ViewerBase
-from .viewer_gui import ViewerGui
+from .utils import OPAQUE_OPACITY_THRESHOLD, gaussian_display_colors
+from .viewer import _DEFAULT_LAYER_ID, Layer, ViewerBase
+from .viewer_history import FrameHistory
 from .wind import Wind
 
-
-def _parse_version_tuple(version: str) -> tuple[int, ...]:
-    parts = re.findall(r"\d+", version)
-    return tuple(int(part) for part in parts[:3])
-
-
-def _imgui_uses_imvec4_color_edit3() -> bool:
-    """Return True when installed imgui_bundle expects ImVec4 in color_edit3."""
-    try:
-        version = metadata.version("imgui_bundle")
-    except metadata.PackageNotFoundError:
-        return False
-    return _parse_version_tuple(version) >= (1, 92, 6)
-
-
-_IMGUI_BUNDLE_IMVEC4_COLOR_EDIT3 = _imgui_uses_imvec4_color_edit3()
-# Width of the main Newton Viewer sidebar in logical (96-DPI) pixels. The
-# actual framebuffer width used at render time is ``_SIDEBAR_WIDTH_PX *
-# ui.dpi_scale`` so the sidebar keeps a constant visual size on HiDPI
-# displays — see :meth:`ViewerGL._dpi_scale`.
-_SIDEBAR_WIDTH_PX: float = 300.0
 _TRANSPARENT_INSTANCER_SUFFIX = "/__transparent__"
 
 
 @wp.kernel
-def _capsule_duplicate_vec3(in_values: wp.array[wp.vec3], out_values: wp.array[wp.vec3]):
-    # Duplicate N values into 2N values (two caps per capsule).
+def _capsule_render_scales(scales: wp.array[wp.vec3], out_scales: wp.array[wp.vec3]) -> None:
     tid = wp.tid()
-    out_values[tid] = in_values[tid // 2]
-
-
-@wp.kernel
-def _capsule_duplicate_vec4(in_values: wp.array[wp.vec4], out_values: wp.array[wp.vec4]):
-    # Duplicate N values into 2N values (two caps per capsule).
-    tid = wp.tid()
-    out_values[tid] = in_values[tid // 2]
-
-
-@wp.kernel
-def _capsule_duplicate_float(in_values: wp.array[wp.float32], out_values: wp.array[wp.float32]):
-    # Duplicate N values into 2N values (two caps per capsule).
-    tid = wp.tid()
-    out_values[tid] = in_values[tid // 2]
+    scale = scales[tid]
+    # Keep the axial basis nonzero for the zero-length (sphere) case.
+    out_scales[tid] = wp.vec3(scale[0], scale[1], scale[0] + scale[2])
 
 
 @wp.kernel
@@ -78,10 +47,10 @@ def _capsule_build_body_scales(
     shape_scale: wp.array[wp.vec3],
     shape_indices: wp.array[wp.int32],
     out_scales: wp.array[wp.vec3],
-):
+) -> None:
     # model.shape_scale stores capsule params as (radius, half_height, _unused).
     # ViewerGL instances scale meshes with a full (x, y, z) vector, so we expand to
-    # (radius, radius, half_height) for the cylinder body.
+    # (radius, radius, half_height) for the capsule instance parameters.
     tid = wp.tid()
     s = shape_indices[tid]
     scale = shape_scale[s]
@@ -91,28 +60,18 @@ def _capsule_build_body_scales(
 
 
 @wp.kernel
-def _capsule_build_cap_xforms_and_scales(
-    capsule_xforms: wp.array[wp.transform],
-    capsule_scales: wp.array[wp.vec3],
-    out_xforms: wp.array[wp.transform],
-    out_scales: wp.array[wp.vec3],
-):
-    tid = wp.tid()
-    i = tid // 2
-    # Each capsule has two caps; even tid is the +Z end, odd tid is the -Z end.
-    is_plus_end = (tid % 2) == 0
-
-    t = capsule_xforms[i]
-    p = wp.transform_get_translation(t)
-    q = wp.transform_get_rotation(t)
-
-    r = capsule_scales[i][0]
-    half_height = capsule_scales[i][2]
-    offset_local = wp.vec3(0.0, 0.0, half_height if is_plus_end else -half_height)
-    p2 = p + wp.quat_rotate(q, offset_local)
-
-    out_xforms[tid] = wp.transform(p2, q)
-    out_scales[tid] = wp.vec3(r, r, r)
+def _update_shape_colors(
+    colors: wp.array[wp.vec3],
+    slots: wp.array[int],
+    packed: wp.array[wp.vec3],
+    flags: wp.array[int],
+) -> None:
+    index = wp.tid()
+    if colors:
+        color = colors[slots[index]]
+        if wp.length_sq(color - packed[index]) > 0.0:
+            packed[index] = color
+            wp.atomic_max(flags, 2, 1)
 
 
 @wp.kernel
@@ -162,9 +121,13 @@ def _compute_shape_vbo_xforms(
 
     # Only mesh/convex_mesh shapes use model scale; other primitives have
     # their dimensions baked into the geometry mesh, so scale is (1,1,1).
+    # Capsules deform a shared watertight prototype in the vertex shader.
     geo = shape_type[tid]
     if geo == nt.GeoType.MESH or geo == nt.GeoType.CONVEX_MESH:
         s = shape_scale[tid]
+    elif geo == nt.GeoType.CAPSULE:
+        dimensions = shape_scale[tid]
+        s = wp.vec3(dimensions[0], dimensions[0], dimensions[0] + dimensions[1])
     else:
         s = wp.vec3(1.0, 1.0, 1.0)
 
@@ -197,25 +160,83 @@ def _compute_shape_vbo_xforms(
     )
 
 
+_RECORDED_ARRAYS = {"points": ("points", "radii", "colors"), "lines": ("starts", "ends", "colors")}
+
+
+def _recorded(kind: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Pass the application's outermost logging calls of one kind through the viewer history.
+
+    Calls made while another logging call runs, such as the lines drawn by
+    log_contacts(), are viewer output rather than application data and are
+    neither recorded nor replaced.
+    """
+
+    def decorate(method: Callable[..., Any]) -> Callable[..., Any]:
+        signature = inspect.signature(method)
+
+        @functools.wraps(method)
+        def wrapper(self: ViewerGL, *args: Any, **kwargs: Any) -> Any:
+            history = self._history
+            if history is not None and history.frame_open and not self._history_depth:
+                bound = signature.bind(self, *args, **kwargs)
+                arguments = bound.arguments
+                if kind == "state":
+                    arguments["state"] = history.state(arguments["state"])
+                elif kind == "contacts":
+                    contacts, state, observables = history.contacts(
+                        arguments["contacts"], arguments["state"], arguments.get("observables")
+                    )
+                    arguments.update(contacts=contacts, state=state)
+                    if observables is not None or "observables" in arguments:
+                        arguments["observables"] = observables
+                elif kind == "observables":
+                    arguments["observables"] = history.observables(arguments["observables"])
+                else:
+                    names = _RECORDED_ARRAYS[kind]
+                    arguments.update(
+                        history.arrays(kind, arguments["name"], {name: arguments.get(name) for name in names})
+                    )
+                args, kwargs = bound.args[1:], bound.kwargs
+            self._history_depth += 1
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self._history_depth -= 1
+
+        return wrapper
+
+    return decorate
+
+
 class ViewerGL(ViewerBase):
     """
-    OpenGL-based interactive viewer for Newton physics models.
+    OpenGL-based interactive viewer and inspection workspace for Newton simulations.
 
-    This class provides a graphical interface for visualizing and interacting with
-    Newton models using OpenGL rendering. It supports real-time simulation control,
-    camera navigation, object picking, wind effects, and a rich ImGui-based UI for
-    model introspection and visualization options.
+    By default, ``ViewerGL`` presents a docked Dear ImGui workspace around an
+    OpenGL 3D viewport for real-time visualization, camera navigation, object
+    picking, and interactive model/state/contact inspection (see
+    :ref:`viewer-inspection`). Pass ``legacy_gui=True`` for the minimal
+    sidebar and overlay layout.
 
     Key Features:
-        - Real-time 3D rendering of Newton models and simulation states.
-        - Camera navigation with WASD/QE and mouse controls.
-        - Object picking and manipulation via mouse.
-        - Visualization toggles for joints, contacts, particles, springs, etc.
-        - Wind force controls and visualization.
-        - Performance statistics overlay (FPS, object counts, etc.).
-        - Selection panel for introspecting and filtering model attributes.
-        - Extensible logging of meshes, lines, points, and arrays for custom visualization.
+        - Real-time 3D rendering with **Visual**, **Collision**, **X-ray**, and
+          **Wireframe** viewport modes and an interactive orientation gizmo.
+        - Hierarchical **Scene** explorer with search filtering and per-object
+          visibility and flag controls.
+        - **Properties**, **Environment**, **Solver**, and custom **Controls**
+          inspector tabs for inspecting ``Model``, ``State``, collision
+          pipelines, contacts, and solver observables and editing live
+          ``Control`` inputs.
+        - Opt-in bounded frame history recording and timeline scrubbing.
+        - Dockable scalar plots, logged images, and optional log/warning console
+          (``capture_logs=True``).
+        - Camera navigation with WASD/QE, orbit/pan/dolly mouse controls,
+          selection framing/following, right-click object picking, and wind.
+        - Extensible logging of meshes, lines, points, scalars, images, and
+          arrays for custom visualization.
     """
+
+    _supports_deformable_visual_meshes = True
 
     class CudaInterop(enum.IntFlag):
         """Render-geometry categories eligible for CUDA-OpenGL interoperability."""
@@ -224,10 +245,10 @@ class ViewerGL(ViewerBase):
         """Disable CUDA-OpenGL interoperability for render geometry."""
 
         DYNAMIC_MESH = enum.auto()
-        """Vertex and index buffers for meshes logged with ``dynamic=True``."""
+        """Meshes logged with ``dynamic=True``. Either mesh flag also enables model-owned skinned meshes."""
 
         STATIC_MESH = enum.auto()
-        """Vertex and index buffers for meshes logged with ``dynamic=False``."""
+        """Meshes logged with ``dynamic=False``. Either mesh flag also enables model-owned skinned meshes."""
 
         POINTS = enum.auto()
         """Point instance-transform buffers."""
@@ -252,6 +273,8 @@ class ViewerGL(ViewerBase):
         num_frames: int | None = None,
         *,
         enable_cuda_interop: ViewerGL.CudaInterop = CudaInterop.DYNAMIC_MESH,
+        legacy_gui: bool = False,
+        capture_logs: bool = False,
     ):
         """
         Initialize the OpenGL viewer and UI.
@@ -264,13 +287,27 @@ class ViewerGL(ViewerBase):
             paused: Start the viewer in paused mode.
             plot_history_size: Maximum number of samples kept per
                 :meth:`log_scalar` signal for the live time-series plots.
-            num_frames: Number of frames to render in headless mode before
+            num_frames: Number of viewer-loop frames in headless mode before
                 :meth:`is_running` returns False. If None, headless rendering
-                is unbounded; if 0, no frames are rendered. Ignored in
-                windowed mode.
+                is unbounded; if 0, no frames are rendered. Includes
+                rendering-paused frames. Ignored in windowed mode.
             enable_cuda_interop: Render-geometry categories that use CUDA-OpenGL
                 interoperability. Combine :class:`CudaInterop` flags with ``|``.
                 Defaults to :attr:`CudaInterop.DYNAMIC_MESH`.
+            legacy_gui: Use the minimal sidebar, statistics overlay, and
+                floating image/plot windows instead of the docked inspection
+                workspace, including the sidebar placement of
+                :meth:`register_ui_callback` positions. Defaults to False. Has
+                no effect in headless mode.
+            capture_logs: Mirror ``newton`` log records and Newton warnings into
+                the workspace console until :meth:`close`. Attaches a handler
+                to the ``newton`` logger and routes :class:`~newton.NewtonWarning`
+                through it without altering terminal output or application
+                handlers. Defaults to False, leaving logging configuration
+                to the application. Has no effect in headless mode or with
+                ``legacy_gui``.
+
+                .. experimental::
         """
         self._plot_logger = PlotLogger(plot_history_size, get_window=lambda: self.renderer.window)
         if num_frames is not None:
@@ -287,17 +324,57 @@ class ViewerGL(ViewerBase):
         # Initialized below once self.device is available; declared here so
         # close() can safely run if __init__ raises before that point.
         self._image_logger: ImageLogger | None = None
+        self._displayed_frame = FrameCache()
+        self._ui_capture_frame = FrameCache()
+        self._scene_rendered = False
+        """Whether the last displayed frame is a live scene render, not a frozen frame or fullscreen image."""
+        self._has_rendered_frame = False
+        self._history: FrameHistory | None = None
+        """Display history recorded from logging calls; owned by the inspection workspace."""
+        self._history_depth = 0
+        # Examples the browser switches to are framed on their first state
+        # unless they set a camera themselves.
+        self._camera_revision = 0
+        self._scene_camera_revision = 0
+        self._frame_next_model = False
 
         super().__init__()
+        # ViewerGL shows both witnesses of a contact by default, also headless.
+        self.show_contact_pairs = True
+        self.show_contact_labels = True
+        """Number contacts while paused with a Contacts inspector tab open.
+
+        .. experimental::
+        """
+        self.contact_selection_only: bool = True
+        """Restrict contact glyphs to selected shapes/bodies in the inspection workspace.
+
+        .. experimental::
+        """
+        self.camera_slowdown = 2.0
+        """Strength of the camera slowdown near selected surfaces in the inspection workspace.
+
+        ``0`` disables the slowdown, ``1`` slows movement linearly with
+        proximity, and larger values slow it more strongly. The camera can
+        always cross surfaces.
+
+        .. experimental::
+        """
 
         self.renderer = RendererGL(vsync=vsync, screen_width=width, screen_height=height, headless=headless)
+        try:
+            self._setup_viewer(headless, paused, num_frames, legacy_gui=legacy_gui, capture_logs=capture_logs)
+        except BaseException:
+            # Close the renderer's window, as RendererGL does when its own setup fails.
+            self.renderer.close()
+            raise
+
+    def _setup_viewer(
+        self, headless: bool, paused: bool, num_frames: int | None, *, legacy_gui: bool, capture_logs: bool = False
+    ) -> None:
+        """Set up the camera, input handling, and UI around the new renderer."""
         self.renderer.set_title("Newton Viewer")
-        self._image_logger = ImageLogger(
-            device=self.device,
-            sidebar_width_px=self._sidebar_width_fb_px(),
-            dpi_scale=self._dpi_scale(),
-        )
-        self._main_image_name: str | None = None
+        self._image_logger = ImageLogger(device=self.device)
 
         fb_w, fb_h = self.renderer.window.get_framebuffer_size()
         self.camera = Camera(width=fb_w, height=fb_h, up_axis="Z")
@@ -325,9 +402,9 @@ class ViewerGL(ViewerBase):
 
         # Only create UI in non-headless mode to avoid OpenGL context dependency
         if not headless:
-            self.gui = ViewerGui(self, self.renderer.window)
-            # ViewerGL owns the pyglet ``on_scale`` event so the GUI and
-            # ImageLogger receive the same resolved DPI scale value.
+            self.gui = ViewerGui(
+                self, self.renderer.window, workspace_enabled=not legacy_gui, capture_logs=capture_logs
+            )
             self.renderer.window.push_handlers(on_scale=self._on_window_scale)
         else:
             self.gui = None
@@ -337,16 +414,14 @@ class ViewerGL(ViewerBase):
         if self.gui is not None:
             # Register GL-specific rendering options (sky, shadows, wireframe, colors)
             self.gui.register_ui_callback(self._ui_populate_rendering_panel, position="rendering")
-            # Draw image-logger floating windows outside the sidebar window.
-            self.gui.register_ui_callback(lambda _imgui: self._image_logger.draw(), position="free")
             # Top-level Layers panel (visible only when multiple layers exist).
             self.gui.register_ui_callback(self._ui_populate_layers_panel, position="panel")
 
         # a low resolution sphere mesh for point rendering
-        self._point_mesh = None
+        self._point_meshes: dict[str, MeshGL] = {}
 
         # Very low-poly sphere mesh dedicated to Gaussian splat rendering.
-        self._gaussian_mesh: MeshGL | None = None
+        self._gaussian_meshes: dict[str, MeshGL] = {}
 
         # Per-name cache of numpy arrays for Gaussian point cloud rendering.
         self._gaussian_cache: dict[str, dict] = {}
@@ -359,6 +434,30 @@ class ViewerGL(ViewerBase):
         self._wp_pbo = None
         self._pbo_host_buffer = None
 
+        self._preload_kernels(self.device)
+        if self.gui is not None and self.gui.workspace_enabled and self.gui.is_available:
+            self.renderer.preload_inspection_shaders()
+
+    def _preload_kernels(self, device: wp.Device) -> None:
+        """Warm interactive workspace features without allocating scene resources.
+
+        Include optional display paths (contacts, particles, wind, SDF guides,
+        and image capture) so toggling them cannot trigger first-use compilation.
+        Headless, legacy, and unavailable GUIs retain on-demand compilation;
+        they must not pay for inspection features they cannot use. Apply this
+        policy on device changes as well as construction.
+        """
+        if self.gui is None or not self.gui.workspace_enabled or not self.gui.is_available:
+            return
+        from ..geometry import sdf_texture, sdf_utils  # noqa: PLC0415
+        from ..utils import mesh, render  # noqa: PLC0415
+        from . import image_logger, kernels, wind  # noqa: PLC0415
+        from .gl import opengl  # noqa: PLC0415
+
+        for module in (sdf_texture, sdf_utils, mesh, render, image_logger, kernels, wind, opengl):
+            wp.load_module(module, device=device)
+        wp.load_module(__name__, device=device)
+
     def _cuda_interop_enabled(self, category: CudaInterop) -> bool:
         return bool(self._enable_cuda_interop & category)
 
@@ -366,11 +465,11 @@ class ViewerGL(ViewerBase):
     def _init_extra_layer_state(self, layer):
         super()._init_extra_layer_state(layer)
         layer._packed_groups = []
-        layer._capsule_keys = set()
         layer._packed_write_indices = None
         layer._packed_world_xforms = None
         layer._packed_vbo_xforms = None
         layer._packed_vbo_xforms_host = None
+        layer._shape_prepare_graphs = {}
         layer.picking = None
         layer.wind = None
 
@@ -408,6 +507,11 @@ class ViewerGL(ViewerBase):
         """
         Register a UI callback to be rendered during the UI phase.
 
+        In the default workspace GUI, ``"panel"`` and then ``"side"`` callbacks
+        draw in the inspector's Controls tab. ``"stats"`` callbacks draw in the viewport
+        statistics overlay and ``"rendering"`` callbacks in the viewport display
+        settings. With ``legacy_gui=True``, positions refer to the sidebar.
+
         Args:
             callback: Function to be called during UI rendering
             position: Position where the UI should be rendered. One of:
@@ -443,12 +547,10 @@ class ViewerGL(ViewerBase):
             self.gui.hide_loading_splash()
 
     # helper function to create a low resolution sphere mesh for point rendering
-    def _create_point_mesh(self):
-        """
-        Create a low-resolution sphere mesh for point rendering.
-        """
+    def _create_point_mesh(self) -> MeshGL:
+        """Cache a low-resolution sphere prototype on the current simulation device."""
         mesh = nt.Mesh.create_sphere(1.0, num_latitudes=6, num_longitudes=6, compute_inertia=False)
-        self._point_mesh = MeshGL(
+        point_mesh = MeshGL(
             len(mesh.vertices),
             len(mesh.indices),
             self.device,
@@ -460,12 +562,9 @@ class ViewerGL(ViewerBase):
         uvs = wp.array(mesh.uvs, dtype=wp.vec2, device=self.device)
         indices = wp.array(mesh.indices, dtype=wp.int32, device=self.device)
 
-        self._point_mesh.update(points, indices, normals, uvs)
-
-    @override
-    def _arrow_scale(self) -> float:
-        """Contact-arrow length multiplier, sourced from the GL renderer."""
-        return self.renderer.arrow_length_scale
+        point_mesh.update(points, indices, normals, uvs)
+        self._point_meshes[str(self.device)] = point_mesh
+        return point_mesh
 
     @override
     def _joint_scale(self) -> float:
@@ -491,15 +590,19 @@ class ViewerGL(ViewerBase):
 
         Args:
             name: Unique gizmo path/name.
-            transform: Gizmo world transform.
+            transform: Gizmo world transform with translation [m] and a
+                unitless rotation quaternion.
             translate: Axes on which the translation handles are shown.
                 Defaults to all axes when ``None``. Pass an empty sequence
                 to hide all translation handles.
             rotate: Axes on which the rotation rings are shown.
                 Defaults to all axes when ``None``. Pass an empty sequence
                 to hide all rotation rings.
-            snap_to: Optional world transform to snap to when this gizmo is
-                released by the user.
+            snap_to: Optional world transform with translation [m] and a
+                unitless rotation quaternion to apply when this gizmo is
+                released by the user. Cancelling a drag by removing its handle,
+                hiding the UI, pausing rendering, or losing window focus keeps
+                the current pose instead.
         """
         axis_order = (Axis.X, Axis.Y, Axis.Z)
 
@@ -531,6 +634,9 @@ class ViewerGL(ViewerBase):
         the currently active layer are destroyed so other layers' models
         keep rendering.
         """
+        self._displayed_frame.clear()
+        self._has_rendered_frame = False
+
         # Only destroy backend objects owned by the active layer so other
         # live layers retain their meshes / instancers / lines / wireframes.
         owns = self._is_layer_owned_path
@@ -583,16 +689,15 @@ class ViewerGL(ViewerBase):
         self.wind = None
 
         # State caching for selection panel
-        self._last_state = None
         self._last_control = None
 
         # Packed GPU arrays for batched shape transform computation
         self._packed_groups = []
-        self._capsule_keys = set()
         self._packed_write_indices = None
         self._packed_world_xforms = None
         self._packed_vbo_xforms = None
         self._packed_vbo_xforms_host = None
+        self._shape_prepare_graphs = {}
         self._shape_opacity_update_flags = None
         self._shape_opacity_update_flags_host = None
 
@@ -608,6 +713,23 @@ class ViewerGL(ViewerBase):
             self.gui.clear_example_callbacks()
 
         super().clear_model()
+
+    @override
+    @contextmanager
+    def _preserve_display_options(self, *, switching: bool = False) -> Iterator[None]:
+        """Frame the next Model when the example browser switches examples; resets keep the view."""
+        if switching:
+            # An example that sets no camera of its own is framed on its first state.
+            self._frame_next_model = True
+            self._scene_camera_revision = self._camera_revision
+        with super()._preserve_display_options(switching=switching):
+            yield
+
+    @override
+    def _init_layer_state(self, layer: Layer) -> None:
+        super()._init_layer_state(layer)
+        layer._workspace_deformables = None
+        layer._last_control = None
 
     @override
     def set_model(self, model: nt.Model | None):
@@ -628,24 +750,28 @@ class ViewerGL(ViewerBase):
 
         if model is not None and model.device != self.device:
             self._invalidate_pbo()
+            self._preload_kernels(model.device)
+
+        if model is not None and self.gui is not None:
+            # Compile for the model's device even if the viewer was created in
+            # another device scope. Nothing is loaded from the per-frame path.
+            self.gui.preload_kernels(model.device)
 
         super().set_model(model)
+
+        if model is not None and self._frame_next_model:
+            self._frame_next_model = False
+            if self.gui is not None:
+                self.gui._frame_camera_pending = True
 
         if self.gui is not None:
             # Reading shape_flags back from the device belongs here, not in the
             # per-frame overlay path.
             self.gui.update_shape_counts(self.model)
 
-        # ``ViewerBase.set_model`` may have switched ``self.device`` to the
-        # model's device. Rebind the image logger so its GPU path tests against
-        # — and registers PBO interop with — the correct CUDA context.
-        if self._image_logger is not None and self._image_logger.device != self.device:
-            self._image_logger.clear()
-            self._image_logger = ImageLogger(
-                device=self.device,
-                sidebar_width_px=self._sidebar_width_fb_px(),
-                dpi_scale=self._dpi_scale(),
-            )
+        # ``ViewerBase.set_model`` may have switched ``self.device`` to the model's device.
+        if self._image_logger is not None:
+            self._image_logger.set_device(self.device)
 
         if self.model is not None:
             # For capsule batches, replace per-instance scales with (radius, radius, half_height)
@@ -683,19 +809,14 @@ class ViewerGL(ViewerBase):
                 )
                 batch.scales = out_scales
 
-        self.picking = Picking(model, world_offsets=self.world_offsets)
-        self.picking.visible_worlds_mask = self._visible_worlds_mask
-        self.wind = Wind(model)
-
-        # Precompile picking/raycast kernels to avoid JIT delay on first pick
+        self.picking = None
         if model is not None:
-            try:
-                from ..geometry import raycast as _raycast_module  # noqa: PLC0415
-
-                wp.load_module(module=_raycast_module, device=model.device)
-                wp.load_module(module="newton._src.viewer.kernels", device=model.device)
-            except Exception:
-                pass
+            self.picking = Picking(
+                model, world_offsets=self.world_offsets, visible_worlds_mask=self._visible_worlds_mask
+            )
+            # Workspace startup already warms picking. Other modes compile it
+            # on first use instead of compiling raycasts/Jacobians for every model.
+        self.wind = Wind(model)
 
         # Build packed arrays for batched GPU rendering of shape instances
         self._build_packed_vbo_arrays()
@@ -724,6 +845,8 @@ class ViewerGL(ViewerBase):
         """
         from .gl.opengl import MeshGL, MeshInstancerGL  # noqa: PLC0415
 
+        self._shape_prepare_graphs = {}
+
         if self.model is None:
             self._packed_groups = []
             self._shape_opacity_update_flags = None
@@ -734,19 +857,15 @@ class ViewerGL(ViewerBase):
         device = self.device
 
         groups = []
-        capsule_keys = set()
         total = 0
 
         for key, shapes in self._shape_instances.items():
             n = shapes.xforms.shape[0] if isinstance(shapes.xforms, wp.array) else len(shapes.xforms)
-            if n == 0:
+            if n == 0 and shapes.name not in self.objects:
                 continue
-            if shapes.geo_type == nt.GeoType.CAPSULE:
-                capsule_keys.add(key)
             groups.append((key, shapes, total, n))
             total += n
 
-        self._capsule_keys = capsule_keys
         self._packed_groups = groups
 
         if total == 0:
@@ -756,36 +875,53 @@ class ViewerGL(ViewerBase):
 
         # Write-index: maps model shape index → packed output position (-1 = skip)
         write_np = np.full(shape_count, -1, dtype=np.int32)
-        # World xforms output (capsules read these for cap sphere computation)
+        # World transforms are shared with the base viewer state path.
         all_world_xforms = wp.empty(total, dtype=wp.transform, device=device)
 
         for _key, shapes, offset, n in groups:
             model_shapes = np.asarray(shapes.model_shapes, dtype=np.int32)
             write_np[model_shapes] = np.arange(offset, offset + n, dtype=np.int32)
 
-            if _key in capsule_keys:
+            # Empty variant batches already own empty arrays; Warp disallows empty slices.
+            if n:
                 shapes.world_xforms = all_world_xforms[offset : offset + n]
-
-            if _key not in capsule_keys:
-                if shapes.name not in self.objects:
-                    if shapes.mesh in self.objects and isinstance(self.objects[shapes.mesh], MeshGL):
-                        instancer = MeshInstancerGL(
-                            max(n, 1),
-                            self.objects[shapes.mesh],
-                            enable_cuda_interop=self._cuda_interop_enabled(self.CudaInterop.INSTANCES),
-                        )
-                        # Planes (e.g. the ground) opt out of the wireframe edge
-                        # overlay. Keyed on geometry type, not the checker material
-                        # bit, so checker-shaded non-planes still get edges (#2808).
-                        instancer.draw_edge = shapes.geo_type != nt.GeoType.PLANE
-                        self.objects[shapes.name] = instancer
+            mesh_path = self._get_capsule_mesh() if shapes.geo_type == nt.GeoType.CAPSULE else shapes.mesh
+            mesh = self.objects.get(mesh_path)
+            instancer = self.objects.get(shapes.name)
+            # A visibility change can reuse this batch name for another geometry.
+            if isinstance(mesh, MeshGL) and (
+                instancer is None or instancer.mesh is not mesh or instancer.num_instances < n
+            ):
+                # Variant rows change batch sizes; preserve capacity when they shrink.
+                grown = 2 * instancer.num_instances if instancer is not None and instancer.mesh is mesh else 0
+                instancer = MeshInstancerGL(
+                    max(n, grown, 1),
+                    mesh,
+                    enable_cuda_interop=self._cuda_interop_enabled(self.CudaInterop.INSTANCES),
+                )
+                # Ground planes opt out of the wireframe edge overlay.
+                instancer.draw_edge = shapes.geo_type != nt.GeoType.PLANE
+                self.objects[shapes.name] = instancer
 
         self._packed_write_indices = wp.array(write_np, dtype=int, device=device)
         self._packed_world_xforms = all_world_xforms
         self._packed_vbo_xforms = wp.empty(total, dtype=wp.mat44, device=device)
         self._packed_vbo_xforms_host = wp.empty(total, dtype=wp.mat44, device="cpu", pinned=device.is_cuda)
-        self._shape_opacity_update_flags = wp.zeros(2, dtype=wp.int32, device=device)
-        self._shape_opacity_update_flags_host = wp.empty(2, dtype=wp.int32, device="cpu", pinned=device.is_cuda)
+        self._shape_opacity_update_flags = wp.zeros(3, dtype=wp.int32, device=device)
+        self._shape_opacity_update_flags_host = wp.empty(3, dtype=wp.int32, device="cpu", pinned=device.is_cuda)
+
+    def _populate_sdf_isomesh_instances(self) -> None:
+        super()._populate_sdf_isomesh_instances()
+        # Distance-based detail only serves interactive inspection; captured
+        # frames and the legacy GUI keep full-resolution isosurfaces.
+        if self.gui is None or not self.gui.workspace_enabled:
+            return
+        from .gl.mesh_lod import SdfMeshLOD  # noqa: PLC0415
+
+        for batch in self._sdf_isomesh_instances.values():
+            mesh = self.objects[batch.mesh]
+            if mesh.num_indices > 300_000 and mesh._display_lod is None:
+                mesh._display_lod = SdfMeshLOD(self, batch)
 
     def _rebuild_gl_shape_caches(self):
         """Rebuild GL-specific caches after shape instances change.
@@ -856,7 +992,8 @@ class ViewerGL(ViewerBase):
         current_mask = np.zeros_like(self._shape_transparent_mask, dtype=bool)
         rendered_shapes = self._shape_to_slot >= 0
         current_mask[rendered_shapes] = opacities[rendered_shapes] < OPAQUE_OPACITY_THRESHOLD
-        return bool(np.any(current_mask != self._shape_transparent_mask))
+        # Inactive body-variant shapes are not rendered and must not count as changed.
+        return bool(np.any(current_mask[rendered_shapes] != self._shape_transparent_mask[rendered_shapes]))
 
     def _rebuild_shape_batches_for_opacity_groups(self):
         """Rebuild shape batches after opacity changes move shapes between render passes."""
@@ -889,8 +1026,17 @@ class ViewerGL(ViewerBase):
         self.model_changed = True
 
     @override
-    def set_visible_worlds(self, worlds: Sequence[int] | None) -> None:
-        super().set_visible_worlds(worlds)
+    def notify_model_changed(self, flags: nt.ModelFlags | int) -> None:
+        """Refresh GL allocations and existing inspection caches after a Model edit."""
+        super().notify_model_changed(flags)
+        if self.model is not None and flags & nt.ModelFlags.SHAPE_TYPE_AND_SOURCE:
+            self._rebuild_gl_shape_caches()
+        if self.model is not None and self.gui is not None and self.gui.workspace is not None:
+            self.gui.workspace.notify_model_changed(self.model, flags)
+
+    @override
+    def set_visible_worlds(self, worlds: Sequence[int] | None, *, reflow: bool = True) -> None:
+        super().set_visible_worlds(worlds, reflow=reflow)
         self._rebuild_gl_shape_caches()
         if hasattr(self, "picking") and self.picking is not None:
             self.picking.visible_worlds_mask = self._visible_worlds_mask
@@ -918,6 +1064,7 @@ class ViewerGL(ViewerBase):
             yaw: The camera yaw [deg]. If None, the current yaw is kept.
         """
         self.camera.pos = self.camera._as_vec3(pos)
+        self._camera_revision += 1
         if pitch is not None:
             self.camera.pitch = max(min(pitch, 89.0), -89.0)
         if yaw is not None:
@@ -962,6 +1109,62 @@ class ViewerGL(ViewerBase):
             dynamic: Whether mesh topology may change between frames.
             opacity: Optional display opacity in [0, 1].
         """
+        self._log_mesh(
+            name,
+            points,
+            indices,
+            normals,
+            uvs,
+            texture,
+            hidden,
+            backface_culling,
+            color,
+            roughness,
+            metallic,
+            dynamic,
+            opacity,
+        )
+
+    @override
+    def _log_deformable_visual_mesh(self, name, points, indices, *, hidden=False, **kwargs):
+        name = self._qualify(name)
+        existing = self.objects.get(name)
+        if hidden and existing is not None:
+            existing.hidden = True
+            return
+        # Skinning changes vertices, not topology. Keep indices fixed with either mesh interop flag.
+        self._log_mesh(
+            name,
+            points,
+            indices,
+            hidden=hidden,
+            reuse_texture=True,
+            cuda_interop_category=self.CudaInterop.DYNAMIC_MESH | self.CudaInterop.STATIC_MESH,
+            **kwargs,
+        )
+        # Skinned model visuals share the deformable inspection pass: their
+        # vertices already move in display space, so avoid rigid rest-pose LOD.
+        self.objects[name]._physics_role = "deformable"
+
+    def _log_mesh(
+        self,
+        name,
+        points,
+        indices,
+        normals=None,
+        uvs=None,
+        texture=None,
+        hidden=False,
+        backface_culling=True,
+        color=None,
+        roughness=None,
+        metallic=None,
+        dynamic=False,
+        opacity=None,
+        *,
+        reuse_texture=False,
+        cuda_interop_category: CudaInterop | None = None,
+    ):
         assert isinstance(points, wp.array)
         assert isinstance(indices, wp.array)
         assert normals is None or isinstance(normals, wp.array)
@@ -980,6 +1183,8 @@ class ViewerGL(ViewerBase):
 
         updated = False
         if replace:
+            if cuda_interop_category is None:
+                cuda_interop_category = self.CudaInterop.DYNAMIC_MESH if dynamic else self.CudaInterop.STATIC_MESH
             point_capacity = len(points)
             index_capacity = len(indices)
             if existing is not None and existing.dynamic and dynamic:
@@ -992,15 +1197,14 @@ class ViewerGL(ViewerBase):
                 hidden=hidden,
                 backface_culling=backface_culling,
                 dynamic=dynamic,
-                enable_cuda_interop=self._cuda_interop_enabled(
-                    self.CudaInterop.DYNAMIC_MESH if dynamic else self.CudaInterop.STATIC_MESH
-                ),
+                enable_cuda_interop=self._cuda_interop_enabled(cuda_interop_category),
             )
             if existing is not None:
                 replacement.color = existing.color
+                replacement._color_is_default = existing._color_is_default
                 replacement.material = existing.material
             try:
-                replacement.update(points, indices, normals, uvs, texture, opacity=opacity)
+                replacement.update(points, indices, normals, uvs, texture, opacity=opacity, reuse_texture=reuse_texture)
             except Exception:
                 replacement.destroy()
                 raise
@@ -1013,12 +1217,23 @@ class ViewerGL(ViewerBase):
                 existing.destroy()
 
         if not updated:
-            self.objects[name].update(points, indices, normals, uvs, texture, opacity=opacity)
+            self.objects[name].update(
+                points, indices, normals, uvs, texture, opacity=opacity, reuse_texture=reuse_texture
+            )
         self.objects[name].hidden = hidden
         self.objects[name].backface_culling = backface_culling
+        if reuse_texture:
+            # Model-owned visuals opt in without changing ordinary log_mesh materials.
+            mesh = self.objects[name]
+            r, m, c, _t = mesh.material
+            mesh.material = (r, m, c, 1.0 if mesh.texture_id else 0.0)
+            if mesh._color_is_default:
+                # Textures supply their own albedo; retain explicit tints across updates.
+                mesh.color = (1.0, 1.0, 1.0) if mesh.texture_id else MeshGL._DEFAULT_COLOR
 
         if color is not None:
             self.objects[name].color = (float(color[0]), float(color[1]), float(color[2]))
+            self.objects[name]._color_is_default = False
 
         if roughness is not None or metallic is not None:
             r, m, c, t = self.objects[name].material
@@ -1044,7 +1259,7 @@ class ViewerGL(ViewerBase):
         transform_count = len(xforms) if xforms is not None else 0
         resized = False
 
-        if instancer is None:
+        if instancer is None or instancer.mesh is not mesh:
             capacity = max(transform_count, 1)
             instancer = MeshInstancerGL(
                 capacity,
@@ -1170,6 +1385,15 @@ class ViewerGL(ViewerBase):
         if isinstance(transparent_instancer, MeshInstancerGL):
             transparent_instancer.hidden = True
 
+    def _get_capsule_mesh(self) -> str:
+        """Share one closed prototype across all capsule sizes in this layer."""
+        name = self._qualify("/geometry/_capsule_instancer/mesh")
+        if name not in self.objects:
+            # Match the unit radius/half-height assumed by gl.shaders.capsule_vertex_transform.
+            self.log_geo(name, nt.GeoType.CAPSULE, (1.0, 1.0), 0.0, True, hidden=True)
+            self.objects[name]._capsule_instancing = True
+        return name
+
     @override
     def log_capsules(
         self,
@@ -1181,121 +1405,49 @@ class ViewerGL(ViewerBase):
         materials: wp.array[wp.vec4] | None,
         hidden: bool = False,
         opacities: wp.array[wp.float32] | None = None,
-    ):
-        """
-        Render capsules using instanced cylinder bodies + instanced sphere end caps.
+    ) -> None:
+        """Render continuous capsule surfaces, batching arbitrary radii and lengths.
 
-        This specialized path improves batching for varying-length capsules by reusing two
-        prototype meshes (unit cylinder + unit sphere) and applying per-instance transforms/scales.
+        The shared prototype comes from :meth:`newton.Mesh.create_capsule`.
+        Instance scales are ``(radius, radius, half_height)``; the shader scales
+        the hemispheres uniformly and translates them to the cylinder ends.
+        The supplied mesh path is unused in this specialized backend.
 
         Args:
-            name: Unique name for the capsule instancer group.
-            mesh: Capsule prototype mesh path from ViewerBase (unused in this backend).
-            xforms: Capsule instance transforms (wp.transform), length N.
-            scales: Capsule body instance scales, expected (radius, radius, half_height), length N.
-            colors: Capsule instance colors (wp.vec3), length N or None (no update).
-            materials: Capsule instance materials (wp.vec4), length N or None (no update).
-            hidden: Whether the instances are hidden.
-            opacities: Capsule display opacities (wp.float32), length N or None (no update).
+            name: Unique name for the capsule batch within the active layer.
+            mesh: Capsule prototype path, unused by this backend.
+            xforms: Per-instance transforms, or ``None`` to clear visible instances.
+            scales: Per-instance capsule dimensions [m] as ``(radius, radius, half_height)``.
+                Supply these with visible transforms; ``None`` uses unit-radius spheres.
+            colors: Per-instance RGB colors, or ``None`` to keep existing colors.
+            materials: Per-instance material parameters, or ``None`` to keep existing materials.
+            hidden: Whether to hide the batch without updating existing instance buffers.
+            opacities: Per-instance display opacities in ``[0, 1]``, or ``None`` to keep existing values.
         """
-        # Route the user-supplied capsule batch name through the active
-        # layer so two layers calling ``log_capsules`` with the same path
-        # don't overwrite each other (idempotent on already-qualified names).
-        name = self._qualify(name)
-
-        # Render capsules via instanced cylinder body + instanced sphere caps.
-        # Prototype mesh keys are qualified with the active layer so a
-        # ``clear_model()`` on one layer does not destroy prototypes shared
-        # by capsule instancers in other live layers.
-        sphere_mesh = self._qualify("/geometry/_capsule_instancer/sphere")
-        cylinder_mesh = self._qualify("/geometry/_capsule_instancer/cylinder")
-
-        if sphere_mesh not in self.objects:
-            self.log_geo(sphere_mesh, nt.GeoType.SPHERE, (1.0,), 0.0, True, hidden=True)
-        if cylinder_mesh not in self.objects:
-            self.log_geo(cylinder_mesh, nt.GeoType.CYLINDER, (1.0, 1.0), 0.0, True, hidden=True)
-
-        # Cylinder body uses the capsule transforms and (radius, radius, half_height) scaling.
-        cyl_name = f"{name}/capsule_cylinder"
-        cap_name = f"{name}/capsule_caps"
-
-        # If hidden, just hide the instancers (skip all per-frame cap buffer work).
-        if hidden:
-            self.log_instances(cyl_name, cylinder_mesh, None, None, None, None, hidden=True)
-            self.log_instances(cap_name, sphere_mesh, None, None, None, None, hidden=True)
-            return
-
+        render_scales = None
+        if not hidden and scales is not None:
+            render_scales = wp.empty_like(scales)
+            wp.launch(
+                _capsule_render_scales,
+                dim=len(scales),
+                inputs=[scales],
+                outputs=[render_scales],
+                device=self.device,
+                record_tape=False,
+            )
         self.log_instances(
-            cyl_name, cylinder_mesh, xforms, scales, colors, materials, opacities=opacities, hidden=hidden
-        )
-
-        # Sphere caps: two spheres per capsule, offset by ±half_height along local +Z.
-        n = len(xforms) if xforms is not None else 0
-        if n == 0:
-            self.log_instances(cap_name, sphere_mesh, None, None, None, None, hidden=True)
-            return
-
-        cap_count = n * 2
-        cap_xforms = wp.empty(cap_count, dtype=wp.transform, device=self.device)
-        cap_scales = wp.empty(cap_count, dtype=wp.vec3, device=self.device)
-
-        wp.launch(
-            _capsule_build_cap_xforms_and_scales,
-            dim=cap_count,
-            inputs=[xforms, scales],
-            outputs=[cap_xforms, cap_scales],
-            device=self.device,
-            record_tape=False,
-        )
-
-        cap_colors = None
-        if colors is not None:
-            cap_colors = wp.empty(cap_count, dtype=wp.vec3, device=self.device)
-            wp.launch(
-                _capsule_duplicate_vec3,
-                dim=cap_count,
-                inputs=[colors],
-                outputs=[cap_colors],
-                device=self.device,
-                record_tape=False,
-            )
-
-        cap_materials = None
-        if materials is not None:
-            cap_materials = wp.empty(cap_count, dtype=wp.vec4, device=self.device)
-            wp.launch(
-                _capsule_duplicate_vec4,
-                dim=cap_count,
-                inputs=[materials],
-                outputs=[cap_materials],
-                device=self.device,
-                record_tape=False,
-            )
-
-        cap_opacities = None
-        if opacities is not None:
-            cap_opacities = wp.empty(cap_count, dtype=wp.float32, device=self.device)
-            wp.launch(
-                _capsule_duplicate_float,
-                dim=cap_count,
-                inputs=[opacities],
-                outputs=[cap_opacities],
-                device=self.device,
-                record_tape=False,
-            )
-
-        self.log_instances(
-            cap_name,
-            sphere_mesh,
-            cap_xforms,
-            cap_scales,
-            cap_colors,
-            cap_materials,
-            opacities=cap_opacities,
+            name,
+            self._get_capsule_mesh(),
+            xforms,
+            render_scales,
+            colors,
+            materials,
+            opacities=opacities,
             hidden=hidden,
         )
 
     @override
+    @_recorded("lines")
     def log_lines(
         self,
         name: str,
@@ -1459,6 +1611,7 @@ class ViewerGL(ViewerBase):
             name: Unique path/name for the wireframe shape.
             vertex_data: ``(N, 6)`` float32 interleaved vertex data, or ``None``
                 to keep existing geometry.
+                Optional columns 6:12 hold adjacent face normals for X-ray contours.
             world_matrix: 4x4 float32 world matrix, or ``None`` to keep current.
             hidden: Whether the shape is hidden.
         """
@@ -1522,11 +1675,11 @@ class ViewerGL(ViewerBase):
         getattr(self, "wireframe_shapes", {}).clear()
         getattr(self, "_wireframe_vbo_owners", {}).clear()
 
-        for mesh_name in ("_point_mesh", "_gaussian_mesh"):
-            mesh = getattr(self, mesh_name, None)
-            if mesh is not None:
+        for cache_name in ("_point_meshes", "_gaussian_meshes"):
+            cache = getattr(self, cache_name, {})
+            for mesh in cache.values():
                 destroy_once(mesh)
-                setattr(self, mesh_name, None)
+            cache.clear()
 
     @override
     def clear_wireframe_vbo_cache(self):
@@ -1538,13 +1691,106 @@ class ViewerGL(ViewerBase):
         self._wireframe_vbo_owners.clear()
 
     @override
+    def _log_triangles(self, state: nt.State) -> None:
+        if not self.model.particle_count:
+            return
+        if not self.model.tri_count and (not self.show_particles or self._layer_force_hidden()):
+            # Nothing would be drawn; allocate display buffers once particles are shown.
+            return
+        from .viewer_deformables import DeformableDisplay  # noqa: PLC0415
+
+        display = self._workspace_deformables
+        if display is None or display.model is not self.model:
+            display = self._workspace_deformables = DeformableDisplay(self)
+        stale = display.update(self, state)
+        current = {name for name, _, _, _ in display.groups}
+        for name, indices, color, opacity in (*display.groups, *(g for g in stale if g[0] not in current)):
+            obj = self.objects.get(self._qualify(name))
+            if obj is not None and getattr(obj, "_workspace_indices", None) is not indices:
+                obj.indices = None
+            self.log_mesh(
+                name,
+                display.points,
+                indices,
+                backface_culling=False,
+                color=color,
+                opacity=opacity,
+                hidden=name not in current or not self.show_triangles or self._layer_force_hidden(),
+            )
+            obj = self.objects[self._qualify(name)]
+            obj._workspace_indices = indices
+            obj._physics_role = "deformable"
+
     def _log_particles(self, state: nt.State):
         if not self.show_particles or self._layer_force_hidden():
             self.log_points(self._qualify("/model/particles"), points=None, hidden=True)
             return
-        super()._log_particles(state)
+        display = self._workspace_deformables
+        if display is not None and display.model is self.model:
+            points, radii, colors = display.particle_batch()
+            self.log_points(
+                self._qualify("/model/particles"), points, radii=radii, colors=colors, hidden=len(points) == 0
+            )
+        else:
+            super()._log_particles(state)
 
     @override
+    def _get_contact_shape_mask(self) -> wp.array[int] | None:
+        """Filter contacts on device without transferring live contact indices to the GUI."""
+        if self.contact_selection_only and self.gui is not None and self.gui.workspace_enabled:
+            workspace = self.gui.workspace
+            if workspace is not None:
+                return workspace.contact_shape_mask(self.model)
+        return None
+
+    @override
+    def _get_shape_framing_bounds(self, shapes: ViewerBase.ShapeInstances) -> tuple[np.ndarray, np.ndarray] | None:
+        """Reuse prototype bounds in display units for scene and selection focus."""
+        if shapes.geo_type == nt.GeoType.CAPSULE:
+            # Capsules share one prototype across dimensions; per-instance scales
+            # encode (radius, radius, half_height) along the local Z axis.
+            scales = np.abs(shapes.scales.numpy()).reshape(-1, 3)
+            radius = scales[:, 0]
+            half_extent = np.column_stack((radius, scales[:, 1], radius + scales[:, 2])).astype(np.float32, copy=False)
+            return -half_extent, half_extent
+        mesh = self.objects.get(shapes.mesh)
+        if not isinstance(mesh, MeshGL) or mesh._points is None or not len(mesh._points):
+            return None
+        # Prototypes are immutable between geometry rebuilds. Read each unique
+        # mesh only on its first focus, including replacements after a notify.
+        if getattr(mesh, "_framing_bounds_points", None) is not mesh._points:
+            points = mesh._points.numpy()
+            mesh._framing_local_bounds = (points.min(axis=0), points.max(axis=0))
+            mesh._framing_bounds_points = mesh._points
+        lower, upper = mesh._framing_local_bounds
+        scale = shapes.scales.numpy()
+        a, b = lower * scale, upper * scale
+        return np.minimum(a, b), np.maximum(a, b)
+
+    @override
+    def _get_deformable_framing_points(
+        self, layer: Layer, state: nt.State
+    ) -> Iterator[tuple[np.ndarray, np.ndarray | float]]:
+        """Frame GL's world-spaced particles and visibility-filtered surfaces."""
+        display = layer._workspace_deformables
+        if display is None or display.model is not layer.model:
+            yield from super()._get_deformable_framing_points(layer, state)
+            return
+        if not (layer.show_triangles or layer.show_particles):
+            return
+        # These positions already include world offsets and the layer transform.
+        points = display.points.numpy()
+        if layer.show_triangles:
+            for _, indices, _, opacity in display.groups:
+                if opacity > 0.0:
+                    yield points[indices.numpy().reshape(-1)], 0.0
+        if layer.show_particles:
+            radii = display.radii.numpy()
+            visible = radii > 0.0
+            yield points[visible], radii[visible, None]
+
+    @override
+    @_recorded("points")
     def log_points(
         self,
         name: str,
@@ -1571,8 +1817,12 @@ class ViewerGL(ViewerBase):
                 self.objects[name].hidden = True
             return
 
-        if self._point_mesh is None:
-            self._create_point_mesh()
+        # Instancers inherit their mesh's Warp device. Keep one prototype per
+        # device so a CPU/CUDA model switch cannot feed device pointers to a
+        # kernel launched on the previous device. Other layers retain theirs.
+        point_mesh = self._point_meshes.get(str(self.device))
+        if point_mesh is None:
+            point_mesh = self._create_point_mesh()
 
         num_points = len(points)
         object_recreated = False
@@ -1581,7 +1831,7 @@ class ViewerGL(ViewerBase):
             initial_capacity = max(num_points, 256)
             self.objects[name] = MeshInstancerGL(
                 initial_capacity,
-                self._point_mesh,
+                point_mesh,
                 enable_cuda_interop=self._cuda_interop_enabled(self.CudaInterop.POINTS),
             )
             object_recreated = True
@@ -1590,7 +1840,7 @@ class ViewerGL(ViewerBase):
             new_capacity = max(num_points, old.num_instances * 2)
             self.objects[name] = MeshInstancerGL(
                 new_capacity,
-                self._point_mesh,
+                point_mesh,
                 enable_cuda_interop=self._cuda_interop_enabled(self.CudaInterop.POINTS),
             )
             del old
@@ -1609,12 +1859,10 @@ class ViewerGL(ViewerBase):
         self.objects[name].update_from_points(points, radii, colors)
         self.objects[name].hidden = hidden
 
-    _SH_C0 = 0.28209479177387814
-
-    def _create_gaussian_mesh(self):
+    def _create_gaussian_mesh(self) -> MeshGL:
         """Create a very low-poly sphere mesh dedicated to Gaussian splat rendering."""
         mesh = nt.Mesh.create_sphere(1.0, num_latitudes=3, num_longitudes=4, compute_inertia=False)
-        self._gaussian_mesh = MeshGL(
+        gaussian_mesh = MeshGL(
             len(mesh.vertices),
             len(mesh.indices),
             self.device,
@@ -1624,7 +1872,9 @@ class ViewerGL(ViewerBase):
         normals = wp.array(mesh.normals, dtype=wp.vec3, device=self.device)
         uvs = wp.array(mesh.uvs, dtype=wp.vec2, device=self.device)
         indices = wp.array(mesh.indices, dtype=wp.int32, device=self.device)
-        self._gaussian_mesh.update(points, indices, normals, uvs)
+        gaussian_mesh.update(points, indices, normals, uvs)
+        self._gaussian_meshes[str(self.device)] = gaussian_mesh
+        return gaussian_mesh
 
     @override
     def log_gaussian(
@@ -1650,8 +1900,9 @@ class ViewerGL(ViewerBase):
                 self.objects[name].hidden = True
             return
 
-        if self._gaussian_mesh is None:
-            self._create_gaussian_mesh()
+        gaussian_mesh = self._gaussian_meshes.get(str(self.device))
+        if gaussian_mesh is None:
+            gaussian_mesh = self._create_gaussian_mesh()
 
         gaussian_cache_key = (id(gaussian), gaussian.count)
         cache = self._gaussian_cache.get(name)
@@ -1685,7 +1936,7 @@ class ViewerGL(ViewerBase):
             vbo[:, 15] = 1.0
 
             if sh is not None and sh.shape[1] >= 3:
-                colors = np.ascontiguousarray((self._SH_C0 * sh[:, :3] + 0.5).clip(0.0, 1.0).astype(np.float32))
+                colors = np.ascontiguousarray(gaussian_display_colors(sh, gaussian.sh_color_space))
             else:
                 colors = np.ones((n, 3), dtype=np.float32)
 
@@ -1706,7 +1957,7 @@ class ViewerGL(ViewerBase):
         if name not in self.objects:
             self.objects[name] = MeshInstancerGL(
                 max(n, 256),
-                self._gaussian_mesh,
+                gaussian_mesh,
             )
             self.objects[name].cast_shadow = False
             recreated = True
@@ -1714,7 +1965,7 @@ class ViewerGL(ViewerBase):
             old = self.objects[name]
             self.objects[name] = MeshInstancerGL(
                 max(n, old.num_instances * 2),
-                self._gaussian_mesh,
+                gaussian_mesh,
             )
             self.objects[name].cast_shadow = False
             del old
@@ -1790,10 +2041,7 @@ class ViewerGL(ViewerBase):
         """See :meth:`~newton.viewer.ViewerBase.log_image`."""
         # Route user-supplied names through the active layer (idempotent)
         # so two layers logging the same image name don't stomp each other.
-        name = self._qualify(name)
-        self._image_logger.log(name, image, fullscreen=fullscreen)
-        if fullscreen:
-            self._main_image_name = name
+        self._image_logger.log(self._qualify(name), image, fullscreen=fullscreen)
 
     @override
     def log_scalar(
@@ -1821,14 +2069,88 @@ class ViewerGL(ViewerBase):
         """
         self._plot_logger.log_scalar(self._qualify(name), value, clear=clear, smoothing=smoothing)
 
+    def _prepare_shape_transforms(self, state: nt.State) -> None:
+        """Prepare CUDA draw buffers, capturing only storage reused across frames."""
+        inputs = [
+            self.model.shape_transform,
+            self.model.shape_body,
+            state.body_q,
+            self.model.shape_scale,
+            self.model.shape_type,
+            self.model.shape_world,
+            self.world_offsets,
+            self.layer.xform,
+            self._packed_write_indices,
+            self.model.shape_opacity,
+            self.model_shape_opacity,
+            self._shape_opacity_update_flags,
+            1,
+        ]
+        color_inputs = [
+            self.model.shape_color,
+            self._slot_to_shape_wp,
+            self.model_shape_color,
+            self._shape_opacity_update_flags,
+        ]
+        # Captures are specific to array storage and layer transforms, including
+        # double-buffered states. Retain inputs for graph lifetime and bound the
+        # cache when scrubbing history or replacing model arrays.
+        key = tuple(
+            (value.ptr, value.shape, value.dtype)
+            if isinstance(value, wp.array)
+            else value
+            if value is None or isinstance(value, (bool, int, float))
+            else tuple(value)
+            for value in inputs + color_inputs
+        )
+        previous = self._shape_prepare_graphs.pop(key, None)
+        graph = previous[0] if previous is not None else None
+        if graph is None:
+            # Differentiable simulations can log a fresh State every frame.
+            # A first encounter runs directly; capture only after buffer reuse.
+            # Retaining inputs also prevents recycled pointers from looking
+            # like a second encounter. Evict the least recently used entry.
+            if previous is not None:
+                wp.load_module(module=__name__, device=self.device)
+            context = (
+                wp.ScopedCapture(device=self.device, force_module_load=False) if previous is not None else nullcontext()
+            )
+            with context as capture:
+                self._shape_opacity_update_flags.zero_()
+                wp.launch(
+                    _update_shape_colors,
+                    dim=len(self.model_shape_color),
+                    inputs=color_inputs,
+                    device=self.device,
+                    record_tape=False,
+                )
+                wp.launch(
+                    _compute_shape_vbo_xforms,
+                    dim=self.model.shape_count,
+                    inputs=inputs,
+                    outputs=[self._packed_world_xforms, self._packed_vbo_xforms],
+                    device=self.device,
+                    record_tape=False,
+                )
+                wp.copy(self._packed_vbo_xforms_host, self._packed_vbo_xforms)
+                wp.copy(self._shape_opacity_update_flags_host, self._shape_opacity_update_flags)
+            graph = capture.graph if capture is not None else None
+        if len(self._shape_prepare_graphs) >= 4:
+            del self._shape_prepare_graphs[next(iter(self._shape_prepare_graphs))]
+        self._shape_prepare_graphs[key] = graph, inputs, color_inputs
+        if graph is not None:
+            wp.capture_launch(graph)
+        wp.synchronize_stream(wp.get_stream(self.device))
+
     @override
+    @_recorded("state")
     def log_state(self, state: nt.State):
         """
         Log the current simulation state for rendering.
 
         For shape instances on CUDA, the batched path computes transforms and
         copies them to shared pinned memory. Opacity dirty tracking also copies
-        two flags and conditionally launches the opacity repack kernel.
+        small change flags and conditionally uploads changed appearance data.
         Everything else (capsules, SDF, particles, joints, …) uses the standard path.
 
         Args:
@@ -1839,8 +2161,6 @@ class ViewerGL(ViewerBase):
         if self.model is None:
             return
 
-        self._sync_shape_colors_from_model()
-
         use_packed_cuda = (
             self._packed_vbo_xforms is not None
             and self.device.is_cuda
@@ -1849,6 +2169,8 @@ class ViewerGL(ViewerBase):
             and self._shape_opacity_update_flags is not None
             and self._shape_opacity_update_flags_host is not None
         )
+        if not use_packed_cuda:
+            self._sync_shape_colors_from_model()
 
         if self.model_changed:
             if self._shape_batches_have_transparency:
@@ -1863,52 +2185,27 @@ class ViewerGL(ViewerBase):
             self._sync_shape_opacities_from_model()
 
         if use_packed_cuda:
-            opacity_check_enabled = 0 if self.model_changed and not self._shape_batches_have_transparency else 1
-            if opacity_check_enabled:
-                self._shape_opacity_update_flags.zero_()
-
-            # ---- Single kernel over all model shapes, scatter-write to grouped output ----
-            wp.launch(
-                _compute_shape_vbo_xforms,
-                dim=self.model.shape_count,
-                inputs=[
-                    self.model.shape_transform,
-                    self.model.shape_body,
-                    state.body_q,
-                    self.model.shape_scale,
-                    self.model.shape_type,
-                    self.model.shape_world,
-                    self.world_offsets,
-                    self.layer.xform,
-                    self._packed_write_indices,
-                    self.model.shape_opacity,
-                    self.model_shape_opacity,
-                    self._shape_opacity_update_flags,
-                    opacity_check_enabled,
-                ],
-                outputs=[self._packed_world_xforms, self._packed_vbo_xforms],
-                device=self.device,
-                record_tape=False,
-            )
-            wp.copy(self._packed_vbo_xforms_host, self._packed_vbo_xforms)
-            if opacity_check_enabled:
-                wp.copy(self._shape_opacity_update_flags_host, self._shape_opacity_update_flags)
-            wp.synchronize()  # copy is async (pinned destination), must sync before CPU read
-
-            if opacity_check_enabled:
-                opacity_flags = self._shape_opacity_update_flags_host.numpy()
-                if int(opacity_flags[1]) != 0:
-                    self._rebuild_shape_batches_for_opacity_groups()
-                    return self.log_state(state)
-                if int(opacity_flags[0]) != 0:
-                    self._sync_shape_opacities_from_model()
+            self._prepare_shape_transforms(state)
+            opacity_flags = self._shape_opacity_update_flags_host.numpy()
+            if int(opacity_flags[1]) != 0:
+                self._rebuild_shape_batches_for_opacity_groups()
+                return self.log_state(state)
+            if int(opacity_flags[0]) != 0:
+                self._sync_shape_opacities_from_model()
+            if int(opacity_flags[2]) != 0:
+                for shapes in self._shape_instances.values():
+                    shapes.colors_changed = True
 
             # ---- Upload pinned host slices to GL per instancer ----
             host_np = self._packed_vbo_xforms_host.numpy()
 
             layer_hidden = self._layer_force_hidden()
-            for key, shapes, offset, count in self._packed_groups:
-                visible = self._should_show_shape(shapes.flags, shapes.static, shapes.geo_type) and not layer_hidden
+            for _key, shapes, offset, count in self._packed_groups:
+                visible = (
+                    self._should_show_shape(shapes.flags, shapes.static, shapes.geo_type)
+                    and not layer_hidden
+                    and count > 0
+                )
                 colors = shapes.colors if self.model_changed or shapes.colors_changed else None
                 opacities = (
                     shapes.opacities
@@ -1917,28 +2214,16 @@ class ViewerGL(ViewerBase):
                 )
                 materials = shapes.materials if self.model_changed else None
 
-                if key in self._capsule_keys:
-                    self.log_capsules(
-                        shapes.name,
-                        shapes.mesh,
-                        shapes.world_xforms,
-                        shapes.scales,
+                instancer = self.objects.get(shapes.name)
+                if instancer is not None:
+                    instancer.hidden = not visible
+                    instancer.update_from_pinned(
+                        host_np[offset : offset + count],
+                        count,
                         colors,
                         materials,
-                        opacities=opacities,
-                        hidden=not visible,
+                        opacities,
                     )
-                else:
-                    instancer = self.objects.get(shapes.name)
-                    if instancer is not None:
-                        instancer.hidden = not visible
-                        instancer.update_from_pinned(
-                            host_np[offset : offset + count],
-                            count,
-                            colors,
-                            materials,
-                            opacities,
-                        )
 
                 shapes.colors_changed = False
                 shapes.opacities_changed = False
@@ -1965,24 +2250,17 @@ class ViewerGL(ViewerBase):
             self.log_lines("picking_line", None, None, None)
             return
 
-        # Get the picked body index
-        pick_body_idx = self.picking.pick_body.numpy()[0]
-        if pick_body_idx < 0:
-            self.log_lines("picking_line", None, None, None)
-            return
-
+        pick_body_idx = self.picking.pick_body
         # Get the pick target and current picked point on geometry (in physics space)
-        pick_state = self.picking.pick_state.numpy()
-
-        pick_target = pick_state[0]["picking_target_world"]
-        picked_point = pick_state[0]["picked_point_world"]
+        pick_target = self.picking.pick_target
+        picked_point = self.picking.pick_point
 
         # Apply world offset to convert from physics space to visual space
         if self.world_offsets is not None and self.world_offsets.shape[0] > 0:
             if self.model.body_world is not None:
                 body_world_idx = self.model.body_world.numpy()[pick_body_idx]
                 if body_world_idx >= 0 and body_world_idx < self.world_offsets.shape[0]:
-                    world_offset = self.world_offsets.numpy()[body_world_idx]
+                    world_offset = wp.vec3(*self.world_offsets.numpy()[body_world_idx])
                     pick_target = pick_target + world_offset
                     picked_point = picked_point + world_offset
 
@@ -2001,11 +2279,44 @@ class ViewerGL(ViewerBase):
         """
         Begin a new frame (calls parent implementation).
 
+        With history recording enabled in the inspection workspace, the State,
+        contacts, points, and lines logged until :meth:`end_frame` are recorded
+        for this time. While the timeline replays history, those logging calls
+        display the recorded frame instead of their arguments.
+
         Args:
-            time: Current simulation time.
+            time: Current simulation time [s].
         """
         super().begin_frame(time)
         self._gizmo_log = {}
+        if self._history is not None:
+            self._history.begin_frame(time)
+
+    @override
+    @_recorded("contacts")
+    def log_contacts(
+        self,
+        contacts: nt.Contacts,
+        state: nt.State,
+        *,
+        observables: nt.solvers.SolverBase.Observables | None = None,
+    ):
+        """Render contact visualizations; see :meth:`ViewerBase.log_contacts`.
+
+        While the timeline replays history, the recorded contacts, contact
+        State, and solver observables of that frame are displayed instead.
+        """
+        super().log_contacts(contacts, state, observables=observables)
+
+    @override
+    @_recorded("observables")
+    def log_observables(self, observables: nt.solvers.SolverBase.Observables | None) -> None:
+        """Log solver observables for inspection; see :meth:`ViewerBase.log_observables`.
+
+        While the timeline replays history, the recorded solver observables of
+        that frame are displayed instead.
+        """
+        super().log_observables(observables)
 
     @override
     def end_frame(self):
@@ -2019,6 +2330,8 @@ class ViewerGL(ViewerBase):
         destroyed results in a crash (access violation).  Therefore we check
         whether an exit was requested and early-out before touching GL if so.
         """
+        if self._history is not None:
+            self._history.end_frame()
         self._update()
         self._frame_count += 1
 
@@ -2031,7 +2344,7 @@ class ViewerGL(ViewerBase):
             state: The current simulation state.
         """
         if self.picking_enabled and self.picking is not None:
-            self.picking._apply_picking_force(state)
+            self.picking.apply_force(state)
 
         if self.wind is not None:
             self.wind._apply_wind_force(state)
@@ -2051,31 +2364,93 @@ class ViewerGL(ViewerBase):
         if self.wind is not None:
             self.wind.update(dt)
 
-        try:
-            # If the window was closed during event processing, skip rendering
-            if self.renderer.has_exit():
-                return
+        fullscreen_name = self._image_logger.pop_fullscreen()
 
-            # Fullscreen image logs are frame-scoped so stale sensor output cannot
-            # keep replacing the 3D scene after an example stops logging it.
-            main_image_name = self._main_image_name
-            if main_image_name is not None:
-                texture = self._image_logger.get_texture(main_image_name, fullscreen=True)
-                if texture is None:
-                    self.renderer.render_texture(None, 0, 0)
-                else:
-                    self.renderer.render_texture(*texture)
+        # If the window was closed during event processing, skip rendering
+        if self.renderer.has_exit():
+            return
+
+        if self.gui:
+            self.gui.prepare_frame()
+            if self.gui.workspace_enabled and self.gui.workspace is not None:
+                self.gui.workspace.viewport_controls.sync()
+        if not self.show_ui or self.gui is None or not getattr(self.gui, "workspace_enabled", False):
+            self.renderer._workspace_rect = None
+            self.renderer._selection_instances = ()
+            self.renderer._joint_triangles = None
+            self.camera.width = self.renderer._screen_width
+            self.camera.height = self.renderer._screen_height
+        if self.gui and self.gui._frame_camera_pending and self._last_state is not None:
+            self.gui._frame_camera_pending = False
+            # A scene that set its own camera after the previous one was cleared keeps it.
+            if self._camera_revision == self._scene_camera_revision:
+                self.gui.frame_camera_on_model(selection=False)
+        if self.renderer.has_exit():
+            return
+
+        if self.gui:
+            self.gui.update_camera_follow(self.renderer.is_key_down)
+
+        workspace = getattr(self.gui, "workspace", None)
+        viewport_visible = not self.show_ui or workspace is None or workspace.dockspace.viewport_visible
+        if not viewport_visible:
+            # Inactive viewport tabs do not need scene or shadow rasterization.
+            self.renderer.render_texture(None)
+        elif self.is_rendering_paused():
+            frame = self._displayed_frame
+            self.renderer.render_texture(frame.texture, frame.width, frame.height, flip_y=False)
+        elif fullscreen_name is not None:
+            texture = self._image_logger.get_texture(fullscreen_name, fullscreen=True)
+            self.renderer.render_texture(*(texture or (None, 0, 0)))
+            self._has_rendered_frame = texture is not None
+        else:
+            self.renderer.render(self.camera, self.objects, self.lines, self.wireframe_shapes, self.arrows)
+            self._has_rendered_frame = True
+        self._scene_rendered = viewport_visible and not self.is_rendering_paused() and fullscreen_name is None
+
+        if viewport_visible and not self.is_rendering_paused():
+            if self._has_rendered_frame:
+                x, y, width, height = self.renderer._get_scene_viewport()
+                self._displayed_frame.store(self.renderer._frame_texture, width, height, source_x=x, source_y=y)
             else:
-                self.renderer.render(self.camera, self.objects, self.lines, self.wireframe_shapes, self.arrows)
+                self._displayed_frame.clear()
 
-            if self.gui:
-                self.gui.render_frame(update_fps=True)
+        if self.gui:
+            self.gui.render_prepared_frame()
 
-            self.renderer.present()
+        self.renderer.present()
+
+    @override
+    def set_rendering_paused(self, paused: bool) -> None:
+        """See :meth:`newton.viewer.ViewerBase.set_rendering_paused`."""
+        if bool(paused) == self.is_rendering_paused():
+            return
+        self._rendering_paused = bool(paused)
+        if paused:
+            if self.picking is not None:
+                self.picking.release()
+            if self.gui is not None:
+                self.gui.on_rendering_paused()
+
+    @override
+    def _render_scene_at_window_size(self) -> None:
+        """Render the scene into the whole frame target with the window's aspect ratio."""
+        renderer, camera = self.renderer, self.camera
+        rect, size = renderer._workspace_rect, (camera.width, camera.height)
+        renderer._workspace_rect = None
+        camera.width, camera.height = renderer._screen_width, renderer._screen_height
+        try:
+            renderer.render(camera, self.objects, self.lines, self.wireframe_shapes, self.arrows)
         finally:
-            self._main_image_name = None
+            renderer._workspace_rect = rect
+            camera.width, camera.height = size
 
-    def get_frame(self, target_image: wp.array | None = None, render_ui: bool = False) -> wp.array:
+    def get_frame(
+        self,
+        *,
+        output: wp.array3d[wp.uint8] | None = None,
+        render_ui: bool = False,
+    ) -> wp.array3d[wp.uint8]:
         """
         Retrieve the last rendered frame.
 
@@ -2084,19 +2459,34 @@ class ViewerGL(ViewerBase):
         memory.
 
         Args:
-            target_image:
+            output:
                 Optional pre-allocated Warp array with shape `(height, width, 3)`
                 and dtype `wp.uint8`. If `None`, a new array will be created.
-            render_ui: Whether to render the UI.
+            render_ui: Whether to render the UI. If False, the scene fills the
+                whole frame even when the inspection workspace shows it in a
+                docked viewport; ViewerGL then renders the scene once more at
+                window size for the capture. If True, the frame shows the
+                window as displayed, with the scene inside the docked viewport.
 
         Returns:
             wp.array: RGB image data on the viewer device with shape
                 `(height, width, 3)` and dtype `wp.uint8`. Origin is top-left
                 (OpenGL's bottom-left is flipped).
+                If supplied, returns ``output``.
+
+        Raises:
+            RuntimeError: Rendering is paused before an image has been displayed.
         """
+        if self.is_rendering_paused() and not self._has_rendered_frame:
+            raise RuntimeError("Frame capture requires at least one displayed frame")
 
         gl = RendererGL.gl
         w, h = self.renderer._screen_width, self.renderer._screen_height
+        # The workspace rasterizes the scene only inside its docked viewport.
+        # Scene-only captures keep the window's framing, as with the legacy GUI.
+        full_window = not render_ui and self.renderer._workspace_rect is not None and self._scene_rendered
+        if full_window:
+            self._render_scene_at_window_size()
 
         # Lazy initialization of PBO (Pixel Buffer Object).
         if self._pbo is None:
@@ -2119,13 +2509,19 @@ class ViewerGL(ViewerBase):
             # Set alignment once.
             gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1)
 
-        # GPU-to-GPU readback into PBO.
+        # UI documents sample the scene texture. Capture into a separate target
+        # to avoid reading and writing that texture in the same draw call.
         assert self.renderer._frame_fbo is not None
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.renderer._frame_fbo)
+        if render_ui and self.gui and (self.show_ui or self.gui._loading_splash_active):
+            capture = self._ui_capture_frame
+            capture.store(self.renderer._frame_texture, w, h)
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, capture._fbo)
+            gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, capture.texture, 0)
+            # Reuse the displayed UI commands; capturing must not run actions twice.
+            self.gui.ui.render()
+        else:
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.renderer._frame_fbo)
         gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, self._pbo)
-
-        if render_ui and self.gui:
-            self.gui.render_frame(update_fps=False)
 
         gl.glReadPixels(0, 0, w, h, gl.GL_RGB, gl.GL_UNSIGNED_BYTE, ctypes.c_void_p(0))
 
@@ -2142,6 +2538,9 @@ class ViewerGL(ViewerBase):
 
         gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, 0)
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0)
+        if full_window:
+            # The docked viewport and UI captures sample this texture.
+            self.renderer.render(self.camera, self.objects, self.lines, self.wireframe_shapes, self.arrows)
 
         if self.device.is_cuda:
             assert self._wp_pbo is not None
@@ -2150,22 +2549,22 @@ class ViewerGL(ViewerBase):
             assert self._pbo_host_buffer is not None
             buf = self._pbo_host_buffer
 
-        if target_image is None:
-            target_image = wp.empty(
+        if output is None:
+            output = wp.empty(
                 shape=(h, w, 3),
                 dtype=wp.uint8,  # pyright: ignore[reportArgumentType]
                 device=self.device,
             )
 
-        if target_image.shape != (h, w, 3):
-            raise ValueError(f"Shape of `target_image` must be ({h}, {w}, 3), got {target_image.shape}")
+        if output.shape != (h, w, 3):
+            raise ValueError(f"Shape of `output` must be ({h}, {w}, 3), got {output.shape}")
 
         # Launch the RGB kernel.
         wp.launch(
             copy_rgb_frame_uint8,
             dim=(w, h),
             inputs=[buf, w, h],
-            outputs=[target_image],
+            outputs=[output],
             device=self.device,
         )
 
@@ -2173,7 +2572,7 @@ class ViewerGL(ViewerBase):
             assert self._wp_pbo is not None
             self._wp_pbo.unmap()
 
-        return target_image
+        return output
 
     @override
     def is_running(self) -> bool:
@@ -2209,14 +2608,30 @@ class ViewerGL(ViewerBase):
         Return True if the loop should advance one step.
 
         Consumes a pending single-step request, so call exactly once per frame.
+        While the inspection timeline replays recorded history, the step advances
+        playback instead and this returns False; stepping resumes once playback
+        reaches the newest recorded frame.
         """
-        if not self._paused:
-            self._step_requested = False
-            return True
-        if self._step_requested:
-            self._step_requested = False
-            return True
-        return False
+        if self._paused and not self._step_requested:
+            return False
+        self._step_requested = False
+        history = self._history
+        if history is not None and history.replaying:
+            history.advance(1 if not self._paused else 1 / history.playback_speed)
+            return False
+        return True
+
+    def _configure_example_browser(
+        self, tree: dict[str, list[tuple[str, str]]], callback: Callable[[str], None]
+    ) -> None:
+        """List Newton examples in the GUI for the example runner.
+
+        Args:
+            tree: Example names and module paths grouped by category.
+            callback: Function called with the selected module path.
+        """
+        if self.gui is not None:
+            self.gui.configure_example_browser(tree, callback)
 
     def set_reset_callback(self, callback: Callable[[], None] | None) -> None:
         """Register a callback invoked when the user clicks the Reset button.
@@ -2232,10 +2647,21 @@ class ViewerGL(ViewerBase):
         Close the viewer and clean up resources.
         """
         self._plot_logger.clear()
+        self._displayed_frame.clear()
+        self._ui_capture_frame.clear()
         self._invalidate_pbo()
+        if getattr(self, "gui", None) is not None:
+            self.gui.close_console()
+        workspace = getattr(getattr(self, "gui", None), "workspace", None)
+        if workspace is not None:
+            workspace.detach()
         if self._image_logger is not None:
             self._image_logger.clear()
         self._destroy_render_geometry()
+        if self.gui is not None:
+            # GUI textures must be released before their GL context is closed.
+            self.renderer._make_current()
+            self.gui.ui.shutdown()
         self.renderer.close()
 
     @property
@@ -2339,7 +2765,9 @@ class ViewerGL(ViewerBase):
             scroll_x: Horizontal scroll delta.
             scroll_y: Vertical scroll delta.
         """
-        if self.gui:
+        # With ImGui, mouse input is routed during prepare_frame() so the
+        # camera and gizmos see the same processed events and hover state.
+        if self.gui and not self.gui.is_available:
             self.gui.handle_mouse_scroll(scroll_y, is_ctrl_down=self._is_ctrl_down())
 
     def _to_framebuffer_coords(self, x: float, y: float) -> tuple[float, float]:
@@ -2362,7 +2790,7 @@ class ViewerGL(ViewerBase):
             button: Mouse button pressed.
             modifiers: Modifier keys.
         """
-        if self.gui:
+        if self.gui and not self.gui.is_available:
             self.gui.handle_mouse_press(x, y, button, self._to_framebuffer_coords)
 
     def on_mouse_release(self, x: float, y: float, button: int, modifiers: int):
@@ -2375,7 +2803,7 @@ class ViewerGL(ViewerBase):
             button: Mouse button released.
             modifiers: Modifier keys.
         """
-        if self.gui:
+        if self.gui and not self.gui.is_available:
             self.gui.handle_mouse_release(x, y, button)
 
     def on_mouse_drag(
@@ -2398,7 +2826,7 @@ class ViewerGL(ViewerBase):
             buttons: Mouse buttons pressed.
             modifiers: Modifier keys.
         """
-        if self.gui:
+        if self.gui and not self.gui.is_available:
             self.gui.handle_mouse_drag(x, y, dx, dy, buttons, self._to_framebuffer_coords, modifiers)
 
     def on_mouse_motion(self, x: float, y: float, dx: float, dy: float):
@@ -2422,17 +2850,18 @@ class ViewerGL(ViewerBase):
             modifiers: Modifier keys.
         """
         if self.gui:
-            self.gui.handle_key_press(symbol, close_fn=self.renderer.close)
+            self.gui.handle_key_press(symbol, close_fn=self.renderer.close, modifiers=modifiers)
 
     def on_key_release(self, symbol: int, modifiers: int):
         """
-        Handle key release events (not used).
+        Release momentary camera controls.
 
         Args:
             symbol: Released key code.
             modifiers: Active modifier bitmask for this event.
         """
-        pass
+        if self.gui:
+            self.gui.handle_key_release(symbol)
 
     def _update_camera(self, dt: float):
         """
@@ -2474,34 +2903,12 @@ class ViewerGL(ViewerBase):
         """Propagate the current DPI to all DPI-dependent layout state.
 
         ``dpi_scale`` is the raw pyglet ``on_scale`` value when available. We
-        resolve it against the current framebuffer/window ratio once here, then
-        feed that same value to both UI and ImageLogger.
+        resolve it against the current framebuffer/window ratio before handing
+        it to the UI.
         """
         resolved_scale = self._resolve_dpi_scale(dpi_scale)
         if self.ui is not None and self.ui.is_available:
-            resolved_scale = self.ui.refresh_dpi(resolved_scale)
-        if self._image_logger is not None:
-            self._image_logger._sidebar_width_px = _SIDEBAR_WIDTH_PX * resolved_scale
-            self._image_logger.dpi_scale = resolved_scale
-
-    def _dpi_scale(self) -> float:
-        """Return the current DPI scale.
-
-        Falls back to ``window.scale`` (pyglet's documented HiDPI API) and
-        then the framebuffer/window-size ratio when the ImGui UI is not yet
-        available (e.g. during ``__init__`` before the UI is created, or in
-        headless mode). On macOS Retina ``window.scale`` is the only signal
-        that yields a value > 1.0 because pyglet reports both sizes in
-        physical pixels there.
-        """
-        ui = getattr(self, "ui", None)
-        if ui is not None and ui.is_available:
-            return ui.dpi_scale
-        return self._detect_window_dpi_scale()
-
-    def _detect_window_dpi_scale(self) -> float:
-        """Return the current DPI scale from pyglet window APIs."""
-        return self._resolve_dpi_scale()
+            self.ui.refresh_dpi(resolved_scale)
 
     def _resolve_dpi_scale(self, dpi_scale: float | None = None) -> float:
         """Return one DPI scale resolved from event and window signals."""
@@ -2530,38 +2937,22 @@ class ViewerGL(ViewerBase):
         except (TypeError, ValueError):
             return 1.0
 
-    def _sidebar_width_fb_px(self) -> float:
-        """Sidebar width in framebuffer pixels, scaled by the current DPI."""
-        return _SIDEBAR_WIDTH_PX * self._dpi_scale()
-
     def _ui_populate_rendering_panel(self, imgui):
         """Render GL-specific items inside the Rendering Options panel section."""
-        # Sky rendering
-        _changed, self.renderer.draw_sky = imgui.checkbox("Sky", self.renderer.draw_sky)
-
-        # Shadow rendering
-        _changed, self.renderer.draw_shadows = imgui.checkbox("Shadows", self.renderer.draw_shadows)
-
-        # Wireframe mode
-        _changed, self.renderer.draw_wireframe = imgui.checkbox("Wireframe", self.renderer.draw_wireframe)
+        if not self.gui or not self.gui.workspace_enabled:
+            for name, label in (("draw_sky", "Sky"), ("draw_shadows", "Shadows"), ("draw_wireframe", "Wireframe")):
+                self._edit_display_option(self.renderer, name, imgui.checkbox, label)
 
         def _edit_color3(label: str, color: tuple[float, float, float]) -> tuple[bool, tuple[float, float, float]]:
-            """Normalize color_edit3 input/output across imgui_bundle versions."""
-            if _IMGUI_BUNDLE_IMVEC4_COLOR_EDIT3:
-                changed, updated_color = imgui.color_edit3(label, imgui.ImVec4(*color, 1.0))
-                return changed, (updated_color.x, updated_color.y, updated_color.z)
-
-            changed, updated_color = imgui.color_edit3(label, color)
-            return changed, (updated_color[0], updated_color[1], updated_color[2])
+            changed, updated_color = imgui.color_edit3(label, imgui.ImVec4(*color, 1.0))
+            return changed, (updated_color.x, updated_color.y, updated_color.z)
 
         # Light color
-        _changed, self.renderer._light_color = _edit_color3("Light Color", self.renderer._light_color)
+        self._edit_display_option(self.renderer, "_light_color", _edit_color3, "Light Color")
         # Sky color
-        _changed, self.renderer.sky_upper = _edit_color3("Sky Color", self.renderer.sky_upper)
+        self._edit_display_option(self.renderer, "sky_upper", _edit_color3, "Sky Color")
         # Ground color
-        _changed, self.renderer.sky_lower = _edit_color3("Ground Color", self.renderer.sky_lower)
-
-        self._image_logger.draw_controls()
+        self._edit_display_option(self.renderer, "sky_lower", _edit_color3, "Ground Color")
 
     def _ui_populate_layers_panel(self, imgui):
         """Top-level Layers panel — toggle visibility of overlaid solvers/models.

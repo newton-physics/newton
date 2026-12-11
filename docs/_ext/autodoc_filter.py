@@ -6,6 +6,9 @@ from __future__ import annotations
 import sys
 from typing import Any
 
+from sphinx.ext.autodoc import ClassDocumenter
+from sphinx.pycode import ModuleAnalyzer
+
 # NOTE: This file is *imported by Sphinx* when building the docs.
 # It must therefore avoid heavy third-party imports that might not be
 # available in the documentation environment.
@@ -15,8 +18,40 @@ from typing import Any
 # Skip handler implementation
 
 
+class _ClassDocumenter(ClassDocumenter):
+    """Keep None-valued members only when their declarations are documented, and hide deprecated aliases."""
+
+    def filter_members(self, members, want_all):
+        documented = self._documented_attributes()
+        return [
+            (name, member, isattr or name in documented)
+            for name, member, isattr in super().filter_members(members, want_all)
+            if (member is not None or isattr or name in documented) and not self._is_deprecated_alias(name)
+        ]
+
+    def _documented_attributes(self) -> set[str]:
+        """Return attributes documented in the class source under its defining name.
+
+        Sphinx matches attribute comments against the documented path, which misses
+        classes exposed under another name, such as a class alias in another class.
+        """
+        qualname = getattr(self.object, "__qualname__", None)
+        if not qualname or qualname == ".".join(self.objpath):
+            return set()
+        try:
+            attr_docs = ModuleAnalyzer.for_module(self.object.__module__).find_attr_docs()
+        except Exception:
+            return set()
+        return {name for namespace, name in attr_docs if namespace == qualname}
+
+    def _is_deprecated_alias(self, name: str) -> bool:
+        """Return whether *name* is a public alias of a private class, which the API pages omit."""
+        raw = getattr(self.object, "__dict__", {}).get(name)
+        return isinstance(raw, type) and raw.__name__.startswith("_") and not name.startswith("_")
+
+
 def _should_skip_member(
-    app: Any,  # Sphinx application (unused)
+    app: Any,  # Sphinx application
     what: str,
     name: str,
     obj: Any,
@@ -56,6 +91,10 @@ def _should_skip_member(
     doc = getattr(obj, "__doc__", None)
 
     if not doc:
+        # ClassDocumenter checks source documentation for None-valued fields.
+        if obj is None and what == "class":
+            return None
+
         # Keep an undocumented callable **only** if it overrides a documented
         # attribute from a base-class.  This covers cases like ``step`` in
         # solver subclasses while still hiding brand-new helpers that have no
@@ -89,6 +128,7 @@ def _should_skip_member(
 def setup(app):  # type: ignore[override]
     """Hook into the Sphinx build."""
 
+    app.add_autodocumenter(_ClassDocumenter, override=True)
     app.connect("autodoc-skip-member", _should_skip_member)
     # Tell Sphinx our extension is parallel-safe.
     return {

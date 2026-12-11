@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import json
 import os
 import re
@@ -14,6 +15,8 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import warp as wp
+from asv_runner.benchmarks.time import TimeBenchmark
+from asv_runner.statistics import compute_stats
 
 ASV_DIR = Path(__file__).parents[1]
 ROOT = ASV_DIR.parent
@@ -38,12 +41,13 @@ try:
     from run_pr_benchmarks import build_pr_config, load_benchmark_patterns
     from simulation import (
         bench_anymal,
+        bench_cloth,
         bench_contacts,
         bench_kamino,
         bench_mujoco,
         bench_quadruped_xpbd,
         bench_selection,
-        bench_sensor_tiled_camera,
+        bench_sensor_camera,
     )
 
     _DEFERRED_WORKLOAD_MODULES_AFTER_METRIC_IMPORT = {name: name in sys.modules for name in _DEFERRED_WORKLOAD_MODULES}
@@ -51,6 +55,7 @@ try:
     import benchmark_kamino
     from benchmark_kamino import DRLegsBenchmarkWorkload
     from benchmark_mujoco import Example as MuJoCoExample
+    from setup import bench_model
 finally:
     for _name, _value in _WARP_CONFIG_BEFORE_BENCHMARK_IMPORTS.items():
         setattr(wp.config, _name, _value)
@@ -72,7 +77,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 "update_sys_path(root); "
                 "benchmarks = disc_benchmarks(root); "
                 "data = [{key: getattr(benchmark, key, None) "
-                "for key in ('name', 'params', 'repeat', 'rounds')} "
+                "for key in ('name', 'params', 'repeat', 'rounds', 'setup_cache_key')} "
                 "for benchmark in benchmarks]; "
                 "print('ASV_INVENTORY=' + json.dumps(data))"
             )
@@ -165,7 +170,19 @@ class TestSimulationBenchmarks(unittest.TestCase):
         """Cover selector crossovers, duplicate-heavy hulls, and every convex type."""
         self.assertEqual(
             tuple(bench_contacts.FastConvexCollision.params[0]),
-            (("hulls", 56), ("hulls_duplicate", 192), ("mixed", 191)),
+            (
+                ("hulls", 56),
+                ("hulls_duplicate", 192),
+                ("mixed", 64),
+                ("mixed", 153),
+                ("mixed", 191),
+                ("plane_hulls", 64),
+                ("plane_hulls", 512),
+                ("hulls_plane", 4),
+                ("hulls_plane", 56),
+                ("mixed_plane", 16),
+                ("mixed_plane", 64),
+            ),
         )
         self.assertEqual(
             {shape for pair in bench_contacts.MIXED_CONVEX_PAIR_TYPES for shape in pair},
@@ -202,6 +219,83 @@ class TestSimulationBenchmarks(unittest.TestCase):
             self.assertIn(benchmark_name, inventory)
             self.assertFalse(any(pattern.search(benchmark_name) for pattern in patterns), benchmark_name)
 
+    def test_steel_benchmarks_stay_out_of_pr_gate(self):
+        """Discover every Steel benchmark and keep them all out of the PR gate."""
+        benchmark_names = (
+            "simulation.bench_steel.SteelFrictionPatches.time_simulate",
+            "simulation.bench_steel.SteelFrictionPatchBuild.time_build",
+            "simulation.bench_steel.SteelFrictionPair.time_pair_update",
+            "simulation.bench_steel.SteelContactTorsionPreparation.time_prepare",
+        )
+        inventory = {entry["name"]: entry["params"] for entry in self._discover_benchmarks(pr_gate=False)}
+        patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
+        for benchmark_name in benchmark_names:
+            with self.subTest(benchmark_name=benchmark_name):
+                self.assertIn(benchmark_name, inventory)
+                # ASV also matches --bench against each parameterized name, e.g. "name(4, 'patch')".
+                names = [benchmark_name] + [
+                    f"{benchmark_name}({', '.join(case)})" for case in itertools.product(*inventory[benchmark_name])
+                ]
+                self.assertGreater(len(names), 1)
+                for name in names:
+                    self.assertFalse(any(pattern.search(name) for pattern in patterns), name)
+
+    def test_deformable_rigid_collision_benchmarks_stay_out_of_pr_gate(self):
+        """Keep nightly collisions out of the gate with finite timing statistics."""
+        benchmark_names = (
+            "simulation.bench_cloth.DeformableRigidCollision.time_collide",
+            "simulation.bench_cloth.DeformableRigidCollisionScale.time_collide",
+        )
+        inventory = {entry["name"]: entry for entry in self._discover_benchmarks(pr_gate=False)}
+        patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
+        for benchmark_name in benchmark_names:
+            with self.subTest(benchmark_name=benchmark_name):
+                self.assertIn(benchmark_name, inventory)
+                self.assertFalse(any(pattern.search(benchmark_name) for pattern in patterns))
+                benchmark = inventory[benchmark_name]
+                sample_count = benchmark["rounds"] * benchmark["repeat"]
+                samples = [0.01 + 0.001 * index for index in range(sample_count)]
+                _, stats = compute_stats(samples, number=1)
+                self.assertTrue(np.isfinite([stats["ci_99_a"], stats["ci_99_b"]]).all())
+        coarse_name = "simulation.bench_cloth.FastDeformableRigidCoarseCloth.time_collide"
+        self.assertIn(coarse_name, inventory)
+        self.assertEqual(inventory[coarse_name]["rounds"], 2)
+        self.assertTrue(any(pattern.search(coarse_name) for pattern in patterns))
+        self.assertEqual(
+            {case[1] for case in bench_cloth.FastDeformableRigidCoarseCloth.params[0]},
+            {"box", "capsule", "mesh"},
+        )
+        vbd_name = "simulation.bench_cloth.FastDeformableRigidCoarseClothVBD.time_simulate"
+        self.assertIn(vbd_name, inventory)
+        self.assertEqual(inventory[vbd_name]["rounds"], 2)
+        self.assertTrue(any(pattern.search(vbd_name) for pattern in patterns))
+        self.assertIn(
+            ("box_coarse_cloth_256", "box", 8, 256, 1, False),
+            bench_cloth.FastDeformableRigidCoarseClothVBD.params[0],
+        )
+
+    def test_deformable_rigid_benchmark_rejects_overflow(self):
+        """Reject each truncated contact stream but allow exactly full buffers."""
+        benchmark = bench_cloth.DeformableRigidCollision()
+        benchmark.pipeline = SimpleNamespace(broad_phase_pair_count=self._FakeArray([8]), shape_pairs_max=8)
+        benchmark.contacts = SimpleNamespace(
+            rigid_contact_count=self._FakeArray([8]),
+            rigid_contact_max=8,
+            soft_contact_count=self._FakeArray([8]),
+            soft_contact_max=8,
+        )
+        benchmark._verify_contact_capacity()
+        for label, counter in (
+            ("candidate pairs", benchmark.pipeline.broad_phase_pair_count),
+            ("rigid contacts", benchmark.contacts.rigid_contact_count),
+            ("soft contacts", benchmark.contacts.soft_contact_count),
+        ):
+            with self.subTest(counter=label):
+                counter.values[0] = 9
+                with self.assertRaisesRegex(RuntimeError, f"overflows {label}: 9 > 8"):
+                    benchmark._verify_contact_capacity()
+                counter.values[0] = 8
+
     def test_deformable_collision_benchmark_is_in_pr_gate(self):
         """Keep the large-scene deformable collision benchmark in the PR gate."""
         benchmark_name = "simulation.bench_cloth.FastDeformableSelfCollision.time_detect"
@@ -228,6 +322,26 @@ class TestSimulationBenchmarks(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "bodies per world for kitchen"):
             benchmark._validate_workload(incomplete_kitchen_workload, world_count)
 
+    def test_random_init_stays_in_limits_and_matches_targets(self):
+        """Keep randomized poses from saturating the joint drives."""
+        world_count, root_coords, root_dofs = 3, 7, 6
+
+        def build_and_check(target_name, target_start):
+            builder = MuJoCoExample.create_model_builder("humanoid", world_count, randomize=True, seed=123)
+            joint_q = np.array(builder.joint_q).reshape(world_count, -1)[:, root_coords:]
+            target = np.array(getattr(builder, target_name)).reshape(world_count, -1)[:, target_start:]
+            lower = np.array(builder.joint_limit_lower).reshape(world_count, -1)[:, root_dofs:]
+            upper = np.array(builder.joint_limit_upper).reshape(world_count, -1)[:, root_dofs:]
+
+            self.assertTrue(np.all(joint_q >= lower) and np.all(joint_q <= upper))
+            np.testing.assert_array_equal(target, joint_q)
+            self.assertFalse(np.array_equal(joint_q[0], joint_q[1]))
+
+        build_and_check("joint_target_q", root_coords)
+        # Older Newton revisions keep the position targets in dof layout; the velocity targets stand in for them.
+        with patch("benchmark_mujoco._target_q", lambda owner: owner.joint_target_qd):
+            build_and_check("joint_target_qd", root_dofs)
+
     def test_mujoco_step_falls_back_when_cuda_graph_is_unavailable(self):
         """Fall back to eager MuJoCo stepping without a captured graph."""
         example = MuJoCoExample.__new__(MuJoCoExample)
@@ -250,6 +364,52 @@ class TestSimulationBenchmarks(unittest.TestCase):
         capture_launch.assert_not_called()
         self.assertEqual(example.benchmark_time, 0.25)
         self.assertEqual(example.sim_time, 0.01)
+
+    def test_mujoco_contact_observables_only_update_on_last_substep(self):
+        """Pass final-substep contact observables to the sensor without legacy exports."""
+        for substeps in (1, 2, 3):
+            with self.subTest(substeps=substeps):
+                example = MuJoCoExample.__new__(MuJoCoExample)
+                example.sim_substeps = substeps
+                example.sim_dt = 0.01
+                example.state_0, example.state_1 = Mock(), Mock()
+                example.control = Mock()
+                example.contacts = Mock()
+                example.solver = Mock()
+                example.sensor_contact = Mock()
+                example.solver_observables = Mock()
+
+                example.simulate()
+
+                self.assertEqual(example.solver.step.call_count, substeps)
+                for step_call in example.solver.step.call_args_list[:-1]:
+                    self.assertEqual(step_call.kwargs, {})
+                self.assertEqual(example.solver.step.call_args.kwargs, {"observables": example.solver_observables})
+                example.sensor_contact.update.assert_called_once_with(
+                    example.state_0, example.contacts, observables=example.solver_observables
+                )
+                example.solver.update_contacts.assert_not_called()
+
+    def test_mujoco_benchmark_supports_sensorless_steps(self):
+        """Keep sensorless workloads free of observable requests and contact exports."""
+        for substeps in (1, 2, 3):
+            with self.subTest(substeps=substeps):
+                example = MuJoCoExample.__new__(MuJoCoExample)
+                example.sim_substeps = substeps
+                example.sim_dt = 0.01
+                example.state_0, example.state_1 = Mock(), Mock()
+                example.control = Mock()
+                example.contacts = None
+                example.solver = Mock()
+                example.sensor_contact = None
+                example.solver_observables = None
+
+                example.simulate()
+
+                self.assertEqual(example.solver.step.call_count, example.sim_substeps)
+                for step_call in example.solver.step.call_args_list:
+                    self.assertEqual(step_call.kwargs, {})
+                example.solver.update_contacts.assert_not_called()
 
     def test_mujoco_kpi_requires_cuda_graph(self):
         """Reject KPI workloads that fail CUDA graph capture."""
@@ -293,6 +453,147 @@ class TestSimulationBenchmarks(unittest.TestCase):
         self.assertEqual(metrics.solver_niter_mean, 3.0)
         self.assertEqual(metrics.solver_niter_max, 5.0)
 
+    def test_initialize_kpis_discard_a_matching_warmup_sample(self):
+        """Warm each measured configuration and exclude its first sample from the phase averages."""
+        cases = []
+
+        def create_example(**kwargs):
+            self.assertFalse(kwargs["randomize"])
+            case = (kwargs["robot"], kwargs["world_count"])
+            scale = 100.0 if case not in cases else 1.0
+            cases.append(case)
+            kwargs["startup_phase_times"].update(
+                model=4.0 * scale, replication=1.0 * scale, finalize=2.0 * scale, solver=3.0 * scale
+            )
+            return SimpleNamespace(graph=object(), step=Mock())
+
+        model = bench_model.KpiInitializeModel()
+        robots = ("humanoid", "g1", "cartpole", "ant")
+        world_counts = (256, 8192)
+        with (
+            patch.object(bench_model._KpiInitialize, "params", (robots, world_counts)),
+            patch.object(bench_model.wp, "get_cuda_device_count", return_value=1),
+            patch.object(bench_model, "Example", side_effect=create_example),
+            patch("benchmark_metrics.wp.synchronize_device"),
+        ):
+            metrics = model.setup_cache()
+
+        self.assertEqual(
+            cases,
+            [(robot, count) for robot in robots for count in world_counts for _ in range(model.samples + 1)],
+        )
+        self.assertEqual(set(metrics), {(robot, count) for robot in robots for count in world_counts})
+        for robot, count in metrics:
+            with self.subTest(robot=robot, world_count=count):
+                self.assertEqual(model.track_initialize_model(metrics, robot, count), 4.0)
+                self.assertEqual(model.track_mean_replication_time(metrics, robot, count), 1.0)
+                self.assertEqual(model.track_mean_finalize_time(metrics, robot, count), 2.0)
+                self.assertGreater(model.track_mean_startup_time(metrics, robot, count), 0.0)
+                self.assertEqual(bench_model.KpiInitializeSolver().track_initialize_solver(metrics, robot, count), 3.0)
+
+    def test_initialize_kpis_share_one_cache(self):
+        """Collect the model and solver KPIs once, since ASV shares an inherited ``setup_cache``."""
+        inventory = {entry["name"]: entry for entry in self._discover_benchmarks(pr_gate=False)}
+        model_key, solver_key = (
+            inventory[f"setup.bench_model.KpiInitialize{kind}.track_initialize_{kind.lower()}"]["setup_cache_key"]
+            for kind in ("Model", "Solver")
+        )
+        self.assertIsNotNone(model_key)
+        self.assertEqual(model_key, solver_key)
+
+    def test_large_world_startup_phases(self):
+        """Include finalization in model time and collision setup in solver time."""
+        benchmark = bench_model.KpiInitializeModelLargeWorld()
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+            return Mock()
+
+        builder = Mock()
+        builder.add_body.side_effect = lambda **kwargs: advance(1.0)
+        builder.finalize.side_effect = lambda: advance(2.0)
+        phases = {}
+        with (
+            patch.object(bench_model.newton, "ModelBuilder", return_value=builder),
+            patch.object(bench_model.newton.Mesh, "create_box"),
+            patch.object(bench_model.newton, "CollisionPipeline", side_effect=lambda *args, **kwargs: advance(3.0)),
+            patch.object(bench_model, "SolverXPBD", side_effect=lambda *args: advance(4.0)),
+            patch("time.perf_counter", side_effect=lambda: clock[0]),
+            patch.object(wp, "synchronize_device", side_effect=lambda: advance(0.5)),
+        ):
+            benchmark._initialize(4, phases)
+
+        self.assertEqual(phases, {"finalize": 2.5, "model": 7.0, "solver": 7.5})
+
+    def test_large_world_startup_cache_excludes_warmup(self):
+        """Average matching warm samples and expose each initialization metric."""
+        benchmark = bench_model.KpiInitializeModelLargeWorld()
+        cases = []
+        clock = [0.0]
+
+        def initialize(shape_count, phase_times=None):
+            cases.append(shape_count)
+            clock[0] += 100.0 if phase_times is None else 10.0
+            if phase_times is not None:
+                scale = len(cases) - 2
+                phase_times.update(model=4.0 * scale, finalize=2.0 * scale, solver=3.0 * scale)
+            return Mock(), Mock(), Mock()
+
+        with (
+            patch.object(benchmark, "_initialize", side_effect=initialize),
+            patch.object(wp, "get_cuda_device_count", return_value=1),
+            patch.object(wp, "ScopedDevice"),
+            patch.object(wp, "synchronize_device"),
+            patch("time.perf_counter", side_effect=lambda: clock[0]),
+        ):
+            metrics = benchmark.setup_cache()
+
+        self.assertEqual(cases, [4, 10000, 10000, 10000, 10000])
+        self.assertEqual(benchmark.track_initialize_model(metrics), 8.0)
+        self.assertEqual(benchmark.track_mean_finalize_time(metrics), 4.0)
+        self.assertEqual(benchmark.track_initialize_solver(metrics), 6.0)
+        self.assertEqual(benchmark.track_mean_startup_time(metrics), 10.0)
+
+    def test_large_world_cpu_memory_accepts_startup_cache(self):
+        """Warm only CPU without CUDA and accept optional cached timing metrics."""
+        benchmark = bench_model.KpiInitializeModelLargeWorld()
+        with (
+            patch.object(benchmark, "_initialize", return_value=(Mock(), Mock(), Mock())) as initialize,
+            patch.object(wp, "get_cuda_device_count", return_value=0),
+            patch.object(wp, "ScopedDevice") as scoped_device,
+            patch.object(wp, "synchronize_device"),
+        ):
+            self.assertIsNone(benchmark.setup_cache())
+            initialize.assert_called_once_with(4)
+            scoped_device.assert_called_once_with("cpu")
+            for metrics in (None, {"model": 1.0}):
+                benchmark.peakmem_initialize_model_cpu(metrics)
+            self.assertEqual(initialize.call_count, 3)
+            self.assertEqual(initialize.call_args.args, (10000,))
+
+    def test_large_world_startup_metrics_share_one_cache(self):
+        """Discover the phase metrics and CPU peak memory with a shared startup cache."""
+        prefix = "setup.bench_model.KpiInitializeModelLargeWorld."
+        inventory = {
+            entry["name"].removeprefix(prefix): entry
+            for entry in self._discover_benchmarks(pr_gate=False)
+            if entry["name"].startswith(prefix)
+        }
+        self.assertEqual(
+            set(inventory),
+            {
+                "track_initialize_model",
+                "track_mean_finalize_time",
+                "track_initialize_solver",
+                "track_mean_startup_time",
+                "peakmem_initialize_model_cpu",
+            },
+        )
+        cache_keys = {entry["setup_cache_key"] for entry in inventory.values()}
+        self.assertEqual(len(cache_keys), 1)
+        self.assertNotIn(None, cache_keys)
+
     def test_metric_setup_caches_skip_without_cuda(self):
         """Skip metric caches without constructing CPU workloads."""
         with (
@@ -303,6 +604,7 @@ class TestSimulationBenchmarks(unittest.TestCase):
             patch.object(bench_quadruped_xpbd, "_create_example") as create_quadruped,
         ):
             self.assertIsNone(bench_mujoco.FastCartpole().setup_cache())
+            self.assertIsNone(bench_model.KpiInitializeModel().setup_cache())
             self.assertIsNone(bench_kamino.KpiDRLegs().setup_cache())
             self.assertIsNone(bench_anymal.FastMetricsExampleAnymalPretrained().setup_cache())
             self.assertIsNone(bench_quadruped_xpbd.FastMetricsExampleQuadrupedXPBD().setup_cache())
@@ -323,11 +625,51 @@ class TestSimulationBenchmarks(unittest.TestCase):
         with (
             patch.dict(sys.modules, {"torch": None}),
             patch.object(benchmark_kamino.newton.solvers, "SolverKamino") as solver_cls,
+            patch.object(benchmark_kamino.newton, "CollisionPipeline") as pipeline_cls,
         ):
             solver_cls.Config = config_cls
             DRLegsBenchmarkWorkload.create_solver(Mock(), 0.005)
 
         solver_cls.assert_called_once()
+        self.assertIs(solver_cls.call_args.kwargs["collision_pipeline"], pipeline_cls.return_value)
+
+    def test_g1_scc_remains_available_outside_pr_gate(self):
+        """Keep small and large G1 batches outside the PR gate with bounded sampling."""
+        patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
+        for pr_gate in (False, True):
+            inventory = self._discover_benchmarks(pr_gate=pr_gate)
+            benchmarks = [benchmark for benchmark in inventory if "G1SCC" in benchmark["name"]]
+            self.assertEqual(len(benchmarks), 1)
+            benchmark = benchmarks[0]
+            self.assertFalse(any(pattern.search(benchmark["name"]) for pattern in patterns))
+            self.assertEqual(benchmark["params"], [["4", "512"]])
+            self.assertEqual((benchmark["rounds"], benchmark["repeat"]), (1, 3))
+
+    def test_g1_scc_builds_once_per_world_count(self):
+        """Avoid rebuilding and warming G1 for each ASV timing sample."""
+        workload = bench_kamino.G1SCC()
+        with (
+            patch("newton.examples.robot.example_robot_g1.Example") as example_cls,
+            patch.object(wp, "get_cuda_device_count", return_value=1),
+            patch.object(wp, "ScopedDevice"),
+            patch.object(wp, "synchronize_device"),
+        ):
+            benchmark = TimeBenchmark("time_simulate", workload.time_simulate, [workload])
+            benchmark.set_param_idx(0)
+            benchmark.do_setup()
+            result = benchmark.do_run()
+            benchmark.do_teardown()
+
+            self.assertEqual(len(result["samples"]), 3)
+            self.assertEqual(example_cls.call_count, 1)
+            self.assertEqual(example_cls.return_value.step.call_count, 100 + 3 * 200)
+            self.assertEqual(example_cls.return_value.test_final.call_count, 3)
+
+            workload.setup(512)
+            self.assertEqual(example_cls.call_count, 2)
+            with patch.object(wp, "get_cuda_device_count", return_value=0):
+                with self.assertRaises(NotImplementedError):
+                    workload.setup(512)
 
     def test_aws_benchmark_comparison_gates_only_runtime_metrics(self):
         """Gate discovered PR runtimes while retaining dashboard-only metrics."""
@@ -338,21 +680,22 @@ class TestSimulationBenchmarks(unittest.TestCase):
         inventory = {benchmark["name"]: benchmark for benchmark in self._discover_benchmarks(pr_gate=False)}
 
         blocking_benchmarks = (
+            "simulation.bench_reset.FastPartialResetStepHumanoidMuJoCo.time_reset_and_first_step",
             "simulation.bench_mujoco.FastG1.track_simulate",
             "simulation.bench_mujoco.FastG1.track_p95_step_time",
             "simulation.bench_anymal.FastMetricsExampleAnymalPretrained.track_mean_world_step_time",
             "simulation.bench_teleop_mujoco.FastTeleopMuJoCo.time_teleop_loop",
             "simulation.bench_teleop_mujoco.FastTeleopMuJoCo.track_p95_loop_ms",
-            "simulation.bench_kamino.FastDRLegs.time_simulate",
+            "simulation.bench_kamino.FastMetricsDRLegs.track_mean_world_step_time",
             "simulation.bench_viewer.FastViewerGL.time_rendering_frame",
             "simulation.bench_mujoco.FastAllegro.track_p95_step_time",
             "simulation.bench_mujoco.FastAllegro.track_simulate",
-            "simulation.bench_sensor_tiled_camera.FastSensorTiledCamera.time_render_color_depth",
-            "simulation.bench_sensor_tiled_camera.FastSensorTiledCamera.time_render_depth_only",
-            "simulation.bench_sensor_tiled_camera.FastSensorTiledCameraPixel.time_render_color_depth",
+            "simulation.bench_sensor_camera.FastSensorCamera.track_render_color_depth",
+            "simulation.bench_sensor_camera.FastSensorCameraCloth.track_render_color_depth",
             "simulation.bench_inverse_dynamics.FastInverseDynamics.time_eval_inverse_dynamics_force",
         )
         dashboard_benchmarks = (
+            "simulation.bench_reset.FullResetHumanoidMuJoCo.time_reset",
             "simulation.bench_mujoco.FastG1.track_solver_niter_mean",
             "simulation.bench_mujoco.FastG1.track_solver_niter_max",
             "simulation.bench_mujoco.FastG1.track_simulation_steps_per_second",
@@ -361,11 +704,14 @@ class TestSimulationBenchmarks(unittest.TestCase):
             "simulation.bench_mujoco.FastG1.track_sim_dt",
             "simulation.bench_mujoco.FastG1.track_sim_substeps",
             "simulation.bench_mujoco.FastNewtonOverheadG1.track_simulate",
+            "setup.bench_model.KpiInitializeModel.track_initialize_model",
+            "setup.bench_model.KpiInitializeModel.track_mean_replication_time",
+            "setup.bench_model.KpiInitializeModel.track_mean_finalize_time",
+            "setup.bench_model.KpiInitializeModel.track_mean_startup_time",
+            "setup.bench_model.KpiInitializeSolver.track_initialize_solver",
             "simulation.bench_teleop_mujoco.TeleopMuJoCo.track_frame_overrun_pct",
             "simulation.bench_teleop_mujoco.FastTeleopMuJoCo.track_mean_loop_ms",
-            "simulation.bench_sensor_tiled_camera.FastSensorTiledCamera.time_render_color_only",
-            "simulation.bench_sensor_tiled_camera.FastSensorTiledCameraPixel.time_render_color_only",
-            "simulation.bench_sensor_tiled_camera.FastSensorTiledCameraPixel.time_render_depth_only",
+            "simulation.bench_actuators.ActuatorG1.time_step",
         )
 
         for benchmark in blocking_benchmarks + dashboard_benchmarks:
@@ -379,9 +725,8 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 self.assertFalse(any(pattern.search(benchmark) for pattern in patterns), benchmark)
 
     def test_pr_gate_caps_repeats_without_dropping_cases(self):
-        """Keep full workloads with three timing samples in the PR gate."""
+        """Keep full workloads with two timing samples per round in the PR gate."""
         cases = (
-            (bench_quadruped_xpbd.FastExampleQuadrupedXPBD, 10),
             (bench_selection.FastExampleSelectionCartpoleMuJoCo, 10),
             (bench_contacts.FastConvexCollision, 5),
         )
@@ -389,9 +734,25 @@ class TestSimulationBenchmarks(unittest.TestCase):
             with self.subTest(benchmark=benchmark_cls.__name__):
                 self.assertEqual(benchmark_cls.repeat, pr_gate_repeat(full_repeat))
                 with patch.dict("os.environ", {"NEWTON_ASV_PR_GATE": "1"}):
-                    self.assertEqual(pr_gate_repeat(full_repeat), 3)
+                    self.assertEqual(pr_gate_repeat(full_repeat), 2)
                 with patch.dict("os.environ", {}, clear=True):
                     self.assertEqual(pr_gate_repeat(full_repeat), full_repeat)
+
+    def test_pr_gate_sample_counts_can_reach_significance(self):
+        """Avoid six samples per revision, where ASV never reports a change."""
+        patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
+        checked = 0
+        for benchmark in self._discover_benchmarks(pr_gate=True):
+            name, repeat = benchmark["name"], benchmark["repeat"]
+            if ".time_" not in name or not any(pattern.search(name) for pattern in patterns):
+                continue
+            if not isinstance(repeat, int) or repeat <= 0:
+                continue  # ASV picks the sample count at run time.
+            checked += 1
+            with self.subTest(benchmark=name):
+                # At 6 vs 6 the smallest Mann-Whitney p-value, 2/924, exceeds ASV's 0.002 threshold.
+                self.assertNotEqual(repeat * benchmark["rounds"], 6)
+        self.assertGreater(checked, 0)
 
     def test_fast_allegro_uses_representative_pr_workload(self):
         """Keep Allegro coverage while reducing duplicated PR sampling."""
@@ -429,65 +790,6 @@ class TestSimulationBenchmarks(unittest.TestCase):
         self.assertEqual(pr_config, expected_pr_config)
         self.assertFalse((ROOT / "asv-pr.conf.json").exists())
 
-    def test_pr_camera_warmup_matches_selected_outputs(self):
-        """Limit camera outputs and fixed repeats to the PR gate."""
-        prefix = "simulation.bench_sensor_tiled_camera.FastSensorTiledCamera"
-        full = {
-            item["name"]: item for item in self._discover_benchmarks(pr_gate=False) if item["name"].startswith(prefix)
-        }
-        gated = {
-            item["name"]: item for item in self._discover_benchmarks(pr_gate=True) if item["name"].startswith(prefix)
-        }
-        self.assertEqual(len(full), 6)
-        self.assertEqual(
-            set(gated),
-            {
-                f"{prefix}.time_render_color_depth",
-                f"{prefix}.time_render_depth_only",
-                f"{prefix}Pixel.time_render_color_depth",
-            },
-        )
-        self.assertEqual({item["repeat"] for item in full.values()}, {0})
-        self.assertEqual({item["repeat"] for item in gated.values()}, {1})
-
-        with patch.dict("os.environ", {"NEWTON_ASV_PR_GATE": "1"}):
-            self.assertFalse(bench_sensor_tiled_camera._pr_gate_skips_output(True, True, ((True, True),)))
-            self.assertTrue(bench_sensor_tiled_camera._pr_gate_skips_output(True, False, ((True, True),)))
-        with patch.dict("os.environ", {}, clear=True):
-            self.assertFalse(bench_sensor_tiled_camera._pr_gate_skips_output(True, False, ((True, True),)))
-
-        cases = (
-            (bench_sensor_tiled_camera.FastSensorTiledCamera, ((True, True), (False, True))),
-            (bench_sensor_tiled_camera.FastSensorTiledCameraPixel, ((True, True),)),
-        )
-        for benchmark_cls, expected_modes in cases:
-            with (
-                self.subTest(benchmark=benchmark_cls.__name__),
-                patch.dict("os.environ", {"NEWTON_ASV_PR_GATE": "1"}),
-                patch.object(bench_sensor_tiled_camera, "_TiledCameraSceneRig") as rig_cls,
-                patch.object(bench_sensor_tiled_camera.wp, "synchronize"),
-            ):
-                rig = rig_cls.return_value
-                benchmark_cls().setup(64, 4096, 50)
-
-            self.assertEqual(
-                tuple((call.kwargs["color"], call.kwargs["depth"]) for call in rig.render.call_args_list),
-                expected_modes,
-            )
-
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            patch.object(bench_sensor_tiled_camera, "_TiledCameraSceneRig") as rig_cls,
-            patch.object(bench_sensor_tiled_camera.wp, "synchronize"),
-        ):
-            rig = rig_cls.return_value
-            bench_sensor_tiled_camera.FastSensorTiledCameraPixel().setup(64, 4096, 50)
-
-        self.assertEqual(
-            tuple((call.kwargs["color"], call.kwargs["depth"]) for call in rig.render.call_args_list),
-            ((True, True), (True, False), (False, True)),
-        )
-
     def test_anymal_short_horizon_validation(self):
         """Validate short-horizon ANYmal posture and forward progress."""
         bench_anymal._validate_workload(self._make_anymal_workload(root_y=0.719, root_z=0.530))
@@ -497,6 +799,21 @@ class TestSimulationBenchmarks(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "base height"):
             bench_anymal._validate_workload(self._make_anymal_workload(root_y=0.719, root_z=0.200))
+
+    def test_camera_recordings_keep_every_frame(self):
+        """Recorded camera scenes keep a distinct snapshot of each frame on CPU, where ``numpy()`` returns a view."""
+        recorders = (
+            (bench_sensor_camera._build_cloth, bench_sensor_camera._simulate_cloth),
+            (bench_sensor_camera._build_particles, bench_sensor_camera._simulate_granular),
+        )
+        for build, record in recorders:
+            with (
+                self.subTest(record.__name__),
+                wp.ScopedDevice("cpu"),
+                patch.object(bench_sensor_camera, "MOTION_FRAME_COUNT", 3),
+            ):
+                _, frames = record(build())
+                self.assertEqual(len({frame.tobytes() for frame in frames}), 3)
 
 
 if __name__ == "__main__":

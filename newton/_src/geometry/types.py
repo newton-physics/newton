@@ -7,13 +7,14 @@ import math
 import os
 import warnings
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import warp as wp
 
 from ..core.types import Axis, Devicelike, Vec2, Vec3, override
-from ..utils.deprecation import deprecate_nonkeyword_arguments
+from ..exceptions import NewtonWarning
+from ..utils.color import ColorSpace
 from ..utils.texture import compute_texture_hash
 
 if TYPE_CHECKING:
@@ -130,6 +131,13 @@ class GeoType(enum.IntEnum):
         return self in {GeoType.MESH, GeoType.CONVEX_MESH, GeoType.HFIELD}
 
 
+class _ConvexSupportData(NamedTuple):
+    flags: int
+    lut: np.ndarray
+    vertex_offsets: np.ndarray
+    neighbors: np.ndarray
+
+
 class Mesh:
     """
     Represents a triangle mesh for collision and simulation.
@@ -173,7 +181,9 @@ class Mesh:
     MAX_HULL_VERTICES = 64
     """Default maximum vertex count for convex hull approximation."""
 
-    @deprecate_nonkeyword_arguments
+    # Older serialized meshes have no instance attribute for this lazy cache.
+    _convex_support_data: _ConvexSupportData | None = None
+
     def __init__(
         self,
         vertices: Sequence[Vec3] | np.ndarray,
@@ -231,7 +241,7 @@ class Mesh:
         self._validate_indices(self._vertices, self._indices)
         self._normals = np.array(normals, dtype=np.float32).reshape(-1, 3) if normals is not None else None
         self._uvs = np.array(uvs, dtype=np.float32).reshape(-1, 2) if uvs is not None else None
-        self._color: Vec3 | None = None
+        self._color: wp.vec3 | None = None
         self.color = color
         self._opacity: float | None = None
         self.opacity = opacity
@@ -254,8 +264,10 @@ class Mesh:
         self.maxhullvert = maxhullvert
         self._cached_hash = None
         self._cached_render_attribute_hash = None
+        self._local_bounds: tuple[np.ndarray, np.ndarray] | None = None
         self._texture_hash = None
         self._edges = None
+        self._canonical_ids = None
         self._collision_edges: np.ndarray | None = None
         self._is_watertight: bool | None = None
         self.sdf = sdf
@@ -416,19 +428,25 @@ class Mesh:
         compute_uvs: bool = True,
         compute_inertia: bool = True,
     ) -> "Mesh":
-        """Create a capsule mesh.
+        """Create a capsule mesh with shared equators and pole vertices.
+
+        Positive-radius meshes are watertight. A zero radius produces degenerate
+        geometry for compatibility with zero-size shapes.
 
         Args:
-            radius [m]: Radius of the capsule hemispheres and cylindrical body.
-            half_height [m]: Half-height of the cylindrical section.
+            radius [m]: Nonnegative radius of the capsule hemispheres and cylindrical body.
+            half_height [m]: Nonnegative half-height of the cylindrical section. Zero creates a sphere.
             up_axis: Long axis as a ``newton.Axis`` value.
-            segments: Tessellation resolution for both caps and body.
+            segments: Tessellation resolution for both caps and body, at least 3.
             compute_normals: If ``True``, generate per-vertex normals.
             compute_uvs: If ``True``, generate per-vertex UV coordinates.
             compute_inertia: If ``True``, compute mesh mass properties.
 
         Returns:
             A capsule mesh.
+
+        Raises:
+            ValueError: If the dimensions, segment count, or up axis are invalid.
         """
         from ..utils.mesh import create_mesh_capsule  # noqa: PLC0415
 
@@ -796,6 +814,9 @@ class Mesh:
         """
         Create a copy of this mesh, optionally with new vertices or indices.
 
+        Mesh data is copied independently, except that a read-only texture array is shared; the SDF is
+        shared when ``vertices`` and ``indices`` are omitted.
+
         Args:
             vertices: New vertices to use (default: current vertices).
             indices: New indices to use (default: current indices).
@@ -823,17 +844,18 @@ class Mesh:
             uvs=self.uvs.copy() if self.uvs is not None else None,
             color=self.color,
             opacity=self.opacity,
+            # Share a read-only texture (flag "W" unset), such as a UDIM atlas that owns its pixels.
             texture=self._texture
-            if isinstance(self._texture, str)
-            else (self._texture.copy() if self._texture is not None else None),
+            if self._texture is None or isinstance(self._texture, str) or not self._texture.flags["W"]
+            else self._texture.copy(),
             roughness=self._roughness,
             metallic=self._metallic,
             texture_transform=self._texture_transform,
         )
         if not recompute_inertia:
-            m.inertia = self.inertia
+            m.inertia = wp.mat33(self.inertia)
             m.mass = self.mass
-            m.com = self.com
+            m.com = wp.vec3(self.com)
             m.has_inertia = self.has_inertia
         # Only carry mesh-topology-derived caches forward when the geometry
         # is unchanged. ``_collision_edges`` indexes the original vertex
@@ -1167,7 +1189,7 @@ class Mesh:
     def invalidate_cache(self) -> None:
         """Invalidate all cached data derived from the mesh geometry.
 
-        Drops the cached mesh hash, edge data, watertightness flag, and the
+        Drops the cached mesh hash, edge data, convex support tables, watertightness flag, and the
         finalized Warp meshes returned by :meth:`finalize`, so they are
         recomputed from the current :attr:`vertices` and :attr:`indices` on
         next access.
@@ -1181,10 +1203,20 @@ class Mesh:
         """
         self._cached_hash = None
         self._cached_render_attribute_hash = None
+        self._local_bounds = None
         self._edges = None
+        self._canonical_ids = None
         self._collision_edges = None
+        self._convex_support_data = None
         self._is_watertight = None
         self._finalized_meshes = {}
+
+    def _get_local_bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return the cached lower and upper corners [m] of the vertex AABB, as float64 arrays."""
+        if self._local_bounds is None:
+            vertices = np.asarray(self._vertices, dtype=np.float64)
+            self._local_bounds = (vertices.min(axis=0), vertices.max(axis=0))
+        return self._local_bounds
 
     @property
     def vertices(self):
@@ -1212,11 +1244,22 @@ class Mesh:
         """Per-vertex canonical IDs that fold geometrically coincident vertices
         together. Vertex positions are quantized to the nearest 1e-7 m bucket
         before hashing, so vertices closer than 100 nm collapse to one id."""
-        q = np.round(self._vertices * 1e7).astype(np.int64)
-        q_contig = np.ascontiguousarray(q)
-        void_verts = q_contig.view(np.dtype((np.void, q_contig.dtype.itemsize * q_contig.shape[1])))
-        _, canonical = np.unique(void_verts, return_inverse=True)
-        return canonical.ravel()
+        if self._canonical_ids is None:
+            q = np.round(self._vertices * 1e7).astype(np.int64)
+            q_contig = np.ascontiguousarray(q)
+            void_verts = q_contig.view(np.dtype((np.void, q_contig.dtype.itemsize * q_contig.shape[1])))
+            _, canonical = np.unique(void_verts, return_inverse=True)
+            self._canonical_ids = canonical.ravel()
+        return self._canonical_ids
+
+    @staticmethod
+    def _edge_keys(lo: np.ndarray, hi: np.ndarray, count: int) -> np.ndarray:
+        """Pack (min, max) canonical vertex id pairs into one int64 key per edge.
+
+        Sorting a 1-D int64 array is several times faster than sorting the
+        equivalent 16-byte void view, and keeps the same ordering.
+        """
+        return lo.astype(np.int64) * np.int64(max(count, 1)) + hi.astype(np.int64)
 
     @property
     def edges(self) -> np.ndarray:
@@ -1242,10 +1285,9 @@ class Mesh:
                 canon_edges[k::3, 1] = np.maximum(ca, cb)
                 orig_edges[k::3, 0] = tris[:, a]
                 orig_edges[k::3, 1] = tris[:, b]
-            # Deduplicate via void view (fast 1-D unique)
-            canon_edges = np.ascontiguousarray(canon_edges)
-            void_edges = canon_edges.view(np.dtype((np.void, canon_edges.dtype.itemsize * 2)))
-            _, first_idx = np.unique(void_edges, return_index=True)
+            # Deduplicate on packed int64 keys (fast 1-D unique)
+            keys = self._edge_keys(canon_edges[:, 0], canon_edges[:, 1], int(canonical.max()) + 1)
+            _, first_idx = np.unique(keys, return_index=True)
             first_idx.sort()
             self._edges = orig_edges[first_idx]
         return self._edges
@@ -1528,9 +1570,8 @@ class Mesh:
             for k, (a, b) in enumerate(((0, 1), (1, 2), (0, 2))):
                 pairs[k::3, 0] = np.minimum(c[:, a], c[:, b])
                 pairs[k::3, 1] = np.maximum(c[:, a], c[:, b])
-            pairs_contig = np.ascontiguousarray(pairs)
-            void_edges = pairs_contig.view(np.dtype((np.void, pairs_contig.dtype.itemsize * 2)))
-            _, counts = np.unique(void_edges, return_counts=True)
+            keys = self._edge_keys(pairs[:, 0], pairs[:, 1], int(c.max()) + 1)
+            _, counts = np.unique(keys, return_counts=True)
             self._is_watertight = bool(np.all(counts == 2))
         return self._is_watertight
 
@@ -1543,13 +1584,13 @@ class Mesh:
         return self._uvs
 
     @property
-    def color(self) -> Vec3 | None:
+    def color(self) -> wp.vec3 | None:
         """Optional display RGB color with values in [0, 1]."""
         return self._color
 
     @color.setter
     def color(self, value: Vec3 | None):
-        self._color = value
+        self._color = wp.vec3(value) if value is not None else None
 
     @property
     def opacity(self) -> float | None:
@@ -1755,17 +1796,9 @@ class Mesh:
         Returns:
             Mesh: A new Mesh instance.
         """
-        from ..usd.utils import get_mesh  # noqa: PLC0415
+        from ..usd._mesh_loading import _create_mesh  # noqa: PLC0415
 
-        if prim is not None:
-            if source is not None:
-                raise TypeError("Mesh.create_from_usd() received both 'source' and legacy 'prim'; pass only one.")
-            source = prim
-
-        result = get_mesh(source, **kwargs)
-        if isinstance(result, tuple):
-            return result[0]
-        return result
+        return _create_mesh(source, prim=prim, **kwargs)
 
     @staticmethod
     def create_from_file(filename: str, method: str | None = None, **kwargs) -> "Mesh":
@@ -1832,7 +1865,6 @@ class TetMesh:
         }
     )
 
-    @deprecate_nonkeyword_arguments
     def __init__(
         self,
         vertices: Sequence[Vec3] | np.ndarray,
@@ -2087,18 +2119,13 @@ class TetMesh:
         frequency is ambiguous or cannot be inferred emit a warning and are
         omitted without preventing the TetMesh from loading.
 
-        Material-attribute namespaces (deprecated default): with ``compat_namespaces=None``
-        (the default) the legacy vendor namespaces (``omniphysics:`` / ``physxDeformableBody:``)
-        are read off any bound material, matching the pre-canonical behavior. That default is
-        deprecated and emits a ``DeprecationWarning`` when it is load-bearing: the bound material
-        authors vendor-namespaced deformable attributes, or canonical ``physics:`` attributes
-        without ``PhysicsVolumeDeformableMaterialAPI`` (API-applied canonical or render-only
-        materials do not warn); a future
-        release will default to canonical ``physics:``-only. Pass ``compat_namespaces=()`` to adopt
-        the canonical-only behavior now -- moduli are then read only from a material that applies
-        ``PhysicsVolumeDeformableMaterialAPI`` -- or pass an explicit list (e.g.
-        ``newton.usd.DEFORMABLE_LEGACY_NAMESPACES``) to keep reading vendor namespaces without the
-        warning.
+        Material-attribute namespaces: by default, only canonical ``physics:`` attributes are
+        read, moduli from a material that applies ``PhysicsVolumeDeformableMaterialAPI`` and
+        density also from one that applies ``UsdPhysicsMaterialAPI``. Omitting
+        ``compat_namespaces`` warns when this ignores attributes authored on the bound material.
+        Pass an explicit list (e.g. ``newton.usd.DEFORMABLE_LEGACY_NAMESPACES``) to read the
+        canonical and the listed vendor namespaces off any bound material.
+        One deprecated exception to the default is described under ``compat_namespaces``.
 
         Example:
 
@@ -2118,8 +2145,13 @@ class TetMesh:
             prim: The USD prim to load the tetrahedral mesh from.
             compat_namespaces: Vendor attribute namespaces accepted as a fallback to the canonical
                 ``physics:`` material attributes, lifting the ``PhysicsVolumeDeformableMaterialAPI``
-                gate. ``None`` (the default) selects the deprecated legacy namespaces; pass ``()`` for
-                canonical-only.
+                gate. ``None`` (the default) and ``()`` are canonical-only; only ``None`` warns
+                about ignored attributes.
+
+                .. deprecated:: 1.9
+                    ``None`` still reads vendor-namespaced values without a ``physics:`` counterpart
+                    from a material that applies ``PhysicsVolumeDeformableMaterialAPI``. A future
+                    release ignores them.
 
         Returns:
             A :class:`newton.TetMesh` with vertex positions and tet connectivity.
@@ -2191,9 +2223,9 @@ class TetMesh:
                 **kwargs,
             )
 
-        import meshio
+        from .utils import _read_meshio  # noqa: PLC0415
 
-        m = meshio.read(filename)
+        m = _read_meshio(filename)
 
         # Find tetrahedral cells
         tet_indices = None
@@ -2304,6 +2336,7 @@ class TetMesh:
                 warnings.warn(
                     f"Custom attribute '{name}' with frequency {freq} cannot be saved to meshio format "
                     f"(only PARTICLE and TETRAHEDRON are supported). Skipping.",
+                    NewtonWarning,
                     stacklevel=2,
                 )
 
@@ -2524,6 +2557,10 @@ class Heightfield:
         return self._cached_hash
 
 
+SH_C0 = 0.28209479177387814
+"""Zeroth-order real spherical-harmonics basis constant, :math:`1 / (2\\sqrt{\\pi})`."""
+
+
 class Gaussian:
     """Represents a Gaussian splat asset for rendering and rigid body attachment.
 
@@ -2566,15 +2603,10 @@ class Gaussian:
         scales: wp.array[wp.vec3f]
         opacities: wp.array[wp.float32]
         sh_coeffs: wp.array2d[wp.float32]
+        sh_color_space: wp.int32
         bvh_id: wp.uint64
         min_response: wp.float32
         sorting_mode: wp.int32
-
-    _WARP_DATA_DEPRECATION_MSG = (
-        "Gaussian.warp_data is deprecated in Newton 1.6; use the Gaussian.Data object returned by "
-        "Gaussian.finalize() instead."
-    )
-    _WARP_BVH_DEPRECATION_MSG = "Gaussian.warp_bvh is deprecated in Newton 1.6; use Gaussian.bvh instead."
 
     def __init__(
         self,
@@ -2586,6 +2618,8 @@ class Gaussian:
         sh_degree: int | None = None,
         min_response: float = 0.1,
         sorting_mode: SortingMode = SortingMode.RAY_HIT_DISTANCE,
+        *,
+        sh_color_space: ColorSpace = ColorSpace.SRGB,
     ):
         """Construct a Gaussian splat asset from arrays.
 
@@ -2605,6 +2639,9 @@ class Gaussian:
             sorting_mode: Sorting strategy for depth-ordering Gaussian
                 intersections along each ray before alpha compositing
                 (default: :attr:`SortingMode.RAY_HIT_DISTANCE`).
+            sh_color_space: Color space of evaluated SH radiance. Defaults to
+                sRGB (display-encoded); pass :attr:`~newton.utils.ColorSpace.LINEAR`
+                for scene-linear radiance.
         """
 
         self._positions = np.ascontiguousarray(np.asarray(positions, dtype=np.float32).reshape(-1, 3))
@@ -2640,6 +2677,7 @@ class Gaussian:
         self._min_response = float(min_response)
 
         self._sorting_mode = sorting_mode
+        self._sh_color_space = ColorSpace(sh_color_space)
 
         self._cached_hash = None
         self._positions.setflags(write=False)
@@ -2697,6 +2735,11 @@ class Gaussian:
         return self._sh_degree
 
     @property
+    def sh_color_space(self) -> ColorSpace:
+        """Color space of evaluated spherical-harmonics radiance."""
+        return self._sh_color_space
+
+    @property
     def min_response(self) -> float:
         """Min response, float."""
         return self._min_response
@@ -2715,36 +2758,6 @@ class Gaussian:
         :class:`Data` arrays change.
         """
         return self._warp_bvh
-
-    @property
-    def warp_data(self) -> "Gaussian.Data | None":
-        """Deprecated alias for the finalized Warp Gaussian data.
-
-        .. deprecated:: 1.6
-            Use the :class:`Data` object returned by :meth:`finalize` instead.
-        """
-        warnings.warn(self._WARP_DATA_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        return self._warp_data
-
-    @warp_data.setter
-    def warp_data(self, value: "Gaussian.Data | None") -> None:
-        warnings.warn(self._WARP_DATA_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        self._warp_data = value
-
-    @property
-    def warp_bvh(self) -> wp.Bvh | None:
-        """Deprecated alias for :attr:`bvh`.
-
-        .. deprecated:: 1.6
-            Use :attr:`bvh` instead.
-        """
-        warnings.warn(self._WARP_BVH_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        return self._warp_bvh
-
-    @warp_bvh.setter
-    def warp_bvh(self, value: wp.Bvh | None) -> None:
-        warnings.warn(self._WARP_BVH_DEPRECATION_MSG, DeprecationWarning, stacklevel=2)
-        self._warp_bvh = value
 
     def _find_sh_degree(self) -> int:
         """Spherical harmonics degree (0-3), inferred from *sh_coeffs* shape."""
@@ -2769,7 +2782,7 @@ class Gaussian:
             Gaussian.Data struct containing the Warp arrays.
         """
 
-        from ..sensors.warp_raytrace.gaussians import compute_gaussian_bvh_bounds  # noqa: PLC0415
+        from ..render.gaussians import compute_gaussian_bvh_bounds  # noqa: PLC0415
 
         with wp.ScopedDevice(device):
             warp_data = Gaussian.Data()
@@ -2777,6 +2790,7 @@ class Gaussian:
             warp_data.scales = wp.array(self._scales, dtype=wp.vec3f)
             warp_data.opacities = wp.array(self._opacities, dtype=wp.float32)
             warp_data.sh_coeffs = wp.array(self._sh_coeffs, dtype=wp.float32)
+            warp_data.sh_color_space = int(self._sh_color_space)
             warp_data.min_response = self.min_response
             warp_data.sorting_mode = self.sorting_mode
             warp_data.num_points = warp_data.transforms.shape[0]
@@ -2809,7 +2823,7 @@ class Gaussian:
         Raises:
             RuntimeError: If :meth:`finalize` has not been called yet.
         """
-        from ..sensors.warp_raytrace.gaussians import compute_gaussian_bvh_bounds  # noqa: PLC0415
+        from ..render.gaussians import compute_gaussian_bvh_bounds  # noqa: PLC0415
 
         if self._warp_bvh is None or self._warp_data is None:
             raise RuntimeError("Gaussian.bvh_refit() requires Gaussian.finalize() to have been called first.")
@@ -2825,110 +2839,56 @@ class Gaussian:
     # ---- Factory methods -----------------------------------------------------
 
     @staticmethod
-    def create_from_ply(filename: str, min_response: float = 0.1) -> "Gaussian":
+    def create_from_ply(
+        filename: str, min_response: float = 0.1, *, sh_color_space: ColorSpace = ColorSpace.SRGB
+    ) -> "Gaussian":
         """Load Gaussian splat data from a ``.ply`` file (standard 3DGS format).
 
         Reads positions (``x/y/z``), rotations (``rot_0..3``), scales
         (``scale_0..2``, stored as log-scale), opacities (logit-space),
         and SH coefficients (``f_dc_*``, ``f_rest_*``). Converts log-scale
-        and logit-opacity to linear values.
+        and logit-opacity to linear values. SH radiance is treated as sRGB
+        unless ``sh_color_space`` says otherwise.
 
         Args:
             filename: Path to a ``.ply`` file in standard 3DGS format.
             min_response: Min response (default = 0.1).
+            sh_color_space: Color space of the SH radiance (default:
+                :attr:`~newton.utils.ColorSpace.SRGB`, as 3DGS assets are
+                display-referred).
 
         Returns:
             A new :class:`Gaussian` instance.
         """
-        import open3d as o3d
+        from .utils import _read_ply_vertices  # noqa: PLC0415
 
-        pcd = o3d.t.io.read_point_cloud(filename)
-        point_attrs = {name: np.asarray(tensor.numpy()) for name, tensor in pcd.point.items()}
+        attrs = _read_ply_vertices(filename)
 
-        positions = point_attrs.get("positions")
-        if positions is None:
-            raise ValueError("PLY Gaussian point cloud is missing required 'positions' attribute")
-        positions = np.ascontiguousarray(np.asarray(positions, dtype=np.float32).reshape(-1, 3))
+        def columns(prefix: str) -> np.ndarray | None:
+            names = sorted((n for n in attrs if n.startswith(prefix)), key=lambda n: int(n[len(prefix) :]))
+            return np.stack([attrs[n] for n in names], axis=1).astype(np.float32) if names else None
 
-        def _get_point_attr(name: str, width: int | None = None) -> np.ndarray | None:
-            values = point_attrs.get(name)
-            if values is None:
-                return None
+        if not all(axis in attrs for axis in "xyz"):
+            raise ValueError(f"PLY file '{filename}' has no vertex positions.")
+        positions = np.stack([attrs[axis] for axis in "xyz"], axis=1).astype(np.float32)
 
-            values = np.asarray(values, dtype=np.float32)
-            if width is None:
-                return np.ascontiguousarray(values.reshape(-1))
-            return np.ascontiguousarray(values.reshape(-1, width))
-
-        def _require_point_attr(name: str, message: str) -> np.ndarray:
-            values = _get_point_attr(name)
-            if values is None:
-                raise ValueError(message)
-            return values
-
-        # Rotations (quaternion w,x,y,z)
-        if "rot_0" in point_attrs:
-            missing_rotation = "PLY Gaussian point cloud is missing one or more rotation attributes"
-            rot_0 = _require_point_attr("rot_0", missing_rotation)
-            rot_1 = _require_point_attr("rot_1", missing_rotation)
-            rot_2 = _require_point_attr("rot_2", missing_rotation)
-            rot_3 = _require_point_attr("rot_3", missing_rotation)
-
-            rotations = np.stack([rot_1, rot_2, rot_3, rot_0], axis=1).astype(np.float32)
+        rotations = columns("rot_")
+        if rotations is not None:
+            rotations = rotations[:, [1, 2, 3, 0]]  # stored as wxyz
             rotations /= np.maximum(np.linalg.norm(rotations, axis=1, keepdims=True), 1e-12)
-        else:
-            rotations = None
 
-        # Scales (stored as log-scale in standard 3DGS)
-        if "scale_0" in point_attrs:
-            missing_scale = "PLY Gaussian point cloud is missing one or more scale attributes"
-            scale_0 = _require_point_attr("scale_0", missing_scale)
-            scale_1 = _require_point_attr("scale_1", missing_scale)
-            scale_2 = _require_point_attr("scale_2", missing_scale)
+        scales = columns("scale_")
+        if scales is not None:
+            scales = np.exp(scales)
 
-            log_scales = np.stack([scale_0, scale_1, scale_2], axis=1).astype(np.float32)
-            scales = np.exp(log_scales)
-        else:
-            scales = None
+        opacities = None
+        if "opacity" in attrs:
+            opacities = 1.0 / (1.0 + np.exp(-attrs["opacity"].astype(np.float32)))
 
-        # Opacities (stored in logit-space in standard 3DGS)
-        if "opacity" in point_attrs:
-            logit_opacities = _get_point_attr("opacity")
-            opacities = 1.0 / (1.0 + np.exp(-logit_opacities))
-        else:
-            opacities = None
-
-        # Spherical harmonic coefficients
-        sh_dc_names = [f"f_dc_{i}" for i in range(3)]
-        has_sh_dc = all(name in point_attrs for name in sh_dc_names)
-
-        sh_coeffs = None
-        if has_sh_dc:
-            sh_dc = np.stack(
-                [
-                    _require_point_attr(name, "PLY Gaussian point cloud is missing SH DC attributes")
-                    for name in sh_dc_names
-                ],
-                axis=1,
-            ).astype(np.float32)
-
-            rest_names = []
-            i = 0
-            while f"f_rest_{i}" in point_attrs:
-                rest_names.append(f"f_rest_{i}")
-                i += 1
-
-            if rest_names:
-                sh_rest = np.stack(
-                    [
-                        _require_point_attr(name, "PLY Gaussian point cloud is missing SH rest attributes")
-                        for name in rest_names
-                    ],
-                    axis=1,
-                ).astype(np.float32)
-                sh_coeffs = np.concatenate([sh_dc, sh_rest], axis=1)
-            else:
-                sh_coeffs = sh_dc
+        sh_coeffs = columns("f_dc_")
+        sh_rest = columns("f_rest_")
+        if sh_coeffs is not None and sh_rest is not None:
+            sh_coeffs = np.concatenate([sh_coeffs, sh_rest], axis=1)
 
         return Gaussian(
             positions=positions,
@@ -2937,6 +2897,7 @@ class Gaussian:
             opacities=opacities,
             sh_coeffs=sh_coeffs,
             min_response=min_response,
+            sh_color_space=sh_color_space,
         )
 
     @staticmethod
@@ -2944,6 +2905,12 @@ class Gaussian:
         """Load Gaussian splat data from a USD prim.
 
         Reads positions from attributes: `positions`, `orientations`, `scales`, `opacities` and `radiance:sphericalHarmonicsCoefficients`.
+        The USD color space of the SH coefficient attribute that is read (the single-precision attribute,
+        or the half-precision one when only that has a value) selects :attr:`sh_color_space`:
+        untagged, ``srgb_rec709_scene`` and ``srgb_rec709_display`` radiance is :attr:`~newton.utils.ColorSpace.SRGB`, and
+        ``lin_rec709_scene`` and other Rec.709 linear names are :attr:`~newton.utils.ColorSpace.LINEAR`.
+        Other color spaces are imported without conversion and a warning is logged; see the
+        USD parsing documentation for the full list of supported names.
 
         Args:
             prim: A USD prim containing Gaussian splat data.
@@ -3029,6 +2996,7 @@ class Gaussian:
                     self._sh_coeffs.data.tobytes(),
                     float(self._min_response),
                     int(self._sorting_mode),
+                    int(self._sh_color_space),
                 )
             )
         return self._cached_hash
@@ -3045,4 +3013,5 @@ class Gaussian:
             and np.array_equal(self._sh_coeffs, other._sh_coeffs)
             and self._min_response == other._min_response
             and self._sorting_mode == other._sorting_mode
+            and self._sh_color_space == other._sh_color_space
         )

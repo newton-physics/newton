@@ -22,7 +22,13 @@ from pathlib import Path
 import warp as wp
 
 import newton
-from newton.tests.unittest_utils import add_function_test, get_selected_cuda_test_devices
+from newton.tests.unittest_utils import (
+    MODULE_LOAD_OUTPUT_RE,
+    NewtonTestCase,
+    add_function_test,
+    get_selected_cuda_test_devices,
+    requires,
+)
 
 CUBE_POINTS = [
     (-0.5, -0.5, -0.5),
@@ -88,65 +94,193 @@ def _add_collision_mesh(stage, path):
     return mesh
 
 
-class TestSDFUSDParsing(unittest.TestCase):
+def test_usd_sdf_mesh_attributes(test, device):
+    """USD newton:sdf* attributes cause SDF to be built during finalize()."""
+    from pxr import Sdf, Usd, UsdPhysics
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        usd_path = Path(tmpdir) / "test_sdf.usda"
+        stage = Usd.Stage.CreateNew(str(usd_path))
+        UsdPhysics.Scene.Define(stage, "/PhysicsScene")
+
+        # Body with SDF-configured mesh
+        _add_rigid_body(stage, "/World/Body1")
+        m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
+        p1 = m1.GetPrim()
+        p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(128)
+        p1.CreateAttribute("newton:sdfNarrowBandInner", Sdf.ValueTypeNames.Float, custom=True).Set(-0.02)
+        p1.CreateAttribute("newton:sdfNarrowBandOuter", Sdf.ValueTypeNames.Float, custom=True).Set(0.02)
+        p1.CreateAttribute("newton:sdfTextureFormat", Sdf.ValueTypeNames.Token, custom=True).Set("float32")
+
+        # Body without SDF attributes (should use defaults)
+        _add_rigid_body(stage, "/World/Body2")
+        _add_collision_mesh(stage, "/World/Body2/CollisionMesh")
+
+        stage.Save()
+
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(str(usd_path))
+        psm = result["path_shape_map"]
+
+        s1 = psm["/World/Body1/CollisionMesh"]
+        s2 = psm["/World/Body2/CollisionMesh"]
+
+        # SDF params stored on builder but not yet built (deferred to finalize)
+        test.assertEqual(builder.shape_sdf_max_resolution[s1], 128)
+        test.assertIsNone(builder.shape_sdf_max_resolution[s2])
+        test.assertAlmostEqual(builder.shape_sdf_narrow_band_range[s1][0], -0.02, places=4)
+        test.assertAlmostEqual(builder.shape_sdf_narrow_band_range[s1][1], 0.02, places=4)
+        test.assertEqual(builder.shape_sdf_texture_format[s1], "float32")
+        test.assertEqual(builder.shape_sdf_texture_format[s2], "uint16")
+
+        # After finalize, the deferred SDF lands in the model (not on the
+        # shared Mesh — finalize() must not mutate user-owned geometry).
+        model = builder.finalize(device=device)
+        test.assertGreaterEqual(
+            int(model._shape_sdf_index.numpy()[s1]),
+            0,
+            "Expected an SDF entry for shape s1 in the finalized model.",
+        )
+
+
+def test_usd_sdf_with_default_shape_cfg(test, device):
+    """builder.default_shape_cfg.sdf_max_resolution applies to all shapes."""
+    from pxr import Usd, UsdPhysics
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        usd_path = Path(tmpdir) / "test_default_sdf.usda"
+        stage = Usd.Stage.CreateNew(str(usd_path))
+        UsdPhysics.Scene.Define(stage, "/PhysicsScene")
+
+        _add_rigid_body(stage, "/World/Body1")
+        _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
+        stage.Save()
+
+        builder = newton.ModelBuilder()
+        builder.default_shape_cfg.sdf_max_resolution = 64
+
+        result = builder.add_usd(str(usd_path))
+        s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
+
+        # SDF params stored, deferred to finalize
+        test.assertEqual(builder.shape_sdf_max_resolution[s1], 64)
+
+        model = builder.finalize(device=device)
+        test.assertGreaterEqual(
+            int(model._shape_sdf_index.numpy()[s1]),
+            0,
+            "Expected SDF built from default_shape_cfg during finalize.",
+        )
+
+
+def test_usd_sdf_padding(test, device):
+    """USD newton:sdfPadding is passed to mesh.build_sdf(margin=...)."""
+    from pxr import Sdf, Usd, UsdPhysics
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        usd_path = Path(tmpdir) / "test_sdf_padding.usda"
+        stage = Usd.Stage.CreateNew(str(usd_path))
+        UsdPhysics.Scene.Define(stage, "/PhysicsScene")
+
+        _add_rigid_body(stage, "/World/Body1")
+        m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
+        p1 = m1.GetPrim()
+        p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(64)
+        p1.CreateAttribute("newton:sdfPadding", Sdf.ValueTypeNames.Float, custom=True).Set(0.05)
+
+        stage.Save()
+
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(str(usd_path))
+        s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
+
+        # SDF deferred to finalize; result lands in the model, not on the
+        # shared Mesh.
+        model = builder.finalize(device=device)
+        test.assertGreaterEqual(
+            int(model._shape_sdf_index.numpy()[s1]),
+            0,
+            "Expected SDF built with sdfPadding during finalize.",
+        )
+
+
+def test_usd_sdf_api_applied_no_authored_attrs(test, device):
+    """Applying NewtonSDFCollisionAPI enables SDF generation with schema defaults."""
+    from pxr import Usd, UsdPhysics
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        usd_path = Path(tmpdir) / "test_sdf_api_only.usda"
+        stage = Usd.Stage.CreateNew(str(usd_path))
+        UsdPhysics.Scene.Define(stage, "/PhysicsScene")
+
+        _add_rigid_body(stage, "/World/Body1")
+        m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
+        p1 = m1.GetPrim()
+        # Apply the API without authoring any attributes. The importer
+        # must enable SDF with schema defaults (sdfMaxResolution=64).
+        p1.AddAppliedSchema("NewtonSDFCollisionAPI")
+
+        stage.Save()
+
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(str(usd_path))
+        s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
+
+        test.assertEqual(builder.shape_sdf_max_resolution[s1], 64)
+
+        model = builder.finalize(device=device)
+        test.assertGreaterEqual(
+            int(model._shape_sdf_index.numpy()[s1]),
+            0,
+            "Applied SDF API should land an SDF entry on the finalized model.",
+        )
+
+
+def test_usd_sdf_mesh_uses_simplified_collision_edges(test, device):
+    """Deferred-built SDF on a USD mesh must surface its simplified collision edges to finalize."""
+    from pxr import Sdf, Usd, UsdPhysics
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        usd_path = Path(tmpdir) / "test_sdf_edges.usda"
+        stage = Usd.Stage.CreateNew(str(usd_path))
+        UsdPhysics.Scene.Define(stage, "/PhysicsScene")
+        _add_rigid_body(stage, "/World/Body1")
+        m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
+        m1.GetPrim().CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(64)
+        stage.Save()
+
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(str(usd_path))
+        s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
+        # shape_source still has no collision edges before finalize (the
+        # deferred build runs inside finalize on a Mesh clone).
+        test.assertIsNone(builder.shape_source[s1]._collision_edges)
+        full_edge_count = len(builder.shape_source[s1].edges)
+
+        model = builder.finalize(device=device)
+        # The simplified edges land in model._shape_edge_range / model._mesh_edge_indices
+        # (rigid collision edges), not model.edge_count (cloth bending edges).
+        _, simplified_edge_count = model._shape_edge_range.numpy()[s1]
+        simplified_edge_count = int(simplified_edge_count)
+        # The simplified set is strictly smaller than the full edge list on
+        # a typical cube (default 0.1° threshold drops co-planar edges).
+        test.assertLess(
+            simplified_edge_count,
+            full_edge_count,
+            f"Expected simplified edges < full edges, got {simplified_edge_count} >= {full_edge_count}",
+        )
+
+
+@requires("pxr.Usd")
+class TestSDFUSDParsing(NewtonTestCase):
     """Tests for SDF attribute parsing from USD."""
 
-    def test_usd_sdf_mesh_attributes(self, device=None):
-        """USD newton:sdf* attributes cause SDF to be built during finalize()."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
+    def setUp(self):
+        super().setUp()
+        self.allowOutputRegex(MODULE_LOAD_OUTPUT_RE, stream="stdout")
 
-        from pxr import Sdf, Usd, UsdPhysics
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            usd_path = Path(tmpdir) / "test_sdf.usda"
-            stage = Usd.Stage.CreateNew(str(usd_path))
-            UsdPhysics.Scene.Define(stage, "/PhysicsScene")
-
-            # Body with SDF-configured mesh
-            _add_rigid_body(stage, "/World/Body1")
-            m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
-            p1 = m1.GetPrim()
-            p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(128)
-            p1.CreateAttribute("newton:sdfNarrowBandInner", Sdf.ValueTypeNames.Float, custom=True).Set(-0.02)
-            p1.CreateAttribute("newton:sdfNarrowBandOuter", Sdf.ValueTypeNames.Float, custom=True).Set(0.02)
-            p1.CreateAttribute("newton:sdfTextureFormat", Sdf.ValueTypeNames.Token, custom=True).Set("float32")
-
-            # Body without SDF attributes (should use defaults)
-            _add_rigid_body(stage, "/World/Body2")
-            _add_collision_mesh(stage, "/World/Body2/CollisionMesh")
-
-            stage.Save()
-
-            builder = newton.ModelBuilder()
-            result = builder.add_usd(str(usd_path))
-            psm = result["path_shape_map"]
-
-            s1 = psm["/World/Body1/CollisionMesh"]
-            s2 = psm["/World/Body2/CollisionMesh"]
-
-            # SDF params stored on builder but not yet built (deferred to finalize)
-            self.assertEqual(builder.shape_sdf_max_resolution[s1], 128)
-            self.assertIsNone(builder.shape_sdf_max_resolution[s2])
-            self.assertAlmostEqual(builder.shape_sdf_narrow_band_range[s1][0], -0.02, places=4)
-            self.assertAlmostEqual(builder.shape_sdf_narrow_band_range[s1][1], 0.02, places=4)
-            self.assertEqual(builder.shape_sdf_texture_format[s1], "float32")
-            self.assertEqual(builder.shape_sdf_texture_format[s2], "uint16")
-
-            # After finalize, the deferred SDF lands in the model (not on the
-            # shared Mesh — finalize() must not mutate user-owned geometry).
-            model = builder.finalize(device=device)
-            self.assertGreaterEqual(
-                int(model._shape_sdf_index.numpy()[s1]),
-                0,
-                "Expected an SDF entry for shape s1 in the finalized model.",
-            )
-
-    def test_usd_sdf_defaults(self, device=None):
+    def test_usd_sdf_defaults(self):
         """Shapes without SDF attributes should use builder defaults (None)."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
         from pxr import Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -170,43 +304,8 @@ class TestSDFUSDParsing(unittest.TestCase):
             mesh1 = builder.shape_source[s1]
             self.assertIsNone(mesh1.sdf)
 
-    def test_usd_sdf_with_default_shape_cfg(self, device=None):
-        """builder.default_shape_cfg.sdf_max_resolution applies to all shapes."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
-        from pxr import Usd, UsdPhysics
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            usd_path = Path(tmpdir) / "test_default_sdf.usda"
-            stage = Usd.Stage.CreateNew(str(usd_path))
-            UsdPhysics.Scene.Define(stage, "/PhysicsScene")
-
-            _add_rigid_body(stage, "/World/Body1")
-            _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
-            stage.Save()
-
-            builder = newton.ModelBuilder()
-            builder.default_shape_cfg.sdf_max_resolution = 64
-
-            result = builder.add_usd(str(usd_path))
-            s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
-
-            # SDF params stored, deferred to finalize
-            self.assertEqual(builder.shape_sdf_max_resolution[s1], 64)
-
-            model = builder.finalize(device=device)
-            self.assertGreaterEqual(
-                int(model._shape_sdf_index.numpy()[s1]),
-                0,
-                "Expected SDF built from default_shape_cfg during finalize.",
-            )
-
-    def test_usd_hydroelastic_attributes(self, device=None):
+    def test_usd_hydroelastic_attributes(self):
         """Authoring newton:hydroelasticEnabled=true with kh on NewtonSDFCollisionAPI opts into hydroelastic."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
         from pxr import Sdf, Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -243,44 +342,8 @@ class TestSDFUSDParsing(unittest.TestCase):
             # Body2: hydroelastic disabled (default)
             self.assertFalse(builder.shape_flags[s2] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_sdf_padding(self, device=None):
-        """USD newton:sdfPadding is passed to mesh.build_sdf(margin=...)."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
-        from pxr import Sdf, Usd, UsdPhysics
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            usd_path = Path(tmpdir) / "test_sdf_padding.usda"
-            stage = Usd.Stage.CreateNew(str(usd_path))
-            UsdPhysics.Scene.Define(stage, "/PhysicsScene")
-
-            _add_rigid_body(stage, "/World/Body1")
-            m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
-            p1 = m1.GetPrim()
-            p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(64)
-            p1.CreateAttribute("newton:sdfPadding", Sdf.ValueTypeNames.Float, custom=True).Set(0.05)
-
-            stage.Save()
-
-            builder = newton.ModelBuilder()
-            result = builder.add_usd(str(usd_path))
-            s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
-
-            # SDF deferred to finalize; result lands in the model, not on the
-            # shared Mesh.
-            model = builder.finalize(device=device)
-            self.assertGreaterEqual(
-                int(model._shape_sdf_index.numpy()[s1]),
-                0,
-                "Expected SDF built with sdfPadding during finalize.",
-            )
-
-    def test_usd_hydroelastic_enabled_false(self, device=None):
+    def test_usd_hydroelastic_enabled_false(self):
         """newton:hydroelasticEnabled=false suppresses hydroelastic even with kh authored."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
         from pxr import Sdf, Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -305,11 +368,8 @@ class TestSDFUSDParsing(unittest.TestCase):
             self.assertEqual(builder.shape_sdf_max_resolution[s1], 128)
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_sdf_padding_hydroelastic_primitive(self, device=None):
+    def test_usd_sdf_padding_hydroelastic_primitive(self):
         """newton:sdfPadding on a hydroelastic primitive (Sphere) is routed to shape_sdf_padding."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -338,11 +398,8 @@ class TestSDFUSDParsing(unittest.TestCase):
             # sdfPadding lives in its own per-shape list, not the collision gap.
             self.assertAlmostEqual(builder.shape_sdf_padding[s1], 0.03, places=5)
 
-    def test_usd_sdf_padding_does_not_affect_shape_gap(self, device=None):
+    def test_usd_sdf_padding_does_not_affect_shape_gap(self):
         """newton:sdfPadding and newton:contactGap populate distinct per-shape lists."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -370,40 +427,6 @@ class TestSDFUSDParsing(unittest.TestCase):
 
             self.assertAlmostEqual(builder.shape_sdf_padding[s1], 0.03, places=5)
             self.assertAlmostEqual(builder.shape_gap[s1], 0.07, places=5)
-
-    def test_usd_sdf_api_applied_no_authored_attrs(self, device=None):
-        """Applying NewtonSDFCollisionAPI enables SDF generation with schema defaults."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
-        from pxr import Usd, UsdPhysics
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            usd_path = Path(tmpdir) / "test_sdf_api_only.usda"
-            stage = Usd.Stage.CreateNew(str(usd_path))
-            UsdPhysics.Scene.Define(stage, "/PhysicsScene")
-
-            _add_rigid_body(stage, "/World/Body1")
-            m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
-            p1 = m1.GetPrim()
-            # Apply the API without authoring any attributes. The importer
-            # must enable SDF with schema defaults (sdfMaxResolution=64).
-            p1.AddAppliedSchema("NewtonSDFCollisionAPI")
-
-            stage.Save()
-
-            builder = newton.ModelBuilder()
-            result = builder.add_usd(str(usd_path))
-            s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
-
-            self.assertEqual(builder.shape_sdf_max_resolution[s1], 64)
-
-            model = builder.finalize(device=device)
-            self.assertGreaterEqual(
-                int(model._shape_sdf_index.numpy()[s1]),
-                0,
-                "Applied SDF API should land an SDF entry on the finalized model.",
-            )
 
     def test_usd_mesh_invalid_sdf_max_resolution_warns_and_clears(self):
         """An sdfMaxResolution not divisible by 8 must warn and fall back to default rather than aborting the import."""
@@ -478,33 +501,6 @@ class TestSDFUSDParsing(unittest.TestCase):
             self.assertIsNone(builder.shape_sdf_max_resolution[s1])
             self.assertAlmostEqual(builder.shape_sdf_target_voxel_size[s1], 0.01, places=4)
 
-    def test_deferred_sdf_distinguishes_shape_scales(self, device=None):
-        """Two shapes sharing the same Mesh at different scales must produce distinct SDF entries."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
-        mesh = newton.Mesh(
-            vertices=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
-            indices=[0, 1, 2, 0, 1, 3, 0, 2, 3, 1, 2, 3],
-        )
-
-        builder = newton.ModelBuilder()
-        b0 = builder.add_body()
-        s0 = builder.add_shape_mesh(b0, mesh=mesh, scale=(1.0, 1.0, 1.0))
-        b1 = builder.add_body()
-        s1 = builder.add_shape_mesh(b1, mesh=mesh, scale=(2.0, 1.0, 1.0))
-
-        builder.shape_sdf_max_resolution[s0] = 32
-        builder.shape_sdf_max_resolution[s1] = 32
-
-        model = builder.finalize(device=device)
-        idx0 = int(model._shape_sdf_index.numpy()[s0])
-        idx1 = int(model._shape_sdf_index.numpy()[s1])
-
-        self.assertGreaterEqual(idx0, 0)
-        self.assertGreaterEqual(idx1, 0)
-        self.assertNotEqual(idx0, idx1)
-
     def test_add_shape_convex_hull_rejects_hydroelastic_without_sdf(self):
         """add_shape_convex_hull must raise for hydroelastic convex meshes without mesh.sdf."""
         builder = newton.ModelBuilder()
@@ -531,43 +527,6 @@ class TestSDFUSDParsing(unittest.TestCase):
         builder.shape_sdf_max_resolution[shape_id] = 64
         with self.assertRaisesRegex(ValueError, "SDF / hydroelastic configuration cannot be preserved"):
             builder.approximate_meshes(method="convex_hull", shape_indices=[shape_id])
-
-    def test_usd_sdf_mesh_uses_simplified_collision_edges(self, device=None):
-        """Deferred-built SDF on a USD mesh must surface its simplified collision edges to finalize."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
-        from pxr import Sdf, Usd, UsdPhysics
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            usd_path = Path(tmpdir) / "test_sdf_edges.usda"
-            stage = Usd.Stage.CreateNew(str(usd_path))
-            UsdPhysics.Scene.Define(stage, "/PhysicsScene")
-            _add_rigid_body(stage, "/World/Body1")
-            m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
-            m1.GetPrim().CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(64)
-            stage.Save()
-
-            builder = newton.ModelBuilder()
-            result = builder.add_usd(str(usd_path))
-            s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
-            # shape_source still has no collision edges before finalize (the
-            # deferred build runs inside finalize on a Mesh clone).
-            self.assertIsNone(builder.shape_source[s1]._collision_edges)
-            full_edge_count = len(builder.shape_source[s1].edges)
-
-            model = builder.finalize(device=device)
-            # The simplified edges land in model.shape_edge_range / model.mesh_edge_indices
-            # (rigid collision edges), not model.edge_count (cloth bending edges).
-            _, simplified_edge_count = model.shape_edge_range.numpy()[s1]
-            simplified_edge_count = int(simplified_edge_count)
-            # The simplified set is strictly smaller than the full edge list on
-            # a typical cube (default 0.1° threshold drops co-planar edges).
-            self.assertLess(
-                simplified_edge_count,
-                full_edge_count,
-                f"Expected simplified edges < full edges, got {simplified_edge_count} >= {full_edge_count}",
-            )
 
     def test_usd_sdf_with_physics_approximation_warns_and_ignores(self):
         """physics:approximation on an SDF prim is ignored at parse time with a warning; SDF configuration survives."""
@@ -621,11 +580,8 @@ class TestSDFUSDParsing(unittest.TestCase):
             s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
             self.assertEqual(builder.shape_sdf_max_resolution[s1], 64)
 
-    def test_usd_sdf_api_applied_hydroelastic_schema_default_wins(self, device=None):
+    def test_usd_sdf_api_applied_hydroelastic_schema_default_wins(self):
         """When NewtonSDFCollisionAPI is applied and hydroelasticEnabled is unauthored, the schema default (False) wins over a True builder default."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
         from pxr import Usd, UsdGeom, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -676,11 +632,8 @@ class TestSDFUSDParsing(unittest.TestCase):
             self.assertIsNone(builder.shape_sdf_max_resolution[s1])
             self.assertAlmostEqual(builder.shape_sdf_target_voxel_size[s1], 0.01, places=5)
 
-    def test_usd_sdf_api_applied_no_hydroelastic_by_default(self, device=None):
+    def test_usd_sdf_api_applied_no_hydroelastic_by_default(self):
         """Applying NewtonSDFCollisionAPI without authoring hydroelasticEnabled leaves hydro OFF."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
         from pxr import Usd, UsdGeom, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -705,11 +658,8 @@ class TestSDFUSDParsing(unittest.TestCase):
 
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_kh_alone_does_not_enable_hydroelastic(self, device=None):
+    def test_usd_kh_alone_does_not_enable_hydroelastic(self):
         """Authoring newton:hydroelasticStiffness without hydroelasticEnabled=true must not turn hydro on."""
-        if device is None or not wp.get_device(device).is_cuda:
-            self.skipTest("SDF tests require CUDA device")
-
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -734,10 +684,8 @@ class TestSDFUSDParsing(unittest.TestCase):
 
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_hydroelastic_mesh_without_sdf_config_warns_and_disables(self, device=None):
+    def test_usd_hydroelastic_mesh_without_sdf_config_warns_and_disables(self):
         """Hydroelastic mesh without SDF resolution or voxel size warns and falls back to plain mesh collider."""
-        del device  # validation is host-side and independent of device
-
         from pxr import Sdf, Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -762,10 +710,8 @@ class TestSDFUSDParsing(unittest.TestCase):
             s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_hydroelastic_mesh_with_kh_without_sdf_config_warns_and_disables(self, device=None):
+    def test_usd_hydroelastic_mesh_with_kh_without_sdf_config_warns_and_disables(self):
         """Authoring newton:hydroelasticStiffness must not bypass the hydroelastic-mesh SDF-source check."""
-        del device  # validation is host-side and independent of device
-
         from pxr import Sdf, Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -788,85 +734,15 @@ class TestSDFUSDParsing(unittest.TestCase):
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
 
-devices = get_selected_cuda_test_devices()
-add_function_test(
-    TestSDFUSDParsing, "test_usd_sdf_mesh_attributes", TestSDFUSDParsing.test_usd_sdf_mesh_attributes, devices=devices
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_mesh_uses_simplified_collision_edges",
-    TestSDFUSDParsing.test_usd_sdf_mesh_uses_simplified_collision_edges,
-    devices=devices,
-)
-add_function_test(TestSDFUSDParsing, "test_usd_sdf_defaults", TestSDFUSDParsing.test_usd_sdf_defaults, devices=devices)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_with_default_shape_cfg",
-    TestSDFUSDParsing.test_usd_sdf_with_default_shape_cfg,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_hydroelastic_attributes",
-    TestSDFUSDParsing.test_usd_hydroelastic_attributes,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_padding",
-    TestSDFUSDParsing.test_usd_sdf_padding,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_hydroelastic_enabled_false",
-    TestSDFUSDParsing.test_usd_hydroelastic_enabled_false,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_padding_hydroelastic_primitive",
-    TestSDFUSDParsing.test_usd_sdf_padding_hydroelastic_primitive,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_padding_does_not_affect_shape_gap",
-    TestSDFUSDParsing.test_usd_sdf_padding_does_not_affect_shape_gap,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_api_applied_no_authored_attrs",
-    TestSDFUSDParsing.test_usd_sdf_api_applied_no_authored_attrs,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_api_applied_no_hydroelastic_by_default",
-    TestSDFUSDParsing.test_usd_sdf_api_applied_no_hydroelastic_by_default,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_sdf_api_applied_hydroelastic_schema_default_wins",
-    TestSDFUSDParsing.test_usd_sdf_api_applied_hydroelastic_schema_default_wins,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_usd_kh_alone_does_not_enable_hydroelastic",
-    TestSDFUSDParsing.test_usd_kh_alone_does_not_enable_hydroelastic,
-    devices=devices,
-)
-add_function_test(
-    TestSDFUSDParsing,
-    "test_deferred_sdf_distinguishes_shape_scales",
-    TestSDFUSDParsing.test_deferred_sdf_distinguishes_shape_scales,
-    devices=devices,
-)
-# The hydroelastic-mesh warn-and-degrade tests run host-side (no wp.launch / CUDA),
-# so they're registered as plain unittest methods.
+cuda_devices = get_selected_cuda_test_devices()
+for cuda_test in (
+    test_usd_sdf_mesh_attributes,
+    test_usd_sdf_mesh_uses_simplified_collision_edges,
+    test_usd_sdf_with_default_shape_cfg,
+    test_usd_sdf_padding,
+    test_usd_sdf_api_applied_no_authored_attrs,
+):
+    add_function_test(TestSDFUSDParsing, cuda_test.__name__, cuda_test, devices=cuda_devices)
 
 
 if __name__ == "__main__":

@@ -9,9 +9,9 @@ This FAQ addresses general questions about Newton. For technical questions and a
 What is Newton?
 ---------------
 
-Newton is an open-source, GPU-accelerated, extensible, and differentiable physics engine for robotics built on `NVIDIA Warp <https://github.com/NVIDIA/warp>`_, initially focused on high-performance robot learning and `MuJoCo Warp <https://github.com/google-deepmind/mujoco_warp>`_ integration.
+Newton is an open-source, GPU-accelerated physics simulation engine for robotics and simulation research, built on `NVIDIA Warp <https://github.com/NVIDIA/warp>`_.
 
-Newton supports OpenUSD, URDF, and MJCF asset formats and provides multiple solver backends within a unified architecture for simulation, learning, and extensibility.
+Newton is an umbrella project that brings many physics solvers together, including `MuJoCo Warp <https://github.com/google-deepmind/mujoco_warp>`_, Kamino, Steel, VBD, implicit MPM, Style3D, Featherstone, and XPBD. Around the solvers, it provides a modular, extensible toolbox for building simulators: shared model and state abstractions, OpenUSD, MJCF, and URDF import, collision detection, sensors, and viewers. Solvers that support a scene can be swapped, or coupled in one simulation. See the :doc:`solvers guide <solvers/index>`.
 
 Newton is a `Linux Foundation <https://www.linuxfoundation.org/>`_ project initiated by `Disney Research <https://www.disneyresearch.com/>`_, `Google DeepMind <https://deepmind.google/>`_, and `NVIDIA <https://www.nvidia.com/>`_. The project is community-built and maintained under the permissive `Apache-2.0 license <https://github.com/newton-physics/newton/blob/main/LICENSE.md>`_.
 
@@ -20,18 +20,13 @@ What is the difference between Warp and Newton?
 
 `Warp <https://github.com/NVIDIA/warp>`_ is a Python framework for writing high-performance, differentiable GPU kernels for physics simulation and spatial computing. Newton is a full physics engine built on Warp that adds high-level simulation APIs, interchangeable solvers, and asset I/O for robotics.
 
-What is the difference between ``warp.sim`` and Newton?
--------------------------------------------------------
-
-``warp.sim`` was the predecessor to Newton, developed by NVIDIA as a module in Warp. It was deprecated in Warp 1.8 and removed in Warp 1.10. See the :doc:`migration` to Newton.
-
 Does Newton support coupling of solvers for multiphysics or co-simulation?
 --------------------------------------------------------------------------
 
 Yes. Newton provides an experimental coupled-solver framework for partitioning a
-shared :class:`Model` across multiple solver backends. It supports two-way proxy
+shared :class:`Model` across multiple solvers. It supports two-way proxy
 coupling through virtual bodies or particles, and symmetric ADMM coupling for
-joints, body-particle attachments, and frictional contacts. See
+joints, particle-body attachments, and frictional contacts. See
 :doc:`Coupled Solvers <concepts/coupling>` for the architecture, examples,
 solver-specific behavior, and current limitations.
 
@@ -64,6 +59,15 @@ available workflows and their current capture limitations.
 
 For rich real-time graphics, users commonly pair Newton with Isaac Lab, which provides advanced rendering. Users can also export simulation outputs to a time-sampled USD that can be visualized, for example, in `NVIDIA Omniverse <https://www.nvidia.com/en-us/omniverse/>`_ or `Isaac Sim <https://developer.nvidia.com/isaac/sim>`_.
 
+How can I control Newton's console output?
+------------------------------------------
+
+Newton logs diagnostics through the standard :mod:`logging` module under the
+``newton`` logger and emits warnings with the categories
+:class:`~newton.NewtonWarning` and :class:`~newton.NewtonDeprecationWarning`. Without logging configuration, Newton prints
+``INFO`` records to stdout and warnings and errors to stderr. To hide, route,
+or filter this output, see :doc:`Logging and Warnings <guide/diagnostics>`.
+
 How can I contribute to Newton?
 -------------------------------
 
@@ -92,3 +96,8 @@ Can PhysX work in Newton?
 -------------------------
 
 No. However, different approaches for supporting PhysX as a Newton solver option are under consideration.
+
+I used ``warp.sim``. How do I move to Newton?
+---------------------------------------------
+
+``warp.sim`` was a simulation module in Warp that predates Newton. It was removed in Warp 1.10. The :doc:`migration` maps its classes and functions to their Newton equivalents.

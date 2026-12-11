@@ -8,11 +8,12 @@ import inspect
 import itertools
 import logging
 import math
-import os
 import re
 import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+
+from ..exceptions import NewtonWarning
 
 if TYPE_CHECKING:
     from pxr import Usd
@@ -27,6 +28,7 @@ import numpy as np
 import warp as wp
 
 from ..core import quat_between_axes
+from ..core._warnings import _external_warning_stacklevel
 from ..core.types import Axis, Transform
 from ..geometry import Mesh, ShapeFlags, compute_inertia_sphere
 from ..sim.builder import ModelBuilder
@@ -36,12 +38,11 @@ from ..solvers.mujoco.enums import EqType, _ActuatorBiasType, _ActuatorDynamicsT
 from ..solvers.mujoco.equality import _add_equality_constraint, _register_equality_constraint_attributes
 from ..solvers.mujoco.utils import (
     mjc_add_equality_loop_joint,
-    mjc_add_equality_mimic,
-    mjc_polycoef_has_higher_order,
 )
 from ..usd import require_newton_usd_schemas
 from ..usd import utils as usd
 from ..usd._asset_download import resolve_usd_from_url  # noqa: F401
+from ..usd._mesh_loading import _UNMATERIALED_VISUAL_COLOR
 from ..usd._resolution_policy import (
     _PhysicsMaterial,
     _resolve_physics_material,
@@ -50,7 +51,7 @@ from ..usd._resolution_policy import (
 from ..usd.particles import find_particle_prims, import_particles
 from ..usd.schema_resolver import PrimType, SchemaResolver, SchemaResolverManager
 from ..usd.schemas import SchemaResolverNewton
-from .color import color_linear_to_srgb
+from .deprecation import warn_deprecation
 from .import_usd_deformable_attachments import (
     _deformable_import_attachments,
     _deformable_import_element_collision_filters,
@@ -68,19 +69,12 @@ from .import_usd_deformable_utils import (
     _DeformableImportContext,
     _scout_deformable_prims,
 )
+from .import_usd_deformable_visual import _deformable_import_visual
 from .import_usd_deformable_volume import _deformable_import_volume
 
-logger = logging.getLogger("newton")
+logger = logging.getLogger(__name__)
 
 AttributeFrequency = Model.AttributeFrequency
-
-_NEWTON_SRC_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), os.pardir)) + os.sep
-
-# `UsdPreviewSurface`'s schema default for `diffuseColor`. A visual shape whose prim binds no
-# material is given this rather than left for ModelBuilder's per-shape debug palette, which
-# would render an unmaterialed scene in colours the asset never authored. Display-encoded to
-# match the colours that are resolved from a material.
-_UNMATERIALED_VISUAL_COLOR = color_linear_to_srgb((0.18, 0.18, 0.18))
 
 
 def _is_uniform_scale(scale, rel_tol: float = 1.0e-6) -> bool:
@@ -94,47 +88,6 @@ def _is_uniform_scale(scale, rel_tol: float = 1.0e-6) -> bool:
     return hi - lo <= rel_tol * max(abs(lo), abs(hi))
 
 
-def _warn_mirrored_body_transform(usd_prim, key: str, xform_cache) -> None:
-    """Warn when a rigid body prim has an improper (mirrored) world transform.
-
-    Improper transforms (negative determinant) have no unique rotation
-    decomposition: the USD physics parser's ``rotation`` and
-    ``usd.get_transform()`` may absorb the reflection on different axes, and
-    their disagreement becomes a spurious constant rotation injected into the
-    imported body and joint frames via the incoming-xform rebase.
-
-    Args:
-        usd_prim: The rigid body ``Usd.Prim``.
-        key: Prim path string used in the warning message.
-        xform_cache: ``UsdGeom.XformCache`` for world transform lookup.
-    """
-    if xform_cache.GetLocalToWorldTransform(usd_prim).GetDeterminant() < 0.0:
-        warnings.warn(
-            f"Rigid body prim {key} has a mirrored (negative-determinant) "
-            "world transform. Imported body and joint frames may acquire a "
-            "spurious rotation. Bake the reflection into the mesh geometry "
-            "(negate vertices, flip triangle winding) and re-author the body "
-            "with a proper transform before import.",
-            stacklevel=_external_stacklevel(),
-        )
-
-
-def _external_stacklevel() -> int:
-    """Return a ``stacklevel`` that points past all ``newton._src`` frames."""
-    frame = inspect.currentframe()
-    if frame is None:
-        return 2
-    frame = frame.f_back
-    stacklevel = 1
-    try:
-        while frame is not None and os.path.normpath(frame.f_code.co_filename).startswith(_NEWTON_SRC_DIR):
-            frame = frame.f_back
-            stacklevel += 1
-        return stacklevel
-    finally:
-        del frame
-
-
 @dataclass(frozen=True, slots=True)
 class _CableAttachmentCandidate:
     """Cable endpoint and rigid target that may share an articulation."""
@@ -144,6 +97,225 @@ class _CableAttachmentCandidate:
     point_count: int
     closed: bool
     target_path: str
+
+
+def _usd_render_product_resolutions(stage) -> dict[str, tuple[tuple[int, int], str, float] | None]:
+    """Map camera prim paths to the image format of the ``UsdRender.Product`` prims that render them.
+
+    Each entry holds the resolution, the ``aspectRatioConformPolicy`` and the ``pixelAspectRatio``.
+    A camera rendered by several products with different image formats maps to ``None``, since no
+    single format describes it.
+    A product inherits unauthored values from the ``UsdRender.Settings`` that lists it in
+    ``products``; values authored on the product take precedence. A resolution is never taken from
+    the schema fallback, while the policy and pixel aspect ratio fall back to the USD defaults.
+    ``UsdRender`` prims are usually grouped under ``/Render``, but any location in the stage is valid,
+    so the whole stage is scanned.
+    """
+    from pxr import Usd, UsdRender
+
+    formats: dict[str, set[tuple[tuple[int, int], str, float]]] = {}
+    render_prims = [
+        prim
+        for prim in Usd.PrimRange(stage.GetPseudoRoot())
+        if prim.IsA(UsdRender.Settings) or prim.IsA(UsdRender.Product)
+    ]
+    if not render_prims:
+        return {}
+
+    def authored(attr):
+        return attr.Get() if attr and attr.HasAuthoredValue() else None
+
+    def authored_resolution(settings_base):
+        return authored(settings_base.GetResolutionAttr())
+
+    def image_format(*settings_bases):
+        """Return the conform policy and pixel aspect ratio, from the first base that authors each."""
+        policy = next(
+            (v for b in settings_bases if (v := authored(b.GetAspectRatioConformPolicyAttr())) is not None),
+            UsdRender.Tokens.expandAperture,
+        )
+        pixel_aspect = next(
+            (v for b in settings_bases if (v := authored(b.GetPixelAspectRatioAttr())) is not None),
+            1.0,
+        )
+        return str(policy), float(pixel_aspect)
+
+    def authored_cameras(settings_base):
+        rel = settings_base.GetCameraRel()
+        return rel.GetForwardedTargets() if rel and rel.HasAuthoredTargets() else []
+
+    def add(cameras, resolution, policy, pixel_aspect):
+        if resolution is None or resolution[0] <= 0 or resolution[1] <= 0:
+            return
+        for target in cameras:
+            formats.setdefault(str(target), set()).add(((int(resolution[0]), int(resolution[1])), policy, pixel_aspect))
+
+    listed_products = set()
+    for prim in render_prims:
+        if not prim.IsA(UsdRender.Settings):
+            continue
+        settings = UsdRender.Settings(prim)
+        for product_path in settings.GetProductsRel().GetForwardedTargets():
+            product_prim = stage.GetPrimAtPath(product_path)
+            if not (product_prim and product_prim.IsA(UsdRender.Product)):
+                continue
+            listed_products.add(product_prim.GetPath())
+            product = UsdRender.Product(product_prim)
+            add(
+                authored_cameras(product) or authored_cameras(settings),
+                authored_resolution(product) or authored_resolution(settings),
+                *image_format(product, settings),
+            )
+
+    for prim in render_prims:
+        if prim.IsA(UsdRender.Product) and prim.GetPath() not in listed_products:
+            product = UsdRender.Product(prim)
+            add(authored_cameras(product), authored_resolution(product), *image_format(product))
+    return {path: next(iter(found)) if len(found) == 1 else None for path, found in formats.items()}
+
+
+def _conform_usd_aperture(
+    horizontal: float, vertical: float, resolution: tuple[int, int], policy: str, pixel_aspect: float
+) -> tuple[float, float]:
+    """Conform a USD camera aperture to an image format, following ``UsdRenderSettingsBase``.
+
+    The result maps exactly onto ``resolution`` with pixels of aspect ratio ``pixel_aspect``, except
+    for ``adjustPixelAspectRatio``, which keeps the authored aperture and lets the pixels stretch.
+    """
+    if horizontal <= 0.0 or vertical <= 0.0 or pixel_aspect <= 0.0 or policy == "adjustPixelAspectRatio":
+        return horizontal, vertical
+    target = resolution[0] * pixel_aspect / resolution[1]
+    aspect = horizontal / vertical
+    if policy == "adjustApertureWidth" or (policy == "expandAperture" and aspect < target):
+        return vertical * target, vertical
+    if policy == "cropAperture" and aspect > target:
+        return vertical * target, vertical
+    if policy in ("adjustApertureHeight", "expandAperture", "cropAperture"):
+        return horizontal, horizontal / target
+    return horizontal, vertical
+
+
+def _import_usd_cameras(
+    builder: ModelBuilder,
+    stage,
+    root_prim,
+    *,
+    ignore_paths: list[str],
+    path_body_map: dict[str, int],
+    path_body_relative_transform: dict[str, wp.transform],
+    path_camera_map: dict[str, int],
+    incoming_world_xform: wp.transform,
+    xform_cache,
+    linear_unit: float,
+    verbose: bool,
+) -> None:
+    """Add every perspective ``UsdGeom.Camera`` below ``root_prim`` as a model camera.
+
+    A camera is attached to its nearest imported rigid-body ancestor, with its pose taken relative to
+    that body's world frame (composed with the merge transform if the body was collapsed into its
+    parent). Cameras without a rigid-body ancestor are fixed in the world, with their world pose mapped
+    through ``incoming_world_xform`` (the import ``xform`` and up-axis rotation). Camera frames are built
+    from the authored view and up axes, so a camera under a mirrored parent keeps its view direction.
+    Cameras below a rigid body that was not imported are skipped.
+
+    USD authors focal length and apertures in tenths of a scene unit and the clipping range in scene
+    units; both are converted to meters with ``linear_unit``. A camera rendered by a ``UsdRender.Product``
+    has its aperture conformed to that image format and takes the product's pixel aspect ratio; the
+    product's resolution itself is not stored.
+    """
+    from pxr import Usd, UsdGeom, UsdPhysics
+
+    # Scanning the stage for render products is deferred until a camera is found, so importing a
+    # camera-free subtree of a large stage does not pay for the whole stage.
+    resolutions = None
+    custom_attrs = builder.get_custom_attributes_by_frequency([AttributeFrequency.CAMERA])
+    lens_unit = 0.1 * linear_unit
+
+    for prim in Usd.PrimRange(root_prim, Usd.TraverseInstanceProxies()):
+        if not prim.IsA(UsdGeom.Camera):
+            continue
+        path = str(prim.GetPath())
+        if any(re.match(pattern, path) for pattern in ignore_paths):
+            continue
+
+        # Find the nearest rigid-body ancestor (the camera prim itself included).
+        body_path = None
+        current = prim
+        while current and current.IsValid() and not current.IsPseudoRoot():
+            current_path = str(current.GetPath())
+            if current_path in path_body_map:
+                body_path = current_path
+                break
+            if current.HasAPI(UsdPhysics.RigidBodyAPI):
+                break
+            current = current.GetParent()
+        if body_path is None and current and current.IsValid() and not current.IsPseudoRoot():
+            if verbose:
+                logger.info("Skipping camera %s below rigid body %s that was not imported.", path, current.GetPath())
+            continue
+
+        camera = UsdGeom.Camera(prim)
+        if camera.GetProjectionAttr().Get() == UsdGeom.Tokens.orthographic:
+            logger.warning("Orthographic camera %s is not supported; skipping.", path)
+            continue
+
+        body = path_body_map[body_path] if body_path is not None else -1
+        if body >= 0:
+            camera_xform = usd._get_camera_transform(
+                prim, xform_cache=xform_cache, body_prim=stage.GetPrimAtPath(body_path)
+            )
+            merge_xform = path_body_relative_transform.get(body_path)
+            if merge_xform is not None:
+                camera_xform = merge_xform * camera_xform
+        else:
+            camera_xform = incoming_world_xform * usd._get_camera_transform(prim, xform_cache=xform_cache)
+
+        clipping_attr = camera.GetClippingRangeAttr()
+        near, far = clipping_attr.Get()
+        if not clipping_attr.HasAuthoredValue():
+            # USD's schema fallback is (1, 1e6) scene units; it is kept so the camera renders as in other USD tools.
+            logger.debug("Camera %s has no authored clippingRange; using the USD fallback %s.", path, (near, far))
+        horizontal = float(camera.GetHorizontalApertureAttr().Get())
+        vertical = float(camera.GetVerticalApertureAttr().Get())
+        pixel_aspect = 1.0
+        if resolutions is None:
+            resolutions = _usd_render_product_resolutions(stage)
+        image_format = resolutions.get(path)
+        if image_format is not None:
+            resolution, policy, product_pixel_aspect = image_format
+            horizontal, vertical = _conform_usd_aperture(horizontal, vertical, resolution, policy, product_pixel_aspect)
+            if horizontal > 0.0 and vertical > 0.0:
+                # The conformed aperture spans the product's resolution exactly, which fixes the pixel shape
+                # (also for adjustPixelAspectRatio, which stretches the pixels instead of the aperture).
+                pixel_aspect = (horizontal * resolution[1]) / (vertical * resolution[0])
+        elif path in resolutions:
+            logger.warning(
+                "Camera %s is rendered by several RenderProducts with different image formats; "
+                "keeping its authored aperture with square pixels.",
+                path,
+            )
+        try:
+            camera_id = builder.add_camera(
+                body,
+                xform=camera_xform,
+                focal_length=float(camera.GetFocalLengthAttr().Get()) * lens_unit,
+                horizontal_aperture=horizontal * lens_unit,
+                vertical_aperture=vertical * lens_unit,
+                horizontal_aperture_offset=float(camera.GetHorizontalApertureOffsetAttr().Get()) * lens_unit,
+                vertical_aperture_offset=float(camera.GetVerticalApertureOffsetAttr().Get()) * lens_unit,
+                clipping_range=(float(near) * linear_unit, float(far) * linear_unit),
+                pixel_aspect_ratio=pixel_aspect,
+                label=path,
+                custom_attributes=usd.get_custom_attribute_values(prim, custom_attrs, context={"builder": builder})
+                if custom_attrs
+                else None,
+            )
+        except ValueError as e:
+            logger.warning("Camera %s has invalid intrinsics and is skipped: %s", path, e)
+            continue
+        path_camera_map[path] = camera_id
+        if verbose:
+            logger.info("Added camera %s (body %s) with id %s.", path, body, camera_id)
 
 
 def parse_usd(
@@ -167,6 +339,7 @@ def parse_usd(
     bodies_follow_joint_ordering: bool = True,
     skip_mesh_approximation: bool = False,
     load_sites: bool = True,
+    load_cameras: bool = True,
     load_visual_shapes: bool = True,
     load_static_visual_shapes: bool = True,
     hide_collision_shapes: bool = False,
@@ -178,7 +351,9 @@ def parse_usd(
     convert_mjc_equality_constraints: bool = True,
     override_root_xform: bool = False,
     legacy_margin_gap: bool = False,
+    legacy_ignore_paths: bool = False,
     return_deformable_results: bool = False,
+    allow_unsafe_torch_checkpoints: bool = False,
 ) -> dict[str, Any]:
     """Parses a Universal Scene Description (USD) stage and adds rigid bodies, particles, soft bodies, shapes, and joints to the given ModelBuilder.
 
@@ -190,6 +365,8 @@ def parse_usd(
         builder: The :class:`ModelBuilder` to add the bodies and joints to.
         source: The file path to the USD file, or an existing USD stage instance.
         xform: The transform to apply to the entire scene.
+            If ``parent_body`` is set, imported bodies are placed relative to that
+            body's frame; static shapes still use ``xform`` in the world frame.
         override_root_xform: If ``True``, the articulation root's world-space
             transform is replaced by ``xform`` instead of being composed with it,
             preserving only the internal structure (relative body positions). Useful
@@ -262,20 +439,35 @@ def parse_usd(
                     - ``body_idx``
                     - ❌ Error: FREE joints require world frame
 
-        only_load_enabled_rigid_bodies: If True, only rigid bodies which do not have `physics:rigidBodyEnabled` set to False are loaded.
+        only_load_enabled_rigid_bodies: If True, only rigid bodies which do not have `physics:rigidBodyEnabled` set to False are loaded. With OpenUSD 26.11 or newer, disabled rigid bodies are never loaded, since OpenUSD assigns their colliders and joints to the nearest enabled ancestor body.
         only_load_enabled_joints: If True, only joints which do not have `physics:jointEnabled` set to False are loaded.
         joint_drive_gains_scaling: The default scaling of the PD control gains (stiffness and damping), if not set in the PhysicsScene with as "newton:joint_drive_gains_scaling".
-        verbose: If True, print additional information about the parsed USD file. Default is False.
-        ignore_paths: A list of regular expressions matching prim paths to ignore.
+        verbose: If True, log additional information about the parsed USD file. Default is False.
+        ignore_paths: A list of regular expressions matched against the start of each prim path (:func:`re.match`).
+            Rigid bodies and joints are imported as if the matching prims were not on the stage. A joint to an
+            ignored body is dropped, and bodies that lose their connection to the rest of an articulation stay
+            in the model with their own base joint, chosen by ``floating`` and ``base_joint`` as for any body
+            without a joint. Add their paths to ``ignore_paths`` to drop them as well.
         collapse_fixed_joints: If True, fixed joints are removed and the respective bodies are merged. Only considered if not set on the PhysicsScene as "newton:collapse_fixed_joints".
-        enable_self_collisions: Default for whether self-collisions are enabled for all shapes within an articulation. Resolved via the schema resolver from ``newton:selfCollisionEnabled`` (NewtonArticulationRootAPI) or ``physxArticulation:enabledSelfCollisions``; if neither is authored, this value takes precedence.
+        enable_self_collisions: Default for whether self-collisions are enabled for all shapes within an articulation. Resolved via the schema resolver from ``newton:selfCollisionEnabled`` (NewtonArticulationRootAPI) or ``physxArticulation:enabledSelfCollisions`` on the articulation root, or on the cable ``BasisCurves`` prim for cable-owned articulations; if neither is authored, this value takes precedence.
         apply_up_axis_from_stage: If True, the up axis of the stage will be used to set :attr:`newton.ModelBuilder.up_axis`. Otherwise, the stage will be rotated such that its up axis aligns with the builder's up axis. Default is False.
-        root_path: The USD path to import, defaults to "/".
-        joint_ordering: The ordering of the joints in the simulation. Can be either "bfs" or "dfs" for breadth-first or depth-first search, or ``None`` to keep joints in the order in which they appear in the USD. Default is "dfs".
+        root_path: The USD path to import, defaults to "/". Bound physics materials
+            outside this subtree are resolved without importing unrelated bodies
+            or shapes.
+        joint_ordering: The ordering of the joints in the simulation. Can be either "bfs" or "dfs" for breadth-first or depth-first search, or ``None`` to keep joints in the order in which they appear in the USD; an articulation that is split into several parts lists its joints part by part, the part attached to the world first. Default is "dfs".
         bodies_follow_joint_ordering: If True, the bodies are added to the builder in the same order as the joints (parent then child body). Otherwise, bodies are added in the order they appear in the USD. Default is True.
         skip_mesh_approximation: If True, mesh approximation is skipped. Otherwise, meshes are approximated according to the ``physics:approximation`` attribute defined on the UsdPhysicsMeshCollisionAPI (if it is defined), using the settings from :attr:`~newton.ModelBuilder.default_mesh_approximation_cfg`. Default is False.
         load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding reference points. If False, sites are ignored. Default is True.
+        load_cameras: If True, perspective ``UsdGeom.Camera`` prims are added as model cameras
+            (see :meth:`~newton.ModelBuilder.add_camera`), attached to their nearest imported rigid-body
+            ancestor or fixed in the world. A camera rendered by one ``UsdRender.Product`` has its aperture
+            conformed to the product's image format and takes its pixel aspect ratio (the resolution
+            itself stays with the sensor); a camera rendered by several products with different image
+            formats keeps its authored aperture with square pixels. An unauthored ``clippingRange`` uses the USD fallback of ``(1, 1000000)`` scene
+            units, a 1 m near plane in meter-scale stages. Orthographic cameras are skipped and logged.
+            Default is True.
         load_visual_shapes: If True, non-physics visual geometry is loaded. If False, visual-only shapes are ignored (sites are still controlled by ``load_sites``). Default is True.
+            Also imports experimental deformable visual meshes; see :ref:`usd-deformable-visual-import`.
         load_static_visual_shapes: If True, supported visual-only geometry outside
             rigid-body hierarchies is loaded as static shapes when
             ``load_visual_shapes`` is also True. Default is True.
@@ -286,11 +478,13 @@ def parse_usd(
             regardless of whether visual shapes exist on the same body. Note that
             ``hide_collision_shapes=True`` still suppresses the VISIBLE flag for
             colliders on bodies with visual-only geometry. Default is False.
-        parse_mujoco_options: Whether MuJoCo solver options from the PhysicsScene should be parsed. If False, solver options are not loaded and custom attributes retain their default values. Default is True.
-        convert_mjc_equality_constraints: Whether MuJoCo equality schemas should be converted to Newton loop
-            joints or mimic constraints while preserving MuJoCo equality metadata for SolverMuJoCo. If False,
-            equality constraints are preserved in the ``mujoco:equality_constraint`` custom-attribute namespace
-            and finalize under ``model.mujoco.equality_constraint_*``.
+        parse_mujoco_options: Whether MuJoCo solver options from the PhysicsScene should be parsed. If False, solver options are not loaded and custom attributes retain their default values; the scene's ``mjc:flag:filterparent``, which sets ``collision_filter_parent`` on imported joints that do not author ``physics:collisionEnabled``, is then ignored as well. Default is True.
+        convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
+            Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
+            loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
+            welds" in the articulation docs). If False, they are preserved only in the
+            ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
+            ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
         mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
         schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
             Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -309,15 +503,36 @@ def parse_usd(
             :attr:`~newton.JointTargetMode.POSITION` if stiffness > 0, :attr:`~newton.JointTargetMode.VELOCITY` if only
             damping > 0, :attr:`~newton.JointTargetMode.EFFORT` if a drive is present but both gains are zero
             (direct torque control), or :attr:`~newton.JointTargetMode.NONE` if no drive/actuation is applied.
+            A USD ``MjcActuator`` in MuJoCo's position or velocity shape on a DOF whose drive has both gains zero sets
+            the mode from its own gains instead of :attr:`~newton.JointTargetMode.EFFORT`, and a warning is logged.
         legacy_margin_gap: If True, restore pre-MuJoCo-3.9 import behavior
             where ``shape_margin`` is computed as ``mjc_margin - mjc_gap``.
             Use for USD files authored against MuJoCo <= 3.8. Defaults to
             False (identity translation matching MuJoCo 3.9 semantics).
+        legacy_ignore_paths: Temporary migration option. If True, an ``ignore_paths`` match that cuts an
+            articulation is handled as in earlier releases: a joint to a body ignored by
+            a path without ``.*`` is attached to the world instead of being dropped, and with
+            ``bodies_follow_joint_ordering=True`` a body left without joints is not imported when its
+            articulation keeps other joints. With ``bodies_follow_joint_ordering=False`` such a body is
+            imported in an articulation labeled like the articulation root, without the root's custom
+            attributes, instead of one labeled with the body path. Defaults to False.
+
+            .. deprecated:: 1.9
+                Enabling this temporary flag emits a :class:`~newton.NewtonDeprecationWarning`. Add the bodies
+                that should be dropped to ``ignore_paths``, and use ``floating=False`` or ``base_joint`` to
+                attach the remaining bodies to the world.
 
         return_deformable_results: If True, include the experimental deformable entries in the
-            returned mapping (``path_cable_map`` / ``path_cloth_map`` / ``path_soft_map`` /
+            returned mapping (``path_cable_map`` / ``path_cloth_map`` / ``path_soft_map`` / ``path_deformable_visual_map`` /
             ``path_attachment_map`` and the matching ``path_*_attrs``). Off by default, so the
             default return shape carries no deformable additions.
+        allow_unsafe_torch_checkpoints: Allow USD neural actuators to reference
+            Torch checkpoints. Only use this for trusted USD assets and
+            checkpoints: loading a Torch checkpoint may execute code during
+            :meth:`newton.ModelBuilder.finalize`. Defaults to ``False``.
+
+            .. deprecated:: 1.8
+                Torch checkpoints are deprecated; export the network to ONNX.
 
     Returns:
         .. experimental::
@@ -359,8 +574,10 @@ def parse_usd(
         Particle widths are diameters. Newton converts each radius as
         ``width / 2`` after applying stage units and the prim's uniform world
         scale; converted widths and radii are in meters. Authored
-        ``physics:masses`` take precedence over body mass or density, then
-        material density. Density-derived mass uses
+        ``newton:masses`` take precedence over body mass or density, then
+        material density. The deprecated ``physics:masses`` name is read,
+        with a deprecation warning, when ``newton:masses`` is unauthored.
+        Density-derived mass uses
         ``physics:density * width**3``; converted masses are in kilograms.
         Without widths, it uses ``ModelBuilder.default_particle_radius`` and a
         support width of twice that radius. Non-uniform scale or shear is
@@ -393,6 +610,8 @@ def parse_usd(
               - Mapping from prim path (str) of the UsdGeom to the respective shape index in :class:`~newton.ModelBuilder`
             * - ``"path_shape_scale"``
               - Mapping from prim path (str) of the UsdGeom to its respective 3D world scale
+            * - ``"path_camera_map"``
+              - Mapping from prim path (str) of an imported ``UsdGeom.Camera`` to the respective camera index in :class:`~newton.ModelBuilder`
             * - ``"path_particle_map"``
               - Mapping from an imported particle-simulation ``UsdGeom.Points`` prim path to its half-open ``(particle_start, particle_end)`` builder range
             * - ``"path_cable_map"``
@@ -401,6 +620,8 @@ def parse_usd(
               - Mapping from prim path (str) of a surface deformable (cloth) to its ``[start, end)`` index ranges, keyed ``"particle"`` / ``"tri"`` / ``"edge"``. Present only with ``return_deformable_results=True``.
             * - ``"path_soft_map"``
               - Mapping from prim path (str) of a soft body (a volume deformable, or a legacy bare TetMesh) to its ``[start, end)`` index ranges, keyed ``"particle"`` / ``"tet"``. Present only with ``return_deformable_results=True``.
+            * - ``"path_deformable_visual_map"``
+              - Mapping from graphics Mesh prim path (str) to its index in :attr:`Model.deformable_visual_meshes`. Includes only successfully imported visual meshes. Present only with ``return_deformable_results=True``. The indices describe this import, not copies created by later builder composition or replication.
             * - ``"path_cable_attrs"``
               - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
             * - ``"path_cloth_attrs"``
@@ -408,9 +629,9 @@ def parse_usd(
             * - ``"path_soft_attrs"``
               - Mapping from prim path (str) of a soft body (a volume deformable, or a legacy bare TetMesh) to its as-authored, solver-neutral attributes (``resolved_density``). Present only with ``return_deformable_results=True``.
             * - ``"path_attachment_map"``
-              - Mapping from prim path (str) of a supported ``PhysicsAttachment`` prim to the created joint indices. Curve-to-curve ``point``->``point`` junctions are consumed as rod-graph topology and are absent from this mapping. Present only with ``return_deformable_results=True``.
+              - Mapping from prim path (str) of a supported cable ``PhysicsAttachment`` prim to the created joint indices. Cloth/volume particle-body attachments are not joints and are listed only in ``path_attachment_attrs``. Curve-to-curve ``point``->``point`` junctions are consumed as rod-graph topology and are absent from this mapping. Present only with ``return_deformable_results=True``.
             * - ``"path_attachment_attrs"``
-              - Mapping from prim path (str) of a ``PhysicsAttachment`` prim to its parsed, solver-neutral attributes and any unsupported reason. Junctions consumed as rod-graph topology are absent here as well. Present only with ``return_deformable_results=True``.
+              - Mapping from prim path (str) of a ``PhysicsAttachment`` prim to its parsed, solver-neutral attributes and any unsupported reason. Imported cloth/volume attachments list their particle-body attachment indices under ``"attachment_particle_body_indices"``. Junctions consumed as rod-graph topology are absent here as well. Present only with ``return_deformable_results=True``.
             * - ``"mass_unit"``
               - The stage's Kilograms Per Unit (KGPU) definition (1.0 by default)
             * - ``"linear_unit"``
@@ -436,6 +657,17 @@ def parse_usd(
             * - ``"actuator_count"``
               - Number of external actuators parsed from the USD stage
     """
+    if allow_unsafe_torch_checkpoints:
+        from ..actuators.utils import _ALLOW_UNSAFE_TORCH_CHECKPOINTS_DEPRECATION_MSG  # noqa: PLC0415
+
+        warn_deprecation(_ALLOW_UNSAFE_TORCH_CHECKPOINTS_DEPRECATION_MSG)
+
+    if legacy_ignore_paths:
+        warn_deprecation(
+            "legacy_ignore_paths=True is deprecated. Add the bodies that should be dropped to ignore_paths, and "
+            "use floating=False or base_joint to attach the remaining bodies to the world."
+        )
+
     # Early validation of base joint parameters
     builder._validate_base_joint_params(floating, base_joint, parent_body)
     first_imported_joint = builder.joint_count
@@ -452,6 +684,7 @@ def parse_usd(
     except ImportError as e:
         raise ImportError("Failed to import pxr. Please install USD (e.g. via `pip install usd-core`).") from e
     require_newton_usd_schemas(Usd)
+    skip_disabled_rigid_bodies = only_load_enabled_rigid_bodies or usd.physics_parser_skips_disabled_bodies()
 
     from ..usd import _joints  # noqa: PLC0415
     from ..usd._articulations import _parse_articulations  # noqa: PLC0415
@@ -461,12 +694,21 @@ def parse_usd(
         _apply_filtered_pairs,
         _collect_filtered_pairs,
     )
-    from ..usd._mass_properties import _is_enabled_collider, _UsdMassProperties  # noqa: PLC0415
+    from ..usd._mass_properties import (  # noqa: PLC0415
+        _is_enabled_collider,
+        _owns_descendants,
+        _UsdMassProperties,
+    )
     from ..usd._visuals import _UsdVisuals  # noqa: PLC0415
 
     # Capture material defaults at the start of this import.
     default_material = _PhysicsMaterial(
-        staticFriction=builder.default_shape_cfg.mu,
+        # an unset default mu_static keeps a single coefficient (staticFriction == dynamicFriction)
+        staticFriction=(
+            builder.default_shape_cfg.mu
+            if builder.default_shape_cfg.mu_static is None
+            else builder.default_shape_cfg.mu_static
+        ),
         dynamicFriction=builder.default_shape_cfg.mu,
         torsionalFriction=builder.default_shape_cfg.mu_torsional,
         rollingFriction=builder.default_shape_cfg.mu_rolling,
@@ -513,14 +755,14 @@ def parse_usd(
             mass_unit = UsdPhysics.GetStageKilogramsPerUnit(stage)
     except Exception as e:
         if verbose:
-            print(f"Failed to get mass unit: {e}")
+            logger.warning("Failed to get mass unit: %s", e)
     linear_unit = 1.0
     try:
         if UsdGeom.StageHasAuthoredMetersPerUnit(stage):
             linear_unit = UsdGeom.GetStageMetersPerUnit(stage)
     except Exception as e:
         if verbose:
-            print(f"Failed to get linear unit: {e}")
+            logger.warning("Failed to get linear unit: %s", e)
     has_nonunit_linear_units = not math.isclose(linear_unit, 1.0)
     has_nonunit_mass_units = not math.isclose(mass_unit, 1.0)
     non_regex_ignore_paths = [path for path in ignore_paths if ".*" not in path]
@@ -539,8 +781,58 @@ def parse_usd(
         dict.fromkeys([*non_regex_ignore_paths, *_deformable_prims.native_physics_exclude_paths])
     )
     ret_dict = usd.load_physics_from_range(stage, [root_path], native_exclude_paths)
-    physics_scenes = usd._get_physics_scenes_from_results(stage, ret_dict)
+    if non_regex_ignore_paths and not legacy_ignore_paths:
+        # Excluding a joint, or a body that other joints refer to, cuts an articulation before Newton
+        # sees it, and the joints of a missing body would attach to the world. Parse these prims and
+        # let ignore_paths filter them like the other matches.
+        joint_bodies = {
+            str(body)
+            for _, descs in ret_dict.values()
+            for desc in descs
+            if isinstance(desc, UsdPhysics.JointDesc)
+            for body in (desc.body0, desc.body1)
+        }
+
+        def cuts_articulation(path: str) -> bool:
+            if any(body == path or body.startswith(f"{path}/") for body in joint_bodies):
+                return True
+            prim = stage.GetPrimAtPath(path) if Sdf.Path.IsValidPathString(path) else None
+            return bool(prim) and prim.IsA(UsdPhysics.Joint)
+
+        filtered_paths = {path for path in non_regex_ignore_paths if cuts_articulation(path)}
+        if filtered_paths:
+            native_exclude_paths = [path for path in native_exclude_paths if path not in filtered_paths]
+            ret_dict = usd.load_physics_from_range(stage, [root_path], native_exclude_paths)
+    # The parser only skips scenes below ignore paths without ".*".
+    physics_scenes = [
+        scene
+        for scene in usd._get_physics_scenes_from_results(stage, ret_dict)
+        if not any(re.match(pattern, str(scene.GetPath())) for pattern in ignore_paths)
+    ]
     physics_scene_prim = physics_scenes[0].GetPrim() if physics_scenes else None
+    # MuJoCo angle units (``mjc:compiler:angle``) are a scene-level compiler setting of the stage.
+    # A subtree import may not contain a PhysicsScene. Resolve units from the first
+    # scene on the composed stage; scenes outside a referenced default prim are not composed.
+    # This supplies joint parsing context without selecting the scene for other settings.
+    units_scene_prim = physics_scene_prim
+    units_scene_pending = physics_scene_prim is None and root_path != "/"
+
+    def _units_scene_prim() -> Usd.Prim | None:
+        nonlocal units_scene_prim, units_scene_pending
+        if units_scene_pending and (mjc_resolver is not None or builder_custom_attr_joint):
+            units_scene_pending = False
+            for prim in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies(Usd.PrimDefaultPredicate)):
+                if not prim.IsA(UsdPhysics.Scene):
+                    continue
+                path = prim.GetPath()
+                while path != Sdf.Path.absoluteRootPath:
+                    if any(re.match(pattern, str(path)) for pattern in ignore_paths):
+                        break
+                    path = path.GetParentPath()
+                else:
+                    units_scene_prim = prim
+                    break
+        return units_scene_prim
 
     legacy_rigid_object_types = (
         UsdPhysics.ObjectType.RigidBody,
@@ -562,27 +854,31 @@ def parse_usd(
             "different conversion paths: particles are converted to SI, while the legacy rigid/collider importer "
             "still expects unit stage metadata. Author mixed stages with both units set to 1.0 until rigid import "
             "gains complete unit conversion.",
-            stacklevel=_external_stacklevel(),
+            NewtonWarning,
+            stacklevel=_external_warning_stacklevel(),
         )
     elif particle_prims and has_other_import_candidates and (has_nonunit_linear_units or has_nonunit_mass_units):
         warnings.warn(
             "Mixed particles and other imported USD content with non-unit metersPerUnit or kilogramsPerUnit may "
             "use different conversion paths: particles are converted to SI, while other import paths may still "
             "expect unit stage metadata. Author mixed stages with both units set to 1.0.",
-            stacklevel=_external_stacklevel(),
+            NewtonWarning,
+            stacklevel=_external_warning_stacklevel(),
         )
     elif not particle_prims:
         if has_nonunit_mass_units:
             warnings.warn(
                 "USD stages with non-unit mass units are not supported. "
                 f"Set kilogramsPerUnit to 1.0 before import. Found kilogramsPerUnit={mass_unit}.",
-                stacklevel=_external_stacklevel(),
+                NewtonWarning,
+                stacklevel=_external_warning_stacklevel(),
             )
         if has_nonunit_linear_units:
             warnings.warn(
                 "USD stages with non-unit linear units are not supported. "
                 f"Set metersPerUnit to 1.0 before import. Found metersPerUnit={linear_unit}.",
-                stacklevel=_external_stacklevel(),
+                NewtonWarning,
+                stacklevel=_external_warning_stacklevel(),
             )
 
     # Initialize schema resolver according to precedence
@@ -748,6 +1044,7 @@ def parse_usd(
         if target0 == "" and target1 == "":
             warnings.warn(
                 f"{schema_name} on '{joint_path}' has no physics:body0 or physics:body1 targets; skipping.",
+                NewtonWarning,
                 stacklevel=3,
             )
             return None, None
@@ -765,6 +1062,7 @@ def parse_usd(
             warnings.warn(
                 f"{schema_name} on '{joint_path}' references unresolved body target(s) "
                 f"{', '.join(failed_targets)}; skipping.",
+                NewtonWarning,
                 stacklevel=3,
             )
             return None, None
@@ -775,26 +1073,22 @@ def parse_usd(
         """Load and cache TetMesh data to avoid repeated USD extraction."""
         prim_path = str(prim.GetPath())
         if prim_path not in tetmesh_cache:
-            # Pass the resolver-declared namespaces explicitly (never None), so the importer keeps the
-            # canonical physics: default and does not trip get_tetmesh()'s legacy-default deprecation.
-            compat_ns = deformable_compat_ns
-            if not compat_ns and usd._material_authors_legacy_deformable_attrs(prim):
-                # Without this deprecation window, a vendor-only material would silently
-                # import with default stiffness/density instead of its authored values.
+            # Vendor attributes used to lift the material API gate for the canonical ones too.
+            if (
+                not deformable_compat_ns
+                and usd._material_authors_legacy_deformable_attrs(prim)
+                and (ignored := usd._ignored_tetmesh_material_attrs(prim))
+            ):
                 warnings.warn(
-                    f"{prim_path}: the bound material authors legacy vendor-namespaced deformable "
-                    f"material attributes (omniphysics: / physxDeformableBody:) without "
-                    f"PhysicsVolumeDeformableMaterialAPI. add_usd() still reads them, but this is "
-                    f"deprecated: author the canonical physics: attributes with the material API, or "
-                    f"pass schema_resolvers=[..., SchemaResolverPhysx()] to keep vendor namespaces "
-                    f"explicitly.",
-                    DeprecationWarning,
-                    stacklevel=2,
+                    f"{prim_path}: ignoring {', '.join(ignored)} on the bound material. Author "
+                    "canonical physics: attributes with PhysicsVolumeDeformableMaterialAPI, or pass "
+                    "schema_resolvers=[..., SchemaResolverPhysx()] to read them.",
+                    NewtonWarning,
+                    stacklevel=_external_warning_stacklevel(),
                 )
-                compat_ns = usd.DEFORMABLE_LEGACY_NAMESPACES
             tetmesh_cache[prim_path] = usd._get_tetmesh(
                 prim,
-                compat_namespaces=compat_ns,
+                compat_namespaces=deformable_compat_ns,
                 load_custom_attributes=False,
                 # The marked-volume pass owns current proposal material lowering. Avoid
                 # reading it here too, which would duplicate validation warnings. Keep
@@ -804,6 +1098,7 @@ def parse_usd(
         return tetmesh_cache[prim_path]
 
     bodies_with_visual_shapes: set[int] = set()
+    body_site_frame_cache = {}
 
     def _get_prim_world_mat(prim, articulation_root_xform, incoming_world_xform):
         prim_world_mat = usd.get_transform_matrix(prim, local=False, xform_cache=xform_cache)
@@ -849,7 +1144,7 @@ def parse_usd(
             allow_visual_shapes: Whether non-site geometry may be loaded from this subtree.
             recurse: Whether to inspect child prims after processing ``prim``.
         """
-        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+        if _owns_descendants(prim):
             return
         path_name = str(prim.GetPath())
         if any(re.match(path, path_name) for path in ignore_paths):
@@ -859,11 +1154,18 @@ def parse_usd(
                 _load_visual_shape_children(parent_body_id, prim, body_xform, articulation_root_xform, False)
             return
 
+        is_site = usd.has_applied_api_schema(prim, "NewtonSiteAPI") or usd.has_applied_api_schema(prim, "MjcSiteAPI")
+        if not is_site and path_name in deformable_visual_exclude_paths:
+            if recurse:
+                _load_visual_shape_children(
+                    parent_body_id, prim, body_xform, articulation_root_xform, allow_visual_shapes
+                )
+            return
+
         type_name = str(prim.GetTypeName()).lower()
         if type_name.endswith("joint"):
             return
 
-        is_site = usd.has_applied_api_schema(prim, "NewtonSiteAPI") or usd.has_applied_api_schema(prim, "MjcSiteAPI")
         if is_site and not load_sites:
             return
         if not is_site and not allow_visual_shapes:
@@ -880,7 +1182,7 @@ def parse_usd(
                 and path_name not in path_shape_map
                 and verbose
             ):
-                print(f"Warning: Unsupported geometry type {type_name} at {path_name} while loading visual shapes.")
+                logger.warning("Unsupported geometry type %s at %s while loading visual shapes.", type_name, path_name)
             if recurse:
                 _load_visual_shape_children(
                     parent_body_id, prim, body_xform, articulation_root_xform, allow_visual_shapes
@@ -900,6 +1202,28 @@ def parse_usd(
             rel_mat = prim_world_mat
 
         xform_pos, xform_rot, scale = wp.transform_decompose(rel_mat)
+        if is_site and body_xform is not None:
+            # Subtracting the float32 world positions above loses small site offsets
+            # far from the origin. Redo the subtraction in USD double precision and
+            # rotate it into the builder's body frame, with the incoming/rebase
+            # rotation applied to body_xform undone so both are in USD world axes.
+            cached_frame = body_site_frame_cache.get(parent_body_id)
+            if cached_frame is None:
+                body_rot = body_xform.q
+                if incoming_world_xform is not None:
+                    body_rot = wp.quat_inverse(incoming_world_xform.q) * body_rot
+                if articulation_root_xform is not None:
+                    body_rot = articulation_root_xform.q * body_rot
+                body_quat = Gf.Quatd(float(body_rot[3]), float(body_rot[0]), float(body_rot[1]), float(body_rot[2]))
+                body_prim = stage.GetPrimAtPath(_get_rigid_body_ancestor_path(prim))
+                cached_frame = (
+                    body_quat.GetNormalized().GetInverse(),
+                    xform_cache.GetLocalToWorldTransform(body_prim).ExtractTranslation(),
+                )
+                body_site_frame_cache[parent_body_id] = cached_frame
+            body_quat_inv, body_world_pos = cached_frame
+            offset = xform_cache.GetLocalToWorldTransform(prim).ExtractTranslation() - body_world_pos
+            xform_pos = wp.vec3(*body_quat_inv.Transform(offset))
         xform = wp.transform(xform_pos, xform_rot)
 
         shape_id = -1
@@ -936,7 +1260,7 @@ def parse_usd(
                 )
             elif type_name == "sphere":
                 if not _is_uniform_scale(scale):
-                    print(f"Warning: Non-uniform scaling of spheres is not supported, at {path_name}.")
+                    logger.warning("Non-uniform scaling of spheres is not supported, at %s.", path_name)
                 radius = usd.get_float(prim, "radius", 1.0) * max(scale)
                 shape_id = builder.add_shape_sphere(
                     parent_body_id,
@@ -1035,9 +1359,11 @@ def parse_usd(
                         if shape_id < 0:
                             shape_id = subset_shape_id
                         if verbose:
-                            print(
-                                f"Added visual shape {subset_path} ({type_name} material subset) "
-                                f"with id {subset_shape_id}."
+                            logger.info(
+                                "Added visual shape %s (%s material subset) with id %s.",
+                                subset_path,
+                                type_name,
+                                subset_shape_id,
                             )
                 else:
                     mesh = visuals.get_mesh_with_visual_material(prim, path_name=path_name)
@@ -1069,7 +1395,7 @@ def parse_usd(
                 if not is_site and visual_shape_cfg_for_prim.is_visible:
                     bodies_with_visual_shapes.add(parent_body_id)
                 if verbose:
-                    print(f"Added visual shape {path_name} ({type_name}) with id {shape_id}.")
+                    logger.info("Added visual shape %s (%s) with id %s.", path_name, type_name, shape_id)
 
         if recurse:
             _load_visual_shape_children(parent_body_id, prim, body_xform, articulation_root_xform, allow_visual_shapes)
@@ -1115,7 +1441,7 @@ def parse_usd(
         nonlocal path_body_map
         nonlocal physics_scene_prim
 
-        if not rigid_body_desc.rigidBodyEnabled and only_load_enabled_rigid_bodies:
+        if not rigid_body_desc.rigidBodyEnabled and skip_disabled_rigid_bodies:
             return -1
 
         if origin is None:
@@ -1124,7 +1450,6 @@ def parse_usd(
             if incoming_xform is not None:
                 origin = wp.mul(incoming_xform, origin)
         path = str(prim.GetPath())
-        _warn_mirrored_body_transform(prim, path, xform_cache)
 
         is_kinematic = rigid_body_desc.kinematicBody
         linear_velocity = wp.transform_vector(origin, wp.vec3(*rigid_body_desc.linearVelocity))
@@ -1170,6 +1495,9 @@ def parse_usd(
             verbose=verbose,
         )
 
+    # PhysicsScene ``mjc:flag:filterparent``; resolved below once the scene prim is known.
+    scene_filter_parent = True
+
     def parse_joint(
         joint_desc: UsdPhysics.JointDesc,
         incoming_xform: wp.transform | None = None,
@@ -1185,7 +1513,7 @@ def parse_usd(
             path_body_map=path_body_map,
             path_joint_map=path_joint_map,
             builder_custom_attr_joint=builder_custom_attr_joint,
-            physics_scene_prim=physics_scene_prim,
+            physics_scene_prim=_units_scene_prim(),
             usd_axis_to_axis=usd_axis_to_axis,
             DegreesToRadian=DegreesToRadian,
             default_joint_armature=default_joint_armature,
@@ -1203,6 +1531,7 @@ def parse_usd(
             _should_write_solreflimit_mode=_should_write_solreflimit_mode,
             _should_write_solreflimit_gain_baseline=_should_write_solreflimit_gain_baseline,
             resolve_joint_parent_child=resolve_joint_parent_child,
+            scene_filter_parent=scene_filter_parent,
         )
 
     def parse_merged_joints(
@@ -1222,7 +1551,7 @@ def parse_usd(
             path_joint_map=path_joint_map,
             merged_dof_offset=merged_dof_offset,
             builder_custom_attr_joint=builder_custom_attr_joint,
-            physics_scene_prim=physics_scene_prim,
+            physics_scene_prim=_units_scene_prim(),
             usd_axis_to_axis=usd_axis_to_axis,
             default_joint_velocity_limit=default_joint_velocity_limit,
             joint_drive_gains_scaling=joint_drive_gains_scaling,
@@ -1235,6 +1564,7 @@ def parse_usd(
             _should_write_solreflimit_mode=_should_write_solreflimit_mode,
             _should_write_solreflimit_gain_baseline=_should_write_solreflimit_gain_baseline,
             resolve_joint_parent_child=resolve_joint_parent_child,
+            scene_filter_parent=scene_filter_parent,
         )
 
     # Looking for and parsing the attributes on PhysicsScene prims
@@ -1245,19 +1575,29 @@ def parse_usd(
     if physics_scene_prim is not None:
         paths, scene_descs = ret_dict[UsdPhysics.ObjectType.Scene]
         if len(paths) > 1 and verbose:
-            print("Only the first PhysicsScene is considered")
+            logger.info("Only the first PhysicsScene is considered")
         scene_path = physics_scene_prim.GetPath()
         scene_desc = next(desc for path, desc in zip(paths, scene_descs, strict=True) if path == scene_path)
         if verbose:
-            print("Found PhysicsScene:", scene_path)
-            print("Gravity direction:", scene_desc.gravityDirection)
-            print("Gravity magnitude:", scene_desc.gravityMagnitude)
+            logger.info(
+                "Found PhysicsScene: %s\nGravity direction: %s\nGravity magnitude: %s",
+                scene_path,
+                scene_desc.gravityDirection,
+                scene_desc.gravityMagnitude,
+            )
         scene_gravity_direction = scene_desc.gravityDirection
         scene_gravity_magnitude = scene_desc.gravityMagnitude
 
         # Storing Physics Scene attributes
         for a in physics_scene_prim.GetAttributes():
             scene_attributes[a.GetName()] = a.Get()
+
+        # Like the MJCF flag, mjc:flag:filterparent changes the Newton model (the joints' parent
+        # filter) rather than a solver option, and follows the same parse_mujoco_options gate.
+        if parse_mujoco_options:
+            filter_parent_attr = physics_scene_prim.GetAttribute("mjc:flag:filterparent")
+            if filter_parent_attr and filter_parent_attr.HasAuthoredValue():
+                scene_filter_parent = bool(filter_parent_attr.Get())
 
         # Parse custom attribute declarations from PhysicsScene prim
         # This must happen before processing any other prims
@@ -1288,11 +1628,13 @@ def parse_usd(
         builder.up_axis = stage_up_axis
         axis_xform = wp.transform_identity()
         if verbose:
-            print(f"Using stage up axis {stage_up_axis} as builder up axis")
+            logger.info("Using stage up axis %s as builder up axis", stage_up_axis)
     else:
         axis_xform = wp.transform(wp.vec3(0.0), quat_between_axes(stage_up_axis, builder.up_axis))
         if verbose:
-            print(f"Rotating stage to align its up axis {stage_up_axis} with builder up axis {builder.up_axis}")
+            logger.info(
+                "Rotating stage to align its up axis %s with builder up axis %s", stage_up_axis, builder.up_axis
+            )
     if override_root_xform and xform is None:
         raise ValueError("override_root_xform=True requires xform to be set")
 
@@ -1387,8 +1729,11 @@ def parse_usd(
         else:
             builder.gravity = resolved_mpm_gravity
     if verbose:
-        print(
-            f"Scaling PD gains by (joint_drive_gains_scaling / DegreesToRadian) = {joint_drive_gains_scaling / DegreesToRadian}, default scale for joint_drive_gains_scaling=1 is 1.0/DegreesToRadian = {1.0 / DegreesToRadian}"
+        logger.info(
+            "Scaling PD gains by (joint_drive_gains_scaling / DegreesToRadian) = %s, default "
+            "scale for joint_drive_gains_scaling=1 is 1.0/DegreesToRadian = %s",
+            joint_drive_gains_scaling / DegreesToRadian,
+            1.0 / DegreesToRadian,
         )
 
     # Process custom attributes defined for different kinds of prim.
@@ -1417,7 +1762,8 @@ def parse_usd(
             R.collect_prim_attrs(physics_scene_prim)
 
         # Extract custom attributes for model (ONCE and WORLD frequency) from the PhysicsScene prim
-        # WORLD frequency attributes use index 0 here; they get remapped during add_world()
+        # WORLD frequency attributes use the current world, -1 outside a world context;
+        # add_world() remaps them to the destination world.
         builder_custom_attr_model: list[ModelBuilder.CustomAttribute] = [
             attr
             for attr in builder.custom_attributes.values()
@@ -1437,7 +1783,8 @@ def parse_usd(
         # Set values on builder's custom attributes
         for key, value in scene_custom_attrs.items():
             if key in builder.custom_attributes:
-                builder.custom_attributes[key].values[0] = value
+                attribute = builder.custom_attributes[key]
+                attribute.values[builder._model_value_key(attribute)] = value
 
     joint_descriptions = {}
     # stores physics spec for every RigidBody in the selected range
@@ -1452,7 +1799,7 @@ def parse_usd(
         if key not in physics_utils_results:
             return
         if verbose:
-            print(physics_utils_results[key])
+            logger.info("%s", physics_utils_results[key])
 
         yield from zip(*physics_utils_results[key], strict=False)
 
@@ -1462,7 +1809,8 @@ def parse_usd(
     def warn_invalid_desc(path, descriptor) -> bool:
         if not descriptor.isValid:
             warnings.warn(
-                f'Warning: Invalid {type(descriptor).__name__} descriptor for prim at path "{path}".',
+                f'Invalid {type(descriptor).__name__} descriptor for prim at path "{path}".',
+                NewtonWarning,
                 stacklevel=2,
             )
             return True
@@ -1508,7 +1856,7 @@ def parse_usd(
                 # This fallback is only needed for enabled descendant MassAPI overrides.
                 descendants = iter(Usd.PrimRange(prim, Usd.TraverseInstanceProxies()))
                 for descendant in descendants:
-                    if descendant != prim and descendant.HasAPI(UsdPhysics.RigidBodyAPI):
+                    if descendant != prim and _owns_descendants(descendant):
                         descendants.PruneChildren()
                         continue
                     if _is_enabled_collider(descendant) and descendant.HasAPI(UsdPhysics.MassAPI):
@@ -1534,7 +1882,19 @@ def parse_usd(
         }:
             paths, joint_specs = value
             for path, joint_spec in zip(paths, joint_specs, strict=False):
-                joint_descriptions[str(path)] = joint_spec
+                joint_path = str(path)
+                body0_path = str(joint_spec.body0)
+                # USD has already resolved descendant targets to their rigid bodies.
+                if (
+                    joint_spec.body0 == joint_spec.body1
+                    and body0_path in body_specs
+                    and (joint_spec.jointEnabled or not only_load_enabled_joints)
+                    and not any(re.match(p, joint_path) for p in ignore_paths)
+                ):
+                    raise ValueError(
+                        f"Unable to parse joint {joint_path}: both endpoints resolve to the same rigid body {body0_path}"
+                    )
+                joint_descriptions[joint_path] = joint_spec
 
     mjc_equality_connect_paths: set[str] = set()
     mjc_equality_weld_paths: set[str] = set()
@@ -1612,17 +1972,23 @@ def parse_usd(
                     break
                 current_prim = current_prim.GetParent()
 
+    articulation_has_self_collision = {}
+
     _deformable_ctx = _DeformableImportContext(
         builder=builder,
         stage=stage,
         root_prim=root_prim,
         resolver=R,
+        material_specs=material_specs,
         collect_schema_attrs=collect_schema_attrs,
         deformable_read=deformable_read,
         get_prim_world_mat=_get_prim_world_mat,
         get_rigid_body_ancestor_path=_get_rigid_body_ancestor_path,
         get_first_target=_get_first_target,
         get_tetmesh_cached=_get_tetmesh_cached,
+        is_viewport_drawn=visuals.is_viewport_drawn,
+        load_visual_shapes=load_visual_shapes,
+        hide_collision_shapes=hide_collision_shapes,
         incoming_world_xform=incoming_world_xform,
         linear_unit=linear_unit,
         ignore_paths=ignore_paths,
@@ -1639,7 +2005,13 @@ def parse_usd(
         path_soft_attrs=path_soft_attrs,
         path_attachment_map=path_attachment_map,
         path_attachment_attrs=path_attachment_attrs,
+        articulation_has_self_collision=articulation_has_self_collision,
         prims=_deformable_prims,
+        cable_visual_sim_paths={
+            sim_path
+            for body_path, sim_path in _deformable_prims.body_owner.items()
+            if any(visuals.is_viewport_drawn(prim) for prim in _deformable_prims.visual_meshes.get(body_path, ()))
+        },
     )
 
     def import_attached_cables(body_paths) -> None:
@@ -1684,9 +2056,6 @@ def parse_usd(
     ]
     authored_articulation_root_paths.sort(key=len, reverse=True)
 
-    # maps from articulation_id to bool indicating if self-collisions are enabled
-    articulation_has_self_collision = {}
-
     if UsdPhysics.ObjectType.Articulation in ret_dict:
         paths, articulation_descs = ret_dict[UsdPhysics.ObjectType.Articulation]
 
@@ -1716,6 +2085,7 @@ def parse_usd(
             base_joint=base_joint,
             enable_self_collisions=enable_self_collisions,
             ignore_paths=ignore_paths,
+            legacy_ignore_paths=legacy_ignore_paths,
             collect_schema_attrs=collect_schema_attrs,
             verbose=verbose,
             warn_invalid_desc=warn_invalid_desc,
@@ -1760,7 +2130,7 @@ def parse_usd(
             continue
         if joint_path in mjc_equality_connect_or_weld_paths:
             if verbose:
-                print(f"Skipping equality connect/weld joint '{joint_path}' from orphan joint parsing")
+                logger.info("Skipping equality connect/weld joint '%s' from orphan joint parsing", joint_path)
             continue
 
         # Apply the importer filters before grouping the remaining candidates.
@@ -1827,7 +2197,7 @@ def parse_usd(
                 parse_joint(joint_desc, incoming_xform=orphan_incoming_xform)
         except ValueError as exc:
             if verbose:
-                print(f"Skipping joint group {joint_group}: {exc}")
+                logger.info("Skipping joint group %s: %s", joint_group, exc)
 
     # parse shapes attached to the rigid bodies
     # Canonicalized (sorted) USD path pairs from physics:filteredPairs. Collected from native
@@ -1839,7 +2209,11 @@ def parse_usd(
     # instance-proxy walk. Body visuals were already loaded by add_body(), so only untouched
     # static candidates need geometry/material work here.
     if load_visual_shapes and load_static_visual_shapes:
-        rigid_body_paths = {str(path) for path in ret_dict.get(UsdPhysics.ObjectType.RigidBody, ((), ()))[0]}
+        rigid_body_paths = {
+            str(path)
+            for path in ret_dict.get(UsdPhysics.ObjectType.RigidBody, ((), ()))[0]
+            if _owns_descendants(stage.GetPrimAtPath(path))
+        }
 
         def _is_in_rigid_body_hierarchy(path: str) -> bool:
             while path:
@@ -1922,23 +2296,26 @@ def parse_usd(
             inertia_tensor_val = (
                 usd.get_attribute(prim, "newton:inertia") if usd.has_applied_api_schema(prim, "NewtonMassAPI") else None
             )
-            has_inertia_tensor = inertia_tensor_val is not None
+            has_inertia_tensor = inertia_tensor_val is not None and len(inertia_tensor_val) > 0
             if has_inertia_tensor:
                 if len(inertia_tensor_val) != 6:
                     warnings.warn(
                         f"Body {body_path}: newton:inertia has {len(inertia_tensor_val)} elements, expected 6. Ignoring.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
                     has_inertia_tensor = False
                 elif not all(math.isfinite(v) for v in inertia_tensor_val):
                     warnings.warn(
                         f"Body {body_path}: newton:inertia contains non-finite values. Ignoring.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
                     has_inertia_tensor = False
                 elif any(v < 0.0 for v in inertia_tensor_val[:3]):
                     warnings.warn(
                         f"Body {body_path}: newton:inertia has negative diagonal elements. Ignoring.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
                     has_inertia_tensor = False
@@ -1948,6 +2325,7 @@ def parse_usd(
                     if np.any(np.linalg.eigvalsh(inertia_np) < 0.0):
                         warnings.warn(
                             f"Body {body_path}: newton:inertia is not positive semidefinite. Ignoring.",
+                            NewtonWarning,
                             stacklevel=2,
                         )
                         has_inertia_tensor = False
@@ -1955,6 +2333,8 @@ def parse_usd(
                         has_effective_inertia = True
                         inertia_tensor = wp.mat33(ixx, ixy, ixz, ixy, iyy, iyz, ixz, iyz, izz)
 
+            # Mass that the body's current inertia corresponds to.
+            inertia_mass_basis = builder.body_mass[body_id]
             # Compute baseline mass properties via mass computer when at least one property needs resolving.
             if not (has_effective_mass and has_effective_inertia and has_effective_com):
                 rigid_body_api = UsdPhysics.RigidBodyAPI(prim)
@@ -1976,6 +2356,7 @@ def parse_usd(
                     )
                     if recorded_properties is not None:
                         cmp_mass, recorded_inertia, cmp_com = recorded_properties
+                        inertia_mass_basis = cmp_mass
                         builder.body_inertia[body_id] = recorded_inertia
                         if np.array(recorded_inertia).any():
                             builder.body_inv_inertia[body_id] = wp.inverse(recorded_inertia)
@@ -2019,6 +2400,10 @@ def parse_usd(
             elif not has_effective_mass:
                 i_diag_np = np.array(cmp_i_diag, dtype=np.float32)
                 principal_axes = cmp_principal_axes
+            elif builder.body_mass[body_id] == 0.0 and np.all(np.isfinite(cmp_i_diag)) and min(cmp_i_diag) > 0.0:
+                # No collider mass: use OpenUSD's small-sphere inertia, as PhysX does; its principal axes are undefined.
+                i_diag_np = np.array(cmp_i_diag, dtype=np.float32)
+                principal_axes = Gf.Quatf(1.0, 0.0, 0.0, 0.0)
             else:
                 # Mass authored, inertia not: keep accumulated inertia and scale
                 # to match authored mass in the mass block below.
@@ -2043,17 +2428,17 @@ def parse_usd(
             # Mass: effective authored value takes precedence over mass computer.
             if has_effective_mass:
                 mass = effective_mass
-                shape_accumulated_mass = builder.body_mass[body_id]
                 if not has_effective_inertia and effective_density is not None:
                     warnings.warn(
                         f"Body {body_path}: authored mass and density without authored diagonalInertia. "
                         f"Ignoring body-level density.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
                 # When mass is authored but inertia is not, scale the accumulated
                 # inertia to be consistent with the authored mass.
-                if not has_effective_inertia and shape_accumulated_mass > 0.0 and mass > 0.0:
-                    scale = mass / shape_accumulated_mass
+                if not has_effective_inertia and inertia_mass_basis > 0.0 and mass > 0.0:
+                    scale = mass / inertia_mass_basis
                     builder.body_inertia[body_id] = wp.mat33(np.array(builder.body_inertia[body_id]) * scale)
                     builder.body_inv_inertia[body_id] = wp.inverse(builder.body_inertia[body_id])
             else:
@@ -2062,6 +2447,7 @@ def parse_usd(
                     warnings.warn(
                         f"Body {body_path}: authored mass is not positive and finite. "
                         "Falling back to mass-computer result.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
                 mass = cmp_mass
@@ -2095,12 +2481,17 @@ def parse_usd(
                     builder.body_inv_inertia[body_id] = wp.inverse(I_default)
 
                     if verbose:
-                        print(
-                            f"Applied default inertia matrix for body {body_path}: diagonal elements = [{I_default[0, 0]}, {I_default[1, 1]}, {I_default[2, 2]}]"
+                        logger.info(
+                            "Applied default inertia matrix for body %s: diagonal elements = [%s, %s, %s]",
+                            body_path,
+                            I_default[0, 0],
+                            I_default[1, 1],
+                            I_default[2, 2],
                         )
                 elif mass_api:
                     warnings.warn(
                         f"Body {body_path} has zero mass and zero inertia despite having the MassAPI USD schema applied.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
 
@@ -2229,6 +2620,12 @@ def parse_usd(
             _deformable_import_cloth(_deformable_ctx)
         if _deformable_prims.tetmeshes:
             _deformable_import_volume(_deformable_ctx)
+
+        # Proposal graphics geometry: untagged Meshes under each imported deformable body
+        # become visual meshes skinned from that body's simulation elements. Runs after the
+        # family passes so ownership (tet/tri ranges, cable body lists) is realized.
+        if load_visual_shapes and _deformable_prims.body_owner:
+            _deformable_import_visual(_deformable_ctx)
 
         # PhysicsAttachment prims from the AOUSD deformables proposal. The current
         # builder can faithfully lower the cable/rod subset because imported cables
@@ -2363,6 +2760,7 @@ def parse_usd(
             custom_attrs: dict[str, Any],
         ) -> None:
             try:
+                # A world-side weld anchor or relpose is in stage coordinates, which incoming_world_xform places.
                 _, joint_idx = mjc_add_equality_loop_joint(
                     builder,
                     eq_type,
@@ -2374,10 +2772,12 @@ def parse_usd(
                     joint_path,
                     enabled,
                     custom_attrs,
+                    world_xform=incoming_world_xform,
                 )
             except ValueError:
                 warnings.warn(
                     f"MuJoCo equality '{joint_path}' has no valid body reference; skipping.",
+                    NewtonWarning,
                     stacklevel=2,
                 )
                 return
@@ -2464,7 +2864,9 @@ def parse_usd(
                         else site1_local_pos
                     )
                     relpose_rot = local_rot0 * wp.quat_inverse(local_rot1)
-                    relpose_pos = local_pos0 - wp.quat_rotate(relpose_rot, local_pos1)
+                    # MuJoCo's weld holds the anchor at relpose's position in body0's frame (not body1's origin
+                    # there), so use where the anchor sits when the joint's two frames coincide.
+                    relpose_pos = local_pos0 + wp.quat_rotate(relpose_rot, anchor - local_pos1)
                     torquescale_attr = joint_prim.GetAttribute("mjc:torqueScale")
                     torquescale = (
                         float(torquescale_attr.Get()) if torquescale_attr and torquescale_attr.HasValue() else 1.0
@@ -2502,6 +2904,7 @@ def parse_usd(
                 if joint1_idx is None:
                     warnings.warn(
                         f"MjcEqualityJointAPI on '{joint_path}' was not found in path_joint_map; skipping.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
                     continue
@@ -2510,6 +2913,7 @@ def parse_usd(
                 if leader_path is None:
                     warnings.warn(
                         f"MjcEqualityJointAPI on '{joint_path}' has no newton:mimicJoint relationship; skipping.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
                     continue
@@ -2519,6 +2923,7 @@ def parse_usd(
                 if joint2_idx is None:
                     warnings.warn(
                         f"MjcEqualityJointAPI on '{joint_path}' references '{target_path}' which was not found in path_joint_map; skipping.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
                     continue
@@ -2534,34 +2939,16 @@ def parse_usd(
                 # runtime enabled flag here rather than dropping the constraint.
                 eq_enabled = enabled and bool(usd.get_attribute(joint_prim, "newton:mimicEnabled", default=True))
 
-                if convert_mjc_equality_constraints:
-                    if mjc_polycoef_has_higher_order(polycoef):
-                        warnings.warn(
-                            f"Warning: Joint equality '{joint_path}' uses higher-order polycoef terms. "
-                            "They are preserved for SolverMuJoCo, but generic Newton mimic constraints use "
-                            "only coef0/coef1.",
-                            stacklevel=2,
-                        )
-                    mjc_add_equality_mimic(
-                        builder,
-                        joint1_idx,
-                        joint2_idx,
-                        polycoef,
-                        joint_path,
-                        eq_enabled,
-                        eq_custom_attrs,
-                    )
-                else:
-                    _add_equality_constraint(
-                        builder,
-                        constraint_type=EqType.JOINT,
-                        joint1=joint1_idx,
-                        joint2=joint2_idx,
-                        polycoef=polycoef,
-                        label=joint_path,
-                        enabled=eq_enabled,
-                        custom_attributes=eq_custom_attrs,
-                    )
+                _add_equality_constraint(
+                    builder,
+                    constraint_type=EqType.JOINT,
+                    joint1=joint1_idx,
+                    joint2=joint2_idx,
+                    polycoef=polycoef,
+                    label=joint_path,
+                    enabled=eq_enabled,
+                    custom_attributes=eq_custom_attrs,
+                )
 
     _parse_mjc_equality_constraints()
 
@@ -2618,12 +3005,29 @@ def parse_usd(
 
     initialize_free_joint_velocities()
 
+    # Cameras are imported after collapse_fixed_joints so their parent body indices are final.
+    path_camera_map: dict[str, int] = {}
+    if load_cameras and root_prim and root_prim.IsValid():
+        _import_usd_cameras(
+            builder,
+            stage,
+            root_prim,
+            ignore_paths=ignore_paths,
+            path_body_map=path_body_map,
+            path_body_relative_transform=path_body_relative_transform,
+            path_camera_map=path_camera_map,
+            incoming_world_xform=incoming_world_xform,
+            xform_cache=xform_cache,
+            linear_unit=linear_unit,
+            verbose=verbose,
+        )
+
     # Mimic constraints from PhysxMimicJointAPI (run after collapse so joint indices are final).
     # PhysxMimicJointAPI is an instance-applied schema (e.g. PhysxMimicJointAPI:rotZ)
     # that couples a follower joint to a leader (reference) joint with a gearing ratio.
     # PhysX convention: jointPos + gearing * refJointPos + offset = 0
     # Newton/URDF convention: joint0 = coef0 + coef1 * joint1
-    # Therefore: coef1 = -gearing, coef0 = -offset
+    # Therefore: coef1 = -gearing, coef0 = -offset, with PhysX degrees converted to radians.
     for joint_path, joint_idx in path_joint_map.items():
         joint_prim = stage.GetPrimAtPath(joint_path)
         if not joint_prim or not joint_prim.IsValid():
@@ -2673,6 +3077,7 @@ def parse_usd(
                 warnings.warn(
                     f"PhysxMimicJointAPI on '{joint_path}' references '{leader_path}' "
                     f"but leader joint was not found, skipping mimic constraint",
+                    NewtonWarning,
                     stacklevel=2,
                 )
                 continue
@@ -2683,12 +3088,24 @@ def parse_usd(
             offset_attr = joint_prim.GetAttribute(f"physxMimicJoint:{axis_instance}:offset")
             offset = float(offset_attr.Get()) if offset_attr and offset_attr.HasValue() else 0.0
 
-            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(-offset, -gearing))
+            # PhysX authors angular coordinates in degrees. Only prismatic joints are linear:
+            # PhysX accepts a generic joint in a mimic only with all translations locked.
+            # Scale the equation into Newton coordinates: gearing * follower_scale / leader_scale.
+            follower_scale = 1.0 if joint_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            leader_prim = stage.GetPrimAtPath(leader_path)
+            leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
+            coeffs = (-offset * follower_scale, -gearing * follower_scale / leader_scale)
+
+            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=coeffs)
 
             if verbose:
-                print(
-                    f"Added PhysxMimicJointAPI constraint: '{joint_path}' follows '{leader_path}' "
-                    f"(gearing={gearing}, offset={offset}, axis={axis_instance})"
+                logger.info(
+                    "Added PhysxMimicJointAPI constraint: '%s' follows '%s' (gearing=%s, offset=%s, axis=%s)",
+                    joint_path,
+                    leader_path,
+                    gearing,
+                    offset,
+                    axis_instance,
                 )
 
     # Mimic constraints from NewtonMimicAPI (run after collapse so joint indices are final).
@@ -2704,12 +3121,13 @@ def parse_usd(
         leader_path, coef0, coef1 = _resolve_newton_mimic(joint_prim)
         if leader_path is None:
             if verbose:
-                print(f"NewtonMimicAPI on {joint_path} has no newton:mimicJoint target; skipping")
+                logger.info("NewtonMimicAPI on %s has no newton:mimicJoint target; skipping", joint_path)
             continue
         leader_path_str = str(leader_path)
         if leader_path_str not in path_joint_map:
             warnings.warn(
                 f"NewtonMimicAPI on {joint_path}: leader {leader_path_str} not in path_joint_map; skipping mimic constraint.",
+                NewtonWarning,
                 stacklevel=2,
             )
             continue
@@ -2727,6 +3145,7 @@ def parse_usd(
                 f"NewtonMimicAPI on {joint_path}: newton:mimicCoef0 has no defined unit for a "
                 f"{joint_prim.GetTypeName()} follower, which is not a single-DOF joint. Using the "
                 f"authored value unconverted; the offset is applied to every coordinate.",
+                NewtonWarning,
                 stacklevel=2,
             )
         # Independent of units: a single-DOF prim merged into a D6 is constrained on every
@@ -2735,16 +3154,21 @@ def parse_usd(
             warnings.warn(
                 f"NewtonMimicAPI on {joint_path}: follower was merged into a multi-DOF joint, so the "
                 f"mimic relationship applies to every coordinate of that joint, not only the authored axis.",
+                NewtonWarning,
                 stacklevel=2,
             )
         leader_idx = path_joint_map[leader_path_str]
         builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(coef0, coef1))
 
     # Parse Newton actuator prims from the USD stage.
-    from ..actuators.delay import Delay  # noqa: PLC0415
-    from ..actuators.usd_parser import parse_actuator_prim  # noqa: PLC0415
+    from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
+    from ..actuators.motor_dc import MotorDC  # noqa: PLC0415
+    from ..actuators.sensors.base import ActuatorSensorBase  # noqa: PLC0415
+    from ..actuators.usd_parser import _parse_actuator_prim, _parse_power_supply_prim  # noqa: PLC0415
 
+    power_supply_actuators: dict[str, list[int]] = {}
     actuator_count = 0
+    add_actuator_params = set(inspect.signature(builder.add_actuator).parameters) - {"kwargs"}
     path_to_dof = {
         path: builder.joint_qd_start[idx] + merged_dof_offset.get(path, 0)
         for path, idx in path_joint_map.items()
@@ -2755,11 +3179,13 @@ def parse_usd(
         for path, idx in path_joint_map.items()
         if idx < len(builder.joint_q_start)
     }
-    for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path)):
+    # Include instance proxies so actuators under instanceable prims are imported
+    # together with the joints they drive, which the joint traversal above also reaches.
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path), Usd.TraverseInstanceProxies()):
         prim_path = str(prim.GetPath())
         if any(re.match(pattern, prim_path) for pattern in ignore_paths):
             continue
-        parsed = parse_actuator_prim(prim)
+        parsed = _parse_actuator_prim(prim, allow_unsafe_torch_checkpoints)
         if parsed is None:
             continue
         target_path = parsed.target_path
@@ -2783,25 +3209,72 @@ def parse_usd(
         coord_index = path_to_coord.get(target_path)
         pos_index = coord_index if coord_index is not None and coord_index != dof_index else None
 
-        delay_val = None
+        command_interface_spec = None
         clamping_specs = []
+        sensor_spec = None
+        motor_spec = None
         for comp_class, comp_kwargs in parsed.component_specs:
-            if comp_class is Delay:
-                delay_val = comp_kwargs.get("delay_steps")
+            if issubclass(comp_class, ActuatorSensorBase):
+                sensor_kwargs = dict(comp_kwargs)
+                for name in comp_class.JOINT_PARAMS:
+                    path = sensor_kwargs.get(name)
+                    if isinstance(path, str):
+                        if path not in path_joint_map:
+                            raise ValueError(
+                                f"Actuator prim {prim.GetPath()}: '{name}' references '{path}', "
+                                "which is not a known joint"
+                            )
+                        sensor_kwargs[name] = path_joint_map[path]
+                resolved_sensor = comp_class.resolve_arguments(sensor_kwargs)
+                sensor_spec = (comp_class, {k: v for k, v in sensor_kwargs.items() if k in resolved_sensor})
+            elif issubclass(comp_class, CommandInterfaceBase):
+                if command_interface_spec is not None:
+                    raise ValueError(
+                        f"Actuator prim {prim.GetPath()} applies more than one command interface schema "
+                        f"({command_interface_spec[0].__name__} and {comp_class.__name__}); an actuator has at most one"
+                    )
+                command_interface_spec = (comp_class, dict(comp_kwargs))
+            elif issubclass(comp_class, MotorDC):
+                motor_spec = (comp_class, comp_kwargs)
             else:
                 clamping_specs.append((comp_class, comp_kwargs))
 
-        builder.add_actuator(
-            parsed.drive_class,
-            index=dof_index,
-            clamping=clamping_specs if clamping_specs else None,
-            delay_steps=delay_val,
-            pos_index=pos_index,
-            **parsed.drive_kwargs,
-        )
+        control_kwargs = {
+            name: value for name, value in parsed.control_kwargs.items() if name not in add_actuator_params
+        }
+        try:
+            if motor_spec is not None:
+                motor_class, motor_kwargs = motor_spec
+                resolved_motor = motor_class.resolve_arguments(motor_kwargs)
+                motor_spec = (motor_class, {k: v for k, v in motor_kwargs.items() if k in resolved_motor})
+            actuator = builder.add_actuator(
+                parsed.control_class,
+                index=dof_index,
+                clamping=clamping_specs if clamping_specs else None,
+                pos_index=pos_index,
+                command_interface=command_interface_spec,
+                motor=motor_spec,
+                sensor=sensor_spec,
+                **control_kwargs,
+            )
+        except ValueError as exc:
+            raise ValueError(f"Actuator prim '{prim.GetPath()}': {exc}") from exc
+        if parsed.power_supply_path is not None:
+            power_supply_actuators.setdefault(parsed.power_supply_path, []).append(actuator)
         actuator_count += 1
     if verbose and actuator_count > 0:
-        print(f"Added {actuator_count} actuator(s) from USD")
+        logger.info("Added %s actuator(s) from USD", actuator_count)
+    for power_supply_path, actuators in power_supply_actuators.items():
+        if any(re.match(pattern, power_supply_path) for pattern in ignore_paths):
+            raise ValueError(
+                f"Actuators draw from power supply '{power_supply_path}', which matches ignore_paths; "
+                "ignore the actuators too, or stop ignoring the power supply"
+            )
+        power_supply_class, power_supply_kwargs = _parse_power_supply_prim(stage.GetPrimAtPath(power_supply_path))
+        try:
+            builder.add_power_supply(power_supply_class, actuators, **power_supply_kwargs)
+        except ValueError as exc:
+            raise ValueError(f"Power supply prim '{power_supply_path}': {exc}") from exc
 
     result = {
         "fps": stage.GetFramesPerSecond(),
@@ -2811,6 +3284,7 @@ def parse_usd(
         "path_joint_map": path_joint_map,
         "path_shape_map": path_shape_map,
         "path_shape_scale": path_shape_scale,
+        "path_camera_map": path_camera_map,
         "path_particle_map": path_particle_map,
         "mass_unit": mass_unit,
         "linear_unit": linear_unit,
@@ -2868,8 +3342,11 @@ def parse_usd(
                     values_rows = [{attr.key: row.get(attr.key, None) for attr in freq_attrs} for row in expanded_rows]
                     builder.add_custom_values_batch(values_rows)
                     if verbose and len(expanded_rows) > 0:
-                        print(
-                            f"Parsed custom frequency '{freq_key}' from prim {prim.GetPath()} with {len(expanded_rows)} rows"
+                        logger.info(
+                            "Parsed custom frequency '%s' from prim %s with %s rows",
+                            freq_key,
+                            prim.GetPath(),
+                            len(expanded_rows),
                         )
                     continue
 
@@ -2890,7 +3367,7 @@ def parse_usd(
                 # even if all values are None (defaults will be applied during finalization)
                 builder.add_custom_values(**values_dict)
                 if verbose:
-                    print(f"Parsed custom frequency '{freq_key}' from prim {prim.GetPath()}")
+                    logger.info("Parsed custom frequency '%s' from prim %s", freq_key, prim.GetPath())
 
     # USD MjcActuator does not preserve the original MJCF authoring tag:
     # MuJoCo's compiler expands <position>/<velocity> shortcuts into raw
@@ -2931,6 +3408,13 @@ def parse_usd(
             return attr.default if value is None else value
 
         converted = 0
+        # DOFs whose target mode was already set by an MjcActuator row in this
+        # loop, so a position + velocity pair on one DOF is not mistaken for a
+        # UsdPhysics drive.
+        mjc_target_dofs: set[int] = set()
+        # DOFs whose MjcActuator gains were merged into a UsdPhysics drive's,
+        # reported once after all rows are merged.
+        drive_merged_dofs: dict[int, str] = {}
 
         for row in range(mjc_actuator_count):
             target_path = _row("mujoco:actuator_target_label", row)
@@ -2972,6 +3456,24 @@ def parse_usd(
                 continue
 
             current_mode = builder.joint_target_mode[dof]
+            if current_mode == int(JointTargetMode.EFFORT):
+                # A UsdPhysics drive with zero stiffness and damping set EFFORT.
+                # SolverMuJoCo builds no joint-target actuator for EFFORT, so
+                # keeping it would drop the authored MjcActuator. The drive adds
+                # no gains, so the MjcActuator's gains define the target mode.
+                # The drive's targets and maxForce were already applied to the
+                # DOF and are kept, as for a drive with gains.
+                logger.warning(
+                    "Joint '%s' has a UsdPhysics drive with zero stiffness and damping and an MjcActuator; "
+                    "the MjcActuator's gains are used instead of EFFORT mode. The drive's targets and "
+                    "maxForce still apply.",
+                    target_path,
+                )
+                builder.joint_target_mode[dof] = int(JointTargetMode.NONE)
+                current_mode = int(JointTargetMode.NONE)
+            if dof not in mjc_target_dofs and current_mode != int(JointTargetMode.NONE):
+                drive_merged_dofs[dof] = target_path
+            mjc_target_dofs.add(dof)
             if is_position:
                 builder.joint_target_ke[dof] = kp
                 if current_mode == int(JointTargetMode.VELOCITY):
@@ -2997,8 +3499,18 @@ def parse_usd(
 
             converted += 1
 
+        for dof, joint_path in drive_merged_dofs.items():
+            logger.warning(
+                "Joint '%s' has both a UsdPhysics drive and an MjcActuator; using mode %s, ke=%g, kd=%g. "
+                "Remove one of them to use the other alone.",
+                joint_path,
+                JointTargetMode(builder.joint_target_mode[dof]).name,
+                builder.joint_target_ke[dof],
+                builder.joint_target_kd[dof],
+            )
+
         if verbose and converted > 0:
-            print(f"Mapped {converted} MuJoCo USD actuator(s) to joint targets")
+            logger.info("Mapped %s MuJoCo USD actuator(s) to joint targets", converted)
     if return_deformable_results:
         # The deformable results are opt-in so the default return shape carries no
         # deformable additions and stays isolated from changes to this experimental contract.
@@ -3007,6 +3519,7 @@ def parse_usd(
                 "path_cable_map": path_cable_map,
                 "path_cloth_map": path_cloth_map,
                 "path_soft_map": path_soft_map,
+                "path_deformable_visual_map": _deformable_ctx.path_deformable_visual_map,
                 "path_cable_attrs": path_cable_attrs,
                 "path_cloth_attrs": path_cloth_attrs,
                 "path_soft_attrs": path_soft_attrs,

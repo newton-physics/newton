@@ -1,24 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Rigid-VBD Coupled Solver
-#
-# Rigid boxes and an articulated pendulum chain (driven by MuJoCo or Kamino)
-# interact with a cloth sheet and several soft bodies (simulated by
-# VBD).  Contact forces from the deformables are fed back to the
-# rigid bodies, causing them to bounce and settle realistically.
-#
-# This example builds rigid/VBD proxy coupling directly through
-# ``SolverCoupledProxy`` so the generic proxy path exercises the default API.
-#
-# Pass ``--solver vbd`` to run the same scene with a single VBD solver
-# (no coupling) as a reference baseline.
-#
-# Command: python -m newton.examples mujoco_vbd_coupled_solver
-#          python -m newton.examples mujoco_vbd_coupled_solver --solver vbd
-#
-###########################################################################
+"""Example Rigid-VBD Coupled Solver
+
+Rigid boxes and an articulated pendulum chain (driven by MuJoCo or Kamino)
+interact with a cloth sheet and several soft bodies (simulated by
+VBD).  Contact forces from the deformables are fed back to the
+rigid bodies, causing them to bounce and settle realistically.
+
+This example builds rigid/VBD proxy coupling directly through
+``SolverCoupledProxy`` so the generic proxy path exercises the default API.
+
+Pass ``--solver vbd`` to run the same scene with a single VBD solver
+(no coupling) as a reference baseline.
+
+Success criteria:
+- Rigid boxes and an articulated chain appear above a cloth sheet and several soft bodies.
+- The rigid bodies interact with the deformables, bouncing on contact without flying apart or
+  excessively penetrating the ground.
+- The deformables remain bounded without stretching explosively or sinking through the ground.
+- The rigid bodies settle above the ground; inspect the late motion for persistent jitter.
+
+Runs:
+- `python -m newton.examples mujoco_vbd_coupled_solver`
+  - Deformable contact reactions affect the rigid bodies through proxy coupling.
+- `python -m newton.examples mujoco_vbd_coupled_solver --solver vbd`
+  - The same scene runs as a single-solver VBD reference.
+"""
 
 from __future__ import annotations
 
@@ -50,13 +58,11 @@ def _register_rigid_solver_custom_attributes(builder: newton.ModelBuilder, rigid
 
 def _make_kamino_config() -> SolverKamino.Config:
     config = SolverKamino.Config()
-    config.use_collision_detector = False
     config.use_fk_solver = False
     config.dynamics.preconditioning = True
     config.padmm.max_iterations = 120
     config.padmm.primal_tolerance = 1.0e-5
     config.padmm.dual_tolerance = 1.0e-5
-    config.padmm.compl_tolerance = 1.0e-5
     config.padmm.rho_0 = 0.1
     config.padmm.use_acceleration = True
     config.padmm.warmstart_mode = "containers"
@@ -139,7 +145,6 @@ class Example:
 
         vbd_kwargs = {
             "iterations": 10,
-            "rigid_compliant_alm": True,
             "friction_epsilon": 0.01,
             "particle_enable_self_contact": True,
             "particle_self_contact_margin": 0.01,

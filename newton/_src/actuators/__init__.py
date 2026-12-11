@@ -2,28 +2,70 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .actuator import Actuator
-from .clamping import ClampingBase, ClampingDCMotor, ClampingMaxEffort, ClampingPositionBased
-from .delay import Delay
-from .drives import DriveBase, DriveNeuralLSTM, DriveNeuralMLP, DrivePD, DrivePID
+from .clamping import (
+    ClampingBase,
+    ClampingCurrentDuty,
+    ClampingEffortSpeed,
+    ClampingMaxEffort,
+    ClampingPositionBased,
+)
+from .command_interfaces import (
+    CommandInterfaceBase,
+    CommandInterfaceDelay,
+)
+from .controls import (
+    ActuatorControlBase,
+    ActuatorControlNeuralGRU,
+    ActuatorControlNeuralLSTM,
+    ActuatorControlNeuralMLP,
+    ActuatorControlPD,
+    ActuatorControlPID,
+)
 from .joint_space_response import JointSpaceResponse
-from .usd_parser import ActuatorParsed, ComponentKind, SchemaNames, parse_actuator_prim, register_actuator_component
+from .motor_dc import MotorDC
+from .power_supplies import PowerSupplyBase, PowerSupplyBattery, PowerSupplyDCSource
+from .sensors import ActuatorSensorBase, ActuatorSensorEncoder
+from .space import OutputSpace
+from .transmissions import TransmissionBase, TransmissionDirect, TransmissionFixed
+from .usd_parser import (
+    ActuatorParsed,
+    ComponentKind,
+    SchemaNames,
+    get_actuator_schemas,
+    parse_actuator_prim,
+    register_actuator_component,
+)
 
 __all__ = [
     "Actuator",
+    "ActuatorControlBase",
+    "ActuatorControlNeuralGRU",
+    "ActuatorControlNeuralLSTM",
+    "ActuatorControlNeuralMLP",
+    "ActuatorControlPD",
+    "ActuatorControlPID",
     "ActuatorParsed",
+    "ActuatorSensorBase",
+    "ActuatorSensorEncoder",
     "ClampingBase",
-    "ClampingDCMotor",
+    "ClampingCurrentDuty",
+    "ClampingEffortSpeed",
     "ClampingMaxEffort",
     "ClampingPositionBased",
+    "CommandInterfaceBase",
+    "CommandInterfaceDelay",
     "ComponentKind",
-    "Delay",
-    "DriveBase",
-    "DriveNeuralLSTM",
-    "DriveNeuralMLP",
-    "DrivePD",
-    "DrivePID",
     "JointSpaceResponse",
+    "MotorDC",
+    "OutputSpace",
+    "PowerSupplyBase",
+    "PowerSupplyBattery",
+    "PowerSupplyDCSource",
     "SchemaNames",
+    "TransmissionBase",
+    "TransmissionDirect",
+    "TransmissionFixed",
+    "get_actuator_schemas",
     "parse_actuator_prim",
     "register_actuator_component",
 ]

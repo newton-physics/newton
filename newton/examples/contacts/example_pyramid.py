@@ -1,21 +1,35 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Box Pyramid
-#
-# Builds pyramids of box-shaped cubes with a wrecking ball on a ramp
-# to stress-test narrow-phase contact generation.
-#
-# Command: python -m newton.examples pyramid
-#
-###########################################################################
+"""Example Box Pyramid
+
+Builds pyramids of box-shaped cubes with a wrecking ball on a ramp
+to stress-test narrow-phase contact generation.
+
+Success criteria:
+- Box pyramids and a large sphere on a ramp appear; pyramid count and height match the selected
+  options.
+- The sphere rolls down the ramp and knocks boxes from the stacks.
+- Boxes respond through contact without explosive motion.
+
+Runs:
+- `python -m newton.examples pyramid`
+- `python -m newton.examples pyramid --broad-phase nxn`
+- `python -m newton.examples pyramid --broad-phase sap --num-pyramids 5 --pyramid-size 40`
+- `python -m newton.examples pyramid --broad-phase explicit --num-pyramids 40 --pyramid-size 5`
+- `python -m newton.examples pyramid --solver kamino`
+- `python -m newton.examples pyramid --solver style3d`
+"""
+
+import logging
 
 import numpy as np
 import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_NUM_PYRAMIDS = 20
 DEFAULT_PYRAMID_SIZE = 20
@@ -33,23 +47,40 @@ RAMP_THICKNESS = 0.5
 XPBD_ITERATIONS = 2
 XPBD_CONTACT_RELAXATION = 0.8
 
+SUBSTEPS = {
+    "xpbd": 10,
+    "kamino": 40,
+    "style3d": 2,
+}
+
 
 class Example:
     def __init__(self, viewer, args):
-        self.fps = 100
-        self.frame_dt = 1.0 / self.fps
-        self.sim_time = 0.0
-        self.sim_substeps = 10
-        self.sim_dt = self.frame_dt / self.sim_substeps
-
         self.viewer = viewer
         self.test_mode = args.test
         self.world_count = args.world_count
+        self.solver_type = args.solver
+
+        self.fps = 100
+        self.frame_dt = 1.0 / self.fps
+        self.sim_time = 0.0
+        # Resolve the heavy-ball impact before deep ground penetration develops.
+        self.sim_substeps = SUBSTEPS[self.solver_type]
+        self.sim_dt = self.frame_dt / self.sim_substeps
 
         num_pyramids = args.num_pyramids
+        if num_pyramids is None:
+            num_pyramids = 1 if self.solver_type == "kamino" else DEFAULT_NUM_PYRAMIDS
         pyramid_size = args.pyramid_size
+        if pyramid_size is None:
+            pyramid_size = DEFAULT_PYRAMID_SIZE
+        self.pyramid_size = pyramid_size
 
         builder = newton.ModelBuilder()
+        if self.solver_type == "style3d":
+            builder.default_shape_cfg.ke = 2.0e8
+        if self.solver_type == "kamino":
+            newton.solvers.SolverKamino.register_custom_attributes(builder)
         builder.add_shape_plane(xform=wp.transform_identity(), width=0.0, length=0.0)
 
         box_count = 0
@@ -75,7 +106,7 @@ class Example:
 
         self.box_count = box_count
         self.top_body_indices = top_body_indices
-        print(f"Built {num_pyramids} pyramids x {pyramid_size} rows = {box_count} boxes")
+        logger.info("Built %d pyramids x %d rows = %d boxes", num_pyramids, pyramid_size, box_count)
 
         if not self.test_mode:
             # Wrecking ball
@@ -90,6 +121,8 @@ class Example:
             )
             ball_cfg = newton.ModelBuilder.ShapeConfig()
             ball_cfg.density = builder.default_shape_cfg.density * WRECKING_BALL_DENSITY_MULT
+            if self.solver_type == "style3d":
+                ball_cfg.ke = 1e10
             builder.add_shape_sphere(body_ball, radius=WRECKING_BALL_RADIUS, cfg=ball_cfg)
 
             # Ramp (static)
@@ -107,21 +140,45 @@ class Example:
 
         if self.world_count > 1:
             main_builder = newton.ModelBuilder()
-            main_builder.replicate(builder, world_count=self.world_count)
+            main_builder.replicate(builder, copy_count=self.world_count)
             self.model = main_builder.finalize()
         else:
             self.model = builder.finalize()
 
-        self.collision_pipeline = newton.CollisionPipeline(
-            self.model,
-            broad_phase=args.broad_phase,
-        )
-
-        self.solver = newton.solvers.SolverXPBD(
-            self.model,
-            iterations=XPBD_ITERATIONS,
-            rigid_contact_relaxation=XPBD_CONTACT_RELAXATION,
-        )
+        if self.solver_type == "kamino":
+            solver_config = newton.solvers.SolverKamino.Config.from_model(
+                self.model,
+                dynamics_solver="scc",
+                sparse_dynamics=True,
+                sparse_jacobian=True,
+            )
+            solver_config.integrator = "moreau"
+            # Resolve coupled ball/ground contacts at the roughly 6500:1 mass ratio.
+            solver_config.scc.max_alternating_iterations = 8
+            solver_config.constraints.gamma = 0.5
+            self.solver = newton.solvers.SolverKamino(
+                self.model,
+                config=solver_config,
+                collision_pipeline=newton.CollisionPipeline(self.model, broad_phase=args.broad_phase),
+            )
+            self.collision_pipeline = None
+            self.contacts = self.solver.contacts
+        else:
+            self.collision_pipeline = newton.CollisionPipeline(
+                self.model,
+                broad_phase=args.broad_phase,
+            )
+            if self.solver_type == "xpbd":
+                self.solver = newton.solvers.SolverXPBD(
+                    self.model,
+                    iterations=XPBD_ITERATIONS,
+                    rigid_contact_relaxation=XPBD_CONTACT_RELAXATION,
+                )
+            elif self.solver_type == "style3d":
+                self.solver = newton.solvers.SolverStyle3D(
+                    self.model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY
+                )
+            self.contacts = self.collision_pipeline.contacts()
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -130,8 +187,6 @@ class Example:
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
 
         self.top_initial_positions = self.state_0.body_q.numpy()[:, :3].copy()
-
-        self.contacts = self.collision_pipeline.contacts()
 
         self.viewer.set_model(self.model)
 
@@ -145,17 +200,25 @@ class Example:
         self.capture()
 
     def capture(self):
-        with wp.ScopedCapture() as capture:
-            self.simulate()
-        self.graph = capture.graph
+        if wp.get_device().is_cuda and not wp.config.verify_cuda:
+            with wp.ScopedCapture() as capture:
+                self.simulate()
+            self.graph = capture.graph
+        else:
+            self.graph = None
 
     def simulate(self):
-        for _ in range(self.sim_substeps):
+        contacts = None if self.collision_pipeline is None else self.contacts
+        for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
-            self.collision_pipeline.collide(self.state_0, self.contacts)
+            if self.collision_pipeline is not None:
+                self.collision_pipeline.collide(self.state_0, self.contacts)
             self.viewer.apply_forces(self.state_0)
-            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
-            self.state_0, self.state_1 = self.state_1, self.state_0
+            self.solver.step(self.state_0, self.state_1, self.control, contacts, self.sim_dt)
+            if self.sim_substeps % 2 == 1 and substep == self.sim_substeps - 1:
+                self.state_0.assign(self.state_1)
+            else:
+                self.state_0, self.state_1 = self.state_1, self.state_0
 
     def step(self):
         if self.graph:
@@ -168,24 +231,33 @@ class Example:
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        self.viewer.log_contacts(self.contacts, self.state_0)
+        # The contacts are expressed in the pre-step poses, held by state_1 after the swap.
+        self.viewer.log_contacts(self.contacts, self.state_1)
         self.viewer.end_frame()
 
     def test_final(self):
-        """Verify pyramid top cubes remain near their initial positions.
+        """Verify pyramid top cubes settle without moving laterally.
 
         In test mode the wrecking ball is omitted so the pyramids should
-        settle under gravity without toppling.  Each top cube must stay
-        within ``max_displacement`` of its initial position.
+        settle under gravity without toppling. Vertical gaps between rows
+        are expected to close.
         """
         body_q = self.state_0.body_q.numpy()
-        max_displacement = 0.5  # [m]
+        max_lateral_displacement = 0.5  # [m]
+        initial_row_gap = CUBE_SPACING - 2.0 * CUBE_HALF
+        max_vertical_settlement = (self.pyramid_size - 1) * initial_row_gap + 0.1
         for idx in self.top_body_indices:
             current_pos = body_q[idx, :3]
             initial_pos = self.top_initial_positions[idx]
-            displacement = np.linalg.norm(current_pos - initial_pos)
-            assert displacement < max_displacement, (
-                f"Top cube body {idx}: displaced {displacement:.4f} m (max allowed {max_displacement:.4f} m)"
+            lateral_displacement = np.linalg.norm(current_pos[:2] - initial_pos[:2])
+            vertical_settlement = initial_pos[2] - current_pos[2]
+            assert lateral_displacement < max_lateral_displacement, (
+                f"Top cube body {idx}: moved laterally {lateral_displacement:.4f} m "
+                f"(max allowed {max_lateral_displacement:.4f} m)"
+            )
+            assert vertical_settlement < max_vertical_settlement, (
+                f"Top cube body {idx}: settled {vertical_settlement:.4f} m vertically "
+                f"(max allowed {max_vertical_settlement:.4f} m)"
             )
 
     @staticmethod
@@ -196,16 +268,22 @@ class Example:
         newton.examples.add_broad_phase_arg(parser)
         parser.set_defaults(broad_phase="sap")
         parser.add_argument(
+            "--solver",
+            choices=["xpbd", "kamino", "style3d"],
+            default="xpbd",
+            help="Solver backend to use.",
+        )
+        parser.add_argument(
             "--num-pyramids",
             type=int,
-            default=DEFAULT_NUM_PYRAMIDS,
-            help="Number of pyramids to build.",
+            default=None,
+            help=f"Number of pyramids to build (default: 1 for Kamino, {DEFAULT_NUM_PYRAMIDS} otherwise).",
         )
         parser.add_argument(
             "--pyramid-size",
             type=int,
-            default=DEFAULT_PYRAMID_SIZE,
-            help="Number of rows in each pyramid base.",
+            default=None,
+            help=f"Number of rows in each pyramid base (default: {DEFAULT_PYRAMID_SIZE}).",
         )
         return parser
 

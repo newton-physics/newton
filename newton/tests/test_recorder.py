@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import tempfile
 import unittest
+import warnings
 from unittest import mock
 
 import numpy as np
@@ -195,6 +197,7 @@ def test_recorder_ringbuffer_save_load(test: TestRecorder, device):
     builder = newton.ModelBuilder()
     body = builder.add_body()
     builder.add_shape_capsule(body)
+    builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1, 0.1, 0.1))
     model = builder.finalize(device=device)
 
     # Create recorder with ring buffer (capacity 3)
@@ -226,14 +229,25 @@ def test_recorder_ringbuffer_save_load(test: TestRecorder, device):
         # Should have loaded the 3 states that were saved
         test.assertEqual(len(new_recorder.history), 3)
 
-        # Test that we can create a new model and restore it
-        restored_model = newton.Model(device=device)
-        new_recorder.playback_model(restored_model)
+        edge_names = ("mesh_edge_indices", "mesh_edge_centers", "mesh_edge_halves", "shape_edge_range")
+        for legacy_names in (False, True):
+            with test.subTest(legacy_names=legacy_names):
+                if legacy_names:
+                    for name in edge_names:
+                        new_recorder.deserialized_model[name] = new_recorder.deserialized_model.pop(f"_{name}")
+                restored_model = newton.Model(device=device)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", newton.NewtonDeprecationWarning)
+                    new_recorder.playback_model(restored_model)
 
-        # Basic model validation
-        test.assertEqual(restored_model.body_count, model.body_count)
-        test.assertEqual(restored_model.joint_count, model.joint_count)
-        test.assertEqual(restored_model.shape_count, model.shape_count)
+                test.assertEqual(restored_model.body_count, model.body_count)
+                test.assertEqual(restored_model.joint_count, model.joint_count)
+                test.assertEqual(restored_model.shape_count, model.shape_count)
+                for name in edge_names:
+                    original = getattr(model, f"_{name}")
+                    restored = getattr(restored_model, f"_{name}")
+                    test.assertIsNotNone(restored, name)
+                    np.testing.assert_array_equal(restored.numpy(), original.numpy(), err_msg=name)
 
         # Test state history comparison
         for original_state_data, loaded_state_data in zip(recorder.history, new_recorder.history, strict=False):
@@ -339,9 +353,17 @@ def _compare_serialized_data(test, data1, data2):
 def _test_model_and_state_recorder_with_format(test: TestRecorder, device, file_extension: str):
     """Helper function to test model and state recorder with a specific file format."""
     builder = newton.ModelBuilder()
+    builder.add_material("unused")
+    surface = builder.add_material("surface")
+    builder.set_material_pair(surface, surface, mu=0.25, restitution=0.5)
     body = builder.add_body()
-    builder.add_shape_capsule(body)
-    model = builder.finalize(device=device)
+    builder.add_shape_capsule(body, cfg=builder.ShapeConfig(material_id=surface))
+    scene = newton.ModelBuilder()
+    scene.replicate(builder, 2)
+    model = scene.finalize(device=device, material_pairs_per_world=True)
+    values = model.material_pair_values.numpy().copy()
+    values["mu"][1, 0] = 0.0
+    model.material_pair_values.assign(values)
 
     states = []
     for i in range(3):
@@ -378,13 +400,26 @@ def _test_model_and_state_recorder_with_format(test: TestRecorder, device, file_
         test.assertIsNotNone(new_recorder.deserialized_model)
 
         # Test that we can create a new model and restore it
-        restored_model = newton.Model(device=device)
+        destination = newton.ModelBuilder()
+        default = destination.add_material("destination")
+        body = destination.add_body()
+        destination.add_shape_capsule(body, cfg=destination.ShapeConfig(material_id=default))
+        playback_scene = newton.ModelBuilder()
+        playback_scene.replicate(destination, 2)
+        restored_model = playback_scene.finalize(device=device)
         new_recorder.playback_model(restored_model)
+        test.assertEqual(restored_model.material_names, model.material_names)
 
         # Basic model validation - check that key properties match
         test.assertEqual(restored_model.body_count, model.body_count)
         test.assertEqual(restored_model.joint_count, model.joint_count)
         test.assertEqual(restored_model.shape_count, model.shape_count)
+
+        test.assertEqual(restored_model.get_material_pair_index(surface, surface), 0)
+        test.assertEqual(restored_model.get_material_pair_index(surface, surface + (1 << 32)), -1)
+        test.assertEqual(restored_model.material_pair_values.device, model.device)
+        np.testing.assert_array_equal(restored_model.material_pair_values.numpy(), values)
+        np.testing.assert_array_equal(restored_model.shape_material_id.numpy(), model.shape_material_id.numpy())
 
         # Test state history
         test.assertEqual(len(recorder.history), len(new_recorder.history))
@@ -683,7 +718,7 @@ def test_mesh_recording_keeps_distinct_appearance(test: TestRecorder, device):
     mesh_b.vertices = mesh_a.vertices
     mesh_b.indices = mesh_a.indices
 
-    serialized = pointer_as_key([mesh_a, mesh_b, mesh_a], cache=ArrayCache())
+    serialized = json.loads(json.dumps(pointer_as_key([mesh_a, mesh_b, mesh_a], cache=ArrayCache())))
     restored = depointer_as_key(serialized, cache=ArrayCache())
 
     test.assertIs(restored[0], restored[2])
@@ -786,6 +821,11 @@ def test_real_model_recording_roundtrip(test: TestRecorder, device):
                 test.assertEqual(restored_model.body_count, model.body_count)
                 test.assertEqual(restored_model.joint_count, model.joint_count)
                 test.assertEqual(restored_model.shape_count, model.shape_count)
+
+                for attr_name in ("joint_stiffness", "joint_rest_q"):
+                    np.testing.assert_array_equal(
+                        getattr(restored_model, attr_name).numpy(), getattr(model, attr_name).numpy()
+                    )
 
                 # Verify MuJoCo attributes loaded (these use dynamic vec5 types).
                 # SolverMuJoCo.register_custom_attributes guarantees ``model.mujoco`` and

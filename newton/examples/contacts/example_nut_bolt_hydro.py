@@ -1,16 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example SDF Mesh Collision
-#
-# Demonstrates nut/bolt mesh collision using hydroelastic contacts.
-#
-# Command: python -m newton.examples nut_bolt_hydro
-#
-###########################################################################
+"""Example SDF Mesh Collision
+
+Demonstrates nut/bolt mesh collision using hydroelastic contacts.
+
+Success criteria:
+- Identical setups appear, each consisting of a nut-and-bolt system.
+- The nut is slowly screwing into the bolt until reaching the end of the bolt.
+
+Runs:
+- `python -m newton.examples nut_bolt_hydro`
+  - 20 identical setups appear.
+- `python -m newton.examples nut_bolt_hydro --solver kamino`
+  - 8 identical setups appear.
+"""
 
 import argparse
+import logging
 import tempfile
 from pathlib import Path
 
@@ -21,6 +28,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton.geometry import HydroelasticSDF
+
+logger = logging.getLogger(__name__)
 
 # Assembly type for the nut and bolt
 ASSEMBLY_STR = "m20_loose"
@@ -153,10 +162,12 @@ class Example:
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
         self.sim_substeps = 4
-        self.collide_every = 2 if args.solver == "mujoco" else 1  # re-collide every K substeps
+        self.collide_every = 1 if args.solver == "xpbd" else 2  # re-collide every K substeps
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         self.world_count = args.world_count
+        if self.world_count is None:
+            self.world_count = 8 if args.solver == "kamino" else 20
         self.viewer = viewer
         self.solver_type = args.solver
         self.test_mode = args.test
@@ -192,6 +203,8 @@ class Example:
         world_builder = self._build_nut_bolt_scene()
 
         main_scene = newton.ModelBuilder()
+        if self.solver_type == "kamino":
+            newton.solvers.SolverKamino.register_custom_attributes(main_scene)
         main_scene.default_shape_cfg.gap = 0.001 * self.scene_scale
         # Add ground plane at z = ground_plane_offset.
         # For plane equation n·x + d = 0, with n=(0,0,1): z + d = 0, so z = -d.
@@ -202,7 +215,7 @@ class Example:
             length=0.0,
             label="ground_plane",
         )
-        main_scene.replicate(world_builder, world_count=self.world_count)
+        main_scene.replicate(world_builder, copy_count=self.world_count)
 
         self.model = main_scene.finalize()
 
@@ -225,7 +238,9 @@ class Example:
             rigid_contact_max=self.rigid_contact_max,
             broad_phase=self.broad_phase_mode,
             sdf_hydroelastic_config=sdf_hydroelastic_config,
-            deterministic=self.deterministic,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN
+            if self.deterministic
+            else wp.DeterministicMode.NOT_GUARANTEED,
         )
 
         # Create solver based on user choice
@@ -257,6 +272,12 @@ class Example:
                 if self.deterministic_solver
                 else wp.DeterministicMode.NOT_GUARANTEED,
             )
+        elif self.solver_type == "kamino":
+            solver_config = newton.solvers.SolverKamino.Config.from_model(
+                self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
+            )
+            solver_config.scc.max_alternating_iterations = 4
+            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
         else:
             raise ValueError(f"Unknown solver '{self.solver_type}'")
 
@@ -282,9 +303,9 @@ class Example:
         self.capture()
 
     def _build_nut_bolt_scene(self) -> newton.ModelBuilder:
-        print("Downloading nut/bolt assets...")
+        logger.info("Downloading nut/bolt assets...")
         asset_path = newton.examples.download_external_git_folder(ISAACGYM_ENVS_REPO_URL, ISAACGYM_NUT_BOLT_FOLDER)
-        print(f"Assets downloaded to: {asset_path}")
+        logger.info("Assets downloaded to: %s", asset_path)
 
         world_builder = newton.ModelBuilder()
         world_builder.default_shape_cfg.gap = 0.001 * self.scene_scale
@@ -381,19 +402,10 @@ class Example:
             self.nut_body_indices = None
             return
 
-        # Find bolt and nut body indices by key
-        self.bolt_body_indices = []
-        self.nut_body_indices = []
-
-        for i in range(self.grid_x):
-            for j in range(self.grid_y):
-                bolt_key = f"bolt_{i}_{j}"
-                nut_key = f"nut_{i}_{j}"
-
-                if bolt_key in self.model.body_label:
-                    self.bolt_body_indices.append(self.model.body_label.index(bolt_key))
-                if nut_key in self.model.body_label:
-                    self.nut_body_indices.append(self.model.body_label.index(nut_key))
+        # Replication preserves assembly order, so the lists stay paired across worlds.
+        self.bolt_body_indices = [i for i, label in enumerate(self.model.body_label) if label.startswith("bolt_")]
+        self.nut_body_indices = [i for i, label in enumerate(self.model.body_label) if label.startswith("nut_")]
+        assert len(self.bolt_body_indices) == len(self.nut_body_indices) == self.world_count * self.num_per_world
 
         # Store initial transforms
         body_q = self.state_0.body_q.numpy()
@@ -452,6 +464,13 @@ class Example:
         min_rotation_threshold = np.radians(45.0)
         min_descent = 0.005
         for i in range(len(self.nut_body_indices)):
+            # A nut falling off can also satisfy the rotation and descent checks.
+            bolt_q = body_q[self.bolt_body_indices[i]]
+            bolt_axis = np.array(wp.quat_rotate(wp.quat(bolt_q[3:]), wp.vec3(0.0, 0.0, 1.0)))
+            offset = body_q[self.nut_body_indices[i], :3] - bolt_q[:3]
+            radial_offset = np.linalg.norm(offset - np.dot(offset, bolt_axis) * bolt_axis)
+            assert radial_offset < 0.005 * self.scene_scale, f"Nut {i}: left the bolt axis by {radial_offset:.4f} m"
+
             # Check rotation occurred
             max_rotation = self.nut_max_rotation_change[i]
             assert max_rotation > min_rotation_threshold, (
@@ -472,15 +491,15 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
-        parser.set_defaults(world_count=20)
+        parser.set_defaults(world_count=None)
         parser.add_argument(
             "--deterministic",
             action=argparse.BooleanOptionalAction,
             default=False,
             help=(
                 "Make contact generation and ordering reproducible across runs on the same GPU. "
-                "Costs a few percent of step time. Needs a world count small enough to keep the "
-                "hydroelastic face-contact buffer under the 2^20 deterministic contact-id limit."
+                "Costs a few percent of step time. The world count must keep generated hydroelastic face contacts "
+                "within the buffer capacity, which is capped at 2^20 - 1 in deterministic mode."
             ),
         )
         parser.add_argument(
@@ -496,9 +515,9 @@ class Example:
         parser.add_argument(
             "--solver",
             type=str,
-            choices=["xpbd", "mujoco"],
+            choices=["xpbd", "mujoco", "kamino"],
             default="mujoco",
-            help="Solver to use: 'xpbd' or 'mujoco'.",
+            help="Solver to use: 'xpbd', 'mujoco', or 'kamino'.",
         )
         parser.add_argument(
             "--num-per-world",

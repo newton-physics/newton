@@ -11,6 +11,8 @@
 
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import numpy as np
 import warp as wp
@@ -28,9 +30,20 @@ if __package__:
 else:
     from benchmark_metrics import validate_simulation_state
 
-_NEW_LAYOUT_AVAILABLE = hasattr(newton, "use_coord_layout_targets")
 _MAX_BODY_LINEAR_SPEED = 100.0
 _MAX_BODY_ANGULAR_SPEED = 500.0
+
+
+@contextmanager
+def _startup_phase(phase_times: dict[str, float] | None, phase: str) -> Iterator[None]:
+    """Record a phase's duration in seconds, including its device work, if ``phase_times`` is given."""
+    if phase_times is None:
+        yield
+        return
+    start_time = time.perf_counter()
+    yield
+    wp.synchronize_device()
+    phase_times[phase] = time.perf_counter() - start_time
 
 
 def _target_q(owner):
@@ -113,19 +126,40 @@ def _target_bounds(model):
     return lo, hi
 
 
+def _scalar_coord_limits(builder, first_coord):
+    """Coordinates from *first_coord* on that map 1:1 to dofs, their dofs, and their limits (infinite if unlimited)."""
+    quat_joints = (newton.JointType.FREE, newton.JointType.BALL, newton.JointType.DISTANCE)
+    coords, dofs, lower, upper = [], [], [], []
+    for joint, joint_type in enumerate(builder.joint_type):
+        if joint_type in quat_joints:
+            continue
+        q_start, qd_start = builder.joint_q_start[joint], builder.joint_qd_start[joint]
+        qd_end = builder.joint_qd_start[joint + 1] if joint + 1 < len(builder.joint_type) else len(builder.joint_qd)
+        for axis in range(qd_end - qd_start):
+            if q_start + axis < first_coord:
+                continue
+            limit_lower = builder.joint_limit_lower[qd_start + axis]
+            limit_upper = builder.joint_limit_upper[qd_start + axis]
+            coords.append(q_start + axis)
+            dofs.append(qd_start + axis)
+            lower.append(limit_lower if limit_lower > -1.0e6 else -np.inf)
+            upper.append(limit_upper if limit_upper < 1.0e6 else np.inf)
+    return np.array(coords, dtype=int), np.array(dofs, dtype=int), np.array(lower), np.array(upper)
+
+
 ROBOT_CONFIGS = {
     "humanoid": {
         "solver": "newton",
         "integrator": "implicitfast",
         "njmax": 80,
-        "nconmax": 25,
+        "nconmax": 50,
         "cone": "pyramidal",
         "sensing_bodies": ["*thigh*", "*shin*", "*foot*", "*arm*"],
     },
     "g1": {
         "solver": "newton",
         "integrator": "implicitfast",
-        "njmax": 210,
+        "njmax": 140,
         "nconmax": 35,
         "cone": "pyramidal",
     },
@@ -146,8 +180,8 @@ ROBOT_CONFIGS = {
     "ant": {
         "solver": "newton",
         "integrator": "implicitfast",
-        "njmax": 38,
-        "nconmax": 15,
+        "njmax": 24,
+        "nconmax": 25,
         "cone": "pyramidal",
     },
     "quadruped": {
@@ -166,8 +200,8 @@ ROBOT_CONFIGS = {
     },
     "kitchen": {
         "setup_builder": lambda x: _setup_kitchen(x),  # noqa: PLW0108  # lambda defers lookup
-        "njmax": 3800,
-        "nconmax": 900,
+        "njmax": 60,
+        "nconmax": 500,
     },
     "tabletop": {
         "setup_builder": lambda x: _setup_tabletop(x),  # noqa: PLW0108  # lambda defers lookup
@@ -193,6 +227,18 @@ def _setup_humanoid(articulation_builder):
     return root_dofs
 
 
+# Joint-name pattern, stiffness [N*m/rad], and damping [N*m*s/rad] of IsaacLab's G1
+# locomotion actuators; the first match wins and the last entry covers arms and hands.
+_G1_GAINS = (
+    ("_hip_pitch_", 200.0, 5.0),
+    ("_hip_", 150.0, 5.0),
+    ("_knee_", 200.0, 5.0),
+    ("waist_", 200.0, 5.0),
+    ("_ankle_", 20.0, 2.0),
+    ("", 40.0, 10.0),
+)
+
+
 def _setup_g1(articulation_builder):
     articulation_builder.default_joint_cfg = newton.ModelBuilder.JointDofConfig(
         limit_ke=1.0e3, limit_kd=1.0e1, friction=1e-5
@@ -212,9 +258,13 @@ def _setup_g1(articulation_builder):
         hide_collision_shapes=True,
     )
 
-    for i in range(6, articulation_builder.joint_dof_count):
-        articulation_builder.joint_target_ke[i] = 1000.0
-        articulation_builder.joint_target_kd[i] = 5.0
+    for joint, label in enumerate(articulation_builder.joint_label):
+        dof = articulation_builder.joint_qd_start[joint]
+        if dof < 6:
+            continue
+        ke, kd = next(gains for pattern, *gains in _G1_GAINS if pattern in label)
+        articulation_builder.joint_target_ke[dof] = ke
+        articulation_builder.joint_target_kd[dof] = kd
 
     # approximate meshes for faster collision detection
     articulation_builder.approximate_meshes("bounding_box")
@@ -286,6 +336,11 @@ def _setup_ant(articulation_builder):
     # Setting root pose
     root_dofs = 7
     articulation_builder.joint_q[:3] = [0.0, 0.0, 1.5]
+    # The zero pose violates the foot joint limits; start at the authored drive targets.
+    if hasattr(articulation_builder, "joint_target_q"):
+        articulation_builder.joint_q[root_dofs:] = articulation_builder.joint_target_q[root_dofs:]
+    else:
+        articulation_builder.joint_q[root_dofs:] = articulation_builder.joint_target_pos[root_dofs - 1 :]
 
     return root_dofs
 
@@ -301,6 +356,7 @@ def _setup_quadruped(articulation_builder):
         xform=wp.transform([0.0, 0.0, 0.7], wp.quat_identity()),
         floating=True,
         enable_self_collisions=False,
+        joint_damping_mode="passive",
     )
     armature_inertia = wp.mat33(np.eye(3, dtype=np.float32)) * 0.01
     for i in range(articulation_builder.body_count):
@@ -323,9 +379,10 @@ def _setup_allegro(articulation_builder):
 
     # set joint targets and joint drive gains
     for i in range(articulation_builder.joint_dof_count):
-        articulation_builder.joint_target_ke[i] = 150
-        articulation_builder.joint_target_kd[i] = 20
-    if _NEW_LAYOUT_AVAILABLE:
+        articulation_builder.joint_target_ke[i] = 3.0
+        articulation_builder.joint_target_kd[i] = 0.1
+        articulation_builder.joint_effort_limit[i] = 0.5
+    if hasattr(articulation_builder, "joint_target_q"):
         articulation_builder.joint_target_q[:] = articulation_builder.joint_q
     else:
         for i in range(articulation_builder.joint_dof_count):
@@ -377,9 +434,9 @@ class Example:
         cone=None,
         fps=600,
         sim_substeps=10,
+        *,
+        startup_phase_times: dict[str, float] | None = None,
     ):
-        if _NEW_LAYOUT_AVAILABLE:
-            newton.use_coord_layout_targets = True
         if fps <= 0 or sim_substeps <= 0:
             raise ValueError("fps and sim_substeps must be positive")
         self.sim_time = 0.0
@@ -398,25 +455,35 @@ class Example:
         if not stage_path:
             stage_path = "example_" + robot + ".usd"
 
-        if builder is None:
-            builder = Example.create_model_builder(robot, world_count, environment, randomize, self.seed)
+        with _startup_phase(startup_phase_times, "model"):
+            if builder is None:
+                builder = Example.create_model_builder(
+                    robot,
+                    world_count,
+                    environment,
+                    randomize,
+                    self.seed,
+                    startup_phase_times=startup_phase_times,
+                )
 
-        # finalize model
-        self.model = builder.finalize()
+            # finalize model
+            with _startup_phase(startup_phase_times, "finalize"):
+                self.model = builder.finalize()
 
-        self.solver = Example.create_solver(
-            self.model,
-            robot,
-            use_mujoco_cpu=use_mujoco_cpu,
-            environment=environment,
-            solver=solver,
-            integrator=integrator,
-            solver_iteration=solver_iteration,
-            ls_iteration=ls_iteration,
-            njmax=njmax,
-            nconmax=nconmax,
-            cone=cone,
-        )
+        with _startup_phase(startup_phase_times, "solver"):
+            self.solver = Example.create_solver(
+                self.model,
+                robot,
+                use_mujoco_cpu=use_mujoco_cpu,
+                environment=environment,
+                solver=solver,
+                integrator=integrator,
+                solver_iteration=solver_iteration,
+                ls_iteration=ls_iteration,
+                njmax=njmax,
+                nconmax=nconmax,
+                cone=cone,
+            )
 
         if stage_path and not headless:
             self.renderer = newton.viewer.ViewerGL()
@@ -433,15 +500,21 @@ class Example:
             self.init_waypoint_control()
 
         self.sensor_contact = None
+        self.solver_observables = None
         sensing_bodies = ROBOT_CONFIGS.get(robot, {}).get("sensing_bodies", None)
         if sensing_bodies is not None:
             self.sensor_contact = SensorContact(self.model, sensing_bodies=sensing_bodies, counterpart_bodies="*")
-            self.contacts = newton.Contacts(
-                self.solver.get_max_contact_count(),
-                0,
-                device=self.model.device,
-                requested_attributes=self.model.get_requested_contact_attributes(),
+            self.collision_pipeline = newton.CollisionPipeline(
+                self.model, rigid_contact_max=self.solver.get_max_contact_count(), soft_contact_max=0
             )
+            self.contacts = self.collision_pipeline.contacts()
+            # ASV also runs this benchmark against revisions with the older API.
+            if hasattr(self.sensor_contact, "solver_observable_kinds"):
+                self.solver_observables = self.solver.observables(
+                    contacts=self.contacts, kinds=self.sensor_contact.solver_observable_kinds
+                )
+            else:
+                self.solver_observables = self.solver.observables(self.sensor_contact.solver_observable_flags)
 
         self.graph = None
         if self.use_cuda_graph:
@@ -455,13 +528,27 @@ class Example:
                 self.graph = capture.graph
 
     def simulate(self):
-        for _ in range(self.sim_substeps):
+        for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
-            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
-            self.state_0, self.state_1 = self.state_1, self.state_0
+            # The contact sensor consumes only the final substep's forces.
+            if self.solver_observables is not None and substep == self.sim_substeps - 1:
+                self.solver.step(
+                    self.state_0,
+                    self.state_1,
+                    self.control,
+                    self.contacts,
+                    self.sim_dt,
+                    observables=self.solver_observables,
+                )
+            else:
+                self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
+            # Graph replay reads state_0, so an odd last substep copies instead of swapping.
+            if substep == self.sim_substeps - 1 and self.sim_substeps % 2 == 1:
+                self.state_0.assign(self.state_1)
+            else:
+                self.state_0, self.state_1 = self.state_1, self.state_0
         if self.sensor_contact is not None:
-            self.solver.update_contacts(self.contacts, self.state_0)
-            self.sensor_contact.update(self.state_0, self.contacts)
+            self.sensor_contact.update(self.state_0, self.contacts, observables=self.solver_observables)
 
     def init_waypoint_control(self):
         lo, hi = _target_bounds(self.model)
@@ -503,6 +590,17 @@ class Example:
         self.benchmark_time += end_time - start_time
         self.sim_time += self.frame_dt
 
+    def reset(self):
+        """Restore the initial simulation state in place, keeping the captured graph valid."""
+        # The graph alternates both state buffers, so reset each one.
+        for state in (self.state_0, self.state_1):
+            self.solver.reset(state)
+            newton.eval_fk(self.model, state.joint_q, state.joint_qd, state)
+        _target_q(self.control).assign(_target_q(self.model))
+        if self.actuation == "random":
+            self._target_frame.zero_()
+        self.sim_time = 0.0
+
     def test_final(self):
         validate_simulation_state(
             self.state_0,
@@ -519,7 +617,15 @@ class Example:
         self.renderer.end_frame()
 
     @staticmethod
-    def create_model_builder(robot, world_count, environment="None", randomize=False, seed=123) -> newton.ModelBuilder:
+    def create_model_builder(
+        robot,
+        world_count,
+        environment="None",
+        randomize=False,
+        seed=123,
+        *,
+        startup_phase_times: dict[str, float] | None = None,
+    ) -> newton.ModelBuilder:
         rng = np.random.default_rng(seed)
 
         articulation_builder = newton.ModelBuilder()
@@ -549,19 +655,26 @@ class Example:
 
         builder = newton.ModelBuilder()
         builder.rigid_gap = articulation_builder.rigid_gap
-        builder.replicate(articulation_builder, world_count)
-        if randomize:
-            njoint = len(articulation_builder.joint_q)
-            for i in range(world_count):
-                istart = i * njoint
-                builder.joint_q[istart + root_dofs : istart + njoint] = rng.uniform(
-                    -1.0, 1.0, size=(njoint - root_dofs)
-                ).tolist()
         builder.default_shape_cfg.ke = 1.0e3
         builder.default_shape_cfg.kd = 1.0e2
         if robot != "cartpole":
             # Disable all collisions for the cartpole benchmark
             builder.add_ground_plane()
+
+        with _startup_phase(startup_phase_times, "replication"):
+            builder.replicate(articulation_builder, world_count)
+        if randomize:
+            njoint = len(articulation_builder.joint_q)
+            joint_q = np.array(builder.joint_q, dtype=np.float64).reshape(world_count, njoint)
+            joint_q[:, root_dofs:] = rng.uniform(-1.0, 1.0, size=(world_count, njoint - root_dofs))
+            # A pose outside the limits, or away from its targets, keeps the drives at their effort limits.
+            coords, dofs, lower, upper = _scalar_coord_limits(articulation_builder, root_dofs)
+            joint_q[:, coords] = np.clip(joint_q[:, coords], lower, upper)
+            builder.joint_q[:] = joint_q.ravel().tolist()
+            target = _target_q(builder)
+            target_q = np.array(target, dtype=np.float64).reshape(world_count, -1)
+            target_q[:, coords if target_q.shape[1] == njoint else dofs] = joint_q[:, coords]
+            target[:] = target_q.ravel().tolist()
         return builder
 
     @staticmethod

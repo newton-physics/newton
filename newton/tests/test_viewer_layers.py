@@ -2,14 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import warp as wp
 
 import newton
+from newton._src.viewer.gl.frame_cache import FrameCache
+from newton._src.viewer.gui.viewport import ViewportControls
+from newton._src.viewer.gui.workspace import ViewerWorkspace
 from newton._src.viewer.viewer import ViewerBase
 from newton._src.viewer.viewer_rtx import ViewerRTX
 from newton._src.viewer.viewer_viser import ViewerViser
+from newton.tests.test_viewer_get_frame import _make_headless_viewer_gl_or_skip
+from newton.tests.unittest_utils import requires
 from newton.viewer import ViewerNull
 
 
@@ -76,8 +83,15 @@ class _MinimalRTXViewer(ViewerRTX):
         self.gui = None
         self._render_result = None
         self._render_products = None
-        self._transform_binding = None
+        self._displayed_frame = FrameCache()
         self._rtx = None
+        self._ovstage = None
+        self._ovstage_attached = False
+        self._ovstage_paths = None
+        self._ovstage_queries = {}
+        self._ovstage_ordinal = 0
+        self._ovstage_population_dirty = False
+        self._pending_transform_matrices = {}
         self._render_width = 640
         self._render_height = 480
         self._up_axis = "Z"
@@ -85,6 +99,156 @@ class _MinimalRTXViewer(ViewerRTX):
 
 
 class TestViewerLayers(unittest.TestCase):
+    def test_gl_picking_ignores_hidden_particles(self) -> None:
+        """Hidden particles cannot steal rigid hits, while visible cloth remains selectable."""
+        viewer = _make_headless_viewer_gl_or_skip(self)
+        self.addCleanup(viewer.close)
+        workspace = ViewerWorkspace(
+            SimpleNamespace(
+                _viewer=viewer,
+                ui=SimpleNamespace(dpi_scale=1.0),
+                console_capture=None,
+                stop_following_selection=lambda: None,
+            )
+        )
+        workspace.rect = (0, 0, 64, 48)
+        for device in [wp.get_device("cpu"), *wp.get_cuda_devices()[:1]]:
+            for kind in ("primary", "cloth"):
+                with self.subTest(device=device, kind=kind):
+                    builder = newton.ModelBuilder()
+                    body = builder.add_body(xform=wp.transform((0, 1, 0), wp.quat_identity()))
+                    builder.add_shape_sphere(body, radius=0.3)
+                    points = ((-1, -1, -1), (1, -1, -1), (0, -1, 1)) if kind == "cloth" else ((0, -1, 0),)
+                    for position in points:
+                        builder.add_particle(pos=wp.vec3(position), vel=wp.vec3(0), mass=1.0, radius=0.1)
+                    if kind == "cloth":
+                        builder.add_triangle(0, 1, 2)
+                    model = builder.finalize(device=device)
+                    viewer.set_model(model)
+                    workspace.bind()
+                    viewer.show_triangles = True
+                    workspace.selection_mode = "body" if kind == "cloth" else "particle"
+                    viewer.set_camera((0, -4, 0), 0, 0)
+                    viewer.camera.look_at((0, 0, 0))
+                    for visible in (True, False, True):
+                        viewer.show_particles = visible
+                        viewer.begin_frame(0.0)
+                        viewer.log_state(model.state())
+                        workspace._ensure_tree()
+                        viewer.end_frame()
+                        workspace.select_from_screen(32, 24, lambda x, y: (x, y))
+                        if kind == "cloth":
+                            self.assertEqual(workspace.selected[0], "surface")
+                        else:
+                            self.assertEqual(workspace.selected, ("particle", 0) if visible else ("body", body))
+                    if kind == "cloth":
+                        viewer.show_particles = viewer.show_triangles = False
+                        viewer.log_state(model.state())
+                        workspace.select_from_screen(32, 24, lambda x, y: (x, y))
+                        self.assertEqual(workspace.selected, ("body", body))
+
+    def test_gl_hidden_particles_allocate_no_display_buffers(self) -> None:
+        """Keep particle-only display buffers lazy until particles are shown."""
+        viewer = _make_headless_viewer_gl_or_skip(self)
+        self.addCleanup(viewer.close)
+        builder = newton.ModelBuilder()
+        for i in range(4):
+            builder.add_particle(pos=wp.vec3(float(i), 0.0, 0.0), vel=wp.vec3(0), mass=1.0, radius=0.1)
+        viewer.set_model(builder.finalize(device="cpu"))
+        state = viewer.model.state()
+        viewer.show_particles = False
+        viewer.log_state(state)
+        self.assertIsNone(viewer._workspace_deformables)
+        viewer.show_particles = True
+        viewer.log_state(state)
+        self.assertIsNotNone(viewer._workspace_deformables)
+
+    def test_gl_viewport_modes_cover_all_model_layers(self) -> None:
+        """Apply global modes and grids to inactive layers, including replacement models."""
+        viewer = _make_headless_viewer_gl_or_skip(self)
+        self.addCleanup(viewer.close)
+        controls = ViewportControls(SimpleNamespace(viewer=viewer))
+        states = {}
+        for name, size in (("large", 2.0), ("small", 0.1)):
+            builder = newton.ModelBuilder()
+            body = builder.add_body()
+            builder.add_shape_box(
+                body, hx=size, hy=size, hz=size, cfg=newton.ModelBuilder.ShapeConfig(is_visible=False)
+            )
+            builder.add_shape_box(
+                body,
+                hx=size,
+                hy=size,
+                hz=size,
+                cfg=newton.ModelBuilder.ShapeConfig(has_shape_collision=False, has_particle_collision=False),
+            )
+            viewer.activate(name)
+            viewer.set_model(builder.finalize(device="cpu"))
+            states[name] = viewer.model.state()
+            viewer.log_state(states[name])
+
+        # Until the user picks a mode, the application's display settings apply.
+        viewer.show_visual = False
+        viewer.renderer.draw_wireframe = True
+        controls.sync()
+        self.assertFalse(viewer.show_visual)
+        self.assertTrue(viewer.renderer.draw_wireframe)
+        self.assertEqual(controls.mode, "wire")
+        viewer.show_visual = True
+        viewer.renderer.draw_wireframe = False
+        controls._mode_chosen = True
+
+        for mode in ("xray", "collision", "wire", "visual"):
+            with self.subTest(mode=mode):
+                controls.set_mode(mode)
+                controls.sync()
+                for name, state in states.items():
+                    viewer.activate(name)
+                    self.assertEqual(viewer.show_visual, mode in ("visual", "xray", "wire"))
+                    self.assertEqual(viewer.show_collision, mode in ("collision", "xray"))
+                    viewer.log_state(state)
+                    roles = set()
+                    for batch in viewer._shape_instances.values():
+                        obj = viewer.objects[batch.name]
+                        role = getattr(obj, "_physics_role", None)
+                        roles.add(role)
+                        self.assertEqual(obj._surface_grid, 1)
+                        self.assertEqual(
+                            obj.hidden, not (viewer.show_visual if role == "visual" else viewer.show_collision)
+                        )
+                    self.assertEqual(roles, {"visual", "collision"})
+                if mode == "xray":
+                    self.assertAlmostEqual(viewer.renderer._xray_inspection_radius, 2 * np.sqrt(3), places=5)
+                    viewer.set_layer_visible("large", False)
+                    controls.sync()
+                    self.assertAlmostEqual(viewer.renderer._xray_inspection_radius, 0.1 * np.sqrt(3), places=5)
+                    viewer.set_layer_visible("large", True)
+                    controls.sync()
+                viewer.begin_frame(0.0)
+                viewer.end_frame()
+
+        # Replacing an inactive model must refresh its roles without changing
+        # the active model or the number of layers.
+        viewer.activate("large")
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        viewer.set_model(builder.finalize(device="cpu"))
+        viewer.log_state(viewer.model.state())
+        plane = next(iter(viewer._shape_instances.values()))
+        viewer.activate("small")
+        controls.set_mode("xray")
+        controls.sync()
+        self.assertEqual(viewer.objects[plane.name]._physics_role, "ground")
+        self.assertEqual(viewer.objects[plane.name]._surface_grid, 2)
+        self.assertAlmostEqual(viewer.renderer._xray_inspection_radius, 0.1 * np.sqrt(3), places=5)
+
+        # Shape-property edits retain Model identity; their explicit
+        # notification must invalidate the otherwise persistent sizing cache.
+        viewer.model.shape_collision_radius.fill_(0.5)
+        controls.invalidate_shapes()
+        controls.sync()
+        self.assertAlmostEqual(viewer.renderer._xray_inspection_radius, 0.5, places=5)
+
     def test_default_layer_uses_unprefixed_names(self):
         """Without activate(), object names remain unprefixed (legacy behavior)."""
         viewer = _RecordingViewer()
@@ -285,6 +449,7 @@ class TestViewerLayers(unittest.TestCase):
         self.assertEqual(list(viewer.layers), ["__default__"])
         self.assertEqual(viewer.layer.name_prefix, "")
 
+    @requires("pyglet")
     def test_rtx_remove_layer_with_sibling_fails_loudly(self):
         """RTX should not silently wipe sibling layers during clear_model()."""
         viewer = _MinimalRTXViewer()
@@ -297,6 +462,44 @@ class TestViewerLayers(unittest.TestCase):
         self.assertIn("A", viewer.layers)
         self.assertIn("B", viewer.layers)
 
+    @requires("pyglet")
+    def test_rtx_borrowed_stage_disables_deformable_overlays(self):
+        """Leave a borrowed stage's deformable presentation visible by itself."""
+        viewer = _MinimalRTXViewer()
+        viewer._borrowed_stage = object()
+        viewer.clear_model()
+        self.assertFalse(viewer.show_triangles)
+        self.assertFalse(viewer.show_deformable_visual_meshes)
+
+    @requires("pyglet")
+    def test_rtx_deformable_state_hides_and_restores_geometry(self):
+        """Queue current skinned points when a hidden runtime mesh is shown again."""
+        builder = newton.ModelBuilder()
+        vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+        for point in vertices:
+            builder.add_particle(tuple(point), (0, 0, 0), mass=1.0)
+        builder.add_deformable_visual_mesh(vertices, [0, 1, 2], kind="particle", parent=[0, 1, 2])
+        model = builder.finalize(device="cpu")
+        state = model.state()
+        viewer = _MinimalRTXViewer()
+        viewer.clear_model()
+        viewer.model = model
+        viewer.device = model.device
+        viewer._phase = viewer._PHASE_RENDER
+        name = "/model/deformable_visual_meshes/mesh_0"
+        viewer._mesh_prim_paths[name] = "/root" + name
+        viewer._point_batch_paths["/model/particles"] = "/root/model/particles"
+        viewer.show_deformable_visual_meshes = False
+        viewer.log_state(state)
+        self.assertFalse(viewer._pending_mesh_visibility[name])
+        self.assertNotIn(name, viewer._pending_mesh_points)
+        state.particle_q.assign(vertices + np.array([0, 0, 2], dtype=np.float32))
+        viewer.show_deformable_visual_meshes = True
+        viewer.log_state(state)
+        self.assertTrue(viewer._pending_mesh_visibility[name])
+        np.testing.assert_array_equal(viewer._pending_mesh_points[name], [[0, 0, 2], [1, 0, 2], [0, 1, 2]])
+
+    @requires("pyglet")
     def test_rtx_clear_all_layers_allows_layered_scene_reset(self):
         """RTX can reset a complete layered scene while keeping single-layer clear guarded."""
         viewer = _MinimalRTXViewer()
@@ -363,6 +566,36 @@ class TestViewerLayerBackends(unittest.TestCase):
     def _make_viser_viewer(self):
         captured_calls = {}
 
+        class GuiHandle:
+            def __init__(self, value=None, disabled=False):
+                self.value = value
+                self.disabled = disabled
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def on_update(self, callback):
+                return callback
+
+            def on_click(self, callback):
+                return callback
+
+            def remove(self):
+                return None
+
+        class Gui:
+            def add_folder(self, _name, **_kwargs):
+                return GuiHandle()
+
+            def add_checkbox(self, _label, initial_value, **_kwargs):
+                return GuiHandle(initial_value)
+
+            def add_button(self, _label, **kwargs):
+                return GuiHandle(disabled=kwargs.get("disabled", False))
+
         def add_mesh_simple(name, vertices, faces, color, wireframe, side):
             captured_calls["add_mesh_simple"] = {
                 "name": name,
@@ -382,6 +615,8 @@ class TestViewerLayerBackends(unittest.TestCase):
             batched_wxyzs,
             batched_scales,
             batched_colors,
+            batched_opacities,
+            wireframe,
             lod,
         ):
             captured_calls["add_batched_meshes_simple"] = {
@@ -405,6 +640,7 @@ class TestViewerLayerBackends(unittest.TestCase):
 
         server = Mock()
         server.scene = scene
+        server.gui = Gui()
         server.on_client_connect = Mock()
         server.on_client_disconnect = Mock()
         server.get_scene_serializer = Mock(return_value=None)
@@ -456,40 +692,6 @@ class TestViewerLayerBackends(unittest.TestCase):
             scene.captured_calls["add_batched_meshes_simple"]["name"],
             "/layers/solverA/instances",
         )
-
-    def test_viser_warns_when_appearance_argument_is_unsupported(self):
-        """Drop unsupported appearance arguments with an explicit warning."""
-
-        def add_batched_meshes_trimesh(name):
-            return name
-
-        with self.assertWarnsRegex(UserWarning, "batched_opacities"):
-            result = ViewerViser._call_scene_method(
-                add_batched_meshes_trimesh,
-                name="instances",
-                batched_opacities=[0.5],
-            )
-
-        self.assertEqual(result, "instances")
-
-    def test_viser_does_not_retry_failed_scene_calls(self):
-        """Propagate scene failures without retrying with unsupported arguments."""
-        call_count = 0
-
-        def add_batched_meshes_trimesh(name):
-            nonlocal call_count
-            call_count += 1
-            raise RuntimeError(f"failed to add {name}")
-
-        with self.assertWarnsRegex(UserWarning, "batched_opacities"):
-            with self.assertRaisesRegex(RuntimeError, "failed to add instances"):
-                ViewerViser._call_scene_method(
-                    add_batched_meshes_trimesh,
-                    name="instances",
-                    batched_opacities=[0.5],
-                )
-
-        self.assertEqual(call_count, 1)
 
     def test_viser_set_camera_preserves_orientation_when_omitted(self):
         """Verify set_camera keeps the last angle for each axis omitted as None.

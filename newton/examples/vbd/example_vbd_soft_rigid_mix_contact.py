@@ -1,17 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example VBD Bag Lift
-#
-# A box-shaped cloth bag (open top) is suspended by its top-edge vertices.
-# Rigid bodies of all supported shape types (sphere, box, capsule,
-# cylinder, cone, mesh bear) are placed inside.  After settling, the
-# pinned vertices are raised upward, lifting the contents with the bag.
-#
-# Command: python -m newton.examples vbd_soft_rigid_mix_contact
-#
-###########################################################################
+"""Example VBD Bag Lift
+
+A box-shaped cloth bag (open top) is suspended by its top-edge vertices.
+Five rigid bodies (sphere, box, cylinder, cone, and mesh bear) are
+placed inside. After settling, the
+pinned vertices are raised upward, lifting the contents with the bag.
+
+Success criteria:
+- An open-top cloth bag hangs from pinned vertices along its top edge, with several rigid shapes
+  inside.
+- The rigid bodies settle in the bag before the lift; capture late consecutive frames to
+  characterize contact jitter.
+- After settling, the pinned edge rises and the bag carries all its contents upward without bodies
+  passing through the fabric.
+
+Runs:
+- `python -m newton.examples vbd_soft_rigid_mix_contact`
+"""
 
 import os
 
@@ -22,6 +29,7 @@ from pxr import Usd, UsdGeom
 import newton
 import newton.examples
 from newton import ParticleFlags
+from newton.examples.vbd._viewer import set_bag_view
 
 PARAMS = {
     "shape_names": [
@@ -69,7 +77,6 @@ PARAMS = {
     "soft_contact_kd": 1e0,
     "soft_contact_mu": 0.8,
     "gravity": (0.0, 0.0, -9.8),
-    "initial_paused": False,
     "body_drop_offset": 0.08,
     "body_drop_spacing": 0.05,
     "rigid_body_particle_contact_buffer_size": 1024,
@@ -315,7 +322,6 @@ def setup_sim(builder, info, params):
     solver = newton.solvers.SolverVBD(
         model=model,
         iterations=params["solver_iterations"],
-        rigid_compliant_alm=True,
         rigid_body_particle_contact_buffer_size=params["rigid_body_particle_contact_buffer_size"],
         rigid_body_contact_buffer_size=512,
         particle_enable_self_contact=False,
@@ -354,16 +360,15 @@ class Example:
         self.contacts = self.pipeline.contacts()
 
         self.viewer.set_model(self.model)
-        if hasattr(self.viewer, "renderer"):
-            self.viewer.renderer.draw_wireframe = True
-        if hasattr(self.viewer, "_paused"):
-            self.viewer._paused = self.params["initial_paused"]
+        set_bag_view(self.viewer)
         self.viewer.set_camera(wp.vec3(0.41, -0.72, 0.54), -5.3, 121.5)
 
     def simulate(self):
         dz = 0.0
         if self.frame > self.params["settle_frames"]:
-            dz = self.params["lift_speed"] * (self.frame - self.params["settle_frames"]) * self.frame_dt
+            # Hold the bag at its endpoint once the lift sequence completes.
+            lift_frame = min(self.frame, self.total_frames) - self.params["settle_frames"]
+            dz = self.params["lift_speed"] * lift_frame * self.frame_dt
 
         for _ in range(self.sim_substeps):
             wp.launch(

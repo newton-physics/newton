@@ -14,6 +14,7 @@ from __future__ import annotations
 
 # Python
 import glob
+import logging
 import os
 import threading
 
@@ -23,18 +24,14 @@ import warp as wp
 # Kamino
 import newton
 from newton._src.solvers.kamino._src.core.bodies import convert_body_com_to_origin
-from newton._src.solvers.kamino._src.core.control import ControlKamino
 from newton._src.solvers.kamino._src.core.model import ModelKamino
-from newton._src.solvers.kamino._src.core.state import StateKamino
-from newton._src.solvers.kamino._src.geometry import CollisionDetector
 from newton._src.solvers.kamino._src.geometry.aggregation import ContactAggregation
-from newton._src.solvers.kamino._src.geometry.contacts import ContactsKamino, convert_contacts_newton_to_kamino
-from newton._src.solvers.kamino._src.solver_kamino_impl import SolverKaminoImpl
-from newton._src.solvers.kamino._src.utils import logger as msg
 from newton._src.solvers.kamino._src.utils.sim import Simulator
 from newton._src.solvers.kamino._src.utils.viewer import Color3, ViewerConfig
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
 from newton._src.viewer import ViewerGL
+
+logger = logging.getLogger(__name__)
 
 
 def _require_torch():
@@ -46,161 +43,6 @@ def _require_torch():
             "The Torch tensor interface requires PyTorch. Install Newton with a `torch-cu12` or `torch-cu13` extra."
         ) from exc
     return torch
-
-
-class SimulatorFromNewton:
-    """Kamino :class:`Simulator`-like wrapper initialized from a Newton :class:`~newton.Model`.
-
-    Mirrors the core API of the Kamino ``Simulator`` class but accepts an
-    already-finalized :class:`newton.Model` instead of a ``ModelBuilderKamino``.
-    Internally uses :meth:`ModelKamino.from_newton` to obtain Kamino-native
-    model, state, control, and solver objects.
-
-    When *use_newton_collisions* is ``True`` (required for heightfield /
-    mesh terrain), Newton's :class:`~newton.CollisionPipeline` runs each
-    step via :meth:`~newton.CollisionPipeline.collide`, and the resulting
-    contacts are converted to Kamino format via
-    :func:`convert_contacts_newton_to_kamino`.
-    """
-
-    def __init__(
-        self,
-        newton_model: newton.Model,
-        config: Simulator.Config | None = None,
-        use_newton_collisions: bool = False,
-    ):
-        self._device = newton_model.device
-
-        if config is None:
-            config = Simulator.Config()
-        self._config = config
-
-        # Create Kamino model from Newton model
-        self._model: ModelKamino = ModelKamino.from_newton(newton_model)
-        if isinstance(config.dt, float):
-            self._model.time.set_uniform_timestep(config.dt)
-
-        # Allocate state and control
-        self._state_p: StateKamino = self._model.state(device=self._device)
-        self._state_n: StateKamino = self._model.state(device=self._device)
-        self._control: ControlKamino = self._model.control(device=self._device)
-
-        # Collision detection
-        self._use_newton_collisions = use_newton_collisions
-        self._collision_detector: CollisionDetector | None = None
-
-        if use_newton_collisions:
-            self._newton_model = newton_model
-            self._newton_state = newton_model.state()
-            self._newton_collision_pipeline = newton.CollisionPipeline(newton_model)
-            self._newton_contacts = self._newton_collision_pipeline.contacts()
-            per_world = max(1024, newton_model.rigid_contact_max // max(newton_model.world_count, 1))
-            if config.collision_detector.max_contacts_per_world is not None:
-                per_world = min(per_world, config.collision_detector.max_contacts_per_world)
-            world_max = [per_world] * newton_model.world_count
-            self._contacts = ContactsKamino(capacity=world_max, device=self._device)
-        else:
-            self._newton_model = None
-            self._newton_state = None
-            self._newton_collision_pipeline = None
-            self._newton_contacts = None
-            self._collision_detector = CollisionDetector(
-                model=self._model,
-                config=config.collision_detector,
-            )
-            self._contacts = self._collision_detector.contacts
-
-        # Solver
-        self._solver = SolverKaminoImpl(
-            model=self._model,
-            contacts=self._contacts,
-            config=config.solver,
-        )
-
-        # Initialize state
-        self._solver.reset(state=self._state_n)
-        self._state_p.copy_from(self._state_n)
-
-    @property
-    def model(self) -> ModelKamino:
-        return self._model
-
-    @property
-    def state(self) -> StateKamino:
-        """Current (next-step) state."""
-        return self._state_n
-
-    @property
-    def state_previous(self) -> StateKamino:
-        """Previous-step state."""
-        return self._state_p
-
-    @property
-    def control(self) -> ControlKamino:
-        return self._control
-
-    @property
-    def contacts(self):
-        return self._contacts
-
-    @property
-    def collision_detector(self) -> CollisionDetector | None:
-        return self._collision_detector
-
-    @property
-    def solver(self) -> SolverKaminoImpl:
-        return self._solver
-
-    def _run_newton_collision(self, state_kamino: StateKamino):
-        """Convert COM poses to body-origin frame, run Newton collision, convert contacts."""
-        convert_body_com_to_origin(
-            body_com=self._model.bodies.i_r_com_i,
-            body_q_com=state_kamino.q_i,
-            body_q=self._newton_state.body_q,
-        )
-        self._newton_collision_pipeline.collide(self._newton_state, self._newton_contacts)
-        convert_contacts_newton_to_kamino(
-            self._newton_model,
-            self._newton_state,
-            self._newton_contacts,
-            self._contacts,
-        )
-
-    def step(self):
-        """Advance the simulation by one timestep.
-
-        ``q_i`` is kept in COM-frame throughout (matching ``q_i_0`` and
-        the internal solver).  The COM→body-frame conversion is done
-        only for rendering via :meth:`RigidBodySim.render`.
-        """
-        self._state_p.copy_from(self._state_n)
-
-        if self._use_newton_collisions:
-            self._run_newton_collision(self._state_p)
-            self._solver.step(
-                state_in=self._state_p,
-                state_out=self._state_n,
-                control=self._control,
-                contacts=self._contacts,
-                detector=None,
-            )
-        else:
-            self._solver.step(
-                state_in=self._state_p,
-                state_out=self._state_n,
-                control=self._control,
-                contacts=self._contacts,
-                detector=self._collision_detector,
-            )
-
-    def reset(self, **kwargs):
-        """Reset the simulation state.
-
-        Keyword arguments are forwarded to :meth:`SolverKaminoImpl.reset`
-        (e.g. ``world_mask``, ``config``).
-        """
-        self._solver.reset(state=self._state_n, **kwargs)
-        self._state_p.copy_from(self._state_n)
 
 
 class RigidBodySim:
@@ -256,7 +98,6 @@ class RigidBodySim:
         record_video: bool = False,
         video_folder: str | None = None,
         async_save: bool = True,
-        max_contacts_per_pair: int | None = None,
         max_contacts_per_world: int | None = None,
         render_config: ViewerConfig | None = None,
         collapse_fixed_joints: bool = False,
@@ -285,7 +126,7 @@ class RigidBodySim:
             settings = self.default_settings(sim_dt)
 
         # ----- Build Newton model (needed for ViewerGL) -----
-        msg.notif("Constructing builder from imported USD ...")
+        logger.info("Constructing builder from imported USD ...")
         robot_builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         newton.solvers.SolverKamino.register_custom_attributes(robot_builder)
         robot_builder.default_shape_cfg.margin = 0.0
@@ -322,25 +163,16 @@ class RigidBodySim:
             self._newton_model.set_gravity((0.0, 0.0, -9.81))
 
         # ----- Create Kamino simulator from Newton model -----
-        msg.notif("Building Kamino simulator ...")
+        logger.info("Building Kamino simulator ...")
 
         # Cap contact counts to limit Delassus matrix size
-        if max_contacts_per_pair is not None:
-            settings.collision_detector.max_contacts_per_pair = max_contacts_per_pair
         if max_contacts_per_world is not None:
-            settings.collision_detector.max_contacts_per_world = max_contacts_per_world
+            self._newton_model.rigid_contact_max = max_contacts_per_world * num_worlds
 
-        # Use Newton's collision pipeline when terrain_fn adds non-primitive
-        # shapes (heightfields, meshes) that Kamino's detector cannot handle.
-        use_newton_cd = terrain_fn is not None
-        self.sim = SimulatorFromNewton(
-            newton_model=self._newton_model,
-            config=settings,
-            use_newton_collisions=use_newton_cd,
-        )
+        self.sim = Simulator(model=self._newton_model, config=settings)
         self.model: ModelKamino = self.sim.model
-        msg.info(f"Model size: {self.sim.model.size}")
-        msg.info(f"Contacts capacity: {self.sim.contacts.model_max_contacts_host}")
+        logger.debug("Model size: %s", self.sim.model.size)
+        logger.debug("Contacts capacity: %s", self.sim.contacts.model_max_contacts_host)
 
         # Apply body pose offset to initial body poses (affects all resets).
         # Kamino q_i stores COM positions, so we offset the COM directly.
@@ -366,7 +198,7 @@ class RigidBodySim:
         self._newton_state: newton.State | None = None
         self._render_config = render_config or ViewerConfig()
         if not headless:
-            msg.notif("Creating the 3D viewer ...")
+            logger.info("Creating the 3D viewer ...")
             self.viewer = ViewerGL()
             self.viewer.set_model(self._newton_model)
             # Newton state used only for rendering (body_q synced from Kamino each frame)
@@ -593,7 +425,7 @@ class RigidBodySim:
                 self._actuated_dof_indices, device=self._device, dtype=wp.int32
             )
 
-        msg.info(f"Actuated joints ({self.num_actuated}): {self._actuated_joint_names}")
+        logger.debug("Actuated joints (%s): %s", self.num_actuated, self._actuated_joint_names)
 
         # Body names
         self._body_names: list[str] = [lbl.rsplit("/", 1)[-1] for lbl in self.sim.model.bodies.label[:max_bodies]]
@@ -615,10 +447,10 @@ class RigidBodySim:
         if not self._use_cuda_graph:
             return
         if not (self._device.is_cuda and wp.is_mempool_enabled(self._device)):
-            msg.warning("CUDA graphs requested but not available (need CUDA device with mempool). Using kernels.")
+            logger.warning("CUDA graphs requested but not available (need CUDA device with mempool). Using kernels.")
             return
 
-        msg.notif("Capturing CUDA graphs ...")
+        logger.info("Capturing CUDA graphs ...")
         with wp.ScopedCapture(device=self._device) as reset_capture:
             self._reset_worlds()
         self._reset_graph = reset_capture.graph
@@ -711,7 +543,7 @@ class RigidBodySim:
             # Thirdparty
             from PIL import Image
         except ImportError:
-            msg.warning("PIL not installed. Install with: pip install pillow")
+            logger.warning("PIL not installed. Install with: pip install pillow")
             return
 
         renderer = self.viewer.renderer
@@ -730,7 +562,7 @@ class RigidBodySim:
             self.viewer._wp_pbo = None
             self._frame_buffer = None
 
-        frame = self.viewer.get_frame(target_image=self._frame_buffer)
+        frame = self.viewer.get_frame(output=self._frame_buffer)
         if self._frame_buffer is None:
             self._frame_buffer = frame
 
@@ -763,20 +595,20 @@ class RigidBodySim:
             # Thirdparty
             import imageio_ffmpeg as ffmpeg  # noqa: PLC0415
         except ImportError:
-            msg.warning("imageio-ffmpeg not installed. Install with: pip install imageio-ffmpeg")
+            logger.warning("imageio-ffmpeg not installed. Install with: pip install imageio-ffmpeg")
             return False
         try:
             # Thirdparty
             from PIL import Image
         except ImportError:
-            msg.warning("PIL not installed. Install with: pip install pillow")
+            logger.warning("PIL not installed. Install with: pip install pillow")
             return False
         # Thirdparty
         import numpy as np  # noqa: PLC0415
 
         frame_files = sorted(glob.glob(os.path.join(self._video_folder, "*.png")))
         if not frame_files:
-            msg.warning(f"No PNG frames found in {self._video_folder}")
+            logger.warning("No PNG frames found in %s", self._video_folder)
             return False
 
         # Read first frame to get dimensions; ensure even for libx264 yuv420p
@@ -788,7 +620,7 @@ class RigidBodySim:
         needs_pad = even_w != w or even_h != h
         size = (even_w, even_h)
 
-        msg.info(f"Generating video from {len(frame_files)} frames at {even_w}x{even_h}...")
+        logger.info("Generating video from %s frames at %sx%s...", len(frame_files), even_w, even_h)
         try:
             writer = ffmpeg.write_frames(
                 output_filename,
@@ -808,16 +640,16 @@ class RigidBodySim:
                     frame = padded
                 writer.send(frame)
             writer.close()
-            msg.info(f"Video generated: {output_filename}")
+            logger.info("Video generated: %s", output_filename)
 
             if not keep_frames:
                 for frame_path in frame_files:
                     os.remove(frame_path)
-                msg.info("Frames deleted")
+                logger.debug("Frames deleted")
 
             return True
         except Exception as e:
-            msg.warning(f"Failed to generate video: {e}")
+            logger.error("Failed to generate video: %s", e)
             return False
 
     @property
@@ -1127,14 +959,10 @@ class RigidBodySim:
         settings.dt = sim_dt
         settings.solver.sparse_jacobian = True
         settings.solver.use_fk_solver = False
-        settings.solver.use_collision_detector = True
-        settings.collision_detector.pipeline = "unified"
-        settings.collision_detector.max_contacts_per_pair = 8
         settings.solver.integrator = "moreau"
         settings.solver.constraints.alpha = 0.1
         settings.solver.padmm.primal_tolerance = 1e-4
         settings.solver.padmm.dual_tolerance = 1e-4
-        settings.solver.padmm.compl_tolerance = 1e-4
         settings.solver.padmm.max_iterations = 200
         settings.solver.padmm.eta = 1e-5
         settings.solver.padmm.rho_0 = 0.05

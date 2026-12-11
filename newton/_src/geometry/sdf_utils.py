@@ -43,6 +43,98 @@ if TYPE_CHECKING:
     from .sdf_texture import TextureSDFData
 
 
+# File format of SDF.save() / SDF.create_from_file(): an uncompressed .npz of the texture SDF
+# as kernels sample it. It is versioned on its own, independent of the internal disk cache.
+_SDF_FILE_KIND = "newton_sdf"
+_SDF_FILE_VERSION = 1
+# name -> (dtypes, shape or number of dimensions), as SDF.save() writes them
+_SDF_FILE_FIELDS: dict[str, tuple[tuple[str, ...], tuple[int, ...] | int]] = {
+    "coarse_sdf": (("float32",), 3),  # (z, y, x) background samples
+    "subgrid_data": (("float32", "uint16", "uint8"), 3),  # (z, y, x) packed narrow-band samples
+    "subgrid_start_slots": (("uint32",), 3),  # (x, y, z) coarse cell -> subgrid block
+    "sdf_box_lower": (("float32",), (3,)),
+    "sdf_box_upper": (("float32",), (3,)),
+    "inv_sdf_dx": (("float32",), (3,)),
+    "voxel_size": (("float32",), (3,)),
+    "voxel_radius": (("float32",), ()),
+    "subgrid_size": (("int32",), ()),
+    "subgrids_min_sdf_value": (("float32",), ()),
+    "subgrids_sdf_value_range": (("float32",), ()),
+    "scale_baked": (("bool",), ()),
+    "shape_margin": (("float64",), ()),
+    "construction_padding": (("float64",), ()),
+}
+
+
+def _read_sdf_texture(texture: wp.Texture3D) -> np.ndarray:
+    """Read a texture SDF's samples back as a ``(z, y, x)`` array, without the paired channel."""
+    shape = (texture.depth, texture.height, texture.width)
+    if texture.num_channels > 1:
+        shape = (*shape, texture.num_channels)
+    samples = np.empty(shape, dtype=wp.dtype_to_numpy(texture.dtype))
+    texture.copy_to(samples)
+    # A paired texture stores each sample's positive-X neighbor in channel 1.
+    return np.ascontiguousarray(samples[..., 0]) if texture.num_channels > 1 else samples
+
+
+def _load_sdf_file(filename: str | os.PathLike[str]) -> dict[str, np.ndarray]:
+    """Read and validate a file written by :meth:`SDF.save`; raises ``ValueError`` if invalid."""
+    from .sdf_texture import SLOT_LINEAR  # noqa: PLC0415
+
+    try:
+        with open(filename, "rb") as file:
+            archive = np.load(file, allow_pickle=False)
+            if not isinstance(archive, np.lib.npyio.NpzFile):
+                raise ValueError("not an .npz archive")
+            with archive:
+                data = {name: archive[name] for name in archive.files}
+        if not all(isinstance(value, np.ndarray) for value in data.values()):
+            raise ValueError("a member is not an array")
+    except OSError:
+        raise
+    except Exception as error:  # a damaged archive fails in zipfile, zlib or NumPy's header parser
+        raise ValueError(f"{filename} is not a readable SDF file: {error}") from error
+    if "__kind__" not in data or str(data["__kind__"]) != _SDF_FILE_KIND:
+        raise ValueError(f"{filename} was not written by SDF.save()")
+    version = data.get("__format_version__")
+    if version is None or version.shape != () or version.dtype.kind not in "iu" or version != _SDF_FILE_VERSION:
+        raise ValueError(
+            f"{filename} has SDF file format version {version}; this Newton reads version {_SDF_FILE_VERSION}"
+        )
+    for name, (dtypes, shape) in _SDF_FILE_FIELDS.items():
+        if name not in data:
+            raise ValueError(f"{filename} is not a valid SDF file: it lacks {name}")
+        array = data[name]
+        if not any(array.dtype == dtype for dtype in dtypes) or (
+            array.ndim != shape if isinstance(shape, int) else array.shape != shape
+        ):
+            raise ValueError(f"{filename} is not a valid SDF file: {name} has dtype {array.dtype}, shape {array.shape}")
+        # A NaN construction padding stands for an unknown padding.
+        if array.dtype.kind == "f" and not np.isfinite(array).all() and name != "construction_padding":
+            raise ValueError(f"{filename} is not a valid SDF file: {name} is not finite")
+    coarse_cells = data["subgrid_start_slots"].shape
+    if data["coarse_sdf"].shape != tuple(n + 1 for n in reversed(coarse_cells)):
+        raise ValueError(f"{filename} is not a valid SDF file: coarse_sdf does not match subgrid_start_slots")
+    if 0 in coarse_cells or 0 in data["subgrid_data"].shape:
+        raise ValueError(f"{filename} is not a valid SDF file: the grid is empty")
+    if data["subgrid_size"] <= 0 or not (data["voxel_size"] > 0.0).all() or not (data["inv_sdf_dx"] > 0.0).all():
+        raise ValueError(
+            f"{filename} is not a valid SDF file: subgrid_size, voxel_size and inv_sdf_dx must be positive"
+        )
+    if not (data["sdf_box_upper"] > data["sdf_box_lower"]).all():
+        raise ValueError(f"{filename} is not a valid SDF file: sdf_box_upper must exceed sdf_box_lower")
+    if np.isinf(data["construction_padding"]) or data["construction_padding"] < 0.0:
+        raise ValueError(f"{filename} is not a valid SDF file: construction_padding must be finite and >= 0")
+    # Each slot packs the (x, y, z) block of its subgrid in the (z, y, x) subgrid texture.
+    slots = data["subgrid_start_slots"]
+    slots = slots[slots < int(SLOT_LINEAR)]
+    if slots.size:
+        last_block = np.array([int((slots >> shift & 0x3FF).max()) for shift in (0, 10, 20)])
+        if ((last_block + 1) * (int(data["subgrid_size"]) + 1) > data["subgrid_data"].shape[::-1]).any():
+            raise ValueError(f"{filename} is not a valid SDF file: subgrid_data is too small for subgrid_start_slots")
+    return data
+
+
 @wp.struct
 class SDFData:
     """Encapsulates all data needed for SDF-based collision detection.
@@ -213,7 +305,8 @@ class SDF:
     ):
         if not _internal:
             raise RuntimeError(
-                "SDF objects are created via mesh.build_sdf(), SDF.create_from_mesh(), or SDF.create_from_data()."
+                "SDF objects are created via mesh.build_sdf(), SDF.create_from_mesh(), SDF.create_from_data(), "
+                "or SDF.create_from_file()."
             )
         self.data = data
         self.sparse_volume = sparse_volume
@@ -318,6 +411,137 @@ class SDF:
         """
         memo[id(self)] = self
         return self
+
+    def save(self, filename: str | os.PathLike[str]) -> None:
+        """Save this SDF's texture data to a file that :meth:`create_from_file` loads back exactly.
+
+        The file is an uncompressed ``.npz`` with the texture samples, read
+        back from the device, the grid parameters as kernels use them,
+        ``shape_margin``, the construction padding and whether shape scale is
+        baked in. The baked scale itself is not recorded: a mesh that carries
+        the loaded SDF must use the frame and scale the SDF was built for.
+
+        The format has its own version, independent of the ``cache_dir``
+        cache, and stays loadable when the cache format changes.
+
+        Args:
+            filename: File to write, replaced if it exists. Its directory
+                must exist.
+
+        Raises:
+            ValueError: If this SDF has no texture data (an SDF of empty
+                geometry, or one created from volumes only).
+            OSError: If the file cannot be written.
+        """
+        texture = self.texture_data
+        if texture is None or texture.coarse_texture is None or texture.subgrid_texture is None:
+            raise ValueError("This SDF has no texture data to save.")
+        arrays = {
+            "__kind__": np.asarray(_SDF_FILE_KIND),
+            "__format_version__": np.asarray(_SDF_FILE_VERSION, dtype=np.int32),
+            "coarse_sdf": _read_sdf_texture(texture.coarse_texture),
+            "subgrid_data": _read_sdf_texture(texture.subgrid_texture),
+            "subgrid_start_slots": texture.subgrid_start_slots.numpy(),
+            "sdf_box_lower": np.asarray(texture.sdf_box_lower, dtype=np.float32),
+            "sdf_box_upper": np.asarray(texture.sdf_box_upper, dtype=np.float32),
+            "inv_sdf_dx": np.asarray(texture.inv_sdf_dx, dtype=np.float32),
+            "voxel_size": np.asarray(texture.voxel_size, dtype=np.float32),
+            "voxel_radius": np.asarray(texture.voxel_radius, dtype=np.float32),
+            "subgrid_size": np.asarray(texture.subgrid_size, dtype=np.int32),
+            "subgrids_min_sdf_value": np.asarray(texture.subgrids_min_sdf_value, dtype=np.float32),
+            "subgrids_sdf_value_range": np.asarray(texture.subgrids_sdf_value_range, dtype=np.float32),
+            "scale_baked": np.asarray(bool(texture.scale_baked)),
+            "shape_margin": np.asarray(self.shape_margin, dtype=np.float64),
+            "construction_padding": np.asarray(
+                np.nan if self._construction_padding is None else self._construction_padding, dtype=np.float64
+            ),
+        }
+        with open(filename, "wb") as file:
+            np.savez(file, **arrays)
+
+    @staticmethod
+    def create_from_file(
+        filename: str | os.PathLike[str],
+        *,
+        device: Devicelike | None = None,
+        paired_samples: bool = True,
+    ) -> "SDF":
+        """Load an SDF saved with :meth:`save`.
+
+        The stored samples and grid parameters are uploaded unchanged, so the
+        loaded SDF samples exactly like the saved one; nothing is rebuilt.
+        Attach it to a mesh with ``newton.Mesh(vertices, indices, sdf=sdf)``.
+        The mesh must use the frame and scale the SDF was built for. Such a
+        mesh collides with its full edge set: the simplified collision edges
+        of :meth:`Mesh.build_sdf` are not built for a mesh given an SDF.
+
+        Args:
+            filename: File written by :meth:`save`.
+            device: CUDA device for the textures. When ``None``, uses the
+                current :class:`wp.ScopedDevice` or the Warp default device.
+            paired_samples: Store each SDF sample with its positive-X neighbor,
+                as in :meth:`create_from_mesh`. This only changes the texture
+                layout on the device, not the values.
+
+        Returns:
+            A validated :class:`SDF` runtime handle.
+
+        Raises:
+            FileNotFoundError: If the file does not exist.
+            ValueError: If the file was not written by :meth:`save`, has an
+                unsupported format version, or is invalid.
+            RuntimeError: If the device is not a CUDA device.
+        """
+        from .sdf_texture import SLOT_EMPTY, TextureSDFData, _pack_sdf_x_pairs  # noqa: PLC0415
+
+        data = _load_sdf_file(filename)
+        with wp.ScopedDevice(device):
+            target = wp.get_device()
+            if not target.is_cuda:
+                raise RuntimeError("SDF.create_from_file requires a CUDA device: texture SDFs use CUDA 3D textures.")
+            paired = _resolve_paired_samples_flag(paired_samples, target)
+            textures = [
+                wp.Texture3D(
+                    _pack_sdf_x_pairs(data[name]) if paired else data[name],
+                    filter_mode=wp.TextureFilterMode.LINEAR,
+                    address_mode=wp.TextureAddressMode.CLAMP,
+                    normalized_coords=False,
+                    device=target,
+                )
+                for name in ("coarse_sdf", "subgrid_data")
+            ]
+            slots = wp.array(data["subgrid_start_slots"], dtype=wp.uint32, device=target)
+        subgrid_size = int(data["subgrid_size"])
+        construction_padding = float(data["construction_padding"])
+        texture = TextureSDFData()
+        texture.coarse_texture, texture.subgrid_texture = textures
+        texture.subgrid_start_slots = slots
+        for name in ("sdf_box_lower", "sdf_box_upper", "inv_sdf_dx", "voxel_size"):
+            setattr(texture, name, wp.vec3(*data[name].astype(np.float32)))
+        texture.voxel_radius = float(data["voxel_radius"])
+        texture.subgrid_size = subgrid_size
+        texture.subgrid_size_f = float(subgrid_size)
+        texture.subgrid_samples_f = float(subgrid_size + 1)
+        texture.fine_to_coarse = 1.0 / subgrid_size
+        texture.num_subgrids = int(np.count_nonzero(data["subgrid_start_slots"] != int(SLOT_EMPTY)))
+        texture.subgrids_min_sdf_value = float(data["subgrids_min_sdf_value"])
+        texture.subgrids_sdf_value_range = float(data["subgrids_sdf_value_range"])
+        texture.paired_samples = paired
+        texture.scale_baked = bool(data["scale_baked"])
+        sdf = SDF(
+            data=create_empty_sdf_data(),
+            sparse_volume=None,
+            coarse_volume=None,
+            block_coords=[],
+            texture_data=texture,
+            shape_margin=float(data["shape_margin"]),
+            construction_padding=None if np.isnan(construction_padding) else construction_padding,
+            _coarse_texture=textures[0],
+            _subgrid_texture=textures[1],
+            _internal=True,
+        )
+        sdf.validate()
+        return sdf
 
     @staticmethod
     def create_from_points(
@@ -933,7 +1157,7 @@ def _compute_sdf_from_shape_impl(
         target_voxel_size: Target voxel size for sparse SDF grid. If None, computed as max_extent/max_resolution.
         max_resolution: Maximum dimension for sparse SDF grid when target_voxel_size is None. Must be divisible by 8.
         bake_scale: If True, bake shape_scale into the SDF. If False, use (1,1,1) scale.
-        verbose: Print debug info.
+        verbose: Log debug info.
         device: CUDA device for all GPU allocations. When ``None``, uses the
             current :class:`wp.ScopedDevice` or the Warp default device.
 
@@ -979,7 +1203,7 @@ def _compute_sdf_from_shape_impl(
             signed_volume = compute_mesh_signed_volume(pos, indices)
             winding_threshold = 0.5 if signed_volume >= 0.0 else -0.5
             if verbose and signed_volume < 0:
-                print("Mesh has inverted winding (negative volume), using threshold -0.5")
+                logger.info("Mesh has inverted winding (negative volume), using threshold -0.5")
             m_id = mesh.id
 
             min_ext = np.min(verts, axis=0).tolist()
@@ -1012,8 +1236,12 @@ def _compute_sdf_from_shape_impl(
         actual_voxel_size = ext / (grid_dims - 1)
 
         if verbose:
-            print(
-                f"Extent: {ext}, Grid dims: {grid_dims}, voxel size: {actual_voxel_size} target_voxel_size: {target_voxel_size}"
+            logger.info(
+                "Extent: %s, Grid dims: %s, voxel size: %s target_voxel_size: %s",
+                ext,
+                grid_dims,
+                actual_voxel_size,
+                target_voxel_size,
             )
 
         tile_max = np.around((max_ext - min_ext) / actual_voxel_size).astype(np.int32) // 8
@@ -1048,7 +1276,7 @@ def _compute_sdf_from_shape_impl(
             )
 
         if verbose:
-            print("Occupancy: ", tile_occupied.numpy().sum() / len(tile_points))
+            logger.info("Occupancy: %s", tile_occupied.numpy().sum() / len(tile_points))
 
         tile_points = tile_points[tile_occupied.numpy()]
         tile_points_wp = wp.array(tile_points, dtype=wp.vec3i)
@@ -1112,7 +1340,9 @@ def _compute_sdf_from_shape_impl(
             wp.synchronize()
 
         if verbose:
-            print(f"Coarse SDF: dims={coarse_dims}x{coarse_dims}x{coarse_dims}, voxel size: {coarse_voxel_size}")
+            logger.info(
+                "Coarse SDF: dims=%sx%sx%s, voxel size: %s", coarse_dims, coarse_dims, coarse_dims, coarse_voxel_size
+            )
 
         # Create and populate SDFData struct
         sdf_data = SDFData()
@@ -1158,7 +1388,7 @@ def compute_sdf_from_shape(
         max_resolution: Maximum sparse-grid dimension [voxel] when
             ``target_voxel_size`` is not provided.
         bake_scale: If ``True``, bake ``shape_scale`` into generated SDF data.
-        verbose: If ``True``, print debug information during SDF construction.
+        verbose: If ``True``, log debug information during SDF construction.
         device: CUDA device for SDF allocation. When ``None``, uses the
             current :class:`wp.ScopedDevice` or the Warp default device.
 

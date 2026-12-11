@@ -25,41 +25,49 @@ Minimum Requirements
      - Minimum
      - Notes
    * - Python
-     - 3.10
-     - 3.11+ recommended
+     - 3.11
+     -
    * - OS
-     - Linux (x86-64, aarch64), Windows (x86-64), or macOS (CPU only)
-     - macOS has no GPU acceleration
+     - Linux (x86-64, aarch64), Windows (x86-64, ARM64), or macOS (CPU only)
+     - macOS has no GPU acceleration; Windows ARM64 support is experimental
    * - NVIDIA GPU
-     - Compute capability 5.0+ (Maxwell)
-     - Any GeForce GTX 9xx or newer
+     - Compute capability 7.5+ (Turing)
+     - Any GeForce RTX 20xx or newer
    * - NVIDIA Driver
-     - 545 or newer (CUDA 12)
-     - 550 or newer (CUDA 12.4) recommended for best performance
+     - R580 or newer (CUDA 13)
+     -
    * - CUDA
-     - 12, 13
+     - 13
      - No local CUDA Toolkit required; `Warp <https://github.com/NVIDIA/warp>`__ bundles its own runtime. See :ref:`cuda-compatibility` for version-specific notes.
 
 Platform-Specific Requirements
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-**Linux aarch64 (ARM64)**
+**Linux**
 
-On ARM64 Linux, the ``importers`` extra requires GLIBC 2.35 or newer because
-`usd-exchange <https://pypi.org/project/usd-exchange/>`__ publishes its Linux
-ARM64 wheels for ``manylinux_2_35``. This also applies to extras that include
-``importers``, such as ``examples`` and ``dev``. Distributions with an older
-GLIBC, including RHEL 9 with GLIBC 2.34, can install the base Newton package but
-cannot install these extras from the published wheels.
+On Linux, the ``remesh`` and ``dev`` extras require GLIBC 2.35 or newer, e.g.
+Ubuntu 22.04+. On Linux ARM64, ``importers`` and the extras that include it,
+such as ``examples``, require it too. RHEL 9 and Amazon Linux 2023 ship GLIBC
+2.34, so on x86-64 they can install ``importers`` and ``examples`` but not
+``remesh`` or ``dev``.
 
-Installing the ``examples`` extra on ARM64 Linux systems such as NVIDIA Jetson
-Thor and DGX Spark also requires X11 development libraries to build
-``imgui_bundle`` from source:
+**Python 3.14**
 
-.. code-block:: console
+Python 3.14 supports the simulation, importers, examples, and notebook extras
+on Linux x86-64 and ARM64, Windows x86-64, and macOS ARM64. On Linux ARM64,
+Newton uses USD Core 26.11 for Python 3.14; earlier Python versions use USD
+Exchange. Windows ARM64 retains the optional-feature limitations below.
 
-    sudo apt-get update
-    sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1-mesa-dev
+**Windows ARM64 (experimental)**
+
+Several optional dependencies do not publish Windows ARM64 packages, so the
+extras skip them on this platform. Most notably,
+:class:`~newton.solvers.SolverMuJoCo` and USD import and export are unavailable
+because ``mujoco-core`` and ``usd-core`` cannot be installed. The platform
+markers in ``pyproject.toml`` list all skipped packages. The ``torch-cu12``,
+``torch-cu13``, ``rtx``, ``docs``, and ``notebook`` extras cannot be installed
+because PyTorch provides no CUDA builds and OVRTX, ``pypandoc-binary``, and
+``rerun-sdk`` provide no packages for Windows ARM64.
 
 For tested configurations and CUDA version-specific notes, see
 :doc:`compatibility`.
@@ -111,12 +119,6 @@ with other packages:
             python -m venv .venv
             .venv\Scripts\Activate.ps1
             pip install "newton[examples]"
-
-.. note::
-
-    Users on Python 3.10 may experience issues when installing ``imgui_bundle`` (a dependency of the
-    ``examples`` extra). If you encounter installation errors, we recommend upgrading to a later
-    Python version, or follow the :doc:`development` guide to install Newton using ``uv``.
 
 .. _running-examples:
 
@@ -202,8 +204,8 @@ simultaneously on the GPU:
 
     # Replicate into parallel worlds
     builder = newton.ModelBuilder()
-    builder.replicate(template, world_count=1024)
     builder.add_ground_plane()
+    builder.replicate(template, copy_count=1024)
     model = builder.finalize()
 
     # The solver steps all 1024 worlds in parallel
@@ -238,13 +240,15 @@ Additional optional dependency sets are defined in ``pyproject.toml``:
    * - ``examples``
      - Dependencies for running examples, including visualization and ONNX policy inference (includes ``sim`` + ``importers`` + ``onnx``)
    * - ``torch-cu12``
-     - PyTorch (CUDA 12.8+) for workflows that explicitly need PyTorch, such as training or running Torch ``.pt2`` / ``.pt`` / ``.pth`` policies (includes ``examples``)
+     - PyTorch (CUDA 12.8+) for workflows that explicitly need PyTorch, such as
+       training or running deprecated Torch ``.pt2`` / ``.pt`` / ``.pth`` policies
+       (includes ``examples``)
    * - ``torch-cu13``
-     - PyTorch (CUDA 13) for workflows that explicitly need PyTorch, such as training or running Torch ``.pt2`` / ``.pt`` / ``.pth`` policies (includes ``examples``)
+     - PyTorch (CUDA 13) for workflows that explicitly need PyTorch, such as training or running deprecated Torch ``.pt2`` / ``.pt`` / ``.pth`` policies (includes ``examples``)
    * - ``notebook``
      - Jupyter notebook support with Rerun visualization (includes ``examples``)
    * - ``dev``
-     - Dependencies for development and testing (includes ``examples``)
+     - Dependencies for development and testing (includes ``examples`` + ``remesh``)
    * - ``docs``
      - Dependencies for building the documentation
 

@@ -15,7 +15,7 @@ def _quat_rotate(q: np.ndarray, v: np.ndarray) -> np.ndarray:
 def node_xyz(body_q_row: np.ndarray, segment_length: float) -> np.ndarray:
     """Recover the start-node world position from a COM-centered capsule body state.
 
-    With ``body_frame_origin="com"`` the body origin sits at the capsule midpoint.
+    The rod body origin sits at the capsule midpoint.
     The start node is half a segment length behind that origin along local +Z.
     """
     p = np.asarray(body_q_row[:3], dtype=np.float64)
@@ -35,6 +35,26 @@ def com_from_node(node: np.ndarray, q: np.ndarray, segment_length: float) -> np.
     )
 
 
+def set_bag_view(viewer) -> None:
+    """Select X-ray unless the user has already chosen a toolbar mode."""
+    gui = getattr(viewer, "gui", None)
+    if getattr(gui, "workspace_enabled", False) and gui.is_available:
+        if gui.workspace is None:
+            # Direct construction skips the launcher's first UI frame. Prepare it without presenting it.
+            show_ui = gui.show_ui
+            try:
+                gui.show_ui = True
+                gui.prepare_frame(update_fps=False)
+            finally:
+                gui.show_ui = show_ui
+        controls = gui.workspace.viewport_controls
+        if not controls._mode_chosen:
+            controls.sync()
+            controls.set_mode("xray")
+    elif hasattr(viewer, "renderer"):
+        viewer.renderer.draw_wireframe = True
+
+
 def set_viewer_camera(
     viewer,
     *,
@@ -48,7 +68,12 @@ def set_viewer_camera(
     if show_joints is not None:
         viewer.show_joints = show_joints
 
-    viewer.set_camera(pos=pos, pitch=0.0, yaw=0.0)
+    # These cable examples use Z-up. Aim backends without a Camera through
+    # the existing pitch/yaw interface as well.
+    direction = np.asarray(target) - np.asarray(pos)
+    pitch = float(np.degrees(np.arctan2(direction[2], np.linalg.norm(direction[:2]))))
+    yaw = float(np.degrees(np.arctan2(direction[1], direction[0])))
+    viewer.set_camera(pos=pos, pitch=pitch, yaw=yaw)
     if hasattr(viewer, "camera"):
         viewer.camera.look_at(target)
         viewer.camera.fov = fov

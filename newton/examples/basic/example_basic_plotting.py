@@ -1,26 +1,36 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Basic Plotting
-#
-# Shows how to access and plot per-step simulation diagnostics from the
-# MuJoCo solver. This is useful for debugging solver performance, energy
-# conservation, and contact behavior.
-#
-# The example loads a humanoid model that falls under gravity and collides
-# with the ground, collecting per-step metrics:
-#   - Solver iteration count (max across worlds — worst-case effort)
-#   - Kinetic and potential energy (world 0 — replicated worlds are identical)
-#   - Active constraint count (world 0 — replicated worlds are identical)
-#
-# Worlds are deterministic replicates, so per-world values are identical;
-# iteration count is reported as a max to surface worst-case solver cost.
-#
-# Command: python -m newton.examples basic_plotting --world-count 4
-#
-###########################################################################
+"""Example Basic Plotting
 
+Shows how to access and plot per-step simulation diagnostics from the
+MuJoCo solver. This is useful for debugging solver performance, energy
+conservation, and contact behavior.
+
+The example loads a humanoid model that falls under gravity and collides
+with the ground, collecting per-step metrics:
+  - Solver iteration count (max across worlds — worst-case effort)
+  - Kinetic and potential energy (world 0 — replicated worlds are identical)
+  - Active constraint count (world 0 — replicated worlds are identical)
+
+Worlds are deterministic replicates, so per-world values are identical;
+iteration count is reported as a max to surface worst-case solver cost.
+
+Success criteria:
+- Four humanoids fall onto the ground in the default run.
+- The example panel updates the step, solver iterations, kinetic energy, potential energy, and
+  active constraints.
+- Four live scalar plots show solver iterations, kinetic energy, potential energy, and active
+  constraints.
+- Picking and moving a humanoid in world 0 changes the energy and constraint plots; solver effort
+  reflects the maximum across worlds.
+
+Runs:
+- `python -m newton.examples basic_plotting`
+- `python -m newton.examples basic_plotting --world-count 4`
+"""
+
+import logging
 import warnings
 
 import numpy as np
@@ -28,6 +38,8 @@ import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -52,8 +64,8 @@ class Example:
 
         builder = newton.ModelBuilder()
         builder.rigid_gap = humanoid.rigid_gap
-        builder.replicate(humanoid, args.world_count)
         builder.add_ground_plane()
+        builder.replicate(humanoid, args.world_count)
 
         self.model = builder.finalize()
 
@@ -149,7 +161,8 @@ class Example:
     def _plot(self):
         """Save diagnostics plots to a PNG file."""
         try:
-            import matplotlib.pyplot as plt  # noqa: PLC0415
+            from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: PLC0415
+            from matplotlib.figure import Figure  # noqa: PLC0415
         except ImportError:
             self._print_summary()
             return
@@ -157,7 +170,10 @@ class Example:
         n = len(self.log_iterations)
         time = np.arange(n, dtype=np.float32) * self.frame_dt
 
-        _fig, axs = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
+        # File-only output must not initialize a GUI or change the user's backend.
+        fig = Figure(figsize=(10, 8))
+        FigureCanvasAgg(fig)
+        axs = fig.subplots(3, 1, sharex=True)
 
         axs[0].step(time, self.log_iterations, color="blue")
         axs[0].set_ylabel("Solver Iterations")
@@ -177,23 +193,31 @@ class Example:
         axs[2].set_xlabel("Time [s]")
         axs[2].grid(True)
 
-        plt.tight_layout()
-        plt.savefig("solver_convergence.png", dpi=150)
-        print("Diagnostics plot saved to solver_convergence.png")
-        plt.close()
+        fig.tight_layout()
+        fig.savefig("solver_convergence.png", dpi=150)
+        logger.info("Diagnostics plot saved to solver_convergence.png")
 
     def _print_summary(self):
-        """Print a text summary of diagnostics data."""
+        """Log a text summary of diagnostics data."""
         n = len(self.log_iterations)
         if n == 0:
-            print("\nSimulation diagnostics summary: no steps recorded.")
+            logger.info("Simulation diagnostics summary: no steps recorded.")
             return
         iters = np.array(self.log_iterations)
-        print(f"\nSimulation diagnostics summary ({n} steps):")
-        print(f"  Iterations (max):   mean={np.mean(iters):.1f}, peak={np.max(iters):.0f}")
-        print(f"  Kinetic E [J]:    final={self.log_energy_kinetic[-1]:.4f}")
-        print(f"  Potential E [J]:  final={self.log_energy_potential[-1]:.4f}")
-        print(f"  Constraints:        mean={np.mean(self.log_nefc):.1f}, peak={np.max(self.log_nefc):.1f}")
+        logger.info(
+            "Simulation diagnostics summary (%d steps):\n"
+            "  Iterations (max):   mean=%.1f, peak=%.0f\n"
+            "  Kinetic E [J]:    final=%.4f\n"
+            "  Potential E [J]:  final=%.4f\n"
+            "  Constraints:        mean=%.1f, peak=%.1f",
+            n,
+            np.mean(iters),
+            np.max(iters),
+            self.log_energy_kinetic[-1],
+            self.log_energy_potential[-1],
+            np.mean(self.log_nefc),
+            np.max(self.log_nefc),
+        )
 
     def gui(self, ui):
         n = len(self.log_iterations)

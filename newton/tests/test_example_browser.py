@@ -3,11 +3,10 @@
 
 """Smoke-test registered examples for browser switch & reset compatibility.
 
-This script requires the GL viewer and must be run manually (not via pytest).
-No functions use the ``test_`` prefix, so pytest will not collect any test cases.
+Run this script manually with the GL or Viser viewer.
 
 Iterates through examples returned by ``newton.examples.get_examples()``,
-attempts to instantiate each one (as the example browser would) using the GL
+attempts to instantiate each one (as the example browser would) using the selected
 viewer, runs N frames of step + render, and then resets it.  Exceptions are
 caught and logged so the full suite runs to completion.
 
@@ -15,11 +14,11 @@ Usage:
     uv run python newton/tests/test_example_browser.py                     # all examples, 1 frame
     uv run python newton/tests/test_example_browser.py "mpm_*" --frames 10 # mpm examples, 10 frames
     uv run python newton/tests/test_example_browser.py "robot_h1" "cloth_*" --frames 5
+    uv run --extra notebook python newton/tests/test_example_browser.py --viewer viser "basic_*"
 """
 
 import argparse
 import fnmatch
-import importlib
 import sys
 import time
 import traceback
@@ -39,15 +38,22 @@ CUDA_REQUIRED_EXAMPLES = {
     "nut_bolt_hydro",
     "nut_bolt_sdf",
     "robot_panda_hydro",
+    "steel_determinism_arms",
+    "steel_sleeping",
 }
 
 
 def _step_and_render(example, num_frames):
+    # Browser switches and resets already attached the example's GUI and components.
+    viewer = example.viewer
+    gui = getattr(viewer, "gui", None)
     for _ in range(num_frames):
-        if hasattr(example, "step"):
+        if viewer.should_step() and hasattr(example, "step"):
             example.step()
         if hasattr(example, "render"):
             example.render()
+        if gui is not None and gui.ui.section_errors:
+            raise RuntimeError(f"Example GUI failed: {gui.ui.section_errors}")
 
 
 def _get_skip_reason(name, cuda_available):
@@ -64,11 +70,10 @@ def main():
     parser.add_argument(
         "--frames", "-n", type=int, default=1, help="Number of frames to step/render per example (default: 1)"
     )
+    parser.add_argument("--viewer", choices=("gl", "viser"), default="gl", help="Viewer backend to exercise")
     cli_args = parser.parse_args()
 
     example_map = newton.examples.get_examples()
-    create_parser = newton.examples.create_parser
-    default_args = newton.examples.default_args
 
     selected = {
         name: module_path
@@ -94,7 +99,9 @@ def main():
         print("No runnable examples matched.")
         return 0
 
-    viewer = newton.viewer.ViewerGL()
+    viewer = newton.viewer.ViewerViser() if cli_args.viewer == "viser" else newton.viewer.ViewerGL()
+    browser = newton.examples._ExampleBrowser(viewer)
+    example = example_class = None
 
     results: list[dict] = []
     total = len(matched)
@@ -107,12 +114,12 @@ def main():
 
         # --- switch (instantiate from scratch) ---
         try:
-            viewer.clear_model()
-            mod = importlib.import_module(module_path)
-            ex_parser = getattr(mod.Example, "create_parser", create_parser)()
-            args = default_args(ex_parser)
+            example = None
+            browser.switch_target = module_path
             t0 = time.perf_counter()
-            example = mod.Example(viewer, args)
+            example, example_class = browser.switch(example_class)
+            if example is None:
+                raise RuntimeError(browser.load_error)
             _step_and_render(example, cli_args.frames)
             dt = time.perf_counter() - t0
             entry["switch"] = "OK"
@@ -125,13 +132,13 @@ def main():
 
         # --- reset (re-instantiate same class) ---
         try:
-            viewer.clear_model()
-            example_class = type(example)
-            ex_parser = getattr(example_class, "create_parser", create_parser)()
-            args = default_args(ex_parser)
+            example = None
             t0 = time.perf_counter()
-            example2 = example_class(viewer, args)
-            _step_and_render(example2, cli_args.frames)
+            example = browser.reset(example_class)
+            if example is None:
+                raise RuntimeError(browser.load_error)
+            _step_and_render(example, cli_args.frames)
+            example = None
             dt = time.perf_counter() - t0
             entry["reset"] = "OK"
             print(f"  reset:  OK ({dt:.2f}s)", flush=True)
@@ -140,6 +147,8 @@ def main():
             print(f"  reset:  FAIL\n{entry['reset']}", flush=True)
 
         results.append(entry)
+
+    viewer.close()
 
     # --- summary ---
     switch_ok = sum(1 for r in results if r["switch"] == "OK")

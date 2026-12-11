@@ -10,7 +10,7 @@ import warp as wp
 
 from newton._src.geometry.contact_data import (
     ContactData,
-    contact_sort_shape_index_bits,
+    contact_sort_key_layout,
     make_contact_sort_key,
     make_contact_sort_key_with_bits,
 )
@@ -18,6 +18,8 @@ from newton._src.geometry.contact_reduction import float_flip
 from newton._src.geometry.contact_reduction_global import (
     CLEAR_ACTIVE_ENTRY_PARALLEL_THRESHOLD,
     EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
+    MAX_CONTACT_ID_BITS,
+    MAX_DETERMINISTIC_CONTACTS,
     SCORE_SHIFT,
     VALUES_PER_KEY,
     GlobalContactReducer,
@@ -26,14 +28,18 @@ from newton._src.geometry.contact_reduction_global import (
     _make_contact_value_fast,
     _make_preprune_probe_det,
     _unpack_contact_id_det,
+    create_export_marked_contacts_kernel,
     create_export_reduced_contacts_kernel,
     decode_oct,
+    deterministic_contact_id_bits,
     encode_oct,
     export_and_reduce_contact,
     export_and_reduce_contact_centered,
     export_and_reduce_contact_centered_two_spatial_depths,
     export_contact_to_buffer,
     make_contact_key,
+    make_spatial_contact_value,
+    make_spatial_preprune_probe,
 )
 from newton._src.geometry.hashtable import hashtable_find_or_insert
 from newton._src.geometry.narrow_phase import ContactWriterData
@@ -59,7 +65,7 @@ def get_winning_contacts(reducer: GlobalContactReducer) -> list[int]:
     values = reducer.ht_values.numpy()
     capacity = reducer.hashtable.capacity
     values_per_key = reducer.values_per_key
-    contact_id_mask = (1 << 20) - 1 if reducer.deterministic else 0xFFFFFFFF
+    contact_id_mask = (1 << reducer.deterministic_packing) - 1 if reducer.deterministic else 0xFFFFFFFF
 
     contact_ids = set()
 
@@ -112,7 +118,7 @@ def test_basic_contact_storage(test, device):
     shape_collision_aabb_upper = wp.ones(num_shapes, dtype=wp.vec3, device=device)
     shape_voxel_resolution = wp.full(num_shapes, wp.vec3i(4, 4, 4), dtype=wp.vec3i, device=device)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_contact_kernel(
         reducer_data: GlobalContactReducerData,
         xform: wp.array[wp.transform],
@@ -172,7 +178,7 @@ def test_multiple_contacts_same_pair(test, device):
     shape_collision_aabb_upper = wp.ones(num_shapes, dtype=wp.vec3, device=device)
     shape_voxel_resolution = wp.full(num_shapes, wp.vec3i(4, 4, 4), dtype=wp.vec3i, device=device)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_multiple_contacts_kernel(
         reducer_data: GlobalContactReducerData,
         xform: wp.array[wp.transform],
@@ -234,7 +240,7 @@ def test_different_shape_pairs(test, device):
     shape_collision_aabb_upper = wp.ones(num_shapes, dtype=wp.vec3, device=device)
     shape_voxel_resolution = wp.full(num_shapes, wp.vec3i(4, 4, 4), dtype=wp.vec3i, device=device)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_different_pairs_kernel(
         reducer_data: GlobalContactReducerData,
         xform: wp.array[wp.transform],
@@ -293,7 +299,7 @@ def test_clear(test, device):
     shape_collision_aabb_upper = wp.ones(num_shapes, dtype=wp.vec3, device=device)
     shape_voxel_resolution = wp.full(num_shapes, wp.vec3i(4, 4, 4), dtype=wp.vec3i, device=device)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_one_contact_kernel(
         reducer_data: GlobalContactReducerData,
         xform: wp.array[wp.transform],
@@ -350,7 +356,7 @@ def test_stress_many_contacts(test, device):
     shape_collision_aabb_upper = wp.ones(num_shapes, dtype=wp.vec3, device=device)
     shape_voxel_resolution = wp.full(num_shapes, wp.vec3i(4, 4, 4), dtype=wp.vec3i, device=device)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def stress_kernel(
         reducer_data: GlobalContactReducerData,
         xform: wp.array[wp.transform],
@@ -430,7 +436,7 @@ def test_clear_active(test, device):
     shape_collision_aabb_upper = wp.ones(num_shapes, dtype=wp.vec3, device=device)
     shape_voxel_resolution = wp.full(num_shapes, wp.vec3i(4, 4, 4), dtype=wp.vec3i, device=device)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_contact_kernel(
         reducer_data: GlobalContactReducerData,
         xform: wp.array[wp.transform],
@@ -566,7 +572,7 @@ def test_clear_active_coalesced(test, device):
             reducer.ht_values.fill_(wp.uint64(1))
             reducer.contact_count.fill_(7)
             reducer.reclaimed_contact_bits.fill_(wp.uint32(0xFFFFFFFF))
-            reducer.reclaimed_contact_cursor.fill_(5)
+            reducer.reclaimed_contact_count.fill_(5)
             reducer.ht_insert_failures.fill_(3)
             for values in vector_entry_arrays:
                 values.fill_(wp.vec3(1.0))
@@ -579,7 +585,7 @@ def test_clear_active_coalesced(test, device):
             test.assertEqual(int(reducer.ht_insert_failures.numpy()[0]), 0)
             test.assertEqual(get_active_slot_count(reducer), 0)
             np.testing.assert_array_equal(reducer.reclaimed_contact_bits.numpy(), 0)
-            test.assertEqual(int(reducer.reclaimed_contact_cursor.numpy()[0]), 0)
+            test.assertEqual(int(reducer.reclaimed_contact_count.numpy()[0]), 0)
             np.testing.assert_array_equal(
                 reducer.hashtable.keys.numpy()[active_entries],
                 np.full(active_count, np.iinfo(np.uint64).max, dtype=np.uint64),
@@ -614,9 +620,10 @@ def test_export_reduced_contacts_kernel(test, device):
 
     # Create the export kernel
     export_kernel = create_export_reduced_contacts_kernel(test_writer)
+    export_marked_kernel = create_export_marked_contacts_kernel(test_writer)
 
     # Store some contacts
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_contacts_kernel(
         reducer_data: GlobalContactReducerData,
         xform: wp.array[wp.transform],
@@ -655,7 +662,7 @@ def test_export_reduced_contacts_kernel(test, device):
         device=device,
     )
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_roundoff_duplicate_winners_kernel(reducer_data: GlobalContactReducerData):
         contact_a = export_contact_to_buffer(
             shape_a=10,
@@ -749,7 +756,7 @@ def test_export_reduced_contacts_kernel(test, device):
     # One block must reuse its shared duplicate-bit tile for every active entry.
     total_blocks = 1
 
-    def launch_and_verify():
+    def launch_export(reducer, packing):
         wp.launch_tiled(
             export_kernel,
             dim=total_blocks,
@@ -768,12 +775,22 @@ def test_export_reduced_contacts_kernel(test, device):
                 writer_data,
                 total_blocks,
                 int(not device.is_cpu),
-                0,  # deterministic=0 (fast packing)
+                packing,
             ],
             device=device,
             block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
         )
+        if packing:
+            total_threads = 128
+            wp.launch(
+                export_marked_kernel,
+                dim=total_threads,
+                inputs=[reducer.get_data_struct(), shape_types, shape_data, shape_gap, writer_data, total_threads],
+                device=device,
+            )
 
+    def launch_and_verify(deterministic=0):
+        launch_export(reducer, deterministic)
         # ID zero is skipped, leaving five distinct pairs plus one representative
         # from the numerically equivalent winner pair and all seven geometrically
         # distinct contacts from one hashtable entry.
@@ -790,16 +807,109 @@ def test_export_reduced_contacts_kernel(test, device):
         np.testing.assert_array_equal(np.sort(positions[distinct_pair, 0]), np.arange(20.0, 27.0, dtype=np.float32))
 
     launch_and_verify()
-    for _ in range(10):
+    for i in range(10):
         reducer.exported_flags.zero_()
         contact_count_out.zero_()
-        launch_and_verify()
+        # Small contact IDs unpack the same way from fast and deterministic values.
+        launch_and_verify(deterministic=i % 2)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def store_outer_contact_kernel(data: GlobalContactReducerData):
+        position = wp.vec3(0.25, 0.0, 0.5)
+        export_and_reduce_contact_centered_two_spatial_depths(
+            shape_a=2,
+            shape_b=102,
+            position=position,
+            normal=wp.vec3(0.0, 1.0, 0.0),
+            depth=0.01,
+            fingerprint=2,
+            centered_position=position,
+            inner_spatial_depth=0.0,
+            outer_spatial_depth=0.02,
+            position_local=position,
+            aabb_lower_voxel=wp.vec3(-1.0),
+            aabb_upper_voxel=wp.vec3(1.0),
+            voxel_res=wp.vec3i(4),
+            reducer_data=data,
+        )
+
+    # Reserve the low IDs without populating them so a truncated ID cannot
+    # accidentally identify the right contact. Only prioritized slots can win.
+    first_wide_id = 1 << 20
+    wide = GlobalContactReducer(capacity=first_wide_id, device=device, deterministic=True, hashtable_size_factor=0.001)
+    wide.contact_count.fill_(first_wide_id - 1)
+    contact_count_out.zero_()
+    wp.launch(store_outer_contact_kernel, dim=1, inputs=[wide.get_data_struct()], device=device)
+    launch_export(wide, wide.deterministic_packing)
+    test.assertEqual(int(contact_count_out.numpy()[0]), 1)
+    np.testing.assert_array_equal(contact_pair_out.numpy()[0], [2, 102])
+    np.testing.assert_array_equal(contact_position_out.numpy()[0], [0.25, 0.0, 0.5])
+
+    # Two separated contacts of one shape pair, as from triangles 0 and 262144
+    # of a mesh. A convex-triangle contact has the fingerprint
+    # ((tri_idx << 1) | 1) << 3, which needs bit 22 to tell these apart. Their
+    # scores differ only in bit 10 of float_flip, so they round to the same
+    # score once the contact ID is wider than 20 bits.
+    fingerprint_a = ((0 << 1) | 1) << 3
+    fingerprint_b = ((262144 << 1) | 1) << 3
+    score_lo = int(_float_flip_np(np.array([-0.01], dtype=np.float32))[0]) & ~0x7FF
+    depth_a, depth_b = -_ifloat_flip_np(np.array([score_lo | 0x400, score_lo], dtype=np.uint32))
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def store_tied_contacts_kernel(
+        data: GlobalContactReducerData, depths: wp.array[float], fingerprints: wp.array[int]
+    ):
+        # One thread inserts both contacts, so the insertion order is fixed.
+        for i in range(2):
+            export_and_reduce_contact_centered(
+                shape_a=3,
+                shape_b=103,
+                position=wp.vec3(0.25 + 0.05 * float(fingerprints[i] >> 22), 0.0, 0.0),
+                normal=wp.vec3(0.0, 1.0, 0.0),
+                depth=depths[i],
+                fingerprint=fingerprints[i],
+                centered_position=wp.vec3(0.0),
+                X_ws_voxel_shape=wp.transform_identity(),
+                aabb_lower_voxel=wp.vec3(-1.0),
+                aabb_upper_voxel=wp.vec3(1.0),
+                voxel_res=wp.vec3i(4),
+                reducer_data=data,
+            )
+
+    def export_tied_winner(capacity, depths, fingerprints):
+        tied = GlobalContactReducer(capacity=capacity, device=device, deterministic=True, hashtable_size_factor=0.001)
+        tied.contact_count.fill_(capacity - 2)
+        contact_count_out.zero_()
+        wp.launch(
+            store_tied_contacts_kernel,
+            dim=1,
+            inputs=[
+                tied.get_data_struct(),
+                wp.array(depths, dtype=float, device=device),
+                wp.array(fingerprints, dtype=int, device=device),
+            ],
+            device=device,
+        )
+        launch_export(tied, tied.deterministic_packing)
+        test.assertEqual(int(contact_count_out.numpy()[0]), 1)
+        np.testing.assert_array_equal(contact_pair_out.numpy()[0], [3, 103])
+        return float(contact_position_out.numpy()[0][0])
+
+    # With 20-bit IDs triangle 0 has the better score. With 21-bit IDs the
+    # scores tie and the larger fingerprint, triangle 262144, must win in
+    # either insertion order.
+    for capacity, winner_x in (((1 << 20) - 1, 0.25), (1 << 20, 0.3)):
+        for order in ((0, 1), (1, 0)):
+            with test.subTest(capacity=capacity, order=order):
+                depths = [(depth_a, depth_b)[i] for i in order]
+                fingerprints = [(fingerprint_a, fingerprint_b)[i] for i in order]
+                test.assertAlmostEqual(export_tied_winner(capacity, depths, fingerprints), winner_x, places=6)
 
 
 def test_key_uniqueness(test, device):
     """Test that different inputs produce different keys."""
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def compute_keys_kernel(
         keys_out: wp.array[wp.uint64],
     ):
@@ -828,7 +938,7 @@ def test_oct_encode_decode_roundtrip(test, device):
         device: Warp device under test.
     """
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def roundtrip_error_kernel(normals: wp.array[wp.vec3], errors: wp.array[wp.float32]):
         tid = wp.tid()
         n = wp.normalize(normals[tid])
@@ -863,7 +973,7 @@ def test_centered_basic_storage_and_reduction(test, device):
     """Test that export_and_reduce_contact_centered stores and reduces contacts correctly."""
     reducer = GlobalContactReducer(capacity=200, device=device)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_centered_contacts_kernel(reducer_data: GlobalContactReducerData):
         tid = wp.tid()
         x = float(tid) - 10.0
@@ -906,7 +1016,7 @@ def test_centered_basic_storage_and_reduction(test, device):
 def test_centered_two_spatial_depths_prefers_inner_then_outer(test, device):
     """Test that directional lanes prefer inner contacts and keep outer fallbacks."""
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_two_depth_contact_kernel(
         reducer_data: GlobalContactReducerData,
         x: float,
@@ -978,7 +1088,7 @@ def test_centered_two_spatial_depths_prefers_inner_then_outer(test, device):
 def test_centered_two_spatial_depths_voxel_only_claim(test, device):
     """A contact without a normal-slot win may claim an unpublished voxel entry; later ties allocate nothing."""
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def reduce_kernel(
         reducer_data: GlobalContactReducerData,
         position_local: wp.vec3,
@@ -1042,7 +1152,7 @@ def test_centered_two_spatial_depths_voxel_only_claim(test, device):
 def test_centered_two_spatial_depths_full_buffer_does_not_publish_voxel_key(test, device):
     """Avoid publishing a voxel key when contact allocation is exhausted."""
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def exhaust_then_reduce_kernel(reducer_data: GlobalContactReducerData, result: wp.array[wp.int32]):
         export_contact_to_buffer(
             shape_a=10,
@@ -1085,7 +1195,7 @@ def test_centered_different_pairs_independent(test, device):
     """Test that different shape pairs are tracked independently in centered reduction."""
     reducer = GlobalContactReducer(capacity=200, device=device)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_different_pairs_centered_kernel(reducer_data: GlobalContactReducerData):
         tid = wp.tid()
         X_ws_shape = wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity())
@@ -1120,7 +1230,7 @@ def test_centered_deepest_wins_max_depth_slot(test, device):
     """Test that the deepest contact always wins the max-depth slot."""
     reducer = GlobalContactReducer(capacity=200, device=device)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_varying_depth_kernel(reducer_data: GlobalContactReducerData):
         tid = wp.tid()
         depth = -0.001 * float(tid + 1)
@@ -1159,6 +1269,43 @@ def test_centered_deepest_wins_max_depth_slot(test, device):
     test.assertAlmostEqual(best_depth, deepest_depth, places=5, msg="Deepest contact should be among winners")
 
 
+def test_centered_coincident_normal_coverage(test, device):
+    """Reduce a coincident contact cloud to twelve representatives spanning the sphere."""
+    rng = np.random.default_rng(42)
+    normals_np = rng.standard_normal((256, 3)).astype(np.float32)
+    normals_np /= np.linalg.norm(normals_np, axis=1, keepdims=True)
+    normals = wp.array(normals_np, dtype=wp.vec3, device=device)
+    reducer = GlobalContactReducer(capacity=512, device=device)
+
+    @wp.kernel(module="unique")
+    def store_normal_cloud(normals: wp.array[wp.vec3], data: GlobalContactReducerData):
+        tid = wp.tid()
+        # Separated candidates exercise normal depth coverage without footprint
+        # winners. Coincident positions share one voxel, so it adds no winner.
+        export_and_reduce_contact_centered(
+            shape_a=0,
+            shape_b=1,
+            position=wp.vec3(0.0),
+            normal=normals[tid],
+            depth=0.001 + float(tid) * 0.000001,
+            fingerprint=tid,
+            centered_position=wp.vec3(0.0),
+            X_ws_voxel_shape=wp.transform_identity(),
+            aabb_lower_voxel=wp.vec3(-1.0),
+            aabb_upper_voxel=wp.vec3(1.0),
+            voxel_res=wp.vec3i(4, 4, 4),
+            reducer_data=data,
+        )
+
+    wp.launch(store_normal_cloud, dim=len(normals_np), inputs=[normals, reducer.get_data_struct()], device=device)
+    winners = get_winning_contacts(reducer)
+    test.assertEqual(len(winners), 12)
+    fingerprints = reducer.contact_fingerprints.numpy()[winners]
+    retained_normals = normals_np[fingerprints]
+    for axis in np.concatenate((np.eye(3), -np.eye(3))):
+        test.assertGreater(float(np.max(retained_normals @ axis)), 0.5)
+
+
 def test_centered_pre_pruning_reduces_buffer_usage(test, device):
     """Verify pre-pruning skips dominated contacts, reducing buffer allocations.
 
@@ -1169,7 +1316,7 @@ def test_centered_pre_pruning_reduces_buffer_usage(test, device):
     reducer = GlobalContactReducer(capacity=1000, device=device)
     reducer_data = reducer.get_data_struct()
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_extreme_contacts_kernel(reducer_data: GlobalContactReducerData):
         tid = wp.tid()
         positions = wp.vec3(0.0, 0.0, 0.0)
@@ -1202,7 +1349,7 @@ def test_centered_pre_pruning_reduces_buffer_usage(test, device):
     count_after_extremes = get_contact_count(reducer)
     test.assertEqual(count_after_extremes, 4)
 
-    @wp.kernel
+    @wp.kernel(module="unique")
     def store_one_dominated_contact_kernel(
         reducer_data: GlobalContactReducerData,
         x_offset: float,
@@ -1426,11 +1573,23 @@ class TestMakeContactSortKey(unittest.TestCase):
     pass
 
 
-def test_sort_key_shape_index_bits(test, device):
-    """Use only the shape-index bits required by the model."""
+def test_sort_key_layout(test, device):
+    """Pack shape indices into the key while they fit; past that, sort by a separate pair key."""
     del device
-    for shape_count, expected in ((0, 1), (2, 1), (3, 2), (256, 8), (32768, 15), (1 << 20, 20), (1 << 21, 20)):
-        test.assertEqual(contact_sort_shape_index_bits(shape_count), expected)
+    for shape_count, sub_key_bits, expected in (
+        (0, 23, (1, False)),
+        (2, 23, (1, False)),
+        (3, 23, (2, False)),
+        (256, 23, (8, False)),
+        (32768, 23, (15, False)),
+        (1 << 20, 23, (20, False)),
+        ((1 << 20) + 1, 3, (21, False)),
+        (1 << 30, 3, (30, False)),
+        ((1 << 20) + 1, 23, (21, True)),
+        ((1 << 30) + 1, 3, (31, True)),
+        (1 << 31, 23, (31, True)),
+    ):
+        test.assertEqual(contact_sort_key_layout(shape_count, sub_key_bits), expected)
 
 
 @wp.kernel(enable_backward=False)
@@ -1523,13 +1682,14 @@ def _det_pack_unpack_kernel(
     scores: wp.array[float],
     fingerprints: wp.array[int],
     contact_ids: wp.array[int],
+    contact_id_bits: int,
     packed_out: wp.array[wp.uint64],
     unpacked_ids_out: wp.array[int],
 ):
     tid = wp.tid()
-    packed = _make_contact_value_det(scores[tid], fingerprints[tid], contact_ids[tid])
+    packed = _make_contact_value_det(scores[tid], fingerprints[tid], contact_ids[tid], contact_id_bits)
     packed_out[tid] = packed
-    unpacked_ids_out[tid] = _unpack_contact_id_det(packed)
+    unpacked_ids_out[tid] = _unpack_contact_id_det(packed, contact_id_bits)
 
 
 def test_det_pack_unpack_roundtrip(test, device):
@@ -1541,7 +1701,7 @@ def test_det_pack_unpack_roundtrip(test, device):
     packed = wp.zeros(n, dtype=wp.uint64, device=device)
     unpacked = wp.zeros(n, dtype=int, device=device)
 
-    wp.launch(_det_pack_unpack_kernel, dim=n, inputs=[scores, fps, ids, packed, unpacked], device=device)
+    wp.launch(_det_pack_unpack_kernel, dim=n, inputs=[scores, fps, ids, 20, packed, unpacked], device=device)
 
     ids_np = ids.numpy()
     unpacked_np = unpacked.numpy()
@@ -1564,7 +1724,7 @@ def test_det_packing_score_dominates(test, device):
     packed = wp.zeros(n, dtype=wp.uint64, device=device)
     unpacked = wp.zeros(n, dtype=int, device=device)
 
-    wp.launch(_det_pack_unpack_kernel, dim=n, inputs=[scores, fps, ids, packed, unpacked], device=device)
+    wp.launch(_det_pack_unpack_kernel, dim=n, inputs=[scores, fps, ids, 20, packed, unpacked], device=device)
 
     packed_np = packed.numpy()
     test.assertLess(packed_np[0], packed_np[1], "Higher score should produce larger packed value")
@@ -1580,7 +1740,7 @@ def test_det_packing_fingerprint_breaks_tie(test, device):
     packed = wp.zeros(n, dtype=wp.uint64, device=device)
     unpacked = wp.zeros(n, dtype=int, device=device)
 
-    wp.launch(_det_pack_unpack_kernel, dim=n, inputs=[scores, fps, ids, packed, unpacked], device=device)
+    wp.launch(_det_pack_unpack_kernel, dim=n, inputs=[scores, fps, ids, 20, packed, unpacked], device=device)
 
     packed_np = packed.numpy()
     test.assertNotEqual(packed_np[0], packed_np[1], "Different fingerprints should produce different packed values")
@@ -1591,10 +1751,11 @@ def test_det_packing_fingerprint_breaks_tie(test, device):
 def _det_preprune_probe_kernel(
     scores: wp.array[float],
     fingerprints: wp.array[int],
+    contact_id_bits: int,
     probes_out: wp.array[wp.uint64],
 ):
     tid = wp.tid()
-    probes_out[tid] = _make_preprune_probe_det(scores[tid], fingerprints[tid])
+    probes_out[tid] = _make_preprune_probe_det(scores[tid], fingerprints[tid], contact_id_bits)
 
 
 def test_det_preprune_probe_is_ceiling(test, device):
@@ -1603,7 +1764,7 @@ def test_det_preprune_probe_is_ceiling(test, device):
     score = wp.array([0.5], dtype=float, device=device)
     fp = wp.array([42], dtype=int, device=device)
     probe = wp.zeros(n, dtype=wp.uint64, device=device)
-    wp.launch(_det_preprune_probe_kernel, dim=n, inputs=[score, fp, probe], device=device)
+    wp.launch(_det_preprune_probe_kernel, dim=n, inputs=[score, fp, 20, probe], device=device)
 
     # Pack with same score/fp but various contact_ids
     ids_to_test = [0, 1, 100, 500000, (1 << 20) - 1]
@@ -1611,7 +1772,7 @@ def test_det_preprune_probe_is_ceiling(test, device):
         ids_arr = wp.array([cid], dtype=int, device=device)
         packed = wp.zeros(1, dtype=wp.uint64, device=device)
         unpacked = wp.zeros(1, dtype=int, device=device)
-        wp.launch(_det_pack_unpack_kernel, dim=1, inputs=[score, fp, ids_arr, packed, unpacked], device=device)
+        wp.launch(_det_pack_unpack_kernel, dim=1, inputs=[score, fp, ids_arr, 20, packed, unpacked], device=device)
 
         probe_val = int(probe.numpy()[0])
         packed_val = int(packed.numpy()[0])
@@ -1620,6 +1781,276 @@ def test_det_preprune_probe_is_ceiling(test, device):
             packed_val,
             f"Preprune probe should be >= packed value for contact_id={cid}",
         )
+
+
+def _float_flip_np(scores: np.ndarray) -> np.ndarray:
+    """NumPy reference of ``float_flip``."""
+    bits = np.asarray(scores, dtype=np.float32).view(np.uint32)
+    return np.where(bits >> 31 != 0, ~bits, bits ^ np.uint32(0x80000000)).astype(np.uint64)
+
+
+def _ifloat_flip_np(flipped: np.ndarray) -> np.ndarray:
+    """NumPy inverse of ``float_flip``."""
+    flipped = np.asarray(flipped, dtype=np.uint32)
+    bits = np.where(flipped >> 31 != 0, flipped ^ np.uint32(0x80000000), ~flipped).astype(np.uint32)
+    return bits.view(np.float32)
+
+
+def _legacy_det_values(scores: np.ndarray, fps: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """NumPy reference of the fixed 22-bit score / 22-bit fingerprint / 20-bit contact_id layout."""
+    return (
+        ((_float_flip_np(scores) >> np.uint64(10)) << np.uint64(42))
+        | ((fps.astype(np.uint64) & np.uint64(0x3FFFFF)) << np.uint64(20))
+        | (ids.astype(np.uint64) & np.uint64(0xFFFFF))
+    )
+
+
+def _det_pack(device, scores, fps, ids, contact_id_bits):
+    """Pack and unpack with the deterministic variant (test helper)."""
+    n = len(scores)
+    packed = wp.zeros(n, dtype=wp.uint64, device=device)
+    unpacked = wp.zeros(n, dtype=int, device=device)
+    wp.launch(
+        _det_pack_unpack_kernel,
+        dim=n,
+        inputs=[
+            wp.array(scores, dtype=float, device=device),
+            wp.array(fps, dtype=int, device=device),
+            wp.array(ids, dtype=int, device=device),
+            contact_id_bits,
+            packed,
+            unpacked,
+        ],
+        device=device,
+    )
+    return packed.numpy(), unpacked.numpy()
+
+
+@wp.kernel(enable_backward=False)
+def _det_spatial_kernel(
+    scores: wp.array[float],
+    fingerprints: wp.array[int],
+    contact_ids: wp.array[int],
+    contact_id_bits: int,
+    inner_out: wp.array[wp.uint64],
+    outer_out: wp.array[wp.uint64],
+    probe_out: wp.array[wp.uint64],
+):
+    tid = wp.tid()
+    inner_out[tid] = make_spatial_contact_value(scores[tid], True, fingerprints[tid], contact_ids[tid], contact_id_bits)
+    outer_out[tid] = make_spatial_contact_value(
+        scores[tid], False, fingerprints[tid], contact_ids[tid], contact_id_bits
+    )
+    probe_out[tid] = make_spatial_preprune_probe(scores[tid], False, fingerprints[tid], contact_id_bits)
+
+
+def test_det_contact_id_bits_from_capacity(test, device):
+    """Keep 20 contact_id bits up to 1,048,575 contacts, widen above, and reject more than 24 bits."""
+    test.assertEqual(deterministic_contact_id_bits(1), 20)
+    test.assertEqual(deterministic_contact_id_bits((1 << 20) - 1), 20)
+    test.assertEqual(deterministic_contact_id_bits(1 << 20), 21)
+    test.assertEqual(deterministic_contact_id_bits(2_048_000), 21)
+    test.assertEqual(deterministic_contact_id_bits(MAX_DETERMINISTIC_CONTACTS), MAX_CONTACT_ID_BITS)
+    test.assertEqual(MAX_DETERMINISTIC_CONTACTS, 16_777_215)
+
+    test.assertEqual(GlobalContactReducer(capacity=500, device=device).get_data_struct().deterministic, 0)
+    small = GlobalContactReducer(capacity=500, device=device, deterministic=True)
+    test.assertEqual(small.deterministic_packing, 20)
+    test.assertEqual(small.get_data_struct().deterministic, 20)
+
+    with test.assertRaisesRegex(
+        ValueError, r"at most 16777215 buffered contacts \(24-bit contact_id\), but capacity=16777216"
+    ):
+        GlobalContactReducer(capacity=MAX_DETERMINISTIC_CONTACTS + 1, device=device, deterministic=True)
+
+
+def test_det_packing_legacy_layout_unchanged(test, device):
+    """Verify that 20 contact_id bits reproduce the fixed 22/22/20 layout bit for bit, hence its order."""
+    rng = np.random.default_rng(7)
+    n = 4096
+    scores = (rng.standard_normal(n) * 10.0 ** rng.integers(-6, 3, n)).astype(np.float32)
+    scores[:64] = np.repeat(scores[:8], 8)  # exact score ties, ordered by fingerprint
+    scores[64:72] = [0.0, -0.0, 1.0e-30, -1.0e-30, 3.0e38, -3.0e38, 1.0, -1.0]
+    fps = rng.integers(0, 1 << 22, n).astype(np.int32)
+    ids = rng.integers(0, 1 << 20, n).astype(np.int32)
+    ids[:4] = [0, 1, (1 << 20) - 1, (1 << 20) - 2]
+
+    expected = _legacy_det_values(scores, fps, ids)
+    # A plain ``1`` (the flag value before the contact_id width was configurable) also selects 20 bits.
+    for contact_id_bits in (20, 1):
+        packed, unpacked = _det_pack(device, scores, fps, ids, contact_id_bits)
+        np.testing.assert_array_equal(packed, expected)
+        np.testing.assert_array_equal(np.argsort(packed, kind="stable"), np.argsort(expected, kind="stable"))
+        np.testing.assert_array_equal(unpacked, ids)
+
+    # Spatial values: priority in bit 63, then the score shifted one bit further.
+    inner = wp.zeros(n, dtype=wp.uint64, device=device)
+    outer = wp.zeros(n, dtype=wp.uint64, device=device)
+    probe = wp.zeros(n, dtype=wp.uint64, device=device)
+    wp.launch(
+        _det_spatial_kernel,
+        dim=n,
+        inputs=[
+            wp.array(scores, dtype=float, device=device),
+            wp.array(fps, dtype=int, device=device),
+            wp.array(ids, dtype=int, device=device),
+            20,
+            inner,
+            outer,
+            probe,
+        ],
+        device=device,
+    )
+    low = ((fps.astype(np.uint64) & np.uint64(0x3FFFFF)) << np.uint64(20)) | ids.astype(np.uint64)
+    expected_outer = ((_float_flip_np(scores) >> np.uint64(11)) << np.uint64(42)) | low
+    np.testing.assert_array_equal(outer.numpy(), expected_outer)
+    np.testing.assert_array_equal(inner.numpy(), expected_outer | np.uint64(1 << 63))
+    np.testing.assert_array_equal(probe.numpy(), expected_outer | np.uint64(0xFFFFF))
+
+
+def test_det_wide_pack_unpack_roundtrip(test, device):
+    """Verify contact IDs above 2**20 survive pack/unpack and keep the score > fingerprint > ID cascade."""
+    for contact_id_bits in range(21, MAX_CONTACT_ID_BITS + 1):
+        with test.subTest(contact_id_bits=contact_id_bits):
+            max_id = (1 << contact_id_bits) - 1
+            ids = np.array([1, (1 << 20) - 1, 1 << 20, (1 << 20) + 1, 1_500_000, max_id - 1, max_id], dtype=np.int32)
+            n = len(ids)
+            scores = np.full(n, 0.5, dtype=np.float32)
+            fps = np.full(n, (1 << 22) - 1, dtype=np.int32)
+            packed, unpacked = _det_pack(device, scores, fps, ids, contact_id_bits)
+            np.testing.assert_array_equal(unpacked, ids)
+            # Same score and fingerprint: the ID only orders the low bits.
+            test.assertTrue(np.all(np.diff(packed.astype(object)) > 0))
+
+            spatial = [wp.empty(n, dtype=wp.uint64, device=device) for _ in range(3)]
+            wp.launch(
+                _det_spatial_kernel,
+                dim=n,
+                inputs=[
+                    wp.array(scores, dtype=float, device=device),
+                    wp.array(fps, dtype=int, device=device),
+                    wp.array(ids, dtype=int, device=device),
+                    contact_id_bits,
+                    *spatial,
+                ],
+                device=device,
+            )
+            inner, outer, spatial_probe = (values.numpy() for values in spatial)
+            np.testing.assert_array_equal(outer & np.uint64(max_id), ids)
+            np.testing.assert_array_equal(inner, outer | np.uint64(1 << 63))
+            np.testing.assert_array_equal(spatial_probe, outer | np.uint64(max_id))
+
+            # Score dominates the largest fingerprint and ID; fingerprint dominates the largest ID.
+            scores = np.array([0.5, 0.5, 0.75, -0.01, -0.02], dtype=np.float32)
+            fps = np.array([10, 11, 0, (1 << 22) - 1, (1 << 22) - 1], dtype=np.int32)
+            ids = np.array([max_id, 1, 1, max_id, max_id], dtype=np.int32)
+            packed, unpacked = _det_pack(device, scores, fps, ids, contact_id_bits)
+            np.testing.assert_array_equal(unpacked, ids)
+            test.assertLess(packed[0], packed[1], "Higher fingerprint should beat a larger contact_id")
+            test.assertLess(packed[1], packed[2], "Higher score should beat a larger fingerprint")
+            test.assertLess(packed[4], packed[3], "Higher score should produce larger packed value")
+            test.assertLess(packed[3], packed[0], "Negative scores should sort below positive ones")
+
+            # The pre-prune probe is the ceiling of its (score, fingerprint) pair.
+            probe = wp.zeros(n, dtype=wp.uint64, device=device)
+            wp.launch(
+                _det_preprune_probe_kernel,
+                dim=1,
+                inputs=[
+                    wp.array([0.5], dtype=float, device=device),
+                    wp.array([10], dtype=int, device=device),
+                    contact_id_bits,
+                    probe,
+                ],
+                device=device,
+            )
+            test.assertEqual(int(probe.numpy()[0]), int(packed[0]))
+
+
+def test_det_wide_packing_keeps_fingerprint_bit_22(test, device):
+    """Verify that contact_id widths above 20 bits keep all 23 fingerprint bits and a smaller score."""
+    for contact_id_bits in range(21, MAX_CONTACT_ID_BITS + 1):
+        with test.subTest(contact_id_bits=contact_id_bits):
+            max_id = (1 << contact_id_bits) - 1
+            # Fingerprints differ only in bit 22; the lower one has the larger ID.
+            scores = np.array([0.5, 0.5], dtype=np.float32)
+            fps = np.array([8, (1 << 22) | 8], dtype=np.int32)
+            ids = np.array([max_id, 1], dtype=np.int32)
+            packed, unpacked = _det_pack(device, scores, fps, ids, contact_id_bits)
+            np.testing.assert_array_equal(unpacked, ids)
+            test.assertLess(packed[0], packed[1], "Fingerprint bit 22 should beat a larger contact_id")
+
+            score_shift = contact_id_bits + 23 - 32
+            expected = (
+                (_float_flip_np(scores) >> np.uint64(score_shift)) << np.uint64(contact_id_bits + 23)
+                | (fps.astype(np.uint64) << np.uint64(contact_id_bits))
+                | ids.astype(np.uint64)
+            )
+            np.testing.assert_array_equal(packed, expected)
+
+
+def test_det_reduction_above_20_bit_capacity(test, device):
+    """Reduce contacts whose buffer IDs exceed 2**20 in a deterministic reducer of 2,048,000 contacts."""
+    capacity = 2_048_000  # 1024 worlds at 2000 contacts each
+    first_id = 1_500_000
+    num_contacts = 100
+    contact_sets = []
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def store_contacts_det_kernel(reducer_data: GlobalContactReducerData):
+        tid = wp.tid()
+        x = float(tid % 10) - 5.0
+        z = float(tid // 10) - 5.0
+        depth = -0.001 * float((tid * 7 + 3) % 20 + 1) - 1.0e-5 * float(tid)
+
+        X_ws = wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity())
+        export_and_reduce_contact_centered(
+            shape_a=0,
+            shape_b=1,
+            position=wp.vec3(x, 0.0, z),
+            normal=wp.vec3(0.0, 1.0, 0.0),
+            depth=depth,
+            fingerprint=tid * 3 + 1,
+            centered_position=wp.vec3(x, 0.0, z),
+            X_ws_voxel_shape=X_ws,
+            aabb_lower_voxel=wp.vec3(-10.0, -5.0, -10.0),
+            aabb_upper_voxel=wp.vec3(10.0, 5.0, 10.0),
+            voxel_res=wp.vec3i(4, 4, 4),
+            reducer_data=reducer_data,
+        )
+
+    for _ in range(2):
+        reducer = GlobalContactReducer(capacity=capacity, device=device, deterministic=True)
+        test.assertEqual(reducer.deterministic_packing, 21)
+        reducer_data = reducer.get_data_struct()
+        test.assertEqual(reducer_data.deterministic, 21)
+        # Start allocating in the upper half of the buffer, as a full batch of worlds would.
+        reducer.contact_count.fill_(first_id)
+
+        wp.launch(store_contacts_det_kernel, dim=num_contacts, inputs=[reducer_data], device=device)
+
+        stored = get_contact_count(reducer) - first_id
+        test.assertGreater(stored, 0)
+        test.assertLessEqual(stored, num_contacts)
+        winners = get_winning_contacts(reducer)
+        test.assertGreater(len(winners), 0, "At least one contact should win a slot")
+        test.assertGreater(min(winners), 1 << 20, "Winning IDs should need more than 20 bits")
+        test.assertLessEqual(max(winners), first_id + stored, "Winning IDs should point at stored contacts")
+
+        pd_np = reducer.position_depth.numpy()
+        fp_np = reducer.contact_fingerprints.numpy()
+        contact_set = set()
+        for contact_id in winners:
+            tid = (int(fp_np[contact_id]) - 1) // 3
+            test.assertEqual(int(fp_np[contact_id]), tid * 3 + 1)
+            test.assertAlmostEqual(float(pd_np[contact_id][0]), float(tid % 10) - 5.0, places=5)
+            test.assertAlmostEqual(float(pd_np[contact_id][2]), float(tid // 10) - 5.0, places=5)
+            contact_set.add((tid, round(float(pd_np[contact_id][3]), 6)))
+        # tid 88 is the unique deepest contact, so it holds the max-depth slot.
+        test.assertIn(88, {tid for tid, _ in contact_set})
+        contact_sets.append(contact_set)
+
+    test.assertEqual(contact_sets[0], contact_sets[1], "Runs produced different winning contacts")
 
 
 # =============================================================================
@@ -1640,9 +2071,6 @@ def test_deterministic_identical_across_runs(test, device):
     fingerprint) rather than buffer contact IDs, since IDs are assigned by
     atomic_add and vary between runs.
     """
-    if str(device) == "cpu":
-        return  # Deterministic mode is primarily for GPU
-
     num_runs = 5
     all_contact_sets = []
 
@@ -1650,7 +2078,7 @@ def test_deterministic_identical_across_runs(test, device):
         reducer = GlobalContactReducer(capacity=500, device=device, deterministic=True)
         reducer_data = reducer.get_data_struct()
 
-        @wp.kernel(enable_backward=False)
+        @wp.kernel(enable_backward=False, module="unique")
         def store_contacts_det_kernel(reducer_data: GlobalContactReducerData):
             tid = wp.tid()
             x = float(tid % 10) - 5.0
@@ -1691,7 +2119,7 @@ def test_deterministic_identical_across_runs(test, device):
             for slot in range(reducer.values_per_key):
                 val = values[slot * capacity + entry_idx]
                 if val != 0:
-                    contact_id = int(val & ((1 << 20) - 1))
+                    contact_id = int(val & ((1 << reducer.deterministic_packing) - 1))
                     if contact_id not in seen_ids:
                         seen_ids.add(contact_id)
                         pd = pd_np[contact_id]
@@ -1777,6 +2205,12 @@ add_function_test(
 )
 add_function_test(
     TestGlobalContactReducer,
+    "test_centered_coincident_normal_coverage",
+    test_centered_coincident_normal_coverage,
+    devices=devices,
+)
+add_function_test(
+    TestGlobalContactReducer,
     "test_centered_pre_pruning_reduces_buffer_usage",
     test_centered_pre_pruning_reduces_buffer_usage,
     devices=devices,
@@ -1804,8 +2238,8 @@ add_function_test(
 # make_contact_sort_key tests
 add_function_test(
     TestMakeContactSortKey,
-    "test_sort_key_shape_index_bits",
-    test_sort_key_shape_index_bits,
+    "test_sort_key_layout",
+    test_sort_key_layout,
     devices=devices,
 )
 add_function_test(TestMakeContactSortKey, "test_sort_key_bit_layout", test_sort_key_bit_layout, devices=devices)
@@ -1838,13 +2272,43 @@ add_function_test(
     test_det_preprune_probe_is_ceiling,
     devices=devices,
 )
+add_function_test(
+    TestDeterministicPacking,
+    "test_det_contact_id_bits_from_capacity",
+    test_det_contact_id_bits_from_capacity,
+    devices=devices,
+)
+add_function_test(
+    TestDeterministicPacking,
+    "test_det_packing_legacy_layout_unchanged",
+    test_det_packing_legacy_layout_unchanged,
+    devices=devices,
+)
+add_function_test(
+    TestDeterministicPacking,
+    "test_det_wide_pack_unpack_roundtrip",
+    test_det_wide_pack_unpack_roundtrip,
+    devices=devices,
+)
+add_function_test(
+    TestDeterministicPacking,
+    "test_det_wide_packing_keeps_fingerprint_bit_22",
+    test_det_wide_packing_keeps_fingerprint_bit_22,
+    devices=devices,
+)
+add_function_test(
+    TestDeterministicPacking,
+    "test_det_reduction_above_20_bit_capacity",
+    test_det_reduction_above_20_bit_capacity,
+    devices=devices,
+)
 
 # End-to-end deterministic test
 add_function_test(
     TestDeterministicEndToEnd,
     "test_deterministic_identical_across_runs",
     test_deterministic_identical_across_runs,
-    devices=devices,
+    devices=[device for device in devices if device.is_cuda],  # deterministic mode targets CUDA
 )
 
 

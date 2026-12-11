@@ -10,10 +10,10 @@ import numpy as np
 import warp as wp
 
 from newton._src.viewer import viewer_gl
+from newton._src.viewer.gui.viewer_gui import ViewerGui
 from newton._src.viewer.plot_logger import PlotLogger
-from newton._src.viewer.viewer_gui import ViewerGui
 from newton._src.viewer.viewer_rtx import ViewerRTX
-from newton._src.viewer.viewer_usd import UsdGeom
+from newton.tests.unittest_utils import patch_sys_module, requires
 
 
 class _ViewerPlottingTests:
@@ -29,6 +29,8 @@ class _ViewerPlottingTests:
         self.addCleanup(self.viewer.close)
         self.logger = self.viewer._plot_logger
         self.imgui = mock.MagicMock()
+        self.imgui.begin.return_value = (True, None)
+        self.imgui.get_content_region_avail.return_value = SimpleNamespace(x=360.0, y=600.0)
         self.gui = ViewerGui.__new__(ViewerGui)
         self.gui._viewer = self.viewer
         self.gui.ui = SimpleNamespace(imgui=self.imgui, io=SimpleNamespace(display_size=(1280, 720)), dpi_scale=1.0)
@@ -46,7 +48,7 @@ class _ViewerPlottingTests:
     def test_array_creates_plot_window(self):
         """Make logged arrays available to the plot window."""
         self.viewer.log_array("observations", np.arange(6).reshape(2, 3))
-        self.imgui.begin.return_value = False
+        self.imgui.begin.return_value = (False, None)
         self.gui._render_scalar_plots()
         self.imgui.begin.assert_called_once_with("Plots")
         self.get_gl.assert_not_called()
@@ -103,6 +105,7 @@ class _ViewerPlottingTests:
         self.gui._render_scalar_plots()
         self.imgui.image.assert_called_once()
         self.gl.glTexSubImage2D.assert_called_once()
+        self.assertEqual(self.logger._array_textures["observations"]["size"], (3, 2))
         texture_id = self.logger._array_textures["observations"]["texture_id"]
         self.gui._render_scalar_plots()
         self.gl.glTexSubImage2D.assert_called_once()
@@ -122,6 +125,25 @@ class _ViewerPlottingTests:
         self.imgui.reset_mock()
         self.gui._render_scalar_plots()
         self.imgui.begin.assert_not_called()
+
+    def test_heatmap_regroups_cells_at_same_shape(self):
+        """Upload a downsampled heatmap again when its width groups the cells differently."""
+        values = np.zeros(14399)
+        values[-1] = 1.0
+        self.viewer.log_array("observations", values)
+        array = self.logger._array_buffers["observations"]
+        # Both widths show 119 cells, but only the narrower one includes the last value.
+        for width, shows_last in ((360.0, False), (359.0, True)):
+            self.logger._render_array_heatmap(self.imgui, "observations", array, width)
+            state = self.logger._array_textures["observations"]
+            self.assertEqual(state["size"], (119, 1))
+            self.assertEqual(state["value_max"] > 0.0, shows_last)
+        # Both widths average 256 values in threes, so the wider one needs no upload.
+        self.viewer.log_array("observations", np.zeros(256))
+        array = self.logger._array_buffers["observations"]
+        for width in (258.0, 381.0):
+            self.logger._render_array_heatmap(self.imgui, "observations", array, width)
+        self.assertEqual(self.gl.glTexSubImage2D.call_count, 3)
 
     def test_empty_heatmap(self):
         """Display empty array metadata without allocating invalid GL textures."""
@@ -175,14 +197,15 @@ class _ViewerPlottingTests:
         self.gl.glDeleteTextures.assert_called_once()
 
 
-@unittest.skipIf(UsdGeom is None, "usd-core is required")
+@requires("pxr.Usd")
 class TestViewerRTXPlotting(_ViewerPlottingTests, unittest.TestCase):
     def _make_viewer(self):
         # OVRTX is not instantiated until the first rendered frame.
-        with mock.patch.dict("sys.modules", {"ovrtx": SimpleNamespace()}):
+        with patch_sys_module("ovrtx", SimpleNamespace()), patch_sys_module("ovstage", SimpleNamespace()):
             return ViewerRTX(headless=True, plot_history_size=3)
 
 
+@requires("pyglet")
 class TestViewerGLPlotting(_ViewerPlottingTests, unittest.TestCase):
     def _make_viewer(self):
         renderer = mock.MagicMock()
@@ -222,7 +245,7 @@ class TestPlotLogger(unittest.TestCase):
         gl = mock.MagicMock(GLuint=ctypes.c_uint)
         logger = PlotLogger(3, get_window=lambda: window)
         logger._array_textures["observations"] = {"texture_id": 42}
-        with mock.patch.dict("sys.modules", {"pyglet": SimpleNamespace(gl=gl)}):
+        with patch_sys_module("pyglet", SimpleNamespace(gl=gl)):
             logger.clear()
         window.switch_to.assert_called_once()
         self.assertEqual(gl.glDeleteTextures.call_args.args[1][0], 42)
@@ -239,7 +262,7 @@ class TestPlotLogger(unittest.TestCase):
                 for index, name in enumerate(("observations", "actions"), start=42):
                     logger.log_array(name, np.ones((2, 2)))
                     logger._array_textures[name] = {"texture_id": index}
-                with mock.patch.dict("sys.modules", {"pyglet": SimpleNamespace(gl=gl)}):
+                with patch_sys_module("pyglet", SimpleNamespace(gl=gl)):
                     logger.clear()
                     logger.clear()
                 self.assertFalse(logger._scalar_buffers)

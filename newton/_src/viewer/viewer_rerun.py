@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import subprocess
 import warnings
 from typing import Any
@@ -15,9 +16,10 @@ import warp as wp
 import newton
 
 from ..core.types import override
+from ..exceptions import NewtonWarning
 from ..utils.mesh import compute_vertex_normals
 from .utils import prepare_viewer_texture, promote_to_clamped_float_array, to_numpy
-from .viewer import ViewerBase, is_jupyter_notebook
+from .viewer import _DEFAULT_LAYER_ID, ViewerBase, is_jupyter_notebook
 
 try:
     import rerun as rr
@@ -25,6 +27,8 @@ try:
 except ImportError:
     rr = None
     rrb = None
+
+logger = logging.getLogger(__name__)
 
 
 class ViewerRerun(ViewerBase):
@@ -108,6 +112,8 @@ class ViewerRerun(ViewerBase):
             return True
         return field_name in self._mesh3d_params
 
+    _supports_deformable_visual_meshes = True
+
     def __init__(
         self,
         *,
@@ -170,6 +176,12 @@ class ViewerRerun(ViewerBase):
         # Store scalar data for logging
         self._scalars = {}
 
+        # Entity paths that clear_model() clears, in addition to the caches above,
+        # mapped to the ID of the layer that logged them. They are kept after
+        # hiding, clearing, and removing the layer: when the time is set back,
+        # a later clear of that layer must reach them again.
+        self._entity_paths = {}
+
         # Initialize rerun using a blueprint that only shows the 3D view and a collapsed time panel
         blueprint = self._get_blueprint()
         rr.init(self.app_id, recording_id=self.rec_id, default_blueprint=blueprint)
@@ -193,12 +205,12 @@ class ViewerRerun(ViewerBase):
                 self._grpc_server_uri = rr.serve_grpc(grpc_port=grpc_port, default_blueprint=blueprint)
                 rr.serve_web_viewer(connect_to=self._grpc_server_uri, web_port=web_port)
                 query = urlencode({"url": self._grpc_server_uri})
-                print(f"Rerun web viewer running at: http://127.0.0.1:{web_port}/?{query}", flush=True)
+                logger.info("Rerun web viewer running at: http://127.0.0.1:%s/?%s", web_port, query)
             else:
                 rr.spawn(port=grpc_port)
 
         # Make sure the timeline is set up
-        rr.set_time("time", timestamp=0.0)
+        rr.set_time("time", duration=0.0)
         self._rerun_initialized = True
 
     def _get_blueprint(self):
@@ -214,24 +226,26 @@ class ViewerRerun(ViewerBase):
             collapse_panels=True,
         )
 
+    def _path_owner(self, name: str) -> str:
+        """Return the ID of the named layer whose namespace holds ``name``, else the active layer's ID."""
+        for layer_id, layer in self._layers.items():
+            prefix = layer.name_prefix
+            if layer_id != _DEFAULT_LAYER_ID and (name == prefix or name.startswith(prefix + "/")):
+                return layer_id
+        return self.layer.layer_id
+
     @override
     def clear_model(self):
-        """Clear the active layer's local caches and Rerun entity subtree."""
+        """Clear the active layer's local caches and Rerun entities."""
         owns = self._is_layer_owned_path
 
         if getattr(self, "_rerun_initialized", False):
-            prefix = self.layer.name_prefix
-            if prefix:
-                rr.log(prefix, rr.Clear(recursive=True))
-            else:
-                names = (
-                    set(getattr(self, "_meshes", {}))
-                    | set(getattr(self, "_instances", {}))
-                    | set(getattr(self, "_scalars", {}))
-                )
-                for name in names:
-                    if owns(name):
-                        rr.log(name, rr.Clear(recursive=True))
+            # Rerun 0.45 deprecates recursive clears, so clear each owned entity.
+            layer_id = self.layer.layer_id
+            for name in filter(owns, [*self._meshes, *self._instances, *self._scalars]):
+                self._entity_paths[name] = layer_id
+            for name in sorted(name for name, owner in self._entity_paths.items() if owner == layer_id):
+                rr.log(name, rr.Clear(recursive=False))
 
         if hasattr(self, "_meshes"):
             self._meshes = {name: value for name, value in self._meshes.items() if not owns(name)}
@@ -241,6 +255,17 @@ class ViewerRerun(ViewerBase):
             self._scalars = {name: value for name, value in self._scalars.items() if not owns(name)}
 
         super().clear_model()
+
+    @override
+    def _log_deformable_visual_mesh(self, name, points, indices, *, hidden=False, texture=None, **kwargs):
+        name = self._qualify(name)
+        if hidden:
+            mesh = self._meshes.get(name)
+            if mesh is not None and mesh.get("visible", False):
+                rr.log(name, rr.Clear(recursive=False))
+                mesh["visible"] = False
+            return
+        self.log_mesh(name, points, indices, texture=self._deformable_visual_texture(texture), **kwargs)
 
     @override
     def log_mesh(
@@ -379,6 +404,14 @@ class ViewerRerun(ViewerBase):
         rr.log(name, mesh_3d, static=static)
 
     @override
+    def notify_model_changed(self, flags: newton.ModelFlags | int) -> None:
+        if flags & newton.ModelFlags.SHAPE_TYPE_AND_SOURCE and self._shape_geometry_changed():
+            raise NotImplementedError(
+                "ViewerRerun does not support shape geometry changes such as body variant selection."
+            )
+        super().notify_model_changed(flags)
+
+    @override
     def log_instances(
         self,
         name: str,
@@ -446,6 +479,7 @@ class ViewerRerun(ViewerBase):
                 if not np.allclose(opacities_np, first_opacity):
                     warnings.warn(
                         "ViewerRerun does not support per-instance opacity; using the first opacity for the batch.",
+                        NewtonWarning,
                         stacklevel=2,
                     )
             if colors is not None and not has_texture:
@@ -499,6 +533,7 @@ class ViewerRerun(ViewerBase):
                 mesh_kwargs["albedo_texture"] = mesh_data["texture_image"]
 
             mesh_3d = self._call_rr_constructor(rr.Mesh3D, **mesh_kwargs)
+            self._entity_paths[name] = self._path_owner(name)
             rr.log(name, mesh_3d)
 
             self._instances[name] = {
@@ -551,7 +586,7 @@ class ViewerRerun(ViewerBase):
         """
         self.time = time
         # Set the timeline for this frame
-        rr.set_time("time", timestamp=time)
+        rr.set_time("time", duration=time)
 
     @override
     def end_frame(self):
@@ -585,6 +620,8 @@ class ViewerRerun(ViewerBase):
         This will terminate any spawned viewer process and disconnect from rerun.
         """
         self._running = False
+        for layer in self.layers.values():
+            layer._deformable_visual_textures.clear()
 
         # Close viewer process if we spawned one
         if self._viewer_process is not None:
@@ -672,6 +709,7 @@ class ViewerRerun(ViewerBase):
             rr_kwargs["radii"] = width
 
         # Log to rerun
+        self._entity_paths[name] = self._path_owner(name)
         rr.log(name, rr.LineStrips3D(line_strips, **rr_kwargs), static=not self.keep_historical_data)
 
     @override
@@ -688,6 +726,7 @@ class ViewerRerun(ViewerBase):
         if array is None:
             return
         array_np = to_numpy(array)
+        self._entity_paths[name] = self._path_owner(name)
         rr.log(name, rr.Scalars(array_np), static=not self.keep_historical_data)
 
     @override
@@ -821,6 +860,7 @@ class ViewerRerun(ViewerBase):
             colors_val = np.full((n_points, 3), 1.0)
 
         # Log as points to rerun
+        self._entity_paths[name] = self._path_owner(name)
         rr.log(
             name,
             rr.Points3D(

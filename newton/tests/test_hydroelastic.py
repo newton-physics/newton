@@ -1,18 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
 import time
 import unittest
 from enum import Enum
 
 import numpy as np
 import warp as wp
+from warp.geometry import IsoSurfaceMarchingCubes
 
 import newton
 from newton._src.geometry.contact_reduction_hydroelastic import (
     FIXED_EXP_NONE,
     SPECULATIVE_BIN_OFFSET,
     _fixed_mantissa_bits,
+    _fixed_shift,
     _from_fixed,
     _to_fixed,
 )
@@ -29,9 +32,12 @@ from newton._src.geometry.sdf_mc import get_triangle_fraction
 from newton._src.geometry.utils import _scan_scratch_size, scan_with_total
 from newton.geometry import HydroelasticSDF
 from newton.tests.unittest_utils import (
+    MUJOCO_MODULES,
     add_function_test,
+    capture_with_cuda_driver,
     get_selected_cuda_test_devices,
     get_test_devices,
+    requires,
 )
 
 # --- Configuration ---
@@ -62,14 +68,16 @@ cuda_devices = get_selected_cuda_test_devices()
 scan_devices = get_test_devices()
 
 solvers = {
-    "mujoco_warp": lambda model: newton.solvers.SolverMuJoCo(
-        model,
-        use_mujoco_cpu=False,
-        use_mujoco_contacts=False,
-        njmax=500,
-        nconmax=200,
-        solver="newton",
-        ls_iterations=100,
+    "mujoco_warp": requires(*MUJOCO_MODULES)(
+        lambda model: newton.solvers.SolverMuJoCo(
+            model,
+            use_mujoco_cpu=False,
+            use_mujoco_contacts=False,
+            njmax=500,
+            nconmax=200,
+            solver="newton",
+            ls_iterations=100,
+        )
     ),
     "xpbd": lambda model: newton.solvers.SolverXPBD(model, iterations=10),
 }
@@ -82,11 +90,13 @@ def _test_fixed_point_extreme_exponents(
     mantissa_bits: int,
     fixed_values: wp.array[wp.int64],
     roundtrip_values: wp.array[wp.float32],
+    shifts: wp.array[wp.float64],
 ):
     """Convert sentinel and high finite pressure contributions in fixed point."""
     tid = wp.tid()
     fixed_values[tid] = _to_fixed(values[tid], exponents[tid], mantissa_bits)
     roundtrip_values[tid] = _from_fixed(fixed_values[tid], exponents[tid], mantissa_bits)
+    shifts[tid] = _fixed_shift(exponents[tid], mantissa_bits)
 
 
 @wp.kernel
@@ -137,7 +147,7 @@ def _test_hydro_voxel_record_roundtrip(
 
 
 def test_triangle_fraction_rotations(test, device):
-    """Verify triangle coverage is invariant to the distinct vertex rotation."""
+    """Preserve triangle coverage under vertex rotation and changes of scale."""
     depths_np = np.array(
         [
             [1.0, 2.0, 3.0],
@@ -148,10 +158,16 @@ def test_triangle_fraction_rotations(test, device):
             [1.0, -2.0, -3.0],
             [-2.0, 1.0, -3.0],
             [-2.0, -3.0, 1.0],
+            [0.0, -2.0, -3.0],
+            [-2.0, 0.0, -3.0],
+            [-2.0, -3.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, -1.0],
         ],
         dtype=np.float32,
     )
-    num_inside_np = np.array([0, 3, 1, 1, 1, 2, 2, 2], dtype=np.int32)
+    num_inside_np = np.sum(depths_np < 0.0, axis=1, dtype=np.int32)
     expected = np.array(
         [
             0.0,
@@ -162,9 +178,20 @@ def test_triangle_fraction_rotations(test, device):
             11.0 / 12.0,
             11.0 / 12.0,
             11.0 / 12.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
         ]
     )
 
+    # Submillimeter contact depths must cover the same fraction as meter-scale depths.
+    scales = np.array([1.0, 1.0e-5, 1.0e-20, 1.0e20], dtype=np.float32)
+    depths_np = (scales[:, None, None] * depths_np).reshape(-1, 3)
+    num_inside_np = np.tile(num_inside_np, len(scales))
+    expected = np.tile(expected, len(scales))
     fractions = wp.empty(len(depths_np), dtype=wp.float32, device=device)
     wp.launch(
         _test_triangle_fraction_rotations,
@@ -202,7 +229,7 @@ def test_mc_corner_offsets_match_canonical(test, device):
     """Verify canonical marching-cubes corner offsets."""
     offsets = wp.empty(8, dtype=wp.vec3i, device=device)
     wp.launch(_test_mc_corner_offsets, dim=8, inputs=[offsets], device=device)
-    expected = np.asarray(wp.MarchingCubes.CUBE_CORNER_OFFSETS, dtype=np.int32)
+    expected = np.asarray(IsoSurfaceMarchingCubes.CUBE_CORNER_OFFSETS, dtype=np.int32)
     np.testing.assert_array_equal(offsets.numpy(), expected)
 
 
@@ -225,37 +252,89 @@ def test_mc_corner_pair_selection(test, device):
 
 
 def test_scan_with_total_boundaries(test, device):
-    """Match hydroelastic count scans at empty, partial, clamped, and multi-chunk sizes."""
-    capacity = 4099
-    counts_np = (np.arange(capacity, dtype=np.int32) % 7) + 1
+    """Match hydroelastic count scans at empty, partial, clamped, single-tile and multi-tile sizes."""
+    for capacity in (2048, 4099):
+        counts_np = (np.arange(capacity, dtype=np.int32) % 7) + 1
+        for case, active_count in (
+            ("empty", 0),
+            ("partial", 37),
+            ("clamped", capacity + 19),
+            ("full", capacity),
+        ):
+            with test.subTest(capacity=capacity, case=case):
+                counts = wp.array(counts_np, dtype=wp.int32, device=device)
+                num_elements = wp.array([active_count], dtype=wp.int32, device=device)
+                fallback_prefix = wp.full(capacity, -1, dtype=wp.int32, device=device)
+                scratch_prefix = wp.full(capacity, -1, dtype=wp.int32, device=device)
+                fallback_total = wp.full(1, -1, dtype=wp.int32, device=device)
+                scratch_total = wp.full(1, -1, dtype=wp.int32, device=device)
+                scratch = wp.zeros(_scan_scratch_size(capacity, device), dtype=wp.int64, device=device)
 
-    for case, active_count in (
-        ("empty", 0),
-        ("partial", 37),
-        ("clamped", capacity + 19),
-        ("multi_chunk", capacity),
-    ):
-        with test.subTest(case=case):
-            counts = wp.array(counts_np, dtype=wp.int32, device=device)
-            num_elements = wp.array([active_count], dtype=wp.int32, device=device)
-            fallback_prefix = wp.full(capacity, -1, dtype=wp.int32, device=device)
-            scratch_prefix = wp.full(capacity, -1, dtype=wp.int32, device=device)
-            fallback_total = wp.full(1, -1, dtype=wp.int32, device=device)
-            scratch_total = wp.full(1, -1, dtype=wp.int32, device=device)
-            scratch = wp.zeros(_scan_scratch_size(capacity, device), dtype=wp.int32, device=device)
+                scan_with_total(counts, fallback_prefix, num_elements, fallback_total)
+                scan_with_total(counts, scratch_prefix, num_elements, scratch_total, scratch=scratch)
 
-            scan_with_total(counts, fallback_prefix, num_elements, fallback_total)
-            scan_with_total(counts, scratch_prefix, num_elements, scratch_total, scratch=scratch)
+                count = min(max(active_count, 0), capacity)
+                expected_prefix = np.zeros(count, dtype=np.int32)
+                if count > 1:
+                    expected_prefix[1:] = np.cumsum(counts_np[: count - 1], dtype=np.int32)
+                scratch_prefix_np = scratch_prefix.numpy()
+                np.testing.assert_array_equal(scratch_prefix_np[:count], expected_prefix)
+                np.testing.assert_array_equal(scratch_prefix_np[:count], fallback_prefix.numpy()[:count])
+                np.testing.assert_array_equal(scratch_prefix_np[count:], -1)
+                test.assertEqual(int(scratch_total.numpy()[0]), int(counts_np[:count].sum()))
+                test.assertEqual(int(scratch_total.numpy()[0]), int(fallback_total.numpy()[0]))
+                # The scan leaves its scratch zeroed for the next one.
+                test.assertFalse(scratch.numpy().any())
 
-            count = min(max(active_count, 0), capacity)
-            expected_prefix = np.zeros(count, dtype=np.int32)
-            if count > 1:
-                expected_prefix[1:] = np.cumsum(counts_np[: count - 1], dtype=np.int32)
-            scratch_prefix_np = scratch_prefix.numpy()[:count]
-            np.testing.assert_array_equal(scratch_prefix_np, expected_prefix)
-            np.testing.assert_array_equal(scratch_prefix_np, fallback_prefix.numpy()[:count])
-            test.assertEqual(int(scratch_total.numpy()[0]), int(counts_np[:count].sum()))
-            test.assertEqual(int(scratch_total.numpy()[0]), int(fallback_total.numpy()[0]))
+
+def test_scan_with_total_under_captures(test, device):
+    """Replay the scratch scan bitwise like ``array_scan`` in a Warp capture, a conditional body and a driver capture."""
+    # More tiles than scan blocks, so blocks loop over tiles.
+    capacity = 2 * wp.get_device(device).sm_count * 8 * 1024 + 1
+    counts_np = np.random.default_rng(3).integers(0, 9, capacity).astype(np.int32)
+    counts = wp.array(counts_np, dtype=wp.int32, device=device)
+    expected = wp.zeros(capacity, dtype=wp.int32, device=device)
+    wp.utils.array_scan(counts, expected, inclusive=False)
+    expected_np = expected.numpy()
+    num_elements = wp.zeros(1, dtype=wp.int32, device=device)
+    prefix = wp.zeros(capacity, dtype=wp.int32, device=device)
+    total = wp.zeros(1, dtype=wp.int32, device=device)
+    scratch = wp.zeros(_scan_scratch_size(capacity, device), dtype=wp.int64, device=device)
+    condition = wp.zeros(1, dtype=wp.int32, device=device)
+
+    def scan():
+        scan_with_total(counts, prefix, num_elements, total, scratch=scratch)
+
+    def scan_once():
+        scan()
+        condition.zero_()
+
+    captures = {}
+    with wp.ScopedCapture(device=device) as capture:
+        scan()
+    captures["warp"] = lambda graph=capture.graph: wp.capture_launch(graph)
+    if wp.is_conditional_graph_supported():
+        with wp.ScopedCapture(device=device) as capture:
+            wp.capture_while(condition, scan_once)
+        captures["capture_while"] = lambda graph=capture.graph: (condition.fill_(1), wp.capture_launch(graph))
+    if sys.platform.startswith("linux"):
+        captures["driver"], release = capture_with_cuda_driver(device, scan)
+    try:
+        for name, replay in captures.items():
+            with test.subTest(capture=name):
+                # The same scratch serves every replay, whatever the active count.
+                for active in (capacity, 37, 0, capacity // 3, 1, capacity) * 3:
+                    num_elements.fill_(active)
+                    prefix.zero_()
+                    replay()
+                    prefix_np = prefix.numpy()
+                    np.testing.assert_array_equal(prefix_np[:active], expected_np[:active])
+                    np.testing.assert_array_equal(prefix_np[active:], 0)
+                    test.assertEqual(int(total.numpy()[0]), int(counts_np[:active].sum()))
+                    test.assertFalse(scratch.numpy().any())
+    finally:
+        if sys.platform.startswith("linux"):
+            release()
 
 
 # --- Helper functions ---
@@ -568,7 +647,7 @@ def build_stacked_cubes_scene(
         rigid_contact_max=rigid_contact_max,
         broad_phase="explicit",
         sdf_hydroelastic_config=sdf_hydroelastic_config,
-        deterministic=deterministic,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
     )
 
     return model, solver, state_0, state_1, control, collision_pipeline, initial_positions, cube_half
@@ -673,6 +752,79 @@ def test_stacked_primitive_cubes_hydroelastic_no_reduction(test, device, solver_
         position_threshold_factor=0.50,
         substeps=20,
     )
+
+
+def test_broad_phase_sizing_ignores_authored_pairs(test, device):
+    """Size the hydroelastic pair buffer from the pairs the active broad phase emits.
+
+    NXN and SAP do not read ``model.shape_contact_pairs``, so an array assigned after
+    finalize must not shrink their pair buffer. Explicit mode still honors the array.
+
+    Args:
+        test: Unittest-style assertion helper.
+        device: Warp device under test.
+    """
+
+    def build_row(filter_last_pair=False):
+        """Three hydroelastic boxes in a row; neighbours overlap."""
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(
+            is_hydroelastic=True,
+            kh=1e8,
+            gap=0.0,
+            margin=0.0,
+            sdf_target_voxel_size=0.002,
+            sdf_narrow_band_range=(-0.01, 0.01),
+        )
+        for i in range(3):
+            body = builder.add_body(xform=wp.transform(wp.vec3(i * 0.015, 0, 0)))
+            builder.add_shape_box(body, hx=0.01, hy=0.01, hz=0.01, cfg=cfg)
+        if filter_last_pair:
+            builder.add_shape_collision_filter_pair(1, 2)
+        return builder.finalize(device=device)
+
+    def routed_pairs(model, mode, capacity=None):
+        # rigid_contact_max is explicit: its automatic estimate still follows the assigned array.
+        pipeline = newton.CollisionPipeline(model, broad_phase=mode, rigid_contact_max=1000, max_triangle_pairs=100)
+        if capacity is not None:
+            test.assertEqual(pipeline.hydroelastic_sdf.max_num_shape_pairs, capacity)
+        contacts = pipeline.contacts()
+        pipeline.collide(model.state(), contacts)
+        narrow = pipeline.narrow_phase
+        count = int(narrow.shape_pairs_sdf_sdf_count.numpy()[0])
+        test.assertLessEqual(count, pipeline.hydroelastic_sdf.max_num_shape_pairs)
+        hydro = set(map(tuple, np.sort(narrow.shape_pairs_sdf_sdf.numpy()[:count], axis=1).tolist()))
+        n = int(contacts.rigid_contact_count.numpy()[0])
+        shapes = np.sort(
+            np.column_stack((contacts.rigid_contact_shape0.numpy()[:n], contacts.rigid_contact_shape1.numpy()[:n])),
+            axis=1,
+        )
+        test.assertEqual(set(map(tuple, shapes.tolist())), hydro)
+        return hydro
+
+    neighbours = {(0, 1), (1, 2)}
+    first_pair = wp.array([[0, 1]], dtype=wp.vec2i, device=device)
+
+    # Finalized topology, no array assigned: a slot for each of the three possible pairs.
+    model = build_row()
+    test.assertEqual(routed_pairs(model, "sap", capacity=3), neighbours)
+
+    # Assigned array: the topology is rebuilt from the model for NXN and SAP.
+    model.shape_contact_pairs = first_pair
+    test.assertEqual(routed_pairs(model, "explicit", capacity=1), {(0, 1)})
+    for mode in ("nxn", "sap"):
+        with test.subTest(mode=mode):
+            test.assertEqual(routed_pairs(model, mode, capacity=3), neighbours)
+
+    # The speculative-contact check sees the same pairs.
+    model.shape_contact_pairs = None
+    with test.assertRaises(NotImplementedError):
+        newton.CollisionPipeline(model, broad_phase="nxn", speculative_contact_gap_max=0.01)
+
+    # The rebuilt topology honors collision filter pairs.
+    filtered = build_row(filter_last_pair=True)
+    filtered.shape_contact_pairs = first_pair
+    test.assertEqual(routed_pairs(filtered, "sap", capacity=2), {(0, 1)})
 
 
 def test_buffer_fraction_no_crash(test, device):
@@ -1067,7 +1219,10 @@ def _make_pipelines(model, configs, rigid_contact_maxes=None, deterministic=Fals
     result = []
     for cfg, rcm in zip(configs, rigid_contact_maxes, strict=True):
         pipe = newton.CollisionPipeline(
-            model, rigid_contact_max=rcm, sdf_hydroelastic_config=cfg, deterministic=deterministic
+            model,
+            rigid_contact_max=rcm,
+            sdf_hydroelastic_config=cfg,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
         )
         result.append((pipe, pipe.contacts()))
     return result
@@ -1156,7 +1311,7 @@ def test_deterministic_hydroelastic_speculative_contacts(test, device):
             reduce_contacts=True,
             buffer_fraction=1.0,
         ),
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
     )
     contacts = pipeline.contacts()
     reducer = pipeline.hydroelastic_sdf.contact_reduction.reducer
@@ -1203,7 +1358,10 @@ def test_deterministic_hydroelastic_speculative_contacts(test, device):
 def test_hydroelastic_margin_gap_bands(test, device, reduce_contacts):
     """Generate penetrating, speculative, and absent hydroelastic contacts."""
     model, state, body_b = _build_margin_gap_boxes(device)
+    model.shape_material_ke.assign([1000.0, 2000.0])
+    model.shape_material_kd.assign([3.0, 14.0])
     config = HydroelasticSDF.Config(
+        generate_damping=True,
         reduce_contacts=reduce_contacts,
         pre_prune_contacts=reduce_contacts,
         output_contact_surface=True,
@@ -1255,6 +1413,10 @@ def test_hydroelastic_margin_gap_bands(test, device, reduce_contacts):
         test.assertTrue(np.all(distances <= gap_sum + tolerance))
         stiffness = contacts.rigid_contact_stiffness.numpy()[: len(distances)]
         test.assertTrue(np.all(stiffness > 0.0))
+        damping = contacts.rigid_contact_damping.numpy()[: len(distances)]
+        # Reconstructed distances can round across zero at the boundary.
+        np.testing.assert_allclose(damping[distances < -1.0e-6], 0.01 * stiffness[distances < -1.0e-6], rtol=2.0e-6)
+        np.testing.assert_array_equal(damping[distances > 1.0e-6], 0.0)
         if expected_distance >= 0.0:
             test.assertTrue(np.all(distances >= -tolerance))
             if expected_distance > tolerance:
@@ -1269,6 +1431,13 @@ def test_hydroelastic_margin_gap_bands(test, device, reduce_contacts):
                 active_keys = reducer.hashtable.keys.numpy()[active_slots[:active_count]]
                 bin_ids = (active_keys >> np.uint64(55)) & np.uint64(0xFF)
                 test.assertTrue(np.all(bin_ids >= 128), "Speculative contacts must use disjoint reduction keys.")
+
+        if expected_distance < 0.0:
+            model.shape_material_kd.zero_()
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            np.testing.assert_array_equal(contacts.rigid_contact_damping.numpy()[:count], 0.0)
+            model.shape_material_kd.assign([3.0, 14.0])
 
 
 def test_hydroelastic_zero_gap_omits_speculative_contacts(test, device, reduce_contacts):
@@ -1308,37 +1477,22 @@ def test_hydroelastic_zero_gap_omits_speculative_contacts(test, device, reduce_c
     distances = _get_contact_distances(contacts, model, state)
     test.assertGreater(len(distances), 0)
     test.assertTrue(np.all(distances < 0.0))
+    np.testing.assert_array_equal(contacts.rigid_contact_damping.numpy()[: len(distances)], 0.0)
 
 
-def test_hydroelastic_margin_contact_area_is_deprecated(test, device, reduce_contacts):
-    """Preserve and warn about a deprecated margin contact area override."""
+def test_hydroelastic_speculative_contact_stiffness(test, device, reduce_contacts):
+    """Give speculative contacts the pair's series stiffness times the fixed activation area."""
     model, state, _ = _build_margin_gap_boxes(device)
-    with test.assertWarnsRegex(DeprecationWarning, "margin_contact_area.*deprecated"):
-        newton.CollisionPipeline(
-            model,
-            broad_phase="explicit",
-            rigid_contact_max=20000,
-            sdf_hydroelastic_config=HydroelasticSDF.Config(
-                margin_contact_area=1.0e-2,
-                reduce_contacts=reduce_contacts,
-                pre_prune_contacts=reduce_contacts,
-                buffer_fraction=1.0,
-            ),
-        )
-
-    margin_contact_area = 0.02
-    with test.assertWarnsRegex(DeprecationWarning, "margin_contact_area.*deprecated"):
-        pipeline = newton.CollisionPipeline(
-            model,
-            broad_phase="explicit",
-            rigid_contact_max=20000,
-            sdf_hydroelastic_config=HydroelasticSDF.Config(
-                margin_contact_area=margin_contact_area,
-                reduce_contacts=reduce_contacts,
-                pre_prune_contacts=reduce_contacts,
-                buffer_fraction=1.0,
-            ),
-        )
+    pipeline = newton.CollisionPipeline(
+        model,
+        broad_phase="explicit",
+        rigid_contact_max=20000,
+        sdf_hydroelastic_config=HydroelasticSDF.Config(
+            reduce_contacts=reduce_contacts,
+            pre_prune_contacts=reduce_contacts,
+            buffer_fraction=1.0,
+        ),
+    )
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
     count = int(contacts.rigid_contact_count.numpy()[0])
@@ -1346,11 +1500,12 @@ def test_hydroelastic_margin_contact_area_is_deprecated(test, device, reduce_con
     k_eff = 1.0e8 * 2.0e8 / (1.0e8 + 2.0e8)
     np.testing.assert_allclose(
         contacts.rigid_contact_stiffness.numpy()[:count],
-        margin_contact_area * k_eff,
+        1.0e-2 * k_eff,
         rtol=1.0e-5,
     )
 
 
+@requires(*MUJOCO_MODULES)
 def test_mujoco_warp_hydroelastic_speculative_activation(test, device):
     """Keep speculative contacts inactive until they enter the margin band."""
     model, state_0, body_b = _build_margin_gap_boxes(device)
@@ -1397,12 +1552,14 @@ def test_mujoco_warp_hydroelastic_speculative_activation(test, device):
     tid_to_cid = solver._contact_tid_to_cid.numpy()[:contact_count]
     solref = solver.mjw_data.contact.solref.numpy().reshape(-1, 2)
     solimp = solver.mjw_data.contact.solimp.numpy().reshape(-1, 5)
+    inverse_mass = float(np.sum(model.body_inv_mass.numpy()))  # Both fixture bodies have free joints.
     for tid, cid in enumerate(tid_to_cid):
         if cid < 0:
             continue
-        contact_ke = stiffness[tid] * (1.0 - solimp[cid, 1])
+        factor = inverse_mass * (1.0 - solimp[cid, 1])
+        contact_ke = stiffness[tid] * factor
         if damping[tid] > 0.0:
-            expected_timeconst = 2.0 / damping[tid]
+            expected_timeconst = 2.0 / (damping[tid] * factor)
             expected_dampratio = np.sqrt(1.0 / (expected_timeconst**2 * contact_ke))
         else:
             expected_timeconst = np.sqrt(1.0 / contact_ke)
@@ -2138,16 +2295,13 @@ def test_translational_friction_invariance(test, device):
 
 def test_exported_margin_stiffness_matches_shape_series_combination(test, device):
     """Verify exported margin stiffness uses the pairwise series combination."""
-    margin_contact_area = 0.0125
-    with test.assertWarnsRegex(DeprecationWarning, "margin_contact_area.*deprecated"):
-        config = HydroelasticSDF.Config(
-            reduce_contacts=True,
-            pre_prune_contacts=False,
-            anchor_contact=False,
-            margin_contact_area=margin_contact_area,
-            buffer_fraction=1.0,
-            buffer_mult_contact=2,
-        )
+    config = HydroelasticSDF.Config(
+        reduce_contacts=True,
+        pre_prune_contacts=False,
+        anchor_contact=False,
+        buffer_fraction=1.0,
+        buffer_mult_contact=2,
+    )
     model, _, state_0, _, _, pipeline, _, _ = build_stacked_cubes_scene(
         device=device,
         solver_fn=solvers["xpbd"],
@@ -2188,7 +2342,7 @@ def test_exported_margin_stiffness_matches_shape_series_combination(test, device
     shape_kh = model.shape_material_kh.numpy()
     k_a = shape_kh[shape0[margin_mask]]
     k_b = shape_kh[shape1[margin_mask]]
-    expected_stiffness = margin_contact_area * (k_a * k_b) / (k_a + k_b)
+    expected_stiffness = 1.0e-2 * (k_a * k_b) / (k_a + k_b)
     np.testing.assert_allclose(
         stiffness[margin_mask],
         expected_stiffness,
@@ -2198,6 +2352,7 @@ def test_exported_margin_stiffness_matches_shape_series_combination(test, device
     )
 
 
+@requires(*MUJOCO_MODULES)
 def test_mujoco_hydroelastic_penetration_depth(test, device):
     """Test that hydroelastic penetration depth matches expectation.
 
@@ -2311,7 +2466,7 @@ def test_mujoco_hydroelastic_penetration_depth(test, device):
 
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
-    sdf_config = HydroelasticSDF.Config(output_contact_surface=True, buffer_fraction=1.0)
+    sdf_config = HydroelasticSDF.Config(output_contact_surface=True, buffer_fraction=1.0, generate_damping=True)
     collision_pipeline = newton.CollisionPipeline(
         model,
         broad_phase="explicit",
@@ -2370,7 +2525,6 @@ def test_mujoco_hydroelastic_penetration_depth(test, device):
 
     # Calculate expected and measured penetration for each case
     total_force = gravity * mass_upper + external_force
-    effective_mass = (mass_lower * mass_upper) / (mass_lower + mass_upper)
 
     for i in range(len(test_cases)):
         lower_shape = lower_shape_indices[i]
@@ -2378,10 +2532,9 @@ def test_mujoco_hydroelastic_penetration_depth(test, device):
         kh_val = kh_values[i]
         area = areas[i]
 
-        # Expected: depth = F / (k_eff * A_eff) / mujoco_scaling
+        # Force-space stiffness gives depth = F / (k_eff * A_eff), independent of body mass.
         effective_area = area
         expected = total_force / (kh_val * effective_area)
-        expected /= effective_mass
 
         # Filter depths for this shape pair
         mask = ((shape_pairs[:, 0] == lower_shape) & (shape_pairs[:, 1] == upper_shape)) | (
@@ -2549,20 +2702,22 @@ def test_scalar_sdf_texture_hydroelastic_contacts(test, device):
 
 
 def test_fixed_point_extreme_exponents(test, device):
-    """Handle sentinel and high finite pressure contributions without overflow."""
+    """Use exact binary scales across finite float32 exponents without overflow."""
     mantissa_bits = _fixed_mantissa_bits(1024)
     high_value = np.finfo(np.float32).max
-    values_np = np.array([0.0, high_value, -high_value], dtype=np.float32)
-    exponents_np = np.array([int(FIXED_EXP_NONE), 127, 127], dtype=np.int32)
+    binary_exponents = np.arange(-149, 128, dtype=np.int32)
+    values_np = np.concatenate(([0.0, high_value, -high_value], np.ldexp(1.0, binary_exponents))).astype(np.float32)
+    exponents_np = np.concatenate(([int(FIXED_EXP_NONE), 127, 127], binary_exponents)).astype(np.int32)
     values = wp.array(values_np, dtype=wp.float32, device=device)
     exponents = wp.array(exponents_np, dtype=wp.int32, device=device)
     fixed_values = wp.empty(len(values_np), dtype=wp.int64, device=device)
     roundtrip_values = wp.empty(len(values_np), dtype=wp.float32, device=device)
+    shifts = wp.empty(len(values_np), dtype=wp.float64, device=device)
 
     wp.launch(
         _test_fixed_point_extreme_exponents,
         dim=len(values_np),
-        inputs=[values, exponents, mantissa_bits, fixed_values, roundtrip_values],
+        inputs=[values, exponents, mantissa_bits, fixed_values, roundtrip_values, shifts],
         device=device,
     )
 
@@ -2572,6 +2727,9 @@ def test_fixed_point_extreme_exponents(test, device):
     test.assertEqual(roundtrip_np[0], 0.0)
     test.assertTrue(np.all(np.abs(fixed_np[1:]) < np.iinfo(np.int64).max))
     np.testing.assert_array_equal(roundtrip_np[1:], values_np[1:])
+    expected_shifts = np.zeros(len(values_np), dtype=np.float64)
+    expected_shifts[1:] = np.ldexp(1.0, mantissa_bits - exponents_np[1:])
+    np.testing.assert_array_equal(shifts.numpy(), expected_shifts)
 
 
 # --- Test class ---
@@ -2773,16 +2931,16 @@ add_function_test(
 
 add_function_test(
     TestHydroelastic,
-    "test_hydroelastic_margin_contact_area_is_deprecated_reduced",
-    test_hydroelastic_margin_contact_area_is_deprecated,
+    "test_hydroelastic_speculative_contact_stiffness_reduced",
+    test_hydroelastic_speculative_contact_stiffness,
     devices=cuda_devices,
     reduce_contacts=True,
 )
 
 add_function_test(
     TestHydroelastic,
-    "test_hydroelastic_margin_contact_area_is_deprecated_unreduced",
-    test_hydroelastic_margin_contact_area_is_deprecated,
+    "test_hydroelastic_speculative_contact_stiffness_unreduced",
+    test_hydroelastic_speculative_contact_stiffness,
     devices=cuda_devices,
     reduce_contacts=False,
 )
@@ -2800,6 +2958,14 @@ add_function_test(
     test_stacked_small_primitive_cubes_hydroelastic,
     devices=cuda_devices,
     solver_fn=solvers["mujoco_warp"],
+)
+
+add_function_test(
+    TestHydroelastic,
+    "test_stacked_mesh_cubes_hydroelastic_xpbd",
+    test_stacked_mesh_cubes_hydroelastic,
+    devices=cuda_devices,
+    solver_fn=solvers["xpbd"],
 )
 
 add_function_test(
@@ -2970,6 +3136,13 @@ add_function_test(
     "test_scan_with_total_boundaries",
     test_scan_with_total_boundaries,
     devices=scan_devices,
+)
+
+add_function_test(
+    TestHydroelastic,
+    "test_scan_with_total_under_captures",
+    test_scan_with_total_under_captures,
+    devices=cuda_devices,
 )
 
 add_function_test(
@@ -3575,6 +3748,36 @@ def test_hydroelastic_pair_buffer_grid_selection(test, device):
     test.assertEqual(int(hydro.block_broad_collide_count.numpy()[0]), blocks_b)
 
 
+def test_hydroelastic_subset_grid_order(test, device):
+    """Match runtime traversal-grid selection after narrow-phase type sorting."""
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(
+        is_hydroelastic=True, sdf_max_resolution=64, sdf_narrow_band_range=(-0.01, 0.01), sdf_padding=0.02, gap=0.01
+    )
+    builder.add_shape_box(builder.add_body(), hx=0.5, hy=0.5, hz=0.5, cfg=cfg)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.4, 0.0, 0.0)))
+    builder.add_shape_sphere(body, radius=0.5, cfg=cfg)
+    model = builder.finalize(device=device)
+    indices = model._shape_sdf_index.numpy()
+    sdf_data = model._texture_sdf_data.numpy()
+    # Exercise the tie rule independently of primitive SDF padding/resolution
+    # rounding: type sorting routes this pair as (sphere, box), retaining box B.
+    sdf_data["voxel_radius"] = sdf_data["voxel_radius"].max()
+    model._texture_sdf_data.assign(sdf_data)
+    expected_active = int(sdf_data[indices[0]]["num_subgrids"])
+    tex = model._texture_sdf_coarse_textures[indices[0]]
+    expected_tiles = (tex.width - 1) * (tex.height - 1) * (tex.depth - 1)
+    for broad_phase in ("sap", "explicit"):
+        with test.subTest(broad_phase=broad_phase):
+            pairs = wp.array([[0, 1]], dtype=wp.vec2i, device=device) if broad_phase == "explicit" else None
+            pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase, shape_pairs_filtered=pairs)
+            hydro = pipeline.hydroelastic_sdf
+            test.assertEqual(hydro.total_num_tiles, expected_tiles)
+            test.assertEqual(hydro.total_num_active_tiles, expected_active)
+            pipeline.collide(model.state(), pipeline.contacts())
+            test.assertEqual(int(hydro.normalized_shape_pairs.numpy()[0, 1]), 0)
+
+
 add_function_test(
     TestHydroelastic,
     "test_hydroelastic_replica_buffers_scale_with_traversed_grids",
@@ -3587,6 +3790,14 @@ add_function_test(
     TestHydroelastic,
     "test_hydroelastic_pair_buffer_grid_selection",
     test_hydroelastic_pair_buffer_grid_selection,
+    devices=cuda_devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestHydroelastic,
+    "test_hydroelastic_subset_grid_order",
+    test_hydroelastic_subset_grid_order,
     devices=cuda_devices,
     check_output=False,
 )
@@ -3648,6 +3859,13 @@ def test_hydroelastic_traversal_buffers_have_headroom(test, device):
     test.assertEqual(reducer.contact_nbin_entry.shape[0], 0)
 
 
+add_function_test(
+    TestHydroelastic,
+    "test_broad_phase_sizing_ignores_authored_pairs",
+    test_broad_phase_sizing_ignores_authored_pairs,
+    devices=cuda_devices,
+    check_output=False,
+)
 add_function_test(
     TestHydroelastic,
     "test_hydroelastic_traversal_buffers_have_headroom",

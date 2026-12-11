@@ -3,8 +3,6 @@
 
 """Tests for SolverKamino runtime model-property propagation."""
 
-from __future__ import annotations
-
 import math
 import unittest
 from unittest import mock
@@ -13,9 +11,9 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.kamino._src.core.materials import DEFAULT_FRICTION, DEFAULT_RESTITUTION
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
+from newton.tests.unittest_utils import NewtonTestCase
 
 
 def _build_revolute(
@@ -165,8 +163,33 @@ def _assert_model_arrays_unchanged(
         np.testing.assert_array_equal(after, before, err_msg=f"notify_model_changed mutated model.{name}")
 
 
-class TestKaminoNotifyModelChanged(unittest.TestCase):
+class TestKaminoNotifyModelChanged(NewtonTestCase):
+    def test_joint_transforms_remain_capture_safe_without_host_validation(self):
+        """Publish joint transforms eagerly and during capture without host structural checks."""
+        if not wp.get_cuda_device_count():
+            self.skipTest("CUDA capture requires a CUDA device")
+        with wp.ScopedDevice("cuda:0"):
+            model = _build_revolute()
+            solver = SolverKamino(model)
+            body_com = model.body_com.numpy()[0]
+            model.joint_X_c.assign([wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity())])
+            with mock.patch.object(
+                solver._kamino, "validate_model_structural_updates", side_effect=AssertionError("host validation")
+            ):
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                np.testing.assert_allclose(
+                    solver._model_kamino.joints.F_r_Fj.numpy()[0], [0.2, 0.0, 0.0] - body_com, atol=1e-6
+                )
+                with wp.ScopedCapture() as capture:
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                model.joint_X_c.assign([wp.transform(wp.vec3(0.4, 0.0, 0.0), wp.quat_identity())])
+                wp.capture_launch(capture.graph)
+                np.testing.assert_allclose(
+                    solver._model_kamino.joints.F_r_Fj.numpy()[0], [0.4, 0.0, 0.0] - body_com, atol=1e-6
+                )
+
     def setUp(self):
+        setup_test_output(self)
         if not test_context.setup_done:
             setup_tests(clear_cache=False)
         self.device = wp.get_device(test_context.device)
@@ -182,39 +205,47 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
             newton.ModelFlags.BODY_INERTIAL_PROPERTIES,
             newton.ModelFlags.SHAPE_PROPERTIES,
             newton.ModelFlags.JOINT_DOF_PROPERTIES,
+            newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+            newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES,
             newton.ModelFlags.ACTUATOR_PROPERTIES,
             newton.ModelFlags.CONSTRAINT_PROPERTIES,
             newton.ModelFlags.TENDON_PROPERTIES,
+            newton.ModelFlags.PARTICLE_PROPERTIES,
         )
 
-        with mock.patch.object(solver._kamino.msg, "warning") as warning:
-            for flag in noop_flags:
-                with self.subTest(flag=flag.name):
-                    warning.reset_mock()
+        for flag in noop_flags:
+            with self.subTest(flag=flag.name):
+                with self.assertNoLogs("newton", level="WARNING"):
                     solver.notify_model_changed(flag)
-                    warning.assert_not_called()
-                    _assert_model_arrays_unchanged(model, snapshot)
+                _assert_model_arrays_unchanged(model, snapshot)
 
     def test_unknown_flags_warn_without_raising(self):
         """Unknown flags warn while leaving Newton arrays untouched."""
         model = _build_revolute(limited=True)
         solver = SolverKamino(model)
         snapshot = _snapshot_model_arrays(model)
-        warning_message = "SolverKamino.notify_model_changed: flags 0x%x not yet supported"
         custom_flag = 1 << 20
+        warning_message = f"SolverKamino.notify_model_changed: flags 0x{custom_flag:x} not yet supported"
 
-        with mock.patch.object(solver._kamino.msg, "warning") as warning:
+        with self.assertLogs("newton", level="WARNING") as logs:
             solver.notify_model_changed(custom_flag)
             solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES | custom_flag)
 
-        warning.assert_has_calls(
-            [
-                mock.call(warning_message, custom_flag),
-                mock.call(warning_message, custom_flag),
-            ]
-        )
-        self.assertEqual(warning.call_count, 2)
+        self.assertEqual([record.getMessage() for record in logs.records], [warning_message, warning_message])
         _assert_model_arrays_unchanged(model, snapshot)
+
+    def test_lox_negative_joint_effort_limit_raises(self):
+        """Reject negative effort limits when LOX validates model updates."""
+        model = _build_revolute(
+            dynamic=True,
+            effort_limit=5.0,
+            actuator_mode=newton.JointTargetMode.POSITION,
+        )
+        solver = SolverKamino(model, config=SolverKamino.Config(dynamics_solver="lox"))
+
+        model.joint_effort_limit.fill_(-1.0)
+        with self.assertRaisesRegex(ValueError, "Joint effort limits"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
 
     def test_aliased_properties_reference_newton(self):
         """Every aliased Newton array shares storage with Kamino, so in-place edits need no notify."""
@@ -223,14 +254,13 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         bodies = solver._model_kamino.bodies
         joints = solver._model_kamino.joints
         geoms = solver._model_kamino.geoms
-        gravity = solver._model_kamino.gravity
 
         # (Newton model attribute, Kamino container, Kamino attribute) for each direct alias.
         # ``body_inv_mass`` and ``body_inv_inertia`` are intentionally excluded:
-        # Kamino owns masked copies so it can zero KINEMATIC/PROXY rows without
+        # Kamino owns masked copies so it can zero KINEMATIC rows without
         # mutating the underlying Newton model.
         aliased_properties = [
-            ("gravity", gravity, "vector"),
+            ("gravity", solver._model_kamino, "gravity"),
             ("body_mass", bodies, "m_i"),
             ("body_com", bodies, "i_r_com_i"),
             ("body_inertia", bodies, "i_I_i"),
@@ -246,9 +276,6 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
             ("joint_target_ke", joints, "k_p_j"),
             ("joint_target_kd", joints, "k_d_j"),
             ("shape_scale", geoms, "params"),
-            ("shape_collision_radius", geoms, "collision_radius"),
-            ("shape_gap", geoms, "gap"),
-            ("shape_margin", geoms, "margin"),
         ]
 
         for newton_name, container, kamino_name in aliased_properties:
@@ -301,6 +328,52 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
             atol=1e-6,
             err_msg="X_Fj first column must equal R(q_cj) * joint axis",
         )
+
+    def test_joint_transform_update_redetects_redundant_kinematics(self):
+        """Joint-property notifications detect again the redundant kinematic joint rows detected once."""
+        builder = newton.ModelBuilder()
+        builder.begin_world()
+        bid = builder.add_link(label="link", mass=1.0, inertia=[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        builder.add_joint_ball(parent=-1, child=bid, label="ball_0")
+        anchor = wp.transformf(wp.vec3f(0.5, 0.0, 0.0), wp.quat_identity(dtype=wp.float32))
+        with self.assertWarnsRegex(newton.NewtonWarning, "another joint already connects these bodies"):
+            builder.add_joint_ball(parent=-1, child=bid, parent_xform=anchor, child_xform=anchor, label="ball_1")
+        builder.end_world()
+
+        for dynamics_solver, sparse in (("padmm", False), ("scc", False), ("scc", True)):
+            with self.subTest(dynamics_solver=dynamics_solver, sparse=sparse):
+                model = builder.finalize(device=self.device, skip_validation_joints=True)
+                config = SolverKamino.Config(
+                    dynamics_solver=dynamics_solver, sparse_dynamics=sparse, sparse_jacobian=sparse
+                )
+                config.scc.detect_redundant_kinematics = True
+                config.padmm.redundant_kinematics_update = "once"
+                solver = SolverKamino(model, config=config)
+                solver_fd = solver._solver_kamino.solver_fd
+
+                def shifted_rows(solver_fd=solver_fd, padmm=dynamics_solver == "padmm"):
+                    if padmm:
+                        return np.flatnonzero(solver_fd._redundant_joints.shifted.numpy()[0])
+                    return np.flatnonzero(solver_fd.data.state.redundant_shifts.numpy()[0])
+
+                # Anchors along X duplicate the X rows of the two ball joints
+                np.testing.assert_array_equal(shifted_rows() % 3, [0])
+
+                # Check that the detection again makes joint-property notifications not graphable
+                self.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_PROPERTIES))
+
+                # Step with joint efforts, which the solver aliases and the detection must keep
+                state_in, state_out, control = model.state(), model.state(), model.control()
+                control.joint_f.fill_(1.0)
+                solver.step(state_in, state_out, control, contacts=None, dt=1e-3)
+
+                # Anchors along Y duplicate their Y rows instead, while both X rows prevent rotations about Z
+                anchor = wp.transformf(wp.vec3f(0.0, 0.5, 0.0), wp.quat_identity(dtype=wp.float32))
+                model.joint_X_p.assign([model.joint_X_p.numpy()[0], anchor])
+                model.joint_X_c.assign([model.joint_X_c.numpy()[0], anchor])
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                np.testing.assert_array_equal(shifted_rows() % 3, [1])
+                np.testing.assert_array_equal(control.joint_f.numpy(), 1.0)
 
     def test_shape_transform_propagates(self):
         """Shape-property notifications refresh CoM-relative geometry offsets."""
@@ -411,7 +484,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         builder.add_articulation([jid])
         builder.end_world()
         model = builder.finalize()
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, SolverKamino.Config())
 
         inv_mass = model.body_inv_mass.numpy().copy()
         inv_inertia = model.body_inv_inertia.numpy().copy()
@@ -426,7 +499,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
     def test_setting_kinematic_flag_raises(self):
         """Reject toggling KINEMATIC on a body that was dynamic at build."""
         model = _build_revolute()
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, SolverKamino.Config())
         flags = model.body_flags.numpy().copy()
         flags[0] = int(newton.BodyFlags.KINEMATIC)
         model.body_flags.assign(flags)
@@ -454,7 +527,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         builder.add_articulation([jid])
         builder.end_world()
         model = builder.finalize()
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, SolverKamino.Config())
 
         flags = model.body_flags.numpy().copy()
         flags[bid] &= ~int(newton.BodyFlags.KINEMATIC)
@@ -466,7 +539,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
     def test_massless_body_inertial_edit_allowed_below_threshold(self):
         """Non-topology-changing inertial edits are allowed and refresh Kamino's masked copies."""
         model = _build_revolute()
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=False))
+        solver = SolverKamino(model, SolverKamino.Config())
         new_inv_mass = np.array([0.5], dtype=np.float32)
         new_inv_inertia = np.array([np.diag([2.0, 3.0, 4.0])], dtype=np.float32)
         model.body_inv_mass.assign(new_inv_mass)
@@ -476,142 +549,6 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
 
         np.testing.assert_allclose(solver._model_kamino.bodies.inv_m_i.numpy(), new_inv_mass)
         np.testing.assert_allclose(solver._model_kamino.bodies.inv_i_I_i.numpy(), new_inv_inertia)
-
-    def test_material_value_update_propagates(self):
-        """Two shapes sharing one material can update it together and keep sharing it."""
-        model = _build_revolute(shape_materials=((0.2, 0.1), (0.2, 0.1)))
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=True))
-        materials = solver._model_kamino.materials
-        material_pairs = solver._model_kamino.material_pairs
-        arrays = (
-            materials.restitution,
-            materials.static_friction,
-            materials.dynamic_friction,
-            material_pairs.restitution,
-            material_pairs.static_friction,
-            material_pairs.dynamic_friction,
-        )
-        pointers = tuple(array.ptr for array in arrays)
-        pair_values = tuple(array.numpy().copy() for array in arrays[3:])
-
-        model.shape_material_mu.assign(np.array([0.4, 0.4], dtype=np.float32))
-        model.shape_material_restitution.assign(np.array([0.3, 0.3], dtype=np.float32))
-        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-
-        self.assertEqual(tuple(array.ptr for array in arrays), pointers)
-        np.testing.assert_allclose(materials.static_friction.numpy(), [DEFAULT_FRICTION, 0.4])
-        np.testing.assert_allclose(materials.dynamic_friction.numpy(), [DEFAULT_FRICTION, 0.4])
-        np.testing.assert_allclose(materials.restitution.numpy(), [DEFAULT_RESTITUTION, 0.3])
-        for actual, expected in zip(arrays[3:], pair_values, strict=True):
-            np.testing.assert_array_equal(actual.numpy(), expected)
-
-    def test_default_material_update_propagates_to_default_pair(self):
-        """Updating material zero keeps its explicit self-pair synchronized."""
-        model = _build_revolute(shape_materials=((DEFAULT_FRICTION, DEFAULT_RESTITUTION),))
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=True))
-        materials = solver._model_kamino.materials
-        material_pairs = solver._model_kamino.material_pairs
-        np.testing.assert_array_equal(solver._model_kamino.geoms.material.numpy(), [0])
-
-        model.shape_material_mu.assign([0.4])
-        model.shape_material_restitution.assign([0.3])
-        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-
-        np.testing.assert_allclose(materials.static_friction.numpy(), [0.4])
-        np.testing.assert_allclose(materials.dynamic_friction.numpy(), [0.4])
-        np.testing.assert_allclose(materials.restitution.numpy(), [0.3])
-        np.testing.assert_allclose(material_pairs.static_friction.numpy(), [0.4])
-        np.testing.assert_allclose(material_pairs.dynamic_friction.numpy(), [0.4])
-        np.testing.assert_allclose(material_pairs.restitution.numpy(), [0.3])
-
-    def test_material_ids_can_converge_to_same_values(self):
-        """Distinct material IDs remain valid when their coefficients become equal."""
-        model = _build_revolute(shape_materials=((0.2, 0.1), (0.6, 0.5)))
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=True))
-        materials = solver._model_kamino.materials
-        geoms = solver._model_kamino.geoms
-        material_mapping = geoms.material.numpy().copy()
-
-        model.shape_material_mu.assign(np.array([0.4, 0.4], dtype=np.float32))
-        model.shape_material_restitution.assign(np.array([0.3, 0.3], dtype=np.float32))
-        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-
-        np.testing.assert_array_equal(geoms.material.numpy(), material_mapping)
-        np.testing.assert_allclose(materials.static_friction.numpy(), [DEFAULT_FRICTION, 0.4, 0.4])
-        np.testing.assert_allclose(materials.dynamic_friction.numpy(), [DEFAULT_FRICTION, 0.4, 0.4])
-        np.testing.assert_allclose(materials.restitution.numpy(), [DEFAULT_RESTITUTION, 0.3, 0.3])
-
-    def test_shape_without_material_is_ignored(self):
-        """Shapes without a Kamino material mapping do not modify material tables."""
-        model = _build_revolute(shape_materials=((0.2, 0.1),), has_shape_collision=False)
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=True))
-        materials = solver._model_kamino.materials
-        before = (
-            materials.restitution.numpy().copy(),
-            materials.static_friction.numpy().copy(),
-            materials.dynamic_friction.numpy().copy(),
-        )
-        # Non-collidable shapes use -1 to indicate that they need no contact material.
-        np.testing.assert_array_equal(solver._model_kamino.geoms.material.numpy(), [-1])
-        model.shape_material_mu.assign([0.7])
-        model.shape_material_restitution.assign([0.8])
-
-        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-
-        for actual, expected in zip(
-            (materials.restitution, materials.static_friction, materials.dynamic_friction),
-            before,
-            strict=True,
-        ):
-            np.testing.assert_array_equal(actual.numpy(), expected)
-
-    def test_material_structural_change_raises(self):
-        """Two shapes sharing one material cannot update it to different values."""
-        model = _build_revolute(shape_materials=((0.2, 0.1), (0.2, 0.1)))
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=True))
-        materials = solver._model_kamino.materials
-        before = (
-            materials.restitution.numpy().copy(),
-            materials.static_friction.numpy().copy(),
-            materials.dynamic_friction.numpy().copy(),
-        )
-        model.shape_material_mu.assign(np.array([0.2, 0.4], dtype=np.float32))
-
-        with self.assertRaisesRegex(RuntimeError, "recreate"):
-            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-
-        for actual, expected in zip(
-            (materials.restitution, materials.static_friction, materials.dynamic_friction),
-            before,
-            strict=True,
-        ):
-            np.testing.assert_array_equal(actual.numpy(), expected)
-
-    def test_external_collisions_allow_material_structural_change(self):
-        """Allow per-shape material changes when using external Newton collisions."""
-        model = _build_revolute(shape_materials=((0.2, 0.1), (0.2, 0.1)))
-        solver = SolverKamino(model, SolverKamino.Config(use_collision_detector=False))
-        materials = solver._model_kamino.materials
-        before = (
-            materials.restitution.numpy().copy(),
-            materials.static_friction.numpy().copy(),
-            materials.dynamic_friction.numpy().copy(),
-        )
-        updated_friction = np.array([0.2, 0.4], dtype=np.float32)
-        updated_restitution = np.array([0.1, 0.3], dtype=np.float32)
-        model.shape_material_mu.assign(updated_friction)
-        model.shape_material_restitution.assign(updated_restitution)
-
-        solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
-
-        np.testing.assert_array_equal(model.shape_material_mu.numpy(), updated_friction)
-        np.testing.assert_array_equal(model.shape_material_restitution.numpy(), updated_restitution)
-        for actual, expected in zip(
-            (materials.restitution, materials.static_friction, materials.dynamic_friction),
-            before,
-            strict=True,
-        ):
-            np.testing.assert_array_equal(actual.numpy(), expected)
 
     def test_dynamic_constraint_toggle_raises(self):
         """Adding or removing a joint's dynamic constraints requires solver recreation."""
@@ -628,8 +565,9 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
                 model.joint_target_ke.assign([value])
                 model.joint_target_kd.assign([value])
 
-                with self.assertRaisesRegex(RuntimeError, "recreate"):
-                    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+                for flag in (newton.ModelFlags.JOINT_DOF_PROPERTIES, newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES):
+                    with self.subTest(flag=flag), self.assertRaisesRegex(RuntimeError, "recreate"):
+                        solver.notify_model_changed(flag)
 
     def test_dynamic_coefficient_edit_is_allowed(self):
         """Dynamic coefficient edits are allowed while the dynamic predicate stays true."""
@@ -759,8 +697,20 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         solver = SolverKamino(model, SolverKamino.Config(dynamics_solver="padmm"))
         model.joint_friction.assign([1.0])
 
-        with self.assertRaisesRegex(RuntimeError, "joint friction allocation"):
-            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+        for flag in (
+            newton.ModelFlags.JOINT_DOF_PROPERTIES,
+            newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+        ):
+            with self.subTest(flag=flag), self.assertRaisesRegex(RuntimeError, "joint friction allocation"):
+                solver.notify_model_changed(flag)
+
+    def test_force_flag_checks_damping_allocation(self):
+        """Reject damping edits that require new dynamic constraint rows with the narrow flag."""
+        model = _build_revolute()
+        solver = SolverKamino(model)
+        model.joint_damping.fill_(1.0)
+        with self.assertRaisesRegex(RuntimeError, "joint dynamics allocation"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
     def test_enabling_friction_on_unallocated_axis_raises(self):
         """Reject friction enabled on an axis without a preallocated row."""
@@ -912,7 +862,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         model = _build_revolute(actuator_mode=newton.JointTargetMode.POSITION)
         solver = SolverKamino(
             model,
-            SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+            SolverKamino.Config(use_fk_solver=True),
         )
         fk = solver._solver_kamino.solver_fk
 
@@ -942,7 +892,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         model = _build_free_body()
         solver = SolverKamino(
             model,
-            SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+            SolverKamino.Config(use_fk_solver=True),
         )
         fk = solver._solver_kamino.solver_fk
         new_pose = wp.transformf(
@@ -964,7 +914,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         model = _build_free_root()
         solver = SolverKamino(
             model,
-            SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+            SolverKamino.Config(use_fk_solver=True),
         )
         fk = solver._solver_kamino.solver_fk
         new_pose = wp.transformf(
@@ -991,7 +941,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
                 )
                 solver = SolverKamino(
                     model,
-                    SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+                    SolverKamino.Config(use_fk_solver=True),
                 )
                 model.fk_actuation_flag.assign([0])
 
@@ -1005,7 +955,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
                 model = _build_free_root(fk_actuation_flag=0)
                 solver = SolverKamino(
                     model,
-                    SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+                    SolverKamino.Config(use_fk_solver=True),
                 )
                 fk = solver._solver_kamino.solver_fk
                 model.fk_actuation_flag.assign([1])
@@ -1022,7 +972,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
         )
         solver = SolverKamino(
             model,
-            SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+            SolverKamino.Config(use_fk_solver=True),
         )
         fk = solver._solver_kamino.solver_fk
         model.fk_actuation_flag.assign([-1])
@@ -1048,7 +998,7 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
             with self.subTest(joint_type=newton.JointType(model.joint_type.numpy()[0]).name):
                 solver = SolverKamino(
                     model,
-                    SolverKamino.Config(use_fk_solver=True, use_collision_detector=False),
+                    SolverKamino.Config(use_fk_solver=True),
                 )
                 model.fk_actuation_flag.assign([2])
 
@@ -1058,13 +1008,13 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
     def test_fk_reset_matches_fresh_solver_after_joint_update(self):
         """An FK reset after notify matches a solver built from the updated model."""
         model = _build_revolute(actuator_mode=newton.JointTargetMode.POSITION)
-        config = SolverKamino.Config(use_fk_solver=True, use_collision_detector=False)
+        config = SolverKamino.Config(use_fk_solver=True)
         solver = SolverKamino(model, config)
         model.joint_X_c.assign(
             [wp.transformf(wp.vec3f(0.2, 0.1, -0.15), wp.quat_from_axis_angle(wp.vec3f(1.0, 0.0, 0.0), 0.2))]
         )
         solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
-        reference = SolverKamino(model, SolverKamino.Config(use_fk_solver=True, use_collision_detector=False))
+        reference = SolverKamino(model, SolverKamino.Config(use_fk_solver=True))
         actuator_q = wp.array([0.35], dtype=wp.float32, device=model.device)
         reset_config = SolverKamino.ResetConfig(
             body_poses=SolverKamino.ResetConfig.FromActuatorQ(actuator_q),
@@ -1089,6 +1039,20 @@ class TestKaminoNotifyModelChanged(unittest.TestCase):
 
         np.testing.assert_array_equal(solver._model_kamino.joints.act_type.numpy(), before)
 
+    def test_missing_implicit_pd_gain_raises(self):
+        """Reject implicit-PD target modes without an effective gain at construction."""
+        cases = (
+            (newton.JointTargetMode.POSITION, 0.0, 0.0),
+            (newton.JointTargetMode.VELOCITY, 1.0, 0.0),
+        )
+        for mode, ke, kd in cases:
+            with self.subTest(mode=mode.name):
+                model = _build_revolute(actuator_mode=mode, target_ke=ke, target_kd=kd)
+                with self.assertRaisesRegex(ValueError, rf"{mode.name} requires a non-zero gain \(DoF=0\)"):
+                    SolverKamino(model)
+
 
 if __name__ == "__main__":
+    newton.utils.setup_console_logging()
+    setup_tests()
     unittest.main()

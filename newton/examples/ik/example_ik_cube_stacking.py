@@ -1,18 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Cube Stacking
-#
-# Shows how to set up a simulation of a cube stacking task for multiple
-# worlds using inverse kinematics to set joint target position references
-# for the Franka Emika Franka Panda robot arm.
-#
-# Command: python -m newton.examples ik_cube_stacking --world-count 16
-#
-###########################################################################
+"""Example Cube Stacking
+
+Shows how to set up a simulation of a cube stacking task for multiple
+worlds using inverse kinematics to set joint target position references
+for the Franka Emika Franka Panda robot arm.
+
+Success criteria:
+- Replicated setups appear, each consisting of a Franka robotic arm in front of a table with three
+  cubes on it.
+- The Franka arm moves and stacks the three cubes together.
+
+Runs:
+- `python -m newton.examples ik_cube_stacking --world-count 4`
+  - Four replicated setups appear.
+- `python -m newton.examples ik_cube_stacking --world-count 16`
+  - Sixteen replicated setups appear.
+"""
 
 import enum
+import logging
 import time
 
 import numpy as np
@@ -21,6 +29,8 @@ import warp as wp
 import newton
 import newton.examples
 import newton.ik as ik
+
+logger = logging.getLogger(__name__)
 
 
 class TaskType(enum.IntEnum):
@@ -196,6 +206,7 @@ class Example:
         self.verbose = args.verbose
 
         self.viewer = viewer
+        self.viewer.picking_enabled = False
 
         self.cube_count = 3
         self.cube_size = 0.05
@@ -246,6 +257,9 @@ class Example:
 
         self.collision_pipeline = newton.CollisionPipeline(self.model)
         self.contacts = self.collision_pipeline.contacts()
+        self.solver_observables = self.solver.observables(
+            kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=self.contacts
+        )
 
         # Setup ik and tasks
         self.state = self.model.state()
@@ -257,7 +271,6 @@ class Example:
             self.viewer = newton.viewer.ViewerNull()
 
         self.viewer.set_model(self.model)
-        self.viewer.picking_enabled = False  # Disable interactive GUI picking for this example
 
         if hasattr(self.viewer, "renderer"):
             self.viewer.set_world_offsets(wp.vec3(1.5, 1.5, 0.0))
@@ -293,7 +306,14 @@ class Example:
 
             self.state_0.clear_forces()
 
-            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
+            self.solver.step(
+                self.state_0,
+                self.state_1,
+                self.control,
+                self.contacts,
+                self.sim_dt,
+                observables=self.solver_observables,
+            )
 
             # swap states
             self.state_0, self.state_1 = self.state_1, self.state_0
@@ -313,16 +333,20 @@ class Example:
 
         tock = time.perf_counter()
         if self.verbose and self.episode_steps > 0:
-            print(f"Step {self.episode_steps} time: {tock - self.start_time:.2f}, sim time: {self.sim_time:.2f}")
-            print(f"RT factor: {self.world_count * self.sim_time / (tock - self.start_time):.2f}")
-            print("_" * 100)
+            logger.info(
+                "Step %s time: %.2f, sim time: %.2f\nRT factor: %.2f",
+                self.episode_steps,
+                tock - self.start_time,
+                self.sim_time,
+                self.world_count * self.sim_time / (tock - self.start_time),
+            )
 
         self.episode_steps += 1
 
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        self.viewer.log_contacts(self.contacts, self.state_0)
+        self.viewer.log_contacts(self.contacts, self.state_0, observables=self.solver_observables)
         self.viewer.end_frame()
 
     def build_franka_with_table(self):
@@ -338,6 +362,7 @@ class Example:
             floating=False,
             enable_self_collisions=False,
             parse_visuals_as_colliders=False,
+            joint_damping_mode="passive",
         )
 
         builder.joint_q[:9] = [
@@ -405,13 +430,10 @@ class Example:
         )
 
         if self.use_mujoco_contacts:
-            # Set condim=4 (torsional friction) on finger shapes
-            condim_attr = builder.custom_attributes["mujoco:condim"]
-            if condim_attr.values is None:
-                condim_attr.values = {}
+            # Enable torsional friction on the finger shapes
             for shape_idx in range(builder.shape_count):
                 if builder.shape_body[shape_idx] in (12, 13):  # left/right finger bodies
-                    condim_attr.values[shape_idx] = 4
+                    builder.shape_material_friction_mode[shape_idx] = newton.ShapeFrictionMode.SLIDING_TORSIONAL
 
         return builder
 
@@ -457,6 +479,9 @@ class Example:
     ):
         density = rng.uniform(density_range[0], density_range[1])
         shape_cfg = newton.ModelBuilder.ShapeConfig(density=density, margin=0.0)
+        if self.use_mujoco_contacts:
+            # Enable torsional friction on the cube shapes
+            shape_cfg.friction_mode = newton.ShapeFrictionMode.SLIDING_TORSIONAL
 
         def get_random_pos():
             random_x = rng.uniform(x_range[0], x_range[1])
@@ -490,7 +515,6 @@ class Example:
             mesh_body = scene.add_body(xform=body_xform)
 
             half_size = 0.5 * self.cube_size
-            cube_shape_idx = scene.shape_count
             if i == 0:
                 cube_color = [0.8, 0.2, 0.2]
             elif i == 1:
@@ -509,13 +533,6 @@ class Example:
                 label=key,
                 color=cube_color,
             )
-
-            if self.use_mujoco_contacts:
-                # Set condim=4 (torsional friction) on cube shapes
-                condim_attr = scene.custom_attributes["mujoco:condim"]
-                if condim_attr.values is None:
-                    condim_attr.values = {}
-                condim_attr.values[cube_shape_idx] = 4
 
     def setup_ik(self):
         self.ee_index = 11
@@ -701,7 +718,7 @@ class Example:
         if success_rate < 0.7:
             raise ValueError(f"World success rate is {success_rate}, expected 0.7 or higher")
         else:
-            print(f"World success rate: {success_rate}")
+            logger.info("World success rate: %s", success_rate)
 
     @staticmethod
     def create_parser():

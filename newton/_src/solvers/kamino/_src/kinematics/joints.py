@@ -5,19 +5,27 @@
 KAMINO: Kinematics: Joints
 """
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp
 
 from .....sim.articulation import transform_3d_rotational_axes
+from ....rod_kernels import compute_geometric_rod_kappa_cached_z, measure_rod_bend_twist_z
 from ..core.data import DataKamino
-from ..core.joints import DofActuationPath, JointActuationType, JointCorrectionMode, JointDoFType
-from ..core.math import FLOAT32_MAX, quat_log, quat_twist_angle
+from ..core.joints import (
+    JOINT_MIN_INERTIA,
+    D6JointAxes,
+    DofActuationPath,
+    JointActuationType,
+    JointCorrectionMode,
+    JointDoFType,
+    clamp_joint_effort_wp,
+)
+from ..core.math import FLOAT32_MAX, quat_left_jacobian_inverse, quat_log, quat_positive, quat_twist_angle
 from ..core.model import ModelKamino
 from ..core.types import (
     vec1f,
+    vec6f,
     vec7f,
 )
 
@@ -27,6 +35,7 @@ from ..core.types import (
 
 __all__ = [
     "compute_joints_data",
+    "compute_joints_dynamics",
     "extract_actuators_state_from_joints",
     "extract_joints_state_from_actuators",
 ]
@@ -49,6 +58,9 @@ DEFAULT_LIMIT_V2F = wp.vec2f(FLOAT32_MAX)
 DEFAULT_LIMIT_V3F = wp.vec3f(FLOAT32_MAX)
 DEFAULT_LIMIT_V4F = wp.vec4f(FLOAT32_MAX)
 DEFAULT_LIMIT_V7F = vec7f(FLOAT32_MAX)
+
+GIMBAL_RANK_LOSS_TOL = wp.constant(wp.float32(1.0e-6))
+"""Determinant below which a three-angle chart has lost float32 rank (gimbal lock)."""
 
 
 ###
@@ -218,7 +230,7 @@ def correct_joint_coords_in_place(
         return
     elif dof_type == JointDoFType.CYLINDRICAL:
         _correct_rotational_coord_in_place(coords, coords_ref, offset + 1)
-    elif dof_type == JointDoFType.FREE:
+    elif dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD:
         _correct_quat_coord_in_place(coords, coords_ref, offset + 3)
     elif dof_type == JointDoFType.REVOLUTE:
         _correct_rotational_coord_in_place(coords, coords_ref, offset)
@@ -235,7 +247,28 @@ def correct_joint_coords_in_place(
 @wp.func
 def select_gimbal_coords(j_q_j: wp.quatf, reference: wp.vec3f, third_axis_sign: wp.float32) -> wp.vec3f:
     """Select the authored intrinsic-XYZ chart nearest to a reference triple."""
-    principal = wp.quat_to_euler(j_q_j, 2, 1, 0)
+    rotation = wp.quat_to_matrix(j_q_j)
+    sin_middle = rotation[0, 2]
+    cos_middle = wp.length(wp.vec2f(rotation[1, 2], rotation[2, 2]))
+    if cos_middle < GIMBAL_RANK_LOSS_TOL:
+        # Extract the observable combination directly. Rounding the Euler
+        # angle first can hide rank loss on some float32 math implementations.
+        side = wp.sign(sin_middle)
+        outer_sign = side * third_axis_sign
+        reference_sum = reference[0] + outer_sign * reference[2]
+        outer_sum = wp.atan2(rotation[2, 1], rotation[1, 1])
+        delta = 0.5 * (correct_rotational_coord(outer_sum, reference_sum) - reference_sum)
+        return wp.vec3f(
+            reference[0] + delta,
+            correct_rotational_coord(side * wp.pi * 0.5, reference[1]),
+            reference[2] + outer_sign * delta,
+        )
+
+    principal = wp.vec3f(
+        wp.atan2(-rotation[1, 2], rotation[2, 2]),
+        wp.atan2(sin_middle, cos_middle),
+        wp.atan2(-rotation[0, 1], rotation[0, 0]),
+    )
     alternative = wp.vec3f(principal[0] + wp.pi, wp.pi - principal[1], principal[2] + wp.pi)
     principal[2] *= third_axis_sign
     alternative[2] *= third_axis_sign
@@ -268,6 +301,23 @@ def gimbal_transported_axes(coords: wp.vec3f, third_axis_sign: wp.float32) -> wp
 
 
 @wp.func
+def align_locked_gimbal_coords_to_velocity(coords: wp.vec3f, omega: wp.vec3f, third_axis_sign: wp.float32) -> wp.vec3f:
+    """Choose a nearby chart at lock whose rate axes span the preserved angular velocity."""
+    axes = gimbal_transported_axes(coords, third_axis_sign)
+    if wp.abs(wp.determinant(axes)) < GIMBAL_RANK_LOSS_TOL:
+        outer = wp.vec3f(axes[:, 0])
+        middle = wp.vec3f(axes[:, 1])
+        transverse = wp.dot(wp.cross(outer, middle), omega)
+        if wp.abs(transverse) > 1.0e-6 * wp.length(omega):
+            # Either direction along the middle axis can represent the same velocity.
+            shift = wp.atan2(transverse, wp.dot(middle, omega))
+            shift -= wp.pi * wp.round(shift / wp.pi)
+            sign = wp.sign(wp.dot(outer, wp.vec3f(axes[:, 2])))
+            coords += wp.vec3f(shift, 0.0, -sign * shift)
+    return coords
+
+
+@wp.func
 def gimbal_reciprocal_axes(coords: wp.vec3f, third_axis_sign: wp.float32) -> wp.mat33f:
     """Return reciprocal angular axes ``E^-T`` for an authored gimbal chart."""
     a0, a1, a2 = transform_3d_rotational_axes(
@@ -278,13 +328,147 @@ def gimbal_reciprocal_axes(coords: wp.vec3f, third_axis_sign: wp.float32) -> wp.
         coords[1],
     )
     c12 = wp.cross(a1, a2)
+    det = wp.dot(a0, c12)
+    if wp.abs(det) < GIMBAL_RANK_LOSS_TOL:
+        # At float32 rank loss, use the minimum-norm rate split. Regular
+        # charts retain their exact inverse, including near the singularity.
+        sign = wp.sign(wp.dot(a0, a2))
+        shared = (a0 + sign * a2) / wp.length_sq(a0 + sign * a2)
+        return wp.matrix_from_cols(shared, a1, sign * shared)
     c02 = wp.cross(a0, a2)
     c01 = wp.cross(a0, a1)
     return wp.matrix_from_cols(
-        c12 / wp.dot(a0, c12),
+        c12 / det,
         c02 / wp.dot(a1, c02),
         c01 / wp.dot(a2, c01),
     )
+
+
+@wp.func
+def d6_dof_axis(linear_count: int, dof: int) -> int:
+    return dof if dof < linear_count else 3 + dof - linear_count
+
+
+@wp.func
+def d6_locked_axis(linear_count: int, angular_count: int, row: int) -> int:
+    axis = linear_count + row
+    return axis if axis < 3 else axis + angular_count
+
+
+@wp.func
+def d6_angular_coordinates(
+    axes: D6JointAxes, relative_q: wp.quatf, reference: wp.vec3f, use_reference: bool
+) -> tuple[wp.vec3f, wp.mat33f]:
+    """Return angular coordinates and the columns that map angular velocity to their rates.
+
+    The active angular coordinates precede the locked residuals. The returned
+    covectors are expressed in the authored parent anchor frame.
+    """
+    count = axes.angular_count
+    if count == 0:
+        return quat_log(relative_q), wp.transpose(quat_left_jacobian_inverse(relative_q))
+
+    basis_q = wp.quat_from_matrix(axes.angular)
+    q = wp.quat_inverse(basis_q) * relative_q * basis_q
+    if count == 1:
+        q = quat_positive(q)
+        twist_norm_sq = q.x * q.x + q.w * q.w
+        twist_axis = wp.vec3f(1.0, 0.0, 0.0)
+        inverse_twist = wp.quat_identity(dtype=wp.float32)
+        angle = float(0.0)
+        twist_gradient = wp.vec3f(0.0)
+        if twist_norm_sq > 1.0e-8:
+            inv_norm = 1.0 / wp.sqrt(twist_norm_sq)
+            inverse_twist = wp.quatf(-q.x * inv_norm, 0.0, 0.0, q.w * inv_norm)
+            angle = 2.0 * wp.atan2(q.x, q.w)
+            # Differentiate 2 atan2(q.x, q.w) under a left perturbation of q.
+            twist_gradient = wp.vec3f(
+                1.0,
+                (q.w * q.z + q.x * q.y) / twist_norm_sq,
+                (q.x * q.z - q.w * q.y) / twist_norm_sq,
+            )
+        elif use_reference:
+            # The twist is indeterminate when the hinge axes are antiparallel.
+            # Freeze it at the reference angle and let the swing rows restore alignment.
+            angle = reference[0]
+            inverse_twist = wp.quat_from_axis_angle(twist_axis, -angle)
+        if use_reference:
+            angle = correct_rotational_coord(angle, reference[0])
+        swing = q * inverse_twist
+        # With R = R_swing R_twist, subtract the transported twist rate
+        # before differentiating the swing log. The log keeps a usable
+        # gradient as the swing angle approaches pi.
+        swing_velocity = wp.identity(3, dtype=wp.float32) - wp.outer(wp.quat_rotate(swing, twist_axis), twist_gradient)
+        swing_gradient = quat_left_jacobian_inverse(swing) @ swing_velocity
+        residual = quat_log(swing)
+        covectors = wp.matrix_from_cols(twist_gradient, wp.vec3f(swing_gradient[1]), wp.vec3f(swing_gradient[2]))
+        return wp.vec3f(angle, residual[1], residual[2]), axes.angular @ covectors
+
+    if count == 2:
+        # Keep the locked middle angle on its principal branch.
+        coords = wp.quat_to_euler(q, 2, 1, 0)
+        covectors = axes.angular @ gimbal_reciprocal_axes(coords, 1.0)
+        angles = wp.vec3f(coords[0], coords[2], coords[1])
+        if use_reference:
+            angles[0] = correct_rotational_coord(angles[0], reference[0])
+            angles[1] = correct_rotational_coord(angles[1], reference[1])
+        return angles, wp.matrix_from_cols(
+            wp.vec3f(covectors[:, 0]), wp.vec3f(covectors[:, 2]), wp.vec3f(covectors[:, 1])
+        )
+    if use_reference:
+        coords = select_gimbal_coords(q, reference, axes.third_axis_sign)
+    else:
+        coords = wp.quat_to_euler(q, 2, 1, 0)
+        coords[2] *= axes.third_axis_sign
+    return coords, axes.angular @ gimbal_reciprocal_axes(coords, axes.third_axis_sign)
+
+
+@wp.func
+def d6_angular_reference(axes: D6JointAxes, coords_offset: int, joint_q: wp.array[wp.float32]) -> wp.vec3f:
+    reference = wp.vec3f(0.0)
+    for i in range(axes.angular_count):
+        reference[i] = joint_q[coords_offset + axes.linear_count + i]
+    return reference
+
+
+@wp.func
+def write_d6_joint_motion(
+    axes: D6JointAxes,
+    correction: int,
+    dofs_offset: int,
+    coords_offset: int,
+    position: wp.vec3f,
+    orientation: wp.quatf,
+    twist: wp.spatial_vectorf,
+    reference_q: wp.array[wp.float32],
+    joint_q: wp.array[wp.float32],
+    joint_qd: wp.array[wp.float32],
+    align_locked_chart: bool = False,
+) -> tuple[vec6f, vec6f]:
+    """Write authored coordinates and rates and return the full six-axis measurement."""
+    reference = d6_angular_reference(axes, coords_offset, reference_q)
+    angles, angular_covectors = d6_angular_coordinates(
+        axes, orientation, reference, correction != JointCorrectionMode.NONE
+    )
+    if align_locked_chart and axes.angular_count == 3:
+        omega = wp.transpose(axes.angular) @ wp.spatial_bottom(twist)
+        angles = align_locked_gimbal_coords_to_velocity(angles, omega, axes.third_axis_sign)
+        angular_covectors = axes.angular @ gimbal_reciprocal_axes(angles, axes.third_axis_sign)
+    linear_covectors_t = wp.transpose(axes.linear)
+    translation = linear_covectors_t @ position
+    linear_rates = linear_covectors_t @ wp.spatial_top(twist)
+    angular_rates = wp.transpose(angular_covectors) @ wp.spatial_bottom(twist)
+    values = vec6f(*translation, *angles)
+    rates = vec6f(*linear_rates, *angular_rates)
+    count = axes.linear_count + axes.angular_count
+    for i in range(count):
+        axis = d6_dof_axis(axes.linear_count, i)
+        value = values[axis]
+        if i >= axes.linear_count and correction == JointCorrectionMode.TWOPI:
+            value = wp.mod(value, wp.tau)
+        joint_q[coords_offset + i] = value
+        joint_qd[dofs_offset + i] = rates[axis]
+    return values, rates
 
 
 @wp.func
@@ -600,6 +784,8 @@ def make_write_joint_data(correction: JointCorrectionMode = JointCorrectionMode.
     def _write_joint_data(
         # Inputs:
         dof_type: wp.int32,
+        d6_axes: wp.array[D6JointAxes],
+        joint_id: wp.int32,
         cts_offset: wp.int32,
         dofs_offset: wp.int32,
         coords_offset: wp.int32,
@@ -618,6 +804,8 @@ def make_write_joint_data(correction: JointCorrectionMode = JointCorrectionMode.
 
         Args:
             dof_type: The type of joint DoF.
+            d6_axes: Precomputed bases for general D6 joints.
+            joint_id: The index of the joint.
             cts_offset: Index offset of the joint constraints.
             dofs_offset: Index offset of the joint DoFs.
             coords_offset: Index offset of the joint coordinates.
@@ -625,13 +813,32 @@ def make_write_joint_data(correction: JointCorrectionMode = JointCorrectionMode.
             j_q_j: 4D unit-quaternion of the joint-local relative rotation.
             j_u_j: 6D vector of the joint-local relative twist.
             data_r_j: Flat array of joint constraint residuals.
-            data_dr_j: Flat array of joint constraint residuals.
+            data_dr_j: Flat array of joint constraint residual rates.
             data_q_j: Flat array of joint DoF coordinates.
             data_dq_j: Flat array of joint DoF velocities.
         """
         # TODO: Use wp.static to include conditionals at compile time based on the joint types present in the builder
 
-        if dof_type == JointDoFType.REVOLUTE:
+        if dof_type == JointDoFType.D6:
+            axes = d6_axes[joint_id]
+            values, rates = write_d6_joint_motion(
+                axes,
+                wp.static(int(correction)),
+                dofs_offset,
+                coords_offset,
+                j_r_j,
+                j_q_j,
+                j_u_j,
+                q_j_p,
+                data_q_j,
+                data_dq_j,
+            )
+            if cts_offset >= 0:
+                for i in range(6 - axes.linear_count - axes.angular_count):
+                    axis = d6_locked_axis(axes.linear_count, axes.angular_count, i)
+                    data_r_j[cts_offset + i] = values[axis]
+                    data_dr_j[cts_offset + i] = rates[axis]
+        elif dof_type == JointDoFType.REVOLUTE:
             wp.static(make_typed_write_joint_data(JointDoFType.REVOLUTE, correction))(
                 cts_offset,
                 dofs_offset,
@@ -766,7 +973,7 @@ def make_write_joint_data(correction: JointCorrectionMode = JointCorrectionMode.
                 data_dq_j,
             )
 
-        elif dof_type == JointDoFType.FREE:
+        elif dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD:
             wp.static(make_typed_write_joint_data(JointDoFType.FREE))(
                 cts_offset,
                 dofs_offset,
@@ -863,6 +1070,34 @@ def compute_joint_pose_and_relative_motion(
 
 
 @wp.func
+def rod_joint_relative_twist(
+    T_B_j: wp.transformf,
+    T_F_j: wp.transformf,
+    u_B_j: wp.spatial_vectorf,
+    u_F_j: wp.spatial_vectorf,
+    q_Bj: wp.quatf,
+) -> wp.spatial_vectorf:
+    """Return the joint velocity of a rod joint in Newton's convention.
+
+    The linear part is the velocity of the Follower center of mass relative to the Base body at that
+    point, and the angular part is the relative angular velocity, both in the joint frame on the Base
+    body, as :func:`newton.eval_ik` defines for ``JointType.ROD``.
+
+    Args:
+        T_B_j: The absolute center-of-mass pose of the Base body, in world coordinates.
+        T_F_j: The absolute center-of-mass pose of the Follower body, in world coordinates.
+        u_B_j: The absolute twist of the Base body, in world coordinates.
+        u_F_j: The absolute twist of the Follower body, in world coordinates.
+        q_Bj: The rotation of the joint frame on the Base body, in world coordinates.
+    """
+    omega_B_j = wp.spatial_bottom(u_B_j)
+    r_BF = wp.transform_get_translation(T_F_j) - wp.transform_get_translation(T_B_j)
+    v_j = wp.quat_rotate_inv(q_Bj, wp.spatial_top(u_F_j) - wp.spatial_top(u_B_j) - wp.cross(omega_B_j, r_BF))
+    omega_j = wp.quat_rotate_inv(q_Bj, wp.spatial_bottom(u_F_j) - omega_B_j)
+    return wp.spatial_vectorf(*v_j, *omega_j)
+
+
+@wp.func
 def joint_pd_spherical_position_error(
     coords_offset: wp.int32,
     data_joint_q_j: wp.array[wp.float32],
@@ -885,6 +1120,42 @@ def joint_pd_spherical_position_error(
 
 
 @wp.func
+def joint_rod_strain_error(
+    coords_offset: wp.int32,
+    data_joint_q_j: wp.array[wp.float32],
+    joint_q_rest: wp.array[wp.float32],
+) -> vec6f:
+    """Return the 6D strain error of a rod joint, from its relative pose to its structural rest pose.
+
+    The shear and stretch errors are the differences of the joint translations in the joint frame
+    of the base body. The bend and twist errors are the discrete rod bend and twist, relative to
+    those of the rest rotation.
+    """
+    q_j = wp.quatf(
+        data_joint_q_j[coords_offset + 3],
+        data_joint_q_j[coords_offset + 4],
+        data_joint_q_j[coords_offset + 5],
+        data_joint_q_j[coords_offset + 6],
+    )
+    q_j_rest = wp.quatf(
+        joint_q_rest[coords_offset + 3],
+        joint_q_rest[coords_offset + 4],
+        joint_q_rest[coords_offset + 5],
+        joint_q_rest[coords_offset + 6],
+    )
+    rest = measure_rod_bend_twist_z(wp.quat_identity(dtype=wp.float32), wp.normalize(q_j_rest))
+    kappa = compute_geometric_rod_kappa_cached_z(wp.quat_identity(dtype=wp.float32), q_j, rest.kb_world, rest.twist)
+    return vec6f(
+        joint_q_rest[coords_offset + 0] - data_joint_q_j[coords_offset + 0],
+        joint_q_rest[coords_offset + 1] - data_joint_q_j[coords_offset + 1],
+        joint_q_rest[coords_offset + 2] - data_joint_q_j[coords_offset + 2],
+        -kappa[0],
+        -kappa[1],
+        -kappa[2],
+    )
+
+
+@wp.func
 def compute_and_write_joint_implicit_dynamics(
     # Constants:
     dt: wp.float32,
@@ -899,8 +1170,10 @@ def compute_and_write_joint_implicit_dynamics(
     model_joint_b_j: wp.array[wp.float32],
     model_joint_k_p_j: wp.array[wp.float32],
     model_joint_k_d_j: wp.array[wp.float32],
+    model_joint_tau_j_max: wp.array[wp.float32],
     model_joint_dof_act_types: wp.array[wp.int32],
     model_joint_dof_act_paths: wp.array[wp.int32],
+    model_joint_q_j_rest: wp.array[wp.float32],
     data_joint_q_j: wp.array[wp.float32],
     data_joint_dq_j: wp.array[wp.float32],
     data_joint_tau_j: wp.array[wp.float32],
@@ -909,14 +1182,17 @@ def compute_and_write_joint_implicit_dynamics(
     data_joint_tau_j_ref: wp.array[wp.float32],  # Can be `None`
     # Outputs:
     data_joint_m_j: wp.array[wp.float32],
-    data_joint_inv_m_j: wp.array[wp.float32],
-    data_joint_dq_b_j: wp.array[wp.float32],
+    data_joint_h_j: wp.array[wp.float32],
 ):
     # Iterate over the dynamic constraints of the joint and
     # compute and store the implicit dynamics intermediates.
     q_j_err_spherical = wp.vec3f(0.0)
     if dof_type == JointDoFType.SPHERICAL:
         q_j_err_spherical = joint_pd_spherical_position_error(coords_offset, data_joint_q_j, data_joint_q_j_ref)
+    q_j_err_rod = vec6f(0.0)
+    if dof_type == JointDoFType.ROD:
+        # Rods measure their strain from the structural rest pose of the model
+        q_j_err_rod = joint_rod_strain_error(coords_offset, data_joint_q_j, model_joint_q_j_rest)
 
     for j in range(num_dynamic_cts):
         dynamic_cts_offset_j = dynamic_cts_offset + j
@@ -944,13 +1220,20 @@ def compute_and_write_joint_implicit_dynamics(
         pd_tau_j_ff = data_joint_tau_j_ref[dofs_offset_j] if data_joint_tau_j_ref else 0.0
         if dof_type == JointDoFType.SPHERICAL:
             q_j_err = q_j_err_spherical[axis]
+        elif dof_type == JointDoFType.ROD:
+            q_j_err = q_j_err_rod[axis]
         else:
             coord = coords_offset + axis
             q_j_err = data_joint_q_j_ref[coord] - data_joint_q_j[coord]
 
         m_j = a_j + dt * b_j
         tau_j_tot = 0.0
-        if include_actuation:
+        if dof_type == JointDoFType.ROD:
+            # Rod rows are implicit elastic and damping elements on the rod strain, loaded by the
+            # bounded external joint force as on the rod DoFs without rows
+            m_j += dt * k_d_j + dt * dt * k_p_j
+            tau_j_tot = clamp_joint_effort_wp(tau_j, model_joint_tau_j_max[dofs_offset_j]) + k_p_j * q_j_err
+        elif include_actuation:
             tau_j_tot = tau_j
             if act_type == JointActuationType.FORCE:
                 tau_j_tot += pd_tau_j_ff
@@ -967,16 +1250,15 @@ def compute_and_write_joint_implicit_dynamics(
                 m_j += dt * k_d_j + dt * dt * k_p_j
                 tau_j_tot += pd_tau_j_ff + k_p_j * q_j_err + k_d_j * pd_dq_j_ref
 
-        # Enforce minimum mass to avoid division by zero
-        m_j = wp.max(1e-6, m_j)
-        inv_m_j = 1.0 / m_j
-        h_j = a_j * dq_j + dt * tau_j_tot
-        dq_b_j = inv_m_j * h_j
+            if act_type == JointActuationType.PASSIVE or act_type == JointActuationType.FORCE:
+                # Bound the actuator command, not the passive armature/damping reaction.
+                # With zero PD gains, tau_j_tot coincides with the command torque.
+                tau_j_tot = clamp_joint_effort_wp(tau_j_tot, model_joint_tau_j_max[dofs_offset_j])
 
-        # Store the resulting joint dynamics intermediates
-        data_joint_m_j[dynamic_cts_offset_j] = m_j
-        data_joint_inv_m_j[dynamic_cts_offset_j] = inv_m_j
-        data_joint_dq_b_j[dynamic_cts_offset_j] = dq_b_j
+        # Store the inertia and momentum, from which the dual problem computes the bounded compliance
+        # and velocity bias (see `JointsData.inv_m_j`); the inertia is only kept invertible here
+        data_joint_m_j[dynamic_cts_offset_j] = wp.max(JOINT_MIN_INERTIA, m_j)
+        data_joint_h_j[dynamic_cts_offset_j] = a_j * dq_j + dt * tau_j_tot
 
 
 @wp.func
@@ -1000,8 +1282,8 @@ def compute_and_write_joint_effort_dynamics(
     data_joint_dq_j_ref: wp.array[wp.float32],
     data_joint_tau_j_ref: wp.array[wp.float32],  # Can be `None`
     # Outputs:
-    data_joint_inv_m_a: wp.array[wp.float32],
-    data_joint_dq_b_a: wp.array[wp.float32],
+    data_joint_m_a: wp.array[wp.float32],
+    data_joint_h_a: wp.array[wp.float32],
     data_joint_bound_a: wp.array[wp.float32],
 ):
     # Iterate over the effort constraints of the joint and
@@ -1051,16 +1333,11 @@ def compute_and_write_joint_effort_dynamics(
         elif act_type == JointActuationType.POSITION_VELOCITY_FORCE:
             tau_j_tot += pd_tau_j_ff + k_p_j * q_j_err + k_d_j * pd_dq_j_ref
 
-        # Enforce minimum effective actuator inertia to cap compliance and avoid division by zero.
-        m_a = wp.max(1e-6, m_a)
-        inv_m_a = 1.0 / m_a
-        dq_b_a = inv_m_a * dt * tau_j_tot
-        bound_a = dt * tau_j_max
-
-        # Store the resulting effort dynamics intermediates
-        data_joint_inv_m_a[effort_cts_offset_j] = inv_m_a
-        data_joint_dq_b_a[effort_cts_offset_j] = dq_b_a
-        data_joint_bound_a[effort_cts_offset_j] = bound_a
+        # Store the inertia, impulse and impulse bound, from which the dual problem computes the bounded
+        # compliance and velocity bias (see `JointsData.inv_m_a`); the inertia is only kept invertible here
+        data_joint_m_a[effort_cts_offset_j] = wp.max(JOINT_MIN_INERTIA, m_a)
+        data_joint_h_a[effort_cts_offset_j] = dt * tau_j_tot
+        data_joint_bound_a[effort_cts_offset_j] = dt * tau_j_max
 
 
 ###
@@ -1068,18 +1345,116 @@ def compute_and_write_joint_effort_dynamics(
 ###
 
 
+@wp.kernel
+def _compute_joints_dynamics(
+    # Inputs:
+    model_time_dt: wp.array[wp.float32],
+    model_joint_wid: wp.array[wp.int32],
+    model_joint_dof_type: wp.array[wp.int32],
+    model_joint_coords_offset: wp.array[wp.int32],
+    model_joint_dofs_offset: wp.array[wp.int32],
+    model_joint_dynamic_cts_offset: wp.array[wp.int32],
+    model_joint_a_j: wp.array[wp.float32],
+    model_joint_b_j: wp.array[wp.float32],
+    model_joint_k_p_j: wp.array[wp.float32],
+    model_joint_k_d_j: wp.array[wp.float32],
+    model_joint_tau_j_max: wp.array[wp.float32],
+    model_joint_num_effort_cts: wp.array[wp.int32],
+    model_joint_effort_cts_offset: wp.array[wp.int32],
+    model_joint_dynamic_cts_axis: wp.array[wp.int32],
+    model_joint_effort_cts_axis: wp.array[wp.int32],
+    model_joint_dof_act_types: wp.array[wp.int32],
+    model_joint_dof_act_paths: wp.array[wp.int32],
+    model_joint_q_j_rest: wp.array[wp.float32],
+    data_joint_q_j: wp.array[wp.float32],
+    data_joint_dq_j: wp.array[wp.float32],
+    data_joint_tau_j: wp.array[wp.float32],
+    data_joint_q_j_ref: wp.array[wp.float32],
+    data_joint_dq_j_ref: wp.array[wp.float32],
+    data_joint_tau_j_ref: wp.array[wp.float32],
+    # Outputs:
+    data_joint_m_j: wp.array[wp.float32],
+    data_joint_h_j: wp.array[wp.float32],
+    data_joint_m_a: wp.array[wp.float32],
+    data_joint_h_a: wp.array[wp.float32],
+    data_joint_bound_a: wp.array[wp.float32],
+):
+    # Retrieve the thread index as the joint index
+    jid = wp.tid()
+
+    # Retrieve the joint model data
+    dt = model_time_dt[model_joint_wid[jid]]
+    dof_type = model_joint_dof_type[jid]
+    coords_offset = model_joint_coords_offset[jid]
+    dofs_offset = model_joint_dofs_offset[jid]
+    dynamic_cts_offset = model_joint_dynamic_cts_offset[jid]
+    num_dynamic_cts = model_joint_dynamic_cts_offset[jid + 1] - dynamic_cts_offset
+
+    # Compute and store the implicit dynamics of the dynamic constraints
+    compute_and_write_joint_implicit_dynamics(
+        dt,
+        dof_type,
+        coords_offset,
+        dofs_offset,
+        num_dynamic_cts,
+        dynamic_cts_offset,
+        model_joint_dynamic_cts_axis,
+        model_joint_a_j,
+        model_joint_b_j,
+        model_joint_k_p_j,
+        model_joint_k_d_j,
+        model_joint_tau_j_max,
+        model_joint_dof_act_types,
+        model_joint_dof_act_paths,
+        model_joint_q_j_rest,
+        data_joint_q_j,
+        data_joint_dq_j,
+        data_joint_tau_j,
+        data_joint_q_j_ref,
+        data_joint_dq_j_ref,
+        data_joint_tau_j_ref,
+        data_joint_m_j,
+        data_joint_h_j,
+    )
+
+    # Compute and store the dynamics of the effort constraints
+    compute_and_write_joint_effort_dynamics(
+        dt,
+        dof_type,
+        coords_offset,
+        dofs_offset,
+        model_joint_num_effort_cts[jid],
+        model_joint_effort_cts_offset[jid],
+        model_joint_effort_cts_axis,
+        model_joint_k_p_j,
+        model_joint_k_d_j,
+        model_joint_tau_j_max,
+        model_joint_dof_act_types,
+        data_joint_q_j,
+        data_joint_tau_j,
+        data_joint_q_j_ref,
+        data_joint_dq_j_ref,
+        data_joint_tau_j_ref,
+        data_joint_m_a,
+        data_joint_h_a,
+        data_joint_bound_a,
+    )
+
+
 @cache
-def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorrectionMode.TWOPI):
+def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorrectionMode.TWOPI, dynamics: bool = True):
     """
-    Generates the kernel to compute the joint states based on the current body states.
+    Generates the kernel to compute the joint states based on the current body states,
+    and optionally the joint dynamics intermediates based on the current control inputs.
     """
 
-    @wp.kernel
+    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
     def _compute_joints_data(
         # Inputs:
         model_time_dt: wp.array[wp.float32],
         model_joint_wid: wp.array[wp.int32],
         model_joint_dof_type: wp.array[wp.int32],
+        model_joint_d6_axes: wp.array[D6JointAxes],
         model_joint_dof_act_types: wp.array[wp.int32],
         model_joint_coords_offset: wp.array[wp.int32],
         model_joint_dofs_offset: wp.array[wp.int32],
@@ -1101,6 +1476,7 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
         model_joint_dynamic_cts_axis: wp.array[wp.int32],
         model_joint_effort_cts_axis: wp.array[wp.int32],
         model_joint_dof_act_paths: wp.array[wp.int32],
+        model_joint_q_j_rest: wp.array[wp.float32],
         data_body_q_i: wp.array[wp.transformf],
         data_body_u_i: wp.array[wp.spatial_vectorf],
         data_joint_tau_j: wp.array[wp.float32],
@@ -1115,10 +1491,9 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
         data_joint_q_j: wp.array[wp.float32],
         data_joint_dq_j: wp.array[wp.float32],
         data_joint_m_j: wp.array[wp.float32],
-        data_joint_inv_m_j: wp.array[wp.float32],
-        data_joint_dq_b_j: wp.array[wp.float32],
-        data_joint_inv_m_a: wp.array[wp.float32],
-        data_joint_dq_b_a: wp.array[wp.float32],
+        data_joint_h_j: wp.array[wp.float32],
+        data_joint_m_a: wp.array[wp.float32],
+        data_joint_h_a: wp.array[wp.float32],
         data_joint_bound_a: wp.array[wp.float32],
     ):
         # Retrieve the thread index
@@ -1163,6 +1538,8 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
         p_j, j_r_j, j_q_j, j_u_j = compute_joint_pose_and_relative_motion(
             T_B_j, T_F_j, u_B_j, u_F_j, B_r_Bj, F_r_Fj, X_Bj, X_Fj
         )
+        if dof_type == JointDoFType.ROD:
+            j_u_j = rod_joint_relative_twist(T_B_j, T_F_j, u_B_j, u_F_j, wp.transform_get_rotation(p_j))
 
         # Store the absolute pose of the joint frame in world coordinates
         data_joint_p_j[jid] = p_j
@@ -1170,6 +1547,8 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
         # Store the joint constraint residuals and motion
         wp.static(make_write_joint_data(correction))(
             dof_type,
+            model_joint_d6_axes,
+            jid,
             kinematic_cts_offset,
             dofs_offset,
             coords_offset,
@@ -1182,6 +1561,10 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
             data_joint_q_j,
             data_joint_dq_j,
         )
+
+        # Skip the joint dynamics if they are computed separately
+        if wp.static(not dynamics):
+            return
 
         # Compute and store the implicit dynamics
         # for the dynamic constraints of the joint
@@ -1197,8 +1580,10 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
             model_joint_b_j,
             model_joint_k_p_j,
             model_joint_k_d_j,
+            model_joint_tau_j_max,
             model_joint_dof_act_types,
             model_joint_dof_act_paths,
+            model_joint_q_j_rest,
             data_joint_q_j,
             data_joint_dq_j,
             data_joint_tau_j,
@@ -1206,8 +1591,7 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
             data_joint_dq_j_ref,
             data_joint_tau_j_ref,
             data_joint_m_j,
-            data_joint_inv_m_j,
-            data_joint_dq_b_j,
+            data_joint_h_j,
         )
         # Compute and store the effort dynamics
         # for the effort constraints of the joint
@@ -1228,8 +1612,8 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
             data_joint_q_j_ref,
             data_joint_dq_j_ref,
             data_joint_tau_j_ref,
-            data_joint_inv_m_a,
-            data_joint_dq_b_a,
+            data_joint_m_a,
+            data_joint_h_a,
             data_joint_bound_a,
         )
 
@@ -1242,7 +1626,6 @@ def _extract_actuators_state_from_joints(
     # Inputs:
     world_mask: wp.array[wp.bool],  # None also supported
     model_joint_wid: wp.array[wp.int32],
-    model_joint_act_type: wp.array[wp.int32],
     model_joint_coords_offset: wp.array[wp.int32],
     model_joint_dofs_offset: wp.array[wp.int32],
     model_joint_actuated_coords_offset: wp.array[wp.int32],
@@ -1256,28 +1639,19 @@ def _extract_actuators_state_from_joints(
     # Retrieve the joint index from the thread grid
     jid = wp.tid()
 
-    # Retrieve the world index and actuation type of the joint
+    # Skip joints in masked worlds.
     wid = model_joint_wid[jid]
-    act_type = model_joint_act_type[jid]
-
-    # Early exit the operation if the joint's world is flagged as skipped or if the joint is not actuated
-    if (world_mask and not world_mask[wid]) or act_type == JointActuationType.PASSIVE:
+    if world_mask and not world_mask[wid]:
         return
 
     # Retrieve the joint model data
     jq_start = model_joint_coords_offset[jid]
-    num_coords = model_joint_coords_offset[jid + 1] - jq_start
     jd_start = model_joint_dofs_offset[jid]
-    num_dofs = model_joint_dofs_offset[jid + 1] - jd_start
     aq_start = model_joint_actuated_coords_offset[jid]
     ad_start = model_joint_actuated_dofs_offset[jid]
-
-    # TODO: Change to use array slice assignment when supported in Warp
-    # # Store the actuated joint coordinates and velocities
-    # actuator_q[aq_start : aq_start + num_coords] = joint_q[jq_start : jq_start + num_coords]
-    # actuator_u[ad_start : ad_start + num_dofs] = joint_u[jd_start : jd_start + num_dofs]
-
-    # Store the actuated joint coordinates and velocities
+    # Passive joints have empty blocks in the packed FK layout.
+    num_coords = model_joint_actuated_coords_offset[jid + 1] - aq_start
+    num_dofs = model_joint_actuated_dofs_offset[jid + 1] - ad_start
     for j in range(num_coords):
         actuator_q[aq_start + j] = joint_q[jq_start + j]
     for j in range(num_dofs):
@@ -1289,7 +1663,6 @@ def _extract_joints_state_from_actuators(
     # Inputs:
     world_mask: wp.array[wp.bool],
     model_joint_wid: wp.array[wp.int32],
-    model_joint_act_type: wp.array[wp.int32],
     model_joint_coords_offset: wp.array[wp.int32],
     model_joint_dofs_offset: wp.array[wp.int32],
     model_joint_actuated_coords_offset: wp.array[wp.int32],
@@ -1303,32 +1676,22 @@ def _extract_joints_state_from_actuators(
     # Retrieve the joint index from the thread grid
     jid = wp.tid()
 
-    # Retrieve the world index and actuation type of the joint
     wid = model_joint_wid[jid]
-    act_type = model_joint_act_type[jid]
-
-    # Early exit the operation if the joint's world is flagged as skipped or if the joint is not actuated
-    if not world_mask[wid] or act_type == JointActuationType.PASSIVE:
+    if world_mask and not world_mask[wid]:
         return
 
-    # Retrieve the joint model data
     jq_start = model_joint_coords_offset[jid]
-    num_coords = model_joint_coords_offset[jid + 1] - jq_start
-    jd_start = model_joint_dofs_offset[jid]
-    num_dofs = model_joint_dofs_offset[jid + 1] - jd_start
     aq_start = model_joint_actuated_coords_offset[jid]
-    ad_start = model_joint_actuated_dofs_offset[jid]
-
-    # TODO: Change to use array slice assignment when supported in Warp
-    # # Store the actuated joint coordinates and velocities
-    # joint_q[jq_start : jq_start + num_coords] = actuator_q[aq_start : aq_start + num_coords]
-    # joint_u[jd_start : jd_start + num_dofs] = actuator_u[ad_start : ad_start + num_dofs]
-
-    # Store the actuated joint coordinates and velocities
+    # Passive joints have empty blocks in the packed layout.
+    num_coords = model_joint_actuated_coords_offset[jid + 1] - aq_start
     for j in range(num_coords):
         joint_q[jq_start + j] = actuator_q[aq_start + j]
-    for j in range(num_dofs):
-        joint_u[jd_start + j] = actuator_u[ad_start + j]
+    if joint_u:
+        jd_start = model_joint_dofs_offset[jid]
+        ad_start = model_joint_actuated_dofs_offset[jid]
+        num_dofs = model_joint_actuated_dofs_offset[jid + 1] - ad_start
+        for j in range(num_dofs):
+            joint_u[jd_start + j] = actuator_u[ad_start + j]
 
 
 ###
@@ -1341,6 +1704,7 @@ def compute_joints_data(
     data: DataKamino,
     q_j_p: wp.array[wp.float32],
     correction: JointCorrectionMode = JointCorrectionMode.TWOPI,
+    dynamics: bool = True,
 ) -> None:
     """
     Computes the states of the joints based on the current body states.
@@ -1355,11 +1719,13 @@ def compute_joints_data(
             Only used for revolute DoFs of the relevant joints to enforce angle continuity.
             Shape of ``(sum_of_num_joint_coords,)``.
         data: The solver data container holding the internal time-varying state of the simulation.
+        dynamics: Whether to also compute the joint dynamics intermediates from the control
+            inputs (see :func:`compute_joints_dynamics`).
     """
 
     # Generate the kernel to compute the joint states
     # conditioned on the type coordinate correction
-    _kernel = make_compute_joints_data_kernel(correction)
+    _kernel = make_compute_joints_data_kernel(correction, dynamics)
 
     # Launch the kernel to compute the joint states
     wp.launch(
@@ -1370,6 +1736,7 @@ def compute_joints_data(
             model.time.dt,
             model.joints.wid,
             model.joints.dof_type,
+            model.joints.d6_axes,
             model.joints.dof_act_types,
             model.joints.coords_offset,
             model.joints.dofs_offset,
@@ -1391,6 +1758,7 @@ def compute_joints_data(
             model.joints.dynamic_cts_axis,
             model.joints.effort_cts_axis,
             model.joints.dof_act_paths,
+            model.joints.q_j_rest,
             data.bodies.q_i,
             data.bodies.u_i,
             data.joints.tau_j,
@@ -1405,10 +1773,60 @@ def compute_joints_data(
             data.joints.q_j,
             data.joints.dq_j,
             data.joints.m_j,
-            data.joints.inv_m_j,
-            data.joints.dq_b_j,
-            data.joints.inv_m_a,
-            data.joints.dq_b_a,
+            data.joints.h_j,
+            data.joints.m_a,
+            data.joints.h_a,
+            data.joints.bound_a,
+        ],
+        device=model.device,
+    )
+
+
+def compute_joints_dynamics(model: ModelKamino, data: DataKamino) -> None:
+    """
+    Computes the joint dynamics intermediates based on the current joint states and control inputs.
+
+    These are the inertias and momenta of the dynamic constraints, and the inertias, impulses,
+    and impulse bounds of the effort constraints, which include the joint forces and PD control.
+
+    Args:
+        model: The model container holding the time-invariant data of the simulation.
+        data: The solver data container holding the internal time-varying state of the simulation.
+    """
+    wp.launch(
+        _compute_joints_dynamics,
+        dim=model.size.sum_of_num_joints,
+        inputs=[
+            # Inputs:
+            model.time.dt,
+            model.joints.wid,
+            model.joints.dof_type,
+            model.joints.coords_offset,
+            model.joints.dofs_offset,
+            model.joints.dynamic_cts_offset,
+            model.joints.a_j,
+            model.joints.b_j,
+            model.joints.k_p_j,
+            model.joints.k_d_j,
+            model.joints.tau_j_max,
+            model.joints.num_effort_cts,
+            model.joints.effort_cts_offset,
+            model.joints.dynamic_cts_axis,
+            model.joints.effort_cts_axis,
+            model.joints.dof_act_types,
+            model.joints.dof_act_paths,
+            model.joints.q_j_rest,
+            data.joints.q_j,
+            data.joints.dq_j,
+            data.joints.tau_j,
+            data.joints.q_j_ref,
+            data.joints.dq_j_ref,
+            data.joints.tau_j_ref,
+            # Outputs:
+            data.joints.m_j,
+            data.joints.h_j,
+            data.joints.m_a,
+            data.joints.h_a,
             data.joints.bound_a,
         ],
         device=model.device,
@@ -1422,6 +1840,9 @@ def extract_actuators_state_from_joints(
     actuator_q: wp.array[wp.float32],
     actuator_u: wp.array[wp.float32],
     world_mask: wp.array[wp.bool] | None = None,
+    *,
+    actuated_coords_offset: wp.array[wp.int32],
+    actuated_dofs_offset: wp.array[wp.int32],
 ):
     """
     Extracts the states of the actuated joints from the full joint state arrays.
@@ -1441,6 +1862,8 @@ def extract_actuators_state_from_joints(
             Shape of ``(sum_of_actuated_joint_dofs,)``.
         world_mask: Per-world boolean mask. If provided, indicates in which worlds to perform the operation.
             Shape of ``(num_worlds,)``.
+        actuated_coords_offset: Packed actuator-coordinate offsets including the terminal offset.
+        actuated_dofs_offset: Packed actuator-DoF offsets including the terminal offset.
     """
     wp.launch(
         _extract_actuators_state_from_joints,
@@ -1448,11 +1871,10 @@ def extract_actuators_state_from_joints(
         inputs=[
             world_mask,
             model.joints.wid,
-            model.joints.act_type,
             model.joints.coords_offset,
             model.joints.dofs_offset,
-            model.joints.actuated_coords_offset,
-            model.joints.actuated_dofs_offset,
+            actuated_coords_offset,
+            actuated_dofs_offset,
             joint_q,
             joint_u,
         ],
@@ -1466,14 +1888,17 @@ def extract_actuators_state_from_joints(
 
 def extract_joints_state_from_actuators(
     model: ModelKamino,
-    world_mask: wp.array[wp.bool],
+    world_mask: wp.array[wp.bool] | None,
     actuator_q: wp.array[wp.float32],
-    actuator_u: wp.array[wp.float32],
+    actuator_u: wp.array[wp.float32] | None,
     joint_q: wp.array[wp.float32],
-    joint_u: wp.array[wp.float32],
+    joint_u: wp.array[wp.float32] | None,
+    *,
+    actuated_coords_offset: wp.array[wp.int32] | None = None,
+    actuated_dofs_offset: wp.array[wp.int32] | None = None,
 ):
     """
-    Extracts the states of the actuated joints from the full joint state arrays.
+    Scatter packed actuator coordinates and optional velocities into joint state arrays.
 
     Only joints that are marked as actuated and belong to worlds
     that are not masked will have their states extracted.
@@ -1482,14 +1907,16 @@ def extract_joints_state_from_actuators(
         model: The model container holding the time-invariant data of the simulation.
         joint_q: The full array of joint coordinates.
             Shape of ``(sum_of_num_joint_coords,)``.
-        joint_u: The full array of joint velocities.
+        joint_u: The full array of joint velocities, or None to skip velocities.
             Shape of ``(sum_of_num_joint_dofs,)``.
         actuator_q: The output array to store the actuated joint coordinates.
             Shape of ``(sum_of_num_actuated_joint_coords,)``.
-        actuator_u: The output array to store the actuated joint velocities.
+        actuator_u: The packed actuator velocities, or None if joint_u is None.
             Shape of ``(sum_of_actuated_joint_dofs,)``.
         world_mask: An array indicating which worlds are active (True) or skipped (False).
             Shape of ``(num_worlds,)``.
+        actuated_coords_offset: Packed coordinate offsets. Defaults to the dynamics layout.
+        actuated_dofs_offset: Packed DoF offsets. Defaults to the dynamics layout.
     """
     wp.launch(
         _extract_joints_state_from_actuators,
@@ -1497,11 +1924,10 @@ def extract_joints_state_from_actuators(
         inputs=[
             world_mask,
             model.joints.wid,
-            model.joints.act_type,
             model.joints.coords_offset,
             model.joints.dofs_offset,
-            model.joints.actuated_coords_offset,
-            model.joints.actuated_dofs_offset,
+            model.joints.actuated_coords_offset if actuated_coords_offset is None else actuated_coords_offset,
+            model.joints.actuated_dofs_offset if actuated_dofs_offset is None else actuated_dofs_offset,
             actuator_q,
             actuator_u,
         ],

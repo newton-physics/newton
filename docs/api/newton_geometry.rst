@@ -16,7 +16,10 @@ newton.geometry
    BroadPhaseAllPairs
    BroadPhaseExplicit
    BroadPhaseSAP
+   DeformableVisualMesh
+   DeformableVisuals
    HydroelasticSDF
+   MaterialPairProperties
    NarrowPhase
    ParticleSurface
    TriMeshCollisionInfo
