@@ -439,7 +439,6 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
         support_scale = float(0.0)
 
         while iter_count > 0:
-            iter_count -= 1
             duplicate_epsilon = wp.max(EPSILON, GJK_REFINE_TOLERANCE * support_scale)
 
             if dist_sq < COLLIDE_EPSILON * COLLIDE_EPSILON:
@@ -579,10 +578,13 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
 
             v = new_v
             dist_sq = wp.length_sq(v)
+            # Decremented last so that a converged exit leaves iter_count > 0.
+            iter_count -= 1
 
         # Compute closest points first
         point_a, point_b = simplex_get_closest(simplex_v, simplex_barycentric, simplex_usage_mask)
-        if fallback_dist_sq < dist_sq:
+        # A converged simplex can be farther than a saved one by rounding alone.
+        if iter_count == 0 and fallback_dist_sq < dist_sq:
             point_a = fallback_a
             point_b = fallback_b
             v = fallback_v

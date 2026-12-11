@@ -210,6 +210,26 @@ def test_stacked_box_normal_survives_simplex_cycling(test, device):
     test.assertGreater(float(normal.numpy()[0][2]), np.cos(np.radians(0.1)))
 
 
+def test_converged_box_normal_ignores_earlier_simplex(test, device):
+    """Keep the converged simplex over an earlier one that is closer only by rounding."""
+    distance = wp.zeros(1, dtype=float, device=device)
+    normal = wp.zeros(1, dtype=wp.vec3, device=device)
+    wp.launch(
+        _query_pairs,
+        dim=1,
+        inputs=[
+            int(GeoType.BOX),
+            wp.full(2, wp.vec3(0.4, 0.4, 0.4), dtype=wp.vec3, device=device),
+            wp.array([wp.quat(-1.13954675e-05, 2.35261741e-05, -2.39626261e-05, 1.0)], dtype=wp.quat, device=device),
+            wp.array([wp.vec3(-0.12823460, 2.8252407e-05, 0.80010492)], dtype=wp.vec3, device=device),
+        ],
+        outputs=[distance, normal],
+        device=device,
+    )
+    test.assertAlmostEqual(float(distance.numpy()[0]), 7.7e-5, delta=2e-6)
+    test.assertGreater(float(normal.numpy()[0][2]), np.cos(np.radians(0.1)))
+
+
 class TestGJKConvergence(unittest.TestCase):
     """Validate convergence independently of simplex degeneracy and overlap thresholds."""
 
@@ -228,6 +248,12 @@ add_function_test(
     TestGJKConvergence,
     "test_stacked_box_normal_survives_simplex_cycling",
     test_stacked_box_normal_survives_simplex_cycling,
+    devices,
+)
+add_function_test(
+    TestGJKConvergence,
+    "test_converged_box_normal_ignores_earlier_simplex",
+    test_converged_box_normal_ignores_earlier_simplex,
     devices,
 )
 add_function_test(
