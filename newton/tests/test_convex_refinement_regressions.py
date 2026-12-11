@@ -446,7 +446,7 @@ def _mesh_triangle_box_depth_kernel(
 
 
 def test_refinement_zero_area_triangle_box_depth(test, device):
-    """Resolve a zero-area mesh triangle just inside a box face through that face.
+    """Resolve a mesh triangle without area at a box face through that face, in any vertex order.
 
     The triangle was captured in the frame of a wide box from a mesh with duplicated
     vertices: a segment 0.02 to 0.24 mm below the top face. With fused multiply-adds
@@ -457,13 +457,25 @@ def test_refinement_zero_area_triangle_box_depth(test, device):
     half = wp.vec3(0.55, 0.7, 0.025)
     low = wp.vec3(-0.126405776, 0.311390579, 0.0247639418)
     high = wp.vec3(-0.126712084, 0.31161353, 0.0249829292)
+    # A needle 0.1 um wide across the top face: its angle is almost zero at one
+    # vertex and a right angle at another, so every vertex has to come first once.
+    tip = wp.vec3(0.30, 0.0, 0.019)
+    base = wp.vec3(0.37, 0.0, 0.026)
+    side = wp.vec3(0.37, 1.0e-7, 0.026)
     result = wp.zeros(1, dtype=wp.vec4, device=device)
-    for triangle in ((high, low, low), (low, high, low), (high, high, low)):
+    for lowest, triangle in (
+        (low, (high, low, low)),
+        (low, (low, high, low)),
+        (low, (high, high, low)),
+        (tip, (tip, base, side)),
+        (tip, (base, side, tip)),
+        (tip, (side, tip, base)),
+    ):
         with test.subTest(triangle=triangle):
             wp.launch(_mesh_triangle_box_depth_kernel, dim=1, inputs=[half, *triangle], outputs=[result], device=device)
             direction_depth = result.numpy()[0]
             np.testing.assert_allclose(direction_depth[:3], [0.0, 0.0, 1.0], atol=1.0e-6)
-            test.assertAlmostEqual(float(direction_depth[3]), half[2] - low[2], delta=1.0e-6)
+            test.assertAlmostEqual(float(direction_depth[3]), half[2] - lowest[2], delta=1.0e-6)
 
 
 def test_refinement_triangle_above_wide_ground(test, device):

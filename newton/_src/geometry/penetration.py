@@ -23,10 +23,10 @@ from .types import GeoType
 # cannot pin down fall back to the exact scan.
 _CERTIFICATE_TILT = wp.constant(0.003)
 
-# Squared sine [unitless] of the angle between two edges below which a mesh
-# triangle counts as a segment or a point. Float32 cross products of parallel
-# edges reach about 1e-7 of the product of the edge lengths.
-_DEGENERATE_TRIANGLE_SIN_SQ = wp.constant(1.0e-10)
+# Squared ratio [unitless] of a mesh triangle's height to its longest edge
+# below which it counts as a segment or a point. Float32 cross products of
+# parallel edges reach about 1e-7 of the product of the edge lengths.
+_DEGENERATE_TRIANGLE_HEIGHT_SQ = wp.constant(1.0e-10)
 
 
 @wp.func
@@ -93,7 +93,10 @@ def _box_triangle_depth(
         area = wp.cross(edge, other)
         # A triangle without area has no front side: the cross product of its
         # parallel edges is rounding noise, and can be a box axis exactly.
-        if wp.length_sq(area) > _DEGENERATE_TRIANGLE_SIN_SQ * wp.length_sq(edge) * wp.length_sq(other):
+        # Twice the area over the longest edge is the height on that edge,
+        # whichever vertex comes first.
+        longest = wp.max(wp.length_sq(edge), wp.max(wp.length_sq(other), wp.length_sq(third - second)))
+        if wp.length_sq(area) > _DEGENERATE_TRIANGLE_HEIGHT_SQ * longest * longest:
             front = wp.normalize(area)
     depth = float(1.0e30)
     direction = wp.vec3(1.0, 0.0, 0.0)
