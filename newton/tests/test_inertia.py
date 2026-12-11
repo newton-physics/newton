@@ -484,6 +484,14 @@ class TestInertia(unittest.TestCase):
         self.assertAlmostEqual(mass, 8.0, places=4)
         np.testing.assert_allclose(inertia, [16.0 / 3.0] * 3, rtol=1e-4)
 
+    def test_mesh_vertex_assignment_recomputes_center_of_mass(self):
+        """Translating a mesh by assigning shifted vertices moves its center of mass."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        offset = np.array([0.3, -0.2, 0.7], dtype=np.float32)
+        mesh.vertices = mesh.vertices + offset
+        np.testing.assert_allclose(np.array(mesh.com), offset, atol=1e-5)
+        self.assertAlmostEqual(mesh.mass, 1.0, places=4)
+
     def test_mesh_index_assignment_recomputes_mass_properties(self):
         """Assigning new indices recomputes the mesh's mass properties."""
         mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
@@ -505,12 +513,20 @@ class TestInertia(unittest.TestCase):
         from newton.utils import remesh_mesh  # noqa: PLC0415
 
         source = newton.Mesh.create_box(1.0, duplicate_vertices=False)
-        proxy = source.copy(vertices=source.vertices * 0.5, recompute_inertia=False)
-        self.assertAlmostEqual(proxy.mass, 8.0, places=4)
+        # a half-sized proxy keeping the source's mass properties, shifted so its COM is not zero
+        offset = np.array([0.3, -0.2, 0.7], dtype=np.float32)
+        proxy = source.copy(vertices=source.vertices * 0.5 + offset, recompute_inertia=False)
+        mass, com, inertia = proxy.mass, np.array(proxy.com), np.array(proxy.inertia)
+        self.assertAlmostEqual(mass, 8.0, places=4)
         remesh_mesh(proxy, method="convex_hull", recompute_inertia=False, inplace=True)
-        self.assertAlmostEqual(proxy.mass, 8.0, places=4)
+        self.assertAlmostEqual(proxy.mass, mass, places=6)
+        np.testing.assert_allclose(np.array(proxy.com), com, atol=1e-6)
+        np.testing.assert_allclose(np.array(proxy.inertia), inertia, rtol=1e-6)
         remesh_mesh(proxy, method="convex_hull", recompute_inertia=True, inplace=True)
+        expected = newton.Mesh(proxy.vertices, proxy.indices)
         self.assertAlmostEqual(proxy.mass, 1.0, places=4)
+        np.testing.assert_allclose(np.array(proxy.com), offset, atol=1e-5)
+        np.testing.assert_allclose(np.array(proxy.inertia), np.array(expected.inertia), rtol=1e-5, atol=1e-7)
 
     def test_hollow_mesh_inertia_uses_requested_thickness(self):
         """Verify hollow mesh inertia uses the requested shell thickness and scale, not the cached shell."""
