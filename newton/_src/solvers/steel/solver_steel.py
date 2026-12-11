@@ -2395,7 +2395,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 follows the PhysX articulation force-drive update in every iteration, so
                 drives are solved together with contacts and limits instead of before them.
                 Without contacts or limits and below the effort limit, the converged row
-                reproduces the implicit drive of ``"augmented"``. Under effort saturation
+                reproduces the implicit drive of ``"augmented"`` at the default ``drive_stiffness_theta``. Under effort saturation
                 the two differ: ``"augmented"`` clamps the explicit drive force before the
                 implicit solve, while the row clamps its accumulated impulse at
                 ``joint_effort_limit * dt``. Drive rows are allocated first in each world, count against
