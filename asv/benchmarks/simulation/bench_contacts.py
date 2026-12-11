@@ -37,7 +37,14 @@ CONVEX_COLLISION_CASES = (
     ("hulls_plane", 56),
     ("mixed_plane", 16),
     ("mixed_plane", 64),
+    # Deeply penetrating hull pairs, as in raw IK poses: nearly every pair
+    # needs overlap refinement. Small batches of such pairs are latency-bound.
+    ("penetrating_hulls", 8),
+    ("penetrating_large_hulls", 8),
 )
+# Vertex counts of the penetrating hull scenes: a typical robot collision hull,
+# and one large enough for accelerated support.
+PENETRATING_HULL_VERTEX_COUNTS = {"penetrating_hulls": 64, "penetrating_large_hulls": 512}
 # Large enough that the split GJK/MPR path is active and its launch is the
 # limit, which the cases above are an order of magnitude too small to reach.
 SPLIT_CONVEX_COLLISION_CASES = (("hulls_split", 4096),)
@@ -155,11 +162,13 @@ def _build_convex_scene(
     *,
     triangle_local_vertices: bool = False,
     ground_plane: bool = False,
+    rock_vertex_counts: tuple[int, ...] = IRREGULAR_ROCK_VERTEX_COUNTS,
+    pair_offset: float = 0.84,
 ) -> newton.Model:
-    """Build replicated isolated convex pairs."""
+    """Build replicated isolated convex pairs whose centers are ``pair_offset`` apart."""
     rocks = [
         _make_irregular_rock(count, 100 + index, triangle_local_vertices)
-        for index, count in enumerate(IRREGULAR_ROCK_VERTEX_COUNTS)
+        for index, count in enumerate(rock_vertex_counts)
     ]
 
     world_builder = newton.ModelBuilder()
@@ -174,7 +183,7 @@ def _build_convex_scene(
         body_a = world_builder.add_body(xform=wp.transform(wp.vec3(x, y, 1.0), wp.quat_from_axis_angle(axis, angle)))
         body_b = world_builder.add_body(
             xform=wp.transform(
-                wp.vec3(x + 0.84, y + 0.03 * ((pair_index % 3) - 1), 1.0),
+                wp.vec3(x + pair_offset, y + 0.03 * ((pair_index % 3) - 1), 1.0),
                 wp.quat_from_axis_angle(axis, -0.7 * angle),
             )
         )
@@ -476,6 +485,13 @@ class FastConvexCollision:
         scene, world_count = case
         if scene == "plane_hulls":
             self.model = _build_plane_convex_scene(world_count)
+        elif scene in PENETRATING_HULL_VERTEX_COUNTS:
+            self.model = _build_convex_scene(
+                world_count,
+                (("hull", "hull"),) * len(MIXED_CONVEX_PAIR_TYPES),
+                rock_vertex_counts=(PENETRATING_HULL_VERTEX_COUNTS[scene],),
+                pair_offset=0.3,
+            )
         else:
             if scene in ("hulls", "hulls_duplicate", "hulls_plane"):
                 pair_types = (("hull", "hull"),) * len(MIXED_CONVEX_PAIR_TYPES)
