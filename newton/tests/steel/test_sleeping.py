@@ -19,7 +19,12 @@ from newton._src.solvers.steel.friction_patches import _FLOOD_MIN_CONTACTS
 from newton._src.solvers.steel.sleeping import _SleepState
 from newton.solvers import SolverBase, SolverSteel
 from newton.tests.steel._fixtures import PROFILE, _advance, _articulations, _parent_wrench_scene
-from newton.tests.unittest_utils import add_function_test, capture_with_cuda_driver, get_cuda_test_devices
+from newton.tests.unittest_utils import (
+    add_function_test,
+    capture_with_cuda_driver,
+    get_cuda_test_devices,
+    get_test_devices,
+)
 
 
 def _response(name: str) -> dict:
@@ -2855,6 +2860,378 @@ def _arm_heap_model(device, worlds=4, heap=(5, 2, 2)):
     model = scene.finalize(device=device)
     model.rigid_contact_max = 4096 * worlds
     return model
+
+
+def test_sleeping_notify_graphable_and_device_only(test: unittest.TestCase, device):
+    """Sleeping notify is device-only, preserves selective waking, and is CUDA-graph capturable."""
+    vb0 = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b0 = vb0.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+    vb0.add_shape_box(body=b0, hx=0.05, hy=0.05, hz=0.05)
+
+    vb1 = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    b1 = vb1.add_body(mass=1.5, inertia=wp.mat33(np.eye(3) * 0.015))
+    vb1.add_shape_box(body=b1, hx=0.06, hy=0.05, hz=0.04)
+
+    world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    world.add_ground_plane()
+    slot_a = world.add_body(xform=wp.transform((0.0, 0.0, 0.05), wp.quat_identity()))
+    world.add_body_variants(slot_a, [vb0, vb1], initial=0)
+    slot_b = world.add_body(xform=wp.transform((0.5, 0.0, 0.05), wp.quat_identity()))
+    world.add_shape_box(body=slot_b, hx=0.05, hy=0.05, hz=0.05)
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.replicate(world, 4)
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, iterations=8, enable_sleeping=True, sleep_quiet_time=0.1)
+
+    swap_flags = (
+        newton.ModelFlags.SHAPE_TYPE_AND_SOURCE
+        | newton.ModelFlags.SHAPE_PROPERTIES
+        | newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+    )
+    test.assertTrue(solver.is_notify_model_changed_graphable(swap_flags))
+    test.assertTrue(
+        solver.is_notify_model_changed_graphable(
+            newton.ModelFlags.JOINT_PROPERTIES
+            | newton.ModelFlags.JOINT_DOF_PROPERTIES
+            | newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+            | newton.ModelFlags.SHAPE_PROPERTIES
+        )
+    )
+    test.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.BODY_PROPERTIES))
+
+    # Selective waking on device with zero host syncs inside _sleeping.notify().
+    pipe = newton.CollisionPipeline(model, broad_phase="sap")
+    contacts = pipe.contacts()
+    s0, s1, ctrl = model.state(), model.state(), model.control()
+    for _ in range(30):
+        pipe.collide(s0, contacts)
+        solver.step(s0, s1, ctrl, contacts, 1.0 / 60.0)
+        s0, s1 = s1, s0
+
+    # Edit mass of body 0 only; _sleeping.notify() must do 0 .numpy() calls and wake only articulation 0.
+    masses = model.body_mass.numpy().copy()
+    masses[0] *= 1.25
+    model.body_mass.assign(masses)
+    solver._sleeping.changed.zero_()
+    sync_count = 0
+    orig_numpy = wp.array.numpy
+
+    def _count_numpy(arr, *args, **kwargs):
+        nonlocal sync_count
+        sync_count += 1
+        return orig_numpy(arr, *args, **kwargs)
+
+    with patch.object(wp.array, "numpy", _count_numpy):
+        solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+    test.assertEqual(sync_count, 0, "Expected 0 host syncs in _sleeping.notify")
+    changed = solver._sleeping.changed.numpy()
+    test.assertEqual(int(changed[0]), 1)
+    test.assertEqual(int(changed[1:].sum()), 0)
+
+    # Scalar view dispatch selects f32/f64 for Warp float scalars/vectors/matrices and u8 for integers.
+    from newton._src.solvers.steel.sleeping import _scalar_view_kind  # noqa: PLC0415
+
+    for dt_f32 in (wp.float32, wp.vec2f, wp.vec3f, wp.mat33f, wp.transformf):
+        test.assertEqual(_scalar_view_kind(dt_f32), "f32")
+    for dt_f64 in (wp.float64, wp.vec3d):
+        test.assertEqual(_scalar_view_kind(dt_f64), "f64")
+    for dt_int in (wp.int32, wp.uint8, wp.bool):
+        test.assertEqual(_scalar_view_kind(dt_int), "u8")
+
+    # Signed zero (+0.0 -> -0.0) and distinct NaN payloads must NOT wake sleeping islands.
+    orig_com = model.body_com.numpy().copy()
+    z_com = np.zeros_like(orig_com, dtype=np.float32)
+    model.body_com.assign(z_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    solver._sleeping.changed.zero_()
+    neg_z_com = z_com.copy()
+    neg_z_com[0, 0] = np.float32(-0.0)
+    model.body_com.assign(neg_z_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0, "Signed zero must not wake islands")
+
+    nan1 = np.frombuffer(bytes.fromhex("0100c07f"), dtype=np.float32)[0]
+    nan2 = np.frombuffer(bytes.fromhex("0200c07f"), dtype=np.float32)[0]
+    nan_com = z_com.copy()
+    nan_com[0, 0] = nan1
+    model.body_com.assign(nan_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    solver._sleeping.changed.zero_()
+    nan_com[0, 0] = nan2
+    model.body_com.assign(nan_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0, "Distinct NaN payloads must not wake islands")
+    model.body_com.assign(orig_com)
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+    # Non-contiguous replacement array must keep backing memory alive and selectively wake only modified body.
+    orig_mass_arr = model.body_mass
+    cur_masses = orig_mass_arr.numpy().copy()
+    doubled = np.zeros(cur_masses.shape[0] * 2, dtype=np.float32)
+    doubled[::2] = cur_masses
+    doubled[2 * 2] *= 1.4  # body 2 only
+    strided_wp = wp.array(doubled, dtype=wp.float32, device=device)[::2]
+    test.assertFalse(strided_wp.is_contiguous)
+    model.body_mass = strided_wp
+    solver._sleeping.changed.zero_()
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    changed_nc = solver._sleeping.changed.numpy()
+    test.assertEqual(int(changed_nc[2]), 1)
+    test.assertEqual(int(changed_nc.sum()), 1)
+    # Restore contiguous array
+    orig_mass_arr.assign(doubled[::2])
+    model.body_mass = orig_mass_arr
+    solver._sleeping.notify(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+    # CUDA-graph capture of tracked-only flags (BODY_INERTIAL_PROPERTIES & SHAPE_PROPERTIES) and variant swap.
+    if wp.get_device(device).is_cuda:
+        # 1) Tracked BODY_INERTIAL_PROPERTIES graph: selective waking & snapshot advancement across replays.
+        with wp.ScopedCapture(device=device) as cap_inertial:
+            solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+        solver._sleeping.changed.zero_()
+        m_edit = model.body_mass.numpy().copy()
+        m_edit[0] *= 1.15
+        model.body_mass.assign(m_edit)
+        wp.capture_launch(cap_inertial.graph)
+        wp.synchronize_device(device)
+        ch1 = solver._sleeping.changed.numpy()
+        test.assertEqual(int(ch1[0]), 1)
+        test.assertEqual(int(ch1[1:].sum()), 0)
+
+        # Replay with no further edits: snapshot must have advanced inside the graph.
+        solver._sleeping.changed.zero_()
+        wp.capture_launch(cap_inertial.graph)
+        wp.synchronize_device(device)
+        test.assertEqual(int(solver._sleeping.changed.numpy().sum()), 0)
+
+        # Replay after editing body 2 only.
+        m_edit[2] *= 1.15
+        model.body_mass.assign(m_edit)
+        wp.capture_launch(cap_inertial.graph)
+        wp.synchronize_device(device)
+        ch3 = solver._sleeping.changed.numpy()
+        test.assertEqual(int(ch3[2]), 1)
+        test.assertEqual(int(ch3.sum()), 1)
+
+        # 2) Tracked SHAPE_PROPERTIES graph: unowned static ground shape edit wakes every sleeping island.
+        with wp.ScopedCapture(device=device) as cap_shape:
+            solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+
+        solver._sleeping.art_awake.zero_()
+        solver._sleeping.body_awake.zero_()
+        mu_edit = model.shape_material_mu.numpy().copy()
+        ground_shapes = np.flatnonzero(model.shape_body.numpy() < 0)
+        test.assertGreater(ground_shapes.size, 0)
+        mu_edit[int(ground_shapes[0])] += 0.1
+        model.shape_material_mu.assign(mu_edit)
+        wp.capture_launch(cap_shape.graph)
+        wp.synchronize_device(device)
+        test.assertTrue(bool(np.all(solver._sleeping.art_awake.numpy() == 1)))
+        test.assertTrue(bool(np.all(solver._sleeping.body_awake.numpy() == 1)))
+
+        # 3) Variant swap (wake-all path) under CUDA graph capture.
+        slot_bodies = wp.array(np.array([0, 2, 4, 6], dtype=np.int32), dtype=wp.int32, device=device)
+        sel = wp.array(np.array([1, 0, 1, 0], dtype=np.int32), dtype=wp.int32, device=device)
+        wmask = wp.array(np.ones(5, dtype=bool), dtype=wp.bool, device=device)
+        f = model.select_body_variants(sel, bodies=slot_bodies)
+        solver.notify_model_changed(f, world_mask=wmask)
+        with wp.ScopedCapture(device=device) as capture:
+            f = model.select_body_variants(sel, bodies=slot_bodies)
+            solver.notify_model_changed(f, world_mask=wmask)
+        wp.capture_launch(capture.graph)
+        wp.synchronize_device(device)
+
+
+def test_sleeping_notify_float16_attributes(test, device):
+    """Half-precision scalar/vector/matrix attributes use NaN-aware numeric diffs on eager and graphed paths."""
+    from newton._src.solvers.steel.sleeping import _scalar_view_kind  # noqa: PLC0415
+
+    for dt_f16 in (
+        wp.float16,
+        wp.vec2h,
+        wp.vec3h,
+        wp.vec4h,
+        wp.mat22h,
+        wp.mat33h,
+        wp.mat44h,
+        wp.quath,
+        wp.transformh,
+        wp.spatial_vectorh,
+        wp.spatial_matrixh,
+    ):
+        test.assertEqual(_scalar_view_kind(dt_f16), "f16")
+    for dt_int16 in (wp.uint16, wp.int16):
+        test.assertEqual(_scalar_view_kind(dt_int16), "u8")
+
+    def _build_f16_scene():
+        builder = newton.ModelBuilder()
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="h_scalar",
+                dtype=wp.float16,
+                frequency=newton.Model.AttributeFrequency.BODY,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                namespace="user",
+                notify_flags=newton.ModelFlags.BODY_INERTIAL_PROPERTIES,
+            )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="h_vec",
+                dtype=wp.vec3h,
+                frequency=newton.Model.AttributeFrequency.BODY,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                namespace="user",
+                notify_flags=newton.ModelFlags.BODY_INERTIAL_PROPERTIES,
+            )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="h_mat",
+                dtype=wp.mat33h,
+                frequency=newton.Model.AttributeFrequency.BODY,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                namespace="user",
+                notify_flags=newton.ModelFlags.BODY_INERTIAL_PROPERTIES,
+            )
+        )
+        box = newton.ModelBuilder()
+        body = box.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
+        box.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_ground_plane()
+        builder.replicate(box, 2)
+        model = builder.finalize(device=device)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, deterministic=True)
+        solver = newton.solvers.SolverSteel(model, **PROFILE)
+        states = [model.state(), model.state()]
+        _advance(pipeline, solver, states, model.control(), 400)
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+        return model, pipeline, solver, states
+
+    pos_zero = np.frombuffer(bytes.fromhex("0000"), dtype=np.float16)[0]
+    neg_zero = np.frombuffer(bytes.fromhex("0080"), dtype=np.float16)[0]
+    nan1 = np.frombuffer(bytes.fromhex("017e"), dtype=np.float16)[0]
+    nan2 = np.frombuffer(bytes.fromhex("027e"), dtype=np.float16)[0]
+
+    def _run_sequence(use_graph: bool):
+        model, pipeline, solver, states = _build_f16_scene()
+        flags = newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+        ctrl = model.control()
+        graph = None
+        if use_graph:
+            with wp.ScopedCapture(device=device) as cap:
+                solver.notify_model_changed(flags)
+            graph = cap.graph
+
+        def _notify():
+            if graph is not None:
+                wp.capture_launch(graph)
+                wp.synchronize_device(device)
+            else:
+                solver.notify_model_changed(flags)
+
+        masks = []
+        for attr_name in ("h_scalar", "h_vec", "h_mat"):
+            arr = getattr(model.user, attr_name)
+            base = np.full(arr.numpy().shape, pos_zero, dtype=np.float16)
+            arr.assign(base)
+            _notify()
+            _advance(pipeline, solver, states, ctrl, 400)
+            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+
+            # +0.0 -> -0.0 must not wake sleepers.
+            solver._sleeping.changed.zero_()
+            neg = base.copy()
+            neg.reshape(2, -1)[0, 0] = neg_zero
+            arr.assign(neg)
+            _notify()
+            _advance(pipeline, solver, states, ctrl, 1)
+            masks.append(
+                (
+                    attr_name + "_signed_zero",
+                    solver._sleeping.changed.numpy().copy(),
+                    solver._sleeping.art_awake.numpy().copy(),
+                    solver._sleeping.body_awake.numpy().copy(),
+                )
+            )
+            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+
+            # Distinct NaN payloads must not wake sleepers.
+            n1 = base.copy()
+            n1.reshape(2, -1)[0, 0] = nan1
+            arr.assign(n1)
+            _notify()
+            _advance(pipeline, solver, states, ctrl, 400)
+            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+
+            solver._sleeping.changed.zero_()
+            n2 = n1.copy()
+            n2.reshape(2, -1)[0, 0] = nan2
+            arr.assign(n2)
+            _notify()
+            _advance(pipeline, solver, states, ctrl, 1)
+            masks.append(
+                (
+                    attr_name + "_nan_payload",
+                    solver._sleeping.changed.numpy().copy(),
+                    solver._sleeping.art_awake.numpy().copy(),
+                    solver._sleeping.body_awake.numpy().copy(),
+                )
+            )
+            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+
+            # Real numeric change on body 0 must wake only body 0.
+            solver._sleeping.changed.zero_()
+            edited = base.copy()
+            edited.reshape(2, -1)[0, 0] = np.float16(1.5)
+            arr.assign(edited)
+            _notify()
+            _advance(pipeline, solver, states, ctrl, 1)
+            masks.append(
+                (
+                    attr_name + "_value_edit",
+                    solver._sleeping.changed.numpy().copy(),
+                    solver._sleeping.art_awake.numpy().copy(),
+                    solver._sleeping.body_awake.numpy().copy(),
+                )
+            )
+            np.testing.assert_array_equal(solver._sleeping.art_awake.numpy(), [1, 0])
+            np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0])
+
+            # Restore base value before next attribute.
+            arr.assign(base)
+            _notify()
+        return masks
+
+    eager_masks = _run_sequence(use_graph=False)
+    if wp.get_device(device).is_cuda:
+        graphed_masks = _run_sequence(use_graph=True)
+        for (e_tag, e_ch, e_art, e_body), (g_tag, g_ch, g_art, g_body) in zip(eager_masks, graphed_masks, strict=True):
+            test.assertEqual(e_tag, g_tag)
+            np.testing.assert_array_equal(g_ch, e_ch, err_msg=f"{e_tag} changed")
+            np.testing.assert_array_equal(g_art, e_art, err_msg=f"{e_tag} art_awake")
+            np.testing.assert_array_equal(g_body, e_body, err_msg=f"{e_tag} body_awake")
+
+
+class TestSteelSleepingGraphNotify(unittest.TestCase):
+    """Sleeping notifications run on device and support CUDA graph capture."""
+
+
+add_function_test(
+    TestSteelSleepingGraphNotify,
+    "test_sleeping_notify_graphable_and_device_only",
+    test_sleeping_notify_graphable_and_device_only,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelSleepingGraphNotify,
+    "test_sleeping_notify_float16_attributes",
+    test_sleeping_notify_float16_attributes,
+    devices=get_test_devices(),
+)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1 @@
+Run `SolverSteel` sleeping model-change notifications on device without host synchronization so `notify_model_changed` and `select_body_variants` can be captured in a CUDA graph with `enable_sleeping=True`.
