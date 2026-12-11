@@ -33,7 +33,6 @@ def _make_sparse_jacobian_dense_dynamics_config(**kwargs: Any) -> SolverKamino.C
         use_fk_solver=False,
         sparse_jacobian=True,
         sparse_dynamics=False,
-        use_collision_detector=False,
         **kwargs,
     )
 
@@ -171,7 +170,7 @@ class TestSolverKaminoJointComplianceBound(NewtonTestCase):
         model = _build_model(
             [("revolute", 1.0e-3, inertia, {"armature": 1.0e-14}), ("revolute", 1.0e-3, inertia, drive)]
         )
-        config = SolverKamino.Config(dynamics_solver="lox", use_collision_detector=False, compute_solution_metrics=True)
+        config = SolverKamino.Config(dynamics_solver="lox", compute_solution_metrics=True)
         solver = SolverKamino(model, config)
         velocities = _rollout(model, solver, np.ones(2), joint_f=np.full(2, torque))
         expected = 1.0 + DT * torque / inertia * np.arange(1, STEPS + 1)[:, None]

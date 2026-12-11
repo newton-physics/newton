@@ -712,9 +712,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 (approximate division and square root). Results change at the
                 floating-point rounding level. Ignored on CPU.
             tendon_max_sweeps: Maximum capstan material-relaxation sweeps per VBD iteration.
-            tendon_settle_tol: Relative final capstan-force residual tolerance [dimensionless].
+            tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
+                Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
-            tendon_settle_atol: Absolute final capstan-force residual tolerance [N].
+            tendon_settle_atol: Absolute projected capstan-force residual tolerance [N].
                 Combined with the relative tolerance; must be finite and nonnegative.
             tendon_activation_tol: Relative radius gap that inactive dynamic rollers must cross before activation.
             tendon_material_direct: Select the linear finite-friction material projection.
@@ -724,8 +725,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
                 Tendons outside its size or compliance range, or without a verified direct result,
                 use sweeps with the configured count and stopping tolerances.
-                Call :meth:`check_tendon_material` on the output State after stepping or CUDA graph replay.
-                Requires at least one iteration and internal rigid-body integration. Not differentiable.
+                Direct mode requires at least one iteration and internal rigid-body integration.
+                The direct solve is not differentiable.
+
+                In either mode, call :meth:`check_tendon_material` on the output state after stepping
+                or replaying a CUDA graph.
 
             collision_pipeline: Optional :class:`~newton.CollisionPipeline`
                 owned by this solver. When given, the solver allocates its own

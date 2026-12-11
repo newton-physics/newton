@@ -43,7 +43,7 @@ Newton Physics
    Custom Attributes <concepts/custom_attributes>
    Solver Observables <concepts/solver_observables>
    Collisions and Contacts <concepts/collisions>
-   Hydroelastic Contacts Tuning <concepts/hydroelastic_tuning>
+   Hydroelastic Contacts <concepts/hydroelastic>
    Deterministic Simulation <concepts/determinism>
    Coupled Solvers <concepts/coupling>
    Actuators <concepts/actuators>
@@ -56,6 +56,7 @@ Newton Physics
    Overview <solvers/index>
    MuJoCo <solvers/mujoco>
    Kamino <solvers/kamino>
+   Style3D <solvers/style3d>
    VBD <solvers/vbd>
    Steel <solvers/steel>
 
@@ -81,8 +82,8 @@ Newton Physics
 
    FAQ <faq>
    Massless Routed Tendons <tendons>
-   Migration Guide <migration>
    Isaac Lab <lab/isaac-lab>
+   Migrating from warp.sim <migration>
 
 
 .. toctree::
