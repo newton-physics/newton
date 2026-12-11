@@ -2492,7 +2492,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with
                 gradients, joint velocity limits, sleeping, the parallel tree, or a joint whose parent is
-                a body outside its articulation (world-parented joints still carry); the attribute of
+                a body of another articulation (world-parented joints still carry); the attribute of
                 the same name reports whether it runs. Off by default: every step then re-derives the kinematics
                 from its input state and publishes through :func:`newton.eval_fk`, as before. With the
                 carry on,
@@ -3493,7 +3493,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         reuse_requested = bool(reuse_kinematics)
         # The carried publication takes a parent's twist from the solver's per-body buffer, which only the parent's
         # own articulation writes; eval_fk reads the parent's body_qd. A model with a joint of any type whose
-        # non-world parent body is outside the joint's articulation keeps publishing through eval_fk.
+        # parent body belongs to another articulation keeps publishing through eval_fk. A parent that no
+        # articulation places stays at rest in that buffer, as both publications treat it.
         outside_parent_joint = False
         if reuse_requested and model.joint_count and model.joint_articulation is not None:
             joint_articulation = model.joint_articulation.numpy()
@@ -3501,7 +3502,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             body_articulation = np.full(max(model.body_count, 1), -1, dtype=np.int64)
             placed = joint_articulation >= 0
             body_articulation[model.joint_child.numpy()[placed]] = joint_articulation[placed]
-            outside = (joint_parent >= 0) & (body_articulation[np.maximum(joint_parent, 0)] != joint_articulation)
+            parent_articulation = np.where(joint_parent >= 0, body_articulation[np.maximum(joint_parent, 0)], -1)
+            outside = (parent_articulation >= 0) & (parent_articulation != joint_articulation)
             outside_parent_joint = bool(np.any(placed & outside))
         self._reuse_kinematics_enabled = bool(
             reuse_requested
