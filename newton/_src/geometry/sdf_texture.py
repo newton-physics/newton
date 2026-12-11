@@ -293,7 +293,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
         @wp.func
         def query_sdf(
-            mesh: wp.uint64,
+            mesh: wp.handle,
             shape_type: wp.int32,
             shape_scale: wp.vec3,
             point: wp.vec3,
@@ -306,7 +306,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
         @wp.func
         def query_sdf(
-            mesh: wp.uint64,
+            mesh: wp.handle,
             shape_type: wp.int32,
             shape_scale: wp.vec3,
             point: wp.vec3,
@@ -319,7 +319,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
         @wp.func
         def query_sdf(
-            mesh: wp.uint64,
+            mesh: wp.handle,
             shape_type: wp.int32,
             shape_scale: wp.vec3,
             point: wp.vec3,
@@ -332,7 +332,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
         @wp.func
         def query_sdf(
-            mesh: wp.uint64,
+            mesh: wp.handle,
             shape_type: wp.int32,
             shape_scale: wp.vec3,
             point: wp.vec3,
@@ -343,7 +343,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def check_subgrid_occupied_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         threshold: wp.vec2f,
@@ -372,7 +372,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def accumulate_subgrid_linearity_error_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         background_sdf: wp.array[float],
@@ -452,7 +452,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def build_coarse_sdf_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         background_sdf: wp.array[float],
@@ -486,7 +486,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def populate_subgrid_texture_float32_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         subgrid_required: wp.array[wp.int32],
@@ -553,7 +553,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def populate_subgrid_texture_uint16_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         subgrid_required: wp.array[wp.int32],
@@ -623,7 +623,7 @@ def _create_source_kernels(source_kind: int, sign_mode: int):
 
     @wp.kernel(module="unique")
     def populate_subgrid_texture_uint8_kernel(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         shape_type: wp.int32,
         shape_scale: wp.vec3,
         subgrid_required: wp.array[wp.int32],
@@ -2074,7 +2074,7 @@ def _build_sparse_sdf(
 
     min_corner_wp = wp.vec3(float(min_corner[0]), float(min_corner[1]), float(min_corner[2]))
     cell_size_wp = wp.vec3(float(cell_size[0]), float(cell_size[1]), float(cell_size[2]))
-    mesh_id = mesh.id if mesh is not None else wp.uint64(0)
+    mesh_id = mesh.id if mesh is not None else wp.handle(0)
     shape_type_wp = wp.int32(shape_type)
     shape_scale_wp = wp.vec3(float(shape_scale[0]), float(shape_scale[1]), float(shape_scale[2]))
 

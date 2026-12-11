@@ -44,6 +44,7 @@ def _project_routes(
     starts: wp.array[int],
     kinds: wp.array[int],
     guide_active: wp.array[bool],
+    guide_active_step: wp.array[bool],
     cone_l: wp.array[int],
     cone_r: wp.array[int],
     caps: wp.array[float],
@@ -67,6 +68,7 @@ def _project_routes(
         starts[tendon + 1] - tendon - 1,
         kinds,
         guide_active,
+        guide_active_step,
         cone_l,
         cone_r,
         caps,
@@ -148,6 +150,7 @@ class _MaterialFixture:
                 model.tendon_start,
                 model.tendon_guide_type,
                 solver.tendon_guide_active,
+                solver.tendon_guide_active_step,
                 solver.tendon_guide_cone_seg_l,
                 solver.tendon_guide_cone_seg_r,
                 solver.tendon_guide_cap_ratio,
@@ -649,6 +652,15 @@ def test_rolling_trial_and_slide(test, device):
             transfer = fixture.transfer.numpy()
             test.assertAlmostEqual(float(transfer[1]), float(trial[0] - expected[0]), delta=1.0e-8)
             np.testing.assert_array_equal(transfer[[0, 2]], 0.0)
+
+    # Route activation already apportions the material for this roller.
+    fixture.solver.tendon_guide_active_step.assign([True, False, True])
+    fixture.set_extension([0.01, 0.01])
+    fixture.set_motion(0.008, 0.001)
+    fixture.launch()
+    test.assertTrue(fixture.accepted.numpy()[0])
+    np.testing.assert_allclose(fixture.solver.tendon_segment_stretch.numpy(), 0.01, atol=1.0e-8)
+    test.assertEqual(fixture.transfer.numpy()[1], 0.0)
 
 
 def test_damped_pinhole_and_disabled_connections(test, device):

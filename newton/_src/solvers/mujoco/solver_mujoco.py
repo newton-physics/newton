@@ -91,6 +91,7 @@ from .kernels import (
     convert_mj_coords_to_warp_kernel,
     convert_mj_particles_to_warp_kernel,
     convert_newton_contacts_to_mjwarp_kernel,
+    convert_qacc_from_mj_kernel,
     convert_qfrc_from_mj_kernel,
     convert_rigid_forces_from_mj_kernel,
     convert_solref,
@@ -631,6 +632,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         QFRC_FRICTIONLOSS = "qfrc_frictionloss"
         """DOF friction-loss constraint forces in Newton generalized-coordinate order."""
 
+        QACC_SMOOTH = "qacc_smooth"
+        """Pre-constraint joint accelerations in Newton generalized-coordinate order.
+
+        MuJoCo Warp only, not with RK4 or sleeping, and only with ``run_qacc_smooth=True``.
+        """
+
         OVERFLOW = "overflow"
         """Per-world capacity-overflow bitmask for the most recent step; see :ref:`mujoco_overflow_observable`."""
 
@@ -684,6 +691,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         :attr:`qfrc_bias`.
         """
 
+        qacc_smooth: wp.array[wp.float32] | None = SolverBase.Observables.field(  # noqa: RUF009
+            dtype=wp.float32,
+            frequency=AttributeFrequency.JOINT_DOF,
+        )
+        """Pre-constraint joint accelerations [m/s² or rad/s²], shape ``(joint_dof_count,)``.
+
+        MuJoCo's ``qacc_smooth``: the acceleration from all forces except
+        constraints, expressed as the time derivative of
+        :attr:`State.joint_qd <newton.State.joint_qd>`. Evaluated at the input
+        state of the step, so it is unavailable with RK4 and requires data
+        synchronization on every step. MuJoCo Warp computes ``qacc_smooth`` only
+        with ``run_qacc_smooth=True``, so the observable requires it. It is also
+        unavailable with sleeping, which zeroes ``qacc_smooth`` of sleeping
+        trees. DOFs of loop joints and kinematic bodies report zero.
+        """
+
         overflow: wp.array[wp.int32] | None = SolverBase.Observables.field(  # noqa: RUF009
             dtype=wp.int32,
             frequency=AttributeFrequency.WORLD,
@@ -723,6 +746,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ObservableKind.QFRC_BIAS,
             ObservableKind.QFRC_CONSTRAINT,
             ObservableKind.QFRC_FRICTIONLOSS,
+            ObservableKind.QACC_SMOOTH,
             ObservableKind.OVERFLOW,
         }
     )
@@ -750,8 +774,17 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         See :ref:`solver_observables` for backend limitations.
         """
         kinds = super().supported_observables
+        if not self.use_mujoco_cpu and (
+            not self.mjw_model.opt.run_qacc_smooth
+            or self.mjw_model.opt.integrator == self._mujoco.mjtIntegrator.mjINT_RK4
+            or self.enable_sleeping
+        ):
+            # MuJoCo Warp skips qacc_smooth unless run_qacc_smooth=True, RK4
+            # evaluates it at an intermediate stage whose state is not retained,
+            # and sleeping trees get zero instead of their acceleration.
+            kinds = kinds.difference({self.ObservableKind.QACC_SMOOTH})
         if self.use_mujoco_cpu:
-            kinds = kinds.difference({self.ObservableKind.OVERFLOW})
+            kinds = kinds.difference({self.ObservableKind.OVERFLOW, self.ObservableKind.QACC_SMOOTH})
             if self.mj_model.opt.integrator not in (
                 self._mujoco.mjtIntegrator.mjINT_EULER,
                 self._mujoco.mjtIntegrator.mjINT_RK4,
@@ -4921,8 +4954,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             run_qacc_smooth: If ``False`` (default), MuJoCo Warp starts its Newton solver from the
                 previous step's acceleration and skips the unconstrained acceleration ``qacc_smooth``
                 and the factorization of the inertia matrix, which makes the step faster. Both are
-                then stale after a step: pass ``True`` to read ``mjw_data.qacc_smooth``, and call
-                ``mujoco_warp.factor_m`` before ``mujoco_warp.solve_m``. MuJoCo Warp computes both
+                then stale after a step: pass ``True`` to read ``mjw_data.qacc_smooth`` or to request
+                :attr:`ObservableKind.QACC_SMOOTH`, and call ``mujoco_warp.factor_m`` before
+                ``mujoco_warp.solve_m``. MuJoCo Warp computes both
                 regardless with the CG solver, noslip iterations, warmstart disabled, no solver
                 iterations, or ``njmax=0``, and native MuJoCo (``use_mujoco_cpu=True``) always does.
 
@@ -5564,6 +5598,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
+        if (
+            self._update_data_interval != 1
+            and isinstance(observables, self.Observables)
+            and observables.is_requested(self.ObservableKind.QACC_SMOOTH)
+        ):
+            raise ValueError(
+                "ObservableKind.QACC_SMOOTH requires synchronizing MuJoCo data from the input state on every step; "
+                "do not pass the deprecated update_data_interval."
+            )
         if self._use_speculative_contacts and (not math.isfinite(dt) or dt <= 0.0):
             raise ValueError("use_speculative_contacts=True requires a finite positive timestep.")
         if self.use_mujoco_cpu:
@@ -7058,6 +7101,35 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         joints_per_world = (
             model.joint_count // model.world_count if single_world_template else model.joint_count // nworld
         )
+        if (
+            is_mjwarp
+            and isinstance(observables, self.Observables)
+            and observables.is_requested(self.ObservableKind.QACC_SMOOTH)
+        ):
+            # Convert with the input state before the readback below, which may overwrite it in place.
+            wp.launch(
+                convert_qacc_from_mj_kernel,
+                dim=(nworld, joints_per_world),
+                inputs=[
+                    mj_data.qacc_smooth,
+                    joints_per_world,
+                    model.joint_type,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    model.joint_child,
+                    model.joint_X_p,
+                    model.joint_X_c,
+                    model.body_com,
+                    model.body_flags,
+                    state_prev.joint_q,
+                    state_prev.joint_qd,
+                    self.mj_q_start,
+                    self.mj_qd_start,
+                ],
+                outputs=[observables.qacc_smooth],
+                device=model.device,
+            )
         mujoco_attrs = getattr(model, "mujoco", None)
         dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
         wp.launch(

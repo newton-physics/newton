@@ -585,7 +585,7 @@ def _patch_fixture(
         shape_transform=wp.array([wp.transform_identity()] * len(shape_bodies), dtype=wp.transform, device=device),
         shape_scale=wp.ones(len(shape_bodies), dtype=wp.vec3, device=device),
         shape_type=wp.zeros(len(shape_bodies), dtype=int, device=device),
-        shape_source_ptr=wp.zeros(len(shape_bodies), dtype=wp.uint64, device=device),
+        shape_source_ptr=wp.zeros(len(shape_bodies), dtype=wp.handle, device=device),
         shape_margin=wp.zeros(len(shape_bodies), dtype=float, device=device),
         shape_gap=wp.zeros(len(shape_bodies), dtype=float, device=device),
         shape_is_solid=wp.ones(len(shape_bodies), dtype=bool, device=device),

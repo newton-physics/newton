@@ -88,3 +88,8 @@ class TendonGuide:
     """Values of declared TENDON_GUIDE-frequency custom attributes."""
     segment_custom_attributes: dict[str, Any] | None = None
     """Values of declared TENDON_SEGMENT-frequency attributes for the incoming span; empty on the first guide."""
+    initial_turns: int | None = None
+    """Extra full turns on the forward arc [0, 2π); zero also engages a dynamic roller initially.
+
+    With ``None``, the roller uses its signed short arc and normal engagement rule.
+    """

@@ -61,7 +61,7 @@ _ALL_COLLIDER_WORLDS = -2
 class Collider:
     """Packed collider parameters and geometry queried during rasterization."""
 
-    collider_mesh: wp.array[wp.uint64]
+    collider_mesh: wp.array[wp.handle]
     """Mesh of the collider. Shape (collider_count,)."""
 
     collider_max_thickness: wp.array[float]
@@ -211,7 +211,7 @@ def _triangle_pseudonormal(q: wp.vec3, e1: wp.vec3, e2: wp.vec3, eps_sq: float):
 
 @wp.func
 def get_average_face_normal(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     point: wp.vec3,
 ):
     """Compute an angle-weighted pseudonormal within an adaptive-distance neighborhood.
@@ -890,7 +890,7 @@ def _make_reflect_kernels(grid):
 
     # Stencil loops index vertices from the containing cell's lower corner, read once outside the loops.
     @fem.cache.dynamic_func(suffix=grid.name)
-    def vertex_index(vertex_grid: wp.uint64, corner: wp.vec3i, res: wp.vec3i, vertex: wp.vec3i, environment: int):
+    def vertex_index(vertex_grid: wp.handle, corner: wp.vec3i, res: wp.vec3i, vertex: wp.vec3i, environment: int):
         """Index of the vertex ``vertex`` away from the lower corner ``corner``, or -1 outside the grid."""
         index = int(-1)
         ijk = corner + vertex
@@ -918,7 +918,7 @@ def _make_reflect_kernels(grid):
 
     @fem.cache.dynamic_kernel(suffix=grid.name)
     def mark_stencil_vertices(
-        vertex_grid: wp.uint64,
+        vertex_grid: wp.handle,
         geo: grid.CellArg,
         h: float,
         node_environment_offsets: wp.array[int],
@@ -983,7 +983,7 @@ def _make_reflect_kernels(grid):
 
     @fem.cache.dynamic_kernel(suffix=grid.name)
     def reflect(
-        vertex_grid: wp.uint64,
+        vertex_grid: wp.handle,
         geo: grid.CellArg,
         h: float,
         values: wp.array[float],

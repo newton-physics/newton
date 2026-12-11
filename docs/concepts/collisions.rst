@@ -2357,10 +2357,11 @@ explicit contact pair decides instead) and then combines the coefficients of
 both shapes by the solver's usual rule, so torsional and rolling coefficients
 take effect only in contacts where a shape's mode enables them. A
 ``SLIDING_ROLLING`` ball on a ``SLIDING`` ground, for example, gets rolling
-resistance but no torsional friction, whatever the ground's ``mu_torsional``
-(for :class:`~newton.solvers.SolverMuJoCo`, see :ref:`mujoco-friction-modes`).
-A rigid contact is only frictionless
-when both shapes are ``NONE``. Particles have no mode and count as ``NONE``,
+resistance but no torsional friction, whatever the ground's ``mu_torsional``.
+A contact can also be frictionless when the solver resolves every enabled
+coefficient to zero. See
+:ref:`mujoco-friction-modes` for how MuJoCo handles zero coefficients.
+Particles have no mode and count as ``NONE``,
 so particle contacts follow the shape's mode, and torsional and rolling
 friction do not act on them because particles do not rotate
 (:class:`~newton.solvers.SolverMuJoCo` flexes keep sliding friction, see
