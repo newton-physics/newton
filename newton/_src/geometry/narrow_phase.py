@@ -4206,7 +4206,7 @@ class NarrowPhase:
                         writer_data,
                         export_num_blocks,
                         int(self.block_dim > 1),
-                        int(self.global_contact_reducer.deterministic),
+                        self.global_contact_reducer.deterministic_packing,
                     ],
                     device=device,
                     block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,

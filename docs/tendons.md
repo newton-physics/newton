@@ -20,7 +20,7 @@ The route geometry follows Müller et al., *Cable Joints* (SCA 2018), and the
 Newton tendon model supports finite capstan friction at circular rollers and
 pinholes. Both {class}`~newton.solvers.SolverXPBD` and
 {class}`~newton.solvers.SolverVBD` consume the same tendon model and mutable
-routing state.
+routing state. Other built-in solvers do not simulate native tendons.
 
 ## Model construction
 
@@ -139,9 +139,9 @@ Both tendon-capable solvers expose these controls:
 - `tendon_max_sweeps`: maximum capstan material-relaxation sweeps per solver
   iteration (default `256`). It accepts positive 32-bit integers; long routes
   may require a larger budget.
-- `tendon_settle_tol`: relative final capstan-force residual tolerance for
+- `tendon_settle_tol`: relative projected capstan-force residual tolerance for
   stopping sweeps early. Zero disables early-out, including the absolute tolerance.
-- `tendon_settle_atol`: absolute final capstan-force residual tolerance in
+- `tendon_settle_atol`: absolute projected capstan-force residual tolerance in
   newtons (default `1.0e-6`). Each guide must satisfy
   `error <= atol + tol * max(T_left, T_right)`. Slipping guides must reach
   the appropriate friction boundary; sticking guides must stay inside it.
@@ -149,6 +149,13 @@ Both tendon-capable solvers expose these controls:
   a depleted span cannot supply more material, but it can receive material again.
 - `tendon_activation_tol`: radius-relative activation gap for dynamic
   rollers. The default is `2.0e-3`.
+
+The sweep tolerances apply before segment rest lengths are stored as float32.
+For a taut segment, a rest-length rounding error changes the reconstructed
+elastic tension by the length error divided by compliance. When damping is
+within its stroke limits, the tension error also includes the length error
+times `damping / dt`. On stiff segments the stored forces can miss the sweep
+tolerance even after the projected forces have converged.
 
 XPBD solves tendon stretch and rolling slip as constraint rows. VBD evaluates
 the same routed material state as body force and positive-semidefinite local
@@ -166,10 +173,28 @@ torque. For pre-tension, set incoming-span `material_length` values shorter than
 their initial free-span lengths; automatic material lengths (`-1`) do not add
 pre-tension.
 
+VBD keeps each roller's local tangent points and capstan ratio fixed during a
+body-color sweep and evaluates segment forces at the current trial poses.
+It updates the route at the next iteration and at the accepted pose. The final
+material update does not move the bodies again, so converged material tensions
+alone do not establish that the body reactions have converged.
+
 XPBD applies `joint_linear_relaxation` to tendon stretch corrections.
 Rolling slip bounds the accumulated spin reaction and applies its change,
 including retraction when tension falls. As with other parallel XPBD
 constraints, relaxation may need adjustment for strongly coupled routes.
+
+### Checking for material failures
+
+With either sweeps or direct projection, call `solver.check_tendon_material(state_out)`
+after stepping or replaying a CUDA graph. The check synchronizes with the device,
+so call it outside graph capture. It raises `RuntimeError` with the world and tendon
+indices if material transfer failed at an accepted pose. For example, an expanding
+wrap can require more material than the tendon contains.
+
+A failed trial pose can recover before the end of the step. A failure at an accepted
+pose stays with the trajectory through later steps and `State.assign()`. Discard
+the invalid results, correct the input, and reset the tendon history before retrying.
 
 ### Direct material projection (experimental)
 
@@ -195,15 +220,8 @@ An unresolved guide connection between two active spans is rejected rather than
 treated as two independent components. In particular, a zero or very short span
 at a pinhole can leave its routing direction undefined.
 
-Call `solver.check_tendon_material(state)` after stepping or replaying a CUDA
-graph, outside capture and before using that trajectory's results. This check
-synchronizes with the device and raises if a material projection failed at an
-accepted pose. Intermediate body iterates can be retried without latching a
-failure. An accepted failure remains in the State through subsequent steps and
-`State.assign()`; a later successful solve does not clear it. Discard the affected
-trajectory, correct its input, and reset its tendon history before retrying.
-Invalid routes, non-finite material data, and material deficits are
-reported with the world and tendon indices.
+Direct projection also reports invalid guide connections and non-finite material data
+through `check_tendon_material()`.
 
 Slack cable can have more than one zero-tension allocation. Direct keeps an
 already feasible allocation. If material must move, it minimizes the sum of
@@ -351,8 +369,9 @@ and reject unsupported semantics rather than silently discard them.
   host synchronization. It does not stop the simulation or repair the material
   budget; reported material lengths and tensions are invalid after this error.
   Direct mode rejects incompatible material bounds, including an activation
-  whose wrapped arc exhausts the available cable. Check its latched failure
-  with `solver.check_tendon_material(state)` as described above.
+  whose wrapped arc exhausts the available cable. In both modes,
+  `solver.check_tendon_material(state)` raises `RuntimeError` with status
+  `BOUND_INCOMPATIBLE` for the affected world and tendon.
 - Fixed roller wraps must remain in `[0, pi]`. Zero wrap is a valid tangent
   boundary; crossing below zero or beyond pi is unsupported and emits a
   diagnostic from the accepted pose. The diagnostic does not repair the route.
