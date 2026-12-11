@@ -1135,8 +1135,10 @@ def mesh_triangle_exceeds_mesh_depth_in_box(
         wp.min(half - wp.abs(p0)),
         wp.max(wp.min(half - wp.abs(p1)), wp.min(half - wp.abs(p2))),
     )
-    # Both depths round at the float32 spacing of the box's extent.
-    slack = 1.0e-5 + 1.0e-6 * wp.max(half)
+    # The triangle is read from world coordinates and the mesh's bounds from its
+    # local frame, so the two depths differ by the float32 spacing of the box's
+    # extent and of the world positions.
+    slack = 1.0e-5 + 1.0e-6 * (wp.max(half) + wp.max(wp.abs(position_a)) + wp.max(wp.abs(position_b)))
     if wp.dot(wp.cross(p1 - p0, p2 - p0), outward) <= 0.0 and travel <= bound + slack:
         # The triangle does not face that way out, so it may take it.
         return False

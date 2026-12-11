@@ -437,6 +437,27 @@ def test_refinement_triangle_inside_wide_box(test, device):
             np.testing.assert_allclose(pa[:, 2], half[2], atol=1.0e-5)
 
 
+def test_refinement_triangle_inside_box_far_from_origin(test, device):
+    """Keep a triangle resting inside a box when both are a kilometer from the origin.
+
+    The triangle's depth is measured from world coordinates, which round by 0.1 mm
+    at 1024 m, and the depth of its mesh's bounding box from the mesh's local frame.
+    The two differ by more than they do at the origin, where the triangle is kept.
+    """
+    half = np.array([1.0, 1.0, 0.1])
+    vertices = np.array([[0.99, -0.2, 0.07999], [-0.99, 0.0, 0.07999], [0.99, 0.2, 0.07999]], dtype=np.float32)
+    for height, swap in product((0.0, 1024.0), (False, True)):
+        with test.subTest(height=height, swap=swap):
+            pose = wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_identity())
+            pa, pb, normals = _contacts(
+                test, device, half, vertices, [0, 1, 2], pose, np.ones(3), swap=swap, triangle=True, ground=pose
+            )
+            spacing = float(np.spacing(np.float32(height + 1.0)))
+            depths = np.sum((pa - pb) * normals, axis=1)
+            np.testing.assert_allclose(depths, half[2] - 0.07999, atol=1.0e-5 + 4.0 * spacing)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+
+
 @wp.kernel(enable_backward=False)
 def _mesh_triangle_box_depth_kernel(
     half: wp.vec3, first: wp.vec3, second: wp.vec3, third: wp.vec3, result: wp.array[wp.vec4]
@@ -696,6 +717,7 @@ for function in (
     test_refinement_triangle_thin_box_face,
     test_refinement_triangle_box_tilted_face,
     test_refinement_triangle_inside_wide_box,
+    test_refinement_triangle_inside_box_far_from_origin,
     test_refinement_zero_area_triangle_box_depth,
     test_refinement_triangle_above_wide_ground,
     test_refinement_resting_box_stack,
