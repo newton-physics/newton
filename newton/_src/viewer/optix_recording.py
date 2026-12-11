@@ -17,6 +17,7 @@ High-profile, yuv420p, fast-start MP4 output plays inline in Slack and browsers.
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import shutil
 import subprocess
@@ -94,8 +95,8 @@ class LiveMp4Recorder:
         return self._proc is not None
 
     @staticmethod
-    def _encoder_args(ffmpeg_exe: str, width: int, height: int) -> list[str]:
-        """H.264 sized for sharing: NVENC constant quality when available, otherwise x264 CRF.
+    def _nvenc_args(ffmpeg_exe: str, width: int, height: int) -> list[str] | None:
+        """Return H.264 NVENC options if the executable can use the hardware encoder.
 
         Quality 28 is about 3x smaller than 18 at SSIM 0.99 on path-traced 1080p footage.
         """
@@ -113,7 +114,31 @@ class LiveMp4Recorder:
                 return ["-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "28", "-b:v", "0"]
         except (OSError, subprocess.TimeoutExpired):
             pass
-        return ["-c:v", "libx264", "-preset", "medium", "-crf", "26"]
+        return None
+
+    def _select_encoder(self, width: int, height: int) -> tuple[str, list[str]] | None:
+        software = ["-c:v", "libx264", "-preset", "medium", "-crf", "26"]
+        if configured := os.environ.get("IMAGEIO_FFMPEG_EXE"):
+            return configured, self._nvenc_args(configured, width, height) or software
+
+        # A bundled executable can lack NVENC even when the host executable supports it.
+        system = shutil.which("ffmpeg")
+        if system is not None and (args := self._nvenc_args(system, width, height)) is not None:
+            return system, args
+
+        try:
+            import imageio_ffmpeg  # noqa: PLC0415
+
+            bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        except (ImportError, RuntimeError):
+            bundled = None
+        if bundled is not None and bundled != system and (args := self._nvenc_args(bundled, width, height)) is not None:
+            return bundled, args
+
+        fallback = bundled or system
+        if fallback is not None:
+            return fallback, software
+        return None
 
     def start(self, width: int, height: int, fps: float = 60.0, *, show_fps: bool = False) -> Path | None:
         """Start recording to a timestamped file in :data:`OUTPUT_DIRECTORY`.
@@ -122,27 +147,27 @@ class LiveMp4Recorder:
         """
         if self.is_recording:
             return self._output_path
-        try:
-            import imageio_ffmpeg  # noqa: PLC0415
-
-            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        except (ImportError, RuntimeError):
-            ffmpeg_exe = shutil.which("ffmpeg")
-        if ffmpeg_exe is None:
-            logger.warning("Recording requires FFmpeg on PATH or the imageio-ffmpeg package.")
-            return None
         width, height = int(width), int(height)
         if width < 2 or height < 2:
             logger.warning("Recording requires a frame width and height of at least two pixels.")
             return None
+        encoder = self._select_encoder(width, height)
+        if encoder is None:
+            logger.warning("Recording requires FFmpeg on PATH or the imageio-ffmpeg package.")
+            return None
+        ffmpeg_exe, encoder_args = encoder
         self._fps_overlay = _FpsOverlay(height) if show_fps else None
         output_path = OUTPUT_DIRECTORY / f"optix_recording_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.mp4"
         self._fps = max(1.0, float(fps))
+        # Keep reading the pipe while the encoder initializes, without enlarging
+        # the pinned GPU-copy buffers. Limit the queue for high resolutions.
+        input_queue = max(1, min(8, (48 * 1024**2) // (width * height * 3)))
         cmd = [
-            ffmpeg_exe, "-y", "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
+            ffmpeg_exe, "-y", "-thread_queue_size", str(input_queue),
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{width}x{height}", "-r", f"{self._fps:.3f}", "-i", "-", "-an",
             # yuv420p needs even dimensions; High profile with fast start plays inline in Slack.
-            "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2", *self._encoder_args(ffmpeg_exe, width, height),
+            "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2", *encoder_args,
             "-profile:v", "high", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path),
         ]  # fmt: skip
         try:
