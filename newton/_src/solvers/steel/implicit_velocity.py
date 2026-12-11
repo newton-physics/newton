@@ -96,7 +96,8 @@ def eval_velocity_derivative_product(
         for d in range(d0, d1):
             tau_derivative[d] = 0.0
         return
-    s = v_max / x_max
+    # Bounded so a change far below v_max cannot overflow the scale; it then contributes nothing measurable.
+    s = v_max / wp.max(x_max, v_max * 1.0e-30)
     origin = articulation_origin[art]
     for sweep in range(2):
         sign = 1.0
@@ -418,7 +419,7 @@ def eval_velocity_derivative_product_levels(
             tau_derivative[d] = 0.0
             d += threads
         return
-    s = v_max / x_max
+    s = v_max / wp.max(x_max, v_max * 1.0e-30)
     origin = articulation_origin[art]
     l0 = art_level_start[art]
     l1 = art_level_start[art + 1]
