@@ -1037,6 +1037,35 @@ often be improved by attaching a precomputed SDF to the mesh (``mesh.build_sdf(.
    extraction from the grid. For soft contacts, the collision pipeline automatically
    samples the heightfield signed distance and normal.
 
+   Each cell triangle is extruded 1 m downward into a prism for GJK/MPR. Contacts on a
+   prism's extruded side or bottom faces are dropped, because those faces lie inside the
+   terrain and would push a sunken shape sideways. A convex shape is treated as buried when
+   its interior point lies below the surface, and its highest point lies below the terrain
+   height sampled either over the interior point or over the highest point itself. A buried
+   shape gets no prism contacts. Instead, each triangle under it yields one contact along a
+   shared escape direction, whose depth is the distance the shape must travel along that
+   direction to clear the triangle. The escape direction is the mean normal of the faces
+   under the shape when its smallest dot product with any face normal exceeds the
+   smallest dot product for the heightfield's local +Z. This worst-face comparison
+   must hold both under the shape and over its bounded sweep, which must stay on the
+   grid. Each rectangle may cover at most 64 cells; larger footprints or sweeps use
+   +Z. When a planar slope passes these checks, recovery follows the face normal
+   and reports the exact depth. Otherwise, for example in a narrow valley, it uses
+   +Z, along which the shape always leaves the terrain. Outside the grid footprint,
+   recovery pushes along +Z, and only when
+   the shape intersects the top triangle, since the terrain has no side walls there. The
+   heightfield's broad-phase bounds extend 2 m below its lowest sample, so shapes buried
+   deeper than that receive no heightfield contacts.
+   :class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverKamino`, and
+   :class:`~newton.solvers.SolverMuJoCo` with ``use_mujoco_contacts=False`` limit each
+   heightfield contact's penetration recovery target to 1 m/s. Kamino also respects
+   a smaller configured ``contact_recovery_speed`` in SCC and PADMM. MuJoCo reduces
+   the contact stiffness when needed to bound recovery relative to its damping;
+   its native collision path retains MuJoCo's contact settings. These are contact
+   targets rather than bounds on body speed. In XPBD, corrections from several
+   contacts can add up beyond the target when ``rigid_contact_con_weighting`` is
+   disabled.
+
 .. note::
    **SDF** in this table refers to shapes with precomputed SDF data. There is no
    ``GeoType.SDF`` enum value; this row is a conceptual collision mode for shapes

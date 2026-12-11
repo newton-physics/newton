@@ -59,6 +59,7 @@ from typing import Any
 import warp as wp
 
 from .....core.types import override
+from .....geometry.heightfield_recovery import heightfield_recovery_speed
 from ...config import ConfigBase, ConstrainedDynamicsConfig, ConstraintStabilizationConfig
 from ..core.data import DataKamino
 from ..core.math import FLOAT32_EPS, compute_gyroscopic_torque
@@ -813,6 +814,7 @@ def _build_free_velocity_bias_contacts(
     contacts_damping: wp.array[wp.float32],
     shape_stiffness: wp.array[wp.float32],
     shape_damping: wp.array[wp.float32],
+    shape_types: wp.array[wp.int32],
     data_bodies_q_i: wp.array[wp.transformf],
     data_bodies_u_i: wp.array[wp.spatial_vectorf],
     problem_config: wp.array[DualProblemConfigStruct],
@@ -896,7 +898,9 @@ def _build_free_velocity_bias_contacts(
     # NOTE#1: Penetrations are represented as penetration_k < 0
     # NOTE#2: xi corresponds to one-sided Baumgarte-like stabilization
     xi = inv_dt * penetration_k
-    xi_relaxed = wp.max(-config.contact_recovery_speed, coefficient * wp.min(0.0, penetration_k)) + wp.max(0.0, xi)
+    gids = contacts_gid[tid]
+    speed = wp.min(config.contact_recovery_speed, heightfield_recovery_speed(shape_types, gids[0], gids[1]))
+    xi_relaxed = wp.max(-speed, coefficient * wp.min(0.0, penetration_k)) + wp.max(0.0, xi)
 
     # Apply restitution to a separated contact only if it closes within the step, as an impact without
     # the gap allowance; otherwise it would rebound before reaching the surface
@@ -2064,6 +2068,7 @@ class DualProblem:
                     contacts.damping,
                     model.geoms.stiffness,
                     model.geoms.damping,
+                    model.geoms.type,
                     data.bodies.q_i,
                     data.bodies.u_i,
                     self._data.config,
