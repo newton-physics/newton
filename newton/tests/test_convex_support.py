@@ -17,7 +17,10 @@ from newton._src.geometry.support_function import (
     GenericShapeData,
     SupportMapDataProvider,
     _has_verified_hull,
+    _support_map_convex_mesh_exhaustive,
+    create_warp_cooperative_support,
     pack_mesh_ptr,
+    support_map,
     support_map_accelerated,
 )
 from newton._src.sim import builder as builder_module
@@ -53,6 +56,32 @@ def _accelerated_support_kernel(
     provider.support_vertex_offsets = support_vertex_offsets
     provider.support_neighbors = support_neighbors
     result[tid] = support_map_accelerated(shape, directions[tid], provider)
+
+
+_warp_support = create_warp_cooperative_support(support_map)
+
+
+@wp.kernel
+def _warp_support_kernel(
+    mesh_id: wp.uint64,
+    directions: wp.array[wp.vec3],
+    warp_result: wp.array[wp.vec3],
+    serial_result: wp.array[wp.vec3],
+):
+    tid = wp.tid()
+    # One direction per block, which is one warp on CUDA.
+    query = tid / wp.block_dim()
+    shape = GenericShapeData()
+    shape.shape_type = newton.GeoType.CONVEX_MESH
+    shape.scale = wp.vec3(1.0, 2.0, 0.5)
+    shape.auxiliary = pack_mesh_ptr(mesh_id)
+    shape.center = wp.vec3(0.0)
+    shape.shape_index = -1
+    provider = SupportMapDataProvider()
+    point = _warp_support(shape, directions[query], provider)
+    if tid % wp.block_dim() == 0:
+        warp_result[query] = point
+        serial_result[query] = _support_map_convex_mesh_exhaustive(shape, directions[query])
 
 
 @wp.kernel
@@ -170,6 +199,35 @@ class TestConvexSupportAcceleration(unittest.TestCase):
         expected_dot = np.max(directions @ vertices.T, axis=1)
         actual_dot = np.einsum("ij,ij->i", result.numpy(), directions)
         np.testing.assert_allclose(actual_dot, expected_dot, rtol=2.0e-6, atol=2.0e-6)
+
+    def test_warp_cooperative_support_matches_serial_scan(self):
+        """Return the serial scan's first maximizing vertex from a warp-wide scan."""
+        mesh = newton.Mesh.create_sphere(
+            0.5,
+            num_latitudes=12,
+            num_longitudes=24,
+            compute_normals=False,
+            compute_uvs=False,
+            compute_inertia=False,
+        )
+        rng = np.random.default_rng(7)
+        directions = rng.normal(size=(512, 3)).astype(np.float32)
+        # Axis directions hit ties between the sphere's pole and ring vertices.
+        directions[:6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+        device = wp.get_device()
+        mesh_id = mesh.finalize(device=device)
+        warp_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
+        serial_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
+        block_dim = 32 if device.is_cuda else 1
+        wp.launch(
+            _warp_support_kernel,
+            dim=len(directions) * block_dim,
+            inputs=[mesh_id, wp.array(directions, dtype=wp.vec3, device=device)],
+            outputs=[warp_result, serial_result],
+            block_dim=block_dim,
+            device=device,
+        )
+        np.testing.assert_array_equal(warp_result.numpy(), serial_result.numpy())
 
     def test_nonconvex_topology_falls_back(self):
         """Reject acceleration data for unsupported nonconvex topology."""
