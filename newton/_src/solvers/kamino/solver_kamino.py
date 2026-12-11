@@ -339,6 +339,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         the angular velocity of every dynamic body by ``max(1 - angular_velocity_damping * dt, 0)``,
         so a rate above ``1 / dt`` stops the spin within one step instead of reversing it.
         This can help stabilize simulations with large time steps or high angular velocities.
+        Damping is applied after the constraint solve, and bodies with joints may pick up a small
+        velocity error that constraint stabilization corrects in later steps.
         Must be finite and non-negative. Defaults to `0.0` (no damping).
         """
 
