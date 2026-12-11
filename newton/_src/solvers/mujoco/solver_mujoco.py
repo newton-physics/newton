@@ -5117,6 +5117,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         The control kernel uses this to read the current world's child-anchor rotation from
         ``joint_X_c[world * joints_per_world + jnt % joints_per_world]``.
         Shape ``[nu]``, dtype ``int32``."""
+        self._mjc_actuator_effort_limited: wp.array2d[wp.int32] | None = None
+        """``1`` for BALL-joint actuators whose force range follows ``joint_effort_limit`` at runtime
+        (MuJoCo force-limits the actuator and that world did not author the range), ``0`` otherwise.
+        Shape ``[world_count, nu]``, dtype ``int32``."""
         self.mjc_eq_to_newton_eq: wp.array2d[wp.int32] | None = None
         """Mapping from MuJoCo [world, eq] to Newton equality constraint index.
 
@@ -6484,6 +6488,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 joint_target = self.mjc_actuator_ctrl_source.numpy() == 0
                 self.mj_model.actuator_gainprm[joint_target] = self.mjw_model.actuator_gainprm.numpy()[0, joint_target]
                 self.mj_model.actuator_biasprm[joint_target] = self.mjw_model.actuator_biasprm.numpy()[0, joint_target]
+                self.mj_model.actuator_forcerange[joint_target] = self.mjw_model.actuator_forcerange.numpy()[
+                    0, joint_target
+                ]
             if update_force:
                 self.mj_model.dof_frictionloss[:] = self.mjw_model.dof_frictionloss.numpy()[0]
                 self.mj_model.dof_damping[:] = self.mjw_model.dof_damping.numpy()[0]
@@ -7263,38 +7270,98 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         model: Model,
         selected_bodies: np.ndarray,
         colliding_shapes: np.ndarray,
+        honor_collision_groups: bool = False,
     ):
-        """For shape collision filter pairs, find body collision filter pairs that are contained within."""
+        """Find body pairs whose colliding shape pairs are all excluded.
 
-        shape_set = set(colliding_shapes)
+        A shape pair is excluded when it is filtered or, with
+        ``honor_collision_groups``, when its collision groups reject it. Graph-color
+        masks do not encode group exclusions, so the color fallback needs them as
+        body excludes; exact and preserved masks already enforce the groups. With
+        ``honor_collision_groups``, world-owned shapes take part as body ``-1``,
+        which maps to MuJoCo's world body.
+        """
+        # A body pair is excluded when it has colliding shape pairs and none of
+        # them can collide. Owners without colliding shapes need no exclude, so
+        # only owners of colliding shapes get a row.
+        if not honor_collision_groups and len(model.shape_collision_filter_pairs) == 0:
+            return []
+        owners = np.append(selected_bodies, -1) if honor_collision_groups else np.asarray(selected_bodies)
+        owner_row = np.full(model.body_count + 1, -1, dtype=np.int64)  # index -1 is the world
+        owner_row[owners] = np.arange(len(owners))
+        shapes = np.asarray(colliding_shapes, dtype=np.int64)
+        shape_row = owner_row[model.shape_body.numpy()[shapes]]
+        keep = shape_row >= 0
+        if honor_collision_groups:
+            # Group-0 shapes get zero color masks and never collide; they need no exclude.
+            keep &= model.shape_collision_group.numpy()[shapes] != 0
+        shapes, shape_row = shapes[keep], shape_row[keep]
+        rows, shape_row = np.unique(shape_row, return_inverse=True)
+        row_count = len(rows)
+        if row_count < 2:
+            return []
+        groups = model.shape_collision_group.numpy()[shapes]
 
-        body_shapes = {}
-        for body in selected_bodies:
-            shapes = model.body_shapes[body]
-            shapes = [s for s in shapes if s in shape_set]
-            if shapes:
-                body_shapes[body] = shapes
+        # Filtered pairs between different rows. The sparse filter set spans every
+        # replicated world; read it only when it is smaller than the candidate
+        # pairs of these shapes.
+        local_shape = np.full(model.shape_count, -1, dtype=np.int64)
+        local_shape[shapes] = np.arange(len(shapes))
+        if len(shapes) * (len(shapes) - 1) // 2 < len(model.shape_collision_filter_pairs):
+            first, second = np.triu_indices(len(shapes), k=1)
+            cross = shape_row[first] != shape_row[second]
+            first, second = first[cross], second[cross]
+            filtered = model.shape_collision_filter_mask(np.stack((shapes[first], shapes[second]), axis=1))
+            first, second = first[filtered], second[filtered]
+        else:
+            pairs = local_shape[model.shape_collision_filter_pairs_array()]
+            pairs = pairs[(pairs[:, 0] >= 0) & (pairs[:, 1] >= 0)]
+            pairs = pairs[shape_row[pairs[:, 0]] != shape_row[pairs[:, 1]]]
+            first, second = pairs[:, 0], pairs[:, 1]
+        row_a, row_b = shape_row[first], shape_row[second]
+        low, high = np.minimum(row_a, row_b), np.maximum(row_a, row_b)
+        if honor_collision_groups:
+            # Group rejections can exclude row pairs without any filter, so count
+            # allowed and filtered-but-allowed pairs for every row pair.
+            positive, negative = groups > 0, groups < 0
+            positive_count = np.bincount(shape_row[positive], minlength=row_count)
+            negative_count = np.bincount(shape_row[negative], minlength=row_count)
+            # Positive groups meet their own group and every negative group;
+            # negative groups meet every nonzero group except their own.
+            allowed = (
+                np.outer(positive_count, negative_count)
+                + np.outer(negative_count, positive_count)
+                + np.outer(negative_count, negative_count)
+                + SolverMuJoCo._same_group_pair_counts(shape_row[positive], groups[positive], row_count)
+                - SolverMuJoCo._same_group_pair_counts(shape_row[negative], groups[negative], row_count)
+            )
+            weights = SolverMuJoCo._groups_collide(groups[first], groups[second])
+            filtered_allowed = np.bincount(low * row_count + high, weights=weights, minlength=row_count * row_count)
+            rows_a, rows_b = np.triu_indices(row_count, k=1)
+            excluded = allowed[rows_a, rows_b] == filtered_allowed[rows_a * row_count + rows_b]
+            rows_a, rows_b = rows_a[excluded], rows_b[excluded]
+        else:
+            # Only row pairs with filters can be fully filtered: compare their filter
+            # counts with their shape-pair counts, without dense row matrices.
+            shape_count = np.bincount(shape_row, minlength=row_count)
+            keys, filtered_count = np.unique(low * row_count + high, return_counts=True)
+            rows_a, rows_b = np.divmod(keys, row_count)
+            excluded = filtered_count == shape_count[rows_a] * shape_count[rows_b]
+            rows_a, rows_b = rows_a[excluded], rows_b[excluded]
+        return [(int(owners[rows[a]]), int(owners[rows[b]])) for a, b in zip(rows_a, rows_b, strict=True)]
 
-        # Bodies without collision geoms cannot collide and need no excludes.
-        selected_bodies = [body for body in selected_bodies if body in body_shapes]
-
-        # Batch all candidate shape pairs into one bulk filter query; per-pair
-        # membership calls dominate this loop for large body selections.
-        bodies_a, bodies_b = np.triu_indices(len(selected_bodies), k=1)
-        candidate_pairs = []
-        pair_counts = np.empty(len(bodies_a), dtype=np.int64)
-        for k, (body_a, body_b) in enumerate(zip(bodies_a, bodies_b, strict=True)):
-            shapes_1 = body_shapes[selected_bodies[body_a]]
-            shapes_2 = body_shapes[selected_bodies[body_b]]
-            pair_counts[k] = len(shapes_1) * len(shapes_2)
-            candidate_pairs.extend((shape_1, shape_2) for shape_1 in shapes_1 for shape_2 in shapes_2)
-
-        filtered = model.shape_collision_filter_mask(np.asarray(candidate_pairs, dtype=np.int64).reshape((-1, 2)))
-        # A body pair is excluded when every one of its shape pairs is filtered.
-        unfiltered_cumulative = np.concatenate(([0], np.cumsum(~filtered)))
-        segment_ends = np.cumsum(pair_counts)
-        excluded = unfiltered_cumulative[segment_ends] == unfiltered_cumulative[segment_ends - pair_counts]
-        return [(selected_bodies[bodies_a[k]], selected_bodies[bodies_b[k]]) for k in np.flatnonzero(excluded)]
+    @staticmethod
+    def _same_group_pair_counts(shape_row: np.ndarray, groups: np.ndarray, row_count: int) -> np.ndarray:
+        """Count shape pairs that share a collision group, per pair of rows."""
+        counts = np.zeros((row_count, row_count), dtype=np.int64)
+        if len(groups) == 0:
+            return counts
+        (group, row), size = np.unique(np.stack((groups, shape_row)), axis=1, return_counts=True)
+        starts = np.flatnonzero(np.diff(group, prepend=group[0] - 1))
+        for begin, end in zip(starts, [*starts[1:], len(group)], strict=True):
+            members = row[begin:end]
+            counts[np.ix_(members, members)] += np.outer(size[begin:end], size[begin:end])
+        return counts
 
     @staticmethod
     def _compile_newton_collision_masks(model: Model, selected_shapes: np.ndarray):
@@ -7413,12 +7480,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # edges representing colliding shape pairs
         candidate_pairs = np.stack((selected_shapes[shape_a], selected_shapes[shape_b]), axis=1)
         filtered = model.shape_collision_filter_mask(candidate_pairs)
-        group_a, group_b = cgroup[shape_a], cgroup[shape_b]
-        group_allowed = (group_a != 0) & (group_b != 0)
-        group_allowed &= ((group_a > 0) & ((group_a == group_b) | (group_b < 0))) | (
-            (group_a < 0) & (group_a != group_b)
-        )
-        edge_mask = ~filtered & group_allowed
+        edge_mask = ~filtered & SolverMuJoCo._groups_collide(cgroup[shape_a], cgroup[shape_b])
         graph_edges = np.stack((shape_a[edge_mask], shape_b[edge_mask]), axis=1).astype(np.int32)
         shape_color = np.zeros(model.shape_count, dtype=np.int32)
         if len(graph_edges) > 0:
@@ -7438,6 +7500,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 )
 
         return shape_color
+
+    @staticmethod
+    def _groups_collide(group_a: np.ndarray, group_b: np.ndarray) -> np.ndarray:
+        """Apply Newton's collision-group rule elementwise.
+
+        Group 0 collides with nothing, a positive group collides with itself and
+        with negative groups, and a negative group collides with every group
+        except itself.
+        """
+        allowed = (group_a != 0) & (group_b != 0)
+        return allowed & (
+            ((group_a > 0) & ((group_a == group_b) | (group_b < 0))) | ((group_a < 0) & (group_a != group_b))
+        )
 
     @staticmethod
     def _collision_color_masks(color: int) -> tuple[int, int]:
@@ -8555,6 +8630,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     colliding_shapes,
                     visualize_graph=False,
                     shape_labels=model.shape_label,
+                )
+                body_filters = self._find_body_collision_filter_pairs(
+                    model,
+                    selected_bodies,
+                    colliding_shapes,
+                    honor_collision_groups=True,
                 )
 
         mesh_export_cache = {}
@@ -9825,6 +9906,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # exported as excludes, which also hold when one body is static. A per-world mesh layout
         # exports no excludes; its per-slot masks carry the same pairs.
         spec.option.disableflags = spec.option.disableflags | int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
+        # ``spec.bodies`` rebuilds the body list on each access; read the names once.
         for b1, b2 in body_filters:
             mb1, mb2 = body_mapping[b1], body_mapping[b2]
             spec.add_exclude(bodyname1=mj_bodies[mb1].name, bodyname2=mj_bodies[mb2].name)
@@ -9888,6 +9970,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
         actuator_custom_attr_idx = np.full(len(mjc_actuator_ctrl_source_list), -1, dtype=np.int32)
+        # Ball actuators follow joint_effort_limit in each world unless that world authored the force range.
+        actuator_effort_limited = np.zeros((model.world_count, len(mjc_actuator_ctrl_source_list)), dtype=np.int32)
+        jt_has_forcerange_rows = get_custom_attribute("actuator_has_forcerange")
+        actuators_per_world = max(model.custom_frequency_counts.get("mujoco:actuator", 0) // model.world_count, 1)
         for actuator, (ctrl_source, newton_idx) in enumerate(
             zip(mjc_actuator_ctrl_source_list, mjc_actuator_to_newton_idx_list, strict=True)
         ):
@@ -9900,6 +9986,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 info = joint_target_ranges.get((dof, is_position))
                 if info is not None:
                     actuator_custom_attr_idx[actuator] = info["actuator_idx"]
+                if ball_joint >= 0:
+                    actuator_effort_limited[:, actuator] = 1
+                    if info is not None and jt_has_forcerange_rows is not None:
+                        rows = np.arange(model.world_count) * actuators_per_world + info["actuator_idx"]
+                        actuator_effort_limited[:, actuator] = jt_has_forcerange_rows[rows] == 0
             elif newton_idx >= 0:
                 actuator_custom_attr_idx[actuator] = newton_idx
 
@@ -9942,6 +10033,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self.mjc_actuator_to_target_q_axis_idx = None
             self.mjc_actuator_to_newton_ball_jnt = None
             self.mjc_actuator_to_newton_actuator_idx = None
+            self._mjc_actuator_effort_limited = None
 
         # MuJoCo has no prescribed DOFs. A weld to the world without stiffness or damping
         # locks a kinematic root's acceleration, so it keeps the velocity pushed from Newton.
@@ -9962,6 +10054,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 "ignore", message=r".*is not rigid and has no equality constraints or passive forces"
             )
             self.mj_model = spec.compile()
+        if mjc_actuator_ctrl_source_list:
+            # A force range has no effect on an actuator MuJoCo compiled without a force limit.
+            actuator_effort_limited &= self.mj_model.actuator_forcelimited[None, :]
+            self._mjc_actuator_effort_limited = wp.array(actuator_effort_limited, dtype=wp.int32, device=model.device)
         self._has_site_dependent_constants = bool(
             np.any(self.mj_model.wrap_type == mujoco.mjtWrap.mjWRAP_SITE)
             or np.any(
@@ -10199,6 +10295,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if nmocap > 0:
                 mocap_to_newton_jnt_template = np.full(nmocap, -1, dtype=np.int32)
                 body_mocapid = self.mj_model.body_mocapid
+                # Keep the earliest Newton joint when multiple joints share a child.
+                child_to_first_joint: dict[int, int] = {}
+                for j in range(joints_per_world):
+                    child_to_first_joint.setdefault(int(joint_child[j]), j)
                 for mjc_body in range(nbody):
                     mocap_idx = body_mocapid[mjc_body]
                     if mocap_idx < 0:
@@ -10207,10 +10307,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if newton_body < 0:
                         continue
                     newton_body_template = newton_body % bodies_per_world
-                    for j in range(joints_per_world):
-                        if joint_child[j] == newton_body_template:
-                            mocap_to_newton_jnt_template[mocap_idx] = j
-                            break
+                    mocap_to_newton_jnt_template[mocap_idx] = child_to_first_joint.get(newton_body_template, -1)
                 mapped = mocap_to_newton_jnt_template >= 0
                 jnt_mocap[mocap_to_newton_jnt_template[mapped]] = np.flatnonzero(mapped)
                 mjc_mocap_to_newton_jnt_np = self._tile_world_mapping(
@@ -10247,18 +10344,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Create mjc_jnt_to_newton_jnt: MuJoCo[world, joint] -> Newton joint index
             # selected_joints[idx] is the Newton template joint index
             jnt_to_newton_jnt_template = np.full(njnt, -1, dtype=np.int32)
-            # Invert dof_to_mjc_joint to get mjc_jnt -> template_dof, then find the joint
-            for template_dof, mjc_jnt in enumerate(dof_to_mjc_joint):
-                if mjc_jnt >= 0:
-                    # Find which Newton template joint contains this DOF
-                    # This is the first DOF of the joint, so we can search for it
-                    for _ji, j in enumerate(selected_joints):
-                        j_dof_start = joint_qd_start[j] % dofs_per_world
-                        j_lin_count, j_ang_count = joint_dof_dim[j]
-                        j_dof_end = j_dof_start + j_lin_count + j_ang_count
-                        if j_dof_start <= template_dof < j_dof_end:
+            if dofs_per_world:
+                dof_to_newton_joint = np.full(dofs_per_world, -1, dtype=np.int32)
+                # Fill in reverse order so the first selected joint wins each DOF.
+                for j in reversed(selected_joints):
+                    start = joint_qd_start[j] % dofs_per_world
+                    linear, angular = joint_dof_dim[j]
+                    dof_to_newton_joint[start : start + linear + angular] = j
+                for template_dof, mjc_jnt in enumerate(dof_to_mjc_joint):
+                    if mjc_jnt >= 0:
+                        j = dof_to_newton_joint[template_dof]
+                        if j >= 0:
                             jnt_to_newton_jnt_template[mjc_jnt] = j
-                            break
             mjc_jnt_to_newton_jnt_np = self._tile_world_mapping(jnt_to_newton_jnt_template, nworld, joints_per_world)
             self.mjc_jnt_to_newton_jnt = wp.array(mjc_jnt_to_newton_jnt_np, dtype=wp.int32)
 
@@ -11367,11 +11464,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self.model.joint_target_ke,
                     self.model.joint_target_kd,
                     self.model.joint_target_mode,
+                    self._mjc_actuator_effort_limited,
+                    self.model.joint_effort_limit,
                     dofs_per_world,
                 ],
                 outputs=[
                     self.mjw_model.actuator_biasprm,
                     self.mjw_model.actuator_gainprm,
+                    self.mjw_model.actuator_forcerange,
                 ],
                 device=self.model.device,
             )
