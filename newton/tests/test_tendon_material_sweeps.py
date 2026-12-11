@@ -34,7 +34,7 @@ def solve_material_case(
     internal_anchor=None,
     damping_coefficients=None,
 ):
-    """Hold geometry fixed and exercise the production material-transfer kernel."""
+    """Check material projection and stored-force precision while holding geometry fixed."""
     count = len(tensions)
     length = (
         np.ones(count, dtype=np.float32) if segment_lengths is None else np.asarray(segment_lengths, dtype=np.float32)
@@ -118,6 +118,7 @@ def solve_material_case(
         atol,
         1,
         wp.zeros(count + 1, device=device),
+        wp.full(1, wp.vec2i(0, -1), dtype=wp.vec2i, device=device),
     ]
     wp.launch(solve_tendon_material, dim=1, inputs=inputs, device=device)
     if capture and wp.get_device(device).is_cuda:
@@ -129,7 +130,13 @@ def solve_material_case(
         np.testing.assert_array_equal(rest_gpu.numpy(), eager_rest)
     stretch_np = stretch.numpy()
     result = np.maximum(stretch_np / compliance + damping.numpy(), 0.0)
-    return result, rest_gpu.numpy(), rest, int(sweep_count.numpy()[0])
+    stored_rest = rest_gpu.numpy()
+    stored_force = np.maximum((length - stored_rest) / compliance + damping.numpy(), 0.0)
+    # Hold damping fixed to isolate elastic force error from float32 rest-length writeback.
+    force_resolution = (np.abs(np.spacing(length)) + np.abs(np.spacing(stored_rest))) / compliance
+    force_resolution += 2.0 * np.abs(np.spacing(result))
+    np.testing.assert_array_less(np.abs(stored_force - result), force_resolution)
+    return result, stored_rest, rest, int(sweep_count.numpy()[0])
 
 
 def test_rolling_material_exhaustion_diagnostic(test, device):
@@ -212,9 +219,40 @@ def _run_material_exhaustion_cases(test, device, exhausted):
                         total_material = float(output.tendon_segment_rest_length.numpy().sum()) + arc
                         if exhausted:
                             test.assertGreater(total_material - (free_rest + initial_arc), 1.0e-4)
+                            with test.assertRaisesRegex(RuntimeError, r"BOUND_INCOMPATIBLE.*tendon 0"):
+                                solver.check_tendon_material(output)
+                            solver.check_tendon_material(state)
                         else:
                             test.assertAlmostEqual(total_material, free_rest + initial_arc, delta=2.0e-7)
+                            solver.check_tendon_material(output)
     wp.synchronize_device(device)
+
+
+def test_provisional_wrap_exhaustion(test, device):
+    """Verify that exhaustion at a trial pose leaves a feasible accepted pose valid."""
+    with wp.ScopedDevice(device):
+        model, _ = build_kinematic_rolling_transport()
+    solver = newton.solvers.SolverXPBD(model)
+    state, trial = model.state(), model.state()
+    solver.tendon_segment_rest_length.fill_(0.0005)
+    solver._snapshot_tendon_step_state()
+    solver._prepare_tendon_route(model)
+
+    poses = trial.body_q.numpy()
+    poses[model.tendon_guide_body.numpy()[2], :3] = (0.4 * math.cos(0.02), 0.4 * math.sin(0.02), 0.0)
+    trial.body_q.assign(poses)
+    for pose, accepted in ((trial, False), (state, True)):
+        solver._update_tendon_attachments(model, pose.body_q, 1)
+        solver._update_tendon_cone_rows(model, pose.body_q, accepted)
+        solver._solve_tendon_material(
+            pose.body_q, pose.body_qd, state.body_q, 1.0 / 60.0, damping_from_pose_delta=False, accepted_pose=accepted
+        )
+        if not accepted:
+            # The trial winds 2 mm onto the roller, more than the 1 mm of free material.
+            test.assertAlmostEqual(float(solver.tendon_segment_rest_length.numpy()[1]), 1.0e-6, delta=5.0e-8)
+    solver._save_tendon_history(state)
+    test.assertAlmostEqual(float(state.tendon_segment_rest_length.numpy().sum()), 0.001, delta=1.0e-7)
+    solver.check_tendon_material(state)
 
 
 def test_adaptive_sweeps_exhausted_span(test, device):
@@ -424,6 +462,12 @@ def test_adaptive_sweeps_preserve_small_corrections(test, device):
                 test.assertLessEqual(error, 1.0e-6 + 1.0e-6 * max(left, right))
             test.assertLess(count, 256)
             np.testing.assert_allclose(rest.sum(), initial_rest.sum(), atol=3.0e-7, rtol=0)
+            # Spending the full sweep budget cannot recover precision lost on writeback.
+            _, full_rest, _, full_count = solve_material_case(
+                device, initial, ratios, tol=0.0, segment_compliance=1.0e-8, capture=False
+            )
+            test.assertEqual(full_count, 256)
+            np.testing.assert_array_equal(rest, full_rest)
 
 
 def test_adaptive_sweeps_stop_at_satisfied_projection(test, device):
@@ -721,6 +765,9 @@ class TestTendonMaterialSweeps(unittest.TestCase):
 
 
 devices = get_test_devices()
+add_function_test(
+    TestTendonMaterialSweeps, "test_provisional_wrap_exhaustion", test_provisional_wrap_exhaustion, devices=devices
+)
 add_function_test(
     TestTendonMaterialSweeps,
     "test_solver_entry_points_honor_sweep_budget",

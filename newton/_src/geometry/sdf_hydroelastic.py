@@ -538,8 +538,10 @@ class HydroelasticSDF:
         generate_damping: bool = False
         """Whether to generate hydroelastic contact damping from shape ``kd / ke``.
 
-        False preserves each solver's damping fallback. Set this when constructing
-        the pipeline; explicit penalty solvers may need smaller timesteps when enabled.
+        False exports zero damping. The :ref:`MuJoCo hydroelastic patch response
+        <mujoco-hydroelastic-patch-response>` honors this as zero material damping.
+        Set this when constructing the pipeline; explicit penalty solvers may need
+        smaller timesteps when enabled.
         See :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
         """
 

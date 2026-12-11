@@ -284,6 +284,7 @@ class TendonStateMixin:
                     self.tendon_settle_atol,
                     int(accepted_pose),
                     self._tendon_guide_material_transfer,
+                    self._tendon_material_failure,
                 ]
             )
         wp.launch(kernel, dim=model.tendon_count, inputs=inputs, device=model.device)
@@ -298,7 +299,7 @@ class TendonStateMixin:
         """Raise if material transfer failed at an accepted pose in this trajectory.
 
         .. experimental::
-            This trajectory check is part of the direct material solver API.
+            The ``check_tendon_material()`` method is experimental in both material modes.
 
         This check synchronizes with the device. Call it outside CUDA
         graph capture after stepping or replay, before consuming the result. A
@@ -310,7 +311,7 @@ class TendonStateMixin:
             state: Trajectory to inspect, belonging to this solver's model.
 
         Raises:
-            RuntimeError: An accepted pose has invalid material data or neither direct projection nor fallback succeeded.
+            RuntimeError: At an accepted pose, sweeps added material or the direct solver failed to find a valid result.
         """
         if state._tendon_material_failure is None:
             return
@@ -326,7 +327,7 @@ class TendonStateMixin:
                     where += f", component starting at segment {component}"
                 details.append(f"{TendonMaterialStatus(code).name} ({code}), {where}")
             raise RuntimeError(
-                f"Direct tendon material solve failed: {'; '.join(details)}. Discard the affected trajectory, "
+                f"Tendon material solve failed: {'; '.join(details)}. Discard the affected trajectory, "
                 "correct its input, and reset its tendon history before retrying."
             )
 
@@ -1037,6 +1038,7 @@ class TendonStateMixin:
                 self.tendon_settle_atol,
                 0,
                 self._tendon_guide_material_transfer,
+                self._tendon_material_failure,
             ],
             device=model.device,
         )

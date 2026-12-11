@@ -130,6 +130,27 @@ class TestOBB(unittest.TestCase):
         self.assertEqual(num_xy_at_45deg, 2, "Exactly two OBB axes should be in XY plane at 45° angle")
 
     @requires("scipy")
+    def test_rotated_square_plate(self):
+        """Search rotations about the principal axes when two principal moments are equal."""
+        # A square plate leaves the in-plane principal axes arbitrary, so the tight
+        # box is only found by rotating about the plate normal in the principal frame.
+        plate = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-0.1, 0.1)])
+        rotations = [
+            wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7),
+            wp.quat_from_axis_angle(wp.normalize(wp.vec3(-0.4, 1.0, 0.2)), 2.1),
+            wp.quat_from_axis_angle(wp.normalize(wp.vec3(0.3, -0.5, 1.0)), 1.3),
+        ]
+        for rotation in rotations:
+            with self.subTest(rotation=rotation):
+                vertices = np.array([wp.quat_rotate(rotation, wp.vec3(*p)) for p in plate], dtype=np.float32)
+                tf, extents = compute_inertia_obb(vertices)
+                extents_np = np.array(extents)
+                # 1 degree steps leave at most a few percent above the exact 0.8.
+                self.assertLess(8.0 * np.prod(extents_np), 0.82)
+                local = np.array([wp.transform_point(wp.transform_inverse(tf), wp.vec3(*p)) for p in vertices])
+                self.assertTrue(np.all(np.abs(local) <= extents_np + 1.0e-4))
+
+    @requires("scipy")
     def test_concave_mesh(self):
         """Test OBB computation on a concave shape (L-shaped)."""
         # Create an L-shaped point cloud

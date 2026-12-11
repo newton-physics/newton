@@ -32,8 +32,6 @@ from newton._src.geometry.sdf_texture import (
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
 
-_cuda_available = wp.is_cuda_available()
-
 
 def _make_cache_dir(tag: str) -> Path:
     """Create a fresh, uniquely-named cache directory under ``$TMPDIR``.
