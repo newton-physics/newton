@@ -322,11 +322,13 @@ def build_group_reduction_config(
     topology = model._shape_contact_pair_data
     if shape_pairs is not None:
         pairs = shape_pairs.numpy().reshape(-1, 2)
-        if not np.any(primitive_shapes[pairs[:, 0]] & primitive_shapes[pairs[:, 1]]):
+        primitive_pairs = primitive_shapes[pairs[:, 0]] & primitive_shapes[pairs[:, 1]]
+        if not np.any(primitive_pairs):
             return None, 0, 0
     elif topology is not None:
         if int(topology.count_pairs(primitive_shapes).sum()) == 0:
             return None, 0, 0
+        active = topology._active()
     else:
         # Replacing the model's pair array drops its topology summary; decide from the shape arrays.
         active = ((model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0) & (
@@ -347,9 +349,7 @@ def build_group_reduction_config(
     elif topology is not None:
         group_pair_bound = min(
             int(topology.count_pairs().sum()),
-            build_reduction_group_pair_upper_bound(
-                topology.shape_body, topology.shape_world, topology._active(), shape_group
-            ),
+            build_reduction_group_pair_upper_bound(topology.shape_body, topology.shape_world, active, shape_group),
         )
     else:
         group_pair_bound = build_reduction_group_pair_upper_bound(
@@ -366,7 +366,12 @@ def build_group_reduction_config(
         voxels = int(np.prod(voxel_grids["group_resolution"], axis=1).max(initial=1))
         # Single-collider pairs supply one manifold each. Keep their original sizing heuristic and
         # reserve the full depth fan-out only when a group can aggregate multiple manifolds.
-        primitive_group_sizes = np.bincount(shape_group[primitive_shapes], minlength=group_count)
+        if shape_pairs is None:
+            eligible = active & primitive_shapes
+        else:
+            eligible = np.zeros_like(primitive_shapes)
+            eligible[pairs[primitive_pairs]] = True
+        primitive_group_sizes = np.bincount(shape_group[eligible], minlength=group_count)
         depth_budget = GROUP_AUTO_DEPTH_BUCKETS if primitive_group_sizes.max(initial=0) > 1 else 2
         pair_entries = GROUP_AUTO_BINS_PER_PAIR * voxels * depth_budget
     # Cap in float: an extreme size factor would overflow the integer conversion.
