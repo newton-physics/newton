@@ -470,8 +470,7 @@ class TestBodyPairReductionCounts(unittest.TestCase):
             np.testing.assert_allclose(points[:, :2].max(axis=0), (0.5, 0.5), atol=1e-5)
         self.assertEqual(counts, [counts[0]] * len(counts))
 
-    def test_default_preserves_shallower_interior_patch(self):
-        """Keep a separate shallow touching pad when it shares a reduction cell with a deeper patch."""
+    def _check_default_depth_coverage(self, depth_offset):
         builder = newton.ModelBuilder()
         cfg = builder.default_shape_cfg.copy()
         cfg.gap = 0.0
@@ -489,7 +488,7 @@ class TestBodyPairReductionCounts(unittest.TestCase):
             )
         pad = builder.add_shape_box(
             body,
-            xform=wp.transform((0.02, 0.02, -0.49995), wp.quat_identity()),
+            xform=wp.transform((0.02, 0.02, -0.5 + depth_offset), wp.quat_identity()),
             hx=0.001,
             hy=0.001,
             hz=0.02,
@@ -503,7 +502,40 @@ class TestBodyPairReductionCounts(unittest.TestCase):
         n, s0, s1, *_ = _contact_snapshot(contacts)
         self.assertGreater(n, 0)
         self.assertTrue(np.any((s0 == pad) | (s1 == pad)), "shallower touching pad lost every contact")
-        self.assertGreater(pipeline._body_pair_reducer.stats()["coverage_fallback_contacts"], 0)
+        return pipeline._body_pair_reducer.stats()["coverage_fallback_contacts"]
+
+    def test_default_separates_shallower_interior_patch(self):
+        """Keep a shallow pad in its own depth bucket within a shared voxel."""
+        self.assertEqual(self._check_default_depth_coverage(5.0e-5), 0)
+
+    def test_default_preserves_aliased_depth_bands(self):
+        """A shallow pad four bands away aliases and must trigger coverage fallback."""
+        self.assertGreater(self._check_default_depth_coverage(4.0e-5), 0)
+
+    def test_default_reduces_tilted_compound_plate_contacts(self):
+        """Resolve depth variation across a tilted stack without a frame-wide fallback."""
+        model = _plate_stack_model(worlds=1, plates=4, grid=8)
+        model.shape_gap.fill_(0.001)
+        state = model.state()
+        poses = state.body_q.numpy()
+        poses[:, 2] -= 0.0001 * np.arange(len(poses))
+        poses[1::2, 3:7] = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.002)
+        state.body_q.assign(poses)
+
+        raw = _collide_once(model, state, False)
+        raw_count = int(raw.rigid_contact_count.numpy()[0])
+        self.assertGreater(raw_count, 3000)
+        self.assertLess(raw_count, raw.rigid_contact_max)
+
+        pipeline = _make_pipeline(model, True)
+        reduced = pipeline.contacts()
+        pipeline.collide(state, reduced)
+        kept = int(reduced.rigid_contact_count.numpy()[0])
+        stats = pipeline._body_pair_reducer.stats()
+        self.assertEqual(stats["fallback_frames"], 0)
+        self.assertLess(stats["coverage_fallback_contacts"], raw_count // 5)
+        self.assertGreater(kept, 0)
+        self.assertLess(kept, raw_count // 2)
 
     def test_default_reduces_margin_surface_contacts(self):
         """Reduce a flat sphere patch whose margin surfaces extend beyond its core bounds."""

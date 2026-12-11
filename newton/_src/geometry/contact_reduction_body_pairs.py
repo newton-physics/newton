@@ -58,10 +58,10 @@ Depth is ranked with the canonical signed effective-surface separation
 representative and its sign gates the touching slot family; it never biases
 the ordering inside a spatial slot. Automatic coverage shares the SDF reducer's
 normalized voxel mapping and grid sizing on fixed body-local group bounds.
-Near-contact and speculative layers have independent cells. Cells whose
-separation varies by more than ``1e-5`` of the reference extent
-keep all their contacts. An explicit ``cell_size`` retains the legacy
-projected grid and its length scale.
+Near-contact and speculative layers use independent depth buckets. If
+bands alias into a single bucket and the separation varies by more than
+``1e-5`` of the reference extent, that bucket keeps all its contacts.
+An explicit ``cell_size`` retains the legacy projected grid and its length scale.
 
 Reduction never crosses a normal bin, so multi-patch configurations (a body
 touching floor and wall at once) keep representatives of every patch.  On
@@ -106,8 +106,10 @@ import numpy as np
 import warp as wp
 
 from ..sim.model import Model
-from .contact_reduction import NUM_SPATIAL_DIRECTIONS, compute_voxel_resolution_from_aabb
+from .contact_reduction import compute_voxel_resolution_from_aabb
 from .contact_reduction_global import (
+    GROUP_AUTO_DEPTH_BUCKETS,
+    GROUP_AUTO_VOXEL_BUDGET,
     GROUP_STAT_CELL_CLAMP_EVENTS,
     GROUP_STAT_COUNT,
     GROUP_STAT_COVERAGE_FALLBACK_CONTACTS,
@@ -129,8 +131,6 @@ from .contact_reduction_global import (
 from .flags import ShapeFlags
 from .types import GeoType
 
-# Automatic coverage splits a pair's contacts into a touching and a speculative layer.
-GROUP_DEPTH_LAYERS = 2
 # Normal bins budgeted per group pair: a sizing heuristic, not an occupancy bound.
 GROUP_AUTO_BINS_PER_PAIR = 3
 
@@ -362,9 +362,9 @@ def build_group_reduction_config(
     voxel_grids = {}
     if cell_size is None:
         voxel_grids = build_group_voxel_grids(model, shape_group)
-        # Automatic coverage keys a pair by bin, voxel and depth layer, so each pair owns several entries.
+        # Automatic coverage keys a pair by bin, voxel and depth bucket, so each pair owns several entries.
         voxels = int(np.prod(voxel_grids["group_resolution"], axis=1).max(initial=1))
-        pair_entries = GROUP_AUTO_BINS_PER_PAIR * voxels * GROUP_DEPTH_LAYERS
+        pair_entries = GROUP_AUTO_BINS_PER_PAIR * voxels * GROUP_AUTO_DEPTH_BUCKETS
     # Cap in float: an extreme size factor would overflow the integer conversion.
     capacity_request = min(
         float(max(group_pair_bound * pair_entries, group_budget)) * float(hashtable_size_factor), staging_capacity
@@ -427,7 +427,7 @@ def build_group_voxel_grids(model, shape_group) -> dict:
     for group in np.unique(groups):
         # Each cell already keeps a full footprint, unlike the SDF grid's one
         # depth sample. A coarse budget avoids multiplying small manifolds.
-        resolution[group] = compute_voxel_resolution_from_aabb(lower[group], upper[group], NUM_SPATIAL_DIRECTIONS)
+        resolution[group] = compute_voxel_resolution_from_aabb(lower[group], upper[group], GROUP_AUTO_VOXEL_BUDGET)
     valid = np.all(np.isfinite(lower) & np.isfinite(upper), axis=1)
     lower[~valid] = 0.0
     upper[~valid] = 0.0
