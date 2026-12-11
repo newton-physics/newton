@@ -5533,9 +5533,14 @@ class ModelBuilder:
             convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
                 Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
                 loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
-                welds" in the articulation docs). If False, they are preserved only in the
-                ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-                ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
+                welds" in the articulation docs). A CONNECT to a non-rigid static Xform is treated as a world
+                constraint. A CONNECT between a static Xform and world or another static Xform is skipped. The two
+                authored endpoint positions must coincide in the imported initial pose: ``override_root_xform`` can
+                move a body without moving a static Xform. MuJoCo derives its second anchor from the first and the
+                initial body poses.
+                If False, CONNECT and WELD constraints are preserved only in the ``mujoco:equality_constraint``
+                custom-attribute namespace and finalize under ``model.mujoco.equality_constraint_*``.
+                Joint equalities are always preserved this way.
             mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
             schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
                 Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
