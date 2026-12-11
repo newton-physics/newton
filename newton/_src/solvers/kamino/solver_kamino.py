@@ -1529,6 +1529,11 @@ class SolverKamino(SolverBase, CouplingInterface):
         - ``joint_lambdas_f``: joint Coulomb friction forces, one entry per joint DoF.
         - ``joint_lambdas_tau``: effort-limited actuator forces, one entry per joint DoF.
 
+        This method also registers ``joint_friction_load`` on the model. For PADMM and SCC,
+        a revolute DoF with positive :attr:`~newton.Model.joint_friction` can use this coefficient
+        [m] to add the previous step's radial pin force times the coefficient to its Coulomb
+        friction torque bound. Its default of zero leaves the friction bound unchanged.
+
         Args:
             builder: The model builder to register the custom attributes to.
             fk_actuation_flags: Optional dictionary of {joint_index: fk_actuation_flag} integer flags,
@@ -1579,6 +1584,15 @@ class SolverKamino(SolverBase, CouplingInterface):
                     default=0.0,
                 )
             )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="joint_friction_load",
+                assignment=Model.AttributeAssignment.MODEL,
+                frequency=Model.AttributeFrequency.JOINT_DOF,
+                dtype=wp.float32,
+                default=0.0,
+            )
+        )
         # Register FK custom actuation types
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
