@@ -1076,20 +1076,12 @@ def launch_soft_ef_contacts(
         )
         if compact:
             sdf_fallback_count.zero_()
-        if edge:
-            if compact:
-                kernel = classify_soft_edge_contacts
-            elif contacts.requires_grad:
-                kernel = create_soft_edge_contacts
-            else:
-                kernel = create_soft_edge_contacts_fwd
+        if compact:
+            kernel = classify_soft_edge_contacts if edge else classify_soft_face_contacts
+        elif contacts.requires_grad:
+            kernel = create_soft_edge_contacts if edge else create_soft_face_contacts
         else:
-            if compact:
-                kernel = classify_soft_face_contacts
-            elif contacts.requires_grad:
-                kernel = create_soft_face_contacts
-            else:
-                kernel = create_soft_face_contacts_fwd
+            kernel = create_soft_edge_contacts_fwd if edge else create_soft_face_contacts_fwd
         wp.launch(
             kernel,
             dim=n_pairs,

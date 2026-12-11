@@ -13,7 +13,7 @@ import warp as wp
 
 import newton
 import newton.solvers
-from newton._src.geometry import soft_contacts_mesh
+from newton._src.geometry import soft_contacts_heightfield, soft_contacts_mesh
 from newton._src.geometry.sdf_texture import SLOT_LINEAR, TextureSDFData
 from newton._src.geometry.soft_contacts_sdf import (
     _closest_edge_plane,
@@ -449,7 +449,9 @@ def test_large_heightfield_task_contacts(test, device):
 
     expected = records(reference)
     contacts = pipeline.contacts()
-    pipeline.collide(state, contacts)
+    with wp.Tape() as tape:
+        pipeline.collide(state, contacts)
+    test.assertNotIn(soft_contacts_heightfield.find_heightfield_task_contacts, [launch[0] for launch in tape.launches])
     np.testing.assert_allclose(records(contacts), expected, atol=1.0e-6)
     counts, offsets, _winners = contacts._soft_heightfield_work
     np.testing.assert_array_equal(counts.numpy(), (4, 0, 0, 4, 0))

@@ -3353,9 +3353,9 @@ class CollisionPipeline:
         hardcoded ``record_tape=False`` internally.  The differentiable
         soft-contact generation kernels are recorded on the tape so that
         gradients flow through ``state.body_q`` and ``state.particle_q``.
-        With ``enable_rigid_soft_full_surface_contact``, the edge and face
-        kernels are differentiable and recorded only when ``requires_grad``
-        is true; otherwise forward-only variants run with
+        With ``enable_rigid_soft_full_surface_contact``, the SDF edge and
+        face kernels are differentiable and recorded only when
+        ``requires_grad`` is true; otherwise forward-only variants run with
         ``record_tape=False``.
         Call :func:`newton.eval_rigid_contact_kinematics` after collision
         detection for differentiable rigid-contact quantities.
