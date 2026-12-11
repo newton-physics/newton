@@ -3786,8 +3786,8 @@ SYM3_EIG_SWEEPS = 4
 def _sym3_eig_rows(G: wp.mat33) -> wp.mat33:
     """Return the eigenvectors of a symmetric 3x3 matrix as rows, sorted by decreasing eigenvalue.
 
-    Cyclic Jacobi (:data:`SYM3_EIG_SWEEPS` sweeps). Each row's largest-magnitude component is made positive, so the
-    basis does not flip sign between steps.
+    Cyclic Jacobi (:data:`SYM3_EIG_SWEEPS` sweeps). Each row's largest-magnitude component is made positive, which fixes
+    the sign for a given input; a row can still flip sign between steps when its largest component changes.
     """
     a = G
     V = wp.identity(n=3, dtype=float)

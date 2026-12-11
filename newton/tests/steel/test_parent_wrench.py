@@ -539,6 +539,14 @@ def test_parent_wrench_of_a_tilted_driven_loop(test, device):
                         test.assertGreater(driven, 0.05)
                         for joint in (2, 3):
                             test.assertLess(abs(torques[joint]), 1.0e-2 * driven)
+                if closure == "revolute":
+                    # The hinge rows' couples act along their stored directions: unit, orthogonal and normal to the
+                    # hinge, whichever basis built them.
+                    hinge = np.array(wp.quat_rotate(orientation, axis))
+                    dirs = solver._connect_row_dir.numpy()[0, 3:5].astype(np.float64)
+                    np.testing.assert_allclose(np.linalg.norm(dirs, axis=1), 1.0, atol=1.0e-5)
+                    np.testing.assert_allclose(dirs @ hinge, 0.0, atol=1.0e-5)
+                    test.assertLess(abs(float(dirs[0] @ dirs[1])), 1.0e-5)
 
 
 def test_parent_wrench_of_a_load_held_by_closures(test, device):
@@ -919,6 +927,62 @@ def test_closure_force_uses_the_row_lever_far_from_the_origin(test, device):
     # A unit force along y at the anchors' common point, 0.15 mm along x from both hinges.
     expected = [[0.0, 1.0, 0.0, 0.0, 0.0, lever], [0.0, -1.0, 0.0, 0.0, 0.0, -lever]]
     np.testing.assert_allclose(wrench.numpy(), expected, rtol=1.0e-5, atol=1.0e-12)
+
+
+def test_closure_couples_follow_the_row_directions(test, device):
+    """Report a REVOLUTE closure's hinge-row impulses as couples along each row's stored direction.
+
+    With rows rotated off the world axes, as the eigenbasis leaves them, the parent takes ``+sum(e_i * lambda_i *
+    inv_norm_i / dt)`` and the child the negative; zero impulses report nothing.
+    """
+
+    def ints(values):
+        return wp.array(values, dtype=wp.int32, device=device)
+
+    zero = ints([0])
+    turn = np.array(wp.quat_to_matrix(wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.9))).reshape(3, 3)
+    dirs = np.zeros((1, 6, 3))
+    dirs[0, :3] = turn
+    dirs[0, 3:5] = turn[:2]  # two hinge rows normal to the turned hinge axis turn[2]
+    inv_norm = np.array([[0.0, 0.0, 0.0, 2.0, 0.5, 0.0]])
+    row_type = wp.array([[int(PGS_CONSTRAINT_TYPE_CONNECT)] * 5], dtype=wp.int32, device=device)
+    dt = 0.01
+    for name, hinge_impulses in (("loaded", (0.3, -0.7)), ("zero impulses", (0.0, 0.0))):
+        with test.subTest(case=name):
+            impulses = np.zeros((1, 5), dtype=np.float32)
+            impulses[0, 3:5] = hinge_impulses
+            wrench = wp.zeros(2, dtype=wp.spatial_vector, device=device)
+            wp.launch(
+                accumulate_connect_wrenches_from_impulses,
+                dim=1,
+                inputs=[
+                    zero,  # connect_slot
+                    zero,  # connect_art
+                    zero,  # connect_body_p
+                    ints([1]),  # connect_body_c
+                    zero,  # connect_joint
+                    ints([5]),  # connect_rows
+                    wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
+                    wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
+                    zero,  # connect_at_midpoint
+                    wp.zeros((1, 2), dtype=wp.vec3, device=device),  # connect_lever
+                    wp.array(inv_norm, dtype=float, device=device),
+                    wp.array(dirs, dtype=wp.vec3, device=device),
+                    zero,  # art_to_world
+                    wp.array([wp.transform_identity()] * 2, dtype=wp.transform, device=device),
+                    ints([0, 0]),  # body_to_articulation
+                    wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_origin
+                    ints([5]),  # world_constraint_count
+                    row_type,
+                    wp.array(impulses, dtype=wp.float32, device=device),
+                    1.0 / dt,
+                ],
+                outputs=[wrench],
+                device=device,
+            )
+            couple = sum(dirs[0, 3 + i] * hinge_impulses[i] * inv_norm[0, 3 + i] / dt for i in range(2))
+            expected = [[0.0, 0.0, 0.0, *couple], [0.0, 0.0, 0.0, *-couple]]
+            np.testing.assert_allclose(wrench.numpy(), expected, rtol=1.0e-5, atol=1.0e-6)
 
 
 def test_parent_wrench_of_a_near_redundant_closure(test, device):
@@ -1312,6 +1376,7 @@ for _name in (
     "test_closure_force_uses_the_row_builder_norm",
     "test_open_closure_force_acts_where_the_rows_do",
     "test_closure_force_uses_the_row_lever_far_from_the_origin",
+    "test_closure_couples_follow_the_row_directions",
     "test_parent_wrench_matches_inverse_dynamics_on_every_path",
     "test_parent_wrench_excludes_joint_armature",
     "test_parent_wrench_of_a_contact_stop_with_armature",

@@ -4530,19 +4530,7 @@ def test_closure_rows_do_not_depend_on_the_launch_shape(test, device):
     depend on either, so BALL, REVOLUTE and FIXED closures in two articulation size groups give the same trajectory for
     every block size.
     """
-    template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    _add_closure_ladder(template, units=3)
-    tips = _add_closure_ladder(template, units=2)
-    # A weld between the small ladder's two unit tips, whose anchors coincide in the rest pose.
-    template.add_joint_fixed(
-        tips[0][1],
-        tips[1][1],
-        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.3), wp.quat_identity()),
-        child_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
-    )
-    builder = newton.ModelBuilder()
-    builder.replicate(template, 3, spacing=(1.0, 0.0, 0.0))
-    model = builder.finalize(device=device)
+    model = _two_ladders_with_a_weld(device)
 
     def run(block_dim):
         with kernel_overrides({} if block_dim is None else {"serial_kernel_block_dim": block_dim}):
@@ -4555,32 +4543,21 @@ def test_closure_rows_do_not_depend_on_the_launch_shape(test, device):
             )
         test.assertEqual(sorted(solver._connect_rows.numpy().tolist()).count(6), 3)
         test.assertEqual(len(solver._connect_sizes), 2)
-        state, out = model.state(), model.state()
-        state.joint_qd.assign(np.random.default_rng(5).uniform(-0.5, 0.5, model.joint_dof_count).astype(np.float32))
-        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-        control = model.control()
-        for step in range(6):
-            solver.step(state, out, control, None, 1.0 / 120.0)
-            state, out = out, state
-            if step == 0:
-                # Every closure of both size groups, the welds' six rows included, wrote its rows. A correctly built
-                # row may be inert, so check the row types rather than the Jacobians.
-                slots, worlds = solver._connect_slot.numpy(), solver._connect_world.numpy()
-                row_type = solver._row_type.numpy()
-                for k, rows in enumerate(solver._connect_rows.numpy()):
-                    test.assertGreaterEqual(slots[k], 0)
-                    np.testing.assert_array_equal(
-                        row_type[worlds[k], slots[k] : slots[k] + rows], PGS_CONSTRAINT_TYPE_CONNECT
-                    )
-        return state.joint_q.numpy(), state.joint_qd.numpy()
+        result = _step_ladders(model, solver)
+        # Every closure of both size groups, the welds' six rows included, wrote its rows. A correctly built row may
+        # be inert, so check the row types rather than the Jacobians.
+        slots, worlds = solver._connect_slot.numpy(), solver._connect_world.numpy()
+        row_type = solver._row_type.numpy()
+        for k, rows in enumerate(solver._connect_rows.numpy()):
+            test.assertGreaterEqual(slots[k], 0)
+            np.testing.assert_array_equal(row_type[worlds[k], slots[k] : slots[k] + rows], PGS_CONSTRAINT_TYPE_CONNECT)
+        return result
 
     reference = run(None)
     test.assertTrue(np.all(np.isfinite(reference[1])))
     for block_dim in (8, 64, 256):
         with test.subTest(block_dim=block_dim):
-            q, qd = run(block_dim)
-            np.testing.assert_array_equal(q, reference[0])
-            np.testing.assert_array_equal(qd, reference[1])
+            _assert_same_bits(run(block_dim), reference)
 
 
 def _two_ladders_with_a_weld(device):
@@ -4598,6 +4575,12 @@ def _two_ladders_with_a_weld(device):
     builder = newton.ModelBuilder()
     builder.replicate(template, 3, spacing=(1.0, 0.0, 0.0))
     return builder.finalize(device=device)
+
+
+def _assert_same_bits(arrays, reference):
+    """Assert that float32 arrays match ``reference`` bit for bit (``-0.0`` differs from ``0.0``)."""
+    for a, b in zip(arrays, reference, strict=True):
+        np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
 
 
 def _step_ladders(model, solver, steps=6):
@@ -4646,9 +4629,7 @@ def test_closure_rebasis_on_the_support_matches_the_full_walk(test, device):
     full._connect_sup_off = wp.array(np.cumsum(n_dofs) - n_dofs, dtype=wp.int32, device=device)
     full._connect_sup_len = wp.array(n_dofs, dtype=wp.int32, device=device)
     full._connect_sup_dof = wp.array(np.concatenate([2 * np.arange(n) for n in n_dofs]), dtype=wp.int32, device=device)
-    q, qd = _step_ladders(model, full)
-    np.testing.assert_array_equal(q, reference[0])
-    np.testing.assert_array_equal(qd, reference[1])
+    _assert_same_bits(_step_ladders(model, full), reference)
 
 
 def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -4711,10 +4692,11 @@ def _build_planar_linkage(closure, orientation, offset=0.0, twist=0.0):
     return b, loop
 
 
-def _closure_step_misses(model, solver, loop, state_0, state_1, dt):
+def _closure_step_misses(model, solver, loop, state_0, state_1, dt, static=None):
     """Step once; return the closure's Baumgarte misses ``dt * (v_child - v_parent) + beta * gap`` [m] and
     ``dt * (omega_parent - omega_child) + beta * r`` [rad] (``r`` the weld rotation), with the solved velocities at
-    the start pose and both anchors' point velocities taken at their midpoint, as the closure rows take them."""
+    the start pose and both anchors' point velocities taken at their midpoint, as the closure rows take them.
+    ``static`` is :func:`_closure_static` of the model, read once by callers that step many times."""
     beta = solver.baumgarte
     q_0 = wp.clone(state_0.joint_q)
     body_q = state_0.body_q.numpy().astype(np.float64)
@@ -4722,8 +4704,7 @@ def _closure_step_misses(model, solver, loop, state_0, state_1, dt):
     moved = model.state()
     newton.eval_fk(model, q_0, state_1.joint_qd, moved)
     body_qd = moved.body_qd.numpy().astype(np.float64)
-    com = model.body_com.numpy().astype(np.float64)
-    parent, child, x_p, x_c, _axis = _closure_frames(model, loop)
+    com, (parent, child, x_p, x_c, _axis) = static if static is not None else _closure_static(model, loop)
     p_a = body_q[parent, :3] + _rotate(body_q[parent, 3:], x_p[:3])
     p_b = body_q[child, :3] + _rotate(body_q[child, 3:], x_c[:3])
     mid = 0.5 * (p_a + p_b)
@@ -4739,6 +4720,11 @@ def _closure_step_misses(model, solver, loop, state_0, state_1, dt):
     weld = _rotation_vector(_quat_mul(q_a, np.concatenate([-q_b[:3], q_b[3:]])))
     angular = dt * (body_qd[parent, 3:] - body_qd[child, 3:]) + beta * weld
     return point, angular
+
+
+def _closure_static(model, loop):
+    """Return the model's body COMs and the closure's :func:`_closure_frames`, which no step changes."""
+    return model.body_com.numpy().astype(np.float64), _closure_frames(model, loop)
 
 
 def _split(v, normal):
@@ -4837,11 +4823,14 @@ def test_tumbling_revolute_closure_keeps_out_of_plane_error_out_of_plane(test, d
         qd[3:6] = (2.0, 0.6, 0.0)  # the free base's angular velocity [rad/s]: about 1 rad of tumble
         state_0.joint_qd.assign(qd)
         newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        static = _closure_static(model, loop)
         worst = 0.0
-        for _ in range(120):
+        for step in range(120):
             normal = _rotate(state_0.body_q.numpy()[0, 3:].astype(np.float64), np.array([0.0, 0.0, 1.0]))
-            point, _ = _closure_step_misses(model, solver, loop, state_0, state_1, _DT)
-            worst = max(worst, _split(point, normal)[1])
+            point, _ = _closure_step_misses(model, solver, loop, state_0, state_1, _DT, static)
+            miss = _split(point, normal)[1]
+            test.assertTrue(np.isfinite(miss), f"non-finite in-plane miss at step {step}")
+            worst = max(worst, miss)
             state_0, state_1 = state_1, state_0
         return worst
 
@@ -4904,7 +4893,8 @@ def test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge
 
 
 def _flat_parallelogram_coupler_rate(device, closure, **solver_kwargs):
-    """One step from rest of a nearly flat unit parallelogram four-bar; return the coupler's angular speed [rad/s].
+    """One step from rest of a nearly flat unit parallelogram four-bar; return the coupler's angular speed [rad/s]
+    and the number of the closure's point rows that are live.
 
     A base fixed to the world and turned 0.7 rad about (1, 1, 1) carries a 1 m crank and a 1 m rocker on hinges 1 m
     apart, both at 0.001 rad from the base line, and a 1 m coupler hinged on the crank and closed to the rocker's tip
@@ -4940,7 +4930,8 @@ def _flat_parallelogram_coupler_rate(device, closure, **solver_kwargs):
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
     solver.step(state_0, state_1, model.control(), None, _DT)
-    return float(np.linalg.norm(state_1.body_qd.numpy()[coupler, 3:]))
+    live = int((solver._connect_row_inv_norm.numpy()[0, :3] > 0.0).sum())
+    return float(np.linalg.norm(state_1.body_qd.numpy()[coupler, 3:])), live
 
 
 def test_flat_parallelogram_closure_keeps_its_weak_live_row(test, device):
@@ -4956,7 +4947,9 @@ def test_flat_parallelogram_closure_keeps_its_weak_live_row(test, device):
     """
     for closure in ("ball", "revolute"):
         with test.subTest(closure=closure):
-            test.assertLess(_flat_parallelogram_coupler_rate(device, closure, closure_row_basis="eig"), 1.0e-2)
+            rate, live = _flat_parallelogram_coupler_rate(device, closure, closure_row_basis="eig")
+            test.assertLess(rate, 1.0e-2)
+            test.assertEqual(live, 2)
 
 
 def test_weak_closure_row_next_to_a_kinematic_column_stays_live(test, device):
