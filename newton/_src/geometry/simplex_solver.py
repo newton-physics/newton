@@ -517,6 +517,9 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
             indices = wp.vec4i(index0, index1, index2, index3)
             use_count = used_count + 1
 
+            previous_mask = simplex_usage_mask
+            previous_barycentric = simplex_barycentric
+
             # Set vertex in simplex using new storage convention: B, then BtoA
             simplex_v[2 * free_slot] = w.B
             simplex_v[2 * free_slot + 1] = w.BtoA
@@ -560,6 +563,14 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
                 # Shapes are overlapping
                 point_a, point_b = simplex_get_closest(simplex_v, simplex_barycentric, simplex_usage_mask)
                 return False, point_a, point_b, wp.vec3(0.0), 0.0
+
+            if previous_mask != wp.uint32(0) and wp.length_sq(new_v) >= dist_sq:
+                # |v| decreases strictly in exact arithmetic. Rounding can instead
+                # cycle between simplices until MAX_ITER and return a farther one
+                # whose normal is tilted, so keep the closer previous simplex.
+                simplex_usage_mask = previous_mask
+                simplex_barycentric = previous_barycentric
+                break
 
             v = new_v
             dist_sq = wp.length_sq(v)

@@ -71,6 +71,26 @@ def _query_capsule_pairs(
     distances[i] = distance
 
 
+@wp.kernel
+def _query_stacked_boxes(transform_a: wp.transform, transform_b: wp.transform, output: wp.array[float]):
+    """Query two boxes in the narrow phase's A-local frame."""
+    box = GenericShapeData()
+    box.shape_type = int(GeoType.BOX)
+    box.scale = wp.vec3(0.4, 0.4, 0.4)
+    rotation_a = wp.transform_get_rotation(transform_a)
+    rotation_b = wp.quat_inverse(rotation_a) * wp.transform_get_rotation(transform_b)
+    position_b = wp.quat_rotate_inv(
+        rotation_a, wp.transform_get_translation(transform_b) - wp.transform_get_translation(transform_a)
+    )
+    separated, _, _, normal, distance = wp.static(create_solve_closest_distance(support_map).core)(
+        box, box, rotation_b, position_b, 0.0, SupportMapDataProvider()
+    )
+    output[0] = float(separated)
+    output[1] = distance
+    for axis in range(3):
+        output[2 + axis] = normal[axis]
+
+
 def test_sphere_box_distance_convergence(test, device):
     """Resolve small gaps at box faces, edges, and corners against analytic distances."""
     features = (
@@ -165,6 +185,26 @@ def test_distance_converges_to_the_analytic_capsule_distance(test, device):
     np.testing.assert_array_less(error, tolerance[separated])
 
 
+def test_stacked_box_normal_survives_simplex_cycling(test, device):
+    """Keep the face normal when rounding cycles the simplex near convergence."""
+    # Poses from a box pyramid where GJK alternated between a face triangle and a
+    # side segment until MAX_ITER, returning the segment's normal tilted by 3.5 deg.
+    transform_a = wp.transform(
+        wp.vec3(-4.3772598e-05, 13.320233, 2.0005026),
+        wp.quat(-3.1619282e-05, -2.0662819e-04, -2.8977456e-05, 1.0),
+    )
+    transform_b = wp.transform(
+        wp.vec3(-0.41954482, 13.320348, 2.8005137),
+        wp.quat(-1.7953058e-05, -2.0287134e-04, -1.2403022e-04, 1.0),
+    )
+    output = wp.zeros(5, dtype=float, device=device)
+    wp.launch(_query_stacked_boxes, dim=1, inputs=[transform_a, transform_b, output], device=device)
+    actual = output.numpy()
+    test.assertEqual(actual[0], 1.0)
+    test.assertAlmostEqual(float(actual[1]), 1.72e-4, delta=2e-6)
+    test.assertGreater(float(actual[4]), np.cos(np.radians(0.1)))
+
+
 class TestGJKConvergence(unittest.TestCase):
     """Validate convergence independently of simplex degeneracy and overlap thresholds."""
 
@@ -177,6 +217,12 @@ add_function_test(
     TestGJKConvergence,
     "test_distant_spheres_have_surface_witnesses",
     test_distant_spheres_have_surface_witnesses,
+    devices,
+)
+add_function_test(
+    TestGJKConvergence,
+    "test_stacked_box_normal_survives_simplex_cycling",
+    test_stacked_box_normal_survives_simplex_cycling,
     devices,
 )
 add_function_test(
