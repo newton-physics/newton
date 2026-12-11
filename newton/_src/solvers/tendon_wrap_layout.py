@@ -91,7 +91,7 @@ def _size_roller_grids(
             cr,
         )
         angle = _initial_roller_wrap(cg, normal, radii[g], sides[g], turns[g], a, entry, exit_point, b)
-        theta = wp.max(angle, wp.float64(0.0))
+        theta = wp.float64(wp.max(angle, 0.0))
 
     # Distribute the capstan log-ratio across the intervals between tension samples.
     cells[g] = wrap_resolution(theta, friction[g], log_split_ratio[g])
@@ -103,7 +103,7 @@ def resolve_wrap_split_count(model, flags):
     dynamic = (np.asarray(flags, dtype=np.int32) & int(TendonGuideFlags.DYNAMIC)) != 0
     if np.any(dynamic):
         active = wp.array(~dynamic, dtype=bool, device=model.device)
-        initial_angle = wp.zeros(model.tendon_guide_count, dtype=wp.float64, device=model.device)
+        initial_angle = wp.zeros(model.tendon_guide_count, dtype=float, device=model.device)
         wp.launch(
             update_tendon_guide_active,
             dim=model.tendon_count,

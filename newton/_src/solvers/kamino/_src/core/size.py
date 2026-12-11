@@ -3,8 +3,6 @@
 
 """Defines a utility container for Kamino model sizes."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 import warp as wp

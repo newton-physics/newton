@@ -297,6 +297,7 @@ class TendonStateMixin:
                     self.tendon_settle_atol,
                     int(accepted_pose),
                     self._tendon_guide_material_transfer,
+                    self._tendon_material_failure,
                     self._tendon_elasticity,
                     self._tendon_compliance_floor,
                 ]
@@ -367,7 +368,7 @@ class TendonStateMixin:
         """Raise for a latched material-transfer failure at an accepted pose.
 
         .. experimental::
-            This trajectory check is part of the experimental tendon API.
+            The ``check_tendon_material()`` method is experimental in both material modes.
 
         This check synchronizes with the device. Call it outside CUDA
         graph capture after stepping or replay, before consuming the result. A
@@ -380,7 +381,7 @@ class TendonStateMixin:
             state: Trajectory to inspect, belonging to this solver's model.
 
         Raises:
-            RuntimeError: An accepted pose has invalid material data or neither direct projection nor fallback succeeded.
+            RuntimeError: At an accepted pose, sweeps added material or the direct solver failed to find a valid result.
         """
         if state._tendon_material_failure is None:
             return
@@ -679,7 +680,7 @@ class TendonStateMixin:
             self.tendon_segment_active_damping = wp.zeros(model.tendon_segment_count, dtype=float)
             self.tendon_guide_active = wp.ones(model.tendon_guide_count, dtype=bool)
             self.tendon_guide_active_step = wp.ones(model.tendon_guide_count, dtype=bool)
-            self.tendon_guide_wrap_angle = wp.zeros(model.tendon_guide_count, dtype=wp.float64)
+            self.tendon_guide_wrap_angle = wp.zeros(model.tendon_guide_count, dtype=float)
             self.tendon_guide_wrap_angle_step = wp.zeros_like(self.tendon_guide_wrap_angle)
             self.tendon_guide_route_rest_length = wp.zeros(model.tendon_guide_count, dtype=float)
             self.tendon_guide_cone_seg_l = wp.full(model.tendon_guide_count, -1, dtype=wp.int32)
@@ -1156,6 +1157,7 @@ class TendonStateMixin:
                 self.tendon_settle_atol,
                 0,
                 self._tendon_guide_material_transfer,
+                self._tendon_material_failure,
                 self._tendon_elasticity,
                 self._tendon_compliance_floor,
                 None,

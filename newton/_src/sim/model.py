@@ -2751,28 +2751,28 @@ class Model:
         if shapes.accel is not None:
             shapes.accel.refit()
 
-    def _variant_row_options(self) -> tuple[np.ndarray, np.ndarray]:
-        """Each variant row with each variant shape it can hold, on the host."""
+    def _variant_set_options(self) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Per variant set: its bodies' first rows, and each option's row offset and variant shape, on the host.
+
+        Every body of a set can hold each option at its first row plus the option's offset.
+        """
         table = self._variant_row_shape.numpy()
         table_start = self._variant_row_shape_start.numpy()
         body_set = self._body_variant_set
         rows = self._body_variant_rows.numpy()
         first = self._body_variant_first.numpy()
         counts = self._body_variant_count.numpy()
-        row_shapes, variant_shapes = [], []
-        for k in np.unique(body_set[body_set >= 0]).tolist():
-            bodies = np.flatnonzero(body_set == k)
-            body = bodies[0]
-            # Row offset and variant shape of every option of the set, shared by its bodies.
+        bodies = np.flatnonzero(body_set >= 0)
+        bodies = bodies[np.argsort(body_set[bodies], kind="stable")]
+        set_starts = np.flatnonzero(np.diff(body_set[bodies]))
+        set_options = []
+        for set_bodies in np.split(bodies, set_starts + 1) if len(bodies) else ():
+            body = set_bodies[0]
             entries = table[table_start[first[body]] : table_start[first[body] + counts[body]]]
             held = entries >= 0
-            options = entries[held]
             offsets = (np.arange(len(entries)) % rows[body, 1])[held]
-            row_shapes.append((rows[bodies, 0][:, None] + offsets[None]).ravel())
-            variant_shapes.append(np.tile(options, len(bodies)))
-        if not row_shapes:
-            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-        return np.concatenate(row_shapes), np.concatenate(variant_shapes)
+            set_options.append((rows[set_bodies, 0].astype(np.int64), offsets, entries[held]))
+        return set_options
 
     def _shape_option_flags(self) -> np.ndarray:
         """Shape flags with each variant row's replaced by the flags it was finalized with.
@@ -2955,7 +2955,7 @@ class Model:
             s.tendon_segment_attachment_l_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_segment_attachment_r_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_guide_active = wp.ones(self.tendon_guide_count, dtype=wp.bool, device=self.device)
-            s.tendon_guide_wrap_angle = wp.zeros(self.tendon_guide_count, dtype=wp.float64, device=self.device)
+            s.tendon_guide_wrap_angle = wp.zeros(self.tendon_guide_count, dtype=float, device=self.device)
             self._allocate_tendon_wrap_state(s)
             s._tendon_initialized = wp.zeros(self.tendon_count, dtype=wp.bool, device=self.device)
             s._tendon_rebaseline = wp.zeros(self.world_count + 1, dtype=wp.bool, device=self.device)

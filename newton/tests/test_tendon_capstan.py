@@ -1870,9 +1870,9 @@ def test_fixed_negative_wrap_keeps_unsigned_reference(test, device):
             test.assertLess(angle, 0.0)
             material = float(solver.tendon_segment_material_length.numpy().sum()) + 0.1 * abs(angle)
             test.assertAlmostEqual(float(solver.tendon_total_cable.numpy()[0]), material, delta=1.0e-6)
-            test.assertAlmostEqual(
-                float(get_tendon_total_lengths(solver, model, model.state())[0]), material, delta=1.0e-6
-            )
+            initial = model.state()
+            solver.reset(initial)
+            test.assertAlmostEqual(float(get_tendon_total_lengths(solver, model, initial)[0]), material, delta=1.0e-6)
             capture = StdOutCapture()
             capture.begin()
             try:
@@ -1922,17 +1922,21 @@ def _winding_fixture(
 
 
 def test_dynamic_roller_wind_release_reengage(test, device):
-    """Conserve material through unwinding, release, and re-engagement."""
+    """Unwind three turns, release, and rewind while conserving material."""
     for winding in (-1, 1):
-        model = _winding_fixture(device, winding, 1, degrees=10.0, dynamic=True)
+        model = _winding_fixture(device, winding, 3, degrees=10.0, dynamic=True)
         for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
             with test.subTest(winding=winding, solver=solver_type.__name__):
                 solver = solver_type(model, iterations=3)
                 state, out = model.state(), model.state()
                 dt = 1.0 / 240.0
-                expected_material = 4.0 + 0.1 * np.deg2rad(370.0)
+                initial_degrees = 3 * 360 + 10
+                expected_material = 4.0 + 0.1 * np.deg2rad(initial_degrees)
                 graphs = {}
                 schedule = (
+                    (initial_degrees, True),
+                    (initial_degrees + 0.004, True),
+                    *((deg, True) for deg in range(initial_degrees, 370, -90)),
                     (370, True),
                     (360, True),
                     (350, True),
@@ -1950,10 +1954,12 @@ def test_dynamic_roller_wind_release_reengage(test, device):
                     (260, True),
                     (350, True),
                     (370, True),
+                    *((deg, True) for deg in range(460, initial_degrees + 1, 90)),
                 )
                 saved = model.state()
-                fresh = model.state()
-                fresh_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, fresh)]
+                initial = model.state()
+                solver.reset(initial)
+                initial_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, initial)]
                 for degrees, engaged in schedule:
                     poses = state.body_q.numpy()
                     poses[1, 3:] = wp.quat_from_axis_angle(
@@ -1980,7 +1986,10 @@ def test_dynamic_roller_wind_release_reengage(test, device):
                         saved.assign(state)
                         saved_lines = [a.numpy() for a in get_tendon_cable_lines(solver, model, saved)]
                     elif degrees == 10 or not engaged:
-                        for checkpoint, wrap, expected_lines in ((saved, 190, saved_lines), (fresh, 370, fresh_lines)):
+                        for checkpoint, wrap, expected_lines in (
+                            (saved, 190, saved_lines),
+                            (initial, initial_degrees, initial_lines),
+                        ):
                             test.assertAlmostEqual(
                                 get_tendon_total_lengths(solver, model, checkpoint)[0],
                                 4.0 + 0.1 * np.deg2rad(wrap),
@@ -1993,7 +2002,9 @@ def test_dynamic_roller_wind_release_reengage(test, device):
                             np.testing.assert_allclose(ends[-1], starts[1], atol=1.0e-6)
                 solver.reset(state)
                 test.assertTrue(state.tendon_guide_active.numpy()[1])
-                test.assertAlmostEqual(np.rad2deg(state.tendon_guide_wrap_angle.numpy()[1]), 370.0, delta=0.002)
+                test.assertAlmostEqual(
+                    np.rad2deg(state.tendon_guide_wrap_angle.numpy()[1]), initial_degrees, delta=0.002
+                )
 
 
 def test_dynamic_roller_winds_from_tangency(test, device):
@@ -2145,9 +2156,9 @@ def test_dynamic_roller_first_step_across_pi(test, device):
 
 
 def test_fixed_roller_turns_capstan(test, device):
-    """Check that a 540-degree wrap sticks where a 180-degree wrap slips."""
+    """Check the friction limit for a half turn and for multiple complete turns."""
     for winding in (-1, 1):
-        for turns in (0, 1):
+        for turns in (0, 1, 5):
             model = _winding_fixture(device, winding, turns, preload=True, wrap_split_count=0)
             theta = np.pi + 2.0 * np.pi * turns
             for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
@@ -2159,9 +2170,10 @@ def test_fixed_roller_turns_capstan(test, device):
                         if direct:
                             solver.check_tendon_material(output)
                             test.assertEqual(int(solver.tendon_cone_sweep_count.numpy()[0]), 0)
+                        test.assertEqual(output.tendon_guide_wrap_angle.dtype, wp.float32)
                         test.assertAlmostEqual(float(output.tendon_guide_wrap_angle.numpy()[1]), theta, delta=2.0e-5)
-                        test.assertAlmostEqual(
-                            float(solver.tendon_guide_cap_ratio.numpy()[1]), np.exp(0.1 * theta), places=5
+                        np.testing.assert_allclose(
+                            solver.tendon_guide_cap_ratio.numpy()[1], np.exp(0.1 * theta), rtol=5e-7
                         )
                         test.assertAlmostEqual(
                             float(solver.tendon_total_cable.numpy()[0]), 3.97 + 0.1 * theta, places=5
@@ -2184,14 +2196,15 @@ def test_fixed_roller_initial_long_arc(test, device):
                     solver = solver_type(model, iterations=1)
                     test.assertAlmostEqual(np.rad2deg(solver.tendon_guide_wrap_angle.numpy()[1]), expected, places=3)
                     if turns is not None:
-                        start, end = get_tendon_cable_lines(solver, model, model.state())
+                        state, out = model.state(), model.state()
+                        solver.reset(state)
+                        start, end = get_tendon_cable_lines(solver, model, state)
                         chords = end.numpy()[2:] - start.numpy()[2:]
                         # The renderer only draws overlapping complete turns once.
                         visible = 359.8 if turns == 0 else 719.8
                         test.assertAlmostEqual(
                             np.linalg.norm(chords, axis=1).sum(), 0.1 * np.deg2rad(visible), delta=0.004
                         )
-                        state, out = model.state(), model.state()
                         solver.step(state, out, None, None, 1.0 / 240.0)
                         test.assertAlmostEqual(np.rad2deg(out.tendon_guide_wrap_angle.numpy()[1]), expected, places=3)
                         test.assertAlmostEqual(
@@ -2406,8 +2419,10 @@ def _check_fixed_half_turn(test, device, world_attached, winding, radius, height
             test.assertAlmostEqual(
                 float(solver.tendon_total_cable.numpy()[0]), 2.0 * height + np.pi * radius, delta=1.0e-6
             )
+            initial = model.state()
+            solver.reset(initial)
             test.assertAlmostEqual(
-                float(get_tendon_total_lengths(solver, model, model.state())[0]),
+                float(get_tendon_total_lengths(solver, model, initial)[0]),
                 2.0 * height + np.pi * radius,
                 delta=1.0e-6,
             )

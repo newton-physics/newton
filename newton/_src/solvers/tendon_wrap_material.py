@@ -181,7 +181,7 @@ def _load_resized_wraps(
     initialized: wp.array[bool],
     baseline: wp.array[wp.float64],
     saved: wp.array[wp.float64],
-    angle: wp.array[wp.float64],
+    angle: wp.array[float],
     radius: wp.array[float],
     friction: wp.array[float],
     log_split_ratio: wp.array[wp.float64],
@@ -202,7 +202,7 @@ def _load_resized_wraps(
         n = old
         h = mesh.boundary[g]
         if automatic[g] and initialized[t] and mesh.law.compliance[t] > 0.0:
-            target = wrap_resolution(angle[g], friction[g], log_split_ratio[g])
+            target = wrap_resolution(wp.float64(angle[g]), friction[g], log_split_ratio[g])
             if target > old:
                 n = old * ((target + old - 1) // old)
                 if n > MAX_AUTO_WRAP_PIECES:
@@ -212,7 +212,7 @@ def _load_resized_wraps(
                         h,
                         old,
                         n,
-                        angle[g] * wp.float64(radius[g]),
+                        wp.float64(angle[g]) * wp.float64(radius[g]),
                         wp.float64(1.0) / wp.float64(mesh.law.compliance[t]),
                     ):
                         n = (n // old) * old
@@ -223,7 +223,7 @@ def _load_resized_wraps(
                     h,
                     old,
                     coarse,
-                    angle[g] * wp.float64(radius[g]),
+                    wp.float64(angle[g]) * wp.float64(radius[g]),
                     wp.float64(1.0) / wp.float64(mesh.law.compliance[t]),
                 ):
                     n = coarse
@@ -271,7 +271,7 @@ def _unstrained_component(
     free_active: wp.array[int],
     kind: wp.array[int],
     radius: wp.array[float],
-    angle: wp.array[wp.float64],
+    angle: wp.array[float],
     on: wp.array[bool],
     was_on: wp.array[bool],
 ):
@@ -287,7 +287,7 @@ def _unstrained_component(
         n = mesh.cells[g]
         if n == 0 or not on[g] or not was_on[g]:
             return False
-        width = wp.float64(radius[g]) * wp.max(angle[g], wp.float64(0.0)) / wp.float64(n)
+        width = wp.float64(radius[g]) * wp.float64(wp.max(angle[g], 0.0)) / wp.float64(n)
         if width <= wp.float64(1.0e-6):
             return False
         # Tangent directions are float32; the stored material is not rewritten within this angular uncertainty.
@@ -382,8 +382,8 @@ def _elastic_wrap_material(
     kind: wp.array[int],
     radius: wp.array[float],
     mu: wp.array[float],
-    angle: wp.array[wp.float64],
-    start_angle: wp.array[wp.float64],
+    angle: wp.array[float],
+    start_angle: wp.array[float],
     off: wp.array[wp.vec3],
     axis: wp.array[wp.vec3],
     previous: wp.array[float],
@@ -505,12 +505,12 @@ def _elastic_wrap_material(
             sr = right[g]
             n = mesh.cells[g]
             h = mesh.boundary[g]
-            old_arc = wp.max(start_angle[g], wp.float64(0.0)) * wp.float64(radius[g])
+            old_arc = wp.float64(wp.max(start_angle[g], 0.0)) * wp.float64(radius[g])
             if kind[g] == int(TendonGuideType.ROLLER) and not on[g]:
                 if was_on[g] and lane == 0:
                     s = g - t - 1
                     c = mesh.free[s]
-                    released = start_angle[g] * wp.float64(radius[g])
+                    released = wp.float64(start_angle[g]) * wp.float64(radius[g])
                     if n:
                         released = mesh.previous[h + n] - mesh.previous[h]
                     mesh.rest[c] += previous[s + 1] + float(released)
@@ -548,7 +548,7 @@ def _elastic_wrap_material(
                     mesh.rest[l] += ml - previous[sl]
                     mesh.rest[r] += mr - previous[sr]
                 continue
-            arc = wp.max(angle[g], wp.float64(0.0)) * wp.float64(radius[g])
+            arc = wp.float64(wp.max(angle[g], 0.0)) * wp.float64(radius[g])
             first_cell = e - t
             dl = wp.float64(1.0 / (1.0 + mesh.previous_strain[l]))
             dr = wp.float64(1.0 / (1.0 + mesh.previous_strain[r]))
@@ -597,7 +597,7 @@ def _elastic_wrap_material(
                 mesh.rest[l] += 0.5 * remainder
                 mesh.rest[r] += 0.5 * remainder
                 continue
-            log_ratio = wp.float64(mu[g]) * wp.max(angle[g], wp.float64(0.0)) / wp.float64(n)
+            log_ratio = wp.float64(mu[g]) * wp.float64(wp.max(angle[g], 0.0)) / wp.float64(n)
             edge_ratio = float(wp.exp(wp.min(log_ratio * wp.float64(0.5), wp.float64(20.0))))
             inner_ratio = float(wp.exp(wp.min(log_ratio, wp.float64(20.0))))
             for j in range(lane, n, stride):
@@ -827,7 +827,7 @@ def _elastic_wrap_material(
             c = mesh.edge[g] - t
             total = wp.float64(0.0)
             if mesh.active[c]:
-                width = wp.max(angle[g], wp.float64(0.0)) * wp.float64(radius[g]) / wp.float64(n)
+                width = wp.float64(wp.max(angle[g], 0.0)) * wp.float64(radius[g]) / wp.float64(n)
                 for j in range(n):
                     total += width - wp.float64(mesh.stretch[c + j])
                     mesh.prefix[h + j + 1] = total
@@ -835,7 +835,7 @@ def _elastic_wrap_material(
                 # Keep the tiny arc's share when its cells were lumped into the end segments.
                 l = mesh.free[left[g]]
                 r = mesh.free[right[g]]
-                arc = wp.max(angle[g], wp.float64(0.0)) * wp.float64(radius[g])
+                arc = wp.float64(wp.max(angle[g], 0.0)) * wp.float64(radius[g])
                 total = (
                     wp.float64(0.5)
                     * arc

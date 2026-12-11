@@ -11,6 +11,7 @@ from ..core.reset import reset_world_selected
 from ..math import quat_velocity
 from ..sim.enums import BodyFlags
 from ..sim.tendon import TendonGuideFlags, TendonGuideType
+from .tendon_material import TendonMaterialStatus
 
 _MIN_POSITIVE_COMPLIANCE = wp.constant(1.0e-30)
 
@@ -352,28 +353,27 @@ def _initial_roller_wrap(
     left: wp.vec3,
     right: wp.vec3,
     following: wp.vec3,
-) -> wp.float64:
+) -> float:
     r_l = left - center
     r_r = right - center
     r_l -= wp.dot(r_l, normal) * normal
     r_r -= wp.dot(r_r, normal) * normal
     dot = wp.dot(r_l, r_r)
-    theta = wp.float64(wp.atan2(wp.dot(wp.cross(r_l, r_r), normal), dot)) * wp.float64(orientation)
-    pi = wp.float64(3.141592653589793)
+    theta = wp.atan2(wp.dot(wp.cross(r_l, r_r), normal), dot) * float(orientation)
     # The authored forward arc changes branch at zero; the default short arc at -pi.
-    near_zero = turns >= 0 and dot > 0.0 and theta != wp.float64(0.0)
-    near_negative_pi = turns < 0 and theta < -wp.float64(0.5) * pi
+    near_zero = turns >= 0 and dot > 0.0 and theta != 0.0
+    near_negative_pi = turns < 0 and theta < -0.5 * wp.pi
     if near_zero or near_negative_pi:
-        tol = wp.float64(_roller_wrap_roundoff(center, normal, radius, prev, left, right, following))
+        tol = _roller_wrap_roundoff(center, normal, radius, prev, left, right, following)
         if near_zero and wp.abs(theta) <= tol:
-            theta = wp.float64(0.0)
-        elif near_negative_pi and theta + pi <= tol:
-            theta = pi
+            theta = 0.0
+        elif near_negative_pi and theta + wp.pi <= tol:
+            theta = wp.pi
     if turns >= 0:
-        period = wp.float64(2.0) * pi
-        if theta < wp.float64(0.0):
+        period = 2.0 * wp.pi
+        if theta < 0.0:
             theta += period
-        theta += period * wp.float64(turns)
+        theta += period * float(turns)
     return theta
 
 
@@ -394,7 +394,7 @@ def initialize_tendon_wraps(
     att_l: wp.array[wp.vec3],
     att_r: wp.array[wp.vec3],
     rest: wp.array[float],
-    wrap_angle: wp.array[wp.float64],
+    wrap_angle: wp.array[float],
     total_cable: wp.array[float],
 ):
     """Initialize roller winding and free plus wrapped material along each active route."""
@@ -402,7 +402,7 @@ def initialize_tendon_wraps(
     start = tendon_start[tendon] - tendon
     end = tendon_start[tendon + 1] - tendon - 1
     free_length = float(0.0)
-    wrapped_length = wp.float64(0.0)
+    wrapped_length = float(0.0)
     previous = int(-1)
     for seg in range(start, end):
         if seg_active[seg] == 0:
@@ -426,9 +426,9 @@ def initialize_tendon_wraps(
             wrap_angle[guide] = theta
             if (guide_flags[guide] & int(TendonGuideFlags.DYNAMIC)) == 0:
                 theta = wp.abs(theta)
-            wrapped_length += theta * wp.float64(guide_radius[guide])
+            wrapped_length += theta * guide_radius[guide]
         previous = seg
-    total_cable[tendon] = float(wp.float64(free_length) + wrapped_length)
+    total_cable[tendon] = free_length + wrapped_length
 
 
 @wp.func
@@ -583,21 +583,21 @@ def load_tendon_history(
     left: wp.array[wp.vec3],
     right: wp.array[wp.vec3],
     active: wp.array[wp.bool],
-    angle: wp.array[wp.float64],
+    angle: wp.array[float],
     failure: wp.array[wp.vec2i],
     initial_rest: wp.array[float],
     initial_left: wp.array[wp.vec3],
     initial_right: wp.array[wp.vec3],
     initial_active: wp.array[wp.bool],
-    initial_angle: wp.array[wp.float64],
+    initial_angle: wp.array[float],
     initial_failure: wp.array[wp.vec2i],
     out_rest: wp.array[float],
     out_left: wp.array[wp.vec3],
     out_right: wp.array[wp.vec3],
     out_active: wp.array[wp.bool],
-    out_angle: wp.array[wp.float64],
+    out_angle: wp.array[float],
     out_failure: wp.array[wp.vec2i],
-    angle_step: wp.array[wp.float64],
+    angle_step: wp.array[float],
 ):
     """Load a trajectory's history, seeding newly created states from the authored route."""
     guide = wp.tid()
@@ -623,13 +623,13 @@ def save_tendon_history(
     left: wp.array[wp.vec3],
     right: wp.array[wp.vec3],
     active: wp.array[wp.bool],
-    angle: wp.array[wp.float64],
+    angle: wp.array[float],
     failure: wp.array[wp.vec2i],
     out_rest: wp.array[float],
     out_left: wp.array[wp.vec3],
     out_right: wp.array[wp.vec3],
     out_active: wp.array[wp.bool],
-    out_angle: wp.array[wp.float64],
+    out_angle: wp.array[float],
     out_failure: wp.array[wp.vec2i],
     initialized: wp.array[wp.bool],
 ):
@@ -686,7 +686,7 @@ def update_tendon_guide_active(
     tendon_activation_tol: float,
     initial_turns: wp.array[int],
     accepted_active: wp.array[bool],
-    accepted_wrap: wp.array[wp.float64],
+    accepted_wrap: wp.array[float],
     step_left: wp.array[wp.vec3],
     step_right: wp.array[wp.vec3],
     initialize: int,
@@ -711,7 +711,7 @@ def update_tendon_guide_active(
             continue
         # With less than half a turn of motion per tangent, one substep cannot unwind
         # more than a full turn. No bypass geometry is needed in this case.
-        if initialize == 0 and accepted_active[guide_idx] and accepted_wrap[guide_idx] >= wp.float64(6.283185307179586):
+        if initialize == 0 and accepted_active[guide_idx] and accepted_wrap[guide_idx] >= 2.0 * wp.pi:
             continue
 
         prev_guide = guide_idx - 1
@@ -879,9 +879,9 @@ def update_tendon_guide_active(
             )
             arc_delta = signed_arc_length(old_in, new_in, candidate_center, radius, normal, orientation)
             arc_delta -= signed_arc_length(old_out, new_out, candidate_center, radius, normal, orientation)
-            angle = accepted_wrap[guide_idx] + wp.float64(arc_delta / radius)
+            angle = accepted_wrap[guide_idx] + arc_delta / radius
             tolerance = _roller_wrap_roundoff(candidate_center, normal, radius, prev_point, new_in, new_out, next_point)
-            active = angle > wp.float64(tolerance)
+            active = angle > tolerance
         tendon_guide_active[guide_idx] = active
 
 
@@ -1069,7 +1069,7 @@ def prepare_tendon_route(
     tendon_guide_active: wp.array[bool],
     tendon_guide_active_step: wp.array[bool],
     tendon_guide_route_rest_length: wp.array[float],
-    accepted_wrap: wp.array[wp.float64],
+    accepted_wrap: wp.array[float],
     initialize: int,
     # inputs/outputs
     step_right: wp.array[wp.vec3],
@@ -1136,7 +1136,7 @@ def prepare_tendon_route(
             merged_rest = (
                 seg_rest_length_step[seg_left]
                 + seg_rest_length_step[seg_right]
-                + float(accepted_wrap[guide_idx]) * tendon_guide_radius[guide_idx]
+                + accepted_wrap[guide_idx] * tendon_guide_radius[guide_idx]
             )
         elif initialize != 0:
             merged_rest = seg_rest_length_step[seg_left] + seg_rest_length_step[seg_right]
@@ -1460,7 +1460,7 @@ def update_tendon_cone_rows(
     seg_attachment_l: wp.array[wp.vec3],
     seg_attachment_r: wp.array[wp.vec3],
     seg_length: wp.array[float],
-    wrap_at_start: wp.array[wp.float64],
+    wrap_at_start: wp.array[float],
     rolling_r: wp.array[float],
     rolling_l: wp.array[float],
     report_unsupported_wrap: int,
@@ -1468,7 +1468,7 @@ def update_tendon_cone_rows(
     tendon_guide_cone_seg_l: wp.array[int],
     tendon_guide_cone_seg_r: wp.array[int],
     tendon_guide_cap_ratio: wp.array[float],
-    wrap_angle: wp.array[wp.float64],
+    wrap_angle: wp.array[float],
 ):
     """Cache one capstan-cone row's segment pair and tension ratio."""
     guide_idx = wp.tid()
@@ -1482,7 +1482,7 @@ def update_tendon_cone_rows(
     tendon_guide_cap_ratio[guide_idx] = 1.0
 
     if not (is_rolling or is_pinhole):
-        wrap_angle[guide_idx] = wp.float64(0.0)
+        wrap_angle[guide_idx] = 0.0
         return
 
     tendon_id = tendon_guide_tendon[guide_idx]
@@ -1586,16 +1586,14 @@ def update_tendon_cone_rows(
             oriented_wrap_angle = signed_wrap_angle * float(tendon_guide_orientation[guide_idx])
             # Both displacements are measured from the accepted step-start contacts.
             # They select the turn; the actual angle comes from the current tangents.
-            period = wp.float64(6.283185307179586)
-            prediction = wrap_at_start[guide_idx] - wp.float64(
-                (rolling_r[seg_left] + rolling_l[seg_right]) / tendon_guide_radius[guide_idx]
-            )
-            raw = wp.float64(oriented_wrap_angle)
-            turns = wp.floor((prediction - raw) / period + wp.float64(0.5))
-            theta_full = raw + turns * period
+            period = 2.0 * wp.pi
+            travel = (rolling_r[seg_left] + rolling_l[seg_right]) / tendon_guide_radius[guide_idx]
+            prediction = wrap_at_start[guide_idx] - travel
+            turns = wp.floor((prediction - oriented_wrap_angle) / period + 0.5)
+            theta_full = oriented_wrap_angle + turns * period
             wrap_angle[guide_idx] = theta_full
-            roller_theta = float(wp.abs(theta_full))
-            if report_unsupported_wrap != 0 and theta_full < wp.float64(0.0):
+            roller_theta = wp.abs(theta_full)
+            if report_unsupported_wrap != 0 and theta_full < 0.0:
                 wrap_tol = _roller_wrap_roundoff(
                     center,
                     normal,
@@ -1605,22 +1603,22 @@ def update_tendon_cone_rows(
                     seg_attachment_l[seg_right],
                     seg_attachment_r[seg_right],
                 )
-                if theta_full < -wp.float64(wrap_tol) and not is_dynamic:
+                if theta_full < -wrap_tol and not is_dynamic:
                     wp.printf(
                         "ERROR: Tendon %d ROLLER guide %d crossed the supported wrap range below zero "
                         "(oriented angle %f deg). Correct the winding or use dynamic routing.\n",
                         tendon_id,
                         guide_idx,
-                        float(theta_full) * 180.0 / wp.pi,
+                        theta_full * 180.0 / wp.pi,
                     )
-                elif theta_full < -wp.float64(wrap_tol) and wrap_at_start[guide_idx] < -wp.float64(wrap_tol):
+                elif theta_full < -wrap_tol and wrap_at_start[guide_idx] < -wrap_tol:
                     # A first crossing can detach at the next routing update.
                     wp.printf(
                         "ERROR: Tendon %d dynamic ROLLER guide %d remains engaged with a negative wrap "
                         "(oriented angle %f deg). Check the route geometry and winding.\n",
                         tendon_id,
                         guide_idx,
-                        float(theta_full) * 180.0 / wp.pi,
+                        theta_full * 180.0 / wp.pi,
                     )
 
     guide_first = seg_active_guide_r[seg_left]
@@ -1672,8 +1670,8 @@ def _split_free_material(budget: float, length_l: float, length_r: float, min_re
 
 
 @wp.func
-def _split_rigid_wrap(bypass: float, angle: wp.float64, radius: float, length_l: float, length_r: float, floor: float):
-    budget = wp.float64(bypass) - angle * wp.float64(radius)
+def _split_rigid_wrap(bypass: float, angle: float, radius: float, length_l: float, length_r: float, floor: float):
+    budget = wp.float64(bypass) - wp.float64(angle) * wp.float64(radius)
     left, right = _split_free_material(float(budget), length_l, length_r, floor)
     deficit = wp.max(wp.float64(2.0) * wp.float64(floor) - budget, wp.float64(0.0))
     return left, right, float(deficit)
@@ -1704,7 +1702,7 @@ def snapshot_tendon_extension(
     active_damping: wp.array[float],
     law: TendonElasticity,
     extension: wp.array[float],
-    wrap_at_start: wp.array[wp.float64],
+    wrap_at_start: wp.array[float],
 ):
     """Measure positive elongation on this step's route before body motion or slip."""
     seg = wp.tid()
@@ -1735,7 +1733,7 @@ def snapshot_tendon_extension(
             guide_orientation[split],
         )
         if seg == left:
-            wrap_at_start[split] = wp.float64(arc / guide_radius[split])
+            wrap_at_start[split] = arc / guide_radius[split]
         a, b = _split_free_material(rest[left] - arc, length[left], length[left + 1], 1.0e-6)
         material = a if seg == left else b
     if active_damping[seg] > 0.0 or viscosity > 0.0:
@@ -1757,7 +1755,7 @@ def _initialize_tendon_material(
     tendon_guide_body: wp.array[int],
     tendon_guide_type: wp.array[int],
     tendon_guide_radius: wp.array[float],
-    tendon_guide_wrap_angle: wp.array[wp.float64],
+    tendon_guide_wrap_angle: wp.array[float],
     tendon_guide_offset: wp.array[wp.vec3],
     tendon_guide_axis: wp.array[wp.vec3],
     seg_rest_length: wp.array[float],
@@ -1910,7 +1908,7 @@ def solve_tendon_material(
     tendon_guide_body: wp.array[int],
     tendon_guide_type: wp.array[int],
     tendon_guide_radius: wp.array[float],
-    tendon_guide_wrap_angle: wp.array[wp.float64],
+    tendon_guide_wrap_angle: wp.array[float],
     tendon_guide_offset: wp.array[wp.vec3],
     tendon_guide_axis: wp.array[wp.vec3],
     seg_rest_length: wp.array[float],
@@ -1947,6 +1945,7 @@ def solve_tendon_material(
     tendon_settle_atol: float,
     report_material_exhaustion: int,
     guide_material_transfer: wp.array[float],
+    failure: wp.array[wp.vec2i],
     law: TendonElasticity,
     compliance_floor: float,
     tendon_ids: wp.array[int],
@@ -2042,6 +2041,8 @@ def solve_tendon_material(
         law.body_segment,
     )
     if report_material_exhaustion != 0 and material_added > 0.0:
+        if failure[tendon_id][0] == 0:
+            failure[tendon_id] = wp.vec2i(int(TendonMaterialStatus.BOUND_INCOMPATIBLE), -1)
         wp.printf(
             "ERROR: Tendon %d material rest-length floor added %g m of cable. "
             "The accepted material solve cannot conserve cable length; rest lengths and tensions are invalid. "
