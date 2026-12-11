@@ -306,29 +306,32 @@ def build_level_schedule(model, articulation_joint_end: np.ndarray) -> dict[str,
         a, b = int(starts[art]), int(ends[art])
         for j in range(a, b):
             owner[int(children[j])] = j
-        depth = {}
-        for j in range(a, b):
-            d, k = 0, j
-            while True:
-                p = int(parents[k])
-                pj = owner.get(p) if p >= 0 else None
-                if pj is None or not a <= pj < b:
-                    break
-                if pj in depth:
-                    d += depth[pj] + 1
-                    break
-                d += 1
-                k = pj
-            depth[j] = d
+
+        def tree_parent(j, a=a, b=b):
             p = int(parents[j])
             pj = owner.get(p) if p >= 0 else None
-            if pj is not None and a <= pj < b:
+            return pj if pj is not None and a <= pj < b else None
+
+        # Memoized walk: each joint's depth is set once, in any joint order.
+        depth = {}
+        for j in range(a, b):
+            path = []
+            k = j
+            while k is not None and k not in depth:
+                path.append(k)
+                k = tree_parent(k)
+            d = -1 if k is None else depth[k]
+            for k in reversed(path):
+                d += 1
+                depth[k] = d
+            pj = tree_parent(j)
+            if pj is not None:
                 kids[pj].append(j)
         n_levels = max(depth.values(), default=-1) + 1
-        for lev in range(n_levels):
-            js = [j for j in range(a, b) if depth[j] == lev]
-            level_joints.extend(js)
-            level_joint_start.append(len(level_joints))
+        # Stable bucketing keeps joint order within a level.
+        level_joints.extend(sorted(range(a, b), key=depth.__getitem__))
+        counts = np.bincount([depth[j] for j in range(a, b)], minlength=n_levels)
+        level_joint_start.extend((level_joint_start[-1] + np.cumsum(counts)).tolist())
         art_level_start.append(art_level_start[-1] + n_levels)
         for j in range(a, b):
             owner.pop(int(children[j]), None)
