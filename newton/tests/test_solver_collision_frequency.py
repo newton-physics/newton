@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import warnings
 from unittest.mock import patch
 
 import numpy as np
@@ -738,13 +739,13 @@ def _build_cloth_model(device):
     return builder.finalize(device=device)
 
 
-def test_vbd_pipeline_parity_and_deprecations(test, device):
-    """Verify SolverVBD's pipeline path matches the legacy path and old params warn.
+def test_vbd_pipeline_parity_and_self_contact_margin(test, device):
+    """Verify SolverVBD's pipeline path matches the legacy path and margin-only calls resolve.
 
     Steps one cloth twice — once with the legacy externally-driven setup and
     once with a solver-owned pipeline under AUTO scheduling — and compares
-    particle positions; also asserts the deprecation and conflict paths of the
-    legacy self-contact parameters.
+    particle positions; also asserts how a lone and a negative self-contact
+    margin resolve.
     """
     kwargs = {
         "iterations": 2,
@@ -772,65 +773,19 @@ def test_vbd_pipeline_parity_and_deprecations(test, device):
     q_b = run(model_b, solver_b, None)
     assert_np_equal(q_b, q_a, tol=1e-6)
 
-    # Deprecated radius selects the legacy interpretation and warns at the caller.
-    with test.assertWarns(DeprecationWarning) as caught:
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=True,
-            particle_self_contact_radius=0.02,
-            particle_self_contact_margin=0.04,
-        )
-    test.assertEqual(caught.filename, __file__)
-    # Margin-only calls retain their old query-radius meaning during deprecation.
-    with test.assertWarns(DeprecationWarning) as caught:
-        legacy_margin = SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=True,
-            particle_self_contact_margin=0.4,
-        )
-    test.assertEqual(caught.filename, __file__)
-    test.assertEqual(legacy_margin.particle_self_contact_margin, 0.2)
-    test.assertEqual(legacy_margin.particle_self_contact_gap, 0.2)
-    # Invalid ignored legacy geometry still warns but is not rejected.
-    with test.assertWarns(DeprecationWarning):
-        SolverVBD(_build_model(device), iterations=1, particle_self_contact_margin=0.1)
-    with test.assertWarns(DeprecationWarning):
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=False,
-            particle_self_contact_margin=0.1,
-        )
-    # The same geometry remains invalid when self-contact is active.
-    with test.assertRaises(ValueError):
-        SolverVBD(
+    # Margin-only calls set the interaction distance, with no gap and no warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        margin_only = SolverVBD(
             _build_cloth_model(device),
             iterations=1,
             particle_enable_self_contact=True,
             particle_self_contact_margin=0.1,
         )
-    # Deprecated interval warns; combining it with an explicit slot raises.
-    with test.assertWarns(DeprecationWarning) as caught:
-        SolverVBD(_build_cloth_model(device), iterations=1, particle_collision_detection_interval=2)
-    test.assertEqual(caught.filename, __file__)
+    test.assertEqual(margin_only.particle_self_contact_margin, 0.1)
+    test.assertEqual(margin_only.particle_self_contact_gap, 0.0)
     with test.assertRaises(ValueError):
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_collision_detection_interval=2,
-            collision_frequency_type={Slot.SOFT_SELF_CONTACT: Frequency.ITERATIONS},
-        )
-    # gap cannot be combined with the deprecated radius.
-    with test.assertRaises(ValueError):
-        SolverVBD(
-            _build_cloth_model(device),
-            iterations=1,
-            particle_enable_self_contact=True,
-            particle_self_contact_radius=0.02,
-            particle_self_contact_gap=0.01,
-        )
+        SolverVBD(_build_cloth_model(device), iterations=1, particle_self_contact_margin=-0.1)
 
 
 devices = get_test_devices()
@@ -938,8 +893,8 @@ add_function_test(
 )
 add_function_test(
     TestSolverCollisionFrequency,
-    "test_vbd_pipeline_parity_and_deprecations",
-    test_vbd_pipeline_parity_and_deprecations,
+    "test_vbd_pipeline_parity_and_self_contact_margin",
+    test_vbd_pipeline_parity_and_self_contact_margin,
     devices=devices,
 )
 
