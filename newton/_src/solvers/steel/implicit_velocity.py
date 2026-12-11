@@ -330,17 +330,21 @@ def build_level_schedule(model, articulation_joint_end: np.ndarray) -> dict[str,
             if pj is not None:
                 kids[pj].append(j)
         n_levels = max(depth.values(), default=-1) + 1
-        # Stable bucketing keeps joint order within a level.
-        level_joints.extend(sorted(range(a, b), key=depth.__getitem__))
-        counts = np.bincount([depth[j] for j in range(a, b)], minlength=n_levels)
-        level_joint_start.extend((level_joint_start[-1] + np.cumsum(counts)).tolist())
+        # Bucketing in joint order keeps joint order within a level.
+        buckets = [[] for _ in range(n_levels)]
+        for j in range(a, b):
+            buckets[depth[j]].append(j)
+        for bucket in buckets:
+            level_joints.extend(bucket)
+            level_joint_start.append(len(level_joints))
         art_level_start.append(art_level_start[-1] + n_levels)
         for j in range(a, b):
             owner.pop(int(children[j]), None)
     child_start = [0]
     child_joints = []
     for j in range(model.joint_count):
-        child_joints.extend(sorted(kids[j], reverse=True))
+        # Appended in ascending joint order, so reversing gives descending order.
+        child_joints.extend(reversed(kids[j]))
         child_start.append(len(child_joints))
 
     def as_i32(x):
