@@ -324,8 +324,8 @@ repository examples spend tuning effort, not a shared solver API.
        of articulations. On the fast closed loops tested, ``0.5`` reduced the
        phase error the explicit bias leaves, which can allow a larger ``dt``;
        accuracy and stability depend on the scene and ``dt``. Each step's
-       correction enters the next step's prediction, so loop closures and
-       contacts keep their velocity targets. That delay
+       correction enters the next step's prediction, whose constraint solve
+       projects it with the same rows as at ``0``. That delay
        makes the step only conditionally stable, so it can still diverge at a
        large ``dt`` times angular rate, and weights above ``0.5`` (which add
        energy on fast loops) are rejected. On slow loops it can cost some
