@@ -1001,7 +1001,11 @@ class TestHeightfield(unittest.TestCase):
             body = builder.add_body(xform=wp.transform((x, 0.0, -0.2), wp.quat_identity()))
             builder.add_shape_sphere(body=body, radius=0.05)
             bodies.append(body)
-        model = builder.finalize()
+        # Both terrains are static, so they never collide, but finalize()
+        # warns about any model that holds more than one heightfield.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Heightfield-vs-heightfield collision is not supported")
+            model = builder.finalize()
         state = model.state()
         for reduced in (False, True):
             pipeline = newton.CollisionPipeline(model, reduce_contacts=reduced)
