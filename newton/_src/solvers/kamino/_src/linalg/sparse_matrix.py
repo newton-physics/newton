@@ -8,21 +8,15 @@ This module provides data structures and utilities for managing multiple
 independent linear systems, including rectangular and square systems.
 """
 
-from __future__ import annotations
-
 import functools
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generic
+from typing import Any, Generic
 
 import numpy as np
 import warp as wp
 
 from ..core.types import FloatType, IntType
-from .core import DenseSquareMultiLinearInfo
-from .types import BlockScalarType, BlockType, IndexType, ScalarType
-
-if TYPE_CHECKING:
-    from .core import DenseLinearOperatorData
+from .types import BlockScalarType, BlockType, IndexType
 
 ###
 # Module interface
@@ -31,8 +25,6 @@ if TYPE_CHECKING:
 __all__ = [
     "BlockDType",
     "BlockSparseMatrices",
-    "allocate_block_sparse_from_dense",
-    "dense_to_block_sparse_copy_values",
 ]
 
 
@@ -560,11 +552,11 @@ def _make_masked_zero_kernel(block_type: BlockDType, index_dtype: IntType):
     @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
     def masked_zero_kernel(
         # Inputs
-        nzb_start: wp.array[Any],  # wp.array[index_dtype],
-        max_nzb: wp.array[Any],  # wp.array[index_dtype],
+        nzb_start: wp.array[index_dtype],
+        max_nzb: wp.array[index_dtype],
         matrix_mask: wp.array[wp.bool],
         # Outputs
-        nzb_values: wp.array[Any],  # wp.array[block_type.warp_type],
+        nzb_values: wp.array[block_type.warp_type],
     ):
         mat_id, nzb_id_loc = wp.tid()
         if not matrix_mask[mat_id] or nzb_id_loc >= max_nzb[mat_id]:
@@ -573,263 +565,3 @@ def _make_masked_zero_kernel(block_type: BlockDType, index_dtype: IntType):
         nzb_values[nzb_id] = block_type.warp_type(0.0)
 
     return masked_zero_kernel
-
-
-###
-# Dense to Block-Sparse Conversion
-###
-
-
-@wp.kernel
-def _copy_square_dims_kernel(
-    src_dim: wp.array[wp.int32],
-    dst_dims: wp.array2d[wp.int32],
-):
-    """Copies square dimensions from 1D array to 2D (n, n) format."""
-    wid = wp.tid()
-    d = src_dim[wid]
-    dst_dims[wid, 0] = d
-    dst_dims[wid, 1] = d
-
-
-@functools.cache
-def _make_dense_to_bsm_detect_kernel(block_size: int):
-    """Creates a kernel that detects non-zero blocks in dense matrices and populates BSM coordinates.
-
-    Note: Dense matrices use canonical compact storage where stride = active dim (not maxdim).
-    """
-
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
-    def kernel(
-        # Dense matrix info
-        dense_dim: wp.array[wp.int32],
-        dense_mat_storage: wp.array2d[wp.float32],
-        # BSM info
-        max_nzb: wp.array[wp.int32],
-        nzb_start: wp.array[wp.int32],
-        # Outputs
-        num_nzb: wp.array[wp.int32],
-        nzb_coords: wp.array2d[wp.int32],
-    ):
-        wid, bi, bj = wp.tid()
-        dense_mat = dense_mat_storage[wid]
-
-        dim = dense_dim[wid]
-        bs = wp.static(block_size)
-        n_blocks = (dim + bs - 1) // bs
-
-        if bi >= n_blocks or bj >= n_blocks:
-            return
-
-        row_start = bi * bs
-        col_start = bj * bs
-
-        # Check if any element in this block is non-zero
-        # Dense matrices use compact storage: stride = dim
-        nonzero_count = int(0)
-        for i in range(bs):
-            row = row_start + i
-            if row < dim:
-                for j in range(bs):
-                    col = col_start + j
-                    if col < dim:
-                        idx = row * dim + col
-                        if dense_mat[idx] != wp.float32(0.0):
-                            nonzero_count = nonzero_count + 1
-
-        if nonzero_count > 0:
-            slot = wp.atomic_add(num_nzb, wid, 1)
-            cap = max_nzb[wid]
-            if slot < cap:
-                global_idx = nzb_start[wid] + slot
-                nzb_coords[global_idx, 0] = row_start
-                nzb_coords[global_idx, 1] = col_start
-
-    return kernel
-
-
-@functools.cache
-def _make_dense_to_bsm_copy_kernel(block_size: int):
-    """Creates a kernel that copies block values from dense matrices to BSM storage.
-
-    Note: Dense matrices use canonical compact storage where stride = active dim (not maxdim).
-    """
-
-    mat_type = wp.types.matrix(shape=(block_size, block_size), dtype=wp.float32)
-
-    @wp.kernel(module="unique", module_options={"enable_backward": False, "default_grid_stride": False})
-    def kernel(
-        # Dense matrix info
-        dense_dim: wp.array[wp.int32],
-        dense_mat_storage: wp.array2d[wp.float32],
-        # BSM info
-        nzb_start: wp.array[wp.int32],
-        num_nzb: wp.array[wp.int32],
-        nzb_coords: wp.array2d[wp.int32],
-        # Output
-        nzb_values: wp.array[mat_type],
-    ):
-        wid, block_idx = wp.tid()
-        dense_mat = dense_mat_storage[wid]
-
-        if block_idx >= num_nzb[wid]:
-            return
-
-        dim = dense_dim[wid]
-        global_idx = nzb_start[wid] + block_idx
-        row_start = nzb_coords[global_idx, 0]
-        col_start = nzb_coords[global_idx, 1]
-
-        bs = wp.static(block_size)
-        block = mat_type()
-
-        # Dense matrices use compact storage: stride = dim
-        for i in range(bs):
-            row = row_start + i
-            for j in range(bs):
-                col = col_start + j
-                if row < dim and col < dim:
-                    idx = row * dim + col
-                    block[i, j] = dense_mat[idx]
-                else:
-                    block[i, j] = wp.float32(0.0)
-
-        nzb_values[global_idx] = block
-
-    return kernel
-
-
-def allocate_block_sparse_from_dense(
-    dense_op: DenseLinearOperatorData[ScalarType, IndexType],
-    block_size: int,
-    sparsity_threshold: float = 1.0,
-    device: wp.DeviceLike | None = None,
-) -> BlockSparseMatrices[ScalarType, IndexType, Any]:
-    """
-    Allocates a BlockSparseMatrices container sized for converting from a dense operator.
-
-    Args:
-        dense_op: The dense linear operator to convert from.
-        block_size: The size of each square block.
-        sparsity_threshold: Fraction of maximum possible blocks to allocate for (0.0 to 1.0).
-            E.g., 0.5 allocates for up to 50% of blocks being non-zero. Default 1.0 (all blocks).
-        device: Device to allocate on. Defaults to the dense operator's device.
-
-    Returns:
-        A finalized but empty BlockSparseMatrices ready for use with dense_to_block_sparse_copy_values.
-    """
-    if dense_op.info is None:
-        raise ValueError("Dense operator must have info set.")
-    if not isinstance(dense_op.info, DenseSquareMultiLinearInfo):
-        raise ValueError("Dense operator must be square (DenseSquareMultiLinearInfo).")
-
-    info = dense_op.info
-    if info.dimensions is None:
-        raise ValueError("Dense operator info must have dimensions set.")
-    if device is None:
-        device = info.device
-
-    max_dims_list: list[tuple[int, int]] = []
-    capacities: list[int] = []
-
-    for dim in info.dimensions:
-        n_blocks_per_dim = (dim + block_size - 1) // block_size
-        max_blocks = n_blocks_per_dim * n_blocks_per_dim
-        capacity = max(1, int(sparsity_threshold * max_blocks))
-        max_dims_list.append((dim, dim))
-        capacities.append(capacity)
-
-    nzb_dtype = BlockDType(dtype=info.dtype, shape=(block_size, block_size))
-
-    bsm = BlockSparseMatrices()
-    bsm.finalize(
-        max_dims=max_dims_list,
-        capacities=capacities,
-        nzb_dtype=nzb_dtype,
-        index_dtype=info.itype,
-        device=device,
-    )
-
-    return bsm
-
-
-def dense_to_block_sparse_copy_values(
-    dense_op: DenseLinearOperatorData[ScalarType, IndexType],
-    bsm: BlockSparseMatrices[ScalarType, IndexType, Any],
-    block_size: int,
-) -> None:
-    """
-    Converts dense matrix values to block-sparse format (graph-capturable).
-
-    This function detects non-zero blocks and copies their values from the dense
-    operator to the block-sparse matrices container. It is fully GPU-based and
-    graph-capturable.
-
-    Args:
-        dense_op: The dense linear operator containing the matrix data.
-        bsm: A pre-allocated BlockSparseMatrices (from allocate_block_sparse_from_dense).
-        block_size: The block size (must match the BSM's block size).
-    """
-    if dense_op.info is None:
-        raise ValueError("Dense operator must have info set.")
-    if not isinstance(dense_op.info, DenseSquareMultiLinearInfo):
-        raise ValueError("Dense operator must be square.")
-    if not bsm._is_finalized():
-        raise ValueError("BlockSparseMatrices must be finalized before use.")
-
-    info = dense_op.info
-    device = bsm.device
-
-    # Reset num_nzb counter for fresh detection
-    bsm.num_nzb.zero_()
-
-    # Copy active dimensions from dense to BSM
-    wp.launch(
-        _copy_square_dims_kernel,
-        dim=(info.num_blocks,),
-        inputs=[info.dim],
-        outputs=[bsm.dims],
-        device=device,
-    )
-
-    # Compute launch dimensions
-    max_dim = info.max_dimension
-    max_blocks_per_dim = (max_dim + block_size - 1) // block_size
-
-    # Get cached kernels
-    detect_kernel = _make_dense_to_bsm_detect_kernel(block_size)
-    copy_kernel = _make_dense_to_bsm_copy_kernel(block_size)
-
-    # Launch detection kernel
-    wp.launch(
-        detect_kernel,
-        dim=(info.num_blocks, max_blocks_per_dim, max_blocks_per_dim),
-        inputs=[
-            info.dim,
-            dense_op.mat,
-            bsm.max_nzb,
-            bsm.nzb_start,
-        ],
-        outputs=[
-            bsm.num_nzb,
-            bsm.nzb_coords,
-        ],
-        device=device,
-    )
-
-    # Launch copy kernel
-    wp.launch(
-        copy_kernel,
-        dim=(bsm.num_matrices, bsm.max_of_num_nzb),
-        inputs=[
-            info.dim,
-            dense_op.mat,
-            bsm.nzb_start,
-            bsm.num_nzb,
-            bsm.nzb_coords,
-        ],
-        outputs=[
-            bsm.nzb_values,
-        ],
-        device=device,
-    )

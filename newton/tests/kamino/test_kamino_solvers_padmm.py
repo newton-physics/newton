@@ -44,7 +44,7 @@ from newton.tests.kamino.utils.extract import (
     extract_problem_vector,
 )
 from newton.tests.kamino.utils.make import make_containers, update_containers
-from newton.tests.unittest_utils import NewtonTestCase
+from newton.tests.unittest_utils import NewtonTestCase, missing_modules
 from newton.tests.utils import basics
 
 logger = logging.getLogger(__name__)
@@ -347,11 +347,10 @@ def solve_apadmm_bilateral_reference(
 
 
 def save_solver_info(solver: PADMMSolver, path: str | None = None):
-    # Attempt to import matplotlib for plotting
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return  # matplotlib is not available so we skip plotting
+    # Skip plotting if matplotlib is not available
+    if missing_modules(["matplotlib"]):
+        return
+    import matplotlib.pyplot as plt
 
     solver_has_acceleration = solver._use_acceleration
 
@@ -1090,7 +1089,7 @@ class TestPADMMSolver(NewtonTestCase):
         self.assertEqual(int(status["restart"]), 0)
         self.assertEqual(int(status["num_restarts"]), 0)
 
-    def test_11_apadmm_honors_per_world_iteration_budgets(self):
+    def test_11_padmm_honors_per_world_iteration_budgets(self):
         """Give each world exactly its own iteration budget when the budgets differ.
 
         A world that exhausts its budget must stop advancing rather than keep stepping on
@@ -1100,8 +1099,8 @@ class TestPADMMSolver(NewtonTestCase):
         budgets = [3, 8]
         modes = [False, True] if self.default_device.is_cuda else [False]
 
-        for use_graph_conditionals in modes:
-            with self.subTest(use_graph_conditionals=use_graph_conditionals):
+        for use_acceleration, use_graph_conditionals in itertools.product((False, True), modes):
+            with self.subTest(use_acceleration=use_acceleration, use_graph_conditionals=use_graph_conditionals):
 
                 def builder_fn():
                     builder = ModelBuilder()
@@ -1129,7 +1128,7 @@ class TestPADMMSolver(NewtonTestCase):
                     problem=test.problem,
                     config=configs,
                     warmstart=PADMMWarmStartMode.NONE,
-                    use_acceleration=True,
+                    use_acceleration=use_acceleration,
                     use_graph_conditionals=use_graph_conditionals,
                 )
                 solver.coldstart()
@@ -1137,6 +1136,47 @@ class TestPADMMSolver(NewtonTestCase):
 
                 status = solver.data.status.numpy()
                 self.assertEqual([int(status[w][1]) for w in range(len(budgets))], budgets)
+
+    def test_11b_padmm_stops_linear_solves_of_converged_worlds(self):
+        """Run the direct linear solves of a world until it converges, while the other worlds continue."""
+        budget = 40  # the unrolled loop runs past the convergence of both worlds
+
+        def builder_fn():
+            builder = ModelBuilder()
+            builder.replicate(basics.build_box_pendulum(ground=False), copy_count=2)
+            return builder
+
+        for use_acceleration in (False, True):
+            with self.subTest(use_acceleration=use_acceleration):
+                test = TestSetup(builder_fn=builder_fn, max_world_contacts=1, device=self.default_device)
+                test.build()
+                # The first world converges before the second one
+                options = {"max_iterations": budget, "unpenalized_bilateral_rows": False}
+                configs = [PADMMSolver.Config(primal_tolerance=t, dual_tolerance=t, **options) for t in (1e-3, 0.0)]
+                solver = PADMMSolver(
+                    model=test.model,
+                    problem=test.problem,
+                    config=configs,
+                    use_acceleration=use_acceleration,
+                    use_graph_conditionals=False,
+                )
+
+                # Count the linear solves that each world takes part in
+                linear_solver = test.problem.delassus.solver
+                solves = np.zeros(2, dtype=np.int64)
+
+                def counting_solve(b, x, active_dim, solve=linear_solver.solve, solves=solves):
+                    solves[:] += active_dim.numpy() > 0
+                    solve(b=b, x=x, active_dim=active_dim)
+
+                linear_solver.solve = counting_solve
+                solver.coldstart()
+                solver.solve(problem=test.problem)
+
+                iterations = solver.data.status.numpy()["iterations"].tolist()
+                self.assertLess(iterations[0], iterations[1])
+                self.assertLess(iterations[1], budget)
+                self.assertEqual(solves.tolist(), iterations)
 
     def assert_coulomb_cone_projection(self, cone: str, case: str, mu: float, x: list[float], expected: list[float]):
         """Assert one primal or dual Coulomb cone projection."""
@@ -1526,6 +1566,14 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
                     solver = PADMMSolver(model=test.model, problem=test.problem, config=config)
                     detection = solver._redundant_joints
 
+                    # Check that the checks use the buffers of a blocked Cholesky Delassus factorization
+                    if update == "checked" and not sparse:
+                        delassus = test.problem.delassus.solver
+                        shares_factor = linear_solver in (LLTBlockedSolver, LLTBlockedRCMSolver)
+                        shares_block = linear_solver is LLTBlockedRCMSolver
+                        self.assertEqual(detection._factor is getattr(delassus, "L", None), shares_factor)
+                        self.assertEqual(detection._ordered_block is getattr(delassus, "A_hat", None), shares_block)
+
                     # Detect the redundant rows before or at the first solve, and reuse them at the second one
                     if update == "once":
                         test.build()
@@ -1626,7 +1674,7 @@ class TestPADMMNullspaceRobustness(NewtonTestCase):
             view.body_flags = wp.array(flags, dtype=wp.int32, device=model.device)
 
             # The two parallel hinges of the middle body have 10 rows of rank 6
-            solver = SolverKamino(view, config=SolverKamino.Config(use_collision_detector=False))
+            solver = SolverKamino(view, config=SolverKamino.Config())
             detection = solver._solver_kamino.solver_fd._redundant_joints
             self.assertIsNotNone(detection)
             state_in, state_out = view.state(), view.state()

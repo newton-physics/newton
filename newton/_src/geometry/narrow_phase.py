@@ -243,7 +243,7 @@ def create_prepare_convex_pair(external_aabb: bool, speculative: bool = False):
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         shape_collision_radius: wp.array[float],
         shape_aabb_lower: wp.array[wp.vec3],
@@ -465,8 +465,8 @@ def _write_contact_simple_speculative(
 
 @wp.func
 def _tetrahedra_separated(
-    source_a: wp.uint64,
-    source_b: wp.uint64,
+    source_a: wp.handle,
+    source_b: wp.handle,
     scale_a: wp.vec3,
     scale_b: wp.vec3,
     pose_a: wp.transform,
@@ -474,7 +474,7 @@ def _tetrahedra_separated(
     threshold: float,
 ) -> bool:
     """Reject four-vertex hulls only when their padded bounds separate in A's frame."""
-    if source_a == wp.uint64(0) or source_b == wp.uint64(0):
+    if not source_a or not source_b:
         return False
     mesh_a = wp.mesh_get(source_a)
     mesh_b = wp.mesh_get(source_b)
@@ -597,7 +597,7 @@ def create_narrow_phase_primitive_kernel(
         shape_angular_velocity: wp.array[wp.vec3],
         collision_update_dt: float,
         max_speculative_extension: float,
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         shape_flags: wp.array[wp.int32],
         shape_sdf_index: wp.array[wp.int32],
@@ -756,7 +756,7 @@ def create_narrow_phase_primitive_kernel(
             # Mesh-plane collision (infinite plane only)
             if is_infinite_plane_a and is_mesh_b:
                 mesh_id = shape_source[shape_b]
-                if mesh_id != wp.uint64(0):
+                if mesh_id:
                     mesh_obj = wp.mesh_get(mesh_id)
                     vertex_count = mesh_obj.points.shape[0]
                     mesh_plane_idx = wp.atomic_add(shape_pairs_mesh_plane_count, 0, 1)
@@ -1211,7 +1211,7 @@ def create_narrow_phase_kernel_gjk_mpr(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -1450,7 +1450,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -1592,7 +1592,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             shape_types: wp.array[int],
             shape_data: wp.array[wp.vec4],
             shape_transform: wp.array[wp.transform],
-            shape_source: wp.array[wp.uint64],
+            shape_source: wp.array[wp.handle],
             shape_support_data: wp.array[wp.vec4i],
             support_lut: wp.array[int],
             support_vertex_offsets: wp.array[int],
@@ -1772,7 +1772,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -1898,7 +1898,7 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
 def compute_shape_interior_points_kernel(
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     # outputs
     shape_interior_point: wp.array[wp.vec3],
 ):
@@ -1932,7 +1932,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
     def narrow_phase_find_mesh_triangle_overlaps_kernel(
         shape_types: wp.array[int],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],  # Per-shape contact gaps
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_collision_radius: wp.array[float],
@@ -2019,9 +2019,9 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
                 # Mesh-mesh collision not supported in this path
                 continue
 
-            # Get mesh BVH ID and mesh transform
+            # Skip shapes without a backing mesh.
             mesh_id = shape_source[mesh_shape]
-            if mesh_id == wp.uint64(0):
+            if not mesh_id:
                 continue
 
             # Get mesh world transform
@@ -2085,7 +2085,7 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -2211,7 +2211,7 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
 def compute_mesh_plane_vert_counts(
     shape_pairs_mesh_plane: wp.array[wp.vec2i],
     shape_pairs_mesh_plane_count: wp.array[int],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     vert_counts: wp.array[wp.int32],
     total_vert_count: wp.array[wp.int32],
     total_num_threads: int,
@@ -2227,7 +2227,7 @@ def compute_mesh_plane_vert_counts(
         mesh_shape = pair[0]
         mesh_id = shape_source[mesh_shape]
         pair_verts = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
-        if mesh_id != wp.uint64(0):
+        if mesh_id:
             pair_verts = wp.mesh_get(mesh_id).points.shape[0]
         vert_counts[i] = wp.int32(pair_verts)
         wp.atomic_add(total_vert_count, 0, pair_verts)
@@ -2236,7 +2236,7 @@ def compute_mesh_plane_vert_counts(
 def compute_mesh_plane_block_offsets_scan(
     shape_pairs_mesh_plane: wp.array[wp.vec2i],
     shape_pairs_mesh_plane_count: wp.array[int],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
@@ -2306,7 +2306,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     def narrow_phase_process_mesh_plane_contacts_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         _shape_collision_aabb_lower: wp.array[wp.vec3],  # Unused but kept for API compatibility
         _shape_collision_aabb_upper: wp.array[wp.vec3],  # Unused but kept for API compatibility
@@ -2333,7 +2333,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
             # Get mesh
             mesh_id = shape_source[mesh_shape]
-            if mesh_id == wp.uint64(0):
+            if not mesh_id:
                 continue
 
             mesh_obj = wp.mesh_get(mesh_id)
@@ -2414,7 +2414,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     def narrow_phase_process_mesh_plane_contacts_reduce_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         _shape_collision_aabb_lower: wp.array[wp.vec3],
         _shape_collision_aabb_upper: wp.array[wp.vec3],
@@ -2462,7 +2462,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
             # Get mesh
             mesh_id = shape_source[mesh_shape]
-            if mesh_id == wp.uint64(0):
+            if not mesh_id:
                 continue
 
             mesh_obj = wp.mesh_get(mesh_id)
@@ -3325,7 +3325,7 @@ class NarrowPhase:
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -3461,7 +3461,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.uint64],  # The index into the source array, type define by shape_types
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -3508,7 +3508,7 @@ class NarrowPhase:
             shape_types: Array of geometry types for all shapes
             shape_data: Array of vec4 containing scale (xyz) and margin (w) for each shape
             shape_transform: Array of world-space transforms for each shape
-            shape_source: Array of source pointers (mesh IDs, etc.) for each shape
+            shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
             shape_support_data: Optional per-shape ``wp.vec4i`` metadata containing
                 packed support-LUT, vertex-offset, and ``support_neighbors`` block starts
                 plus the LUT resolution. The block start is also set for verified hulls
@@ -3616,7 +3616,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.uint64],  # The index into the source array, type define by shape_types
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -4225,7 +4225,7 @@ class NarrowPhase:
                         writer_data,
                         export_num_blocks,
                         int(self.block_dim > 1),
-                        int(self.global_contact_reducer.deterministic),
+                        self.global_contact_reducer.deterministic_packing,
                     ],
                     device=device,
                     block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
@@ -4388,7 +4388,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.uint64],  # The index into the source array, type define by shape_types
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -4431,7 +4431,7 @@ class NarrowPhase:
             shape_types: Array of geometry types for all shapes
             shape_data: Array of vec4 containing scale (xyz) and margin (w) for each shape
             shape_transform: Array of world-space transforms for each shape
-            shape_source: Array of source pointers (mesh IDs, etc.) for each shape
+            shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
             shape_support_data: Optional per-shape ``wp.vec4i`` metadata containing
                 packed support-LUT, vertex-offset, and ``support_neighbors`` block starts
                 plus the LUT resolution. The block start is also set for verified hulls

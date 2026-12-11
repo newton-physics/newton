@@ -144,9 +144,10 @@ class Example:
         )
 
         self.state_0 = self.model.state()
+        self.solver.reset(self.state_0)
         self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.collision_pipeline = newton.CollisionPipeline(self.model)
+        self.collision_pipeline = newton.CollisionPipeline(self.model, include_static_kinematic_pairs=False)
         self.contacts = self.collision_pipeline.contacts()
         self._sim_step = wp.zeros(1, dtype=int, device=self.model.device)
 

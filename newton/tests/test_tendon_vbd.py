@@ -140,20 +140,49 @@ def test_vbd_spin_reaction_matches_capstan_projection(test, device):
         (2.0, [4, 3], np.pi / 4, 0.0, 1.0),
         (2.0, [0.004, 0.003], 0.0, 0.0, 1.0e-6),
     ]
-    for rho, tensions, angle_l, angle_r, radius in cases:
-        with test.subTest(rho=rho, tensions=tensions, angle_l=angle_l, angle_r=angle_r, radius=radius):
+    cases = [(*case, [0, 0], [0, 0], 0.0) for case in cases]
+    # Neighbor damping can change either side from sliding to sticking.
+    cases.extend(
+        [
+            (2.0, [9, 1], 0.0, 0.0, 1.0, [0, 4], [0, 1], 0.0),
+            (2.0, [1, 9], 0.0, 0.0, 1.0, [4, 0], [1, 0], 0.0),
+            (2.0, [9, 5], 0.0, 0.0, 1.0, [0, 4], [0, -1], 0.0),
+            # Slip stretches the stationary left segment at 1.5 m/s; the moving right anchor supplies only 1 m/s.
+            (2.0, [4, 12], 0.0, 0.0, 1.0, [4, 4], [0, 1], 1.5),
+        ]
+    )
+    for rho, material, angle_l, angle_r, radius, damping, length_rates, transfer_to_right in cases:
+        with test.subTest(rho=rho, material=material, angle_l=angle_l, angle_r=angle_r, radius=radius, damping=damping):
             center = np.array([0.5, 0, 0]) if radius > 1.0e-4 else np.zeros(3)
             contact_l, contact_r = center + np.array([0, radius, 0]), center + np.array([radius, 0, 0])
             direction_l = np.array([np.cos(angle_l), np.sin(angle_l), 0])
             direction_r = np.array([np.sin(angle_r), -np.cos(angle_r), 0])
-            rest = 1.0 - 0.01 * np.array(tensions, dtype=np.float32)
+            rest = 1.0 - 0.01 * np.array(material, dtype=np.float32)
+            elongation_rates = np.asarray(length_rates) + np.array([transfer_to_right, -transfer_to_right])
+            start_extension = 1.0 - rest - elongation_rates / 60.0
+            other_rates = [(min(rate, 0.0), max(rate, 0.0)) for rate in reversed(length_rates)]
+            damping_rates = np.clip(
+                elongation_rates, np.minimum(length_rates, 0.0).sum(), np.maximum(length_rates, 0.0).sum()
+            )
+            tensions = np.maximum(np.array(material) + np.array(damping) * damping_rates, 0.0)
+            poses = [wp.transform_identity()]
+            previous_poses = [wp.transform(wp.vec3(0.03, -0.04, 0.0))]
+            guide_bodies = [-1, 0, -1]
+            if any(damping):
+                poses = [wp.transform_identity()] * 3
+                previous_poses = [
+                    wp.transform_identity(),
+                    wp.transform(wp.vec3(direction_l * length_rates[0] / 60.0)),
+                    wp.transform(wp.vec3(-direction_r * length_rates[1] / 60.0)),
+                ]
+                guide_bodies = [1, 0, 2]
             output = wp.zeros(2, dtype=wp.vec3, device=device)
             inputs = [
-                wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
-                wp.array([wp.transform(wp.vec3(0.03, -0.04, 0.0))], dtype=wp.transform, device=device),
-                wp.zeros(1, dtype=wp.vec3, device=device),
+                wp.array(poses, dtype=wp.transform, device=device),
+                wp.array(previous_poses, dtype=wp.transform, device=device),
+                wp.zeros(len(poses), dtype=wp.vec3, device=device),
                 adjacency,
-                wp.array([-1, 0, -1], dtype=int, device=device),
+                wp.array(guide_bodies, dtype=int, device=device),
                 wp.array(
                     [int(TendonGuideType.ANCHOR), int(TendonGuideType.ROLLER), int(TendonGuideType.ANCHOR)],
                     dtype=int,
@@ -168,9 +197,9 @@ def test_vbd_spin_reaction_matches_capstan_projection(test, device):
                 wp.array([contact_l - direction_l, contact_r], dtype=wp.vec3, device=device),
                 wp.array([contact_l, contact_r + direction_r], dtype=wp.vec3, device=device),
                 wp.full(2, 0.01, device=device),
-                wp.zeros(2, device=device),
-                wp.zeros(2, device=device),
-                wp.zeros(2, dtype=wp.vec2, device=device),
+                wp.array(damping, dtype=float, device=device),
+                wp.array(start_extension, dtype=float, device=device),
+                wp.array(other_rates, dtype=wp.vec2, device=device),
                 wp.ones(2, dtype=int, device=device),
                 wp.array([0, 1], dtype=int, device=device),
                 wp.array([1, 2], dtype=int, device=device),
@@ -383,7 +412,7 @@ def run_vbd_model(test, model, num_frames=80, substeps=12, fps=60, **solver_kwar
     state_0 = model.state()
     state_1 = model.state()
     control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
+    collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
     contacts = collision_pipeline.contacts()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
@@ -419,37 +448,6 @@ def run_vbd_motorized_model(test, model, drive_joint, target=2.0, num_frames=70,
             state_0, state_1 = state_1, state_0
 
     return state_0, solver
-
-
-def _run_dynamic_pulley(test, mu, device, num_frames=40):
-    model, left_idx, right_idx, pulley_idx = build_dynamic_pulley_atwood(mu=mu)
-    _set_serial_body_coloring(model)
-
-    solver = _make_tendon_vbd_solver(model)
-    state_0 = model.state()
-    state_1 = model.state()
-    control = model.control()
-    collision_pipeline = newton.CollisionPipeline(model)
-    contacts = collision_pipeline.contacts()
-
-    substeps = 12
-    dt = 1.0 / 60.0 / substeps
-    last_angle = _hinge_y_angle(state_0.body_q.numpy(), pulley_idx)
-    theta = 0.0
-
-    for _ in range(num_frames):
-        for _ in range(substeps):
-            state_0.clear_forces()
-            collision_pipeline.collide(state_0, contacts)
-            solver.step(state_0, state_1, control, contacts, dt)
-            state_0, state_1 = state_1, state_0
-
-        angle = _hinge_y_angle(state_0.body_q.numpy(), pulley_idx)
-        theta += float((angle - last_angle + np.pi) % (2.0 * np.pi) - np.pi)
-        last_angle = angle
-
-    body_q = state_0.body_q.numpy()
-    return body_q, left_idx, right_idx, theta
 
 
 def _dynamic_capstan_metrics(test, device, mu, num_frames=40):
@@ -1160,7 +1158,7 @@ def test_vbd_slack_pinhole_does_not_redistribute(test, device):
         state_0 = model.state()
         state_1 = model.state()
         control = model.control()
-        collision_pipeline = newton.CollisionPipeline(model)
+        collision_pipeline = newton.CollisionPipeline(model, include_static_kinematic_pairs=True)
         contacts = collision_pipeline.contacts()
 
         initial = solver.tendon_segment_rest_length.numpy().copy()

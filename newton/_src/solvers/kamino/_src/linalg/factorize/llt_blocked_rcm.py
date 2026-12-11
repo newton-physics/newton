@@ -30,8 +30,6 @@ Layout conventions (same as llt_blocked):
                                             indexed by ``vio[i]`` with length ``dim[i]``
 """
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp

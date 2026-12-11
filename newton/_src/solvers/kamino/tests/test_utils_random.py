@@ -14,6 +14,7 @@ import newton
 import newton.tests.kamino.utils.rand as rand
 from newton._src.solvers.kamino._src.utils.logger import reset_log_level, set_log_level
 from newton._src.solvers.kamino.tests import setup_tests, test_context
+from newton.tests.unittest_utils import requires
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,7 @@ class TestRandomProblemCholesky(unittest.TestCase):
         self.assertEqual(b.shape, (dim,), "Vector b has incorrect shape.")
 
 
+@requires("scipy")
 class TestRandomProblemLDLT(unittest.TestCase):
     def setUp(self):
         if not test_context.setup_done:

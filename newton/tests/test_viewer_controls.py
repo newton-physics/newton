@@ -46,18 +46,6 @@ from newton._src.viewer.viewer_rtx import ViewerRTX
 from newton.tests.unittest_utils import get_test_devices, import_pyglet_window, patch_sys_module, requires
 
 
-@wp.kernel
-def _scale_history_display(
-    body_q: wp.array[wp.transform],
-    particle_q: wp.array[wp.vec3],
-    display_body_q: wp.array[wp.transform],
-    display_particle_q: wp.array[wp.vec3],
-) -> None:
-    i = wp.tid()
-    display_body_q[i] = wp.transform(wp.transform_get_translation(body_q[i]) * 0.01, wp.quat_identity())
-    display_particle_q[i] = particle_q[i] * 0.01
-
-
 def _record_frame(history: FrameHistory, time: float, *states: newton.State, contacts=None, observables=None) -> None:
     """Record one frame through the same calls the viewer makes for log_state() and log_contacts()."""
     history.begin_frame(time)
@@ -440,6 +428,7 @@ class TestViewerUI(unittest.TestCase):
         self.ui.io.add_mouse_button_event(0, False)
         draw(editable=True)
 
+    @requires("pyglet")
     def test_orientation_projection_reuse(self) -> None:
         """Reuse idle geometry, but reproject immediately after orbit, layout, or font changes."""
         ui = self.ui.imgui
@@ -478,7 +467,7 @@ class TestViewerUI(unittest.TestCase):
                 elif change == "scale":
                     workspace.widgets.scale = 1.5
                 elif change == "up_axis":
-                    camera.up_axis = 1
+                    camera.up_axis = Axis.Y
                 else:
                     ui.get_style().font_scale_main = 1.2
                 draw()
@@ -496,7 +485,7 @@ class TestViewerUI(unittest.TestCase):
 
     def test_workspace_panels_draw_across_selection_kinds(self) -> None:
         """Render PropertyInspector, ViewportControls, CollisionInspector, and Environment in ImGui without errors."""
-        from newton.actuators import DriveOutputSpace, DrivePD, MotorDC, PowerSupplyDCSource  # noqa: PLC0415
+        from newton.actuators import ActuatorControlPD, MotorDC, OutputSpace, PowerSupplyDCSource  # noqa: PLC0415
 
         ui = self.ui.imgui
         builder = newton.ModelBuilder()
@@ -558,11 +547,11 @@ class TestViewerUI(unittest.TestCase):
             ],
         )
         act_idx = builder.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=0,
             kp=10.0,
             kd=1.0,
-            output_space=DriveOutputSpace.DUTY,
+            output_space=OutputSpace.DUTY,
             motor=(MotorDC, {"kt": 0.5, "resistance": 2.0, "use_power_supply": True}),
         )
         builder.add_power_supply(
@@ -1632,7 +1621,7 @@ class TestViewerShapeProperties(unittest.TestCase):
             read.assert_not_called()
             self.assertTrue(tree.has_children(("shape", 0)))
             self.assertEqual(tree.resources.shape_sdf(1), 259)
-            self.assertEqual(read.call_count, 2)  # Bounded mesh-pointer and SDF-index pages.
+            self.assertEqual(read.call_count, 2)  # One page of geometry source IDs and one page of SDF indices.
             self.assertEqual(
                 set(tree.children[("shape", 0)]),
                 {("shape_bvh", 0), ("shape_sdf", 0), ("mesh_sdf", 0), ("shape_texture", 0)},
@@ -3022,7 +3011,7 @@ class TestViewerProperties(unittest.TestCase):
 
     def test_tendons_attachments_mimics_and_actuators(self) -> None:
         """Expose tendons, particle-body attachments, mimic constraints, and actuators in tree and inspector."""
-        from newton.actuators import DrivePD  # noqa: PLC0415
+        from newton.actuators import ActuatorControlPD  # noqa: PLC0415
 
         builder = newton.ModelBuilder()
         b0 = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
@@ -3044,7 +3033,7 @@ class TestViewerProperties(unittest.TestCase):
             label="cable_tendon",
         )
         builder.set_joint_mimic(j1, j0, coeffs=(0.0, 0.5))
-        builder.add_actuator(DrivePD, index=0, kp=50.0, kd=5.0)
+        builder.add_actuator(ActuatorControlPD, index=0, kp=50.0, kd=5.0)
         model = builder.finalize(device="cpu")
 
         tree = ModelTree(model)

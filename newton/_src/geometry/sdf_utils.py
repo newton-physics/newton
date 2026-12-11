@@ -139,17 +139,17 @@ def _load_sdf_file(filename: str | os.PathLike[str]) -> dict[str, np.ndarray]:
 class SDFData:
     """Encapsulates all data needed for SDF-based collision detection.
 
-    Contains both sparse (narrow band) and coarse (background) SDF volumes
-    with the same spatial extents but different resolutions.
+    Stores the IDs of the sparse (narrow-band) and coarse (background) Warp volumes.
+    The volumes share spatial extents and have different resolutions.
     """
 
     # Sparse (narrow band) SDF - high resolution near surface
-    sparse_sdf_ptr: wp.uint64
+    sparse_sdf_ptr: wp.handle
     sparse_voxel_size: wp.vec3
     sparse_voxel_radius: wp.float32
 
     # Coarse (background) SDF - 8x8x8 covering entire volume
-    coarse_sdf_ptr: wp.uint64
+    coarse_sdf_ptr: wp.handle
     coarse_voxel_size: wp.vec3
 
     # Shared extents (same for both volumes)
@@ -332,7 +332,7 @@ class SDF:
         return int(self.data.sparse_sdf_ptr) == 0 and int(self.data.coarse_sdf_ptr) == 0 and self.texture_data is None
 
     def validate(self) -> None:
-        """Validate consistency of kernel pointers and owned volumes."""
+        """Validate consistency of volume IDs and owned volumes."""
         if int(self.data.sparse_sdf_ptr) == 0 and self.sparse_volume is not None:
             raise ValueError("SDFData sparse pointer is empty but sparse_volume is set.")
         if int(self.data.coarse_sdf_ptr) == 0 and self.coarse_volume is not None:
@@ -892,13 +892,13 @@ def create_empty_sdf_data() -> SDFData:
     """Create an empty SDFData struct for shapes that don't need SDF collision.
 
     Returns:
-        An SDFData struct with zeroed pointers and extents.
+        An SDFData struct with volume IDs and extents set to zero.
     """
     sdf_data = SDFData()
-    sdf_data.sparse_sdf_ptr = wp.uint64(0)
+    sdf_data.sparse_sdf_ptr = wp.handle(0)
     sdf_data.sparse_voxel_size = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.sparse_voxel_radius = 0.0
-    sdf_data.coarse_sdf_ptr = wp.uint64(0)
+    sdf_data.coarse_sdf_ptr = wp.handle(0)
     sdf_data.coarse_voxel_size = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.center = wp.vec3(0.0, 0.0, 0.0)
     sdf_data.half_extents = wp.vec3(0.0, 0.0, 0.0)
@@ -930,7 +930,7 @@ def compute_mesh_signed_volume(points: wp.array, indices: wp.array) -> float:
 
 
 @wp.func
-def get_distance_to_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32, winding_threshold: wp.float32):
+def get_distance_to_mesh(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32, winding_threshold: wp.float32):
     res = wp.mesh_query_point_sign_winding_number(mesh, point, max_dist, 2.0, winding_threshold)
     if res.result:
         closest = wp.mesh_eval_position(mesh, res.face, res.u, res.v)
@@ -945,7 +945,7 @@ def get_distance_to_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32, 
 
 
 @wp.func
-def get_distance_to_mesh_parity(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32):
+def get_distance_to_mesh_parity(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32):
     """Signed distance using parity-based ray-cast for inside/outside classification.
 
     Cheaper than :func:`get_distance_to_mesh` (no winding-number accumulation)
@@ -959,7 +959,7 @@ def get_distance_to_mesh_parity(mesh: wp.uint64, point: wp.vec3, max_dist: wp.fl
 
 
 @wp.func
-def get_distance_to_mesh_normal(mesh: wp.uint64, point: wp.vec3, max_dist: wp.float32):
+def get_distance_to_mesh_normal(mesh: wp.handle, point: wp.vec3, max_dist: wp.float32):
     """Signed distance using the angle-weighted pseudo-normal for the sign.
 
     Gives a stable local side-of-surface classification for open
@@ -975,8 +975,8 @@ def get_distance_to_mesh_normal(mesh: wp.uint64, point: wp.vec3, max_dist: wp.fl
 
 @wp.kernel
 def sdf_from_mesh_kernel(
-    mesh: wp.uint64,
-    sdf: wp.uint64,
+    mesh: wp.handle,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     shape_margin: wp.float32,
     winding_threshold: wp.float32,
@@ -1003,7 +1003,7 @@ def sdf_from_mesh_kernel(
 def sdf_from_primitive_kernel(
     shape_type: wp.int32,
     shape_scale: wp.vec3,
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     shape_margin: wp.float32,
 ):
@@ -1038,7 +1038,7 @@ def sdf_from_primitive_kernel(
 
 @wp.kernel
 def check_tile_occupied_mesh_kernel(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     tile_points: wp.array[wp.vec3f],
     threshold: wp.vec2f,
     winding_threshold: wp.float32,
@@ -1163,7 +1163,7 @@ def _compute_sdf_from_shape_impl(
 
     Returns:
         Tuple of (sdf_data, sparse_volume, coarse_volume, block_coords) where:
-        - sdf_data: SDFData struct with pointers and extents
+        - sdf_data: SDFData struct with volume IDs and extents
         - sparse_volume: wp.Volume object for sparse SDF (keep alive for reference counting)
         - coarse_volume: wp.Volume object for coarse SDF (keep alive for reference counting)
         - block_coords: List of wp.vec3us tile coordinates for allocated blocks in the sparse volume
@@ -1582,7 +1582,7 @@ def compute_offset_mesh(
 
 @wp.kernel(enable_backward=False)
 def count_isomesh_faces_kernel(
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     tri_range_table: wp.array[wp.int32],
     corner_offsets_table: wp.array[wp.vec3ub],
@@ -1623,7 +1623,7 @@ def count_isomesh_faces_kernel(
 
 @wp.kernel(enable_backward=False)
 def generate_isomesh_kernel(
-    sdf: wp.uint64,
+    sdf: wp.handle,
     tile_points: wp.array[wp.vec3i],
     tri_range_table: wp.array[wp.int32],
     flat_edge_verts_table: wp.array[wp.vec2ub],

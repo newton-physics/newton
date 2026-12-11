@@ -12,8 +12,6 @@ scale of the operator, which includes ``s``, and read the operator's coupled-row
 :meth:`~newton._src.solvers.kamino._src.dynamics.delassus.DelassusOperator.update_decoupled_coupled_rows`).
 """
 
-from __future__ import annotations
-
 import warp as wp
 
 wp.set_module_options({"enable_backward": False})
