@@ -18,7 +18,7 @@ from newton._src.geometry.inertia import (
     compute_inertia_sphere,
 )
 from newton._src.geometry.types import GeoType
-from newton.tests.unittest_utils import assert_np_equal
+from newton.tests.unittest_utils import assert_np_equal, requires
 
 
 class TestInertia(unittest.TestCase):
@@ -499,6 +499,7 @@ class TestInertia(unittest.TestCase):
         self.assertFalse(mesh.has_inertia)
         self.assertEqual(mesh.mass, 1.0)
 
+    @requires("scipy")
     def test_remesh_in_place_keeps_inertia_opt_out(self):
         """In-place remeshing with recompute_inertia=False keeps the source mass properties."""
         from newton.utils import remesh_mesh  # noqa: PLC0415
