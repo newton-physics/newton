@@ -483,7 +483,7 @@ def _shape_geometry(model, spec, i, meshes, mesh_maxhullvert) -> tuple[np.ndarra
     return size, src
 
 
-def _import_options(builder, spec, gravity_rotation):
+def _import_options(builder, spec, gravity_rotation, gravity_authored):
     import mujoco
 
     values = _attributes(
@@ -504,13 +504,16 @@ def _import_options(builder, spec, gravity_rotation):
         builder.custom_attributes[f"mujoco:flag_{name}"].values[0] = not bool(
             spec.option.disableflags & int(getattr(mujoco.mjtDisableBit, f"mjDSBL_{name.upper()}"))
         )
-    gravity = wp.quat_rotate(gravity_rotation, wp.vec3(spec.option.gravity))
+    gravity = None
     if spec.option.disableflags & int(mujoco.mjtDisableBit.mjDSBL_GRAVITY):
         gravity = wp.vec3()
-    if builder.current_world >= 0:
-        builder.world_gravity[builder.current_world] = gravity
-    else:
-        builder.gravity = gravity
+    elif gravity_authored:
+        gravity = wp.quat_rotate(gravity_rotation, wp.vec3(spec.option.gravity))
+    if gravity is not None:
+        if builder.current_world >= 0:
+            builder.world_gravity[builder.current_world] = gravity
+        else:
+            builder.gravity = gravity
 
     for attr in builder.get_custom_attributes_by_frequency(
         [Model.AttributeFrequency.WORLD, Model.AttributeFrequency.ONCE]
@@ -1050,14 +1053,15 @@ def _validate(spec: mujoco.MjSpec) -> None:
 
 def _parse_spec(
     builder: ModelBuilder, source: str, scale: float, gravity_rotation: wp.quat
-) -> tuple[mujoco.MjSpec, set[mujoco.MjsJoint], set[mujoco.MjsGeom], set[mujoco.MjsGeom]]:
+) -> tuple[mujoco.MjSpec, set[mujoco.MjsJoint], set[mujoco.MjsGeom], set[mujoco.MjsGeom], bool]:
     import mujoco
 
     is_xml = source.lstrip().removeprefix("\ufeff").lstrip().startswith("<")
     root = ET.fromstring(sanitize_xml_content(source)) if is_xml else ET.parse(source).getroot()
     # Let authored flags override builder settings, including flags from earlier imports.
     gravity = builder.world_gravity[builder.current_world] if builder.current_world >= 0 else builder.gravity
-    gravity = wp.quat_rotate(wp.quat_inverse(gravity_rotation), wp.vec3(gravity))
+    if gravity_rotation != wp.quat_identity():
+        gravity = wp.quat_rotate(wp.quat_inverse(gravity_rotation), wp.vec3(gravity))
     options = ET.Element("option", gravity=" ".join(map(str, gravity)))
     flags = ET.SubElement(options, "flag")
     for name, default in _FLAG_DEFAULTS.items():
@@ -1098,7 +1102,9 @@ def _parse_spec(
     joint_defaults.set("springref", "1")
     geom_defaults.set("friction", "2")
     geom_defaults.set("condim", "1")
+    options.set("gravity", "0 0 0" if np.any(spec.option.gravity) else "1 1 1")
     probe = parse()
+    gravity_authored = np.array_equal(spec.option.gravity, probe.option.gravity, equal_nan=True)
     default_limits = {
         joint
         for joint, other in zip(spec.joints, probe.joints, strict=True)
@@ -1129,7 +1135,7 @@ def _parse_spec(
                     if spec.compiler.degree
                     else builder.default_joint_cfg.rest_q
                 )
-    return spec, default_limits, default_friction, default_friction_modes
+    return spec, default_limits, default_friction, default_friction_modes, gravity_authored
 
 
 def parse_mjcf(
@@ -1180,17 +1186,18 @@ def parse_mjcf(
         raise ValueError("scale must be positive and finite")
     source = os.fspath(source)
     placement = wp.transform_identity() if xform is None else wp.transform(*xform)
-    gravity_rotation = quat_between_axes(up_axis, builder.up_axis)
-    if not override_root_xform:
+    axis_rotation = quat_between_axes(up_axis, builder.up_axis)
+    gravity_rotation = axis_rotation
+    if xform is not None and not override_root_xform:
         gravity_rotation = placement.q * gravity_rotation
-    placement = placement * wp.transform(wp.vec3(), quat_between_axes(up_axis, builder.up_axis))
+    placement = placement * wp.transform(wp.vec3(), axis_rotation)
     if path_resolver is not None:
         from ...utils.import_mjcf import _load_and_expand_mjcf  # noqa: PLC0415
 
         root, _ = _load_and_expand_mjcf(source, path_resolver)
         source = ET.tostring(root, encoding="unicode")
     try:
-        spec, default_limits, default_friction, default_friction_modes = _parse_spec(
+        spec, default_limits, default_friction, default_friction_modes, gravity_authored = _parse_spec(
             builder, source, scale, gravity_rotation
         )
     except (ValueError, ET.ParseError) as exc:
@@ -1257,7 +1264,7 @@ def parse_mjcf(
     _register_native_attributes(builder)
 
     if parse_mujoco_options:
-        _import_options(builder, spec, gravity_rotation)
+        _import_options(builder, spec, gravity_rotation, gravity_authored)
         for freq, row in ((frequency.ONCE, 0), (frequency.WORLD, builder.current_world)):
             builder._process_custom_attributes(row, custom_values.get((freq, spec), {}), freq)
     disableflags = builder.custom_attributes["mujoco:native_option_disableflags"]
@@ -1522,6 +1529,7 @@ def parse_mjcf(
 
     if parse_cameras:
         tracking = []
+        camera_data = None
         for i in range(model.ncam):
             native_body = int(model.cam_bodyid[i])
             camera = spec.cameras[i]
@@ -1535,9 +1543,21 @@ def parse_mjcf(
             if model.cam_projection[i] == mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC:
                 logger.warning("MJCF camera '%s' is orthographic, which is not supported; skipping.", name)
                 continue
+            pose = _transform(model.cam_pos[i], model.cam_quat[i])
             if model.cam_mode[i] != mujoco.mjtCamLight.mjCAMLIGHT_FIXED:
                 tracking.append(name)
-            pose = _transform(model.cam_pos[i], model.cam_quat[i])
+                # Tracking poses are evaluated from the initial body poses and centers of mass.
+                if camera_data is None:
+                    camera_data = mujoco.MjData(model)
+                    mujoco.mj_kinematics(model, camera_data)
+                    mujoco.mj_comPos(model, camera_data)
+                    mujoco.mj_camlight(model, camera_data)
+                inverse_rotation = camera_data.xmat[native_body].reshape(3, 3).T
+                rotation = inverse_rotation @ camera_data.cam_xmat[i].reshape(3, 3)
+                position = inverse_rotation @ (camera_data.cam_xpos[i] - camera_data.xpos[native_body])
+                quat = np.empty(4)
+                mujoco.mju_mat2Quat(quat, rotation.reshape(-1))
+                pose = _transform(position, quat)
             if native_body == 0:
                 pose = placement * pose
             intrinsics = {"fov": float(np.radians(model.cam_fovy[i]))}

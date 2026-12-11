@@ -1505,6 +1505,10 @@ class TestImportMjcfNative(unittest.TestCase):
 
     def test_native_gravity(self):
         """Apply authored gravity in the import frame while preserving unauthored world defaults."""
+        implicit = newton.ModelBuilder()
+        implicit.add_mjcf_native("<mujoco/>")
+        implicit.up_axis = newton.Axis.Y
+        np.testing.assert_allclose(implicit.gravity, (0.0, -9.81, 0.0))
         rotation = wp.quat_rpy(0.3, -0.5, 0.7)
         placement = wp.transform((1.0, 2.0, 3.0), rotation)
         for world, override in product((False, True), (False, True)):
@@ -2668,6 +2672,29 @@ class TestImportMjcfNativeCameras(unittest.TestCase):
     """Apply the shared MJCF camera contract to native import."""
 
     importer = "add_mjcf_native"
+
+    def test_tracking_camera_initial_view(self):
+        """Freeze tracking at MuJoCo's initial view in the camera body's frame."""
+        import mujoco
+
+        xml = """<mujoco><worldbody><body name="mount" pos="1 2 3" euler="20 30 40">
+            <geom size=".1"/><camera mode="track" pos="0 0 1"/>
+            <camera mode="trackcom" pos="0 0 1"/>
+            <camera mode="targetbody" target="target" pos="0 0 1"/>
+            <camera mode="targetbodycom" target="target" pos="0 0 1"/></body>
+            <body name="target" pos=".5 0 0"><geom size=".1" pos=".1 .2 .3"/></body>
+            </worldbody></mujoco>"""
+        reference = mujoco.MjModel.from_xml_string(xml)
+        data = mujoco.MjData(reference)
+        mujoco.mj_forward(reference, data)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf_native(xml)
+        for i in range(reference.ncam):
+            pose = builder.body_q[builder.camera_body[i]] * builder.camera_transform[i]
+            np.testing.assert_allclose(pose.p, data.cam_xpos[i], atol=1e-6)
+            np.testing.assert_allclose(
+                np.asarray(wp.quat_to_matrix(pose.q)).reshape(3, 3), data.cam_xmat[i].reshape(3, 3), atol=1e-6
+            )
 
     def test_camera_composition(self):
         """Keep scaled camera mounts and custom data through attachment, filtering and collapse."""

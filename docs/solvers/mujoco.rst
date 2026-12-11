@@ -89,8 +89,8 @@ multi-input actuators, and joint/tendon spring plasticity (positive
 ``springyield``). Sensors, lights, keyframes, skins, custom elements,
 and unhandled MuJoCo user data are omitted with a warning.
 
-Cameras use fixed mounts, including tracking cameras; orthographic cameras are skipped,
-as with :meth:`ModelBuilder.add_mjcf`. Source joint names are retained in
+Cameras use fixed mounts, with target-tracking cameras aimed at their initial target;
+orthographic cameras are skipped. Source joint names are retained in
 ``model.mujoco.joint_dof_label`` in Newton DOF order, with axis suffixes for ball
 and free joints. Synthetic base joints have no source labels.
 
@@ -341,6 +341,8 @@ Supported frequencies are:
 
 * ``BODY``: bodies except the world body.
 * ``SHAPE``: geoms and sites.
+* ``CAMERA``: cameras, including those later excluded by filtering. Only retained
+  perspective cameras receive the extracted values.
 * ``JOINT``: the first retained authored joint of each Newton joint.
 * ``JOINT_DOF``: each source joint, broadcast to its DOFs and reordered with them.
 * ``WORLD`` and ``ONCE``: the spec, when ``parse_mujoco_options=True``.
