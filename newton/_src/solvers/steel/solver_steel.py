@@ -2829,11 +2829,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 :class:`NotImplementedError`. Construction-only.
             velocity_terms_theta: Weight ``theta`` in ``[0, 0.5]`` of the end-of-step velocity in the
                 velocity-product forces of the inverse dynamics (Coriolis, centrifugal, gyroscopic), in
-                first-order form: each step measures ``-theta * dt * H^-1 D (qd - qd_0)``, with ``D`` the
-                derivative of the joint bias force ``c(q, qd)`` with respect to ``qd`` at the start-of-step
-                velocity ``qd_0`` and ``qd`` the solved velocity, and adds it to the next step's unconstrained
-                prediction. That step's constraint solve projects it, so every loop closure and contact still
-                meets its velocity target at the end of each step. On a smooth trajectory at a fixed ``dt``
+                first-order form: each step stores the acceleration ``-theta * H^-1 D (qd - qd_0)``, with ``D``
+                the derivative of the joint bias force ``c(q, qd)`` with respect to ``qd`` at the start-of-step
+                velocity ``qd_0`` and ``qd`` the velocity of the position solve (before any
+                ``velocity_iterations``), and the next step adds it times its own ``dt`` to its unconstrained
+                prediction. That step's constraint solve projects it like the rest of the prediction, with the
+                same rows as at ``0``. On a smooth trajectory at a fixed ``dt``
                 the one-step delay changes the step by ``O(dt^3)``; across an impact or a ``dt`` change it is a
                 first-order term. ``0`` (the default) keeps the explicit bias and adds no work. In a linearized
                 model of a smooth trajectory at a fixed ``dt``, the weight scales the first-order frequency

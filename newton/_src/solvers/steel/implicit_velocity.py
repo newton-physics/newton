@@ -10,12 +10,14 @@ first-order (Neumann) form of that factor, weighted by ``theta``,
 
 ``delta = -theta h H^-1 D(q, v) (v_out - v)``,
 
-measured on each step's solved velocity ``v_out`` and added to the next step's unconstrained prediction, so that
-step's constraint solve projects it onto every loop closure and contact. On a smooth trajectory at a fixed ``h`` the
-one-step delay changes the step by ``O(h^3)``; across an impact or an ``h`` change it is a first-order term. ``H`` stays symmetric, so every mass solve and constraint path is unchanged. ``D x`` is formed without
-``D``: the bias is quadratic in the velocity, so ``D(v) x = (c(v + s x) - c(v - s x)) / (2 s)`` for any ``s``;
-the kernel picks ``s = max|v| / max|x|`` per articulation so neither evaluation cancels in float32. The delay makes
-the step a two-step recurrence that is only conditionally stable, which is why the solver caps ``theta`` at 0.5.
+measured on each step's position-solve velocity ``v_out`` (before any velocity-only iterations) and stored as the
+acceleration ``delta / h``; the next step adds it times its own ``h`` to its unconstrained prediction, which that
+step's constraint solve projects like the rest of the prediction. On a smooth trajectory at a fixed ``h`` the
+one-step delay changes the step by ``O(h^3)``; across an impact or an ``h`` change it is a first-order term. ``H``
+stays symmetric, so every mass solve and constraint path is unchanged. ``D x`` is formed without ``D``: the bias
+is quadratic in the velocity, so ``D(v) x = (c(v + s x) - c(v - s x)) / (2 s)`` for any ``s``; the kernel picks
+``s = max|v| / max|x|`` per articulation so neither evaluation cancels in float32. The delay makes the step a
+two-step recurrence that is only conditionally stable, which is why the solver caps ``theta`` at 0.5.
 """
 
 import numpy as np

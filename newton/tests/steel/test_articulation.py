@@ -4443,20 +4443,21 @@ def _double_pendulum_terms(q, v):
     return T.T @ M @ T, T.T @ c, T.T @ g
 
 
-def _double_pendulum_reference(steps, dt, theta):
+def _double_pendulum_reference(dts, theta):
     """Steel's step in float64: explicit bias plus the previous step's ``theta``-weighted velocity-derivative
-    correction ``-theta dt H^-1 (dc/dv) x``, measured with that step's ``H`` on its velocity change ``x``."""
+    correction, stored as the acceleration ``-theta H^-1 (dc/dv) x`` with that step's ``H`` and velocity change ``x``
+    and applied times the current step's ``dt``."""
     q, v = np.zeros(2), np.zeros(2)
-    lagged = np.zeros(2)
+    lagged_acc = np.zeros(2)
     out = []
-    for _ in range(steps):
+    for dt in dts:
         M, c, g = _double_pendulum_terms(q, v)
-        v_next = v + dt * np.linalg.solve(M, g - c) + lagged
+        v_next = v + dt * (np.linalg.solve(M, g - c) + lagged_acc)
         if theta > 0.0:
             # D x = (dc/dv) x; c is quadratic in v, so the central difference is exact.
             x = v_next - v
             Dx = 0.5 * (_double_pendulum_terms(q, v + x)[1] - _double_pendulum_terms(q, v - x)[1])
-            lagged = -theta * dt * np.linalg.solve(M, Dx)
+            lagged_acc = -theta * np.linalg.solve(M, Dx)
         v = v_next
         q = q + dt * v
         out.append(np.concatenate([q, v]))
@@ -4469,28 +4470,29 @@ def test_velocity_terms_theta_matches_float64_reference(test, device):
     A double pendulum released horizontally reaches 12 rad/s in 0.3 s. For each ``theta`` the joint trajectory
     follows the float64 step that adds each step's ``-theta dt H^-1 (dc/dv) (v+ - v)`` to the next step's
     prediction. The float64 trajectories of theta 0 and 0.5 part by more than 5 mrad, far above the float32
-    tolerance, and theta 0.25 lies between them. Weights above 0.5 are rejected.
+    tolerance, and theta 0.25 lies between them. With alternating 1 ms and 3 ms steps the stored correction is an
+    acceleration that the next step scales by its own ``dt``. Weights above 0.5 are rejected.
     """
-    steps, dt = 150, 0.002
     thetas = (0.0, 0.25, 0.5)
-    refs = {theta: _double_pendulum_reference(steps, dt, theta) for theta in thetas}
-    test.assertGreater(float(np.abs(refs[0.5][:, :2] - refs[0.0][:, :2]).max()), 5.0e-3)
-    test.assertGreater(float(np.abs(refs[0.25][:, :2] - refs[0.0][:, :2]).max()), 2.0e-3)
-    for theta in thetas:
-        with test.subTest(velocity_terms_theta=theta):
-            model = _build_double_pendulum(device)
-            solver = SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=theta)
-            test.assertEqual(solver.velocity_terms_theta, theta)
-            state_0, state_1 = model.state(), model.state()
-            history = []
-            for _ in range(steps):
-                state_0.clear_forces()
-                solver.step(state_0, state_1, None, None, dt)
-                state_0, state_1 = state_1, state_0
-                history.append(np.concatenate([state_0.joint_q.numpy(), state_0.joint_qd.numpy()]))
-            history = np.asarray(history)
-            np.testing.assert_allclose(history[:, :2], refs[theta][:, :2], atol=1.0e-4)
-            np.testing.assert_allclose(history[:, 2:], refs[theta][:, 2:], atol=2.0e-3)
+    for label, dts in (("fixed", [0.002] * 150), ("alternating", [0.001, 0.003] * 75)):
+        refs = {theta: _double_pendulum_reference(dts, theta) for theta in thetas}
+        test.assertGreater(float(np.abs(refs[0.5][:, :2] - refs[0.0][:, :2]).max()), 5.0e-3)
+        test.assertGreater(float(np.abs(refs[0.25][:, :2] - refs[0.0][:, :2]).max()), 2.0e-3)
+        for theta in thetas:
+            with test.subTest(dt=label, velocity_terms_theta=theta):
+                model = _build_double_pendulum(device)
+                solver = SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=theta)
+                test.assertEqual(solver.velocity_terms_theta, theta)
+                state_0, state_1 = model.state(), model.state()
+                history = []
+                for dt in dts:
+                    state_0.clear_forces()
+                    solver.step(state_0, state_1, None, None, dt)
+                    state_0, state_1 = state_1, state_0
+                    history.append(np.concatenate([state_0.joint_q.numpy(), state_0.joint_qd.numpy()]))
+                history = np.asarray(history)
+                np.testing.assert_allclose(history[:, :2], refs[theta][:, :2], atol=1.0e-4)
+                np.testing.assert_allclose(history[:, 2:], refs[theta][:, 2:], atol=2.0e-3)
     for theta in (-0.1, 0.75, 1.0):
         with test.assertRaisesRegex(ValueError, "velocity_terms_theta"):
             SolverSteel(_build_double_pendulum(device), velocity_terms_theta=theta)
