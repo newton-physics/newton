@@ -2599,10 +2599,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 together on the friction disk of the current normal impulse: sticking uses the
                 inverse of their 2x2 block, sliding a bounded scalar solve that keeps isotropic
                 maximum dissipation. ``"bisection"`` bisects the normal impulse of each contact
-                and re-solves the 2x2 tangent problem at every probe, so normal and friction
-                impulses are updated together. ``"bisection_desaxce"`` adds the de Saxce
-                maximum-dissipation bias ``mu * |c_T|`` to the normal target velocity of
-                free-body contacts (Le Lidec and Carpentier, 2024). ``"coulomb_newton"`` solves
+                and at every probe solves the tangent pair on the friction disk of that load,
+                as ``"fixed_normal"`` does, so normal and friction impulses are updated
+                together. ``"bisection_desaxce"`` adds the de Saxce maximum-dissipation bias
+                ``mu * |c_T|`` to the normal target velocity of free-body contacts (Le Lidec and
+                Carpentier, 2024); on sliding, spinning contacts it is less accurate than
+                ``"bisection"``. ``"coulomb_newton"`` solves
                 each free-body contact's Coulomb cone exactly with a bracketed scalar Newton
                 iteration on the tangential-force ratio; articulated contacts keep the
                 ``"fixed_normal"`` update. The other modes replace each contact's normal and
@@ -2644,7 +2646,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 start cold. Carried impulses are scaled by the
                 ratio of the step to the previous one, including under graph replay; tangent
                 impulses are rotated into the current tangent frame and clamped to the
-                current friction cone; other rows start cold.
+                current friction cone; other rows start cold. The ``"bisection"`` and
+                ``"bisection_desaxce"`` friction modes reject it.
             contact_warmstart_decay: Non-negative scale applied to the carried impulses.
             enable_restitution: Apply contact restitution, the only restitution switch. The
                 default ``True`` leaves the shapes' coefficients in charge; they default to
@@ -3065,6 +3068,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         self._row_schedule = row_schedule
         self._contact_warmstart = bool(contact_warmstart)
+        # A bisection search starts at the carried load, so a jammed contact would keep the largest load it carried.
+        if self._contact_warmstart and friction_mode in ("bisection", "bisection_desaxce"):
+            raise ValueError(f"contact_warmstart=True does not support friction_mode={friction_mode!r}")
         self.contact_warmstart_decay = contact_warmstart_decay
         self._enable_restitution = bool(enable_restitution)
         self.restitution_velocity_threshold = restitution_velocity_threshold
@@ -23244,6 +23250,8 @@ def _synchronize_streams(streams: list) -> None:
 
 
 # Contact updates of the non-default friction modes, spliced into the matrix-free kernel.
+# _MF_BISECTION_FRICTION_SOURCE and contact_block_solve in friction.py repeat this arithmetic; change all three
+# together.
 _DENSE_BISECTION_FRICTION_SOURCE = """
                 int parent_idx = (s_meta_dense[i] >> __DENSE_META_ROW_TYPE_BITS__) - 1;
                 int i_t1 = parent_idx + 1;
@@ -23308,65 +23316,160 @@ _DENSE_BISECTION_FRICTION_SOURCE = """
                                 new_lambda_t1 = 0.0f;
                                 new_lambda_t2 = 0.0f;
                             } else {
-                                float lo = 0.0f;
-                                float hi = fmaxf(
-                                    old_lambda_n * 2.0f,
-                                    (target_vel_n - u_n) / G_nn + old_lambda_n);
-                                hi = fmaxf(hi, 1.0f);
-                                float f_lo = u_n_at_zero - target_vel_n, f_hi = -1.0f;
-
-                                for (int _bi = 0; _bi < 20; _bi++) {
-                                    float mid = 0.5f * (lo + hi);
-                                    float d_n = mid - old_lambda_n;
-                                    float ut1_eff = u_t1 + G_nt1 * d_n;
-                                    float ut2_eff = u_t2 + G_nt2 * d_n;
-
-                                    float det = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                    float d_t1 = 0.0f, d_t2 = 0.0f;
-                                    if (fabsf(det) > 1.0e-20f) {
-                                        d_t1 = (-ut1_eff * G_t2t2 + ut2_eff * G_t1t2) / det;
-                                        d_t2 = ( ut1_eff * G_t1t2 - ut2_eff * G_t1t1) / det;
+                                // A contact with no tangential mobility carries no friction.
+                                const bool tangent_free = G_t1t1 + G_t2t2 <= 1.0e-6f * G_nn;
+                                // A contact whose coupled sticking solution lies inside the cone needs no search. The cofactor solve is
+                                // refined once and accepted only if it leaves the contact at rest; ill-conditioned blocks fall back.
+                                const float minor_nn = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
+                                const float minor_n1 = G_nt2 * G_t1t2 - G_nt1 * G_t2t2;
+                                const float minor_n2 = G_nt1 * G_t1t2 - G_nt2 * G_t1t1;
+                                const float det_block = G_nn * minor_nn + G_nt1 * minor_n1 + G_nt2 * minor_n2;
+                                bool sticks = false;
+                                if (!tangent_free && minor_nn > 0.0f && det_block > 1.0e-6f * G_nn * minor_nn) {
+                                    const float inv_det = 1.0f / det_block;
+                                    const float minor_11 = G_nn * G_t2t2 - G_nt2 * G_nt2;
+                                    const float minor_12 = G_nt1 * G_nt2 - G_nn * G_t1t2;
+                                    const float minor_22 = G_nn * G_t1t1 - G_nt1 * G_nt1;
+                                    const float r_n = u_n - target_vel_n;
+                                    float d_n = 0.0f, d_t1 = 0.0f, d_t2 = 0.0f;
+                                    float e_n = r_n, e_t1 = u_t1, e_t2 = u_t2;
+                                    for (int _refine = 0; _refine < 2; _refine++) {
+                                        d_n -= (minor_nn * e_n + minor_n1 * e_t1 + minor_n2 * e_t2) * inv_det;
+                                        d_t1 -= (minor_n1 * e_n + minor_11 * e_t1 + minor_12 * e_t2) * inv_det;
+                                        d_t2 -= (minor_n2 * e_n + minor_12 * e_t1 + minor_22 * e_t2) * inv_det;
+                                        e_n = r_n + G_nn * d_n + G_nt1 * d_t1 + G_nt2 * d_t2;
+                                        e_t1 = u_t1 + G_nt1 * d_n + G_t1t1 * d_t1 + G_t1t2 * d_t2;
+                                        e_t2 = u_t2 + G_nt2 * d_n + G_t1t2 * d_t1 + G_t2t2 * d_t2;
                                     }
-
-                                    float trial_t1 = old_lambda_t1 + d_t1;
-                                    float trial_t2 = old_lambda_t2 + d_t2;
-                                    float flimit = mu * mid;
-                                    float tmag = sqrtf(trial_t1 * trial_t1 + trial_t2 * trial_t2);
-                                    if (tmag > flimit && tmag > 1.0e-20f) {
-                                        float sc = flimit / tmag;
-                                        trial_t1 *= sc;
-                                        trial_t2 *= sc;
+                                    const float scale = fabsf(r_n) + fabsf(u_t1) + fabsf(u_t2)
+                                        + G_nn * fabsf(d_n) + G_t1t1 * fabsf(d_t1) + G_t2t2 * fabsf(d_t2);
+                                    const float stick_n = old_lambda_n + d_n;
+                                    const float stick_t1 = old_lambda_t1 + d_t1;
+                                    const float stick_t2 = old_lambda_t2 + d_t2;
+                                    if (fabsf(e_n) + fabsf(e_t1) + fabsf(e_t2) <= 1.0e-5f * scale && stick_n >= 0.0f
+                                        && sqrtf(stick_t1 * stick_t1 + stick_t2 * stick_t2) <= mu * stick_n) {
+                                        new_lambda_n = stick_n;
+                                        new_lambda_t1 = stick_t1;
+                                        new_lambda_t2 = stick_t2;
+                                        sticks = true;
                                     }
-
-                                    float d_t1_actual = trial_t1 - old_lambda_t1;
-                                    float d_t2_actual = trial_t2 - old_lambda_t2;
-                                    float u_n_trial = u_n + G_nn * d_n
-                                        + G_nt1 * d_t1_actual
-                                        + G_nt2 * d_t2_actual;
-                                    if (u_n_trial < target_vel_n) { lo = mid; f_lo = u_n_trial - target_vel_n; }
-                                    else { hi = mid; f_hi = u_n_trial - target_vel_n; }
                                 }
-
-                                // Interpolate the root in the final bracket, whose width scales with the initial one.
-                                new_lambda_n = f_hi >= 0.0f ? lo - f_lo * (hi - lo) / (f_hi - f_lo) : 0.5f * (lo + hi);
-                                float d_n_final = new_lambda_n - old_lambda_n;
-                                float ut1_f = u_t1 + G_nt1 * d_n_final;
-                                float ut2_f = u_t2 + G_nt2 * d_n_final;
-                                float det_f = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                float d_t1_f = 0.0f, d_t2_f = 0.0f;
-                                if (fabsf(det_f) > 1.0e-20f) {
-                                    d_t1_f = (-ut1_f * G_t2t2 + ut2_f * G_t1t2) / det_f;
-                                    d_t2_f = ( ut1_f * G_t1t2 - ut2_f * G_t1t1) / det_f;
-                                }
-
-                                new_lambda_t1 = old_lambda_t1 + d_t1_f;
-                                new_lambda_t2 = old_lambda_t2 + d_t2_f;
-                                float flimit_f = mu * new_lambda_n;
-                                float tmag_f = sqrtf(new_lambda_t1 * new_lambda_t1 + new_lambda_t2 * new_lambda_t2);
-                                if (tmag_f > flimit_f && tmag_f > 1.0e-20f) {
-                                    float sc_f = flimit_f / tmag_f;
-                                    new_lambda_t1 *= sc_f;
-                                    new_lambda_t2 *= sc_f;
+                                if (!sticks) {
+                                    // Each probe solves the tangent pair on the friction disk of its load, like fixed_normal, and returns
+                                    // the normal velocity residual of that load and pair.
+                                    float pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy;
+                                    friction_pair_setup(
+                                        G_t1t1, G_t1t2, G_t2t2, pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy);
+                                    // A rank-one tangent block (a one-DoF link) moves only along its axis. While its slip off the axis stays at
+                                    // rounding level at every load, the pair is the clamped axis impulse, since the disk solve would spend the
+                                    // budget on that slip.
+                                    const bool rank_one = !tangent_free && pair_smallest <= 1.0e-6f * pair_largest;
+                                    const float axis_nt = pair_vx * G_nt1 + pair_vy * G_nt2;
+                                    const float axis_tt = pair_scale * pair_largest;
+                                    const float load_scale = fmaxf(old_lambda_n, (target_vel_n - u_n_at_zero) / G_nn);
+                                    const bool clamp_axis = rank_one
+                                        && fabsf(pair_vx * G_nt2 - pair_vy * G_nt1) <= 1.0e-4f * (fabsf(axis_nt) + mu * axis_tt)
+                                        && fabsf(pair_vx * u_t2 - pair_vy * u_t1)
+                                            <= 1.0e-4f * (fabsf(pair_vx * u_t1 + pair_vy * u_t2) + mu * axis_tt * load_scale);
+                                    const auto probe = [&](float lambda_n, float& tangent1, float& tangent2) {
+                                        const float d_n = lambda_n - old_lambda_n;
+                                        const float radius = tangent_free ? 0.0f : fmaxf(mu * lambda_n, 0.0f);
+                                        const float r_t1 = u_t1 + G_nt1 * d_n, r_t2 = u_t2 + G_nt2 * d_n;
+                                        float2 pair;
+                                        if (clamp_axis) {
+                                            const float axis = pair_vx * (old_lambda_t1 - r_t1 / axis_tt)
+                                                + pair_vy * (old_lambda_t2 - r_t2 / axis_tt);
+                                            const float clamped = fminf(fmaxf(axis, -radius), radius);
+                                            pair = make_float2(pair_vx * clamped, pair_vy * clamped);
+                                        } else {
+                                            pair = friction_pair_solve(
+                                                pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy, r_t1, r_t2, old_lambda_t1,
+                                                old_lambda_t2, radius, 1.0f);
+                                        }
+                                        const float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
+                                        const float sc = mag > radius ? radius / mag : 1.0f;
+                                        tangent1 = pair.x * sc;
+                                        tangent2 = pair.y * sc;
+                                        return u_n + G_nn * d_n + G_nt1 * (tangent1 - old_lambda_t1) + G_nt2 * (tangent2 - old_lambda_t2)
+                                            - target_vel_n;
+                                    };
+                                    // One probe call site keeps one inlined copy of the disk solve. The first probe is the current
+                                    // load, close to the root in later sweeps. Friction can raise the root above the frictionless one,
+                                    // so the bracket doubles until it holds the root; Illinois regula falsi, exact where the residual
+                                    // is linear in the load, narrows it, and the last probe takes the root interpolated in it.
+                                    float lo = 0.0f, f_lo = u_n_at_zero - target_vel_n;
+                                    float hi = 0.0f, f_hi = 0.0f;
+                                    bool bracketed = false, last_probe = false;
+                                    int last_side = 0;
+                                    float x = fmaxf(old_lambda_n, -f_lo / G_nn);
+                                    // A singular block that sticks at every large load has a residual that flattens as the load grows, often
+                                    // with no root. A rank-one tangent block is tested on its axis. The cone's boundary counts as inside.
+                                    const bool jammed = !tangent_free && (rank_one
+                                        ? fabsf(axis_nt) <= mu * axis_tt * (1.0f + 1.0e-5f)
+                                            && G_nn * axis_tt - axis_nt * axis_nt <= 1.0e-4f * G_nn * axis_tt
+                                        : minor_nn > 0.0f && det_block <= 1.0e-6f * G_nn * minor_nn
+                                            && minor_n1 * minor_n1 + minor_n2 * minor_n2 <= mu * mu * minor_nn * minor_nn * (1.0f + 2.0e-5f));
+                                    // A jammed search pursues a root up to 2^15 times its first load; without one it keeps that load.
+                                    const float x_first = x, gap = fabsf(f_lo);
+                                    for (int _it = 0; _it < 64; _it++) {
+                                        const float f_x = probe(x, new_lambda_t1, new_lambda_t2);
+                                        new_lambda_n = x;
+                                        // Until a jammed search brackets a root, a residual within four float32 epsilons of its terms certifies
+                                        // neither a root nor a sign change, so it counts as below the root.
+                                        const float noise = jammed && !bracketed
+                                            ? 4.8e-7f * (fabsf(u_n - target_vel_n) + G_nn * fabsf(x - old_lambda_n)
+                                                + fabsf(G_nt1 * (new_lambda_t1 - old_lambda_t1)) + fabsf(G_nt2 * (new_lambda_t2 - old_lambda_t2)))
+                                            : 0.0f;
+                                        // Within what a 1e-5 relative error in the load would leave. A jammed block, whose load can grow without
+                                        // approaching a root, is held to its starting gap instead.
+                                        if (last_probe || fabsf(f_x) + noise <= (jammed ? 1.0e-5f * gap : 1.0e-5f * G_nn * x)) break;
+                                        if (jammed && f_x < noise) {
+                                            bool sticks_here = false;
+                                            if (clamp_axis || !rank_one) {
+                                                // The probe sticks if its unconstrained tangent pair lies in the cone, within rounding.
+                                                const float r_t1 = u_t1 + G_nt1 * (x - old_lambda_n), r_t2 = u_t2 + G_nt2 * (x - old_lambda_n);
+                                                float stick_t1, stick_t2;
+                                                if (clamp_axis) {
+                                                    const float axis = pair_vx * (old_lambda_t1 - r_t1 / axis_tt) + pair_vy * (old_lambda_t2 - r_t2 / axis_tt);
+                                                    stick_t1 = pair_vx * axis;
+                                                    stick_t2 = pair_vy * axis;
+                                                } else {
+                                                    stick_t1 = old_lambda_t1 - (G_t2t2 * r_t1 - G_t1t2 * r_t2) / minor_nn;
+                                                    stick_t2 = old_lambda_t2 - (G_t1t1 * r_t2 - G_t1t2 * r_t1) / minor_nn;
+                                                }
+                                                sticks_here = stick_t1 * stick_t1 + stick_t2 * stick_t2 <= mu * mu * x * x * (1.0f + 2.0e-5f);
+                                            }
+                                            // A sticking jam keeps its first load, even when its Schur complement is slightly positive: on a jammed block that
+                                            // complement is at float32 rounding, so no root above the probe can be certified. Past the cap, the same.
+                                            if (sticks_here || (!bracketed && x >= 32768.0f * x_first)) {
+                                                if (_it >= 63 || x <= x_first) break;
+                                                x = x_first;
+                                                last_probe = true;
+                                                continue;
+                                            }
+                                        }
+                                        if (f_x < noise) {
+                                            lo = x;
+                                            f_lo = f_x;
+                                            if (last_side < 0) f_hi *= 0.5f;
+                                            last_side = -1;
+                                        } else {
+                                            hi = x;
+                                            f_hi = f_x;
+                                            bracketed = true;
+                                            if (last_side > 0) f_lo *= 0.5f;
+                                            last_side = 1;
+                                        }
+                                        if (!bracketed) {
+                                            x *= 2.0f;
+                                        } else if (hi - lo <= 1.0e-5f * hi || _it >= 62) {
+                                            x = lo - f_lo * (hi - lo) / (f_hi - f_lo);
+                                            last_probe = true;
+                                        } else {
+                                            x = (lo * f_hi - hi * f_lo) / (f_hi - f_lo);
+                                            if (!(x > lo && x < hi)) x = 0.5f * (lo + hi);
+                                        }
+                                    }
                                 }
                             }
 
@@ -23397,7 +23500,8 @@ _DENSE_BISECTION_FRICTION_SOURCE = """
                     new_impulse = new_lambda_t1;
                 }
 """
-# contact_block_solve in friction.py repeats this arithmetic for the colored sweep; change both together.
+# _DENSE_BISECTION_FRICTION_SOURCE and contact_block_solve in friction.py repeat this arithmetic; change all three
+# together.
 _MF_BISECTION_FRICTION_SOURCE = """
                 int i_t1 = mf_par + 1;
                 int i_t2 = mf_par + 2;
@@ -23496,67 +23600,160 @@ _MF_BISECTION_FRICTION_SOURCE = """
                                 new_lambda_t1 = 0.0f;
                                 new_lambda_t2 = 0.0f;
                             } else {
-                                float lo = 0.0f;
-                                float hi = fmaxf(
-                                    old_lambda_n * 2.0f,
-                                    (target_vel_n - u_n) / G_nn + old_lambda_n);
-                                hi = fmaxf(hi, 1.0f);
-                                float f_lo = u_n_at_zero - target_vel_n, f_hi = -1.0f;
-
-                                for (int _bi = 0; _bi < 20; _bi++) {
-                                    float mid = 0.5f * (lo + hi);
-                                    float d_n = mid - old_lambda_n;
-                                    float ut1_eff = u_t1 + G_nt1 * d_n;
-                                    float ut2_eff = u_t2 + G_nt2 * d_n;
-
-                                    float det = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                    float d_t1 = 0.0f, d_t2 = 0.0f;
-                                    if (fabsf(det) > 1.0e-20f) {
-                                        d_t1 = (-ut1_eff * G_t2t2 + ut2_eff * G_t1t2) / det;
-                                        d_t2 = ( ut1_eff * G_t1t2 - ut2_eff * G_t1t1) / det;
+                                // A contact with no tangential mobility carries no friction.
+                                const bool tangent_free = G_t1t1 + G_t2t2 <= 1.0e-6f * G_nn;
+                                // A contact whose coupled sticking solution lies inside the cone needs no search. The cofactor solve is
+                                // refined once and accepted only if it leaves the contact at rest; ill-conditioned blocks fall back.
+                                const float minor_nn = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
+                                const float minor_n1 = G_nt2 * G_t1t2 - G_nt1 * G_t2t2;
+                                const float minor_n2 = G_nt1 * G_t1t2 - G_nt2 * G_t1t1;
+                                const float det_block = G_nn * minor_nn + G_nt1 * minor_n1 + G_nt2 * minor_n2;
+                                bool sticks = false;
+                                if (!tangent_free && minor_nn > 0.0f && det_block > 1.0e-6f * G_nn * minor_nn) {
+                                    const float inv_det = 1.0f / det_block;
+                                    const float minor_11 = G_nn * G_t2t2 - G_nt2 * G_nt2;
+                                    const float minor_12 = G_nt1 * G_nt2 - G_nn * G_t1t2;
+                                    const float minor_22 = G_nn * G_t1t1 - G_nt1 * G_nt1;
+                                    const float r_n = u_n - target_vel_n;
+                                    float d_n = 0.0f, d_t1 = 0.0f, d_t2 = 0.0f;
+                                    float e_n = r_n, e_t1 = u_t1, e_t2 = u_t2;
+                                    for (int _refine = 0; _refine < 2; _refine++) {
+                                        d_n -= (minor_nn * e_n + minor_n1 * e_t1 + minor_n2 * e_t2) * inv_det;
+                                        d_t1 -= (minor_n1 * e_n + minor_11 * e_t1 + minor_12 * e_t2) * inv_det;
+                                        d_t2 -= (minor_n2 * e_n + minor_12 * e_t1 + minor_22 * e_t2) * inv_det;
+                                        e_n = r_n + G_nn * d_n + G_nt1 * d_t1 + G_nt2 * d_t2;
+                                        e_t1 = u_t1 + G_nt1 * d_n + G_t1t1 * d_t1 + G_t1t2 * d_t2;
+                                        e_t2 = u_t2 + G_nt2 * d_n + G_t1t2 * d_t1 + G_t2t2 * d_t2;
                                     }
-                                    float trial_t1 = old_lambda_t1 + d_t1;
-                                    float trial_t2 = old_lambda_t2 + d_t2;
-
-                                    float flimit = mu * mid;
-                                    float tmag = sqrtf(
-                                        trial_t1 * trial_t1 + trial_t2 * trial_t2);
-                                    if (tmag > flimit && tmag > 1.0e-20f) {
-                                        float sc = flimit / tmag;
-                                        trial_t1 *= sc;
-                                        trial_t2 *= sc;
+                                    const float scale = fabsf(r_n) + fabsf(u_t1) + fabsf(u_t2)
+                                        + G_nn * fabsf(d_n) + G_t1t1 * fabsf(d_t1) + G_t2t2 * fabsf(d_t2);
+                                    const float stick_n = old_lambda_n + d_n;
+                                    const float stick_t1 = old_lambda_t1 + d_t1;
+                                    const float stick_t2 = old_lambda_t2 + d_t2;
+                                    if (fabsf(e_n) + fabsf(e_t1) + fabsf(e_t2) <= 1.0e-5f * scale && stick_n >= 0.0f
+                                        && sqrtf(stick_t1 * stick_t1 + stick_t2 * stick_t2) <= mu * stick_n) {
+                                        new_lambda_n = stick_n;
+                                        new_lambda_t1 = stick_t1;
+                                        new_lambda_t2 = stick_t2;
+                                        sticks = true;
                                     }
-                                    float d_t1_actual = trial_t1 - old_lambda_t1;
-                                    float d_t2_actual = trial_t2 - old_lambda_t2;
-                                    float u_n_trial = u_n + G_nn * d_n
-                                        + G_nt1 * d_t1_actual
-                                        + G_nt2 * d_t2_actual;
-                                    if (u_n_trial < target_vel_n) { lo = mid; f_lo = u_n_trial - target_vel_n; }
-                                    else { hi = mid; f_hi = u_n_trial - target_vel_n; }
                                 }
-                                // Interpolate the root in the final bracket, whose width scales with the initial one.
-                                new_lambda_n = f_hi >= 0.0f ? lo - f_lo * (hi - lo) / (f_hi - f_lo) : 0.5f * (lo + hi);
-
-                                float d_n_final = new_lambda_n - old_lambda_n;
-                                float ut1_f = u_t1 + G_nt1 * d_n_final;
-                                float ut2_f = u_t2 + G_nt2 * d_n_final;
-                                float det_f = G_t1t1 * G_t2t2 - G_t1t2 * G_t1t2;
-                                float d_t1_f = 0.0f, d_t2_f = 0.0f;
-                                if (fabsf(det_f) > 1.0e-20f) {
-                                    d_t1_f = (-ut1_f * G_t2t2 + ut2_f * G_t1t2) / det_f;
-                                    d_t2_f = ( ut1_f * G_t1t2 - ut2_f * G_t1t1) / det_f;
-                                }
-                                new_lambda_t1 = old_lambda_t1 + d_t1_f;
-                                new_lambda_t2 = old_lambda_t2 + d_t2_f;
-
-                                float flimit_f = mu * new_lambda_n;
-                                float tmag_f = sqrtf(
-                                    new_lambda_t1 * new_lambda_t1
-                                    + new_lambda_t2 * new_lambda_t2);
-                                if (tmag_f > flimit_f && tmag_f > 1.0e-20f) {
-                                    float sc_f = flimit_f / tmag_f;
-                                    new_lambda_t1 *= sc_f;
-                                    new_lambda_t2 *= sc_f;
+                                if (!sticks) {
+                                    // Each probe solves the tangent pair on the friction disk of its load, like fixed_normal, and returns
+                                    // the normal velocity residual of that load and pair.
+                                    float pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy;
+                                    friction_pair_setup(
+                                        G_t1t1, G_t1t2, G_t2t2, pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy);
+                                    // A rank-one tangent block (a one-DoF link) moves only along its axis. While its slip off the axis stays at
+                                    // rounding level at every load, the pair is the clamped axis impulse, since the disk solve would spend the
+                                    // budget on that slip.
+                                    const bool rank_one = !tangent_free && pair_smallest <= 1.0e-6f * pair_largest;
+                                    const float axis_nt = pair_vx * G_nt1 + pair_vy * G_nt2;
+                                    const float axis_tt = pair_scale * pair_largest;
+                                    const float load_scale = fmaxf(old_lambda_n, (target_vel_n - u_n_at_zero) / G_nn);
+                                    const bool clamp_axis = rank_one
+                                        && fabsf(pair_vx * G_nt2 - pair_vy * G_nt1) <= 1.0e-4f * (fabsf(axis_nt) + mu * axis_tt)
+                                        && fabsf(pair_vx * u_t2 - pair_vy * u_t1)
+                                            <= 1.0e-4f * (fabsf(pair_vx * u_t1 + pair_vy * u_t2) + mu * axis_tt * load_scale);
+                                    const auto probe = [&](float lambda_n, float& tangent1, float& tangent2) {
+                                        const float d_n = lambda_n - old_lambda_n;
+                                        const float radius = tangent_free ? 0.0f : fmaxf(mu * lambda_n, 0.0f);
+                                        const float r_t1 = u_t1 + G_nt1 * d_n, r_t2 = u_t2 + G_nt2 * d_n;
+                                        float2 pair;
+                                        if (clamp_axis) {
+                                            const float axis = pair_vx * (old_lambda_t1 - r_t1 / axis_tt)
+                                                + pair_vy * (old_lambda_t2 - r_t2 / axis_tt);
+                                            const float clamped = fminf(fmaxf(axis, -radius), radius);
+                                            pair = make_float2(pair_vx * clamped, pair_vy * clamped);
+                                        } else {
+                                            pair = friction_pair_solve(
+                                                pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy, r_t1, r_t2, old_lambda_t1,
+                                                old_lambda_t2, radius, 1.0f);
+                                        }
+                                        const float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
+                                        const float sc = mag > radius ? radius / mag : 1.0f;
+                                        tangent1 = pair.x * sc;
+                                        tangent2 = pair.y * sc;
+                                        return u_n + G_nn * d_n + G_nt1 * (tangent1 - old_lambda_t1) + G_nt2 * (tangent2 - old_lambda_t2)
+                                            - target_vel_n;
+                                    };
+                                    // One probe call site keeps one inlined copy of the disk solve. The first probe is the current
+                                    // load, close to the root in later sweeps. Friction can raise the root above the frictionless one,
+                                    // so the bracket doubles until it holds the root; Illinois regula falsi, exact where the residual
+                                    // is linear in the load, narrows it, and the last probe takes the root interpolated in it.
+                                    float lo = 0.0f, f_lo = u_n_at_zero - target_vel_n;
+                                    float hi = 0.0f, f_hi = 0.0f;
+                                    bool bracketed = false, last_probe = false;
+                                    int last_side = 0;
+                                    float x = fmaxf(old_lambda_n, -f_lo / G_nn);
+                                    // A singular block that sticks at every large load has a residual that flattens as the load grows, often
+                                    // with no root. A rank-one tangent block is tested on its axis. The cone's boundary counts as inside.
+                                    const bool jammed = !tangent_free && (rank_one
+                                        ? fabsf(axis_nt) <= mu * axis_tt * (1.0f + 1.0e-5f)
+                                            && G_nn * axis_tt - axis_nt * axis_nt <= 1.0e-4f * G_nn * axis_tt
+                                        : minor_nn > 0.0f && det_block <= 1.0e-6f * G_nn * minor_nn
+                                            && minor_n1 * minor_n1 + minor_n2 * minor_n2 <= mu * mu * minor_nn * minor_nn * (1.0f + 2.0e-5f));
+                                    // A jammed search pursues a root up to 2^15 times its first load; without one it keeps that load.
+                                    const float x_first = x, gap = fabsf(f_lo);
+                                    for (int _it = 0; _it < 64; _it++) {
+                                        const float f_x = probe(x, new_lambda_t1, new_lambda_t2);
+                                        new_lambda_n = x;
+                                        // Until a jammed search brackets a root, a residual within four float32 epsilons of its terms certifies
+                                        // neither a root nor a sign change, so it counts as below the root.
+                                        const float noise = jammed && !bracketed
+                                            ? 4.8e-7f * (fabsf(u_n - target_vel_n) + G_nn * fabsf(x - old_lambda_n)
+                                                + fabsf(G_nt1 * (new_lambda_t1 - old_lambda_t1)) + fabsf(G_nt2 * (new_lambda_t2 - old_lambda_t2)))
+                                            : 0.0f;
+                                        // Within what a 1e-5 relative error in the load would leave. A jammed block, whose load can grow without
+                                        // approaching a root, is held to its starting gap instead.
+                                        if (last_probe || fabsf(f_x) + noise <= (jammed ? 1.0e-5f * gap : 1.0e-5f * G_nn * x)) break;
+                                        if (jammed && f_x < noise) {
+                                            bool sticks_here = false;
+                                            if (clamp_axis || !rank_one) {
+                                                // The probe sticks if its unconstrained tangent pair lies in the cone, within rounding.
+                                                const float r_t1 = u_t1 + G_nt1 * (x - old_lambda_n), r_t2 = u_t2 + G_nt2 * (x - old_lambda_n);
+                                                float stick_t1, stick_t2;
+                                                if (clamp_axis) {
+                                                    const float axis = pair_vx * (old_lambda_t1 - r_t1 / axis_tt) + pair_vy * (old_lambda_t2 - r_t2 / axis_tt);
+                                                    stick_t1 = pair_vx * axis;
+                                                    stick_t2 = pair_vy * axis;
+                                                } else {
+                                                    stick_t1 = old_lambda_t1 - (G_t2t2 * r_t1 - G_t1t2 * r_t2) / minor_nn;
+                                                    stick_t2 = old_lambda_t2 - (G_t1t1 * r_t2 - G_t1t2 * r_t1) / minor_nn;
+                                                }
+                                                sticks_here = stick_t1 * stick_t1 + stick_t2 * stick_t2 <= mu * mu * x * x * (1.0f + 2.0e-5f);
+                                            }
+                                            // A sticking jam keeps its first load, even when its Schur complement is slightly positive: on a jammed block that
+                                            // complement is at float32 rounding, so no root above the probe can be certified. Past the cap, the same.
+                                            if (sticks_here || (!bracketed && x >= 32768.0f * x_first)) {
+                                                if (_it >= 63 || x <= x_first) break;
+                                                x = x_first;
+                                                last_probe = true;
+                                                continue;
+                                            }
+                                        }
+                                        if (f_x < noise) {
+                                            lo = x;
+                                            f_lo = f_x;
+                                            if (last_side < 0) f_hi *= 0.5f;
+                                            last_side = -1;
+                                        } else {
+                                            hi = x;
+                                            f_hi = f_x;
+                                            bracketed = true;
+                                            if (last_side > 0) f_lo *= 0.5f;
+                                            last_side = 1;
+                                        }
+                                        if (!bracketed) {
+                                            x *= 2.0f;
+                                        } else if (hi - lo <= 1.0e-5f * hi || _it >= 62) {
+                                            x = lo - f_lo * (hi - lo) / (f_hi - f_lo);
+                                            last_probe = true;
+                                        } else {
+                                            x = (lo * f_hi - hi * f_lo) / (f_hi - f_lo);
+                                            if (!(x > lo && x < hi)) x = 0.5f * (lo + hi);
+                                        }
+                                    }
                                 }
                             }
                             d_n_total = new_lambda_n - old_lambda_n;
