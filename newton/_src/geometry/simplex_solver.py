@@ -422,7 +422,7 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
 
         iter_count = int(MAX_ITER)
 
-        fallback_dist_sq = float(-1.0)
+        fallback_dist_sq = float(1.0e30)
         fallback_v = wp.vec3(0.0)
         fallback_a = wp.vec3(0.0)
         fallback_b = wp.vec3(0.0)
@@ -570,10 +570,9 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
                 return False, point_a, point_b, wp.vec3(0.0), 0.0
 
             if previous_mask != wp.uint32(0) and wp.length_sq(new_v) >= dist_sq:
-                # |v| decreases strictly in exact arithmetic. Rounding can instead
-                # cycle between simplices until MAX_ITER and end on a farther one
-                # whose normal is tilted, so remember the closer one.
-                if fallback_dist_sq < 0.0 or dist_sq < fallback_dist_sq:
+                # |v| decreases strictly in exact arithmetic; rounding can cycle until
+                # MAX_ITER and end on a farther simplex with a tilted normal.
+                if dist_sq < fallback_dist_sq:
                     fallback_a, fallback_b = simplex_get_closest(simplex_v, previous_barycentric, previous_mask)
                     fallback_v = v
                     fallback_dist_sq = dist_sq
@@ -583,7 +582,7 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
 
         # Compute closest points first
         point_a, point_b = simplex_get_closest(simplex_v, simplex_barycentric, simplex_usage_mask)
-        if fallback_dist_sq >= 0.0 and fallback_dist_sq < dist_sq:
+        if fallback_dist_sq < dist_sq:
             point_a = fallback_a
             point_b = fallback_b
             v = fallback_v
