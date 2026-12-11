@@ -202,9 +202,11 @@ _NOT_APPLIED = _Effective(False, None, None, None, None, None, None, None)
 
 
 def _quat_matrix(q: Sequence[float]) -> np.ndarray:
-    x, y, z, w = (float(v) for v in q)
-    norm = math.sqrt(x * x + y * y + z * z + w * w)
-    x, y, z, w = x / norm, y / norm, z / norm, w / norm
+    """Return the rotation matrix of a finite, nonzero ``(x, y, z, w)`` quaternion of any magnitude."""
+    values = np.asarray(q, dtype=np.float64).reshape(4)
+    # Scale by the largest component first so the norm neither overflows nor underflows.
+    values = values / np.max(np.abs(values))
+    x, y, z, w = (float(v) for v in values / np.linalg.norm(values))
     return np.array(
         [
             [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],

@@ -165,6 +165,8 @@ class TestUsdBodyMass(unittest.TestCase):
         shell_com = newton.geometry.compute_inertia_shape(newton.GeoType.CONE, (1.0, 1.0, 0.0), None, 1.0, False, 0.1)[
             1
         ]
+        # Principal axes of any finite magnitude are normalized before use.
+        axes_bodies = [builder.add_body() for _ in range(3)]
         # An authored body mass and center of mass: the collider inertia is expressed about that point.
         offset_com = builder.add_body()
         offset_cube = builder.add_shape_box(
@@ -185,6 +187,16 @@ class TestUsdBodyMass(unittest.TestCase):
             MassInputBody(body=density_inertia, label="/density_inertia"),
             MassInputBody(body=collider_tensor, label="/collider_tensor"),
             MassInputBody(body=shell_cone, label="/shell_cone"),
+            *(
+                MassInputBody(
+                    body=body,
+                    label=f"/axes{body}",
+                    mass_api=MassAPIValues(
+                        mass=1.0, diagonal_inertia=(1.0, 2.0, 3.0), principal_axes=(0.0, 0.0, magnitude, magnitude)
+                    ),
+                )
+                for body, magnitude in zip(axes_bodies, (1.0, 1e200, 1e-200), strict=True)
+            ),
             MassInputBody(
                 body=offset_com, label="/offset_com", mass_api=MassAPIValues(mass=4.0, center_of_mass=(0.0, 0.5, 0.0))
             ),
@@ -218,6 +230,10 @@ class TestUsdBodyMass(unittest.TestCase):
 
         np.testing.assert_allclose(_body_arrays(builder, shell_cone)[1], np.array(shell_com), atol=1e-6)
         self.assertLess(shell_com[2], -0.5)  # The solid cone's center of mass is at -half_height / 2.
+
+        # A 90-degree rotation about z swaps the x and y principal moments.
+        for body in axes_bodies:
+            np.testing.assert_allclose(_body_arrays(builder, body)[2], np.diag([2.0, 1.0, 3.0]), atol=1e-6)
 
         # The 2 [kg] cube at x = 1 moves to (0, 0.5, 0), then scales to 4 [kg], as in OpenUSD.
         mass, com, inertia = _body_arrays(builder, offset_com)
