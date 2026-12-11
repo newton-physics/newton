@@ -3147,12 +3147,11 @@ def accumulate_connect_wrenches_from_impulses(
     connect_body_c: wp.array[int],
     connect_joint: wp.array[int],
     connect_rows: wp.array[int],
-    joint_axis: wp.array[wp.vec3],
-    joint_qd_start: wp.array[int],
     joint_X_p: wp.array[wp.transform],
     joint_X_c: wp.array[wp.transform],
     connect_at_midpoint: wp.array[int],
     connect_row_inv_norm: wp.array2d[float],
+    connect_row_dir: wp.array2d[wp.vec3],
     art_to_world: wp.array[int],
     body_q: wp.array[wp.transform],
     body_to_articulation: wp.array[int],
@@ -3164,11 +3163,11 @@ def accumulate_connect_wrenches_from_impulses(
     # outputs
     body_contact_wrench: wp.array[wp.spatial_vector],
 ):
-    """Add each loop closure's solved force along its world axes at the parent and child anchors.
+    """Add each loop closure's solved force along its row directions at the parent and child anchors.
 
-    The row builder normalizes each axis row and stores the factor it applied, so a row impulse
-    maps back to the force ``e * lambda * inv_norm / dt``: ``+`` on the parent and ``-`` on the
-    child, at the points the row's Jacobian uses (the anchors' midpoint where the row builder set
+    The row builder stores each row's world direction ``e`` (``connect_row_dir``) and the normalization factor it
+    applied, so a row impulse maps back to the force ``e * lambda * inv_norm / dt``: ``+`` on the parent and ``-`` on
+    the child, at the points the row's Jacobian uses (the anchors' midpoint where the row builder set
     ``connect_at_midpoint``, otherwise each body's own anchor). A REVOLUTE closure's two hinge rows
     and a FIXED closure's three rotation rows map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
     """
@@ -3194,17 +3193,12 @@ def accumulate_connect_wrenches_from_impulses(
         inv_norm = connect_row_inv_norm[k, axis]
         if inv_norm == 0.0:
             continue
-        e = wp.vec3(0.0)
-        e[axis] = 1.0
-        force = e * (world_impulses[world, slot] * inv_dt * inv_norm)
+        force = connect_row_dir[k, axis] * (world_impulses[world, slot] * inv_dt * inv_norm)
         _add_point_force(body_p, force, p_a, body_to_articulation, articulation_origin, body_contact_wrench)
         _add_point_force(body_c, -force, p_b, body_to_articulation, articulation_origin, body_contact_wrench)
     rows = connect_rows[k]
     if rows < 5:
         return
-    dirs, _phi = _connect_rotation_rows(
-        rows, body_p, body_c, joint, joint_axis, joint_qd_start, joint_X_p, joint_X_c, body_q
-    )
     for i in range(rows - 3):
         slot = base_slot + 3 + i
         if slot >= world_constraint_count[world] or world_row_type[world, slot] != PGS_CONSTRAINT_TYPE_CONNECT:
@@ -3212,7 +3206,7 @@ def accumulate_connect_wrenches_from_impulses(
         inv_norm = connect_row_inv_norm[k, 3 + i]
         if inv_norm == 0.0:
             continue
-        torque = dirs[i] * (world_impulses[world, slot] * inv_dt * inv_norm)
+        torque = connect_row_dir[k, 3 + i] * (world_impulses[world, slot] * inv_dt * inv_norm)
         if body_p >= 0:
             wp.atomic_add(body_contact_wrench, body_p, wp.spatial_vector(wp.vec3(0.0), torque))
         wp.atomic_add(body_contact_wrench, body_c, wp.spatial_vector(wp.vec3(0.0), -torque))
@@ -3990,6 +3984,117 @@ CONNECT_MAX_ROWS = 6
 """Rows of the largest closure (FIXED); the connect kernel runs this many threads per closure."""
 
 
+CONNECT_BASIS_WORLD = 0
+"""``closure_row_basis="world"``: point rows (and a FIXED closure's rotation rows) along the world axes, REVOLUTE
+hinge rows along the parent frame's two hinge normals."""
+CONNECT_BASIS_EIG = 1
+"""``closure_row_basis="eig"``: every closure row group in the eigenbasis of its Gram matrix."""
+CONNECT_ROW_REL_TOL = 1.0e-5
+"""Relative row-norm floor of the eigenbasis: a row is inert below this fraction of its group's largest norm."""
+SYM3_EIG_SWEEPS = 4
+"""Cyclic Jacobi sweeps of the 3x3 row Gram eigenbasis (float32 converges in three)."""
+
+
+@wp.func
+def _sym3_eig_rows(G: wp.mat33) -> wp.mat33:
+    """Return the eigenvectors of a symmetric 3x3 matrix as rows, sorted by decreasing eigenvalue.
+
+    Cyclic Jacobi (:data:`SYM3_EIG_SWEEPS` sweeps). Each row's largest-magnitude component is made positive, so the
+    basis does not flip sign between steps.
+    """
+    a = G
+    V = wp.identity(n=3, dtype=float)
+    for _sweep in range(SYM3_EIG_SWEEPS):
+        for pair in range(3):
+            p = 0
+            q = 1
+            if pair == 1:
+                q = 2
+            elif pair == 2:
+                p = 1
+                q = 2
+            apq = a[p, q]
+            if apq != 0.0 and wp.abs(apq) > 1.0e-30 * (wp.abs(a[p, p]) + wp.abs(a[q, q])):
+                th = (a[q, q] - a[p, p]) / (2.0 * apq)
+                t = float(0.0)
+                if wp.abs(th) > 1.0e15:
+                    t = 0.5 / th
+                else:
+                    sg = 1.0
+                    if th < 0.0:
+                        sg = -1.0
+                    t = sg / (wp.abs(th) + wp.sqrt(th * th + 1.0))
+                c = 1.0 / wp.sqrt(t * t + 1.0)
+                s = t * c
+                for k in range(3):
+                    akp = a[k, p]
+                    akq = a[k, q]
+                    a[k, p] = c * akp - s * akq
+                    a[k, q] = s * akp + c * akq
+                for k in range(3):
+                    apk = a[p, k]
+                    aqk = a[q, k]
+                    a[p, k] = c * apk - s * aqk
+                    a[q, k] = s * apk + c * aqk
+                for k in range(3):
+                    vkp = V[k, p]
+                    vkq = V[k, q]
+                    V[k, p] = c * vkp - s * vkq
+                    V[k, q] = s * vkp + c * vkq
+    lam = wp.vec3(a[0, 0], a[1, 1], a[2, 2])
+    i0 = int(0)
+    i1 = int(1)
+    i2 = int(2)
+    if lam[i1] > lam[i0]:
+        tmp = i0
+        i0 = i1
+        i1 = tmp
+    if lam[i2] > lam[i1]:
+        tmp = i1
+        i1 = i2
+        i2 = tmp
+    if lam[i1] > lam[i0]:
+        tmp = i0
+        i0 = i1
+        i1 = tmp
+    E = wp.matrix_from_rows(
+        wp.vec3(V[0, i0], V[1, i0], V[2, i0]),
+        wp.vec3(V[0, i1], V[1, i1], V[2, i1]),
+        wp.vec3(V[0, i2], V[1, i2], V[2, i2]),
+    )
+    for r in range(3):
+        big = 0
+        if wp.abs(E[r, 1]) > wp.abs(E[r, big]):
+            big = 1
+        if wp.abs(E[r, 2]) > wp.abs(E[r, big]):
+            big = 2
+        if E[r, big] < 0.0:
+            E[r, 0] = -E[r, 0]
+            E[r, 1] = -E[r, 1]
+            E[r, 2] = -E[r, 2]
+    return E
+
+
+@wp.func
+def _write_raw_connect_row(
+    slot: int,
+    world: int,
+    phi: float,
+    target: float,
+    world_row_type: wp.array2d[int],
+    world_row_parent: wp.array2d[int],
+    world_row_mu: wp.array2d[float],
+    world_phi: wp.array2d[float],
+    world_target_velocity: wp.array2d[float],
+):
+    """Write a connect row's metadata with its raw ``phi`` and target, for :func:`rebasis_connect_rows_for_size`."""
+    world_row_type[world, slot] = PGS_CONSTRAINT_TYPE_CONNECT
+    world_row_parent[world, slot] = -1
+    world_row_mu[world, slot] = 0.0
+    world_phi[world, slot] = phi
+    world_target_velocity[world, slot] = target
+
+
 @wp.kernel
 def populate_connect_J_for_size(
     articulation_dof_start: wp.array[int],
@@ -4019,6 +4124,7 @@ def populate_connect_J_for_size(
     articulation_ref_t: wp.array[wp.vec3],
     articulation_start: wp.array[int],
     joint_child: wp.array[int],
+    defer: int,
     # outputs
     J_group: wp.array3d[float],
     world_row_type: wp.array2d[int],
@@ -4028,6 +4134,7 @@ def populate_connect_J_for_size(
     world_target_velocity: wp.array2d[float],
     connect_row_inv_norm: wp.array2d[float],
     connect_at_midpoint: wp.array[int],
+    connect_row_dir: wp.array2d[wp.vec3],
 ):
     """Fill the Jacobian and metadata of the connect rows of one size group.
 
@@ -4071,6 +4178,10 @@ def populate_connect_J_for_size(
     and only then the offsets are added. The world poses of an articulation far from the origin
     carry the float32 rounding of its position, which the gap of two nearby anchors would
     inherit and the normalization above would amplify.
+    With ``defer`` nonzero every row is written unnormalized (the point rows and a FIXED
+    closure's rotation rows along the world axes), and :func:`rebasis_connect_rows_for_size`
+    rotates each row group into its eigenbasis and normalizes it. ``connect_row_dir`` keeps each
+    row's world direction for the force report.
     """
     tid = wp.tid()
     k = tid // CONNECT_MAX_ROWS
@@ -4156,6 +4267,20 @@ def populate_connect_J_for_size(
                 J_group[group_idx, slot, d - dof_start] -= wp.dot(e, lin + wp.cross(ang, rel_b))
             curr = joint_ancestor[curr]
 
+        connect_row_dir[k, axis] = e
+        if defer != 0:
+            _write_raw_connect_row(
+                slot,
+                world,
+                delta[axis],
+                target,
+                world_row_type,
+                world_row_parent,
+                world_row_mu,
+                world_phi,
+                world_target_velocity,
+            )
+            return
         connect_row_inv_norm[k, axis] = _finish_connect_row(
             group_idx,
             slot,
@@ -4213,6 +4338,20 @@ def populate_connect_J_for_size(
         slot,
         J_group,
     )
+    connect_row_dir[k, 3 + i] = e
+    if defer != 0 and (rows == 6 or rows == 5):
+        _write_raw_connect_row(
+            slot,
+            world,
+            phis[i],
+            target,
+            world_row_type,
+            world_row_parent,
+            world_row_mu,
+            world_phi,
+            world_target_velocity,
+        )
+        return
     connect_row_inv_norm[k, 3 + i] = _finish_connect_row(
         group_idx,
         slot,
@@ -4227,6 +4366,239 @@ def populate_connect_J_for_size(
         world_phi,
         world_target_velocity,
     )
+
+
+@wp.kernel
+def rebasis_connect_rows_for_size(
+    articulation_dof_start: wp.array[int],
+    art_to_world: wp.array[int],
+    group_to_art: wp.array[int],
+    art_group_idx: wp.array[int],
+    connect_sup_off: wp.array[int],
+    connect_sup_len: wp.array[int],
+    connect_sup_dof: wp.array[int],
+    connect_at_midpoint: wp.array[int],
+    kinematic_dof_mask: wp.array[int],
+    connect_slot: wp.array[int],
+    connect_art: wp.array[int],
+    connect_rows: wp.array[int],
+    rel_tol: float,
+    # outputs
+    J_group: wp.array3d[float],
+    world_phi: wp.array2d[float],
+    world_target_velocity: wp.array2d[float],
+    connect_row_inv_norm: wp.array2d[float],
+    connect_row_dir: wp.array2d[wp.vec3],
+):
+    """Rotate a closure's raw rows into the eigenbasis of each row group's Gram matrix and normalize them.
+
+    One thread per closure, after :func:`populate_connect_J_for_size` wrote the rows unnormalized (``defer``). The
+    groups are the three point rows, a FIXED closure's three rotation rows and a REVOLUTE closure's two hinge rows.
+    The rows of a group ``R`` (n x DOFs), their position errors and targets are rotated by the same orthonormal ``E``
+    (``R' = E R``), the eigenvectors of ``R R^T``, so the constraint set is unchanged and only the row directions
+    move. A direction the tree cannot move the closure along is then an exactly null row of its group however the
+    loop is oriented: on a planar loop the plane normal, and on a spatial loop such as a Sarrus linkage the hinge
+    normal that no joint turns. Built along fixed directions, such a row is weak but nonzero once the loop turns,
+    and the normalization below scales it into a near copy of a live row with a conflicting target. The Gram matrix
+    and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
+    through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8`` or when the norm of its
+    responding part is at most ``rel_tol`` times the largest of its group. Rows are normalized by their full norm,
+    as :func:`populate_connect_J_for_size` normalizes them. ``connect_row_dir`` keeps each row's direction for the
+    force report.
+
+    The rows are read and written only on the closure's support: the sorted local DOFs of the two bodies' ancestor
+    walks, ``connect_sup_dof[connect_sup_off[k] :][: connect_sup_len[k]]``, each stored as ``2 * dof + shared`` with
+    ``shared`` 1 for a DOF on both walks. Every other entry is zero. So is a shared DOF's entry when both walks take
+    the anchors' midpoint (``connect_at_midpoint``), because the two walks' contributions cancel exactly; the sums
+    skip those entries and the last pass writes them as zeros. The sums therefore run over the same nonzero terms in
+    the same order as a pass over every DOF of the size group.
+    """
+    k = wp.tid()
+    art = connect_art[k]
+    group_idx = art_group_idx[art]
+    if group_idx < 0 or group_idx >= group_to_art.shape[0]:
+        return
+    if group_to_art[group_idx] != art:
+        return
+    base_slot = connect_slot[k]
+    if base_slot < 0:
+        return
+    world = art_to_world[art]
+    dof_start = articulation_dof_start[art]
+    rows = connect_rows[k]
+    s_begin = connect_sup_off[k]
+    s_end = s_begin + connect_sup_len[k]
+    skip_shared = connect_at_midpoint[k] != 0
+    n_groups = 1
+    if rows == 6:
+        n_groups = 2
+    for grp in range(n_groups):
+        b0 = 3 * grp
+        s0 = base_slot + b0
+        # The eigenbasis E of the Gram matrix, then one Jacobi rotation of its two smaller rows from the Gram matrix of
+        # those rows turned into E. The Gram matrix squares the rows' conditioning, and its float32 rounding (about
+        # 1e-7 of its largest eigenvalue) hides a live row below about 3e-4 of the largest row norm, so E alone mixes a
+        # weak live row with a null one and can keep a false third row. The turned rows' small entries carry their own
+        # scale, so the rotation resolves them down to float32 rounding of the largest row (about 1e-7). The row norms
+        # are summed from the final rows, not rotated from the sums: a kinematic column large next to a weak row would
+        # cancel in the rotated sums and could drop the row under the absolute floor.
+        G = wp.mat33(0.0)
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            if (not skip_shared or (e & 1) == 0) and kinematic_dof_mask[dof_start + d] == 0:
+                x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
+                G += wp.outer(x, x)
+        E = _sym3_eig_rows(G)
+        e0 = wp.vec3(E[0, 0], E[0, 1], E[0, 2])
+        e1 = wp.vec3(E[1, 0], E[1, 1], E[1, 2])
+        e2 = wp.vec3(E[2, 0], E[2, 1], E[2, 2])
+        # Sums of the two smaller turned rows over the responding DOFs: (row 1 squared, row 2 squared, rows 1 x 2).
+        a_free = wp.vec3(0.0)
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            if (not skip_shared or (e & 1) == 0) and kinematic_dof_mask[dof_start + d] == 0:
+                x = wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
+                y1 = wp.dot(e1, x)
+                y2 = wp.dot(e2, x)
+                a_free += wp.vec3(y1 * y1, y2 * y2, y1 * y2)
+        th2 = 0.5 * wp.atan2(2.0 * a_free[2], a_free[0] - a_free[1])
+        c2 = wp.cos(th2)
+        s2 = wp.sin(th2)
+        E = wp.matrix_from_rows(e0, c2 * e1 + s2 * e2, -s2 * e1 + c2 * e2)
+        nsq = wp.vec3(0.0)
+        nsq_free = wp.vec3(0.0)
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            if skip_shared and (e & 1) != 0:
+                continue
+            d = e >> 1
+            x = E * wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
+            sq = wp.cw_mul(x, x)
+            nsq += sq
+            if kinematic_dof_mask[dof_start + d] == 0:
+                nsq_free += sq
+        phi = E * wp.vec3(world_phi[world, s0], world_phi[world, s0 + 1], world_phi[world, s0 + 2])
+        tgt = E * wp.vec3(
+            world_target_velocity[world, s0], world_target_velocity[world, s0 + 1], world_target_velocity[world, s0 + 2]
+        )
+        floor_free = rel_tol * rel_tol * wp.max(nsq_free[0], wp.max(nsq_free[1], nsq_free[2]))
+        inv = wp.vec3(0.0)
+        for i in range(3):
+            if nsq[i] > 1.0e-8 and nsq_free[i] > floor_free:
+                inv[i] = 1.0 / wp.sqrt(nsq[i])
+        # An inert row is written as zeros (not scaled by zero), so a non-finite row stays inert.
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            keep = not skip_shared or (e & 1) == 0
+            x = E * wp.vec3(J_group[group_idx, s0, d], J_group[group_idx, s0 + 1, d], J_group[group_idx, s0 + 2, d])
+            for i in range(3):
+                y = float(0.0)
+                if inv[i] > 0.0 and keep:
+                    y = x[i] * inv[i]
+                J_group[group_idx, s0 + i, d] = y
+        for i in range(3):
+            p_i = float(0.0)
+            t_i = float(0.0)
+            if inv[i] > 0.0:
+                p_i = phi[i] * inv[i]
+                t_i = tgt[i] * inv[i]
+            world_phi[world, s0 + i] = p_i
+            world_target_velocity[world, s0 + i] = t_i
+            connect_row_inv_norm[k, b0 + i] = inv[i]
+            connect_row_dir[k, b0 + i] = wp.vec3(E[i, 0], E[i, 1], E[i, 2])
+    if rows == 5:
+        # The two hinge rows, in the hinge-normal plane: one Jacobi rotation diagonalizes their 2x2 Gram, and a second
+        # one, from the sums of the turned rows, separates a weak live row from a null one (as the 3x3 groups).
+        s3 = base_slot + 3
+        g00 = float(0.0)
+        g11 = float(0.0)
+        g01 = float(0.0)
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            if (not skip_shared or (e & 1) == 0) and kinematic_dof_mask[dof_start + d] == 0:
+                r3 = J_group[group_idx, s3, d]
+                r4 = J_group[group_idx, s3 + 1, d]
+                g00 += r3 * r3
+                g11 += r4 * r4
+                g01 += r3 * r4
+        th1 = 0.5 * wp.atan2(2.0 * g01, g00 - g11)
+        c1 = wp.cos(th1)
+        s1 = wp.sin(th1)
+        # Sums of the turned rows over the responding DOFs: (row 3 squared, row 4 squared, rows 3 x 4).
+        h_free = wp.vec3(0.0)
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            if (not skip_shared or (e & 1) == 0) and kinematic_dof_mask[dof_start + d] == 0:
+                r3 = J_group[group_idx, s3, d]
+                r4 = J_group[group_idx, s3 + 1, d]
+                x3 = c1 * r3 + s1 * r4
+                x4 = -s1 * r3 + c1 * r4
+                h_free += wp.vec3(x3 * x3, x4 * x4, x3 * x4)
+        th2 = 0.5 * wp.atan2(2.0 * h_free[2], h_free[0] - h_free[1])
+        th = th1 + th2
+        c = wp.cos(th)
+        sn = wp.sin(th)
+        # The row norms, summed from the final rows (as the point rows').
+        msq = wp.vec2(0.0)
+        msq_free = wp.vec2(0.0)
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            if skip_shared and (e & 1) != 0:
+                continue
+            d = e >> 1
+            r3 = J_group[group_idx, s3, d]
+            r4 = J_group[group_idx, s3 + 1, d]
+            y3 = c * r3 + sn * r4
+            y4 = -sn * r3 + c * r4
+            hsq = wp.vec2(y3 * y3, y4 * y4)
+            msq += hsq
+            if kinematic_dof_mask[dof_start + d] == 0:
+                msq_free += hsq
+        d3 = connect_row_dir[k, 3]
+        d4 = connect_row_dir[k, 4]
+        p3 = world_phi[world, s3]
+        p4 = world_phi[world, s3 + 1]
+        t3 = world_target_velocity[world, s3]
+        t4 = world_target_velocity[world, s3 + 1]
+        floor_free = rel_tol * rel_tol * wp.max(msq_free[0], msq_free[1])
+        hinv = wp.vec2(0.0)
+        for i in range(2):
+            if msq[i] > 1.0e-8 and msq_free[i] > floor_free:
+                hinv[i] = 1.0 / wp.sqrt(msq[i])
+        for s in range(s_begin, s_end):
+            e = connect_sup_dof[s]
+            d = e >> 1
+            hkeep = not skip_shared or (e & 1) == 0
+            r3 = J_group[group_idx, s3, d]
+            r4 = J_group[group_idx, s3 + 1, d]
+            y3 = float(0.0)
+            y4 = float(0.0)
+            if hinv[0] > 0.0 and hkeep:
+                y3 = (c * r3 + sn * r4) * hinv[0]
+            if hinv[1] > 0.0 and hkeep:
+                y4 = (-sn * r3 + c * r4) * hinv[1]
+            J_group[group_idx, s3, d] = y3
+            J_group[group_idx, s3 + 1, d] = y4
+        for i in range(2):
+            ci = c
+            si = sn
+            if i == 1:
+                ci = -sn
+                si = c
+            p_i = float(0.0)
+            t_i = float(0.0)
+            if hinv[i] > 0.0:
+                p_i = (ci * p3 + si * p4) * hinv[i]
+                t_i = (ci * t3 + si * t4) * hinv[i]
+            world_phi[world, s3 + i] = p_i
+            world_target_velocity[world, s3 + i] = t_i
+            connect_row_inv_norm[k, 3 + i] = hinv[i]
+            connect_row_dir[k, 3 + i] = ci * d3 + si * d4
 
 
 # =============================================================================

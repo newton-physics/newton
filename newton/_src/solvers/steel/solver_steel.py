@@ -59,7 +59,10 @@ from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu
 from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
 from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
 from .kernels import (
+    CONNECT_BASIS_EIG,
+    CONNECT_BASIS_WORLD,
     CONNECT_MAX_ROWS,
+    CONNECT_ROW_REL_TOL,
     CONTACT_GENERATION_NONE,
     CONTACT_ROW_FAMILIES,
     MF_META_ROW_TYPE_BITS,
@@ -209,6 +212,7 @@ from .kernels import (
     project_distance_limits,
     propagate_tree_impulses_for_size,
     publish_fk_id_source,
+    rebasis_connect_rows_for_size,
     refine_same_articulation_propagation_rows,
     refresh_masked_body_inertia,
     refresh_propagation_free_body_qd_from_vout,
@@ -1718,7 +1722,8 @@ class SolverSteel(SolverBase, CouplingInterface):
       child belongs to an articulation): three bilateral rows pin the joint's parent and
       child anchors together, a REVOLUTE closure adds two rows that keep the child's
       hinge axis on the parent's hinge line, and a FIXED (weld) closure adds three rows that
-      hold the two anchor frames' relative rotation at zero. A closure has no joint coordinate, so the
+      hold the two anchor frames' relative rotation at zero. ``closure_row_basis`` sets the directions of
+      these rows. A closure has no joint coordinate, so the
       limits, drive gains, damping, armature, velocity limit and
       :attr:`~newton.Control.joint_f` of a loop-closing REVOLUTE joint's DOF are ignored.
       The solver warns at construction, and on an eager joint or joint DOF notification,
@@ -2037,6 +2042,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     propagation_color_order = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
+    closure_row_basis = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -2247,6 +2253,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_color_order: Literal["contact", "longest_first"] = "contact",
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
+        closure_row_basis: Literal["eig", "world"] = "eig",
     ):
         """Create a Steel solver for a finalized model.
 
@@ -2831,6 +2838,24 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``articulated_contact_response="immediate"`` and ``row_schedule="interleaved"``; other
                 combinations raise :class:`ValueError`. CUDA only: on CPU it raises
                 :class:`NotImplementedError`. Construction-only.
+            closure_row_basis: Directions of a loop-closing joint's rows: its three point rows, a FIXED
+                closure's three rotation rows and a REVOLUTE closure's two hinge-alignment rows. Each row is
+                normalized, and a row whose norm is below ``1e-4`` is inert. ``"eig"`` (the default) builds each
+                group along the eigenvectors of its Gram matrix ``R R^T`` (``R`` the group's rows over the
+                articulation's DOFs, taken along the world axes or, for the hinge rows, the parent frame's two hinge
+                normals), and a row is also inert below ``1e-5`` of the largest row norm of its group. A direction
+                the tree cannot move the closure along is then an exactly null row in every orientation of the
+                loop, and it stays inert: the plane normal of a planar loop, or on a spatial loop such as a Sarrus
+                linkage a hinge normal that no joint of the loop turns. ``"world"`` builds the point and FIXED
+                rotation rows along the world axes and the hinge rows along the parent frame's hinge normals. Such a
+                row has a small but nonzero norm once the loop turns away from it, and normalization scales it into
+                a near copy of a live row, which makes the closure's ``J H^-1 J^T`` singular. An error that the tree
+                cannot correct (float rounding or an authored anchor offset ``dn``) then turns into a miss along
+                the live row: on a planar loop tilted by ``tilt`` out of a world-axis plane, an in-plane miss of
+                about ``0.5 * baumgarte * dn / tan(tilt)``. ``"world"`` keeps the rows of earlier releases for
+                reproducing their results. The basis applies to the matrix-free and pre-elimination closure rows,
+                and the closure forces in :attr:`~newton.solvers.SolverBase.Observables.body_parent_f` use each
+                row's direction. Other values raise :class:`ValueError`. Construction-only.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -2951,6 +2976,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         if drive_mode not in ("augmented", "rows"):
             raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
         self._drive_mode = drive_mode
+        if closure_row_basis not in ("eig", "world"):
+            raise ValueError(f"closure_row_basis must be 'eig' or 'world', got {closure_row_basis!r}")
+        self._closure_row_basis = closure_row_basis
+        self._connect_basis = CONNECT_BASIS_EIG if closure_row_basis == "eig" else CONNECT_BASIS_WORLD
         self._has_drive_rows = drive_mode == "rows" and model.joint_dof_count > 0
         # The fused clamp replaces the velocity-limit rows of driven DOFs, so it only
         # engages where both exist; an inf activation fraction disables velocity limits.
@@ -4986,8 +5015,61 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._connect_rows = wp.array(self._connect_rows_np, dtype=wp.int32, device=device)
         # Three point rows, then the two hinge rows of a REVOLUTE closure or the three rotation rows of a FIXED one.
         self._connect_row_inv_norm = wp.zeros((n, 6), dtype=float, device=device)
+        # World direction of each row, written by the row builder, for the force report.
+        self._connect_row_dir = wp.zeros((n, 6), dtype=wp.vec3, device=device)
         self._connect_at_midpoint = wp.zeros(n, dtype=wp.int32, device=device)
         self._connect_count = n
+        if self._connect_basis != CONNECT_BASIS_WORLD:
+            self._build_connect_support(model, np.asarray(body_p, dtype=np.int32), np.asarray(body_c, dtype=np.int32))
+
+    def _build_connect_support(self, model, body_p: np.ndarray, body_c: np.ndarray) -> None:
+        """Tabulate the local DOFs each closure's rows can be nonzero on, for :func:`rebasis_connect_rows_for_size`.
+
+        A closure's support is the union of its child's and (unless prescribed) its parent's ancestor-walk DOFs,
+        sorted and stored as ``2 * dof + shared`` (``shared`` 1 for a DOF on both walks); closures with the same
+        support share one list (``_connect_sup_off``, ``_connect_sup_len`` into ``_connect_sup_dof``).
+        """
+        n = len(body_c)
+        device = model.device
+        body_to_joint = self._body_to_joint.numpy()
+        joint_ancestor = model.joint_ancestor.numpy()
+        joint_qd_start = model.joint_qd_start.numpy()
+        dof_start = np.asarray(self._model_plan.articulation_dof_start)[self._connect_art_np].astype(np.int64)
+        walk_parent = (self._connect_parent_prescribed_np == 0) & (body_p >= 0)
+        starts = (
+            np.where(walk_parent, body_to_joint[np.maximum(body_p, 0)], -1),
+            body_to_joint[body_c],
+        )
+        closure_ids, joint_ids = [], []
+        for start in starts:
+            curr = np.asarray(start, dtype=np.int64)
+            idx = np.arange(n)
+            while True:
+                live = curr >= 0
+                if not live.any():
+                    break
+                closure_ids.append(idx[live])
+                joint_ids.append(curr[live])
+                curr = np.where(live, joint_ancestor[np.maximum(curr, 0)], -1)
+        closures = np.concatenate(closure_ids) if closure_ids else np.zeros(0, dtype=np.int64)
+        joints = np.concatenate(joint_ids) if joint_ids else np.zeros(0, dtype=np.int64)
+        widths = (joint_qd_start[joints + 1] - joint_qd_start[joints]).astype(np.int64)
+        firsts = np.repeat(joint_qd_start[joints] - dof_start[closures], widths)
+        within = np.arange(int(widths.sum())) - np.repeat(np.cumsum(widths) - widths, widths)
+        local = firsts + within
+        span = int(local.max()) + 1 if local.size else 1
+        keys, walks = np.unique(np.repeat(closures, widths) * span + local, return_counts=True)
+        owner, local = keys // span, 2 * (keys % span) + (walks > 1)
+        counts = np.bincount(owner, minlength=n)
+        width = max(1, int(counts.max()) if n else 1)
+        table = np.full((n, width), -1, dtype=np.int64)
+        table[owner, np.arange(owner.size) - np.repeat(np.cumsum(counts) - counts, counts)] = local
+        unique, inverse = np.unique(table, axis=0, return_inverse=True)
+        lengths = (unique >= 0).sum(axis=1)
+        offsets = np.cumsum(lengths) - lengths
+        self._connect_sup_off = wp.array(offsets[inverse.reshape(-1)], dtype=wp.int32, device=device)
+        self._connect_sup_len = wp.array(lengths[inverse.reshape(-1)], dtype=wp.int32, device=device)
+        self._connect_sup_dof = wp.array(unique[unique >= 0], dtype=wp.int32, device=device)
 
     def _warn_ignored_revolute_loop_inputs(self, stacklevel: int) -> None:
         """Warn about the DOF inputs of loop-closing REVOLUTE joints that a closure ignores, and about a degenerate axis."""
@@ -5244,6 +5326,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._articulation_ref_t,
                         model.articulation_start,
                         model.joint_child,
+                        int(self._connect_basis != CONNECT_BASIS_WORLD),
                     ],
                     outputs=[
                         self._J_by_size[size],
@@ -5254,10 +5337,39 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._target_velocity,
                         self._connect_row_inv_norm,
                         self._connect_at_midpoint,
+                        self._connect_row_dir,
                     ],
                     device=model.device,
                     block_dim=self._serial_block_dim(self._connect_count * CONNECT_MAX_ROWS),
                 )
+                if self._connect_basis != CONNECT_BASIS_WORLD:
+                    wp.launch(
+                        rebasis_connect_rows_for_size,
+                        dim=self._connect_count,
+                        inputs=[
+                            self._articulation_dof_start,
+                            self._art_to_world,
+                            self._group_to_art[size],
+                            self._art_group_idx,
+                            self._connect_sup_off,
+                            self._connect_sup_len,
+                            self._connect_sup_dof,
+                            self._connect_at_midpoint,
+                            self._kinematic_dof_mask,
+                            self._connect_slot,
+                            self._connect_art,
+                            self._connect_rows,
+                            CONNECT_ROW_REL_TOL,
+                        ],
+                        outputs=[
+                            self._J_by_size[size],
+                            self._phi,
+                            self._target_velocity,
+                            self._connect_row_inv_norm,
+                            self._connect_row_dir,
+                        ],
+                        device=model.device,
+                    )
 
     def _launch_body_relative_poses(self, state_in: State) -> None:
         """Compose every articulation's body positions relative to a reference point of its root joint.
@@ -8496,12 +8608,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._connect_body_c,
                     self._connect_joint,
                     self._connect_rows,
-                    model.joint_axis,
-                    model.joint_qd_start,
                     model.joint_X_p,
                     model.joint_X_c,
                     self._connect_at_midpoint,
                     self._connect_row_inv_norm,
+                    self._connect_row_dir,
                     self._art_to_world,
                     state_in.body_q,
                     self._body_to_articulation,

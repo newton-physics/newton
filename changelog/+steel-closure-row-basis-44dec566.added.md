@@ -1,0 +1,1 @@
+Add the `closure_row_basis` option of `newton.solvers.SolverSteel`, which selects the directions of a loop closure's rows: `"eig"` (the default) builds each row group (the point rows, a FIXED closure's rotation rows, a REVOLUTE closure's hinge rows) in the eigenbasis of its Gram matrix, and `"world"` keeps the world-axis point and rotation rows and the parent-frame hinge rows.

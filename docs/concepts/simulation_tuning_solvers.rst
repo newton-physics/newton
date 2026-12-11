@@ -267,7 +267,8 @@ repository examples spend tuning effort, not a shared solver API.
        ``propagation_color_order``,
        ``contact_shared_anchor``, ``contact_friction_shared_anchor``,
        ``row_watermark``, ``row_schedule``, ``use_parallel_streams``,
-       ``double_buffer``, ``friction_mode``, ``nesterov_momentum``.
+       ``double_buffer``, ``friction_mode``, ``nesterov_momentum``,
+       ``closure_row_basis``.
      - Experimental. The solve is matrix-free; ``solve_mode`` selects its
        Gauss-Seidel sweep order: ``"serial"`` (the default) sweeps each world's rows
        in order, ``"colored"`` solves the propagation contact rows in parallel
@@ -387,7 +388,12 @@ repository examples spend tuning effort, not a shared solver API.
        the sweep with a regularized Schur complement, which keeps closed chains
        nearly closed at low iteration counts. The regularization leaves a small
        residual (it is not exact elimination), and an unsupported articulation
-       disables elimination for the whole solver with a warning. On CUDA,
+       disables elimination for the whole solver with a warning.
+       ``closure_row_basis="eig"`` (the default) builds a closure's rows in
+       the eigenbasis of each row group, so a direction the tree cannot move
+       the closure along (the normal of a tilted planar loop, an unturned hinge
+       normal of a Sarrus linkage) stays an inert row instead of a near copy of
+       a live one; ``"world"`` keeps the rows of earlier releases. On CUDA,
        branched articulations of one shared
        topology select sparse mass factors automatically from the model's
        structure when contacts use hard point friction or persistent friction
