@@ -336,9 +336,10 @@ class SolverKamino(SolverBase, CouplingInterface):
         angular_velocity_damping: float = 0.0
         """
         The angular velocity damping rate [1/s] applied during state integration. Each step scales
-        the angular velocity of every dynamic body by ``1 - angular_velocity_damping * dt``.
+        the angular velocity of every dynamic body by ``max(1 - angular_velocity_damping * dt, 0)``,
+        so a rate above ``1 / dt`` stops the spin within one step instead of reversing it.
         This can help stabilize simulations with large time steps or high angular velocities.
-        Must be in the range ``[0.0, 1.0]``. Defaults to `0.0` (no damping).
+        Must be finite and non-negative. Defaults to `0.0` (no damping).
         """
 
         collect_solver_info: bool = False
@@ -551,11 +552,11 @@ class SolverKamino(SolverBase, CouplingInterface):
             if self.integrator not in supported_integrators:
                 raise ValueError(f"Invalid integrator: {self.integrator}. Must be one of {supported_integrators}.")
 
-            # Ensure the angular velocity damping factor is finite and within [0.0, 1.0]
-            if not 0.0 <= self.angular_velocity_damping <= 1.0:
+            # Ensure the angular velocity damping rate is finite and non-negative
+            if not (np.isfinite(self.angular_velocity_damping) and self.angular_velocity_damping >= 0.0):
                 raise ValueError(
                     f"Invalid angular velocity damping rate: {self.angular_velocity_damping}. "
-                    "Must be in the range [0.0, 1.0]."
+                    "Must be finite and non-negative."
                 )
 
         @override

@@ -406,8 +406,10 @@ class TestSolverKaminoConfig(NewtonTestCase):
                 kamino_config.PADMMSolverConfig(warmstart_scale=scale)
 
     def test_02_validate_angular_velocity_damping(self):
-        """Reject angular velocity damping rates outside the supported range, including NaN."""
-        for damping in (-0.1, 1.1, float("nan")):
+        """Accept any finite non-negative angular velocity damping rate and reject the rest."""
+        for damping in (0.0, 1.1, 1000.0):
+            self.assertEqual(SolverKamino.Config(angular_velocity_damping=damping).angular_velocity_damping, damping)
+        for damping in (-0.1, float("nan"), float("inf")):
             with self.subTest(damping=damping), self.assertRaisesRegex(ValueError, "angular velocity damping"):
                 SolverKamino.Config(angular_velocity_damping=damping)
 
@@ -2552,11 +2554,12 @@ class TestSolverKaminoAngularVelocityDamping(NewtonTestCase):
         setup_test_output(self)
 
     def test_angular_velocity_damping_scales_spin_each_step(self):
-        """Verify torque-free spin of an isotropic body decays by ``1 - damping * dt`` per step."""
-        # Each step changes the spin by 0.5%, far above the tolerance; a second step checks that damping repeats.
-        omega0, damping, dt, num_steps = 5.0, 0.5, 0.01, 2
-        for integrator in ("euler", "moreau"):
-            with self.subTest(integrator=integrator):
+        """Verify torque-free spin of an isotropic body decays by ``max(1 - damping * dt, 0)`` per step."""
+        # At damping 0.5 each step changes the spin by 0.5%, far above the tolerance; a second step checks that
+        # damping repeats. At damping 150, ``damping * dt = 1.5``, so an unclamped factor would reverse the spin.
+        omega0, dt, num_steps = 5.0, 0.01, 2
+        for integrator, damping in (("euler", 0.5), ("moreau", 0.5), ("euler", 150.0)):
+            with self.subTest(integrator=integrator, damping=damping):
                 builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
                 SolverKamino.register_custom_attributes(builder)
                 body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 10.0)), mass=1.0)
@@ -2574,8 +2577,8 @@ class TestSolverKaminoAngularVelocityDamping(NewtonTestCase):
                     solver.step(state_0, state_1, control, None, dt)
                     state_0, state_1 = state_1, state_0
 
-                expected = omega0 * (1.0 - damping * dt) ** num_steps
-                np.testing.assert_allclose(state_0.body_qd.numpy()[0, 3:], [0.0, 0.0, expected], rtol=1e-4)
+                expected = omega0 * max(1.0 - damping * dt, 0.0) ** num_steps
+                np.testing.assert_allclose(state_0.body_qd.numpy()[0, 3:], [0.0, 0.0, expected], rtol=1e-4, atol=1e-6)
 
 
 class TestSolverKaminoMasslessBodies(NewtonTestCase):

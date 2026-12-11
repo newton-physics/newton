@@ -1,1 +1,1 @@
-Fix `SolverKamino.Config.angular_velocity_damping` having no effect; Kamino's Euler and Moreau-Jean integrators now scale body angular velocity by `1 - angular_velocity_damping * dt` each step.
+Fix `SolverKamino.Config.angular_velocity_damping` having no effect; Kamino's Euler and Moreau-Jean integrators now scale body angular velocity by `max(1 - angular_velocity_damping * dt, 0)` each step. The rate is no longer capped at `1.0`; it must be finite and non-negative.
