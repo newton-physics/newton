@@ -421,23 +421,29 @@ then tune damping from oscillation decay after release. Lower stretch
 stiffness changes the material; use it only if the extra extension is
 acceptable.
 
-**Dahl hysteresis.** Use for friction that depends on the cable's bending or twisting
-history. On a shared rod material, both Dahl coefficients use rad/m.
-``dahl_max_persistent_curvature`` bounds the bend or twist strain per unit length
-that friction alone can sustain at zero applied moment. Multiply it by the joint's
-dual rest length and equilibrium stiffness to get the limiting Dahl moment on that
-strain component. With stiffness derived from section rigidity, this limit is
-independent of segment length. During monotonic loading, a change of
-``dahl_transition_curvature`` closes about 63% of the remaining gap to the limit.
+**Dahl hysteresis.** Use for friction that depends on the cable's bending or
+twisting history. The experimental :meth:`~newton.ModelBuilder.add_rod_material`
+method takes two Dahl curvature values in rad/m:
+
+- ``dahl_max_persistent_curvature`` sets the maximum bend or twist strain per
+  unit length that friction alone can hold at zero applied moment. Multiply it
+  by the joint's dual rest length and equilibrium stiffness to get the limiting
+  friction moment; with stiffness derived from section rigidity, this limit is
+  independent of segment length.
+- ``dahl_transition_curvature`` controls how much the curvature must change for
+  friction to build up: one ``dahl_transition_curvature`` of monotonic loading
+  closes about 63% of the remaining gap to the limit, so a smaller value
+  reaches saturation faster.
 
 The deprecated per-joint inputs ``model.vbd.dahl_eps_max`` and ``model.vbd.dahl_tau``
 use joint-scale strain. Twist is measured in radians. For a rod bent from straight,
 the discrete bend strain approximates the bend angle only at small angles. To migrate
-either input, divide by the joint's dual rest length [m]. For example,
-``dahl_tau=0.02`` on a joint representing 0.10 m gives
-``dahl_transition_curvature=0.2`` rad/m. Joints can share a material when their
-converted values match. A joint takes both coefficients from one source: its material
-or the per-joint inputs. For live material edits, follow the
+both inputs, divide each by the joint's dual rest length in meters (for example,
+``dahl_eps_max=0.08`` and ``dahl_tau=0.02`` on a 0.10 m joint give ``0.8`` and
+``0.2`` rad/m). Joints can share a material when both converted values match.
+Clear the old Dahl inputs on joints that use material Dahl coefficients.
+Nonzero Dahl values from both sources on one joint raise ``ValueError``.
+For live material edits, follow the
 :ref:`notification procedure <vbd-cable-relaxation>` outside CUDA graph capture.
 
 .. code-block:: python

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import weakref
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -63,7 +64,7 @@ class _AttributeNamespaceView(Model.AttributeNamespace):
     def __init__(self, parent: Model.AttributeNamespace, view: ModelView) -> None:
         super().__init__(object.__getattribute__(parent, "_name"))
         object.__setattr__(self, "_parent_namespace", parent)
-        object.__setattr__(self, "_view", view)
+        object.__setattr__(self, "_view_ref", weakref.ref(view))
         for name, (getter, message) in parent._deprecated_aliases.items():
             spec = view.parent._attribute_spec(f"{self._name}:{name}")
             view_getter = (
@@ -419,7 +420,7 @@ class ModelView:
             namespace_name, name = name.split(":", 1)
             parent = getattr(parent, namespace_name)
             namespace = overrides.get(namespace_name) or self._cache.pop(namespace_name, None) or parent
-            if not isinstance(namespace, _AttributeNamespaceView) or namespace._view is not self:
+            if not isinstance(namespace, _AttributeNamespaceView) or namespace._view_ref() is not self:
                 namespace = _AttributeNamespaceView(namespace, self)
             overrides[namespace_name] = namespace
             source = namespace

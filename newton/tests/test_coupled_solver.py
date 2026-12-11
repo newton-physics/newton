@@ -3,7 +3,9 @@
 
 """Smoke tests for the coupled solver prototype."""
 
+import gc
 import unittest
+import weakref
 from typing import ClassVar
 from unittest import mock
 
@@ -4780,7 +4782,13 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         SolverVBD.register_custom_attributes(builder)
         for _ in range(5):
             builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
-        joint = builder.add_joint_fixed(parent=3, child=4, custom_attributes={"vbd:dahl_eps_max": 0.1})
+        joint = builder.add_joint_rod(
+            parent=3,
+            child=4,
+            material=builder.add_rod_material(),
+            bend_stiffness=1.0,
+            custom_attributes={"vbd:dahl_eps_max": 0.1, "vbd:dahl_tau": 0.05},
+        )
         builder.color()
         model = builder.finalize(device="cpu")
         model.vbd.namespace_marker = "parent metadata"
@@ -4788,23 +4796,24 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         parent_dahl_eps_max = model.vbd.dahl_eps_max.numpy().copy()
         vbd_joint_order = [2, 3, 4, joint]
 
-        coupled = SolverCoupled(
-            model=model,
-            entries=[
-                SolverCoupled.Entry(
-                    name="src",
-                    solver=SolverSemiImplicit,
-                    bodies=[0, 1],
-                    joints=[0, 1],
-                ),
-                SolverCoupled.Entry(
-                    name="dst",
-                    solver=lambda view: SolverVBD(view, iterations=1),
-                    bodies=[2, 3, 4],
-                    joints=vbd_joint_order,
-                ),
-            ],
-        )
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "model.vbd.dahl_eps_max"):
+            coupled = SolverCoupled(
+                model=model,
+                entries=[
+                    SolverCoupled.Entry(
+                        name="src",
+                        solver=SolverSemiImplicit,
+                        bodies=[0, 1],
+                        joints=[0, 1],
+                    ),
+                    SolverCoupled.Entry(
+                        name="dst",
+                        solver=lambda view: SolverVBD(view, iterations=1),
+                        bodies=[2, 3, 4],
+                        joints=vbd_joint_order,
+                    ),
+                ],
+            )
 
         np.testing.assert_array_equal(model.vbd.dahl_eps_max.numpy(), parent_dahl_eps_max)
 
@@ -4813,6 +4822,16 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         self.assertEqual(view.vbd.namespace_marker, model.vbd.namespace_marker)
         self.assertEqual(view.vbd.dahl_eps_max.shape[0], view.joint_count)
         np.testing.assert_array_equal(view.vbd.dahl_eps_max.numpy(), parent_dahl_eps_max[vbd_joint_order])
+
+        # With a rod material table, VBD also caches the effective coefficients.
+        self.assertEqual(model.get_attribute_notify_flags("vbd:dahl_eps_max"), newton.ModelFlags.JOINT_PROPERTIES)
+        self.assertEqual(model.get_attribute_notify_flags("vbd:dahl_tau"), newton.ModelFlags.JOINT_PROPERTIES)
+        model.vbd.dahl_eps_max.fill_(0.2)
+        model.vbd.dahl_tau.fill_(0.125)
+        coupled.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+        solver = coupled.solver("dst")
+        self.assertEqual(solver.joint_dahl_eps_max.numpy()[-1], np.float32(0.2))
+        self.assertEqual(solver.joint_dahl_tau.numpy()[-1], np.float32(0.125))
 
     @requires(*MUJOCO_MODULES)
     def test_deprecated_condim_edits_reach_compact_entries(self):
@@ -5000,10 +5019,18 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         np.testing.assert_allclose(state.test.state_seed.numpy(), [11.0, 13.0])
         np.testing.assert_allclose(state.test.linkage_history.numpy(), [40.0, 60.0])
 
-        view.test.namespace_marker = "view"
-        view.test.linkage_weight.fill_(7.0)
+        namespace = view.test
+        namespace.namespace_marker = "view"
+        namespace.linkage_weight.fill_(7.0)
         self.assertEqual(model.test.namespace_marker, "parent")
         np.testing.assert_allclose(model.test.linkage_weight.numpy(), [2.0, 4.0, 6.0])
+
+        # Retaining a projected namespace should not retain the whole view.
+        view_ref = weakref.ref(view)
+        del coupled, view, state
+        gc.collect()
+        self.assertIsNone(view_ref())
+        self.assertEqual(namespace.namespace_marker, "view")
 
     def test_compaction_projects_late_registered_attribute(self):
         builder = newton.ModelBuilder()

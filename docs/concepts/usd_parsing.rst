@@ -596,12 +596,12 @@ a rigid body's articulation follows that articulation's setting.
 
 .. _usd_cable_joint_attributes:
 
-Registered :ref:`joint custom attributes <custom_attributes>` authored on the curve, such
-as the deprecated ``newton:vbd:dahl_tau`` (registered with
-``SolverVBD.register_custom_attributes(builder)``), apply to every rod joint
-generated from it. Wildcard attributes, which derive their values from joint prims, are not read
-from curves. A welded graph takes these values from its first curve in sorted path order, as it
-does the material, also when that curve authors none, and warns when member curves differ.
+Registered :ref:`joint custom attributes <custom_attributes>` authored on a cable
+curve apply to every rod joint generated from that curve. Wildcard attributes,
+which derive their values from joint prims, are not read from curves. A welded
+graph takes these values from its first curve in sorted path order, as it does
+the material, also when that curve authors none, and warns when member curves
+differ.
 
 .. code-block:: python
 

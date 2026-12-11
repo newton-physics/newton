@@ -120,7 +120,7 @@ from .model import Model, _pack_shape_pair_codes
 from .rod import (
     ROD_MATERIAL_ATTRIBUTES,
     Rod,
-    _ignore_rod_joint_binding,
+    _ignore_imported_rod_field,
     _normalize_rod_material,
 )
 from .shape_contact_pairs import _ShapeContactPairs
@@ -3204,9 +3204,9 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
-            # Topology-derived rod bindings cannot share a declaration with an independently authored field.
-            and (existing.usd_value_transformer is _ignore_rod_joint_binding)
-            == (incoming.usd_value_transformer is _ignore_rod_joint_binding)
+            # Generated rod fields cannot share a declaration with an independently authored field.
+            and (existing.usd_value_transformer is _ignore_imported_rod_field)
+            == (incoming.usd_value_transformer is _ignore_imported_rod_field)
             # A declaration without notify flags is compatible with any flags.
             and (
                 existing.notify_flags is None
@@ -8760,6 +8760,9 @@ class ModelBuilder:
                 dtype=dtype,
                 frequency=Model.AttributeFrequency.JOINT,
                 assignment=Model.AttributeAssignment.STATE,
+                usd_value_transformer=_ignore_imported_rod_field,
+                urdf_value_transformer=_ignore_imported_rod_field,
+                mjcf_value_transformer=_ignore_imported_rod_field,
             )
             self.add_custom_attribute(attribute)
             self._add_custom_attribute_model_finalizer(attribute.key, ModelBuilder._finalize_rod_relaxation_history)
@@ -8898,9 +8901,9 @@ class ModelBuilder:
                         dtype=dtype,
                         default=default,
                         references=references,
-                        usd_value_transformer=_ignore_rod_joint_binding,
-                        urdf_value_transformer=_ignore_rod_joint_binding,
-                        mjcf_value_transformer=_ignore_rod_joint_binding,
+                        usd_value_transformer=_ignore_imported_rod_field,
+                        urdf_value_transformer=_ignore_imported_rod_field,
+                        mjcf_value_transformer=_ignore_imported_rod_field,
                         notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                     )
                 )

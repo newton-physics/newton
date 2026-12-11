@@ -5993,7 +5993,7 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
             wp.vec3(0.0, 0.0, 0.0),
             wp.vec3(1.0, 0.0, 0.0),
             wp.vec3(0.0, 1.0, 0.0),
-            wp.vec3(0.0, 0.0, 1.0),
+            wp.vec3(0.0, 0.0, 3.0),
         ],
         edges=[(0, 1), (0, 2), (0, 3)],
         radius=0.1,
@@ -6003,6 +6003,7 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     bodies, joints = builder.add_rod(
         rod=graph,
+        material=builder.add_rod_material(bend_relaxation_ratio=(1.0, 0.0, 0.0, 0.0)),
         stretch_stiffness=11.0,
         shear_stiffness=12.0,
         bend_stiffness=22.0,
@@ -6010,6 +6011,10 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
     )
     test.assertEqual(len(bodies), 3)
     test.assertEqual(len(joints), 2)
+    model = builder.finalize(device="cpu")
+    np.testing.assert_array_equal(model.rod.material_index.numpy()[joints], 0)
+    # The two generated joints connect the first unit segment to the other two arms.
+    np.testing.assert_array_equal(model.rod.dual_length.numpy()[joints], (1.0, 2.0))
     for joint in joints:
         dof_start = builder.joint_qd_start[joint]
         np.testing.assert_allclose(
@@ -6036,9 +6041,13 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
     )
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     with test.assertWarnsRegex(UserWarning, "retain every cycle adjacency joint") as caught:
-        bodies, joints = builder.add_rod(rod=cycle_graph)
+        bodies, joints = builder.add_rod(rod=cycle_graph, material=builder.add_rod_material())
     test.assertEqual((len(bodies), len(joints)), (3, 2))
     test.assertEqual(caught.filename, __file__)
+    # Each joint that a wrapped cycle keeps pairs two segments uniquely.
+    np.testing.assert_allclose(
+        builder.finalize(device="cpu").rod.dual_length.numpy()[joints], (1.0, 0.5 + 0.5**0.5), rtol=1.0e-6
+    )
 
 
 def _split_cable_twist_damping_is_continuous_across_branch_cut(test, device):
@@ -7188,10 +7197,14 @@ class TestCable(unittest.TestCase):
         model.rod.dahl_transition_curvature.fill_(1.0)
         solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
         np.testing.assert_array_equal(solver.joint_dahl_tau.numpy(), (0.5, 0.25))
-        model.rod.dahl_transition_curvature.zero_()
         model.rod.dual_length.fill_(np.inf)
-        with np.errstate(invalid="raise"), self.assertRaisesRegex(ValueError, "finite, positive model.rod.dual_length"):
+        with self.assertRaisesRegex(ValueError, "finite, positive model.rod.dual_length"):
             solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+        # One coefficient alone gives no friction, so its joint needs no length.
+        model.rod.dahl_transition_curvature.zero_()
+        with np.errstate(invalid="raise"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+        np.testing.assert_array_equal(solver.joint_dahl_eps_max.numpy(), (0.0, 0.0))
         model.rod.dual_length.assign(lengths)
         model.rod.dahl_transition_curvature.fill_(0.5)
         partial_view = newton.solvers.experimental.coupled.ModelView(model, "partial")
@@ -7217,7 +7230,7 @@ class TestCable(unittest.TestCase):
         builder.add_articulation([fixed, rod])
         builder.color()
         model = builder.finalize(device="cpu")
-        flags = newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        flags = newton.ModelFlags.JOINT_PROPERTIES
         with warnings.catch_warnings():
             warnings.simplefilter("error", NewtonDeprecationWarning)
             solver = newton.solvers.SolverVBD(model)
@@ -7246,7 +7259,7 @@ class TestCable(unittest.TestCase):
         # A joint whose material authors either Dahl coefficient cannot also use the per-joint inputs.
         model.rod.dahl_transition_curvature.fill_(0.5)
         with self.assertRaisesRegex(ValueError, "Conflicting Dahl inputs"):
-            solver.notify_model_changed(flags)
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
         with self.assertRaisesRegex(ValueError, "Conflicting Dahl inputs"):
             newton.solvers.SolverVBD(model)
         model.vbd.dahl_eps_max.zero_()

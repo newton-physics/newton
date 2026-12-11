@@ -33,8 +33,8 @@ ROD_MATERIAL_ATTRIBUTES = {
 }
 
 
-def _ignore_rod_joint_binding(_value, _context) -> None:
-    """The builder resolves material indices and dual lengths when binding each generated rod."""
+def _ignore_imported_rod_field(_value, _context) -> None:
+    """Material bindings and initial rod history are supplied by Newton."""
     return None
 
 

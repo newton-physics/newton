@@ -202,6 +202,8 @@ class TestUSDDeformableCable(unittest.TestCase):
         shared_material = UsdShade.Material.Get(stage, "/World/MaterialA")
         UsdShade.MaterialBindingAPI.Apply(single.GetParent()).Bind(shared_material, materialPurpose="physics")
         single.CreateAttribute("newton:test:material_label", Sdf.ValueTypeNames.String).Set("rope")
+        single.CreateAttribute("newton:vbd:visco_twist_reference", Sdf.ValueTypeNames.Float).Set(2.5)
+        single.CreateAttribute("newton:vbd:visco_history", Sdf.ValueTypeNames.Matrix4d).Set(Gf.Matrix4d(3.0))
         shared_material.GetPrim().CreateAttribute("newton:curvesBendRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(
             Gf.Vec4f(4.0, 0, 0, 0), 1.0
         )
@@ -241,6 +243,9 @@ class TestUSDDeformableCable(unittest.TestCase):
         self.assertEqual(model.test.material_label, expected_labels)
         np.testing.assert_array_equal(model.rod.dahl_max_persistent_curvature.numpy(), [0.125])
         np.testing.assert_array_equal(model.rod.bend_relaxation_ratio.numpy(), 0.0)
+        state = model.state()
+        np.testing.assert_array_equal(state.vbd.visco_twist_reference.numpy(), 0.0)
+        np.testing.assert_array_equal(state.vbd.visco_history.numpy(), 0.0)
 
     def test_cable_relaxation_material_reserves_only_authored_values(self):
         """Reserve relaxation only for an authored material value and keep other registrations on the curve."""

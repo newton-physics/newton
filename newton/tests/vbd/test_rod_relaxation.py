@@ -4,6 +4,7 @@
 """Tests for viscoelastic relaxation of VBD rod joints."""
 
 import unittest
+from dataclasses import replace
 
 import numpy as np
 import warp as wp
@@ -595,6 +596,8 @@ def test_relaxation_as_coupled_entry(test, device):
         stretch_stiffness=1.0e3,
         stretch_damping=5.0,
         material=rod_material,
+        dual_length=0.1,
+        twist_stiffness=1.0,
     )
     builder.add_articulation([rod_joint])
     builder.color()
@@ -654,20 +657,42 @@ def test_relaxation_as_coupled_entry(test, device):
         # The proxy bodies are disjoint from the rod, so a second pass must replay the same material interval.
         proxy_pose = coupled_model.body_q.numpy().copy()
         proxy_pose[rod_body, 2] += 0.02
+        proxy_pose[rod_body, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.2))
+        velocity = coupled_model.body_qd.numpy().copy()
+        velocity[rod_body, 5] = 4.0
+        coupled_model.rod.dahl_max_persistent_curvature.fill_(1.0)
+        coupled_model.rod.dahl_transition_curvature.fill_(0.5)
         outputs = []
         for passes in (1, 2):
             config = SolverCoupledProxy.Config(proxies=[forward], iterations=passes)
             proxy = SolverCoupledProxy(coupled_model, entries, config)
             start, end = coupled_model.state(), coupled_model.state()
             start.body_q.assign(proxy_pose)
+            start.body_qd.assign(velocity)
             proxy.step(start, end, None, None, 0.01)
-            outputs.append(float(end.body_q.numpy()[rod_body, 2]))
-        test.assertGreater(abs(outputs[0] - proxy_pose[rod_body, 2]), 1.0e-3)
-        test.assertAlmostEqual(outputs[0], outputs[1], delta=1.0e-7)
+            moment = proxy.solver("rod").joint_sigma_prev.numpy()[0, 2]
+            outputs.append((end.body_q.numpy()[rod_body, 2], moment))
+        test.assertGreater(abs(outputs[0][0] - proxy_pose[rod_body, 2]), 1.0e-3)
+        test.assertGreater(abs(outputs[0][1]), 1.0e-4)
+        np.testing.assert_allclose(outputs[0], outputs[1], rtol=0.0, atol=1.0e-7)
         both_directions = SolverCoupledProxy.Config(proxies=[forward, reverse])
         with test.assertRaisesRegex(ValueError, "rod.*bidirectional"):
             SolverCoupledProxy(coupled_model, entries, both_directions)
+
+        def nested_rod(view):
+            leaf = replace(entries[1], bodies=range(view.body_count), joints=range(view.joint_count))
+            return SolverCoupled(view, [leaf])
+
+        nested = [entries[0], replace(entries[1], solver=nested_rod)]
+        repeated = SolverCoupledProxy.Config(proxies=[forward], iterations=2)
+        with test.assertRaisesRegex(ValueError, "nested SolverCoupled cannot restart"):
+            SolverCoupledProxy(coupled_model, nested, repeated)
         coupled_model.rod.stretch_relaxation_ratio.zero_()
+        with test.assertRaisesRegex(ValueError, "rod.*bidirectional"):
+            SolverCoupledProxy(coupled_model, entries, both_directions)
+        with test.assertRaisesRegex(ValueError, "rod.*bidirectional"):
+            SolverCoupledProxy(coupled_model, nested, both_directions)
+        coupled_model.rod.dahl_max_persistent_curvature.zero_()
         SolverCoupledProxy(coupled_model, entries, both_directions)
 
     disabled_view = ModelView(coupled_model, "disabled")
@@ -1222,6 +1247,9 @@ def test_relaxation_rigidity_follows_dual_length(test, device):
     prefix_state = prefix.state()
     test.assertEqual(prefix_state.vbd.visco_history.shape, (prefix.joint_count,))
     test.assertEqual(prefix_state.vbd.visco_twist_reference.shape, (prefix.joint_count,))
+    prefix_solver = newton.solvers.SolverVBD(prefix, iterations=1)
+    prefix_solver.coupling_notify_iteration_restarts(True)
+    prefix_solver.relax_rod_history(prefix_state)
     solver = newton.solvers.SolverVBD(model, iterations=1)
     # Packed per joint as [branch][time, bend, twist, stretch].
     np.testing.assert_allclose(
