@@ -26,11 +26,20 @@ routing state. Other built-in solvers do not simulate native tendons.
 
 Pass a complete ordered list of {class}`~newton.TendonGuide` entries to
 {meth}`~newton.ModelBuilder.add_tendon`. A guide describes the cable's interaction
-with a body or the world; it is not an articulation link. Every guide after the first owns
-the incoming straight segment, so its `compliance`, `damping`, and `rest_length`
-describe that segment. The first guide has no incoming segment: non-default
-values there are rejected. For a linear span, compliance is `1 / stiffness`
-(m/N versus N/m); zero compliance requests an inextensible XPBD constraint.
+with a body or the world; it is not an articulation link. Each guide after the first can specify the initial
+`material_length` of its incoming segment. This is the unstretched length of the
+tendon material between that guide and the previous one. The model stores these authored values in
+`Model.tendon_segment_material_length`; the corresponding state array tracks the material as it moves.
+
+Set the material properties once: `add_tendon(route, compliance=0.01, damping=2.0)`. Tendon compliance is axial
+strain per newton (1/EA, in 1/N): 1 N produces 1% strain in this example.
+Zero requests an inextensible tendon.
+Damping is force per unit strain rate (N·s); a strain rate of 0.5/s adds 1 N
+before the tension and body-motion limits. For an inextensible tendon, damping must be zero.
+Segment compliance [m/N] equals tendon compliance [1/N] times the segment's current material length [m].
+The product of tendon compliance and total available material length must fit in a float32.
+For example, at `compliance=0.01` a segment with 0.5 m of material has compliance 0.005 m/N.
+The wrapped arcs remain inextensible.
 
 The builder validates the entire route before changing any tendon arrays.
 At least two guides are required, all belonging to the same simulation world.
@@ -58,16 +67,14 @@ tendon = builder.add_tendon(
             guide_type=newton.TendonGuideType.PINHOLE,
             offset=(0.0, 0.0, 1.0),
             mu=0.1,
-            compliance=1.0e-6,
-            damping=0.1,
         ),
         newton.TendonGuide(
             body=payload_body,
             offset=(1.0, 0.0, 0.0),
-            compliance=1.0e-6,
-            damping=0.1,
         ),
-    ]
+    ],
+    compliance=1.0e-6,
+    damping=0.1,
 )
 
 # VBD requires tendon-connected bodies to receive different graph colors.
@@ -75,7 +82,7 @@ builder.color()
 model = builder.finalize()
 ```
 
-A negative `rest_length` measures the initial segment rest length from the
+A negative `material_length` measures the initial segment material length from the
 authored body poses. Explicit non-negative values use SI units of metres.
 The returned index addresses `model.tendon_start`: a tendon's guides occupy
 `[tendon_start[tendon], tendon_start[tendon + 1])` after finalization. Its
@@ -159,7 +166,7 @@ Both tendon-capable solvers expose these controls:
   newtons (default `1.0e-6`). Each guide must satisfy
   `error <= atol + tol * max(T_left, T_right)`. Slipping guides must reach
   the appropriate friction boundary; sticking guides must stay inside it.
-  At a span's minimum rest length, only feasible transfer directions are checked;
+  At a span's minimum material length, only feasible transfer directions are checked;
   a depleted span cannot supply more material, but it can receive material again.
 - `tendon_activation_tol`: radius-relative activation gap for dynamic
   rollers. The default is `2.0e-3`.
@@ -173,8 +180,9 @@ tolerance even after the projected forces have converged.
 
 XPBD solves tendon stretch and rolling slip as constraint rows. VBD evaluates
 the same routed material state as body force and positive-semidefinite local
-Hessian contributions. VBD approximates zero segment compliance with
-`1.0e-8 m/N`.
+Hessian contributions. VBD clamps every segment's compliance to at least `1.0e-8 m/N`.
+For an elastic tendon, this softens segments whose material length times the tendon compliance
+falls below that floor. XPBD does not apply this floor.
 
 Material sweeps first apply the roller's no-slip displacement, then project
 the adjacent span tensions into the capstan bounds. Each guide reprojects
@@ -182,8 +190,8 @@ its net transfer, allowing later sweeps to undo excessive slip caused by
 earlier neighbor updates. A taut cable can stick inside the bounds; an
 unloaded cable does not gain grip solely from a high friction coefficient.
 Driven rollers therefore need cable loading or pre-tension to transmit
-torque. For pre-tension, set incoming-span `rest_length` values shorter than
-their initial free-span lengths; automatic rest lengths (`-1`) do not add
+torque. For pre-tension, set incoming-span `material_length` values shorter than
+their initial free-span lengths; automatic material lengths (`-1`) do not add
 pre-tension.
 
 VBD keeps each roller's local tangent points and capstan ratio fixed during a
@@ -213,23 +221,21 @@ the invalid results, correct the input, and reset the tendon history before retr
 
 Both solvers accept `tendon_material_direct=True` to try a coupled finite-friction
 solve of each anchor-separated tendon component.
-It supports the existing linear compliance and damping law, full rolling
-transport, and dynamic circular guides. Sweeps remain the default.
+It supports rolling transport and dynamic circular guides. Sweeps remain the default.
 Warp 1.20 or newer avoids zero-initializing the direct solver's scratch arrays on each cold solve.
 
-If a tendon has more than 32 authored segments between anchors or an authored
-compliance below `1e-25 m/N`, it goes straight to sweeps. If a direct result fails
-its numerical or bound checks, only that tendon retries with sweeps from the
-same material allocation. With axial damping, the direct solver also checks the
-projected tensions against the elongation-based damping law and retries with
-sweeps if a guide misses tolerance. A large compliance difference between segments makes numerical
-rejection more likely, even if every compliance exceeds the minimum. The outcome
-also depends on the applied load and route; there is no fixed supported ratio
-between the largest and smallest compliance. Fallback uses `tendon_max_sweeps`, `tendon_settle_tol`,
+An inextensible tendon or one with more than 32 segments between successive anchors uses sweeps.
+If the direct result fails its numerical or material-length checks, that tendon retries
+with sweeps from the same material allocation. Newton checks the tension balance
+at each guide after publishing the direct result in float32. This check uses
+a relative tolerance of at least eight float32 epsilons (about one part per million) to
+account for rounding when tension is recomputed from the stored stretches.
+With strong damping and short timesteps, rounding in the damping force can still trigger
+a sweep retry at tight tolerances.
+Fallback uses `tendon_max_sweeps`, `tendon_settle_tol`,
 and `tendon_settle_atol`. Like ordinary sweeps, fallback keeps the material
 distribution reached at the sweep limit. Zero relative tolerance disables early-out.
-VBD retains its effective compliance floor. Reconstruct the solver to switch
-modes. Direct mode does not support differentiation or external rigid-body integration.
+Reconstruct the solver to switch modes. Direct mode does not support differentiation or external rigid-body integration.
 
 An unresolved guide connection between two active spans is rejected rather than
 treated as two independent components. In particular, a zero or very short span
@@ -242,7 +248,7 @@ Slack cable can have more than one zero-tension allocation. Direct keeps an
 already feasible allocation. If material must move, it minimizes the sum of
 squared transfers across the guides: a stretched middle segment between two
 equally slack neighbors draws equally from both sides. The resulting segment
-rest lengths carry over to the next step and are stored as float32.
+material lengths carry over to the next step and are stored as float32.
 
 Select direct mode in Python. USD selection is tracked in
 [#5502](https://github.com/newton-physics/newton/issues/5502).
@@ -259,7 +265,7 @@ solver.step(state_in, state_out, control, contacts, dt, observables=obs)
 link_tension = obs.tendon_segment_tension.numpy()[end - 1]
 ```
 
-Segment slots for tendon `i` run from `model.tendon_segment_start[i]` up to (excluding) `model.tendon_segment_start[i + 1]`. Request `TENDON_SEGMENT_LENGTH` for the distance between the current attachment points, excluding roller arcs, and `TENDON_SEGMENT_ELONGATION` for that length minus the current material rest length. Both are in metres; negative elongation means the segment is slack.
+Segment slots for tendon `i` run from `model.tendon_segment_start[i]` up to (excluding) `model.tendon_segment_start[i + 1]`. Request `TENDON_SEGMENT_LENGTH` for the distance between the current attachment points, excluding roller arcs, and `TENDON_SEGMENT_ELONGATION` for that length minus the current material length. Both are in metres; negative elongation means the segment is slack.
 
 With dynamic routing, `state_out.tendon_guide_active` identifies engaged guides. When a roller is bypassed, its two segments become one: the earlier slot reports the merged segment, and the later slot reports zero for all three measurements. Request `TENDON_SEGMENT_ACTIVE` to distinguish a bypassed slot from an active segment carrying zero tension. To sample the link end of such a route, take the last **active** slot in the tendon's range.
 
@@ -276,7 +282,7 @@ body velocities, including any contact rebound, both to redistribute material
 at the guides and to report damping tension.
 The instantaneous unilateral axial tension is
 `max(material_tension + damping_tension, 0)`. A slack segment transmits no force.
-Damping resists changes in a segment's positive elongation. Pulling one end can
+Tendon damping resists changes in positive strain. Pulling one end can
 stretch material between two fixed guides as cable slides through them. Identical
 taut segments in series through frictionless guides share the elongation rate
 equally. Translating cable without stretching it adds no damping.
@@ -311,11 +317,11 @@ to transient integer body indices. A possible property layout is:
 
 | Owner | Proposed data |
 | --- | --- |
-| Tendon prim | Ordered `newton:tendon:guides` relationship to guide prims. |
+| Tendon prim | Ordered `newton:tendon:guides` relationship to guide prims; tendon compliance and damping. |
 | Guide prim | `body` relationship; type token `anchor`, `pinhole`, or `roller`; body-local offset and axis. |
 | Roller guide | Radius, orientation, friction coefficient, dynamic flag, optional initial wrap count; optional source-geometry relationship. |
 | Pinhole guide | Friction coefficient. |
-| Guide after the first | Incoming span rest length, compliance, and damping, matching `TendonGuide`. |
+| Guide after the first | Initial material length of the incoming segment, matching `TendonGuide`. |
 
 Lengths and material units need conversion from stage units at import. A geometry
 relationship would identify the source shape; it must not silently imply support
@@ -355,7 +361,7 @@ The following is a prospective mapping, not a claim of identical solver results:
 | --- | --- | --- |
 | End anchors and frictionless pinholes | Spatial-tendon sites | Exact point geometry. |
 | Circular roller in a fixed plane | Cylinder wrapping geom, with side selection | Conditional geometric match; routing conventions need validation. |
-| Per-span compliance and damping | Whole-tendon stiffness, damping, and spring length | Approximation; no general one-to-one material-state mapping. |
+| Tendon compliance and damping | Whole-tendon stiffness, damping, and spring length | Approximation; no general one-to-one material-state mapping. |
 | Guide capstan friction and rolling material transport | No equivalent in tendon `frictionloss` | Unsupported as an exact mapping. |
 | Dynamic routing and activation gap | Optional geom wrapping | Different switching rules; not exact. |
 | Internal anchors | Separate tendon paths | Requires splitting the native route. |
@@ -373,16 +379,16 @@ and reject unsupported semantics rather than silently discard them.
 - Tendons are open ordered routes; branching and cyclic routes are not
   represented.
 - Roller guides use circular profiles.
-- Segment compliance applies to the straight free spans. Wrapped arc length is
+- The tendon stretches only along its straight segments. Wrapped arc length is
   included in material transport but is not independently stretchable.
-- Free-span rest lengths are limited to at least `1.0e-6 m` during material
+- Free-span material lengths are limited to at least `1.0e-6 m` during material
   transfer and dynamic-route transitions. With material sweeps, if enforcing this
   floor adds material beyond float32 roundoff at the accepted pose, XPBD and VBD emit an `ERROR`
   diagnostic identifying the tendon and added length. This can happen when
   growing wrapped arcs exhaust the available material, or material transfers
   have not converged. The diagnostic also runs during CUDA graph replay, without
   host synchronization. It does not stop the simulation or repair the material
-  budget; reported rest lengths and tensions are invalid after this error.
+  budget; reported material lengths and tensions are invalid after this error.
   Direct mode rejects incompatible material bounds, including an activation
   whose wrapped arc exhausts the available cable. In both modes,
   `solver.check_tendon_material(state)` raises `RuntimeError` with status
@@ -423,7 +429,7 @@ Tendon routes currently cannot be partitioned by `SolverCoupled` or compacted
 into partial `ModelView`s. These operations reject tendon-bearing models rather
 than exposing unremapped references. Use a complete model with XPBD or VBD.
 
-Persistent tendon history belongs to {class}`~newton.State`: material rest-length
+Persistent tendon history belongs to {class}`~newton.State`: material length
 distribution, active guides, body-local attachment points, and the accumulated
 wrap angle of each roller (`tendon_guide_wrap_angle`, in radians). Copying
 a state with `State.assign()` copies this history too. The first solver step
@@ -438,13 +444,13 @@ to restore saved tendon history. When reusing VBD after a trajectory discontinui
 clear its non-tendon solver history first with `solver.reset(state, flags=0)`, then
 call `state.assign(checkpoint)` to restore the checkpoint, including tendon history.
 
-After editing segment compliance/damping or guide friction in place, call
+After editing `Model.tendon_compliance`, `Model.tendon_damping`, or guide friction, call
 `solver.notify_model_changed(ModelFlags.TENDON_PROPERTIES)`. These edits preserve
-existing material history. Changing `Model.tendon_segment_rest_length` instead updates
+existing material history. Changing `Model.tendon_segment_material_length` instead updates
 the authored reset baseline: notify the solver, then reset a trajectory to apply
 the new lengths. Initialized states keep their existing material distribution
 until reset. This is not a tendon actuation interface. Negative
-authored rest lengths are remeasured from the model's initial pose. Notifications
+authored material lengths are remeasured from the model's initial pose. Notifications
 must run outside CUDA graph capture; in-place edits and resets preserve the buffer
 addresses used by captured steps. Replacing model arrays requires recapturing graphs.
 Changing route topology or guide geometry requires rebuilding the model and solver.

@@ -10877,9 +10877,9 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
             "attachment_particle_body_damping",
             "attachment_particle_body_enabled",
             "tendon_guide_mu",
-            "tendon_segment_compliance",
-            "tendon_segment_damping",
-            "tendon_segment_rest_length",
+            "tendon_compliance",
+            "tendon_damping",
+            "tendon_segment_material_length",
         }
     )
 
