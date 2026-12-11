@@ -3306,7 +3306,9 @@ onnx = [
     { name = "warp-nn", extra = ["onnx"] },
 ]
 optix = [
-    { name = "warp-optix", marker = "(python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version != '3.12.*' and sys_platform == 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine != 'AMD64' and sys_platform == 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
+    { name = "cuda-bindings", version = "13.4.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.12.*' and (((sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra != 'extra-6-newton-torch-cu12') or (sys_platform == 'win32' and platform_machine == 'AMD64'))" },
+    { name = "cuda-bindings", version = "12.9.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.12.*' and (sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'extra-6-newton-torch-cu12'" },
+    { name = "warp-optix", extra = ["pathtracing"], marker = "(python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version != '3.12.*' and sys_platform == 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine != 'AMD64' and sys_platform == 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
 ]
 remesh = [
     { name = "open3d", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 'ARM64' and sys_platform == 'win32') or (sys_platform != 'darwin' and sys_platform != 'win32') or (sys_platform == 'darwin' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (sys_platform == 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
@@ -3403,6 +3405,7 @@ requires-dist = [
     { name = "cbor2", marker = "extra == 'examples'", specifier = ">=5.7.0" },
     { name = "coacd", marker = "(platform_machine != 'ARM64' and extra == 'importers') or (sys_platform != 'win32' and extra == 'importers')", specifier = ">=1.0.14" },
     { name = "coverage", marker = "extra == 'dev'", specifier = ">=7.8.0" },
+    { name = "cuda-bindings", marker = "(python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'optix') or (python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'optix') or (python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'optix')", specifier = ">=12.9.9,<14" },
     { name = "fast-simplification", marker = "(platform_machine != 'ARM64' and extra == 'importers') or (sys_platform != 'win32' and extra == 'importers')", specifier = ">=0.1.11" },
     { name = "gitpython", marker = "extra == 'docs'", specifier = ">=3.1.58" },
     { name = "gitpython", marker = "extra == 'examples'", specifier = ">=3.1.58" },
@@ -3458,7 +3461,7 @@ requires-dist = [
     { name = "viser", marker = "extra == 'notebook'", specifier = ">=1.1.1" },
     { name = "warp-lang", specifier = ">=1.19.0", index = "https://pypi.nvidia.com/" },
     { name = "warp-nn", extras = ["onnx"], marker = "extra == 'onnx'", specifier = "~=0.4.0" },
-    { name = "warp-optix", marker = "(python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'optix') or (python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'optix') or (python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'optix')", specifier = "~=0.4.0" },
+    { name = "warp-optix", extras = ["pathtracing"], marker = "(python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'optix') or (python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'optix') or (python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'optix')", specifier = "~=0.4.0" },
 ]
 provides-extras = ["optix", "sim", "onnx", "importers", "remesh", "examples", "rtx", "torch-cu12", "torch-cu13", "dev", "docs", "notebook"]
 
@@ -6092,6 +6095,13 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/47/35/019d78eb13526f6a894e03815a9767ed7b9c262937c67b5b663e1f1a6d53/warp_optix-0.4.0-cp312-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4cca5c94225a3e168c34c8257c9820fcd33ff6a209183d70ad6426c8641f1b8f", size = 629640, upload-time = "2026-12-08T10:04:21.408Z" },
     { url = "https://files.pythonhosted.org/packages/1b/4f/5f7611182276acddc40da79f3663346670ba08fd07513c1efe9f4c38f3b7/warp_optix-0.4.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7b71582e63bb84ef772fd764eb0f0692c71b78aa6896a9290592b324d3c576a4", size = 656329, upload-time = "2026-12-08T10:04:22.969Z" },
     { url = "https://files.pythonhosted.org/packages/57/9f/d66e8ce9929abd48de904030276368fcc29b26d74905cdbd45ec2c0d95b7/warp_optix-0.4.0-cp312-abi3-win_amd64.whl", hash = "sha256:cc5fcda959363377c60e9fa9657c0fbf4adc739266df25a1d7e4ec28b27c785d", size = 594321, upload-time = "2026-12-08T10:04:24.243Z" },
+]
+
+[package.optional-dependencies]
+pathtracing = [
+    { name = "imageio" },
+    { name = "pillow" },
+    { name = "pyglet" },
 ]
 
 [[package]]

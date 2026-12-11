@@ -28,6 +28,10 @@ current viewer session, or a persistent artifact:
       - Interactive development and live debugging
       - Docked inspection workspace; opt-in frame history; frame capture
       - pyglet, imgui_bundle
+    * - :class:`~newton.viewer.ViewerOptix`
+      - Interactive path tracing on NVIDIA RTX GPUs
+      - DLSS Ray Reconstruction, frame extraction, and MP4 recording
+      - Warp OptiX (``uv sync --extra optix``)
     * - :class:`~newton.viewer.ViewerRTX`
       - Path-traced visualization on NVIDIA GPUs
       - Real-time display; frame capture
@@ -100,12 +104,12 @@ All viewer backends inherit from :class:`~newton.viewer.ViewerBase` and share a 
 - :meth:`~newton.viewer.ViewerBase.is_running` — check whether the viewer is still open (useful as a loop condition)
 - :meth:`~newton.viewer.ViewerBase.is_paused` — check whether the simulation is paused (toggled with ``SPACE`` in :class:`~newton.viewer.ViewerGL`)
 - :meth:`~newton.viewer.ViewerBase.should_step` — call exactly once per frame; returns ``True`` when running, or ``True`` once after a single-step request (triggered with ``.`` or the "Step" button in :class:`~newton.viewer.ViewerGL`) and ``False`` otherwise, including while :class:`~newton.viewer.ViewerGL` replays recorded history; prefer this over composing ``is_paused()`` manually
-- :meth:`~newton.viewer.ViewerBase.set_rendering_paused` / :meth:`~newton.viewer.ViewerBase.is_rendering_paused` — freeze or resume the displayed image independently of simulation stepping in GL and RTX
+- :meth:`~newton.viewer.ViewerBase.set_rendering_paused` / :meth:`~newton.viewer.ViewerBase.is_rendering_paused` — freeze or resume the displayed image independently of simulation stepping in GL, RTX, and OptiX
 - :meth:`~newton.viewer.ViewerBase.close` — close the viewer and release resources
 
-**Rendering pause (GL and RTX):**
+**Rendering pause (GL, RTX, and OptiX):**
 
-Click **Pause Rendering**, or call ``viewer.set_rendering_paused(True)``, to
+Press ``V``, click **Pause Rendering**, or call ``viewer.set_rendering_paused(True)``, to
 freeze the last displayed image while simulation may continue. UI controls,
 plots, window resize, and close events remain active. Camera navigation and
 scene picking/gizmos are disabled while the image is frozen. The ordinary
@@ -328,6 +332,8 @@ Viewer controls:
       - Toggle the workspace log console
     * - ``SPACE``
       - Pause or continue the simulation
+    * - ``V``
+      - Pause or resume rendering; the simulation keeps running
     * - ``.``
       - Step the simulation by one frame while paused
     * - ``ESC``
@@ -549,6 +555,83 @@ Editing, history, and rebuilding
   relevant component setters again. Rebinding clears scene-owned selection,
   caches, and history while keeping display preferences. Runtime inspector
   edits are in-memory only and are not written back to USD.
+OptiX Viewer
+~~~~~~~~~~~~
+
+:class:`~newton.viewer.ViewerOptix` provides interactive path-traced rendering through
+NVIDIA OptiX, with DLSS Ray Reconstruction when it is available on the system. It uses
+the same Newton model/state logging interface as :class:`~newton.viewer.ViewerGL` and
+supports camera navigation, right-click body picking, pause and single-step controls,
+custom ImGui callbacks, depth-tested debug lines and contact arrows, headless rendering,
+and :meth:`~newton.viewer.ViewerOptix.get_frame`. Plane geometry uses a light neutral
+gray by default. Pass ``ground_color=`` to change it, or ``exposure=``, ``contrast=``,
+and ``saturation=`` to adjust tone mapping without remapping authored material inputs.
+The rendering panel provides procedural-sky time-of-day and intensity controls, plus a
+``Grayscale Sky`` checkbox that removes sky chroma while retaining the brightest RGB
+component. These controls are also available through ``time_of_day=``,
+``sky_intensity=``, and ``grayscale_sky=``. Automatically
+colored shapes use a saturated rainbow palette without pink. Pass
+``default_color_palette=`` or call
+:meth:`~newton.viewer.ViewerOptix.set_default_color_palette` before or after scene
+setup to replace it; explicit and authored colors remain unchanged. Un-authored
+primitive materials use a moderately rough dielectric with a subtle clearcoat; tune
+it with ``default_roughness=``, ``default_ior=``, ``default_specular=``,
+``default_clearcoat=``, and ``default_clearcoat_roughness=``.
+
+Examples can opt into simulation/render overlap with ``overlap_simulation_render = True``
+and a ``prepare_render_state()`` method that snapshots render data in a separate buffer.
+The viewer renders that snapshot while the next physics step runs on a nonblocking
+CUDA stream. Example code is responsible for snapshotting any data it logs, such as
+body transforms or debug contacts, and ordering reuse after the renderer finishes.
+
+Install Newton's ``optix`` extra to use the packaged Warp OptiX renderer. Include
+the ``examples`` extra to run examples and enable the Newton GUI:
+
+.. code-block:: bash
+
+    uv sync --python 3.12 --extra examples --extra optix
+
+The extra supports Python 3.12 on Linux x86-64 and ARM64 and Windows x86-64.
+A CUDA-capable NVIDIA RTX GPU and compatible driver are required. DLSS Ray
+Reconstruction uses the driver runtime on supported systems with an NVIDIA R620
+or newer driver. When DLSS is unavailable, the viewer uses automatic denoising
+at full render resolution. The rendering panel displays the active denoiser.
+
+Run any compatible example by selecting the ``optix`` viewer:
+
+.. code-block:: bash
+
+    uv run --extra examples --extra optix -m newton.examples basic_shapes --viewer optix
+
+Press **R** to start an MP4 recording, or **Shift+R** to include the current
+viewer FPS in the upper-left corner. Press **T** to save the recording in
+``~/Videos/NewtonRecordings/``. The label shows the measured render rate
+during capture. The recorder targets 60 video frames per simulated second and
+drops frames when the encoder falls behind.
+Recording uses FFmpeg on PATH or the optional ``imageio-ffmpeg`` package.
+
+Or construct it directly:
+
+.. code-block:: python
+
+    viewer = newton.viewer.ViewerOptix(enable_dlss_rr=True)
+    viewer.set_model(model)
+
+    while viewer.is_running():
+        if viewer.should_step():
+            viewer.apply_forces(state)
+            solver.step(state, ...)
+
+        viewer.begin_frame(sim_time)
+        viewer.log_state(state)
+        viewer.end_frame()
+
+    viewer.close()
+
+.. note::
+    The OptiX backend currently ignores textures passed directly to ``log_mesh()``,
+    debug points, image windows, and transform gizmos. Examples relying on those
+    features still run, but those elements are not rendered.
 
 RTX Viewer
 ~~~~~~~~~~

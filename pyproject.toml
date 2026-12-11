@@ -32,9 +32,11 @@ dependencies = [
 
 [project.optional-dependencies]
 
-# Optional hardware-accelerated camera traversal.
+# Optional OptiX ray tracing, path-traced viewer, and camera traversal.
 optix = [
-    "warp-optix~=0.4.0; python_version == '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
+    "warp-optix[pathtracing]~=0.4.0; python_version == '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
+    # The viewer uses nonblocking CUDA streams for simulation/render overlap.
+    "cuda-bindings>=12.9.9,<14; python_version == '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
 ]
 
 # Core simulation dependencies

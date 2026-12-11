@@ -672,6 +672,9 @@ def run(example, args):
     while viewer.is_running():
         frame_start_time = time.perf_counter()
 
+        if hasattr(viewer, "synchronize_simulation_step"):
+            viewer.synchronize_simulation_step()
+
         if browser is not None and browser.switch_target is not None:
             example = None
             example, example_class = browser.switch(example_class)
@@ -689,10 +692,21 @@ def run(example, args):
             _throttle_render_fps(frame_start_time, render_fps)
             continue
 
+        overlap_simulation_render = (
+            not perform_test
+            and bool(getattr(example, "overlap_simulation_render", False))
+            and bool(getattr(viewer, "supports_simulation_render_overlap", False))
+        )
+        prepare_render_state = getattr(example, "prepare_render_state", None)
+        if overlap_simulation_render and not callable(prepare_render_state):
+            raise RuntimeError("Examples enabling overlap_simulation_render must implement prepare_render_state().")
         try:
             if viewer.should_step():
                 with wp.ScopedTimer("step", active=False):
-                    example.step()
+                    if overlap_simulation_render:
+                        viewer.launch_simulation_step(example.step, prepare_render_state=prepare_render_state)
+                    else:
+                        example.step()
             if test_post_step:
                 example.test_post_step()
 
@@ -707,6 +721,9 @@ def run(example, args):
             browser.report_error(error, module_path, phase="run")
 
         _throttle_render_fps(frame_start_time, render_fps)
+
+    if hasattr(viewer, "synchronize_simulation_step"):
+        viewer.synchronize_simulation_step()
 
     if perform_test:
         example.test_final()
@@ -801,8 +818,8 @@ def create_parser():
         "--viewer",
         type=str,
         default="gl",
-        choices=["gl", "usd", "rtx", "rerun", "null", "viser"],
-        help="Viewer to use (gl, usd, rtx, rerun, null, or viser).",
+        choices=["gl", "optix", "usd", "rtx", "rerun", "null", "viser"],
+        help="Viewer to use (gl, optix, usd, rtx, rerun, null, or viser).",
     )
     parser.add_argument(
         "--rerun-address",
@@ -821,10 +838,46 @@ def create_parser():
         help="Maximum render rate in frames per second. Does not change simulation frame timing.",
     )
     parser.add_argument(
+        "--optix-dlss-quality",
+        choices=("performance", "balanced", "quality", "ultra_performance", "native"),
+        default="performance",
+        help="DLSS input-resolution/quality mode used by the OptiX viewer.",
+    )
+    parser.add_argument(
+        "--optix-max-bounces",
+        type=int,
+        default=3,
+        help="Maximum path depth used by the OptiX viewer.",
+    )
+    parser.add_argument(
+        "--optix-direct-light-samples",
+        type=int,
+        default=1,
+        help="Direct-light samples per surface hit in the OptiX viewer.",
+    )
+    parser.add_argument(
+        "--optix-samples-per-frame",
+        type=int,
+        default=1,
+        help="Path-traced samples per frame when OptiX DLSS is disabled.",
+    )
+    parser.add_argument(
+        "--optix-texture-mipmaps",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Generate full texture mip chains in the OptiX viewer.",
+    )
+    parser.add_argument(
+        "--optix-max-instances",
+        type=int,
+        default=16384,
+        help="Maximum scene instances accepted by the OptiX viewer.",
+    )
+    parser.add_argument(
         "--headless",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Whether to initialize the viewer headless (for OpenGL viewer only).",
+        help="Whether to initialize the GL, OptiX, or RTX viewer headless.",
     )
     parser.add_argument(
         "--test",
@@ -1060,11 +1113,24 @@ def init(parser=None):
         _raise_benchmark_priority(realtime=args.realtime)
 
     # Create viewer based on type
-    visible_gl = args.viewer == "gl" and not args.headless
+    visible_window = args.viewer in ("gl", "optix") and not args.headless
     if args.viewer == "gl":
         # The example runner is the application here, so it opts into showing logs in the console.
         viewer = newton.viewer.ViewerGL(
             headless=args.headless, paused=args.paused, num_frames=args.num_frames, capture_logs=True
+        )
+    elif args.viewer == "optix":
+        viewer = newton.viewer.ViewerOptix(
+            device=args.device,
+            headless=args.headless,
+            paused=args.paused,
+            num_frames=args.num_frames if args.headless else None,
+            dlss_quality=args.optix_dlss_quality,
+            max_bounces=args.optix_max_bounces,
+            direct_light_samples=args.optix_direct_light_samples,
+            samples_per_frame=args.optix_samples_per_frame,
+            enable_texture_mipmaps=args.optix_texture_mipmaps,
+            max_instances=args.optix_max_instances,
         )
     elif args.viewer == "usd":
         if args.output_path is None:
@@ -1085,14 +1151,14 @@ def init(parser=None):
     else:
         raise ValueError(f"Invalid viewer: {args.viewer}")
 
-    if visible_gl:
+    if visible_window:
         # The example runner uses a module name as argv[0]; direct invocation
         # uses a filename. Both should identify the example during startup.
         name = os.path.basename(sys.argv[0]).removesuffix(".py").rsplit(".", 1)[-1]
         viewer.show_loading_splash(
             f"Loading {name.removeprefix('example_')}..." if name.startswith("example_") else "Loading..."
         )
-        # Pump a few frames so the OS maps the GL surface before kernel
+        # Pump a few frames so the OS maps the window before kernel
         # compilation blocks the main thread.  No portable "window is on
         # screen" signal exists across X11/Wayland/macOS; three frames is
         # a best-effort heuristic that may still come up blank on slow

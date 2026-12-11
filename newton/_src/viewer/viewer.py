@@ -188,6 +188,10 @@ class ViewerBase(ABC):
         """Initialize shared viewer state and rendering caches."""
         self.time = 0.0
         self.device = wp.get_device()
+        self._deferred_simulation_stream: wp.Stream | None = None
+        self._deferred_simulation_raw_stream: Any | None = None
+        self._deferred_simulation_cuda_runtime: Any | None = None
+        self._deferred_simulation_in_flight = False
         self.picking_enabled = True
         self._camera_speed = 4.0
         self._rendering_paused = False
@@ -681,8 +685,9 @@ class ViewerBase(ABC):
     def set_rendering_paused(self, paused: bool) -> None:
         """Freeze or resume the displayed image without changing simulation pause.
 
-        Supported by :class:`~newton.viewer.ViewerGL` and
-        :class:`~newton.viewer.ViewerRTX`, including headless mode.
+        Supported by :class:`~newton.viewer.ViewerGL`,
+        :class:`~newton.viewer.ViewerRTX`, and :class:`~newton.viewer.ViewerOptix`,
+        including headless mode. Press ``V`` to toggle it in their windows.
         Continue calling :meth:`begin_frame`, logging state,
         and :meth:`end_frame` while paused to process events and UI. Resume
         displays the latest state, without replaying intermediate updates.
@@ -870,6 +875,7 @@ class ViewerBase(ABC):
         layer._shape_to_slot: np.ndarray | None = None
         layer._slot_to_shape: np.ndarray | None = None
         layer._slot_to_shape_wp: wp.array | None = None
+        layer._shape_instance_arrays: dict[str, wp.array] = {}
         layer._shape_to_batch: list[ViewerBase.ShapeInstances | None] | None = None
         # Render geometry of each variant shape and the variant rows, cached for variant selections.
         layer._variant_shape_render: dict[int, tuple[int, str, int, wp.vec4, bool]] | None = None
@@ -1170,6 +1176,7 @@ class ViewerBase(ABC):
     def _rebuild_shapes(self) -> None:
         """Regroup the model shapes into instance batches, preserving the geometry cache."""
         self._shape_instances = {}
+        self._shape_instance_arrays = {}
         self._gaussian_instances = []
         self._sdf_isomesh_instances = {}
         self._sdf_isomesh_populated = False
@@ -1527,6 +1534,13 @@ class ViewerBase(ABC):
         if self.model is None:
             return
 
+        self._log_shapes(state)
+        self._log_gaussian_shapes(state)
+        self._log_non_shape_state(state)
+        self.model_changed = False
+
+    def _log_shapes(self, state: newton.State) -> None:
+        """Update model shape transforms and appearance for one frame."""
         self._sync_shape_colors_from_model()
         self._sync_shape_opacities_from_model()
 
@@ -1575,10 +1589,6 @@ class ViewerBase(ABC):
 
             shapes.colors_changed = False
             shapes.opacities_changed = False
-
-        self._log_gaussian_shapes(state)
-        self._log_non_shape_state(state)
-        self.model_changed = False
 
     def _sync_shape_colors_from_model(self):
         """Propagate model-owned shape colors into viewer batches.
@@ -1695,6 +1705,33 @@ class ViewerBase(ABC):
         self._log_particles(state)
         self._log_joints(state)
         self._log_com(state)
+
+    def _log_picking_line(self):
+        """Log the line from the picked body point to the mouse picking target.
+
+        Viewers that support picking call this from :meth:`log_state` so the
+        line is drawn consistently through :meth:`log_lines`. The line is
+        cleared while nothing is picked.
+        """
+        picking = getattr(self, "picking", None)
+        if not self.picking_enabled or picking is None or not picking.is_picking():
+            self.log_lines("picking_line", None, None, None)
+            return
+
+        # Pick points are in physics space; shift them by the picked body's world offset.
+        pick_target = picking.pick_target
+        picked_point = picking.pick_point
+        if self.world_offsets is not None and self.world_offsets.shape[0] > 0 and self.model.body_world is not None:
+            body_world_idx = self.model.body_world.numpy()[picking.pick_body]
+            if 0 <= body_world_idx < self.world_offsets.shape[0]:
+                world_offset = wp.vec3(*self.world_offsets.numpy()[body_world_idx])
+                pick_target = pick_target + world_offset
+                picked_point = picked_point + world_offset
+
+        starts = wp.array([picked_point], dtype=wp.vec3, device=self.device)
+        ends = wp.array([pick_target], dtype=wp.vec3, device=self.device)
+        colors = wp.array([wp.vec3(0.0, 1.0, 1.0)], dtype=wp.vec3, device=self.device)
+        self.log_lines("picking_line", starts, ends, colors, hidden=False)
 
     def _get_contact_shape_mask(self) -> wp.array[int] | None:
         """Return the backend's selected-shape mask, or show contacts from every shape."""
@@ -2693,6 +2730,107 @@ class ViewerBase(ABC):
         """
         pass
 
+    @property
+    def supports_simulation_render_overlap(self) -> bool:
+        """Whether this viewer can overlap a CUDA step with rendering."""
+        return False
+
+    def _supports_cuda_simulation_render_overlap(self) -> bool:
+        """Return whether nonblocking CUDA streams are available."""
+        if not self.device.is_cuda:
+            return False
+        try:
+            from cuda.bindings import runtime as cuda_runtime  # noqa: PLC0415
+        except ImportError:
+            return False
+        return hasattr(cuda_runtime, "cudaStreamCreateWithPriority")
+
+    def synchronize_simulation_step(self) -> None:
+        """Wait for a previously deferred simulation step to complete."""
+        if self._deferred_simulation_in_flight:
+            error = self._deferred_simulation_cuda_runtime.cudaStreamSynchronize(self._deferred_simulation_raw_stream)[
+                0
+            ]
+            if int(error) != 0:
+                raise RuntimeError(f"Failed to synchronize the deferred simulation stream: {error}")
+            self._deferred_simulation_in_flight = False
+
+    def _destroy_simulation_stream(self) -> None:
+        """Drain and release the nonblocking simulation stream."""
+        self.synchronize_simulation_step()
+        stream = self._deferred_simulation_stream
+        if stream is None:
+            return
+        stream.device.runtime.core.wp_cuda_stream_unregister(stream.device.context, stream.cuda_stream)
+        stream.cuda_stream = None
+        self._deferred_simulation_stream = None
+        error = self._deferred_simulation_cuda_runtime.cudaStreamDestroy(self._deferred_simulation_raw_stream)[0]
+        self._deferred_simulation_raw_stream = None
+        self._deferred_simulation_cuda_runtime = None
+        if int(error) != 0:
+            raise RuntimeError(f"Failed to destroy the nonblocking CUDA stream: {error}")
+
+    def launch_simulation_step(
+        self,
+        callback: Callable[[], None],
+        *,
+        prepare_render_state: Callable[[], None] | None = None,
+    ) -> None:
+        """Launch a simulation step concurrently with subsequent rendering.
+
+        The simulation stream has higher scheduling priority than the default
+        render stream. Priorities do not preempt running GPU work.
+
+        When supplied, the callback copies a render snapshot on the simulation
+        stream. It must wait for the last reader before reusing a snapshot buffer.
+        Rendering waits only for that copy; the simulation step then
+        continues on the same stream without waiting for rendering.
+
+        Args:
+            callback: Simulation step to enqueue on a nonblocking CUDA stream.
+            prepare_render_state: Optional render-state snapshot callback.
+        """
+        if not self.supports_simulation_render_overlap:
+            raise RuntimeError(f"Simulation/render overlap is unavailable for {type(self).__name__}.")
+        if self._deferred_simulation_in_flight:
+            raise RuntimeError("The previous deferred simulation step must be synchronized first.")
+        if self._deferred_simulation_stream is None:
+            from cuda.bindings import runtime as cuda_runtime  # noqa: PLC0415
+
+            with wp.ScopedDevice(self.device):
+                error, _least_priority, greatest_priority = cuda_runtime.cudaDeviceGetStreamPriorityRange()
+                if int(error) != 0:
+                    raise RuntimeError(f"Failed to query CUDA stream priorities: {error}")
+                error, raw_stream = cuda_runtime.cudaStreamCreateWithPriority(
+                    cuda_runtime.cudaStreamNonBlocking, greatest_priority
+                )
+                if int(error) != 0:
+                    raise RuntimeError(f"Failed to create a nonblocking CUDA stream: {error}")
+                try:
+                    self._deferred_simulation_stream = wp.Stream(self.device, cuda_stream=int(raw_stream))
+                except Exception:
+                    cuda_runtime.cudaStreamDestroy(raw_stream)
+                    raise
+            self._deferred_simulation_raw_stream = raw_stream
+            self._deferred_simulation_cuda_runtime = cuda_runtime
+
+        render_stream = wp.get_stream(self.device)
+        simulation_stream = self._deferred_simulation_stream
+        # A snapshot or step callback can raise after enqueueing GPU work.
+        self._deferred_simulation_in_flight = True
+        if prepare_render_state is not None:
+            with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
+                prepare_render_state()
+            wp.wait_stream(simulation_stream)
+        else:
+            # Preserve the original API for callers that snapshot on the
+            # render stream before launching the deferred step.
+            with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
+                wp.wait_stream(render_stream)
+
+        with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
+            callback()
+
     @abstractmethod
     def close(self):
         """
@@ -3558,6 +3696,7 @@ class ViewerBase(ABC):
                 # Created for variant rows after population.
                 batch._freeze_populated()
         if not batches:
+            self._shape_instance_arrays = {}
             self.model_shape_color = None
             self.model_shape_opacity = None
             self._shape_to_slot = np.full(len(self._shape_to_batch), -1, dtype=np.int32)
@@ -3596,6 +3735,7 @@ class ViewerBase(ABC):
             "worlds": (upload("worlds", int), "int"),
             "world_xforms": (wp.zeros(total_instances, dtype=wp.transform, device=self.device), "transform"),
         }
+        self._shape_instance_arrays = {name: values for name, (values, _) in packed.items()}
         self.model_shape_color = packed["colors"][0] if total_instances else None
         self.model_shape_opacity = packed["opacities"][0] if total_instances else None
 

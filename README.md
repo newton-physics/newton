@@ -68,6 +68,9 @@ Projects opt in by adding the topic; inclusion does not imply endorsement or sup
 
 ## Examples
 
+For examples that use the OptiX viewer, install the `optix` extra alongside
+`examples` with `uv sync --python 3.12 --extra examples --extra optix`.
+
 Before running the examples below, install Newton with the examples extra:
 
 ```bash
@@ -1277,7 +1280,7 @@ All examples share a common set of command-line options. The most commonly used 
 
 | Argument        | Description                                                              | Default                      |
 | --------------- | ------------------------------------------------------------------------ | ---------------------------- |
-| `--viewer`      | Viewer to use: `gl`, `usd`, `rtx`, `rerun`, `viser`, or `null`.          | `gl`                         |
+| `--viewer`      | Viewer to use: `gl`, `optix`, `usd`, `rtx`, `rerun`, `viser`, or `null`. | `gl`                         |
 | `--device`      | Compute device to use, e.g., `cpu`, `cuda:0`.                            | `None` (default Warp device) |
 | `--num-frames`  | Total number of frames to simulate.                                      | `100`                        |
 | `--output-path` | Path to the output USD file (used by the `usd` viewer).                  | `output.usd`                 |
