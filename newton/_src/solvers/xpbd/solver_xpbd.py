@@ -26,6 +26,7 @@ from .kernels import (
     convert_contact_impulse_to_force,
     convert_joint_impulse_to_parent_f,
     copy_kinematic_body_state_kernel,
+    count_body_damped_joints,
     gather_body_contact_deltas,
     solve_body_contact_positions,
     solve_body_contact_positions_per_contact,
@@ -97,6 +98,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd`, and
           :attr:`~newton.Control.joint_f` are supported.
           Joint limits are enforced as hard positional constraints (``joint_limit_ke``/``joint_limit_kd`` are not used).
+        - Passive :attr:`~newton.Model.joint_damping` is applied to PRISMATIC, REVOLUTE, BALL, and D6 joints,
+          implicitly over each joint's DOFs so that any damping stays stable, from the joint velocities at the start
+          of the step and :attr:`~newton.Control.joint_f`; gravity, contacts and :attr:`~newton.State.body_f` are
+          not included, so under those loads a stiffly damped joint creeps faster than ``force / damping``.
+          Every damped joint is solved at once, so each body's inverse mass and inertia are scaled by the number of
+          enabled damped joints acting on it. A body welded to another by a FIXED joint is counted on its own, so very
+          stiff damping on a light body welded to a heavier one is weaker than requested.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
           :attr:`~newton.Model.joint_effort_limit`, :attr:`~newton.Model.joint_velocity_limit`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
@@ -252,6 +260,10 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._set_module_options(module_options, module=solve_joint_mimics.module)
 
         self._init_kinematic_state()
+        # number of enabled damped joints on each body, counted each step in case joint_enabled or joint_damping changes
+        self._body_damped_joint_count = (
+            wp.zeros(model.body_count, dtype=wp.int32, device=model.device) if model.body_count else None
+        )
         self._particle_inv_mass_eff = wp.empty_like(model.particle_inv_mass) if model.particle_count else None
 
         # helper variables to track constraint resolution vars
@@ -659,12 +671,31 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                     # the iteration loop.  Together they recover the total
                     # wrench transmitted to the child body, matching the
                     # ``Observables.body_parent_f`` convention.
+                    self._body_damped_joint_count.zero_()
+                    wp.launch(
+                        kernel=count_body_damped_joints,
+                        dim=model.joint_count,
+                        inputs=[
+                            model.joint_type,
+                            model.joint_enabled,
+                            model.joint_parent,
+                            model.joint_child,
+                            model.joint_qd_start,
+                            model.joint_damping,
+                        ],
+                        outputs=[self._body_damped_joint_count],
+                        device=model.device,
+                    )
                     wp.launch(
                         kernel=apply_joint_forces,
                         dim=model.joint_count,
                         inputs=[
                             state_in.body_q,
+                            state_in.body_qd,
                             model.body_com,
+                            self.body_inv_mass_effective,
+                            self.body_inv_inertia_effective,
+                            self._body_damped_joint_count,
                             model.joint_type,
                             model.joint_enabled,
                             model.joint_parent,
@@ -674,6 +705,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             model.joint_qd_start,
                             model.joint_dof_dim,
                             model.joint_axis,
+                            model.joint_damping,
                             control.joint_f,
                             dt,
                         ],
