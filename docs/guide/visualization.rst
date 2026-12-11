@@ -568,8 +568,8 @@ and :meth:`~newton.viewer.ViewerOptix.get_frame`. Plane geometry uses a light ne
 gray by default. Pass ``ground_color=`` to change it, or ``exposure=``, ``contrast=``,
 and ``saturation=`` to adjust tone mapping without remapping authored material inputs.
 The rendering panel provides procedural-sky time-of-day and intensity controls, plus a
-``Grayscale Sky`` slider that removes sky chroma while retaining the brightest RGB
-component. These controls are also available through ``time_of_day=``,
+``Grayscale Sky`` slider that blends sky color toward grayscale, keeping the brightest RGB
+component. A value of ``1.0`` removes the chroma completely. These controls are also available through ``time_of_day=``,
 ``sky_intensity=``, and ``grayscale_sky=``. Automatically
 colored shapes use a saturated rainbow palette without pink. Pass
 ``default_color_palette=`` or call
@@ -630,7 +630,8 @@ Or construct it directly:
     viewer.close()
 
 .. note::
-    The OptiX backend uses a single scene layer. It currently ignores textures passed directly to ``log_mesh()``,
+    The OptiX backend uses a single scene layer, and :meth:`~newton.viewer.ViewerOptix.activate`
+    raises ``NotImplementedError`` for any named layer, including the first. It currently ignores textures passed directly to ``log_mesh()``,
     debug points, image windows, and transform gizmos. Examples relying on those
     features still run, but those elements are not rendered.
 
@@ -801,8 +802,8 @@ and lets ``label_prefixes`` root each world's labels at its own environment:
 Headless Mode and Frame Capture
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:class:`~newton.viewer.ViewerGL` and :class:`~newton.viewer.ViewerRTX` support
-``headless=True`` to render off-screen without opening a window. Both implement
+:class:`~newton.viewer.ViewerGL`, :class:`~newton.viewer.ViewerRTX`, and :class:`~newton.viewer.ViewerOptix` support
+``headless=True`` to render off-screen without opening a window. All three implement
 :meth:`~newton.viewer.ViewerBase.get_frame` to capture the last rendered frame
 as an RGB Warp array on the viewer device with shape ``(height, width, 3)``,
 dtype ``wp.uint8``, and a top-left origin. Other viewers inherit the base
@@ -834,8 +835,8 @@ Use an image library to save the captured pixels, for example:
     Image.fromarray(rgb).save("screenshot.png")
 
 UI overlays are excluded by default. ``ViewerGL`` supports
-``get_frame(render_ui=True)`` to include them; ``ViewerRTX`` does not support
-that option. In a visible ``ViewerGL`` window, the default inspection
+``get_frame(render_ui=True)`` to include them; ``ViewerRTX`` and ``ViewerOptix`` do not
+support that option. In a visible ``ViewerGL`` window, the default inspection
 workspace shows the scene in a docked viewport. ``get_frame()`` still returns
 the scene at full window size, so recordings keep the same framing as with
 ``legacy_gui=True``; ``ViewerGL`` renders the scene once more for such a

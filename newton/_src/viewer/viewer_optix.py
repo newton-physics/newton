@@ -629,7 +629,8 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         if prepare_render_state is not None:
             with wp.ScopedStream(simulation_stream, sync_enter=False, sync_exit=False):
                 prepare_render_state()
-            wp.wait_stream(simulation_stream)
+            # Order the viewer device's render stream, not the default device's stream.
+            render_stream.wait_stream(simulation_stream)
         else:
             # Preserve the original API for callers that snapshot on the
             # render stream before launching the deferred step.
@@ -655,7 +656,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     def _log_shapes_packed(self, state) -> bool:
         """Update packed model instances with a constant number of CUDA launches."""
         packed = self._shape_instance_arrays
-        if not self.device.is_cuda or not packed or not len(packed["xforms"]):
+        if not self.device.is_cuda or not packed or not len(packed["xforms"]) or state.body_q is None:
             return False
         signature = (
             self._shape_update_signature(),
@@ -755,7 +756,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         """Update shapes efficiently while leaving debug geometry live."""
         self._last_state = state
         if self.model is None or self.is_rendering_paused():
-            # A paused image skips the upload; resuming logs the then-current state.
+            # A paused image skips the upload; resuming uploads the stored state.
             return
         if not self._log_shapes_packed(state):
             self._log_shapes(state)
@@ -1614,10 +1615,18 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             if symbol in (key.SPACE, key.PERIOD, key.H, key.F, key.V, key.ESCAPE):
                 self.gui.handle_key_press(symbol, close_fn=self.close, modifiers=modifiers)
                 return
+        elif self._presenter is not None and symbol == self._presenter.pyglet.window.key.PERIOD:
+            # The backend handles Space but not single-step when ImGui is disabled.
+            self._step_requested = True
+            return
         super().on_key_press(symbol, modifiers)
 
     def _on_resize(self, width: int, height: int) -> None:
         super()._on_resize(width, height)
+        if getattr(self, "_recorder", None) is not None and self._recorder.is_recording:
+            # The recording size is fixed at start; finalize the clip instead of dropping frames.
+            path = self._recorder.stop()
+            logger.warning("Recording stopped because the window was resized. Saved to %s", path)
         if hasattr(self, "camera"):
             self.camera.update_screen_size(width, height)
             self._camera_dirty = True
@@ -1669,7 +1678,14 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                     material_array.fill_(wp.vec4(roughness, 0.0, u_subdiv, v_subdiv))
                 self._material_arrays[key] = material_array
             materials = self._material_arrays[key]
-        if materials is None and isinstance(colors, wp.array) and colors.device.is_cuda:
+        cached_materials = self._device_material_batches.get(name)
+        if (
+            materials is None
+            and isinstance(colors, wp.array)
+            and colors.device.is_cuda
+            and (cached_materials is None or len(cached_materials[0]) != count)
+        ):
+            # Only a new or resized batch needs defaults; a color-only update keeps its materials.
             key = (count, self._default_roughness, 0.0, 0.0)
             if key not in self._material_arrays:
                 material_array = wp.zeros(count, dtype=wp.vec4, device=self.device)
@@ -1769,6 +1785,11 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                 self._picking.release()
             if self.gui is not None:
                 self.gui.on_rendering_paused()
+        else:
+            # Show the state logged while paused instead of the last uploaded one.
+            last_state = getattr(self, "_last_state", None)
+            if last_state is not None:
+                self.log_state(last_state)
 
     @override
     def is_key_down(self, key: str | int) -> bool:
@@ -1817,20 +1838,23 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         path = self._recorder.stop()
         if path is not None:
             logger.info("Recording saved to %s", path)
-        self._destroy_simulation_stream()
-        ui = self.ui
-        if ui is not None:
-            ui.shutdown()
-        if self._presenter is not None:
-            self._presenter.set_draw_overlay(None)
-            for batches in (self.lines, self.arrows):
-                for batch in batches.values():
-                    batch.destroy()
-                batches.clear()
-            self._destroy_overlay_depth_resources()
-        self.gui = None
-        with wp.ScopedDevice(self.device):
-            super().close()
+        try:
+            self._destroy_simulation_stream()
+        finally:
+            # A failed stream teardown must not leak the window and GPU resources.
+            ui = self.ui
+            if ui is not None:
+                ui.shutdown()
+            if self._presenter is not None:
+                self._presenter.set_draw_overlay(None)
+                for batches in (self.lines, self.arrows):
+                    for batch in batches.values():
+                        batch.destroy()
+                    batches.clear()
+                self._destroy_overlay_depth_resources()
+            self.gui = None
+            with wp.ScopedDevice(self.device):
+                super().close()
 
     @override
     def get_frame(

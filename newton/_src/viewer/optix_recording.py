@@ -6,8 +6,9 @@
 Frames never stall rendering: a kernel packs the tonemapped frame into RGB bytes on the
 render stream, a separate copy stream moves them into one of a few pinned host buffers while
 the next frames render, and an ffmpeg writer thread takes each buffer once its copy has
-completed. Frames are dropped
-rather than slowing the viewer when the encoder falls behind.
+completed. When the encoder falls
+behind, the viewer is never slowed: a frame that finds no free buffer is skipped, and the next
+captured frame is repeated to cover the skipped interval, so the video keeps its timeline.
 
 The video runs at a fixed frame rate in simulation time, so it plays back smoothly at the
 simulated speed however fast the window renders, and pauses add no frozen frames. The H.264
@@ -88,6 +89,7 @@ class LiveMp4Recorder:
         self._fps_overlay: _FpsOverlay | None = None
         self._start_time: float | None = None
         self._next_frame = 0
+        self._last_time: float | None = None
         self.dropped = 0
 
     @property
@@ -102,16 +104,18 @@ class LiveMp4Recorder:
         """
         # Probe the actual cropped video dimensions. NVENC has hardware-dependent size limits.
         size = f"{width // 2 * 2}x{height // 2 * 2}"
+        # Probe with the exact options recording uses: older FFmpeg builds reject the p6 preset.
+        args = ["-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "28", "-b:v", "0"]
         try:
             probe = subprocess.run(
                 [
                     ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", f"color=s={size}",
-                    "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-",
+                    "-frames:v", "1", *args, "-f", "null", "-",
                 ],
                 check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
             )  # fmt: skip
             if probe.returncode == 0:
-                return ["-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "28", "-b:v", "0"]
+                return args
         except (OSError, subprocess.TimeoutExpired):
             pass
         return None
@@ -143,7 +147,8 @@ class LiveMp4Recorder:
     def start(self, width: int, height: int, fps: float = 60.0, *, show_fps: bool = False) -> Path | None:
         """Start recording to a timestamped file in :data:`OUTPUT_DIRECTORY`.
 
-        Returns the output path, or ``None`` if FFmpeg could not be started.
+        Returns the output path, or ``None`` if recording could not start, for example because
+        no FFmpeg executable was found on ``PATH`` or in ``imageio-ffmpeg``, or the frame is too small.
         """
         if self.is_recording:
             return self._output_path
@@ -181,6 +186,7 @@ class LiveMp4Recorder:
         self._shape = (height, width)
         self._output_path = output_path
         self._start_time = None
+        self._last_time = None
         self._next_frame = 0
         self.dropped = 0
         self._writer = threading.Thread(
@@ -209,6 +215,11 @@ class LiveMp4Recorder:
                     # The encoder exited or the pipe was shut down during close.
                     pass
             free.put(slot)
+        # Close inside the writer so a stalled encoder is bounded by stop()'s join timeout.
+        try:
+            process.stdin.close()
+        except (BrokenPipeError, ValueError, OSError):
+            pass
 
     def capture(self, ldr: wp.array2d[wp.vec4], stream: wp.Stream, time: float, *, viewer_fps: float = 0.0) -> None:
         """Queue the tonemapped frame at simulation ``time`` [s]; never waits for the GPU."""
@@ -217,11 +228,14 @@ class LiveMp4Recorder:
         # Fill the video frames up to this simulation time; skip frames of an unchanged time.
         if self._start_time is None:
             self._start_time = time
+        elif time < self._last_time:
+            # Simulation time restarted (example reset): continue the video timeline.
+            self._start_time = time - self._next_frame / self._fps
+        self._last_time = time
         frame = round((time - self._start_time) * self._fps)
         if frame < self._next_frame:
             return
-        repeats = min(frame - self._next_frame + 1, 8)
-        self._next_frame = frame + 1
+        repeats = frame - self._next_frame + 1
         if not self._slots:
             self._copy_stream = wp.Stream(ldr.device)
             self._slots = [_Slot(*self._shape, ldr.device) for _ in range(_SLOTS)]
@@ -230,8 +244,11 @@ class LiveMp4Recorder:
         try:
             slot = self._free.get_nowait()
         except queue.Empty:
-            self.dropped += 1  # the encoder is behind; drop this frame
+            # The encoder is behind: skip this frame. ``_next_frame`` stays put, so the
+            # next captured frame also covers this interval and the timeline is kept.
+            self.dropped += 1
             return
+        self._next_frame = frame + 1
         slot.repeats = repeats
         slot.viewer_fps = viewer_fps
         # Only the cheap pack runs on the render stream; the next frame may overwrite ``ldr``.
@@ -255,11 +272,6 @@ class LiveMp4Recorder:
             if writer.is_alive():
                 process.kill()
                 writer.join(timeout=1.0)
-            else:
-                try:
-                    process.stdin.close()
-                except BrokenPipeError:
-                    pass
             status = process.wait(timeout=30.0)
         except subprocess.TimeoutExpired:
             process.kill()

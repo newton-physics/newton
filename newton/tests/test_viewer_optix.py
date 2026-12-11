@@ -19,6 +19,7 @@ import newton.examples
 from newton._src.viewer.optix_recording import LiveMp4Recorder
 from newton._src.viewer.picking import Picking
 from newton._src.viewer.viewer_optix import _load_cuda_stream_driver
+from newton.tests.unittest_utils import requires
 from newton.viewer import ViewerBase, ViewerGL, ViewerOptix
 
 try:
@@ -87,7 +88,7 @@ class _FakeOptixApi:
 
 
 class TestViewerOptix(unittest.TestCase):
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_multi_world_pick_without_drag(self):
         """Keep mouse-down forces gentle and isolated to the picked world."""
         world = newton.ModelBuilder()
@@ -159,7 +160,8 @@ class TestViewerOptix(unittest.TestCase):
         batch.model_shapes = [1]
         self.assertTrue(ViewerOptix._has_authored_mesh_material(model, batch))
 
-    @unittest.skipIf(warp_optix is None or not wp.is_cuda_available(), "Requires warp-optix and CUDA")
+    @requires("warp_optix")
+    @unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
     def test_packed_model_updates_preserve_live_state(self):
         """Batch different meshes while retaining world offsets and live colors."""
         world = newton.ModelBuilder()
@@ -305,7 +307,7 @@ class TestViewerOptix(unittest.TestCase):
     def test_snapshot_wait_does_not_drain_physics(self):
         """Rendering waits for the snapshot, while the next step remains asynchronous."""
         calls = []
-        render_stream, simulation_stream = object(), object()
+        render_stream, simulation_stream = SimpleNamespace(wait_stream=calls.append), object()
         viewer = SimpleNamespace(
             supports_simulation_render_overlap=True,
             _deferred_simulation_in_flight=False,
@@ -325,7 +327,8 @@ class TestViewerOptix(unittest.TestCase):
         self.assertEqual(calls, ["snapshot", simulation_stream, "step"])
         self.assertTrue(viewer._deferred_simulation_in_flight)
 
-    @unittest.skipIf(warp_optix is None or not wp.is_cuda_available(), "Requires warp-optix and CUDA")
+    @requires("warp_optix")
+    @unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
     def test_simulation_stream_uses_highest_available_priority(self):
         """Verify snapshot ordering and the installed driver's nonblocking stream flags."""
         viewer = ViewerOptix(width=64, height=48, device="cuda:0", headless=True, enable_dlss_rr=False)
@@ -333,6 +336,7 @@ class TestViewerOptix(unittest.TestCase):
         self.assertTrue(viewer.supports_simulation_render_overlap)
         values = wp.full(1, 3, dtype=wp.int32, device=viewer.device)
         snapshot = wp.zeros_like(values)
+        wp.synchronize_device(viewer.device)  # the snapshot copy runs on another stream
         viewer.launch_simulation_step(lambda: values.fill_(7), prepare_render_state=lambda: wp.copy(snapshot, values))
         np.testing.assert_array_equal(snapshot.numpy(), [3])
         viewer.synchronize_simulation_step()
@@ -393,6 +397,40 @@ class TestViewerOptix(unittest.TestCase):
         for slot in recorder._slots:
             self.assertIs(recorder._ready.get_nowait(), slot)
         self.assertEqual(recorder.dropped, 1)
+
+        # The next accepted frame covers the dropped interval, so the video keeps its length.
+        recorder._free.put(recorder._slots[0])
+        with (
+            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
+            mock.patch.object(wp, "launch"),
+            mock.patch.object(wp, "copy"),
+        ):
+            recorder.capture(ldr, stream, 3.0 / 60.0)
+        self.assertEqual(recorder._ready.get_nowait().repeats, 2)
+
+    def test_recording_continues_after_simulation_time_restarts(self):
+        """A reset that restarts simulation time continues the video instead of dropping frames."""
+        recorder = LiveMp4Recorder()
+        recorder._proc = object()
+        recorder._shape = (32, 32)
+        recorder._copy_stream = mock.Mock()
+        recorder._slots = [
+            SimpleNamespace(gpu=object(), host=object(), packed=object(), copied=object()) for _ in range(4)
+        ]
+        ldr = SimpleNamespace(shape=recorder._shape)
+        stream = mock.Mock()
+        with (
+            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
+            mock.patch.object(wp, "launch"),
+            mock.patch.object(wp, "copy"),
+        ):
+            for time in (5.0, 5.0 + 1.0 / 60.0, 0.0, 1.0 / 60.0):
+                recorder._free.put(recorder._slots[0])
+                recorder.capture(ldr, stream, time)
+        repeats = [recorder._ready.get_nowait().repeats for _ in range(4)]
+        self.assertEqual(repeats, [1, 1, 1, 1])
+        self.assertEqual(recorder._next_frame, 4)
+        self.assertEqual(recorder.dropped, 0)
 
     def test_stop_drains_recording_slots_before_releasing_buffers(self):
         """Closing drains pending copies on the encoder thread before freeing frame buffers."""
@@ -482,7 +520,7 @@ class TestViewerOptix(unittest.TestCase):
         viewer._ground_checker_size = None
         self.assertEqual(viewer._checker_subdivisions_for_mesh("ground"), (0.0, 0.0))
 
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_manually_logged_plane_uses_metric_checkers(self):
         """Apply metric checkers to planes logged outside the active model."""
         api = _FakeOptixApi()
@@ -504,7 +542,7 @@ class TestViewerOptix(unittest.TestCase):
         finally:
             viewer.close()
 
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_set_camera_updates_backend_pose(self):
         """Keep the configured camera pose through the first input update."""
         api = _FakeOptixApi()
@@ -524,7 +562,7 @@ class TestViewerOptix(unittest.TestCase):
         finally:
             viewer.close()
 
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_set_camera_look_at_updates_shared_camera(self):
         """Apply authored look-at cameras through the shared Newton camera."""
         api = _FakeOptixApi()
@@ -543,7 +581,7 @@ class TestViewerOptix(unittest.TestCase):
         finally:
             viewer.close()
 
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_usd_load_syncs_converted_up_axis(self):
         """Use renderer Y-up after converting the authored USD stage axis."""
         api = _FakeOptixApi()
@@ -560,7 +598,7 @@ class TestViewerOptix(unittest.TestCase):
         finally:
             viewer.close()
 
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_default_color_palette(self):
         """Remap automatic colors while preserving explicit and authored colors."""
         api = _FakeOptixApi()
@@ -586,7 +624,7 @@ class TestViewerOptix(unittest.TestCase):
         finally:
             viewer.close()
 
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_time_of_day_updates_sky(self):
         """Move the procedural sun and reset temporal history when time changes."""
         api = _FakeOptixApi()
@@ -631,7 +669,7 @@ class TestViewerOptix(unittest.TestCase):
                 viewer.grayscale_sky = 1.1
             viewer.close()
 
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_headlight_and_bounce_options(self):
         """Keep the requested bounces and validate the opt-in camera headlight."""
         api = _FakeOptixApi()
@@ -658,7 +696,7 @@ class TestViewerOptix(unittest.TestCase):
         with self.assertRaisesRegex(ImportError, "warp-optix"):
             ViewerOptix(headless=True)
 
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_pause_step_and_frame_extraction(self):
         """Match ViewerGL pause, single-step, and frame-extraction behavior."""
         api = _FakeOptixApi()
@@ -705,7 +743,7 @@ class TestViewerOptix(unittest.TestCase):
         finally:
             viewer.close()
 
-    @unittest.skipIf(warp_optix is None, "warp_optix is not installed")
+    @requires("warp_optix")
     def test_rendering_pause_skips_uploads_and_tracing(self):
         """A paused image neither uploads shape state nor traces; resuming traces again."""
         world = newton.ModelBuilder()
@@ -727,18 +765,21 @@ class TestViewerOptix(unittest.TestCase):
             ):
                 viewer.set_rendering_paused(True)
                 self.assertTrue(viewer.is_rendering_paused())
+                paused_state = model.state()
                 viewer.begin_frame(0.0)
-                viewer.log_state(model.state())
+                viewer.log_state(paused_state)
                 viewer.end_frame()
                 log_shapes.assert_not_called()
                 api.render_frame.assert_not_called()
                 self.assertEqual(viewer.frame_index, 1)
 
+                # Resuming uploads the state logged while paused.
                 viewer.set_rendering_paused(False)
+                log_shapes.assert_called_once_with(paused_state)
                 viewer.begin_frame(0.0)
                 viewer.log_state(model.state())
                 viewer.end_frame()
-                log_shapes.assert_called_once()
+                self.assertEqual(log_shapes.call_count, 2)
                 api.render_frame.assert_called_once()
         finally:
             viewer.close()
