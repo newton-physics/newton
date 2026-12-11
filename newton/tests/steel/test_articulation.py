@@ -4556,6 +4556,43 @@ def test_velocity_terms_theta_keeps_floating_base_momentum(test, device):
             test.assertLess(_floating_chain_momentum_drift(device, theta), 1.1 * explicit)
 
 
+def test_velocity_terms_theta_skips_a_standalone_free_body(test, device):
+    """Leave a free body outside every articulation to the explicit step next to a corrected floating chain.
+
+    The compact free-root list holds the standalone joint too; it belongs to no articulation, so the transport
+    derivative skips it and the body moves bit for bit as at ``theta = 0``, while the chain does not.
+    """
+    histories = []
+    for theta in (0.0, 0.5):
+        b = _floating_chain_builder()
+        body = b.add_link(
+            xform=wp.transform(wp.vec3(2.0, 0.0, 1.0), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(np.diag([0.01, 0.02, 0.03])),
+        )
+        b.add_joint_free(body)  # in no articulation
+        model = b.finalize(device=device)
+        qd = model.joint_qd.numpy()
+        qd[:7] = _FC_QD
+        qd[7:13] = (0.1, 0.2, 0.3, 3.0, -2.0, 4.0)
+        model.joint_qd.assign(qd)
+        solver = SolverSteel(model, iterations=1, update_mass_matrix_interval=1, velocity_terms_theta=theta)
+        test.assertEqual(len(solver._free_root_joint_indices.numpy()), 2)
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+        history = []
+        for _ in range(50):
+            solver.step(state_0, state_1, None, None, 0.002)
+            state_0, state_1 = state_1, state_0
+            history.append(np.concatenate([state_0.joint_q.numpy(), state_0.joint_qd.numpy()]))
+        histories.append(np.asarray(history))
+        test.assertEqual(body, 2)
+    explicit, weighted = histories
+    test.assertTrue(np.isfinite(weighted).all())
+    np.testing.assert_array_equal(weighted[:, np.r_[8:15, 22:28]], explicit[:, np.r_[8:15, 22:28]])
+    test.assertGreater(float(np.abs(weighted[:, :8] - explicit[:, :8]).max()), 1.0e-6)
+
+
 def _two_floating_chains(device):
     """Two worlds of the spinning floating chain; returns the model, a stepped-from state and its ping-pong peer."""
     main = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
@@ -4818,6 +4855,12 @@ add_function_test(
     TestSteelVelocityTermsTheta,
     "test_velocity_terms_theta_keeps_floating_base_momentum",
     test_velocity_terms_theta_keeps_floating_base_momentum,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelVelocityTermsTheta,
+    "test_velocity_terms_theta_skips_a_standalone_free_body",
+    test_velocity_terms_theta_skips_a_standalone_free_body,
     devices=get_test_devices(),
 )
 add_function_test(

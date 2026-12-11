@@ -195,7 +195,9 @@ def add_free_root_transport_derivative(
     joint = free_root_joint_indices[root_index]
     if joint_active[joint] == 0:
         return
-    if is_free_rigid[body_to_articulation[joint_child[joint]]] != 0:
+    # A standalone free joint belongs to no articulation and gets no correction.
+    art = body_to_articulation[joint_child[joint]]
+    if art < 0 or is_free_rigid[art] != 0:
         return
     d = _active_free_root_dof_start(free_root_joint_indices, joint_qd_start, kinematic_joint_mask, root_index)
     if d < 0:
