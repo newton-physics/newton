@@ -940,9 +940,6 @@ add_function_test(
 )
 
 
-_FAMILY_KEYS = ("high_water", "raw_high_water", "dropped_contact_rows_high_water", "overflow_excess_high_water")
-
-
 def _scene(device):
     """Two worlds: a box on the ground next to a fixed-base slider resting on it, one world without contacts."""
     template = newton.ModelBuilder()
@@ -1466,7 +1463,7 @@ def test_free_body_rows_past_16_bit_parent_index(test, device):
                 builder.add_shape_box(body, xform=wp.transform(offset, wp.quat_identity()), hx=0.01, hy=0.01, hz=0.01)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, free_body_constraint_max=65536)
-    pipeline = newton.CollisionPipeline(model, broad_phase="sap")
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap", shape_pairs_max=1 << 18)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     joint_qd = state_0.joint_qd.numpy()
@@ -1510,7 +1507,7 @@ def test_free_body_angular_rows_past_16_bit_parent_index(test, device):
                 builder.add_shape_box(body, xform=wp.transform(offset, wp.quat_identity()), hx=0.01, hy=0.01, hz=0.01)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, free_body_constraint_max=1 << 17, friction_anchor_beta=0.2)
-    pipeline = newton.CollisionPipeline(model, broad_phase="sap")
+    pipeline = newton.CollisionPipeline(model, broad_phase="sap", shape_pairs_max=1 << 18)
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     joint_qd = state_0.joint_qd.numpy()
