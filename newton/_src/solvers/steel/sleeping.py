@@ -135,17 +135,27 @@ class _SleepState:
         shape_art[shape_body >= 0] = body_nodes[shape_body[shape_body >= 0]]
         self._unowned_changed = wp.zeros(1, dtype=int, device=device)
         frequency = Model.AttributeFrequency
-        entity_arts = {
-            ModelFlags.JOINT_PROPERTIES: (frequency.JOINT, wp.array(joint_art, dtype=int, device=device)),
-            ModelFlags.JOINT_DOF_PROPERTIES: (frequency.JOINT_DOF, self.dof_art),
-            ModelFlags.BODY_PROPERTIES: (frequency.BODY, self.body_nodes),
-            ModelFlags.BODY_INERTIAL_PROPERTIES: (frequency.BODY, self.body_nodes),
-            ModelFlags.SHAPE_PROPERTIES: (frequency.SHAPE, wp.array(shape_art, dtype=int, device=device)),
+        frequency_arts = {
+            frequency.JOINT: wp.array(joint_art, dtype=int, device=device),
+            frequency.JOINT_DOF: self.dof_art,
+            frequency.JOINT_COORD: self.coord_art,
+            frequency.BODY: self.body_nodes,
+            frequency.SHAPE: wp.array(shape_art, dtype=int, device=device),
+        }
+        flag_frequency = {
+            ModelFlags.JOINT_PROPERTIES: frequency.JOINT,
+            ModelFlags.JOINT_DOF_PROPERTIES: frequency.JOINT_DOF,
+            ModelFlags.BODY_PROPERTIES: frequency.BODY,
+            ModelFlags.BODY_INERTIAL_PROPERTIES: frequency.BODY,
+            ModelFlags.SHAPE_PROPERTIES: frequency.SHAPE,
         }
         # Per-entity model snapshots on device, compared on notification so only islands whose properties changed wake.
         self.property_arrays = {
-            flag: [_make_property_snapshot(name, value, arts) for name, value in _entity_arrays(model, kind, arts.size)]
-            for flag, (kind, arts) in entity_arts.items()
+            flag: [
+                _make_property_snapshot(name, value, frequency_arts[kind])
+                for kind, name, value in _entity_arrays(model, flag, own, frequency_arts)
+            ]
+            for flag, own in flag_frequency.items()
         }
         self._last_notify_owners: list[wp.array] = []
 
@@ -238,9 +248,6 @@ class _SleepState:
         tracked = 0
         for flag in self.property_arrays:
             tracked |= int(flag)
-        if flags & ~tracked:
-            self.wake()
-            return
         device = self.model.device
         self._unowned_changed.zero_()
         live_owners: list[wp.array] = []
@@ -267,6 +274,10 @@ class _SleepState:
                 )
         if live_owners:
             self._last_notify_owners = live_owners
+        # Other changes wake every island; the tracked snapshots above still advance past this notification.
+        if flags & ~tracked:
+            self.wake()
+            return
         wp.launch(
             _wake_arts_if_unowned,
             dim=self.art_awake.size,
@@ -1495,19 +1506,25 @@ def _pinned_articulations(model, body_art):
     return pinned
 
 
-def _entity_arrays(model, frequency, size):
-    """Model arrays declared at ``frequency`` with one row per entity, so coincident counts never mix owners."""
+def _entity_arrays(model, flag, own_frequency, frequency_arts):
+    """Model arrays at ``own_frequency`` or declaring ``flag`` (``joint_axis`` is per DOF), as ``(frequency, name, value)``.
+
+    Only arrays with one row per entity are tracked, so coincident counts never mix owners.
+    """
     arrays = []
     for name, spec in model.attribute_specs.items():
         if (
-            spec.frequency != frequency
+            spec.frequency not in frequency_arts
             or spec.assignment not in (None, Model.AttributeAssignment.MODEL)
             or spec.deprecated
         ):
             continue
+        if spec.frequency != own_frequency and not int(spec.notify_flags or 0) & int(flag):
+            continue
         value = _model_array(model, name)
+        size = frequency_arts[spec.frequency].size
         if isinstance(value, wp.array) and value.ndim >= 1 and value.shape[0] == size and size > 0:
-            arrays.append((name, value))
+            arrays.append((spec.frequency, name, value))
     return arrays
 
 

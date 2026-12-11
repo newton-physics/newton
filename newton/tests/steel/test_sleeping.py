@@ -1297,6 +1297,35 @@ def test_resized_property_array_is_rejected(test, device):
         solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
 
 
+def test_mixed_notification_advances_tracked_snapshots(test, device):
+    """Compare a later tracked notification against the edit a mixed notification already applied."""
+    model, _pipeline, solver, _states = _two_world_boxes(device)
+    mass = model.body_mass.numpy()
+    edited = mass.copy()
+    edited[0] *= 2.0
+    model.body_mass.assign(edited)
+    solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES | newton.ModelFlags.MODEL_PROPERTIES)
+    solver._sleeping.changed.zero_()
+    model.body_mass.assign(mass)
+    solver.notify_model_changed(newton.ModelFlags.BODY_INERTIAL_PROPERTIES)
+    owner = solver._body_to_articulation.numpy()[0]
+    np.testing.assert_array_equal(solver._sleeping.changed.numpy(), np.arange(2) == owner)
+
+
+def test_joint_axis_notification_marks_its_island(test, device):
+    """Diff a per-DOF array under the joint flag it declares, such as ``joint_axis`` under ``JOINT_PROPERTIES``."""
+    model, _pipeline, solver, _states = _two_world_boxes(device)
+    test.assertEqual(int(model.get_attribute_notify_flags("joint_axis")), int(newton.ModelFlags.JOINT_PROPERTIES))
+    axis = model.joint_axis.numpy()
+    dof = model.joint_qd_start.numpy()[1]
+    axis[dof] = (0.6, 0.8, 0.0)
+    model.joint_axis.assign(axis)
+    solver._sleeping.changed.zero_()
+    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+    owner = model.joint_articulation.numpy()[1]
+    np.testing.assert_array_equal(solver._sleeping.changed.numpy(), np.arange(2) == owner)
+
+
 def test_coincident_entity_counts_keep_property_owners(test, device):
     """Diff a body array only as a body property when body and joint counts coincide."""
     builder = newton.ModelBuilder()
@@ -1505,6 +1534,8 @@ for _name in (
     "test_successive_notifications_keep_every_wake",
     "test_replaced_property_array_wakes_its_island",
     "test_resized_property_array_is_rejected",
+    "test_mixed_notification_advances_tracked_snapshots",
+    "test_joint_axis_notification_marks_its_island",
     "test_coincident_entity_counts_keep_property_owners",
     "test_solver_body_attribute_notification_wakes_its_island",
     "test_mimic_articulation_stays_awake",
