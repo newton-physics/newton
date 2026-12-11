@@ -10,6 +10,7 @@ import warp as wp
 
 import newton
 from newton import GeoType, ShapeFlags
+from newton.sensors import SensorCamera
 from newton.tests.unittest_utils import requires
 
 
@@ -87,6 +88,157 @@ def Xform "World"
         xform = wp.transform(*model.shape_transform.numpy()[site_idx])
         pos = wp.transform_get_translation(xform)
         np.testing.assert_allclose([pos[0], pos[1], pos[2]], [0.1, 0, 0], atol=1e-5)
+
+    def test_site_visibility_and_purpose(self):
+        """USD draw policy must not change site identity or physical properties."""
+        from pxr import Sdf, UsdGeom, UsdShade
+
+        for schema in ("NewtonSiteAPI", "MjcSiteAPI"):
+            with self.subTest(schema=schema), wp.ScopedDevice("cpu"):
+                stage = self._create_usd_stage(
+                    """#usda 1.0
+def Xform "World" {
+    def Xform "body" (prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]) {
+        float physics:mass = 1.0
+        float3 physics:diagonalInertia = (0.1, 0.1, 0.1)
+    }
+}
+"""
+                )
+                root = "/World/body"
+                hidden_parent = UsdGeom.Xform.Define(stage, root + "/hidden_parent")
+                hidden_parent.CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+                guide_parent = UsdGeom.Xform.Define(stage, root + "/guide_parent")
+                guide_parent.CreatePurposeAttr().Set(UsdGeom.Tokens.guide)
+
+                cases = (
+                    ("visible", UsdGeom.Sphere, None, None, True),
+                    ("proxy", UsdGeom.Sphere, UsdGeom.Tokens.proxy, None, True),
+                    ("hidden", UsdGeom.Sphere, None, UsdGeom.Tokens.invisible, False),
+                    ("guide", UsdGeom.Cube, UsdGeom.Tokens.guide, None, False),
+                    ("render", UsdGeom.Capsule, UsdGeom.Tokens.render, None, False),
+                    ("hidden_parent/child", UsdGeom.Cylinder, None, UsdGeom.Tokens.inherited, False),
+                    ("guide_parent/child", UsdGeom.Cone, None, None, False),
+                    ("guide_parent/proxy", UsdGeom.Sphere, UsdGeom.Tokens.proxy, None, True),
+                    ("plane", UsdGeom.Plane, None, None, True),
+                    ("guide_parent/plane", UsdGeom.Plane, None, None, False),
+                    ("hidden_parent/mesh", UsdGeom.Mesh, None, None, False),
+                    ("guide_parent/mesh", UsdGeom.Mesh, None, None, False),
+                )
+                expected = {}
+                for name, geometry, purpose, visibility, visible in cases:
+                    path = root + "/" + name
+                    geom = geometry.Define(stage, path)
+                    geom.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[schema]))
+                    if purpose is not None:
+                        geom.CreatePurposeAttr().Set(purpose)
+                    if visibility is not None:
+                        geom.CreateVisibilityAttr().Set(visibility)
+                    expected[path] = visible
+                    if geometry == UsdGeom.Mesh:
+                        geom.CreatePointsAttr().Set([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)])
+                        geom.CreateFaceVertexCountsAttr().Set([3, 3])
+                        geom.CreateFaceVertexIndicesAttr().Set([0, 1, 2, 0, 2, 3])
+                        if name == "guide_parent/mesh":
+                            subset = UsdGeom.Subset.Define(stage, path + "/subset")
+                            subset.CreateElementTypeAttr().Set(UsdGeom.Tokens.face)
+                            subset.CreateFamilyNameAttr().Set("materialBind")
+                            subset.CreateIndicesAttr().Set([0])
+                            material = UsdShade.Material.Define(stage, "/World/material")
+                            UsdShade.MaterialBindingAPI.Apply(subset.GetPrim()).Bind(material)
+                            expected[path + "/subset"] = visible
+
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(stage, load_visual_shapes=False)
+                model = builder.finalize(device="cpu")
+                flags = model.shape_flags.numpy()
+                self.assertAlmostEqual(float(model.body_mass.numpy()[0]), 1.0)
+                for path, visible in expected.items():
+                    with self.subTest(path=path):
+                        index = result["path_shape_map"][path]
+                        self.assertTrue(flags[index] & ShapeFlags.SITE)
+                        self.assertEqual(bool(flags[index] & ShapeFlags.VISIBLE), visible)
+                        self.assertFalse(flags[index] & ShapeFlags.COLLIDE_SHAPES)
+                        self.assertFalse(flags[index] & ShapeFlags.COLLIDE_PARTICLES)
+                        self.assertEqual(builder.shape_collision_group[index], 0)
+
+                no_sites = newton.ModelBuilder()
+                no_sites.add_usd(stage, load_sites=False, load_visual_shapes=False)
+                self.assertFalse(any(flags & ShapeFlags.SITE for flags in no_sites.shape_flags))
+
+    def test_hidden_sites_do_not_occlude_cameras_and_remain_frames(self):
+        """Multiple camera views see through hidden sites, which still provide sensor frames."""
+        from pxr import Gf, Sdf, UsdGeom
+
+        with wp.ScopedDevice("cpu"):
+            stage = self._create_usd_stage(
+                """#usda 1.0
+(
+    upAxis = "Z"
+)
+def Xform "World" {
+    def Xform "body" (prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]) {
+        float physics:mass = 1.0
+        float3 physics:diagonalInertia = (0.1, 0.1, 0.1)
+    }
+}
+"""
+            )
+            root = "/World/body"
+            UsdGeom.Xform.Define(stage, root + "/hidden_parent").CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+            UsdGeom.Xform.Define(stage, root + "/guide_parent").CreatePurposeAttr().Set(UsdGeom.Tokens.guide)
+            cases = (
+                ("guide", "MjcSiteAPI", "guide", None, False),
+                ("hidden_parent/child", "NewtonSiteAPI", None, None, False),
+                ("hidden", "MjcSiteAPI", None, "invisible", False),
+                ("visible", "NewtonSiteAPI", "proxy", None, True),
+                ("guide_parent/child", "NewtonSiteAPI", None, None, False),
+            )
+            for i, (name, schema, purpose, visibility, _) in enumerate(cases):
+                site = UsdGeom.Sphere.Define(stage, root + "/" + name)
+                site.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[schema]))
+                site.CreateRadiusAttr().Set(0.5)
+                site.AddTranslateOp().Set(Gf.Vec3d(3 * i, 0, -2))
+                if purpose is not None:
+                    site.CreatePurposeAttr().Set(purpose)
+                if visibility is not None:
+                    site.CreateVisibilityAttr().Set(visibility)
+                background = UsdGeom.Sphere.Define(stage, root + f"/background_{i}")
+                background.CreateRadiusAttr().Set(0.5)
+                background.AddTranslateOp().Set(Gf.Vec3d(3 * i, 0, -4))
+
+            builder = newton.ModelBuilder()
+            path_map = builder.add_usd(stage)["path_shape_map"]
+            model = builder.finalize(device="cpu")
+            state = model.state()
+            camera = SensorCamera(model)
+            rays = SensorCamera.compute_camera_rays_pinhole(1, 1, fov=0.5, device="cpu")
+            transforms = wp.array(
+                [wp.transform((3 * i, 0, z), wp.quat_identity()) for z in (0, 1) for i in range(len(cases))],
+                dtype=wp.transform,
+                device="cpu",
+            )
+            view_count = len(transforms)
+            indices = camera.allocate_image_shape_index(view_count, 1, 1)
+            camera.update(
+                state,
+                transforms,
+                rays,
+                shape_index_image=indices,
+                world_indices=wp.zeros(view_count, dtype=wp.int32, device="cpu"),
+            )
+            expected = [
+                path_map[root + "/" + name] if visible else path_map[root + f"/background_{i}"]
+                for i, (name, _, _, _, visible) in enumerate(cases)
+            ]
+            np.testing.assert_array_equal(indices.numpy().reshape(-1), expected * 2)
+
+            site_index = path_map[root + "/guide"]
+            bound = SensorCamera(model, sites=[site_index], width=1, height=1)
+            bound.set_camera_rays(rays)
+            site_view = bound.allocate_image_shape_index(1, 1, 1)
+            bound.update(state, shape_index_image=site_view)
+            self.assertEqual(int(site_view.numpy()[0, 0, 0]), path_map[root + "/background_0"])
 
     def test_body_local_site_position_rounds_only_after_world_subtraction(self):
         """Retain small authored site offsets on translated and rotated bodies."""
