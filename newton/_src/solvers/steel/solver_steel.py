@@ -782,13 +782,17 @@ _RIGID_BODY_VLIM_RECONSTRUCT_ERROR = (
 @wp.kernel
 def _flag_unnotified_rigid_body_velocity_limits(
     free_bodies: wp.array[int],
+    body_flags: wp.array[wp.int32],
     max_linear: wp.array[float],
     max_angular: wp.array[float],
     flagged: wp.array[int],
 ):
-    """Flag when any free body has a finite positive velocity limit on a solver without velocity-limit slots."""
+    """Flag when any dynamic free body has a finite positive velocity limit on a solver without velocity-limit slots."""
     tid = wp.tid()
     body = free_bodies[tid]
+    # The row allocation skips kinematic bodies, so their limits are never enforced.
+    if (body_flags[body] & BodyFlags.KINEMATIC) != 0:
+        return
     lin = max_linear[body]
     ang = max_angular[body]
     if (wp.isfinite(lin) and lin > 0.0) or (wp.isfinite(ang) and ang > 0.0):
@@ -6697,12 +6701,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._refresh_free_root_anchors()
 
     def _free_rigid_bodies_have_velocity_limits(self) -> bool:
-        """Return whether a free rigid body has a finite positive linear or angular velocity limit (host read)."""
+        """Return whether a dynamic free rigid body has a finite positive linear or angular velocity limit (host read)."""
         linear = self._namespaced_attribute("rigid_body_max_linear_velocity")
         angular = self._namespaced_attribute("rigid_body_max_angular_velocity")
         if not self._has_free_rigid_bodies or linear is None or angular is None:
             return False
         bodies = self._free_rigid_body_indices.numpy()
+        bodies = bodies[(self.model.body_flags.numpy()[bodies] & int(BodyFlags.KINEMATIC)) == 0]
         limits = np.concatenate((linear.numpy()[bodies], angular.numpy()[bodies]))
         return bool(np.any(np.isfinite(limits) & (limits > 0.0)))
 
@@ -7990,7 +7995,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         wp.launch(
             _flag_unnotified_rigid_body_velocity_limits,
             dim=self._free_rigid_body_count,
-            inputs=[self._free_rigid_body_indices, linear, angular],
+            inputs=[self._free_rigid_body_indices, self.model.body_flags, linear, angular],
             outputs=[self._unnotified_rigid_body_velocity_limit],
             device=self.model.device,
         )

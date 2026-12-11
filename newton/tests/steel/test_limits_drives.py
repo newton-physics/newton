@@ -996,6 +996,56 @@ def test_unnotified_finite_rigid_velocity_limit_flags_status_check(test, device)
     solver.check_constraint_capacity()
 
 
+def _kinematic_box_worlds(device, companion, *, second_world):
+    """A kinematic free box with unbounded limits, optionally with a ``"dynamic"`` or ``"link"`` companion."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(template)
+    unbounded = {
+        "steel:rigid_body_max_linear_velocity": np.inf,
+        "steel:rigid_body_max_angular_velocity": np.inf,
+    }
+    box = template.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), is_kinematic=True, custom_attributes=unbounded
+    )
+    template.add_shape_box(box, hx=0.1, hy=0.2, hz=0.3)
+    if companion == "dynamic":
+        other = template.add_body(
+            xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()), custom_attributes=unbounded
+        )
+        template.add_shape_box(other, hx=0.1, hy=0.1, hz=0.1)
+    elif companion == "link":
+        link = template.add_link(xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()))
+        template.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        template.add_articulation([template.add_joint_revolute(-1, link, axis=(0.0, 0.0, 1.0))])
+    if not second_world:
+        return template.finalize(device=device), box
+    first = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(first)
+    body = first.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), custom_attributes=unbounded)
+    first.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(builder)
+    builder.add_world(first)
+    builder.add_world(template)
+    return builder.finalize(device=device), first.body_count + box
+
+
+def test_kinematic_body_velocity_limit_edits_are_accepted(test, device):
+    """Accept a finite limit written on a kinematic free body, which has no velocity-limit rows."""
+    for companion, second_world in ((None, False), (None, True), ("dynamic", False), ("link", False)):
+        with test.subTest(companion=companion, second_world=second_world):
+            model, box = _kinematic_box_worlds(device, companion, second_world=second_world)
+            solver = SolverSteel(model)
+            test.assertFalse(solver._has_rigid_body_velocity_limits)
+            limits = model.steel.rigid_body_max_linear_velocity.numpy()
+            limits[box] = 0.5
+            model.steel.rigid_body_max_linear_velocity.assign(limits)
+            solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+            state_0, state_1 = model.state(), model.state()
+            solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
+            solver.check_constraint_capacity()
+
+
 def test_negative_infinite_activation_fraction_raises(test, device):
     """Reject a negative infinite velocity_limit_activation_fraction; only positive inf turns the limits off."""
     model = _free_boxes(device, [(0.5, 1.0)])
@@ -1045,6 +1095,7 @@ for _func in (
     test_one_finite_rigid_velocity_limit_adds_rows,
     test_rigid_velocity_limit_edits_follow_body_notifications,
     test_unnotified_finite_rigid_velocity_limit_flags_status_check,
+    test_kinematic_body_velocity_limit_edits_are_accepted,
     test_negative_infinite_activation_fraction_raises,
 ):
     add_function_test(TestSteelVelocityLimitActivationFraction, _func.__name__, _func, devices=get_test_devices())
