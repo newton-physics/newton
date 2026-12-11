@@ -5880,6 +5880,32 @@ def copy_unarticulated_body_state(
 
 
 @wp.kernel
+def stash_body_velocities(
+    bodies: wp.array[int],
+    # outputs
+    body_qd: wp.array[wp.spatial_vector],
+    saved_qd: wp.array[wp.spatial_vector],
+):
+    """Save the listed bodies' velocities and zero them."""
+    i = wp.tid()
+    body = bodies[i]
+    saved_qd[i] = body_qd[body]
+    body_qd[body] = wp.spatial_vector()
+
+
+@wp.kernel
+def restore_body_velocities(
+    bodies: wp.array[int],
+    saved_qd: wp.array[wp.spatial_vector],
+    # outputs
+    body_qd: wp.array[wp.spatial_vector],
+):
+    """Restore the velocities :func:`stash_body_velocities` saved."""
+    i = wp.tid()
+    body_qd[bodies[i]] = saved_qd[i]
+
+
+@wp.kernel
 def update_body_qd_from_featherstone(
     body_v_s: wp.array[wp.spatial_vector],
     body_q: wp.array[wp.transform],

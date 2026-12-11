@@ -166,7 +166,7 @@ def mc_calc_face(
     corner_offsets_table: wp.array[wp.vec3ub],
     tri_range_start: wp.int32,
     corner_vals: vec8f,
-    sdf_a: wp.uint64,
+    sdf_a: wp.handle,
     x_id: wp.int32,
     y_id: wp.int32,
     z_id: wp.int32,

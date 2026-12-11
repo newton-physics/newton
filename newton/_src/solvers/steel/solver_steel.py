@@ -32,7 +32,7 @@ from ...sim import (
     StateFlags,
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
-from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from . import contact_compliance as _contact_compliance
@@ -226,6 +226,7 @@ from .kernels import (
     reserve_world_row_slots,
     reserve_world_row_slots_serial,
     reset_row_warmstart,
+    restore_body_velocities,
     rotate_mf_body_Hinv_to_free_root_anchor,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
@@ -239,6 +240,7 @@ from .kernels import (
     snapshot_step_warmstart,
     solve_compact_diagonal_mass,
     solve_diagonal_mass,
+    stash_body_velocities,
     subtract_arrays,
     trisolve_loop,
     update_body_qd_from_featherstone,
@@ -275,6 +277,13 @@ _ATTRIBUTE_NAMESPACE = "steel"
 _ROW_SLOT_UNBOUNDED = 2**31 - 1
 # Sentinel of the first-invalid-shape flags, larger than any shape index.
 _NO_INVALID_SHAPE = 2**31 - 1
+_VALID_FRICTION_MODE_MASK = sum(1 << int(mode) for mode in ShapeFrictionMode)
+# Bits of the eager shape-notification status: an invalid mode, and per angular component enabled / invalid.
+_NOTIFY_BAD_MODE = wp.constant(1)
+_NOTIFY_TORSIONAL_ENABLED = wp.constant(2)
+_NOTIFY_TORSIONAL_INVALID = wp.constant(4)
+_NOTIFY_ROLLING_ENABLED = wp.constant(8)
+_NOTIFY_ROLLING_INVALID = wp.constant(16)
 _CONTACT_BUILD_THREAD_CAP = 65536
 _CONTACT_JACOBIAN_WORKER_CAP = 4096
 _CONTACT_JACOBIAN_MAX_DOF = 10
@@ -866,6 +875,46 @@ def _flag_disabled_tree_joints(
     if world < 0:
         world = world_count
     disabled_tree_joint[world] = True
+
+
+@wp.func
+def _angular_coefficient_invalid(value: wp.float32, scale: wp.float32) -> bool:
+    """Whether a torsional or rolling coefficient is negative or non-finite, or non-finite once scaled."""
+    return not (wp.isfinite(value) and value >= 0.0 and wp.isfinite(value * scale))
+
+
+@wp.kernel(enable_backward=False)
+def _check_shape_notify_status(
+    shape_count: int,
+    shape_mu_invalid: wp.array[wp.int32],
+    modes: wp.array[wp.int32],
+    mu_torsional: wp.array[wp.float32],
+    mu_rolling: wp.array[wp.float32],
+    friction_scale: wp.float32,
+    valid_mode_mask: int,
+    # outputs: [first shape with a non-finite scaled mu, _NOTIFY_* bits of the angular friction inputs]
+    status: wp.array[wp.int32],
+):
+    """Gather the eager shape-notification checks into one two-entry status array; ``status[1]`` must start at zero."""
+    i = wp.tid()
+    if i == 0:
+        status[0] = shape_mu_invalid[0]
+    if i >= shape_count:
+        return
+    bits = int(0)
+    m = modes[i]
+    if m < 0 or m >= 31 or ((valid_mode_mask >> m) & 1) == 0:
+        bits |= _NOTIFY_BAD_MODE
+    if (m & FRICTION_TORSIONAL_BIT) != 0:
+        bits |= _NOTIFY_TORSIONAL_ENABLED
+    if (m & FRICTION_ROLLING_BIT) != 0:
+        bits |= _NOTIFY_ROLLING_ENABLED
+    if _angular_coefficient_invalid(mu_torsional[i], friction_scale):
+        bits |= _NOTIFY_TORSIONAL_INVALID
+    if _angular_coefficient_invalid(mu_rolling[i], friction_scale):
+        bits |= _NOTIFY_ROLLING_INVALID
+    if bits != 0:
+        wp.atomic_or(status, 1, bits)
 
 
 @wp.kernel
@@ -1768,7 +1817,9 @@ class SolverSteel(SolverBase, CouplingInterface):
     - Kinematic bodies (:attr:`~newton.BodyFlags.KINEMATIC`) and heterogeneous worlds. A body
       outside every articulation, such as a link without a joint, enters contacts, including
       the friction-patch slide check, with its pose and zero velocity; :meth:`step` passes its
-      input ``body_q`` and ``body_qd`` through to the output.
+      input ``body_q`` and ``body_qd`` through to the output. A joint whose parent is such a body
+      treats it as a world-fixed frame at that pose in its kinematics and dynamics. It is otherwise a
+      joint below a body: a FREE joint on it is not damped, and a DISTANCE joint on it takes no limits.
     - CUDA graph capture of :meth:`step` and :meth:`reset`.
     - Experimental passive-island sleeping (``enable_sleeping``): settled, supported islands
       of articulations freeze their published state and skip their rows and dynamics until a
@@ -2454,7 +2505,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with
                 gradients, joint velocity limits, sleeping, the parallel tree, or a joint whose parent is
-                a body outside its articulation (world-parented joints still carry); the attribute of
+                a body of another articulation (world-parented joints still carry); the attribute of
                 the same name reports whether it runs. Off by default: every step then re-derives the kinematics
                 from its input state and publishes through :func:`newton.eval_fk`, as before. With the
                 carry on,
@@ -3473,6 +3524,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Free-rigid angular coefficients, clamped; the kernels read them only when the rows are enabled.
         self._free_rigid_mu_torsional = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
         self._free_rigid_mu_rolling = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
+        self._shape_notify_status = wp.zeros(2, dtype=wp.int32, device=model.device)
         self._refresh_shape_materials()
         self._validate_shape_friction()
 
@@ -3513,7 +3565,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         reuse_requested = bool(reuse_kinematics)
         # The carried publication takes a parent's twist from the solver's per-body buffer, which only the parent's
         # own articulation writes; eval_fk reads the parent's body_qd. A model with a joint of any type whose
-        # non-world parent body is outside the joint's articulation keeps publishing through eval_fk.
+        # parent body belongs to another articulation keeps publishing through eval_fk. A parent that no
+        # articulation places stays at rest in that buffer, as both publications treat it.
         outside_parent_joint = False
         if reuse_requested and model.joint_count and model.joint_articulation is not None:
             joint_articulation = model.joint_articulation.numpy()
@@ -3521,7 +3574,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             body_articulation = np.full(max(model.body_count, 1), -1, dtype=np.int64)
             placed = joint_articulation >= 0
             body_articulation[model.joint_child.numpy()[placed]] = joint_articulation[placed]
-            outside = (joint_parent >= 0) & (body_articulation[np.maximum(joint_parent, 0)] != joint_articulation)
+            parent_articulation = np.where(joint_parent >= 0, body_articulation[np.maximum(joint_parent, 0)], -1)
+            outside = (parent_articulation >= 0) & (parent_articulation != joint_articulation)
             outside_parent_joint = bool(np.any(placed & outside))
         self._reuse_kinematics_enabled = bool(
             reuse_requested
@@ -3585,11 +3639,42 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         refresh_free_rigid_angular_friction(self)
 
-    def _validate_shape_friction(self) -> None:
-        """Raise if the last material refresh found a scaled friction coefficient that is not finite."""
-        shape = int(self._shape_mu_invalid.numpy()[0])
+    def _validate_shape_friction(self, shape: int | None = None) -> None:
+        """Raise if the last material refresh found a scaled friction coefficient that is not finite.
+
+        ``shape`` is the refresh's first invalid shape when the caller already read it; ``None`` reads it.
+        """
+        if shape is None:
+            shape = int(self._shape_mu_invalid.numpy()[0])
         if shape != _NO_INVALID_SHAPE:
             raise ValueError(f"Steel: shape_material_mu * contact_friction_scale is not finite for shape {shape}")
+
+    def _read_shape_notify_status(self) -> tuple[int, int]:
+        """Return the last material refresh's first invalid shape and the ``_NOTIFY_*`` bits, with one readback.
+
+        Without free-body angular rows only the invalid shape is read, and the bits are zero.
+        """
+        if not self._free_rigid_angular_rows:
+            return int(self._shape_mu_invalid.numpy()[0]), 0
+        model = self.model
+        self._shape_notify_status.zero_()
+        wp.launch(
+            _check_shape_notify_status,
+            dim=model.shape_count,
+            inputs=[
+                model.shape_count,
+                self._shape_mu_invalid,
+                model.shape_material_friction_mode,
+                model.shape_material_mu_torsional,
+                model.shape_material_mu_rolling,
+                self._contact_friction_scale,
+                _VALID_FRICTION_MODE_MASK,
+            ],
+            outputs=[self._shape_notify_status],
+            device=model.device,
+        )
+        status = self._shape_notify_status.numpy()
+        return int(status[0]), int(status[1])
 
     @property
     def _rebound_velocity_threshold(self) -> float:
@@ -3796,8 +3881,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` on the host and
         raises :class:`ValueError` for invalid values, after applying every other update. Likewise, on a
-        solver constructed with free-body angular rows, an eager shape notification reads the friction modes and the
-        torsional and rolling coefficients they enable on the host and raises :class:`ValueError` for a mode outside
+        solver constructed with free-body angular rows, an eager shape notification checks the friction modes and the
+        torsional and rolling coefficients they enable on the device and raises :class:`ValueError` for a mode outside
         :class:`~newton.ShapeFrictionMode` or an invalid coefficient, as construction does; a captured one skips
         this check. With loop-closing
         REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
@@ -3805,8 +3890,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         Steel spring, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to warn about stiffness
         Steel ignores. A captured notification skips these host reads. An eager shape notification
-        reads the scaled friction coefficients on the host and raises :class:`ValueError` when one is not finite
-        in float32; a captured one leaves the error to :meth:`check_constraint_capacity`.
+        reads the result of its device checks of the scaled friction coefficients (and, with free-body angular rows,
+        of the friction modes and angular coefficients) on the host as one status of at most two entries, and raises
+        :class:`ValueError` when a coefficient is not finite in float32; a captured one leaves the error to
+        :meth:`check_constraint_capacity`.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
@@ -3895,15 +3982,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._clear_warmstart_history(world_mask)
         if self._enable_joint_friction and flags & dof_force and not wp.get_stream(self.model.device).is_capturing:
             self._validate_joint_friction()
+        shape_status = None
         if flags & ModelFlags.SHAPE_PROPERTIES and not self.model.device.is_capturing:
-            self._validate_shape_friction()
+            shape_status = self._read_shape_notify_status()
+            self._validate_shape_friction(shape_status[0])
         joint_inputs = ModelFlags.JOINT_PROPERTIES | dof_force | dof_inertial
         if flags & joint_inputs and not (self.model.device.is_cuda and wp.get_stream(self.model.device).is_capturing):
             self._warn_ignored_revolute_loop_inputs(stacklevel=3)
             if flags & dof_force:
                 self._warn_ignored_spring_stiffness(stacklevel=3)
-        if flags & ModelFlags.SHAPE_PROPERTIES and not self.model.device.is_capturing:
-            validate_free_rigid_angular_friction(self)
+        if shape_status is not None:
+            bits = shape_status[1]
+            torsional = _NOTIFY_TORSIONAL_ENABLED | _NOTIFY_TORSIONAL_INVALID
+            rolling = _NOTIFY_ROLLING_ENABLED | _NOTIFY_ROLLING_INVALID
+            if bits & _NOTIFY_BAD_MODE or (bits & torsional) == torsional or (bits & rolling) == rolling:
+                # Read the inputs on the host only to name the rejected one.
+                validate_free_rigid_angular_friction(self)
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -4506,6 +4600,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         else:
             unarticulated = np.flatnonzero(self._body_to_articulation.numpy() < 0).astype(np.int32)
         self._unarticulated_bodies = wp.array(unarticulated, dtype=wp.int32, device=model.device)
+        self._unplaced_parents = wp.array(self._find_unplaced_parents(model), dtype=wp.int32, device=model.device)
+        self._unplaced_parent_qd = wp.zeros(self._unplaced_parents.size, dtype=wp.spatial_vector, device=model.device)
         self._classify_free_rigid_bodies(model)
         self._compact_contact_jacobian = bool(
             model.device.is_cuda
@@ -4898,7 +4994,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if not np.all(root):
             raise NotImplementedError(
-                f"SolverSteel enforces DISTANCE joint limits only on articulation roots, not joint {joints[~root][0]}."
+                "SolverSteel enforces DISTANCE joint limits only on a joint from the world to an articulation, "
+                f"not joint {joints[~root][0]}."
             )
         response = self._model_plan.response_dof_count
         joints = joints[response[joint_articulation[joints]] > 0]
@@ -6527,6 +6624,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._world_group_to_art[int(size)] = wp.array(flat_np, dtype=wp.int32, device=device)
             self._world_response_group_art_start[int(size)] = wp.array(response_starts, dtype=wp.int32, device=device)
             self._world_response_group_to_art[int(size)] = wp.array(response_flat_np, dtype=wp.int32, device=device)
+
+    def _find_unplaced_parents(self, model) -> np.ndarray:
+        """Return the bodies outside every articulation that parent an articulation's tree joint."""
+        if self._body_to_articulation is None:
+            return np.zeros(0, dtype=np.int32)
+        body_to_articulation = self._body_to_articulation.numpy()
+        joint_parent = model.joint_parent.numpy()
+        articulation_start = model.articulation_start.numpy()
+        joint_end = self._model_plan.articulation_joint_end
+        parents = {
+            int(joint_parent[joint])
+            for articulation in range(model.articulation_count)
+            for joint in range(int(articulation_start[articulation]), int(joint_end[articulation]))
+            if joint_parent[joint] >= 0 and body_to_articulation[joint_parent[joint]] < 0
+        }
+        return np.array(sorted(parents), dtype=np.int32)
 
     def _build_body_maps(self, model):
         if not model.body_count or not model.articulation_count:
@@ -9265,8 +9378,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         target._joint_S_s = wp.empty((model.joint_dof_count,), dtype=wp.spatial_vector, device=model.device)
         target._body_q_com = wp.empty_like(model.body_q)
         target._body_I_s = wp.empty((model.body_count,), dtype=wp.spatial_matrix, device=model.device)
-        target._body_v_s = wp.empty((model.body_count,), dtype=wp.spatial_vector, device=model.device)
-        target._body_a_s = wp.empty((model.body_count,), dtype=wp.spatial_vector, device=model.device)
+        # No kernel writes the entries of a body that no articulation joint places (a link without a joint), but a
+        # joint parented to that body reads them: zeros make it a world-fixed frame at its body_q pose, as for a
+        # parent of -1 and as in the contact rows and the zero-filled parent-wrench scratch.
+        target._body_v_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
+        target._body_a_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         target._body_f_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         target._body_ft_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         target._featherstone_augmented = True
@@ -11918,6 +12034,33 @@ class SolverSteel(SolverBase, CouplingInterface):
         With ``reuse_kinematics`` the publication runs the first stage's kernels on the integrated
         coordinates and keeps their results for the next step, which then skips its own.
         """
+        unplaced = self._unplaced_parents
+        if self._reuse_kinematics_enabled or not unplaced.size:
+            self._publish_kinematics(state_out)
+            return
+        # Forward kinematics adds a parent's body_qd to its children's, but a joint treats a parent that no
+        # joint places as world-fixed, as the dynamics and the carried-kinematics publication do: publish
+        # with that parent at rest, then restore the velocity the step passed through for it.
+        device = self.model.device
+        saved = self._unplaced_parent_qd
+        wp.launch(
+            stash_body_velocities,
+            dim=unplaced.size,
+            inputs=[unplaced],
+            outputs=[state_out.body_qd, saved],
+            device=device,
+        )
+        self._publish_kinematics(state_out)
+        wp.launch(
+            restore_body_velocities,
+            dim=unplaced.size,
+            inputs=[unplaced, saved],
+            outputs=[state_out.body_qd],
+            device=device,
+        )
+
+    def _publish_kinematics(self, state_out: State) -> None:
+        """Run the publication :meth:`_stage7_update_kinematics` describes."""
         model = self.model
         if self._reuse_kinematics_enabled:
             wp.launch(

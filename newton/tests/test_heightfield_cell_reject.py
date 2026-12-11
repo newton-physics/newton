@@ -27,7 +27,7 @@ def _create_heightfield_midphase(*, upstream_default):
     def midphase(
         shape_types: wp.array[int],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         shape_data: wp.array[wp.vec4],
         shape_collision_radius: wp.array[float],

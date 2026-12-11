@@ -3,11 +3,13 @@
 
 """Loop closures, mimic joints, pre-elimination, springs, free roots and resets of SolverSteel."""
 
+import contextlib
 import functools
 import inspect
 import itertools
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -3721,6 +3723,118 @@ def test_non_root_free_joint_conserves_momentum(test, device, **solver_kwargs):
             np.testing.assert_array_less(fine, np.maximum(0.35 * coarse, 1.0e-4), err_msg=f"coarse drift {coarse}")
 
 
+def _build_jointless_parent_loop(device, world_parent=False, worlds=2):
+    """Build a hanging parallelogram whose second pivot is a massless link without a joint; return the model.
+
+    The root link hangs from the world and carries the coupler and a side branch; the follower hangs from the
+    jointless link, whose body index lies inside the articulation's bodies, and a BALL closure joins the coupler
+    to it. With ``world_parent`` the follower hangs from the world at the link's pose instead, and the link is
+    left out. Each world is a copy spaced 2 m along x.
+    """
+    template = newton.ModelBuilder()
+    inertia = wp.mat33(0.01, 0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.03)
+    pivot_xform = wp.transform(wp.vec3(0.4, 0.0, 1.0), wp.quat_identity())
+    root = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+    pivot = -1 if world_parent else template.add_link(mass=0.0, xform=pivot_xform)
+    coupler = template.add_link(mass=0.5, inertia=inertia, com=wp.vec3(0.2, 0.0, 0.0))
+    branch = template.add_link(mass=0.3, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.1))
+    follower = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.0, 0.0, -0.2))
+
+    def revolute(parent, child, parent_xform):
+        return template.add_joint_revolute(parent, child, axis=newton.Axis.Y, parent_xform=parent_xform)
+
+    def offset(x, z):
+        return wp.transform(wp.vec3(x, 0.0, z), wp.quat_identity())
+
+    template.add_articulation(
+        [
+            revolute(-1, root, offset(0.0, 1.0)),
+            revolute(root, coupler, offset(0.0, -0.4)),
+            revolute(root, branch, offset(0.0, -0.1)),
+            revolute(pivot, follower, pivot_xform if world_parent else wp.transform_identity()),
+        ]
+    )
+    template.add_joint_ball(coupler, follower, parent_xform=offset(0.4, 0.0), child_xform=offset(0.0, -0.4))
+    builder = newton.ModelBuilder()
+    builder.replicate(template, worlds, spacing=(2.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+    model.joint_q.assign(np.linspace(-0.2, 0.3, model.joint_coord_count, dtype=np.float32))
+    return model
+
+
+@contextlib.contextmanager
+def _nan_filled_empty_arrays():
+    """Fill every float array that ``wp.empty`` and ``wp.empty_like`` return with NaN, so unwritten entries show."""
+    empty, empty_like = wp.empty, wp.empty_like
+
+    def poison(array):
+        if getattr(array.dtype, "_wp_scalar_type_", array.dtype) in (wp.float16, wp.float32, wp.float64):
+            array.fill_(float("nan"))
+        return array
+
+    with (
+        mock.patch.object(wp, "empty", lambda *args, **kwargs: poison(empty(*args, **kwargs))),
+        mock.patch.object(wp, "empty_like", lambda *args, **kwargs: poison(empty_like(*args, **kwargs))),
+    ):
+        yield
+
+
+def test_jointless_parent_is_a_world_fixed_frame(test, device, capture=False, **solver_kwargs):
+    """Step a link hanging from a link without a joint like the same link hanging from the world at its pose.
+
+    No articulation joint places the jointless link, so the solver must not read uninitialized memory for its
+    velocity or acceleration: the solver allocates its buffers while ``wp.empty`` returns NaN-filled arrays.
+    The jointless link is given a nonzero input velocity, which no child may inherit. The trajectories match
+    exactly (bodies to roundoff on the parallel tree), and the jointless link keeps its pose and input velocity.
+    """
+    steps = 50
+    results = []
+    for world_parent in (False, True):
+        model = _build_jointless_parent_loop(device, world_parent=world_parent)
+        with _nan_filled_empty_arrays():
+            solver = SolverSteel(model, iterations=8, **solver_kwargs)
+        test.assertTrue(solver._connect_count)
+        state_0, state_1 = model.state(), model.state()
+        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+        if not world_parent:
+            link_qd = np.array([1.0, 0.0, 0.5, 0.3, -0.2, 0.4], dtype=np.float32)
+            body_qd = state_0.body_qd.numpy().reshape(2, -1, 6)
+            body_qd[:, 1] = link_qd
+            for state in (state_0, state_1):
+                state.body_qd.assign(body_qd.reshape(-1, 6))
+        control = model.control()
+
+        def step(solver=solver, state_0=state_0, state_1=state_1, control=control):
+            solver.step(state_0, state_1, control, None, 1.0 / 240.0)
+            # Copy back instead of swapping so a captured graph's pointers stay valid.
+            for name in ("body_q", "body_qd", "joint_q", "joint_qd"):
+                wp.copy(getattr(state_0, name), getattr(state_1, name))
+
+        if capture:
+            # The capture records the first step without running it; every replay reads the solver's buffers.
+            with wp.ScopedCapture(device) as recorded:
+                step()
+            for _ in range(steps):
+                wp.capture_launch(recorded.graph)
+        else:
+            for _ in range(steps):
+                step()
+        body_q, body_qd = state_0.body_q.numpy().reshape(2, -1, 7), state_0.body_qd.numpy().reshape(2, -1, 6)
+        if not world_parent:
+            initial = model.body_q.numpy().reshape(2, -1, 7)
+            np.testing.assert_array_equal(body_q[:, 1], initial[:, 1])
+            np.testing.assert_array_equal(body_qd[:, 1], np.broadcast_to(link_qd, body_qd[:, 1].shape))
+            # Drop the jointless link, so both models list the same moving bodies.
+            body_q, body_qd = np.delete(body_q, 1, axis=1), np.delete(body_qd, 1, axis=1)
+        results.append((state_0.joint_q.numpy(), state_0.joint_qd.numpy(), body_q, body_qd))
+    # The parallel tree may plan only one of the two models, which reorders its body pose and velocity sums.
+    body_atol = 1e-6 if solver_kwargs.get("parallel_tree") else 0.0
+    for name, jointless, world in zip(("joint_q", "joint_qd", "body_q", "body_qd"), *results, strict=True):
+        test.assertTrue(np.all(np.isfinite(jointless)), name)
+        atol = body_atol if name.startswith("body") else 0.0
+        np.testing.assert_allclose(jointless, world, rtol=0.0, atol=atol, err_msg=name)
+
+
 class TestSteelJointMotion(unittest.TestCase):
     pass
 
@@ -3740,6 +3854,33 @@ add_function_test(
     test_non_root_free_joint_conserves_momentum,
     devices=get_cuda_test_devices(),
     parallel_tree=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_parallel_tree",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    parallel_tree=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_captured",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    capture=True,
+)
+add_function_test(
+    TestSteelJointMotion,
+    "test_jointless_parent_is_a_world_fixed_frame_reuse_kinematics",
+    test_jointless_parent_is_a_world_fixed_frame,
+    devices=get_cuda_test_devices(),
+    reuse_kinematics=True,
 )
 add_function_test(
     TestSteelJointMotion,
