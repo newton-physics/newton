@@ -1183,11 +1183,11 @@ def parse_mjcf(
         raise ValueError("scale must be positive and finite")
     source = os.fspath(source)
     placement = wp.transform_identity() if xform is None else wp.transform(*xform)
-    axis_rotation = quat_between_axes(up_axis, builder.up_axis)
-    gravity_rotation = axis_rotation
-    if xform is not None and not override_root_xform:
-        gravity_rotation = placement.q * gravity_rotation
-    placement = placement * wp.transform(wp.vec3(), axis_rotation)
+    axis_rotation = wp.quat_identity()
+    if Axis.from_any(up_axis) != builder.up_axis:
+        axis_rotation = quat_between_axes(up_axis, builder.up_axis)
+        placement = placement * wp.transform(wp.vec3(), axis_rotation)
+    gravity_rotation = axis_rotation if override_root_xform else placement.q
     if path_resolver is not None:
         from ...utils.import_mjcf import _load_and_expand_mjcf  # noqa: PLC0415
 
