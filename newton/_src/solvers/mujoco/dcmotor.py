@@ -14,6 +14,7 @@ import numpy as np
 
 from ...sim import ModelBuilder
 from .actuators import ActuatorTarget, _add_actuator
+from .constants import _MJCF_ACTUATOR_DEFAULT_TAGS
 from .utils import import_mujoco_module
 
 if TYPE_CHECKING:
@@ -200,26 +201,12 @@ def resolve_mjcf_parameters(root: ET.Element) -> dict[ET.Element, dict[str, str]
 def _actuator_only_xml(root: ET.Element, motors: list[ET.Element]) -> str:
     """Preserve default hierarchy and shortcut order while excluding unrelated content."""
     native_root = ET.Element("mujoco")
-    actuator_tags = {
-        "general",
-        "motor",
-        "position",
-        "velocity",
-        "intvelocity",
-        "damper",
-        "cylinder",
-        "muscle",
-        "adhesion",
-        "dcmotor",
-        "orientation",
-        "pid",
-    }
     # Defaults inherit compiled values, not the original XML vectors.
     for default in root.findall("default"):
         copied = deepcopy(default)
         for node in copied.iter("default"):
             for child in list(node):
-                if child.tag != "default" and child.tag not in actuator_tags:
+                if child.tag != "default" and child.tag not in _MJCF_ACTUATOR_DEFAULT_TAGS:
                     node.remove(child)
         native_root.append(copied)
     ET.SubElement(native_root, "actuator").extend(deepcopy(motor) for motor in motors)

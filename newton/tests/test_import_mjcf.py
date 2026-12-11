@@ -11265,6 +11265,56 @@ class TestMjcfPartialVectorDefaults(unittest.TestCase):
                 np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-7)
 
 
+@requires(*MUJOCO_MODULES)
+class TestMjcfSharedActuatorDefaults(unittest.TestCase):
+    """Compare shared actuator defaults against native MuJoCo."""
+
+    def test_shared_actuator_defaults_match_native(self):
+        """Inherit mechanical defaults across tags, classes and explicit overrides."""
+        import mujoco
+
+        mjcf = """<mujoco>
+            <default>
+                <general gear="7 0 0 0 0 2" ctrlrange="-0.5 0.5" forcerange="-3 3" armature="0.2"/>
+                <default class="child">
+                    <position gear="4" ctrllimited="false" armature="0.3"/>
+                    <motor gear="5" forcerange="-6 6" armature=""/>
+                    <default class="leaf">
+                        <velocity gear="6" ctrlrange="-1 1"/>
+                    </default>
+                </default>
+                <default class="damped">
+                    <general ctrllimited="false"/>
+                    <damper ctrlrange="0 2"/>
+                </default>
+            </default>
+            <worldbody>
+                <body>
+                    <joint name="j"/>
+                    <geom type="sphere" size="0.1"/>
+                </body>
+            </worldbody>
+            <actuator>
+                <motor joint="j"/>
+                <velocity joint="j"/>
+                <general joint="j" class="child" armature="  "/>
+                <position joint="j" class="leaf" gear="8" ctrllimited="true" ctrlrange="-2 2"/>
+                <motor joint="j" class="damped"/>
+            </actuator>
+        </mujoco>"""
+        expected = mujoco.MjModel.from_xml_string(mjcf)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf, ctrl_direct=True)
+        model = builder.finalize(device="cpu")
+        actual = SolverMuJoCo(model, use_mujoco_cpu=True).mj_model
+
+        for field in ("gear", "ctrllimited", "ctrlrange", "forcelimited", "forcerange", "armature"):
+            with self.subTest(field=field):
+                np.testing.assert_allclose(
+                    getattr(actual, f"actuator_{field}"), getattr(expected, f"actuator_{field}"), atol=1e-7
+                )
+
+
 class TestActuatorShortcutTypeDefaults(unittest.TestCase):
     """Verify actuator shortcut types set implicit biastype/gaintype correctly.
 
