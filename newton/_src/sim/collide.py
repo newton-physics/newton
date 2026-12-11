@@ -3587,7 +3587,8 @@ class CollisionPipeline:
             shape_collision_aabb_lower=model.shape_collision_aabb_lower,
             shape_collision_aabb_upper=model.shape_collision_aabb_upper,
             shape_voxel_resolution=self.narrow_phase.shape_voxel_resolution,
-            shape_interior_point=model._shape_interior_point,
+            # Let the narrow phase scale cached hull centroids by the current shape scale, so runtime rescaling stays valid.
+            shape_interior_point=None,
             shape_heightfield_index=model.shape_heightfield_index,
             heightfield_data=model.heightfield_data,
             heightfield_elevations=model.heightfield_elevations,

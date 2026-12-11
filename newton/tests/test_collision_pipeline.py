@@ -4271,12 +4271,33 @@ add_function_test(
 
 @requires("scipy")
 def test_convex_hull_pair_contacts_after_runtime_rescale(test, device):
-    """Match a freshly finalized model after rescaling hulls at runtime as documented."""
-    hulls = _slab_hulls()
-    shift = (0.153, 0.150, 0.061)
-    # Finalize x-compressed hulls, then rescale them to unit scale.
-    rescaled = _hull_pair_model(device, hulls, ((0.3, 1.0, 1.0),) * 2, shift)
-    fresh = _hull_pair_model(device, hulls, ((1.0, 1.0, 1.0),) * 2, shift)
+    """Match a freshly finalized model after rescaling an off-origin hull at runtime as documented."""
+    verts_a = [
+        [1.73, -1.86, -0.44], [1.24, -1.76, -0.98], [1.49, -1.4, -1.05], [1.45, -1.66, -1.15],
+        [1.89, -1.84, -0.76], [1.04, -1.68, -0.76], [1.43, -1.85, -0.83], [1.49, -1.1, -0.55],
+        [1.71, -1.36, -0.99], [1.29, -1.27, -1.0], [1.05, -1.56, -1.34], [1.15, -1.89, -0.91],
+    ]  # fmt: skip
+    verts_b = [
+        [0.39, 0.7, 0.18], [-0.29, 0.22, 0.13], [-0.18, 0.26, -0.15], [-0.17, 0.02, 0.21],
+        [-0.11, 0.11, -0.55], [0.09, -0.14, -0.16], [-0.76, -0.43, -0.52], [0.18, -0.28, 0.08],
+        [0.2, -0.16, -0.31], [0.36, 0.08, -0.37], [0.14, -0.2, 0.14], [0.25, -0.25, 0.15],
+    ]  # fmt: skip
+    hulls = [newton.Mesh(v, [0, 1, 2], compute_inertia=False).compute_convex_hull() for v in (verts_a, verts_b)]
+    scale = (0.35, 0.38, 0.6)
+
+    def make_model(scale_a):
+        builder = newton.ModelBuilder()
+        cfg = builder.ShapeConfig(margin=0.0, gap=0.0)
+        body_a = builder.add_body(xform=wp.transform_identity())
+        builder.add_shape_convex_hull(body_a, mesh=hulls[0], scale=scale_a, cfg=cfg)
+        pose_b = wp.transform(wp.vec3(0.86, -0.53, -0.56), wp.normalize(wp.quat(0.8, -0.56, 0.08, -0.2)))
+        body_b = builder.add_body(xform=pose_b)
+        builder.add_shape_convex_hull(body_b, mesh=hulls[1], cfg=cfg)
+        return builder.finalize(device=device)
+
+    # Finalize at unit scale, then rescale hull A at runtime. Its origin is outside the hull.
+    fresh = make_model(scale)
+    rescaled = make_model((1.0, 1.0, 1.0))
     rescaled.shape_scale.assign(fresh.shape_scale)
     rescaled.shape_collision_radius.assign(fresh.shape_collision_radius)
     rescaled.shape_collision_aabb_lower.assign(fresh.shape_collision_aabb_lower)
@@ -4284,7 +4305,6 @@ def test_convex_hull_pair_contacts_after_runtime_rescale(test, device):
     expected = _contact_distances(fresh)
     test.assertGreater(len(expected), 0)
     np.testing.assert_allclose(_contact_distances(rescaled), expected, atol=1.0e-5)
-    np.testing.assert_allclose(expected, -0.047, atol=1.0e-4)
 
 
 add_function_test(
