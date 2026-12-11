@@ -115,7 +115,7 @@ def _build_large_batch() -> newton.Model:
 
 
 def _make_lox_config(**kwargs) -> SolverKamino.Config:
-    return SolverKamino.Config(dynamics_solver="lox", use_fk_solver=False, use_collision_detector=False, **kwargs)
+    return SolverKamino.Config(dynamics_solver="lox", use_fk_solver=False, **kwargs)
 
 
 def _make_scc_joint_block_config() -> SolverKamino.Config:

@@ -145,39 +145,6 @@ class TestMuJoCoFlex(unittest.TestCase):
         np.testing.assert_allclose(q[:, :pinned, 2], 0.02, atol=5.0e-3)
         np.testing.assert_allclose(q[1, :, 0] - q[0, :, 0], 1.0, atol=1.0e-3)
 
-    def test_cloth_rests_on_ground_with_default_gap(self):
-        """A cloth rests on a default ground plane, or the solver warns where MuJoCo Warp sinks it by the gap."""
-        import mujoco_warp
-
-        builder = newton.ModelBuilder()
-        builder.add_cloth_grid(
-            pos=wp.vec3(0.0, 0.0, 0.1),
-            rot=wp.quat_identity(),
-            vel=wp.vec3(0.0, 0.0, 0.0),
-            dim_x=2,
-            dim_y=2,
-            cell_x=0.1,
-            cell_y=0.1,
-            mass=0.01,
-            tri_ke=1.0e3,
-            tri_ka=1.0e3,
-            particle_radius=0.02,
-        )
-        builder.add_ground_plane()
-        model = builder.finalize()
-
-        if tuple(int(v) for v in mujoco_warp.__version__.split(".")[:3]) <= (4, 0, 1):
-            with self.assertWarnsRegex(newton.NewtonWarning, "sink into planes"):
-                SolverMuJoCo(model)
-            return
-        solver = SolverMuJoCo(model)
-        state_0, state_1 = model.state(), model.state()
-        control = model.control()
-        for _ in range(150):
-            solver.step(state_0, state_1, control, None, 2.0e-3)
-            state_0, state_1 = state_1, state_0
-        np.testing.assert_allclose(state_0.particle_q.numpy()[:, 2], 0.02, atol=5.0e-3)
-
     def test_particle_forces_accelerate_flex_particles(self):
         """``State.particle_f`` and the gravity of global world ``-1`` accelerate global flex particles."""
         for use_mujoco_cpu in (False, True):

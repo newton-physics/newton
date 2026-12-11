@@ -8,12 +8,18 @@ import warp as wp
 from ...geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
 from ...sim import BodyFlags, JointType, ShapeFrictionMode
 from ...sim.articulation import (
-    compute_2d_rotational_dofs,
-    compute_3d_rotational_dofs,
     eval_single_articulation_fk,
 )
 from ...sim.contacts import GENERATION_SENTINEL
-from ..featherstone.kernels import jcalc_motion
+from ..featherstone.kernels import (
+    compute_link_transform,
+    dense_cholesky,
+    dense_index,
+    jcalc_motion,
+    spatial_cross,
+    spatial_cross_dual,
+    transform_spatial_inertia,
+)
 from ..solver import contact_friction_mode
 from .friction import contact_tangent_basis
 from .friction_patches import (
@@ -32,6 +38,22 @@ def _steel_module(name: str) -> wp.Module:
     module = wp.Module(name)
     wp.set_module_options(WARP_DETERMINISM_OFF, module=module)
     return module
+
+
+def offset64(index: str, stride: int | str) -> str:
+    """Return the CUDA expression ``index * stride`` evaluated in 64-bit integers.
+
+    Native kernels index per-world blocks of the dense row system (rows x DOFs) and of the
+    mass matrices (DOFs x DOFs) by hand. Their totals pass 2**31 elements at large world
+    counts, for example 6,477 worlds of 921 rows x 360 DOFs or 42,207 worlds of 320 rows x
+    159 DOFs, where a 32-bit product wraps and reads or writes outside the buffer. Indices
+    derived from this offset must stay ``long long``.
+
+    Args:
+        index: CUDA expression of the block index, such as a world or articulation group.
+        stride: Elements per block, as a number or a CUDA expression.
+    """
+    return f"((long long)({index}) * ({stride}))"
 
 
 PGS_CONSTRAINT_TYPE_CONTACT = 0
@@ -549,81 +571,6 @@ def prescale_joint_velocity_limits(
 
 
 @wp.func
-def transform_spatial_inertia(t: wp.transform, I: wp.spatial_matrix):
-    """
-    Transform a spatial inertia tensor to a new coordinate frame.
-
-    This computes the change of coordinates for a spatial inertia tensor under a rigid-body
-    transformation `t`. The result is mathematically equivalent to:
-
-        adj_t^-T * I * adj_t^-1
-
-    where `adj_t` is the adjoint transformation matrix of `t`, and `I` is the spatial inertia
-    tensor in the original frame. This operation is described in Frank & Park, "Modern Robotics",
-    Section 8.2.3 (pg. 290).
-
-    Args:
-        t (wp.transform): The rigid-body transform (destination ← source).
-        I (wp.spatial_matrix): The spatial inertia tensor in the source frame.
-
-    Returns:
-        wp.spatial_matrix: The spatial inertia tensor expressed in the destination frame.
-    """
-    t_inv = wp.transform_inverse(t)
-
-    q = wp.transform_get_rotation(t_inv)
-    p = wp.transform_get_translation(t_inv)
-
-    r1 = wp.quat_rotate(q, wp.vec3(1.0, 0.0, 0.0))
-    r2 = wp.quat_rotate(q, wp.vec3(0.0, 1.0, 0.0))
-    r3 = wp.quat_rotate(q, wp.vec3(0.0, 0.0, 1.0))
-
-    R = wp.matrix_from_cols(r1, r2, r3)
-    S = wp.skew(p) @ R
-
-    T = wp.spatial_matrix(
-        R[0, 0],
-        R[0, 1],
-        R[0, 2],
-        S[0, 0],
-        S[0, 1],
-        S[0, 2],
-        R[1, 0],
-        R[1, 1],
-        R[1, 2],
-        S[1, 0],
-        S[1, 1],
-        S[1, 2],
-        R[2, 0],
-        R[2, 1],
-        R[2, 2],
-        S[2, 0],
-        S[2, 1],
-        S[2, 2],
-        0.0,
-        0.0,
-        0.0,
-        R[0, 0],
-        R[0, 1],
-        R[0, 2],
-        0.0,
-        0.0,
-        0.0,
-        R[1, 0],
-        R[1, 1],
-        R[1, 2],
-        0.0,
-        0.0,
-        0.0,
-        R[2, 0],
-        R[2, 1],
-        R[2, 2],
-    )
-
-    return wp.mul(wp.mul(wp.transpose(T), I), T)
-
-
-@wp.func
 def transform_com_inertia_terms(t: wp.transform, mass: float, inertia_com: wp.mat33):
     """Rotate COM inertia and shift its angular block to the solve origin."""
     rotation = wp.quat_to_matrix(wp.transform_get_rotation(t))
@@ -661,106 +608,6 @@ def mul_com_spatial_inertia(mass: float, com: wp.vec3, inertia_origin: wp.mat33,
         mass * (linear - wp.cross(com, angular)),
         mass * wp.cross(com, linear) + inertia_origin * angular,
     )
-
-
-# compute transform across a joint
-@wp.func
-def jcalc_transform(
-    type: int,
-    joint_axis: wp.array[wp.vec3],
-    axis_start: int,
-    lin_axis_count: int,
-    ang_axis_count: int,
-    joint_q: wp.array[float],
-    q_start: int,
-):
-    if type == JointType.PRISMATIC:
-        q = joint_q[q_start]
-        axis = joint_axis[axis_start]
-        X_jc = wp.transform(axis * q, wp.quat_identity())
-        return X_jc
-
-    if type == JointType.REVOLUTE:
-        q = joint_q[q_start]
-        axis = joint_axis[axis_start]
-        X_jc = wp.transform(wp.vec3(), wp.quat_from_axis_angle(axis, q))
-        return X_jc
-
-    if type == JointType.BALL:
-        qx = joint_q[q_start + 0]
-        qy = joint_q[q_start + 1]
-        qz = joint_q[q_start + 2]
-        qw = joint_q[q_start + 3]
-
-        X_jc = wp.transform(wp.vec3(), wp.quat(qx, qy, qz, qw))
-        return X_jc
-
-    if type == JointType.FIXED:
-        X_jc = wp.transform_identity()
-        return X_jc
-
-    if type == JointType.FREE or type == JointType.DISTANCE:
-        px = joint_q[q_start + 0]
-        py = joint_q[q_start + 1]
-        pz = joint_q[q_start + 2]
-
-        qx = joint_q[q_start + 3]
-        qy = joint_q[q_start + 4]
-        qz = joint_q[q_start + 5]
-        qw = joint_q[q_start + 6]
-
-        X_jc = wp.transform(wp.vec3(px, py, pz), wp.quat(qx, qy, qz, qw))
-        return X_jc
-
-    if type == JointType.D6:
-        pos = wp.vec3(0.0)
-        rot = wp.quat_identity()
-
-        # unroll for loop to ensure joint actions remain differentiable
-        # (since differentiating through a for loop that updates a local variable is not supported)
-
-        if lin_axis_count > 0:
-            axis = joint_axis[axis_start + 0]
-            pos += axis * joint_q[q_start + 0]
-        if lin_axis_count > 1:
-            axis = joint_axis[axis_start + 1]
-            pos += axis * joint_q[q_start + 1]
-        if lin_axis_count > 2:
-            axis = joint_axis[axis_start + 2]
-            pos += axis * joint_q[q_start + 2]
-
-        ia = axis_start + lin_axis_count
-        iq = q_start + lin_axis_count
-        if ang_axis_count == 1:
-            axis = joint_axis[ia]
-            rot = wp.quat_from_axis_angle(axis, joint_q[iq])
-        if ang_axis_count == 2:
-            rot, _ = compute_2d_rotational_dofs(
-                joint_axis[ia + 0],
-                joint_axis[ia + 1],
-                joint_q[iq + 0],
-                joint_q[iq + 1],
-                0.0,
-                0.0,
-            )
-        if ang_axis_count == 3:
-            rot, _ = compute_3d_rotational_dofs(
-                joint_axis[ia + 0],
-                joint_axis[ia + 1],
-                joint_axis[ia + 2],
-                joint_q[iq + 0],
-                joint_q[iq + 1],
-                joint_q[iq + 2],
-                0.0,
-                0.0,
-                0.0,
-            )
-
-        X_jc = wp.transform(pos, rot)
-        return X_jc
-
-    # default case
-    return wp.transform_identity()
 
 
 # computes joint space forces/torques in tau
@@ -990,88 +837,6 @@ def jcalc_integrate(
             joint_q_new[coord_start + i] = q_new
 
         return
-
-
-@wp.func
-def compute_link_transform(
-    i: int,
-    joint_type: wp.array[int],
-    joint_parent: wp.array[int],
-    joint_child: wp.array[int],
-    joint_q_start: wp.array[int],
-    joint_qd_start: wp.array[int],
-    joint_q: wp.array[float],
-    joint_X_p: wp.array[wp.transform],
-    joint_X_c: wp.array[wp.transform],
-    body_X_com: wp.array[wp.transform],
-    joint_axis: wp.array[wp.vec3],
-    joint_dof_dim: wp.array2d[int],
-    # outputs
-    body_q: wp.array[wp.transform],
-    body_q_com: wp.array[wp.transform],
-):
-    # parent transform
-    parent = joint_parent[i]
-    child = joint_child[i]
-
-    # parent transform in spatial coordinates
-    X_pj = joint_X_p[i]
-    X_cj = joint_X_c[i]
-    # parent anchor frame in world space
-    X_wpj = X_pj
-    if parent >= 0:
-        X_wp = body_q[parent]
-        X_wpj = X_wp * X_wpj
-
-    type = joint_type[i]
-    qd_start = joint_qd_start[i]
-    lin_axis_count = joint_dof_dim[i, 0]
-    ang_axis_count = joint_dof_dim[i, 1]
-    coord_start = joint_q_start[i]
-
-    # compute transform across joint
-    X_j = jcalc_transform(type, joint_axis, qd_start, lin_axis_count, ang_axis_count, joint_q, coord_start)
-
-    # transform from world to joint anchor frame at child body
-    X_wcj = X_wpj * X_j
-    # transform from world to child body frame
-    X_wc = X_wcj * wp.transform_inverse(X_cj)
-
-    # compute transform of center of mass
-    X_cm = body_X_com[child]
-    X_sm = X_wc * X_cm
-
-    # store geometry transforms
-    body_q[child] = X_wc
-    body_q_com[child] = X_sm
-
-
-@wp.func
-def spatial_cross(a: wp.spatial_vector, b: wp.spatial_vector):
-    w_a = wp.spatial_bottom(a)
-    v_a = wp.spatial_top(a)
-
-    w_b = wp.spatial_bottom(b)
-    v_b = wp.spatial_top(b)
-
-    w = wp.cross(w_a, w_b)
-    v = wp.cross(w_a, v_b) + wp.cross(v_a, w_b)
-
-    return wp.spatial_vector(v, w)
-
-
-@wp.func
-def spatial_cross_dual(a: wp.spatial_vector, b: wp.spatial_vector):
-    w_a = wp.spatial_bottom(a)
-    v_a = wp.spatial_top(a)
-
-    w_b = wp.spatial_bottom(b)
-    v_b = wp.spatial_top(b)
-
-    w = wp.cross(w_a, w_b) + wp.cross(v_a, v_b)
-    v = wp.cross(w_a, v_b)
-
-    return wp.spatial_vector(v, w)
 
 
 @wp.func
@@ -3539,11 +3304,6 @@ def build_mass_update_mask(
 
 
 @wp.func
-def dense_index(stride: int, i: int, j: int):
-    return i * stride + j
-
-
-@wp.func
 def _reserve_bilateral_rows(
     world: int,
     row_count: int,
@@ -4109,38 +3869,6 @@ PREELIM_MAX_ROWS = 8
 mimic row plus two three-row loop closures of a parallel gripper."""
 
 _preelim_vec = wp.types.vector(length=PREELIM_MAX_ROWS, dtype=wp.float32)
-
-
-@wp.func
-def dense_cholesky(
-    n: int,
-    A: wp.array[float],
-    R: wp.array[float],
-    A_start: int,
-    R_start: int,
-    # outputs
-    L: wp.array[float],
-):
-    """Factor ``A + diag(R) = L L^T`` for a packed row-major ``n x n`` block."""
-    for j in range(n):
-        s = A[A_start + dense_index(n, j, j)] + R[R_start + j]
-
-        for k in range(j):
-            r = L[A_start + dense_index(n, j, k)]
-            s -= r * r
-
-        s = wp.sqrt(s)
-        invS = 1.0 / s
-
-        L[A_start + dense_index(n, j, j)] = s
-
-        for i in range(j + 1, n):
-            s = A[A_start + dense_index(n, i, j)]
-
-            for k in range(j):
-                s -= L[A_start + dense_index(n, i, k)] * L[A_start + dense_index(n, j, k)]
-
-            L[A_start + dense_index(n, i, j)] = s * invS
 
 
 @wp.func

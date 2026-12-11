@@ -2329,8 +2329,9 @@ class TestMimicConstraints(unittest.TestCase):
         """Scale a flattened chain for its follower and reference coordinates."""
         cases = (
             ("prismatic", "prismatic", (1.0, 6.0)),
-            ("revolute", "prismatic", (1.0, 12.0)),
+            ("continuous", "prismatic", (1.0, 12.0)),
             ("prismatic", "revolute", (0.5, 3.0)),
+            ("planar", "planar", (1.0, 6.0)),
         )
         for reference_type, follower_type, expected in cases:
             with self.subTest(reference_type=reference_type, follower_type=follower_type):
