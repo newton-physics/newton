@@ -579,8 +579,8 @@ class ContactsKamino:
         """
         Returns the host-side cache of the maximum number of contacts allocated across all worlds.
         Intended for managing data allocations and setting thread sizes in kernels.
+        Zero if no data was allocated.
         """
-        self._assert_has_data()
         return self._data.model_max_contacts_host
 
     @property

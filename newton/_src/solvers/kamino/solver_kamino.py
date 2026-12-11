@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import warnings
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -126,7 +126,8 @@ def _contact_pair_model(model: Model, collision_pipeline: CollisionPipeline | No
     supplied, pairs = _shape_contact_pair_override(model)
     if collision_pipeline is not None and collision_pipeline.broad_phase_mode == "explicit":
         pipeline_pairs = collision_pipeline.shape_pairs_filtered
-        if pipeline_pairs is model.shape_contact_pairs:
+        # Compare with the model's pair array without building it
+        if pipeline_pairs is (pairs if supplied else model._shape_contact_pairs):
             return model
     elif supplied and (collision_pipeline is not None or pairs is None or len(pairs) == 0):
         topology_pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs()
@@ -384,7 +385,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         If `None`, default values will be used.
         """
 
-        max_contacts_per_world: int | Sequence[int] | Literal["estimate", "upper_bound"] = "estimate"
+        max_contacts_per_world: int | Sequence[int] | Literal["estimate", "upper_bound"] = field(
+            default="estimate", kw_only=True
+        )
         """
         The maximum number of contacts in each world.
 
@@ -1045,9 +1048,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         if collision_pipeline is not None:
             # Match the owned pipeline, which need not publish its capacity to the model
             rigid_contact_max = collision_pipeline.rigid_contact_max
-        elif model.rigid_contact_max is not None and (
-            model.rigid_contact_max > 0 or model._contact_capacity_initialized
-        ):
+        elif model.rigid_contact_max is not None:
             rigid_contact_max = model.rigid_contact_max
         else:
             rigid_contact_max = _estimate_rigid_contact_max(model)

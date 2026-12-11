@@ -167,7 +167,7 @@ class RigidBodySim:
 
         # Cap contact counts to limit Delassus matrix size
         if max_contacts_per_world is not None:
-            settings.max_contacts_per_world = max_contacts_per_world
+            settings.solver.max_contacts_per_world = max_contacts_per_world
 
         self.sim = Simulator(model=self._newton_model, config=settings)
         self.model: ModelKamino = self.sim.model

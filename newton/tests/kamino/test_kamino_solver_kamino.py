@@ -3,6 +3,7 @@
 
 """Unit tests for the :class:`SolverKaminoImpl` class"""
 
+import dataclasses
 import logging
 import time
 import unittest
@@ -655,6 +656,8 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
                 SolverKamino.Config(max_contacts_per_world=setting)
         with self.assertRaisesRegex(ValueError, "3 entries"):
             SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=[1, 2, 3]))
+        fields = {f.name: f for f in dataclasses.fields(SolverKamino.Config)}
+        self.assertTrue(fields["max_contacts_per_world"].kw_only)
 
     def test_capacity_follows_pipeline_pairs(self):
         """Size each world from the pairs that the collision pipeline emits."""
@@ -669,6 +672,15 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         )
         solver = SolverKamino(model, collision_pipeline=pipeline)
         self.assertEqual(solver.world_contact_capacity, [0, estimate[1]])
+
+        # Without building the model's default pairs
+        model = self._make_heterogeneous_model()
+        pipeline = newton.CollisionPipeline(
+            model, shape_pairs_filtered=wp.array(world1_pairs, dtype=wp.vec2i, device=self.default_device)
+        )
+        solver = SolverKamino(model, collision_pipeline=pipeline)
+        self.assertEqual(solver.world_contact_capacity, [0, estimate[1]])
+        self.assertIsNone(model._shape_contact_pairs)
 
         # SAP enumerates the model topology without the assigned pairs
         model = self._make_heterogeneous_model()
@@ -806,7 +818,9 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         """Clear the dropped-contact counters of the worlds that the Simulator resets."""
         expect_contact_capacity_warning(self)
         model = self._make_two_box_model()
-        sim = Simulator(model, config=Simulator.Config(dt=SIM_DT, max_contacts_per_world=[1, 8]))
+        config = Simulator.Config(dt=SIM_DT, solver=SolverKamino.Config(max_contacts_per_world=[1, 8]))
+        sim = Simulator(model, config=config)
+        np.testing.assert_array_equal(sim.contacts.world_max_contacts_host, [1, 8])
         sim.step()
         dropped = sim.contacts.world_contacts_dropped.numpy()
         self.assertGreater(dropped[0], 0)
@@ -961,7 +975,7 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
     def test_external_collisions_preserve_explicit_rigid_contact_max(self):
         """Cap each world by an explicit contact capacity without changing it."""
         model = self._make_three_world_model()
-        for rigid_contact_max, capacity in ((1000, [5, 5, 5]), (2, [2, 2, 2])):
+        for rigid_contact_max, capacity in ((0, [0, 0, 0]), (1000, [5, 5, 5]), (2, [2, 2, 2])):
             with self.subTest(rigid_contact_max=rigid_contact_max):
                 model.rigid_contact_max = rigid_contact_max
                 solver = SolverKamino(model, config=SolverKamino.Config())

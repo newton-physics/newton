@@ -621,6 +621,7 @@ class TestGeometryContacts(NewtonTestCase):
 
         # Skip allocations when every world has a zero capacity
         contacts = ContactsKamino(capacity=[0] * 10, device=self.default_device, remappable=True)
+        self.assertEqual(contacts.model_max_contacts_host, 0)
         with self.assertRaises(RuntimeError):
             _ = contacts.data
 
