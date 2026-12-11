@@ -3247,7 +3247,7 @@ class NarrowPhase:
             self.triangle_pairs = (
                 wp.zeros(max_triangle_pairs, dtype=wp.vec3i, device=device) if has_meshes or has_heightfields else None
             )
-            self.triangle_pair_indices = wp.empty(
+            self._triangle_pair_indices = wp.empty(
                 max_triangle_pairs if has_heightfields else 0, dtype=wp.int32, device=device
             )
             self._heightfield_recovery = (
@@ -3956,7 +3956,7 @@ class NarrowPhase:
                 outputs=[
                     self.triangle_pairs,
                     self.triangle_pairs_count,
-                    self.triangle_pair_indices,
+                    self._triangle_pair_indices,
                 ],
                 device=device,
                 block_dim=self.tile_size_mesh_convex,
@@ -3973,7 +3973,7 @@ class NarrowPhase:
                     outputs=[
                         self.triangle_pairs,
                         self.triangle_pairs_count,
-                        self.triangle_pair_indices,
+                        self._triangle_pair_indices,
                     ],
                     device=device,
                     block_dim=_MIDPHASE_NARROW_TILE_SIZE,
@@ -4069,7 +4069,7 @@ class NarrowPhase:
                         heightfield_elevations,
                         self.triangle_pairs,
                         self.triangle_pairs_count,
-                        self.triangle_pair_indices,
+                        self._triangle_pair_indices,
                         self._heightfield_recovery,
                         reducer_data,
                         self.total_num_threads,
@@ -4099,7 +4099,7 @@ class NarrowPhase:
                         heightfield_elevations,
                         self.triangle_pairs,
                         self.triangle_pairs_count,
-                        self.triangle_pair_indices,
+                        self._triangle_pair_indices,
                         self._heightfield_recovery,
                         writer_data,
                         self.total_num_threads,
