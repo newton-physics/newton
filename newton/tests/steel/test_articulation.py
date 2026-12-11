@@ -4383,6 +4383,7 @@ def test_closure_rows_are_translation_invariant(test, device):
             qd_out[n_dofs:], qd_out[:n_dofs], rtol=0.0, atol=2.0e-2 * np.abs(qd_out[:n_dofs]).max()
         )
         gaps = _float64_closure_gaps(model, out.joint_q.numpy()).reshape(2, -1)
+        test.assertTrue(np.all(np.isfinite(gaps)))
         np.testing.assert_allclose(gaps[1], gaps[0], rtol=0.0, atol=1.0e-6)
         state.assign(out)
 
@@ -4430,6 +4431,7 @@ def test_world_parent_closure_rows_are_translation_invariant(test, device):
             qd_out[n_dofs:], qd_out[:n_dofs], rtol=0.0, atol=2.0e-2 * np.abs(qd_out[:n_dofs]).max()
         )
         gaps = _float64_closure_gaps(model, out.joint_q.numpy()).reshape(2, -1)
+        test.assertTrue(np.all(np.isfinite(gaps)))
         np.testing.assert_allclose(gaps[1], gaps[0], rtol=0.0, atol=1.0e-6)
         state.assign(out)
     test.assertGreater(largest_gap, 1.0e-6)  # the closure opened, so the rows compared real gaps
@@ -4517,6 +4519,7 @@ def test_second_root_closure_rows_are_translation_invariant(test, device):
             qd_out[n_dofs:], qd_out[:n_dofs], rtol=0.0, atol=2.0e-2 * np.abs(qd_out[:n_dofs]).max()
         )
         gaps = _float64_closure_gaps(model, out.joint_q.numpy()).reshape(2, -1)
+        test.assertTrue(np.all(np.isfinite(gaps)))
         np.testing.assert_allclose(gaps[1], gaps[0], rtol=0.0, atol=1.0e-6)
         state.assign(out)
     test.assertGreater(largest_gap, 1.0e-6)  # the closure opened, so the rows compared real gaps
