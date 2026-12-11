@@ -1,0 +1,1 @@
+Speed up USD import of scenes with many colliders by resolving rigid-body mass properties in one pass instead of shape by shape and through OpenUSD's `ComputeMassProperties`. Callers keep using `ModelBuilder.add_usd()` unchanged; if you depend on exact mass properties of bodies with partial `MassAPI` values, check the rules listed under the fixed entries.
