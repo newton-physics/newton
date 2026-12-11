@@ -502,12 +502,9 @@ must consist of unit-length, mutually orthogonal axes. Both families must
 use the same orthonormal frame, so every linear axis must be parallel or
 perpendicular to every angular axis. Either direction along a frame axis
 is allowed. Omitted degrees of freedom are locked.
-Fixed, prismatic, revolute, cylindrical, universal, gimbal, and Cartesian
-joints use the same internal layout. Kamino folds the angular basis into both
-joint frames and stores the linear axis order and signs in a packed layout
-shared by dynamics and forward kinematics. The coordinates, rates, and efforts
-remain in the authored axis order. If an initial pose violates a joint
-constraint, the shared residuals can change its recovery trajectory.
+All rigid joint types except free, spherical, and rod joints use the same
+internal D6 layout. The coordinates, rates, and efforts remain in the authored
+axis order.
 On models with D6 joints, issue ``ModelFlags.JOINT_PROPERTIES`` notifications
 outside CUDA graph capture so Kamino can validate axis updates.
 

@@ -762,7 +762,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         axes[qd_start + 1] = [1.0, 0.0, 0.0]
         model.joint_axis.assign(axes)
 
-        with self.assertRaisesRegex(ValueError, "D6 axes must be unit length and orthogonal"):
+        with self.assertRaisesRegex(ValueError, "Gimbal axes must be unit length and orthogonal"):
             solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
 
     def test_gimbal_handedness_change_updates_basis(self):

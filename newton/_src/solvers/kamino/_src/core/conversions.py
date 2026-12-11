@@ -1346,16 +1346,18 @@ def d6_axis_error(model: Model, joint: int, *, shared_frame: bool) -> str:
     """Describe the rejected D6 layout and preserve its authored label."""
     linear, angular = model.joint_dof_dim.numpy()[joint]
     layout = {
+        (0, 0): "fixed",
         (1, 0): "prismatic",
         (0, 1): "revolute",
         (0, 2): "universal",
         (0, 3): "gimbal",
         (3, 0): "Cartesian",
     }.get((linear, angular), "D6")
+    axis_family = layout[0].upper() + layout[1:]
     reason = (
-        "D6 linear and angular axes must use the same orthonormal frame."
+        f"{axis_family} linear and angular axes must use the same orthonormal frame."
         if shared_frame
-        else "D6 axes must be unit length and orthogonal within each linear or angular basis."
+        else f"{axis_family} axes must be unit length and orthogonal within each linear or angular basis."
     )
     return (
         f"Invalid joint configuration for SolverKamino:\n"

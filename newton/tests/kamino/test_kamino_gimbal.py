@@ -281,7 +281,7 @@ class TestGimbal(NewtonTestCase):
         axes[qd_start + 1] = [1.0, 0.0, 0.0]
         model.joint_axis.assign(axes)
 
-        with self.assertRaisesRegex(ValueError, "D6 axes must be unit length and orthogonal"):
+        with self.assertRaisesRegex(ValueError, "gimbal with 0 linear and 3 angular DoFs.*Gimbal axes must"):
             SolverKamino(model)
 
     def test_universal_rejects_nonorthogonal_axes(self):
@@ -307,7 +307,7 @@ class TestGimbal(NewtonTestCase):
         axes[qd_start + 1] = [1.0, 0.0, 0.0]
         model.joint_axis.assign(axes)
 
-        with self.assertRaisesRegex(ValueError, "D6 axes must be unit length and orthogonal"):
+        with self.assertRaisesRegex(ValueError, "universal with 0 linear and 2 angular DoFs.*Universal axes must"):
             SolverKamino(model)
 
     def test_cartesian_rejects_invalid_axes(self):
@@ -315,7 +315,7 @@ class TestGimbal(NewtonTestCase):
         cases = {
             "right-handed": (1.0, None),
             "left-handed": (-1.0, None),
-            "not orthogonal": (1.0, "D6 axes must be unit length and orthogonal"),
+            "not orthogonal": (1.0, "Cartesian axes must be unit length and orthogonal"),
         }
         for name, (sign, error) in cases.items():
             with self.subTest(name):
