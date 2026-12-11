@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import inspect
 import threading
 import unittest
@@ -17,6 +18,7 @@ import newton
 import newton.examples
 from newton._src.viewer.optix_recording import LiveMp4Recorder
 from newton._src.viewer.picking import Picking
+from newton._src.viewer.viewer_optix import _load_cuda_stream_driver
 from newton.viewer import ViewerBase, ViewerGL, ViewerOptix
 
 try:
@@ -300,13 +302,6 @@ class TestViewerOptix(unittest.TestCase):
             viewer.log_state(state)
             log_lines.assert_called_with("picking_line", None, None, None)
 
-    def test_simulation_render_overlap_capability(self):
-        """Advertise overlap only when CUDA nonblocking streams are available."""
-        viewer = ViewerOptix.__new__(ViewerOptix)
-        for supported in (False, True):
-            with mock.patch.object(ViewerOptix, "_supports_cuda_simulation_render_overlap", return_value=supported):
-                self.assertEqual(viewer.supports_simulation_render_overlap, supported)
-
     def test_snapshot_wait_does_not_drain_physics(self):
         """Rendering waits for the snapshot, while the next step remains asynchronous."""
         calls = []
@@ -330,30 +325,30 @@ class TestViewerOptix(unittest.TestCase):
         self.assertEqual(calls, ["snapshot", simulation_stream, "step"])
         self.assertTrue(viewer._deferred_simulation_in_flight)
 
+    @unittest.skipIf(warp_optix is None or not wp.is_cuda_available(), "Requires warp-optix and CUDA")
     def test_simulation_stream_uses_highest_available_priority(self):
-        """Favor physics with a nonblocking stream using the device's range."""
-        try:
-            from cuda.bindings import runtime  # noqa: PLC0415
-        except ImportError:
-            self.skipTest("CUDA runtime bindings are unavailable")
-        viewer = SimpleNamespace(
-            supports_simulation_render_overlap=True,
-            _deferred_simulation_in_flight=False,
-            _deferred_simulation_stream=None,
-            device=object(),
-        )
-        with (
-            mock.patch.object(runtime, "cudaDeviceGetStreamPriorityRange", return_value=(0, 0, -5)),
-            mock.patch.object(runtime, "cudaStreamCreateWithPriority", return_value=(0, 1234)) as create,
-            mock.patch.object(runtime, "cudaStreamCreateWithFlags", return_value=(0, 1234)),
-            mock.patch.object(wp, "Stream", return_value=object()),
-            mock.patch.object(wp, "ScopedDevice", return_value=nullcontext()),
-            mock.patch.object(wp, "get_stream", return_value=object()),
-            mock.patch.object(wp, "ScopedStream", side_effect=lambda *args, **kwargs: nullcontext()),
-            mock.patch.object(wp, "wait_stream"),
-        ):
-            ViewerOptix.launch_simulation_step(viewer, lambda: None, prepare_render_state=lambda: None)
-        create.assert_called_once_with(runtime.cudaStreamNonBlocking, -5)
+        """Verify snapshot ordering and the installed driver's nonblocking stream flags."""
+        viewer = ViewerOptix(width=64, height=48, device="cuda:0", headless=True, enable_dlss_rr=False)
+        self.addCleanup(viewer.close)
+        self.assertTrue(viewer.supports_simulation_render_overlap)
+        values = wp.full(1, 3, dtype=wp.int32, device=viewer.device)
+        snapshot = wp.zeros_like(values)
+        viewer.launch_simulation_step(lambda: values.fill_(7), prepare_render_state=lambda: wp.copy(snapshot, values))
+        np.testing.assert_array_equal(snapshot.numpy(), [3])
+        viewer.synchronize_simulation_step()
+        np.testing.assert_array_equal(values.numpy(), [7])
+
+        driver = _load_cuda_stream_driver()
+        pointer = ctypes.c_void_p(viewer._deferred_simulation_stream.cuda_stream)
+        flags = ctypes.c_uint()
+        priority = ctypes.c_int()
+        highest = ctypes.c_int()
+        with wp.ScopedDevice(viewer.device):
+            self.assertEqual(driver.cuStreamGetFlags(pointer, ctypes.byref(flags)), 0)
+            self.assertEqual(driver.cuStreamGetPriority(pointer, ctypes.byref(priority)), 0)
+            self.assertEqual(driver.cuCtxGetStreamPriorityRange(None, ctypes.byref(highest)), 0)
+        self.assertEqual(flags.value, 1)
+        self.assertEqual(priority.value, highest.value)
 
     def test_failed_simulation_callback_keeps_stream_in_flight(self):
         """A callback that raises can leave queued GPU work for the next synchronization."""

@@ -3306,8 +3306,6 @@ onnx = [
     { name = "warp-nn", extra = ["onnx"] },
 ]
 optix = [
-    { name = "cuda-bindings", version = "13.4.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.12.*' and (((sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra != 'extra-6-newton-torch-cu12') or (sys_platform == 'win32' and platform_machine == 'AMD64'))" },
-    { name = "cuda-bindings", version = "12.9.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.12.*' and (sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'extra-6-newton-torch-cu12'" },
     { name = "warp-optix", extra = ["pathtracing"], marker = "(python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux') or (python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version != '3.12.*' and sys_platform == 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (platform_machine != 'AMD64' and sys_platform == 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-6-newton-torch-cu12' and extra == 'extra-6-newton-torch-cu13')" },
 ]
 remesh = [
@@ -3405,7 +3403,6 @@ requires-dist = [
     { name = "cbor2", marker = "extra == 'examples'", specifier = ">=5.7.0" },
     { name = "coacd", marker = "(platform_machine != 'ARM64' and extra == 'importers') or (sys_platform != 'win32' and extra == 'importers')", specifier = ">=1.0.14" },
     { name = "coverage", marker = "extra == 'dev'", specifier = ">=7.8.0" },
-    { name = "cuda-bindings", marker = "(python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'optix') or (python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'optix') or (python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'optix')", specifier = ">=12.9.9,<14" },
     { name = "fast-simplification", marker = "(platform_machine != 'ARM64' and extra == 'importers') or (sys_platform != 'win32' and extra == 'importers')", specifier = ">=0.1.11" },
     { name = "gitpython", marker = "extra == 'docs'", specifier = ">=3.1.58" },
     { name = "gitpython", marker = "extra == 'examples'", specifier = ">=3.1.58" },

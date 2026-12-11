@@ -6,7 +6,9 @@ from __future__ import annotations
 import ctypes
 import logging
 import math
+import sys
 from collections.abc import Callable, Sequence
+from functools import cache
 from typing import Any, Literal
 
 import numpy as np
@@ -68,6 +70,20 @@ except ImportError as error:
 
 else:
     _WARP_OPTIX_IMPORT_ERROR = None
+
+
+@cache
+def _load_cuda_stream_driver():
+    """Load the stream entry points from the driver that OptiX already uses."""
+    try:
+        driver = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
+        driver.cuCtxGetStreamPriorityRange.argtypes = (ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
+        driver.cuStreamCreateWithPriority.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint, ctypes.c_int)
+        driver.cuStreamDestroy_v2.argtypes = (ctypes.c_void_p,)
+        driver.cuStreamSynchronize.argtypes = (ctypes.c_void_p,)
+    except (OSError, AttributeError):
+        return None
+    return driver
 
 
 def _make_picking(model, **_backend_gains) -> Picking:
@@ -342,8 +358,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         # Shift+R includes the current viewer FPS in the recording.
         self._recorder = LiveMp4Recorder()
         self._deferred_simulation_stream: wp.Stream | None = None
-        self._deferred_simulation_raw_stream: Any | None = None
-        self._deferred_simulation_cuda_runtime: Any | None = None
         self._deferred_simulation_in_flight = False
         render_device = wp.get_device("cuda" if device is None else device)
         api = kwargs.get("api")
@@ -539,26 +553,15 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     @property
     def supports_simulation_render_overlap(self) -> bool:
         """Whether nonblocking CUDA simulation can overlap OptiX rendering."""
-        return self._supports_cuda_simulation_render_overlap()
-
-    def _supports_cuda_simulation_render_overlap(self) -> bool:
-        """Return whether nonblocking CUDA streams are available."""
-        if not self.device.is_cuda:
-            return False
-        try:
-            from cuda.bindings import runtime as cuda_runtime  # noqa: PLC0415
-        except ImportError:
-            return False
-        return hasattr(cuda_runtime, "cudaStreamCreateWithPriority")
+        return self.device.is_cuda and _load_cuda_stream_driver() is not None
 
     def synchronize_simulation_step(self) -> None:
         """Wait for a previously deferred simulation step to complete."""
         if self._deferred_simulation_in_flight:
-            error = self._deferred_simulation_cuda_runtime.cudaStreamSynchronize(self._deferred_simulation_raw_stream)[
-                0
-            ]
-            if int(error) != 0:
-                raise RuntimeError(f"Failed to synchronize the deferred simulation stream: {error}")
+            with wp.ScopedDevice(self.device):
+                error = _load_cuda_stream_driver().cuStreamSynchronize(self._deferred_simulation_stream.cuda_stream)
+            if error:
+                raise RuntimeError(f"Failed to synchronize the deferred simulation stream: CUDA error {error}")
             self._deferred_simulation_in_flight = False
 
     def _destroy_simulation_stream(self) -> None:
@@ -567,14 +570,15 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         stream = self._deferred_simulation_stream
         if stream is None:
             return
-        stream.device.runtime.core.wp_cuda_stream_unregister(stream.device.context, stream.cuda_stream)
-        stream.cuda_stream = None
-        self._deferred_simulation_stream = None
-        error = self._deferred_simulation_cuda_runtime.cudaStreamDestroy(self._deferred_simulation_raw_stream)[0]
-        self._deferred_simulation_raw_stream = None
-        self._deferred_simulation_cuda_runtime = None
-        if int(error) != 0:
-            raise RuntimeError(f"Failed to destroy the nonblocking CUDA stream: {error}")
+        pointer = stream.cuda_stream
+        with wp.ScopedDevice(self.device):
+            stream.device.runtime.core.wp_cuda_stream_unregister(stream.device.context, pointer)
+            # This Warp wrapper does not own the driver stream. Unregister it only once.
+            stream.cuda_stream = None
+            self._deferred_simulation_stream = None
+            error = _load_cuda_stream_driver().cuStreamDestroy_v2(pointer)
+        if error:
+            raise RuntimeError(f"Failed to destroy the nonblocking CUDA stream: CUDA error {error}")
 
     def launch_simulation_step(
         self,
@@ -601,24 +605,22 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         if self._deferred_simulation_in_flight:
             raise RuntimeError("The previous deferred simulation step must be synchronized first.")
         if self._deferred_simulation_stream is None:
-            from cuda.bindings import runtime as cuda_runtime  # noqa: PLC0415
-
+            driver = _load_cuda_stream_driver()
             with wp.ScopedDevice(self.device):
-                error, _least_priority, greatest_priority = cuda_runtime.cudaDeviceGetStreamPriorityRange()
-                if int(error) != 0:
-                    raise RuntimeError(f"Failed to query CUDA stream priorities: {error}")
-                error, raw_stream = cuda_runtime.cudaStreamCreateWithPriority(
-                    cuda_runtime.cudaStreamNonBlocking, greatest_priority
-                )
-                if int(error) != 0:
-                    raise RuntimeError(f"Failed to create a nonblocking CUDA stream: {error}")
+                priority = ctypes.c_int()
+                error = driver.cuCtxGetStreamPriorityRange(None, ctypes.byref(priority))
+                if error:
+                    raise RuntimeError(f"Failed to query CUDA stream priorities: CUDA error {error}")
+                pointer = ctypes.c_void_p()
+                nonblocking = 1  # CU_STREAM_NON_BLOCKING
+                error = driver.cuStreamCreateWithPriority(ctypes.byref(pointer), nonblocking, priority.value)
+                if error:
+                    raise RuntimeError(f"Failed to create a nonblocking CUDA stream: CUDA error {error}")
                 try:
-                    self._deferred_simulation_stream = wp.Stream(self.device, cuda_stream=int(raw_stream))
+                    self._deferred_simulation_stream = wp.Stream(self.device, cuda_stream=pointer.value)
                 except Exception:
-                    cuda_runtime.cudaStreamDestroy(raw_stream)
+                    driver.cuStreamDestroy_v2(pointer)
                     raise
-            self._deferred_simulation_raw_stream = raw_stream
-            self._deferred_simulation_cuda_runtime = cuda_runtime
 
         render_stream = wp.get_stream(self.device)
         simulation_stream = self._deferred_simulation_stream
