@@ -4370,10 +4370,11 @@ def rebasis_connect_rows_for_size(
     One thread per closure, after :func:`populate_connect_J_for_size` wrote the rows unnormalized (``defer``). The
     groups are the three point rows, a FIXED closure's three rotation rows and a REVOLUTE closure's two hinge rows.
     The rows of a group ``R`` (n x DOFs), their position errors and targets are rotated by the same orthonormal ``E``
-    (``R' = E R``), the eigenvectors of ``R R^T``, so the constraint set is unchanged and only the row directions
-    move. A direction the tree cannot move the closure along is then an exactly null row of its group however the
-    loop is oriented: on a planar loop the plane normal, and on a spatial loop such as a Sarrus linkage the hinge
-    normal that no joint turns. Built along fixed directions, such a row is weak but nonzero once the loop turns,
+    (``R' = E R``), the eigenvectors of ``R R^T``. The rotation alone keeps the constraint set and only moves the row
+    directions; the floors below then make a row inert, which drops its direction. A direction the tree cannot move
+    the closure along is then an exactly null row of its group however the loop is oriented: on a planar loop the
+    plane normal, and on a spatial loop such as a Sarrus linkage the hinge normal that no joint turns. Built along
+    fixed directions, such a row is weak but nonzero once the loop turns,
     and the normalization below scales it into a near copy of a live row with a conflicting target. The Gram matrix
     and the relative floor use only the DOFs that respond (not kinematic): a direction the closure can move only
     through a kinematic DOF is a null row too. A row is inert when ``|J|^2 <= 1e-8`` or when the norm of its
