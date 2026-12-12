@@ -619,6 +619,10 @@ class HydroelasticSDF:
         self.paired_samples = paired_samples
 
         self.n_shapes = n_shapes
+        # Lookup table of the pairs that the narrow phase keeps on ordinary contact and
+        # the key of each shape in it, or None.
+        self._filter_pairs: wp.array[wp.vec2i] | None = None
+        self._filter_shape_key: wp.array[wp.int32] | None = None
         self.max_num_shape_pairs = num_shape_pairs
         self.total_num_tiles = total_num_tiles
         self.total_num_active_tiles = total_num_active_tiles
@@ -809,6 +813,34 @@ class HydroelasticSDF:
                 "because it changes the generated kernels and reducer layout."
             )
 
+    @staticmethod
+    def _routed_pairs(model: Model, shape_pairs_filtered: wp.array[wp.vec2i] | None = None) -> np.ndarray:
+        """Return the shape pairs that use hydroelastic contact.
+
+        These are the candidate pairs of two hydroelastic shapes that are not
+        listed in :attr:`~newton.Model.shape_hydroelastic_filter_pairs`.
+
+        Args:
+            model: The simulation model.
+            shape_pairs_filtered: Explicit candidate pairs, when provided by the pipeline.
+
+        Returns:
+            Shape index pairs, shape [pair_count, 2].
+        """
+        is_hydroelastic = (model.shape_flags.numpy() & int(ShapeFlags.HYDROELASTIC)) != 0
+        if np.count_nonzero(is_hydroelastic) < 2:
+            return np.empty((0, 2), dtype=np.int32)
+        if shape_pairs_filtered is None:
+            # NXN and SAP do not read model.shape_contact_pairs, so size from the pairs
+            # they can emit. An assigned array must not shrink the buffer.
+            pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydroelastic)
+        else:
+            pairs = _shape_contact_pairs_for_mask(model, is_hydroelastic, shape_pairs=shape_pairs_filtered)
+        filter_pairs = model._shape_hydroelastic_filter_pairs
+        if len(filter_pairs) and len(pairs):
+            pairs = pairs[~filter_pairs.mask_pairs(pairs)]
+        return pairs
+
     @classmethod
     def _from_model(
         cls,
@@ -832,18 +864,7 @@ class HydroelasticSDF:
             HydroelasticSDF instance, or None if no hydroelastic shape pairs exist.
         """
         shape_flags = model.shape_flags.numpy()
-
-        # Check if any shapes have hydroelastic flag.
-        is_hydroelastic = (shape_flags & int(ShapeFlags.HYDROELASTIC)) != 0
-        if np.count_nonzero(is_hydroelastic) < 2:
-            return None
-
-        if shape_pairs_filtered is None:
-            # NXN and SAP do not read model.shape_contact_pairs, so size from the pairs
-            # they can emit. An assigned array must not shrink the buffer.
-            hydroelastic_pairs = _shape_contact_pair_broad_phase_topology(model).build_pairs(is_hydroelastic)
-        else:
-            hydroelastic_pairs = _shape_contact_pairs_for_mask(model, is_hydroelastic, shape_pairs=shape_pairs_filtered)
+        hydroelastic_pairs = cls._routed_pairs(model, shape_pairs_filtered)
         num_hydroelastic_pairs = len(hydroelastic_pairs)
 
         if num_hydroelastic_pairs == 0:
@@ -880,25 +901,24 @@ class HydroelasticSDF:
 
         # Count the grids that the broadphase actually traverses. Each pair
         # walks only its finer SDF and samples the other SDF at those points.
-        total_num_tiles = 0
-        total_num_active_tiles = 0
         shape_types = model.shape_type.numpy()
-        for shape_a, shape_b in hydroelastic_pairs:
-            sdf_idx_a = int(shape_sdf_index[shape_a])
-            sdf_idx_b = int(shape_sdf_index[shape_b])
-            # NarrowPhase sorts by type before routing pairs to hydroelastic.
-            if shape_types[shape_a] > shape_types[shape_b]:
-                sdf_idx_a, sdf_idx_b = sdf_idx_b, sdf_idx_a
-            # Match broadphase_collision_pairs_count(): equal-resolution pairs
-            # retain shape B as the traversal grid.
-            sdf_idx = sdf_idx_b
-            if texture_sdf_data[sdf_idx_b]["voxel_radius"] > texture_sdf_data[sdf_idx_a]["voxel_radius"]:
-                sdf_idx = sdf_idx_a
-            tex = coarse_textures[sdf_idx]
-            total_num_tiles += (tex.width - 1) * (tex.height - 1) * (tex.depth - 1)
-            total_num_active_tiles += int(texture_sdf_data[sdf_idx]["num_subgrids"])
+        sdf_idx_a = shape_sdf_index[hydroelastic_pairs[:, 0]]
+        sdf_idx_b = shape_sdf_index[hydroelastic_pairs[:, 1]]
+        # NarrowPhase sorts by type before routing pairs to hydroelastic.
+        swap = shape_types[hydroelastic_pairs[:, 0]] > shape_types[hydroelastic_pairs[:, 1]]
+        sdf_idx_a, sdf_idx_b = np.where(swap, sdf_idx_b, sdf_idx_a), np.where(swap, sdf_idx_a, sdf_idx_b)
+        # Match broadphase_collision_pairs_count(): equal-resolution pairs
+        # retain shape B as the traversal grid.
+        voxel_radius = texture_sdf_data["voxel_radius"]
+        sdf_idx = np.where(voxel_radius[sdf_idx_b] > voxel_radius[sdf_idx_a], sdf_idx_a, sdf_idx_b)
+        tiles = np.array(
+            [0 if tex is None else (tex.width - 1) * (tex.height - 1) * (tex.depth - 1) for tex in coarse_textures],
+            dtype=np.int64,
+        )
+        total_num_tiles = int(tiles[sdf_idx].sum())
+        total_num_active_tiles = int(texture_sdf_data["num_subgrids"][sdf_idx].sum(dtype=np.int64))
 
-        return cls(
+        hydroelastic_sdf = cls(
             num_shape_pairs=num_hydroelastic_pairs,
             total_num_tiles=total_num_tiles,
             total_num_active_tiles=total_num_active_tiles,
@@ -912,6 +932,14 @@ class HydroelasticSDF:
             deterministic=deterministic,
             paired_samples=model._sdf_texture_paired_samples,
         )
+        filter_pairs = model._shape_hydroelastic_filter_pairs
+        if len(filter_pairs):
+            hydroelastic_sdf._filter_pairs = wp.array(filter_pairs.lookup_table(), dtype=wp.vec2i, device=model.device)
+            # Pairs restored from a recording carry no shape keys.
+            shape_key = np.full(model.shape_count, -1, dtype=np.int32)
+            shape_key[: len(filter_pairs.shape_key)] = filter_pairs.shape_key
+            hydroelastic_sdf._filter_shape_key = wp.array(shape_key, dtype=wp.int32, device=model.device)
+        return hydroelastic_sdf
 
     def get_contact_surface(self) -> ContactSurfaceData | None:
         """Get hydroelastic :class:`ContactSurfaceData` for visualization.

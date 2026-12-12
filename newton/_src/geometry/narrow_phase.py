@@ -11,6 +11,7 @@ from typing import Any
 import warp as wp
 
 from ..core.types import MAXVAL, Devicelike
+from ..geometry.broad_phase_common import is_pair_excluded
 from ..geometry.collision_convex import ConvexQueryResult, create_write_convex_query_result
 from ..geometry.collision_core import (
     MINKOWSKI_CORE_RADIUS,
@@ -519,6 +520,7 @@ def create_narrow_phase_primitive_kernel(
     sparse_gjk_pairs: bool = False,
     hydroelastic_enabled: bool = False,
     _tetrahedron_separation: bool = False,
+    hydroelastic_filter_enabled: bool = False,
 ):
     """
     Create a kernel for fast analytical collision detection of primitive shapes.
@@ -534,6 +536,8 @@ def create_narrow_phase_primitive_kernel(
         sparse_gjk_pairs: Preserve broad-phase pair indices in the GJK buffer.
         hydroelastic_enabled: Route hydroelastic pairs to the SDF-SDF pipeline.
         _tetrahedron_separation: Reject distant four-vertex hulls using padded local bounds.
+        hydroelastic_filter_enabled: Keep pairs listed in the hydroelastic filter pairs
+            out of the SDF-SDF pipeline.
 
     Returns:
         A warp kernel for primitive collision detection
@@ -541,6 +545,8 @@ def create_narrow_phase_primitive_kernel(
     _module = f"narrow_phase_primitive_{writer_func.__name__}_{speculative}_{sparse_gjk_pairs}_{hydroelastic_enabled}"
     if _tetrahedron_separation:
         _module += "_tetrahedra"
+    if hydroelastic_filter_enabled:
+        _module += "_filtered"
 
     @wp.func(module=_module)
     def _check_unit_scale_sdf(
@@ -599,6 +605,8 @@ def create_narrow_phase_primitive_kernel(
         shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         shape_flags: wp.array[wp.int32],
+        hydroelastic_filter_pairs: wp.array[wp.vec2i],
+        hydroelastic_filter_shape_key: wp.array[wp.int32],
         shape_sdf_index: wp.array[wp.int32],
         shape_edge_range: wp.array[wp.vec2i],
         shape_unit_scale_sdf: wp.array[wp.int32],
@@ -663,7 +671,25 @@ def create_narrow_phase_primitive_kernel(
             if wp.static(hydroelastic_enabled):
                 is_hydro_a = (shape_flags[shape_a] & ShapeFlags.HYDROELASTIC) != 0
                 is_hydro_b = (shape_flags[shape_b] & ShapeFlags.HYDROELASTIC) != 0
-                if is_hydro_a and is_hydro_b and shape_pairs_sdf_sdf:
+                is_hydro_pair = is_hydro_a and is_hydro_b
+                if wp.static(hydroelastic_filter_enabled):
+                    if is_hydro_pair:
+                        lo = wp.min(shape_a, shape_b)
+                        hi = wp.max(shape_a, shape_b)
+                        key_lo = hydroelastic_filter_shape_key[lo]
+                        key_hi = hydroelastic_filter_shape_key[hi]
+                        filter_count = hydroelastic_filter_pairs.shape[0]
+                        # Two shapes of one replicated block share a table and are equally far from their keys.
+                        if key_lo >= 0 and key_hi >= 0 and lo - key_lo == hi - key_hi:
+                            is_hydro_pair = not is_pair_excluded(
+                                wp.vec2i(key_lo, key_hi), hydroelastic_filter_pairs, filter_count
+                            )
+                        if is_hydro_pair:
+                            # Pairs outside of blocks are stored with negated indices.
+                            is_hydro_pair = not is_pair_excluded(
+                                wp.vec2i(-hi - 1, -lo - 1), hydroelastic_filter_pairs, filter_count
+                            )
+                if is_hydro_pair and shape_pairs_sdf_sdf:
                     idx = wp.atomic_add(shape_pairs_sdf_sdf_count, 0, 1)
                     if idx < shape_pairs_sdf_sdf.shape[0]:
                         shape_pairs_sdf_sdf[idx] = wp.vec2i(shape_a, shape_b)
@@ -2947,6 +2973,7 @@ class NarrowPhase:
             sparse_gjk_pairs=self.sparse_gjk_pairs,
             hydroelastic_enabled=hydroelastic_sdf is not None,
             _tetrahedron_separation=self._tetrahedron_separation,
+            hydroelastic_filter_enabled=hydroelastic_sdf is not None and hydroelastic_sdf._filter_pairs is not None,
         )
         # GJK/MPR kernel handles remaining convex-convex pairs. Only models with cooked
         # support data select the accelerated support function; other models
@@ -3716,6 +3743,8 @@ class NarrowPhase:
                 shape_source,
                 shape_gap,
                 shape_flags,
+                None if self.hydroelastic_sdf is None else self.hydroelastic_sdf._filter_pairs,
+                None if self.hydroelastic_sdf is None else self.hydroelastic_sdf._filter_shape_key,
                 shape_sdf_index,
                 shape_edge_range,
                 self._shape_unit_scale_sdf,

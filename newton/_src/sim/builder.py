@@ -116,7 +116,7 @@ from .graph_coloring import (
     construct_particle_graph,
 )
 from .joint_mimic import _SUPPORTED_JOINT_TYPES
-from .model import Model, _pack_shape_pair_codes
+from .model import Model, _pack_shape_pair_codes, _ShapeHydroelasticFilterPairs
 from .rod import Rod
 from .shape_contact_pairs import _ShapeContactPairs
 from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
@@ -958,6 +958,10 @@ class ModelBuilder:
             compaction_policy="passthrough",
         ),
         "_shape_collision_filter_pairs": Model.AttributeSpec(
+            Model.AttributeFrequency.ONCE,
+            compaction_policy="passthrough",
+        ),
+        "_shape_hydroelastic_filter_pairs": Model.AttributeSpec(
             Model.AttributeFrequency.ONCE,
             compaction_policy="passthrough",
         ),
@@ -2026,6 +2030,8 @@ class ModelBuilder:
         self._shape_collision_filter_pairs: _BuilderShapeCollisionFilterPairs | list[tuple[int, int]] = (
             _BuilderShapeCollisionFilterPairs()
         )
+        self._shape_hydroelastic_filter_pairs = _BuilderShapeCollisionFilterPairs()
+        """Colliding pairs that use ordinary contact instead of hydroelastic contact."""
         self._merge_filter_template: tuple[list[tuple[int, int]], int, tuple[tuple[int, int], ...]] | None = None
         """Cache backing :meth:`_materialized_filter_template`, as ``(source, length, template)``."""
         self._custom_schema_epoch: int = 0
@@ -2637,6 +2643,33 @@ class ModelBuilder:
             shape_b: Second shape index
         """
         self._shape_collision_filter_pairs.append((min(shape_a, shape_b), max(shape_a, shape_b)))
+
+    def add_shape_hydroelastic_filter_pair(self, shape_a: int, shape_b: int) -> None:
+        """Add a hydroelastic filter pair in canonical order.
+
+        The pair still collides, but uses ordinary contact even when both shapes
+        are hydroelastic (see :attr:`ShapeConfig.is_hydroelastic`). A pair with a
+        shape that is not hydroelastic has no effect, and :meth:`finalize` warns
+        about it.
+
+        .. experimental::
+
+            ``add_shape_hydroelastic_filter_pair`` may change without the normal
+            deprecation period.
+
+        Args:
+            shape_a: First shape index
+            shape_b: Second shape index
+
+        Raises:
+            ValueError: If the two indices are equal or not shapes of this builder.
+        """
+        if shape_a == shape_b or not all(0 <= shape < self.shape_count for shape in (shape_a, shape_b)):
+            raise ValueError(
+                f"Invalid hydroelastic filter pair ({shape_a}, {shape_b}); "
+                f"expected two different shape indices in [0, {self.shape_count})."
+            )
+        self._shape_hydroelastic_filter_pairs.append((min(shape_a, shape_b), max(shape_a, shape_b)))
 
     @staticmethod
     def _default_filter_parent(joint_type: JointType, parent: int) -> bool:
@@ -4672,6 +4705,16 @@ class ModelBuilder:
             else:
                 self.body_qd.extend(wp.spatial_vector.from_buffer_copy(row) for row in body_qd)
 
+        if builder._shape_hydroelastic_filter_pairs:
+            template_pairs = builder._shape_hydroelastic_filter_pairs.template_pairs()
+            for world, shape_start in zip(worlds.tolist(), shape_starts.tolist(), strict=True):
+                self._shape_hydroelastic_filter_pairs.extend_offset(
+                    template_pairs,
+                    shape_start,
+                    world=world if world >= 0 else None,
+                    shape_count=builder.shape_count,
+                )
+
         for attr, spec in attribute_specs.items():
             if spec.compaction_policy in {"world_start", "passthrough"}:
                 continue
@@ -4919,7 +4962,8 @@ class ModelBuilder:
         non_lists = {
             name
             for name in declared_builder_attributes
-            if name != "_shape_collision_filter_pairs" and name not in list_attributes
+            if name not in ("_shape_collision_filter_pairs", "_shape_hydroelastic_filter_pairs")
+            and name not in list_attributes
         }
         if non_lists:
             raise RuntimeError(f"ModelBuilder merge attributes must remain lists: {sorted(non_lists)}")
@@ -16385,6 +16429,18 @@ class ModelBuilder:
         shape_gap_arr = np.asarray(self.shape_gap, dtype=np.float32)
 
         shape_collision_filter_packed = self._build_shape_collision_filter_packed()
+        shape_hydroelastic_filter_pairs = self._build_shape_hydroelastic_filter_pairs()
+        if shape_hydroelastic_filter_pairs:
+            unused_pairs = shape_hydroelastic_filter_pairs.count_pairs_outside(
+                (shape_flags_arr & ShapeFlags.HYDROELASTIC) != 0
+            )
+            if unused_pairs:
+                warnings.warn(
+                    f"{unused_pairs} hydroelastic filter pair(s) have no effect because one of their shapes "
+                    "is not hydroelastic.",
+                    NewtonWarning,
+                    stacklevel=_external_warning_stacklevel(),
+                )
         with wp.ScopedDevice(device):
             current_device = wp.get_device()
             sdf_texture_paired_samples = _resolve_paired_samples_flag(self.sdf_texture_paired_samples, current_device)
@@ -16396,6 +16452,7 @@ class ModelBuilder:
             m._deformable_visual_meshes, m._deformable_visual_skin_batches = self._finalize_deformable_visual_meshes()
             m._sdf_texture_paired_samples = sdf_texture_paired_samples
             m._set_shape_collision_filter_packed(shape_collision_filter_packed)  # pyright: ignore[reportPrivateUsage]
+            m._shape_hydroelastic_filter_pairs = shape_hydroelastic_filter_pairs
             m.requires_grad = requires_grad
 
             m.world_count = self.world_count
@@ -18115,7 +18172,23 @@ class ModelBuilder:
             Sorted unique packed pair codes ``(shape_a << 32) | shape_b`` with
             ``shape_a <= shape_b``, shape [pair_count].
         """
-        filter_pairs = self._shape_collision_filter_pairs
+        return self._pack_shape_filter_pairs(self._shape_collision_filter_pairs, self._weld_group_filter_pairs())
+
+    def _pack_shape_filter_pairs(
+        self,
+        filter_pairs: _BuilderShapeCollisionFilterPairs | list[tuple[int, int]],
+        extra_pairs: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Pack filter pairs into sorted unique pair codes.
+
+        Args:
+            filter_pairs: Builder filter pairs to validate and pack.
+            extra_pairs: Additional canonical pairs, shape [pair_count, 2].
+
+        Returns:
+            Sorted unique packed pair codes ``(shape_a << 32) | shape_b`` with
+            ``shape_a <= shape_b``, shape [pair_count].
+        """
         chunks: list[np.ndarray] = []
         if isinstance(filter_pairs, _BuilderShapeCollisionFilterPairs):
             explicit_pairs = tuple(self._iter_validated_shape_collision_filter_pairs(filter_pairs.explicit_pairs))
@@ -18140,9 +18213,8 @@ class ModelBuilder:
             pairs = tuple(self._iter_validated_shape_collision_filter_pairs(filter_pairs))
             if pairs:
                 chunks.append(np.asarray(pairs, dtype=np.int64).reshape((-1, 2)))
-        weld_pairs = self._weld_group_filter_pairs()
-        if weld_pairs.shape[0]:
-            chunks.append(weld_pairs)
+        if extra_pairs is not None and extra_pairs.shape[0]:
+            chunks.append(extra_pairs)
         if not chunks:
             return np.empty(0, dtype=np.int64)
         all_pairs = np.concatenate(chunks, axis=0)
@@ -18154,6 +18226,33 @@ class ModelBuilder:
         if codes.shape[0] > 1:
             codes = codes[np.concatenate(([True], codes[1:] != codes[:-1]))]
         return codes
+
+    def _build_shape_hydroelastic_filter_pairs(self) -> _ShapeHydroelasticFilterPairs:
+        """Build the hydroelastic filter store handed to :class:`Model`.
+
+        Pairs of a replicated builder stay one table per source builder instead
+        of one entry per copy.
+        """
+        filter_pairs = self._shape_hydroelastic_filter_pairs
+        # The variant shape rows that follow the shapes during finalize() are not shapes of the model.
+        shape_count = self._variant_shape_rows.start
+        blocks = filter_pairs.blocks
+        self._validate_compact_shape_collision_filter_blocks(blocks)
+        starts = np.array([block.shape_start for block in blocks], dtype=np.int64)
+        order = np.argsort(starts)
+        ends = starts[order] + np.array([block.shape_count for block in blocks], dtype=np.int64)[order]
+        if np.any(starts[order][1:] < ends[:-1]):
+            # Overlapping blocks cannot share per-shape keys.
+            return _ShapeHydroelasticFilterPairs(shape_count, self._pack_shape_filter_pairs(filter_pairs))
+        tables: dict[tuple[int, int], tuple[tuple[tuple[int, int], ...], int, list[int]]] = {}
+        for block in blocks:
+            table = tables.setdefault(
+                (id(block.local_pairs), block.shape_count), (block.local_pairs, block.shape_count, [])
+            )
+            table[2].append(block.shape_start)
+        return _ShapeHydroelasticFilterPairs(
+            shape_count, self._pack_shape_filter_pairs(list(filter_pairs.explicit_pairs)), tables.values()
+        )
 
     def _validate_compact_shape_collision_filter_blocks(self, compact_filter_blocks) -> None:
         shape_count = len(self.shape_type)
