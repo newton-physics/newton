@@ -5,6 +5,9 @@ import warp as wp
 
 from ...sim.tendon import TendonGuideType
 from ..tendon_kernels import (
+    TendonElasticity,
+    _material_damping,
+    _segment_compliance,
     tendon_body_pose,
     tendon_damping_bounds,
     tendon_damping_tangent,
@@ -92,7 +95,7 @@ def update_tendon_segment_diagnostics(
     seg_attachment_l_local: wp.array[wp.vec3],
     seg_attachment_r_local: wp.array[wp.vec3],
     seg_rest_length: wp.array[float],
-    seg_active_compliance: wp.array[float],
+    elasticity: TendonElasticity,
     seg_active_damping: wp.array[float],
     extension_start: wp.array[float],
     other_rates: wp.array[wp.vec2],
@@ -128,7 +131,7 @@ def update_tendon_segment_diagnostics(
     seg_attachment_r[seg] = attachment_r
     length = wp.length(attachment_r - attachment_l)
     length_rate = (length - seg_length_prev[seg]) / dt
-    compliance = wp.max(seg_active_compliance[seg], _MIN_TENDON_COMPLIANCE)
+    compliance = wp.max(_segment_compliance(elasticity, seg, seg_rest_length[seg]), _MIN_TENDON_COMPLIANCE)
     seg_material_tension[seg] = tendon_material_tension(length, seg_rest_length[seg], compliance)
     damping = seg_active_damping[seg]
     seg_damping_tension[seg] = tendon_damping_tension(
@@ -136,6 +139,8 @@ def update_tendon_segment_diagnostics(
         extension_start[seg],
         tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
         damping / dt,
+        seg_rest_length[seg],
+        _material_damping(elasticity, seg) / dt,
     )
 
 
@@ -153,7 +158,7 @@ def _tendon_span_tension(
     seg_rest_length: wp.array[float],
     seg_attachment_l_local: wp.array[wp.vec3],
     seg_attachment_r_local: wp.array[wp.vec3],
-    seg_active_compliance: wp.array[float],
+    elasticity: TendonElasticity,
     seg_active_damping: wp.array[float],
     extension_start: wp.array[float],
     other_rates: wp.array[wp.vec2],
@@ -169,7 +174,7 @@ def _tendon_span_tension(
     rest_length = seg_rest_length[seg]
     if length <= 1.0e-8:
         return 0.0
-    compliance = wp.max(seg_active_compliance[seg], _MIN_TENDON_COMPLIANCE)
+    compliance = wp.max(_segment_compliance(elasticity, seg, seg_rest_length[seg]), _MIN_TENDON_COMPLIANCE)
     length_rate = tendon_segment_length_rate_from_poses(
         dt,
         body_q,
@@ -196,6 +201,8 @@ def _tendon_span_tension(
             extension_start[seg],
             tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
             damping / dt,
+            seg_rest_length[seg],
+            _material_damping(elasticity, seg) / dt,
         ),
         0.0,
     )
@@ -217,7 +224,7 @@ def _rolling_spin_axis_component(
     seg_rest_length: wp.array[float],
     seg_attachment_l_local: wp.array[wp.vec3],
     seg_attachment_r_local: wp.array[wp.vec3],
-    seg_active_compliance: wp.array[float],
+    elasticity: TendonElasticity,
     seg_active_damping: wp.array[float],
     extension_start: wp.array[float],
     other_rates: wp.array[wp.vec2],
@@ -273,7 +280,7 @@ def _rolling_spin_axis_component(
             seg_rest_length,
             seg_attachment_l_local,
             seg_attachment_r_local,
-            seg_active_compliance,
+            elasticity,
             seg_active_damping,
             extension_start,
             other_rates,
@@ -320,7 +327,7 @@ def evaluate_tendon_force_hessians(
     seg_rest_length: wp.array[float],
     seg_attachment_l_local: wp.array[wp.vec3],
     seg_attachment_r_local: wp.array[wp.vec3],
-    seg_active_compliance: wp.array[float],
+    elasticity: TendonElasticity,
     seg_active_damping: wp.array[float],
     extension_start: wp.array[float],
     other_rates: wp.array[wp.vec2],
@@ -361,7 +368,7 @@ def evaluate_tendon_force_hessians(
             continue
         direction = direction / length
 
-        compliance = wp.max(seg_active_compliance[seg], _MIN_TENDON_COMPLIANCE)
+        compliance = wp.max(_segment_compliance(elasticity, seg, seg_rest_length[seg]), _MIN_TENDON_COMPLIANCE)
 
         rest_length = seg_rest_length[seg]
         length_rate = tendon_segment_length_rate_from_poses(
@@ -389,6 +396,8 @@ def evaluate_tendon_force_hessians(
             extension_start[seg],
             tendon_damping_bounds(damping * length_rate, damping, other_rates[seg]),
             damping / dt,
+            seg_rest_length[seg],
+            _material_damping(elasticity, seg) / dt,
         )
         tension = wp.max(tension, 0.0)
 
@@ -396,7 +405,14 @@ def evaluate_tendon_force_hessians(
             continue
 
         tangent_damping = tendon_damping_tangent(
-            stretch, extension_start[seg], length_rate, other_rates[seg], dt, damping
+            stretch,
+            extension_start[seg],
+            length_rate,
+            other_rates[seg],
+            dt,
+            damping,
+            rest_length,
+            _material_damping(elasticity, seg),
         )
         if body_l == body_r:
             # Both endpoints ride this body: the endpoint forces and their base
@@ -418,7 +434,7 @@ def evaluate_tendon_force_hessians(
                 seg_rest_length,
                 seg_attachment_l_local,
                 seg_attachment_r_local,
-                seg_active_compliance,
+                elasticity,
                 seg_active_damping,
                 extension_start,
                 other_rates,
@@ -446,7 +462,7 @@ def evaluate_tendon_force_hessians(
                 seg_rest_length,
                 seg_attachment_l_local,
                 seg_attachment_r_local,
-                seg_active_compliance,
+                elasticity,
                 seg_active_damping,
                 extension_start,
                 other_rates,
@@ -498,7 +514,7 @@ def evaluate_tendon_force_hessians(
                 seg_rest_length,
                 seg_attachment_l_local,
                 seg_attachment_r_local,
-                seg_active_compliance,
+                elasticity,
                 seg_active_damping,
                 extension_start,
                 other_rates,

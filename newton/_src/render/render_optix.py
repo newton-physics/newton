@@ -3,8 +3,9 @@
 
 """Camera traversal of :attr:`Model.optix_shapes`, with the Warp traversal signatures.
 
-``bvh_shapes_id`` is the OptiX instance structure and ``bvh_shapes_group_roots`` holds
-:attr:`OptixShapes.world_planes` flattened; the other Warp BVH arguments are unused.
+``bvh_shapes_id`` is the ``wp.uint64`` traversable ID of the OptiX instance structure.
+``bvh_shapes_group_roots`` holds flattened :attr:`OptixShapes.world_planes`.
+The other Warp BVH arguments are unused.
 """
 
 from __future__ import annotations
@@ -25,7 +26,11 @@ def create_closest_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function
     from ..geometry.optix import ray_interval, wo, world_offset  # noqa: PLC0415
 
     grid, extent, world_count = shapes.grid, shapes.extent, shapes.world_count
+    # Warp retains kernel closures. Capture only the constants needed for traversal.
+    global_planes = shapes.planes
     planes_per_world = shapes.world_planes.shape[1]
+    has_instances = shapes.has_instances
+    traversal_count = 2 if config.enable_global_world and shapes.has_global_instances else 1
 
     @wp.func
     def plane_hit(
@@ -64,7 +69,7 @@ def create_closest_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
         shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_mesh_data_ids: wp.array[wp.int32],
         mesh_data: wp.array[MeshData],
         gaussians_data: wp.array[Gaussian.Data],
@@ -74,17 +79,17 @@ def create_closest_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function
     ) -> raytrace.ClosestHit:
         # Planes first: a nearer hit shortens the traversals.
         if wp.static(config.enable_global_world):
-            for p in range(wp.static(len(shapes.planes))):
-                hit = plane_hit(hit, wp.static(shapes.planes[p]), shape_sizes, shape_transforms, origin, direction)
+            for p in range(wp.static(len(global_planes))):
+                hit = plane_hit(hit, wp.static(global_planes[p]), shape_sizes, shape_transforms, origin, direction)
         for p in range(wp.static(planes_per_world)):
             si = bvh_shapes_group_roots[world_index * wp.static(planes_per_world) + p]
             if si >= 0:
                 hit = plane_hit(hit, si, shape_sizes, shape_transforms, origin, direction)
         # Unrolled: dynamic traversal loops miscompile with warp-optix 0.3.0.
-        for i in range(wp.static(2 if config.enable_global_world and shapes.has_global_instances else 1)):
+        for i in range(wp.static(traversal_count)):
             world = wp.where(i == 1, wp.static(world_count), world_index)
             interval = ray_interval(origin, direction, wp.static(extent), hit.distance)
-            if wp.static(shapes.has_instances) and interval[1] >= interval[0]:
+            if wp.static(has_instances) and interval[1] >= interval[0]:
                 packed_origin = origin + world_offset(world, wp.static(grid), wp.static(extent))
                 flags = wp.uint32(0)
                 if wp.static(config.enable_backface_culling):
@@ -138,7 +143,10 @@ def create_first_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function:
     from ..geometry.optix import ray_interval, wo, world_offset  # noqa: PLC0415
 
     grid, extent, world_count = shapes.grid, shapes.extent, shapes.world_count
+    global_planes = shapes.planes
     planes_per_world = shapes.world_planes.shape[1]
+    has_instances = shapes.has_instances
+    traversal_count = 2 if config.enable_global_world and shapes.has_global_instances else 1
 
     @wp.func
     def plane_blocks(
@@ -169,15 +177,15 @@ def create_first_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function:
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
         shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         origin: wp.vec3f,
         direction: wp.vec3f,
         max_dist: wp.float32,
     ) -> wp.bool:
         if wp.static(config.enable_global_world):
-            for p in range(wp.static(len(shapes.planes))):
+            for p in range(wp.static(len(global_planes))):
                 if plane_blocks(
-                    wp.static(shapes.planes[p]), shape_sizes, shape_transforms, origin, direction, max_dist
+                    wp.static(global_planes[p]), shape_sizes, shape_transforms, origin, direction, max_dist
                 ):
                     return True
         for p in range(wp.static(planes_per_world)):
@@ -186,10 +194,10 @@ def create_first_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function:
                 if plane_blocks(si, shape_sizes, shape_transforms, origin, direction, max_dist):
                     return True
         # Unrolled: dynamic traversal loops miscompile with warp-optix 0.3.0.
-        for i in range(wp.static(2 if config.enable_global_world and shapes.has_global_instances else 1)):
+        for i in range(wp.static(traversal_count)):
             world = wp.where(i == 1, wp.static(world_count), world_index)
             interval = ray_interval(origin, direction, wp.static(extent), max_dist)
-            if wp.static(shapes.has_instances) and interval[1] >= interval[0]:
+            if wp.static(has_instances) and interval[1] >= interval[0]:
                 packed_origin = origin + world_offset(world, wp.static(grid), wp.static(extent))
                 if wo.accel_query_ray_anyhit(bvh_shapes_id, packed_origin, direction, interval[1], interval[0], 255):
                     return True

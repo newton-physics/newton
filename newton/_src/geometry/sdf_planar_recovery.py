@@ -38,7 +38,7 @@ def _to_mesh(xform: wp.transform, inv_scale: wp.vec3, point: wp.vec3) -> wp.vec3
 
 
 @wp.func
-def _axis_segment(mesh_id: wp.uint64, local_start: wp.vec3, local_end: wp.vec3):
+def _axis_segment(mesh_id: wp.handle, local_start: wp.vec3, local_end: wp.vec3):
     delta = local_end - local_start
     length = wp.length(delta)
     return wp.mesh_query_ray(mesh_id, local_start, delta / length, length)
@@ -47,7 +47,7 @@ def _axis_segment(mesh_id: wp.uint64, local_start: wp.vec3, local_end: wp.vec3):
 @wp.func_native("""
 return wp::mesh_query_inside_parity(mesh_id, point, wp::vec3(1.0f, 1.0f, 1.0f), 1, 0.1f) < 0.0f;
 """)
-def _mesh_contains(mesh_id: wp.uint64, point: wp.vec3) -> bool:
+def _mesh_contains(mesh_id: wp.handle, point: wp.vec3) -> bool:
     """Use Warp's parity test directly when a closest triangle is unnecessary."""
     ...
 
@@ -77,7 +77,7 @@ def _add_support(support: _Support, point: wp.vec3, projection: float) -> _Suppo
 
 @wp.func
 def _bounding_face_support(
-    mesh_id: wp.uint64, direction: wp.vec3, low: wp.vec3, high: wp.vec3, scale: wp.vec3, axis: int, tolerance: float
+    mesh_id: wp.handle, direction: wp.vec3, low: wp.vec3, high: wp.vec3, scale: wp.vec3, axis: int, tolerance: float
 ) -> _Support:
     """Certify an isolated support vertex near a bounding face, or request a full search."""
     bound = 0.5 * (wp.dot(direction, low + high) + wp.dot(wp.abs(direction), high - low))
@@ -111,7 +111,7 @@ def _bounding_face_support(
 
 
 @wp.func
-def _on_mesh_surface(mesh_id: wp.uint64, local: wp.vec3, scale: wp.vec3, inverse_scale: wp.vec3, tolerance: float):
+def _on_mesh_surface(mesh_id: wp.handle, local: wp.vec3, scale: wp.vec3, inverse_scale: wp.vec3, tolerance: float):
     hit = wp.mesh_query_point_no_sign(mesh_id, local, 4.0 * tolerance * wp.max(inverse_scale))
     if not hit.result:
         return False
@@ -120,7 +120,7 @@ def _on_mesh_surface(mesh_id: wp.uint64, local: wp.vec3, scale: wp.vec3, inverse
 
 
 @wp.func
-def _aabb_surface_too_thick(wall_id: wp.uint64, wall_scale: wp.vec3, probe_extent: wp.vec3) -> bool:
+def _aabb_surface_too_thick(wall_id: wp.handle, wall_scale: wp.vec3, probe_extent: wp.vec3) -> bool:
     """Reject a small mesh when all of its triangles lie on distant AABB planes."""
     mesh = wp.mesh_get(wall_id)
     # Keep the scan bounded to the size of a triangulated box.
@@ -154,8 +154,8 @@ def _aabb_surface_too_thick(wall_id: wp.uint64, wall_scale: wp.vec3, probe_exten
 
 @wp.func
 def planar_exit(
-    wall_id: wp.uint64,
-    probe_id: wp.uint64,
+    wall_id: wp.handle,
+    probe_id: wp.handle,
     probe_pose: wp.transform,
     wall_scale: wp.vec3,
     probe_scale: wp.vec3,
@@ -501,7 +501,7 @@ def get_compute_planar_recovery_contacts(writer_func):
         count: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         mesh_properties: wp.array[int],
         mesh_boundary_flags: wp.array[wp.uint8],
         shape_boundary_start: wp.array[int],
@@ -559,7 +559,7 @@ def get_compute_planar_recovery_contacts(writer_func):
                 continue
             wall_id = shape_source[wall]
             probe_id = shape_source[probe]
-            if wall_id == wp.uint64(0) or probe_id == wp.uint64(0):
+            if not wall_id or not probe_id:
                 continue
             X_ww = shape_transform[wall]
             X_wp = shape_transform[probe]

@@ -1,0 +1,1 @@
+Fix `SolverSteel` reading uninitialized velocities and accelerations for a joint whose parent is a body that no joint places (a link without a joint), which gave NaN or run-to-run different joint velocities; such a parent now acts as a world-fixed frame at its `body_q` pose in the joint's kinematics and dynamics.

@@ -1668,9 +1668,11 @@ class Mesh:
         *,
         requires_grad: bool = False,
         bvh_constructor: str | None = None,
-    ) -> wp.uint64:
+    ) -> wp.handle:
         """
         Construct a simulation-ready Warp Mesh object from the mesh data and return its ID.
+
+        Declare a ``wp.handle`` parameter when passing the returned ID to a Warp kernel.
 
         The Warp Mesh is cached per device, so repeated calls (e.g. when the same
         geometry object is shared by several builders through
@@ -2604,7 +2606,7 @@ class Gaussian:
         opacities: wp.array[wp.float32]
         sh_coeffs: wp.array2d[wp.float32]
         sh_color_space: wp.int32
-        bvh_id: wp.uint64
+        bvh_id: wp.handle
         min_response: wp.float32
         sorting_mode: wp.int32
 
