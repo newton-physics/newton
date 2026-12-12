@@ -266,13 +266,26 @@ class _SleepState:
         """Build conservative islands and propagate input wake events."""
         model = self.model
         device = model.device
-        self.root_awake.zero_()
-        self.root_veto.zero_()
-        self.root_supported.zero_()
-        self.root_ready.fill_(1)
-        self.old_group_wake.zero_()
-        self.incomplete.zero_()
-        wp.launch(_reset_parent, self.parent.size, [self.parent], device=device)
+        # One launch resets the per-node island state, instead of five fills, a one-element fill and a launch.
+        if not self.parent.size:
+            # no node to carry the reset of the one-element flags
+            self.incomplete.zero_()
+            self.solver._propagation_dynamics_active.zero_()
+        wp.launch(
+            _reset_islands,
+            self.parent.size,
+            [
+                self.parent,
+                self.root_awake,
+                self.root_veto,
+                self.root_supported,
+                self.root_ready,
+                self.old_group_wake,
+                self.incomplete,
+                self.solver._propagation_dynamics_active,
+            ],
+            device=device,
+        )
         if contacts is not None:
             wp.launch(
                 _join_contacts,
@@ -290,16 +303,30 @@ class _SleepState:
                 ],
                 device=device,
             )
-        wp.launch(_compress, self.parent.size, [self.parent], device=device)
-        wp.copy(self.wake_parent, self.parent)
+        wp.launch(_compress_and_copy, self.parent.size, [self.parent, self.wake_parent], device=device)
         wp.launch(
             _join_previous, self.parent.size, [self.art_awake, self.previous_root, self.wake_parent], device=device
         )
         wp.launch(_compress, self.parent.size, [self.wake_parent], device=device)
+        # Per-articulation inputs in one launch: awake and anchored flags of the island, and the vetoes of
+        # pinned articulations, changed model properties (consumed here) and gravity changes. They only raise
+        # per-root flags that nothing reads before _contact_boundaries and _veto_unsafe_islands.
         wp.launch(
-            _input_components,
+            _input_articulations,
             self.parent.size,
-            [self.parent, self.anchored, self.art_awake, self.root_awake, self.root_supported],
+            [
+                self.parent,
+                self.anchored,
+                self.art_awake,
+                self.pinned,
+                self.changed,
+                model.gravity,
+                self.last_gravity,
+                self.gravity_world,
+                self.root_awake,
+                self.root_supported,
+                self.root_veto,
+            ],
             device=device,
         )
         wp.launch(
@@ -340,15 +367,6 @@ class _SleepState:
                 self.valid,
                 self.root_veto,
             ],
-            device=device,
-        )
-        wp.launch(_veto_pinned, self.parent.size, [self.parent, self.pinned, self.root_veto], device=device)
-        wp.launch(_veto_pinned, self.parent.size, [self.parent, self.changed, self.root_veto], device=device)
-        self.changed.zero_()
-        wp.launch(
-            _gravity_change,
-            self.parent.size,
-            [model.gravity, self.last_gravity, self.gravity_world, self.parent, self.root_veto],
             device=device,
         )
         if contacts is not None:
@@ -420,7 +438,7 @@ class _SleepState:
         )
         solver = self.solver
         skip = int(self.skip_constraints and self.skip_dynamics)
-        solver._propagation_dynamics_active.zero_()
+        # solver._propagation_dynamics_active was cleared by _reset_islands; no kernel in between reads it.
         wp.launch(
             _articulation_activity,
             self.parent.size,
@@ -449,23 +467,21 @@ class _SleepState:
             [self.joint_skip_art, skip, self.art_awake, solver._dynamics_joint_active],
             device=device,
         )
-        wp.launch(
-            _entity_activity,
-            model.body_count,
-            [self.body_nodes, skip, self.art_awake, solver._dynamics_body_active],
-            device=device,
-        )
         if self.skip_constraints:
+            # The three per-body masks in one launch.
             wp.launch(
-                _frozen_bodies,
+                _body_activity,
                 model.body_count,
-                [self.body_nodes, self.art_awake, self.asleep_steps, self.frozen_bodies],
-                device=device,
-            )
-            wp.launch(
-                _contact_response_mask,
-                model.body_count,
-                [self.body_nodes, self.art_awake, self.solver._body_has_response_dofs, self.contact_response_mask],
+                [
+                    self.body_nodes,
+                    skip,
+                    self.art_awake,
+                    self.asleep_steps,
+                    self.solver._body_has_response_dofs,
+                    solver._dynamics_body_active,
+                    self.frozen_bodies,
+                    self.contact_response_mask,
+                ],
                 device=device,
             )
             if self.limit_q_index is not None:
@@ -475,6 +491,13 @@ class _SleepState:
                     [self.dof_art, self.art_awake, self.solver._joint_limit_q_index, self.limit_q_index],
                     device=device,
                 )
+        else:
+            wp.launch(
+                _entity_activity,
+                model.body_count,
+                [self.body_nodes, skip, self.art_awake, solver._dynamics_body_active],
+                device=device,
+            )
 
     def parent_wrench_history_mask(self, active, dt, requested):
         """Mask the active articulations whose wrench this step computes: all if requested, else those near sleep."""
@@ -606,9 +629,20 @@ class _SleepState:
         wp.launch(
             _publish_components,
             self.parent.size,
-            [self.parent, self.root_ready, self.art_awake, self.previous_root, self.asleep_steps, self.step_stamp],
+            [
+                self.parent,
+                self.root_ready,
+                self.art_awake,
+                self.previous_root,
+                self.asleep_steps,
+                self.step_stamp,
+                self.valid,
+            ],
             device=device,
         )
+        if not self.parent.size:
+            self.valid.fill_(1)  # no node to mark the history valid
+        # Each freeze kernel also records its output as the next step's "last" state, instead of a copy afterwards.
         wp.launch(
             _freeze_coords,
             model.joint_coord_count,
@@ -620,6 +654,7 @@ class _SleepState:
                 self.root_veto,
                 state_in.joint_q,
                 state_out.joint_q,
+                self.last_q,
             ],
             device=device,
         )
@@ -635,6 +670,7 @@ class _SleepState:
                 state_out.joint_qd,
                 state_aug._joint_qdd,
                 self.solver._v_out,
+                self.last_qd,
             ],
             device=device,
         )
@@ -652,34 +688,17 @@ class _SleepState:
                 state_out.body_qd,
                 self.body_awake,
                 self.body_island,
+                self.last_parent_wrench_history_active,
+                self.parent_wrenches,
+                self.last_body_q,
+                self.last_body_qd,
+                self.last_parent_wrenches,
             ],
             device=device,
         )
         if model.body_count:
-            # A frozen body keeps the last computed joint wrench from before or at the step it fell asleep.
-            wp.launch(
-                _freeze_parent_wrenches,
-                model.body_count,
-                [
-                    self.body_nodes,
-                    self.parent,
-                    self.art_awake,
-                    self.step_asleep,
-                    self.root_veto,
-                    self.last_parent_wrench_history_active,
-                    self.last_parent_wrenches,
-                    self.parent_wrenches,
-                ],
-                device=device,
-            )
-            wp.copy(self.last_parent_wrenches, self.parent_wrenches)
             wp.copy(self.last_parent_wrench_history_active, self.parent_wrench_history_active)
-        wp.copy(self.last_q, state_out.joint_q)
-        wp.copy(self.last_qd, state_out.joint_qd)
-        wp.copy(self.last_body_q, state_out.body_q)
-        wp.copy(self.last_body_qd, state_out.body_qd)
         wp.copy(self.last_gravity, model.gravity)
-        self.valid.fill_(1)
 
 
 @wp.func
@@ -845,9 +864,30 @@ def _wake_world_bodies(
 
 
 @wp.kernel(enable_backward=False)
-def _reset_parent(parent: wp.array[int]):
+def _reset_islands(
+    parent: wp.array[int],
+    root_awake: wp.array[int],
+    root_veto: wp.array[int],
+    root_supported: wp.array[int],
+    root_ready: wp.array[int],
+    old_group_wake: wp.array[int],
+    incomplete: wp.array[int],
+    any_sleepable_active: wp.array[int],
+):
+    """Start the island build: every node its own root, per-root flags at their defaults, no incomplete join.
+
+    Thread 0 also clears the two one-element flags that the kernels of ``begin`` raise with ``atomic_max``.
+    """
     i = wp.tid()
     parent[i] = i
+    root_awake[i] = 0
+    root_veto[i] = 0
+    root_supported[i] = 0
+    root_ready[i] = 1
+    old_group_wake[i] = 0
+    if i == 0:
+        incomplete[0] = 0
+        any_sleepable_active[0] = 0
 
 
 @wp.kernel(enable_backward=False)
@@ -892,16 +932,47 @@ def _compress(parent: wp.array[int]):
 
 
 @wp.kernel(enable_backward=False)
-def _input_components(
+def _compress_and_copy(parent: wp.array[int], copy: wp.array[int]):
+    """:func:`_compress`, and the compressed forest also written to ``copy``.
+
+    Every thread writes the root of its node, which no thread changes, so ``copy`` equals ``parent`` afterwards.
+    """
+    i = wp.tid()
+    root = _root(parent, i)
+    parent[i] = root
+    copy[i] = root
+
+
+@wp.kernel(enable_backward=False)
+def _input_articulations(
     parent: wp.array[int],
     anchored: wp.array[int],
     awake: wp.array[int],
+    pinned: wp.array[int],
+    changed: wp.array[int],
+    gravity: wp.array[wp.vec3],
+    last_gravity: wp.array[wp.vec3],
+    gravity_world: wp.array[int],
     root_awake: wp.array[int],
     supported: wp.array[int],
+    veto: wp.array[int],
 ):
+    """Raise the per-island flags that depend on one articulation.
+
+    The island is awake if the articulation is and supported if it is anchored; a pinned articulation, a changed
+    model property (the ``changed`` entry is consumed here) and a gravity change of its world veto its sleep.
+    """
     i = wp.tid()
-    wp.atomic_max(root_awake, parent[i], awake[i])
-    wp.atomic_max(supported, parent[i], anchored[i])
+    root = parent[i]
+    wp.atomic_max(root_awake, root, awake[i])
+    wp.atomic_max(supported, root, anchored[i])
+    if pinned[i] != 0:
+        wp.atomic_max(veto, root, 1)
+    if changed[i] != 0:
+        wp.atomic_max(veto, root, 1)
+        changed[i] = 0
+    if _nonzero(wp.length(gravity[gravity_world[i]] - last_gravity[gravity_world[i]])):
+        wp.atomic_max(veto, root, 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -958,26 +1029,6 @@ def _input_dofs(
     if nodes[i] >= 0:
         if force[i] != 0.0 or ke[i] != 0.0 or kd[i] != 0.0 or spring[i] != 0.0 or (valid[0] != 0 and qd[i] != last[i]):
             wp.atomic_max(veto, parent[nodes[i]], 1)
-
-
-@wp.kernel(enable_backward=False)
-def _veto_pinned(parent: wp.array[int], pinned: wp.array[int], veto: wp.array[int]):
-    i = wp.tid()
-    if pinned[i] != 0:
-        wp.atomic_max(veto, parent[i], 1)
-
-
-@wp.kernel(enable_backward=False)
-def _gravity_change(
-    gravity: wp.array[wp.vec3],
-    last: wp.array[wp.vec3],
-    world: wp.array[int],
-    parent: wp.array[int],
-    veto: wp.array[int],
-):
-    i = wp.tid()
-    if _nonzero(wp.length(gravity[world[i]] - last[world[i]])):
-        wp.atomic_max(veto, parent[i], 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -1190,10 +1241,13 @@ def _publish_components(
     previous: wp.array[int],
     asleep: wp.array[int],
     step_stamp: wp.array[int],
+    valid: wp.array[int],
 ):
     i = wp.tid()
     if i == 0:
         step_stamp[0] += 1
+        # The "last" state the freeze kernels record after this launch is valid for the next step.
+        valid[0] = 1
     awake[i] = 1 - ready[parent[i]]
     previous[i] = parent[i]
     if awake[i] == 0:
@@ -1217,10 +1271,12 @@ def _freeze_coords(
     veto: wp.array[int],
     source: wp.array[float],
     target: wp.array[float],
+    last: wp.array[float],
 ):
     i = wp.tid()
     if nodes[i] >= 0 and _frozen(nodes[i], parent, awake, step_asleep, veto):
         target[i] = source[i]
+    last[i] = target[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -1233,12 +1289,14 @@ def _freeze_dofs(
     qd: wp.array[float],
     qdd: wp.array[float],
     v: wp.array[float],
+    last: wp.array[float],
 ):
     i = wp.tid()
     if nodes[i] >= 0 and _frozen(nodes[i], parent, awake, step_asleep, veto):
         qd[i] = 0.0
         qdd[i] = 0.0
         v[i] = 0.0
+    last[i] = qd[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -1259,7 +1317,17 @@ def _freeze_bodies(
     qd: wp.array[wp.spatial_vector],
     body_awake: wp.array[int],
     body_island: wp.array[int],
+    wrench_source_current: wp.array[int],
+    wrench: wp.array[wp.spatial_vector],
+    last_q: wp.array[wp.transform],
+    last_qd: wp.array[wp.spatial_vector],
+    last_wrench: wp.array[wp.spatial_vector],
 ):
+    """Freeze the pose, velocity and parent wrench of a sleeping body and record them as the last state.
+
+    A frozen body keeps the last computed joint wrench from before or at the step it fell asleep; a body whose
+    last wrench was skipped keeps this step's, which the history mask computed.
+    """
     i = wp.tid()
     node = nodes[i]
     if node >= 0:
@@ -1268,6 +1336,11 @@ def _freeze_bodies(
         if _frozen(node, parent, awake, step_asleep, veto):
             target[i] = source[i]
             qd[i] = wp.spatial_vector()
+            if wrench_source_current[node] != 0:
+                wrench[i] = last_wrench[i]
+    last_q[i] = target[i]
+    last_qd[i] = qd[i]
+    last_wrench[i] = wrench[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -1284,24 +1357,6 @@ def _parent_wrench_history_active(
     history_active[i] = 0
     if active[i] != 0 and (requested != 0 or quiet_age[i] > 0.0 or quiet_age[i] + dt >= quiet_time):
         history_active[i] = 1
-
-
-@wp.kernel(enable_backward=False)
-def _freeze_parent_wrenches(
-    nodes: wp.array[int],
-    parent: wp.array[int],
-    awake: wp.array[int],
-    step_asleep: wp.array[int],
-    veto: wp.array[int],
-    source_current: wp.array[int],
-    source: wp.array[wp.spatial_vector],
-    target: wp.array[wp.spatial_vector],
-):
-    # A body whose last wrench was skipped keeps this step's, which the history mask computed.
-    i = wp.tid()
-    node = nodes[i]
-    if node >= 0 and source_current[node] != 0 and _frozen(node, parent, awake, step_asleep, veto):
-        target[i] = source[i]
 
 
 @wp.func
@@ -1406,24 +1461,30 @@ def _veto_unsafe_islands(
 
 
 @wp.kernel(enable_backward=False)
-def _frozen_bodies(nodes: wp.array[int], awake: wp.array[int], asleep: wp.array[int], frozen: wp.array[int]):
-    """Bodies whose poses, contacts and friction history repeat: asleep now and through the previous step."""
-    i = wp.tid()
-    frozen[i] = 0
-    if nodes[i] >= 0 and awake[nodes[i]] == 0 and asleep[nodes[i]] >= 1:
-        frozen[i] = 1
-
-
-@wp.kernel(enable_backward=False)
-def _contact_response_mask(
+def _body_activity(
     nodes: wp.array[int],
+    skip: int,
     awake: wp.array[int],
+    asleep: wp.array[int],
     response: wp.array[int],
+    active: wp.array[int],
+    frozen: wp.array[int],
     mask: wp.array[int],
 ):
+    """Per-body masks of the step.
+
+    ``active``: the body's dynamics run (as :func:`_entity_activity`). ``frozen``: its pose, contacts and friction
+    history repeat, because it is asleep now and was through the previous step. ``mask``: it responds to contacts.
+    """
     i = wp.tid()
+    active[i] = 1
+    frozen[i] = 0
     mask[i] = response[i]
     if nodes[i] >= 0 and awake[nodes[i]] == 0:
+        if skip != 0:
+            active[i] = 0
+        if asleep[nodes[i]] >= 1:
+            frozen[i] = 1
         mask[i] = 0
 
 

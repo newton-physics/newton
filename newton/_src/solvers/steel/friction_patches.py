@@ -169,8 +169,12 @@ def _prepare(
     recovery_phi: wp.array[float],
     frame: _PatchFrame,
     patches: FrictionPatches,
+    flood_pair_count: wp.array[int],
 ):
     c = wp.tid()
+    if c == 0:
+        # Start of the step's flood pair list; nothing reads the count before _list_flood_pairs.
+        flood_pair_count[0] = 0
     frame.indices[c] = c
     frame.keys[c] = wp.int64(0x7FFFFFFFFFFFFFFF)
     frame.owner[c] = -1
@@ -1630,6 +1634,7 @@ class _FrictionPatchState:
                 recovery_phi,
                 self.current,
                 self.view,
+                self._flood_pair_count,
             ],
             device=model.device,
         )
@@ -1651,7 +1656,6 @@ class _FrictionPatchState:
         # tests can compare them.
         flooded = model.device.is_cuda and getattr(self, "device_flood", True)
         if flooded:
-            self._flood_pair_count.zero_()
             wp.launch(
                 _list_flood_pairs,
                 dim=self.capacity,
@@ -1772,8 +1776,9 @@ def patch_normal_load(parents: wp.array2d[int], impulses: wp.array2d[float], wor
     return load
 
 
-@wp.kernel(enable_backward=False)
-def link_patch_rows(
+@wp.func
+def _link_patch_rows(
+    c: int,
     count: wp.array[int],
     patches: FrictionPatches,
     world: wp.array[int],
@@ -1784,13 +1789,6 @@ def link_patch_rows(
     parents: wp.array2d[int],
     mu: wp.array2d[float],
 ):
-    """Link only allocated rows and divide the Coulomb budget among surviving anchors.
-
-    Row builders write the unscaled friction coefficient; this kernel divides it by
-    the number of anchors that actually received rows, so the pooled normal load
-    is shared exactly once. Angular rows sit on one anchor per patch and keep the whole coefficient.
-    """
-    c = wp.tid()
     if c >= count[0] or slot[c] < 0 or path[c] != route:
         return
     row = patches.next_contact[c]
@@ -1811,6 +1809,38 @@ def link_patch_rows(
     if patches.weight[c] > 0.0 and slots_needed[c] >= 3 and anchors > 0:
         for t in range(1, 3):
             mu[world[c], slot[c] + t] /= float(anchors)
+
+
+@wp.kernel(enable_backward=False)
+def link_patch_rows(
+    count: wp.array[int],
+    patches: FrictionPatches,
+    world: wp.array[int],
+    slot: wp.array[int],
+    path: wp.array[int],
+    slots_needed: wp.array[int],
+    route: int,
+    parents: wp.array2d[int],
+    mu: wp.array2d[float],
+):
+    """Link only allocated rows and divide the Coulomb budget among surviving anchors.
+
+    Row builders write the unscaled friction coefficient; this kernel divides it by
+    the number of anchors that actually received rows, so the pooled normal load
+    is shared exactly once. Angular rows sit on one anchor per patch and keep the whole coefficient.
+    """
+    _link_patch_rows(
+        wp.tid(),
+        count,
+        patches,
+        world,
+        slot,
+        path,
+        slots_needed,
+        route,
+        parents,
+        mu,
+    )
 
 
 @wp.func
@@ -1894,8 +1924,9 @@ contacts the later normal rows keep moving that load, so a sliding anchor can en
 """
 
 
-@wp.kernel(enable_backward=False)
-def finish_patch_impulses(
+@wp.func
+def _finish_patch_impulses(
+    c: int,
     count: wp.array[int],
     frame: _PatchFrame,
     q: wp.array[wp.transform],
@@ -1914,12 +1945,6 @@ def finish_patch_impulses(
     impulses: wp.array2d[float],
     dt: float,
 ):
-    """Cache solved friction and release saturated anchors with tangential motion.
-
-    The motion tolerance is relative to geometry and timestep. Merely resting at the
-    Coulomb limit does not prove sliding, so it must not erase static history.
-    """
-    c = wp.tid()
     if c >= count[0] or frame.valid[c] == 0:
         return
     if slot[c] < 0:
@@ -1965,3 +1990,125 @@ def finish_patch_impulses(
     if radius > 0.0 and wp.length(tangent) >= (1.0 - _SLIP_SATURATION_TOLERANCE) * radius:
         if wp.dot(speed, tangent) < -radius * (1.0e-5 * frame.radius[c] / dt):
             frame.valid[c] = 0
+
+
+@wp.kernel(enable_backward=False)
+def finish_patch_impulses(
+    count: wp.array[int],
+    frame: _PatchFrame,
+    q: wp.array[wp.transform],
+    q_out: wp.array[wp.transform],
+    qd_out: wp.array[wp.spatial_vector],
+    com: wp.array[wp.vec3],
+    body_to_articulation: wp.array[int],
+    contact_surface_velocity: wp.array[wp.vec3],
+    world: wp.array[int],
+    slot: wp.array[int],
+    path: wp.array[int],
+    slots_needed: wp.array[int],
+    route: int,
+    parents: wp.array2d[int],
+    mu: wp.array2d[float],
+    impulses: wp.array2d[float],
+    dt: float,
+):
+    """Cache solved friction and release saturated anchors with tangential motion.
+
+    The motion tolerance is relative to geometry and timestep. Merely resting at the
+    Coulomb limit does not prove sliding, so it must not erase static history.
+    """
+    _finish_patch_impulses(
+        wp.tid(),
+        count,
+        frame,
+        q,
+        q_out,
+        qd_out,
+        com,
+        body_to_articulation,
+        contact_surface_velocity,
+        world,
+        slot,
+        path,
+        slots_needed,
+        route,
+        parents,
+        mu,
+        impulses,
+        dt,
+    )
+
+
+@wp.kernel(enable_backward=False)
+def link_patch_rows_of_routes(
+    count: wp.array[int],
+    patches: FrictionPatches,
+    world: wp.array[int],
+    slot: wp.array[int],
+    path: wp.array[int],
+    slots_needed: wp.array[int],
+    route_active: wp.vec3i,
+    parents0: wp.array2d[int],
+    mu0: wp.array2d[float],
+    parents1: wp.array2d[int],
+    mu1: wp.array2d[float],
+    parents2: wp.array2d[int],
+    mu2: wp.array2d[float],
+):
+    """:func:`link_patch_rows` for the active row families (routes 0, 1, 2) in one launch.
+
+    A contact belongs to one route and its thread writes only that contact's rows, so the per-route
+    launches do not depend on each other.
+    """
+    c = wp.tid()
+    if route_active[0] != 0:
+        _link_patch_rows(c, count, patches, world, slot, path, slots_needed, 0, parents0, mu0)
+    if route_active[1] != 0:
+        _link_patch_rows(c, count, patches, world, slot, path, slots_needed, 1, parents1, mu1)
+    if route_active[2] != 0:
+        _link_patch_rows(c, count, patches, world, slot, path, slots_needed, 2, parents2, mu2)
+
+
+@wp.kernel(enable_backward=False)
+def finish_patch_impulses_of_routes(
+    count: wp.array[int],
+    frame: _PatchFrame,
+    q: wp.array[wp.transform],
+    q_out: wp.array[wp.transform],
+    qd_out: wp.array[wp.spatial_vector],
+    com: wp.array[wp.vec3],
+    body_to_articulation: wp.array[int],
+    contact_surface_velocity: wp.array[wp.vec3],
+    world: wp.array[int],
+    slot: wp.array[int],
+    path: wp.array[int],
+    slots_needed: wp.array[int],
+    route_active: wp.vec3i,
+    parents0: wp.array2d[int],
+    mu0: wp.array2d[float],
+    impulses0: wp.array2d[float],
+    parents1: wp.array2d[int],
+    mu1: wp.array2d[float],
+    impulses1: wp.array2d[float],
+    parents2: wp.array2d[int],
+    mu2: wp.array2d[float],
+    impulses2: wp.array2d[float],
+    dt: float,
+):
+    """:func:`finish_patch_impulses` for the active row families (routes 0, 1, 2) in one launch."""
+    c = wp.tid()
+    if route_active[0] != 0:
+        _finish_patch_impulses(
+            c, count, frame, q, q_out, qd_out, com, body_to_articulation, contact_surface_velocity,
+            world, slot, path, slots_needed, 0, parents0, mu0, impulses0, dt,
+        )  # fmt: skip
+    if route_active[1] != 0:
+        _finish_patch_impulses(
+            c, count, frame, q, q_out, qd_out, com, body_to_articulation, contact_surface_velocity,
+            world, slot, path, slots_needed, 1, parents1, mu1, impulses1, dt,
+        )  # fmt: skip
+    if route_active[2] != 0:
+        _finish_patch_impulses(
+            c, count, frame, q, q_out, qd_out, com, body_to_articulation, contact_surface_velocity,
+            world, slot, path, slots_needed, 2, parents2, mu2, impulses2, dt,
+        )  # fmt: skip

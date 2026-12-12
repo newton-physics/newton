@@ -57,7 +57,12 @@ from .contact_torsion import (
 )
 from .cpu_fallback import pgs_solve_mf_gs_cpu, pgs_solve_propagation_contact_cpu, reject_cpu_unsupported_features
 from .friction import FRICTION_PAIR_CUDA, coupled_contact_cuda
-from .friction_patches import _FrictionPatchState, finish_patch_impulses, link_patch_rows, seed_patch_impulses
+from .friction_patches import (
+    _FrictionPatchState,
+    finish_patch_impulses_of_routes,
+    link_patch_rows_of_routes,
+    seed_patch_impulses,
+)
 from .kernels import (
     CONTACT_GENERATION_NONE,
     CONTACT_ROW_FAMILIES,
@@ -700,14 +705,42 @@ def _validate_equality_constraints(model: Model) -> None:
 
 @wp.kernel
 def _clear_dense_row_state(
-    slot_counter: wp.array[int], dense_contact_world_flag: wp.array[int], dropped: wp.array2d[int]
+    slot_counter: wp.array[int],
+    dense_contact_world_flag: wp.array[int],
+    dropped: wp.array2d[int],
+    dense_first_rejected_slot: wp.array[int],
+    propagation_slot_counter: wp.array[int],
+    propagation_first_rejected_slot: wp.array[int],
+    propagation_constraint_count: wp.array[int],
+    unbounded_slot: int,
 ):
-    """Clear allocation state and row-loss counters together."""
+    """Clear the per-world allocation state, row counts and row-loss counters together."""
     world = wp.tid()
     slot_counter[world] = 0
     dense_contact_world_flag[world] = 0
     for family in range(dropped.shape[0]):
         dropped[family, world] = 0
+    dense_first_rejected_slot[world] = unbounded_slot
+    propagation_slot_counter[world] = 0
+    propagation_first_rejected_slot[world] = unbounded_slot
+    propagation_constraint_count[world] = 0
+
+
+@wp.kernel
+def _clear_free_body_row_state(
+    cross_world_contacts: wp.array[int],
+    mf_slot_counter: wp.array[int],
+    mf_first_rejected_slot: wp.array[int],
+    mf_constraint_count: wp.array[int],
+    unbounded_slot: int,
+):
+    """Clear the cross-world contact counts (one entry more than worlds) and the per-world free-body row state."""
+    i = wp.tid()
+    cross_world_contacts[i] = 0
+    if i < mf_slot_counter.shape[0]:
+        mf_slot_counter[i] = 0
+        mf_first_rejected_slot[i] = unbounded_slot
+        mf_constraint_count[i] = 0
 
 
 # Columns of SolverSteel._overflow_causes, one per kind of loss.
@@ -5623,6 +5656,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _setup_size_grouping(self, model):
         """Build response-size groups without modifying physical topology."""
+        # Whether the DOF blocks of the size groups' articulations cover every DOF of the model.
+        self._size_group_dofs_cover_model = False
         if not model.articulation_count or not model.joint_count:
             self._size_groups = []
             self._n_arts_by_size = {}
@@ -5653,6 +5688,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             art_group_idx[art] = group_index
             group_to_art[int(size)][group_index] = art
             size_counters[int(size)] += 1
+
+        solved_dofs = np.zeros(model.joint_dof_count, dtype=bool)
+        for size in solve_sizes:
+            for start in np.asarray(self._model_plan.articulation_dof_start)[group_to_art[size]]:
+                solved_dofs[int(start) : int(start) + size] = True
+        self._size_group_dofs_cover_model = bool(solved_dofs.all())
 
         self._articulation_response_dof_count = wp.array(response_dof_count, dtype=wp.int32, device=model.device)
         self._art_group_idx = wp.array(art_group_idx, dtype=wp.int32, device=model.device)
@@ -8118,7 +8159,10 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stage 3: unconstrained acceleration and velocity prediction.
         self._profile_stage("unconstrained_velocity")
-        state_aug._joint_qdd.zero_()
+        if not self._mass_solves_cover_all_dofs():
+            state_aug._joint_qdd.zero_()
+        # Otherwise no fill: the solves below write every DOF of the articulations they run, and
+        # compute_velocity_predictor zeroes the DOFs of the articulations they skip.
         for size in self._for_sizes():
             if size == self._sparse_mass_matrix_size:
                 wp.launch(
@@ -8261,31 +8305,29 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         if self._friction_anchors_enabled:
             if has_contacts:
-                for route, parents, mu, impulses in self._patch_row_arrays():
-                    wp.launch(
-                        finish_patch_impulses,
-                        dim=contacts.rigid_contact_max,
-                        inputs=[
-                            contacts.rigid_contact_count,
-                            self._friction_patches.current,
-                            state_in.body_q,
-                            state_out.body_q,
-                            state_out.body_qd,
-                            model.body_com,
-                            self._body_to_articulation,
-                            contacts.rigid_contact_surface_velocity,
-                            self._contact_world,
-                            self._contact_slot,
-                            self._contact_path,
-                            self._contact_slots_needed,
-                            route,
-                            parents,
-                            mu,
-                            impulses,
-                            dt,
-                        ],
-                        device=model.device,
-                    )
+                route_active, route_arrays = self._patch_route_arrays()
+                wp.launch(
+                    finish_patch_impulses_of_routes,
+                    dim=contacts.rigid_contact_max,
+                    inputs=[
+                        contacts.rigid_contact_count,
+                        self._friction_patches.current,
+                        state_in.body_q,
+                        state_out.body_q,
+                        state_out.body_qd,
+                        model.body_com,
+                        self._body_to_articulation,
+                        contacts.rigid_contact_surface_velocity,
+                        self._contact_world,
+                        self._contact_slot,
+                        self._contact_path,
+                        self._contact_slots_needed,
+                        route_active,
+                        *(array for arrays in route_arrays for array in arrays),
+                        dt,
+                    ],
+                    device=model.device,
+                )
                 self._friction_patches.store(state_in)
             else:
                 self._friction_patches.previous.valid.zero_()
@@ -8360,6 +8402,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         ]
         # Kernels on these streams can still run when the solver is released; wait for them first.
         weakref.finalize(self, _synchronize_streams, [stream for stream in streams if stream is not None])
+
+    def _mass_solves_cover_all_dofs(self) -> bool:
+        """Whether the stage-3 solves write the acceleration of every DOF of the model.
+
+        True when every DOF lies in the DOF block of an articulation of some size group and no group uses the
+        native sparse solve (whose writes are not visible here). Then ``joint_qdd`` needs no fill before them.
+        """
+        return self._size_group_dofs_cover_model and self._sparse_mass_matrix_size is None
 
     def _for_sizes(self):
         """Yield every size group, each on its own stream with ``use_parallel_streams``.
@@ -9392,8 +9442,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=model.device,
             )
             reuse = self._fk_id_valid
-        else:
+        elif self._tree_plan is not None:
             state_aug._body_f_s.zero_()
+        # Otherwise no fill: finalize_body_dynamics writes the bias wrench of every body whose dynamics run,
+        # and every reader (the joint-force passes, the friction load, the parent wrenches) only reads bodies
+        # of articulations whose dynamics run this step. A sleeper's entry is rewritten when it wakes.
         if self._enable_joint_velocity_limits:
             # Scale velocities that already exceed their limit before predicting.
             wp.copy(self._qd_work, state_in.joint_qd)
@@ -9561,7 +9614,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         model = self.model
         body_f = state_in.body_f if state_in.body_count else None
         dynamics_qd = self._qd_work if self._enable_joint_velocity_limits else state_in.joint_qd
-        state_aug._body_ft_s.zero_()
+        if self._tree_plan is not None:
+            state_aug._body_ft_s.zero_()
+        # The serial joint-force kernels clear the accumulator of the articulations they run.
         common_inputs = [
             model.articulation_start,
             self._articulation_joint_end,
@@ -9880,7 +9935,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._H_by_size[size]],
                 device=model.device,
             )
-        self._mass_update_requested.zero_()
 
     def _init_paired_response_kernels(self, model: Model) -> None:
         """Resolve the paired response, inverse-factorization and factor-coordinate solve kernels."""
@@ -10366,6 +10420,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._propagation_active:
             yield 2, self._propagation_row_parent, self._propagation_row_mu, self._propagation_impulses
 
+    def _patch_route_arrays(self):
+        """Return which of the routes 0, 1, 2 hold contact rows and ``(row_parent, row_mu, impulses)`` of each.
+
+        An inactive route gets the dense arrays as placeholders, which the fused patch kernels do not touch.
+        """
+        routes = {route: arrays for route, *arrays in self._patch_row_arrays()}
+        active = wp.vec3i(*(int(route in routes) for route in range(3)))
+        return active, [routes.get(route, routes[0]) for route in range(3)]
+
     def _gather_warmstart(self, contacts: Contacts, route: int, dt: float) -> None:
         """Seed one row family's contact impulses (route 0 dense, 1 free-body, 2 propagation) from the previous step."""
         if route == 0:
@@ -10634,11 +10697,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         wp.launch(
             _clear_dense_row_state,
             dim=self._world_count,
-            inputs=[self._slot_counter, self._dense_contact_world_flag, self._row_dropped_all],
+            inputs=[
+                self._slot_counter,
+                self._dense_contact_world_flag,
+                self._row_dropped_all,
+                self._dense_first_rejected_slot,
+                self._propagation_slot_counter,
+                self._propagation_first_rejected_slot,
+                self._propagation_constraint_count,
+                _ROW_SLOT_UNBOUNDED,
+            ],
             device=model.device,
         )
+        if not self._world_count:
+            # The propagation row state keeps one entry without worlds, which the launch above does not reach.
+            self._propagation_slot_counter.zero_()
+            self._propagation_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
+            self._propagation_constraint_count.zero_()
         self._propagation_clear_rows()
-        self._dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         if self._has_drive_rows:
 
             def launch_drives(mode):
@@ -10685,13 +10761,24 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._has_contact_target_velocity:
             self._mf_target_velocity.zero_()
 
-        self._cross_world_contacts.zero_()
         if mf_active:
-            self._mf_slot_counter.zero_()
-            self._mf_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
-            # The finalize kernels only run when contacts exist.
-            self._mf_constraint_count.zero_()
+            # One launch for the cross-world counts and the per-world free-body row state.
+            # The finalize kernels only run when contacts exist, so the row count is cleared too.
+            wp.launch(
+                _clear_free_body_row_state,
+                dim=self._cross_world_contacts.shape[0],
+                inputs=[
+                    self._cross_world_contacts,
+                    self._mf_slot_counter,
+                    self._mf_first_rejected_slot,
+                    self._mf_constraint_count,
+                    _ROW_SLOT_UNBOUNDED,
+                ],
+                device=model.device,
+            )
             self._mf_impulses.zero_()
+        else:
+            self._cross_world_contacts.zero_()
 
         is_free_rigid = self._is_free_rigid if self._is_free_rigid is not None else self._dummy_is_free_rigid
         mf_slot_counter = self._mf_slot_counter if mf_active else self._dummy_mf_slot_counter
@@ -11370,23 +11457,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._friction_anchors_enabled:
                 # Chain each region's normal rows and share the friction budget among the
                 # anchors that received rows.
-                for route, parents, mu, _impulses in self._patch_row_arrays():
-                    wp.launch(
-                        link_patch_rows,
-                        dim=contacts.rigid_contact_max,
-                        inputs=[
-                            contacts.rigid_contact_count,
-                            self._friction_patches.view,
-                            self._contact_world,
-                            self._contact_slot,
-                            self._contact_path,
-                            self._contact_slots_needed,
-                            route,
-                            parents,
-                            mu,
-                        ],
-                        device=model.device,
-                    )
+                route_active, route_arrays = self._patch_route_arrays()
+                wp.launch(
+                    link_patch_rows_of_routes,
+                    dim=contacts.rigid_contact_max,
+                    inputs=[
+                        contacts.rigid_contact_count,
+                        self._friction_patches.view,
+                        self._contact_world,
+                        self._contact_slot,
+                        self._contact_path,
+                        self._contact_slots_needed,
+                        route_active,
+                        *(array for parents, mu, _impulses in route_arrays for array in (parents, mu)),
+                    ],
+                    device=model.device,
+                )
 
         if mf_active:
             # Contact rows precede the free-body velocity-limit rows in each world.
@@ -11835,8 +11921,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._mf_body_Hinv],
             device=model.device,
         )
-        self._mf_rhs.zero_()
-        self._mf_eff_mass_inv.zero_()
+        # The kernel writes zero to the rows past each world's count, so the two outputs need no fill.
         wp.launch(
             compute_mf_effective_mass_and_rhs,
             dim=self._world_count * self._free_body_constraint_max,
@@ -12404,10 +12489,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
 
     def _propagation_clear_rows(self) -> None:
-        """Reset the per-step propagation row and body state before the rows are allocated."""
-        self._propagation_slot_counter.zero_()
-        self._propagation_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
-        self._propagation_constraint_count.zero_()
+        """Reset the per-step propagation row and body state before the rows are allocated.
+
+        The per-world slot counter, first rejected slot and row count are cleared by
+        ``_clear_dense_row_state``, launched just before.
+        """
         if not self._propagation_active:
             return
         self._propagation_impulses.zero_()

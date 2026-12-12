@@ -1850,6 +1850,25 @@ def accumulate_articulation_tau(
             body_ft_s[parent] = body_ft_s[parent] + f_s
 
 
+@wp.func
+def clear_articulation_subtree_wrenches(
+    index: int,
+    articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
+    joint_child: wp.array[int],
+    body_ft_s: wp.array[wp.spatial_vector],
+):
+    """Zero the subtree-wrench accumulator of the articulation's tree bodies.
+
+    :func:`accumulate_articulation_tau` adds into the entry of each tree joint's parent, which is the
+    child of an earlier tree joint of the same articulation, so clearing the children here replaces a
+    fill of the whole array by the caller. Entries of skipped articulations keep their last values;
+    nothing reads them until the articulation runs again and clears them.
+    """
+    for i in range(articulation_start[index], articulation_joint_end[index]):
+        body_ft_s[joint_child[i]] = wp.spatial_vector()
+
+
 @wp.kernel(module=_INVERSE_DYNAMICS_KERNEL_MODULE, enable_backward=False)
 def eval_rigid_tau(
     articulation_start: wp.array[int],
@@ -1881,6 +1900,7 @@ def eval_rigid_tau(
     # one thread per articulation
     if articulation_active[wp.tid()] == 0:
         return
+    clear_articulation_subtree_wrenches(wp.tid(), articulation_start, articulation_joint_end, joint_child, body_ft_s)
     accumulate_articulation_tau(
         wp.tid(),
         articulation_start,
@@ -2698,6 +2718,8 @@ def compute_velocity_predictor(
 ):
     tid = wp.tid()
     if dof_active[tid] == 0:
+        # The mass solves skip this DOF's articulation: its acceleration is zero, as after a fill.
+        joint_qdd[tid] = 0.0
         return
     if kinematic_dof_mask[tid] != 0:
         joint_qdd[tid] = 0.0
@@ -3340,6 +3362,9 @@ def eval_rigid_tau_and_augmented_drives(
     articulation = wp.tid()
     if articulation_active[articulation] == 0:
         return
+    clear_articulation_subtree_wrenches(
+        articulation, articulation_start, articulation_joint_end, joint_child, body_ft_s
+    )
     accumulate_articulation_tau(
         articulation,
         articulation_start,
@@ -3419,6 +3444,8 @@ def build_mass_update_mask(
         flag = 1
     if articulation_active[tid] == 0:
         flag = 0
+    # The request is consumed here; nothing else reads it before the next step.
+    mass_update_requested[tid] = 0
     mass_update_mask[tid] = flag
     if flag != 0:
         mass_factor_dt[tid] = dt
@@ -7662,6 +7689,10 @@ def compute_mf_effective_mass_and_rhs(
     world = tid // mf_max_constraints
     i = tid % mf_max_constraints
     if i >= mf_constraint_count[world]:
+        # Unused rows read as zero, as after a fill of the two outputs.
+        if i < mf_rhs.shape[1]:
+            mf_rhs[world, i] = 0.0
+            mf_eff_mass_inv[world, i] = 0.0
         return
 
     ba = mf_body_a[world, i]
