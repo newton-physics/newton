@@ -3147,6 +3147,7 @@ def accumulate_connect_wrenches_from_impulses(
     connect_row_inv_norm: wp.array2d[float],
     art_to_world: wp.array[int],
     body_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
     body_to_articulation: wp.array[int],
     articulation_origin: wp.array[wp.vec3],
     world_constraint_count: wp.array[wp.int32],
@@ -3162,10 +3163,11 @@ def accumulate_connect_wrenches_from_impulses(
     maps back to the force ``e * lambda * inv_norm / dt``: ``+`` on the parent and ``-`` on the
     child, at the points the row's Jacobian uses (the anchors' midpoint where the row builder set
     ``connect_at_midpoint``, otherwise each body's own anchor). A body of the closure's
-    articulation takes the row builder's lever arm ``connect_lever``, so the reported torque is
-    the one the solved row applied; a prescribed parent outside it takes its world anchor. A
-    REVOLUTE closure's two hinge rows and a FIXED closure's three rotation rows map back to the
-    couple ``e_i * lambda * inv_norm / dt`` the same way.
+    articulation takes the row builder's anchor offset from its COM, ``connect_lever``, placed at
+    its COM about the articulation origin as the report's other terms are, so the reported torque
+    about the COM is the one the solved row applied; a prescribed parent outside it takes its
+    world anchor. A REVOLUTE closure's two hinge rows and a FIXED closure's three rotation rows
+    map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
     """
     k = wp.tid()
     base_slot = connect_slot[k]
@@ -3183,6 +3185,11 @@ def accumulate_connect_wrenches_from_impulses(
         p_a = 0.5 * (p_a + p_b)
         p_b = p_a
     parent_in_articulation = body_p >= 0 and body_to_articulation[body_p] == connect_art[k]
+    origin = articulation_origin[connect_art[k]]
+    arm_a = wp.vec3(0.0)
+    if parent_in_articulation:
+        arm_a = wp.transform_point(body_q[body_p], body_com[body_p]) - origin + connect_lever[k, 0]
+    arm_b = wp.transform_point(body_q[body_c], body_com[body_c]) - origin + connect_lever[k, 1]
     for axis in range(3):
         slot = base_slot + axis
         if slot >= world_constraint_count[world] or world_row_type[world, slot] != PGS_CONSTRAINT_TYPE_CONNECT:
@@ -3194,10 +3201,10 @@ def accumulate_connect_wrenches_from_impulses(
         e[axis] = 1.0
         force = e * (world_impulses[world, slot] * inv_dt * inv_norm)
         if parent_in_articulation:
-            wp.atomic_add(body_contact_wrench, body_p, wp.spatial_vector(force, wp.cross(connect_lever[k, 0], force)))
+            wp.atomic_add(body_contact_wrench, body_p, wp.spatial_vector(force, wp.cross(arm_a, force)))
         else:
             _add_point_force(body_p, force, p_a, body_to_articulation, articulation_origin, body_contact_wrench)
-        wp.atomic_add(body_contact_wrench, body_c, wp.spatial_vector(-force, wp.cross(connect_lever[k, 1], -force)))
+        wp.atomic_add(body_contact_wrench, body_c, wp.spatial_vector(-force, wp.cross(arm_b, -force)))
     rows = connect_rows[k]
     if rows < 5:
         return
@@ -4028,8 +4035,8 @@ def populate_connect_J_for_size(
     carry the float32 rounding of its position, which the gap of two nearby anchors would
     inherit and the normalization above would amplify. A rotation DOF turns the anchors about its
     joint's pivot from the same relative poses (``joint_pivot_rel_t``), so an anchor on a hinge
-    axis stays inert there too. ``connect_lever`` keeps the parent and child lever arms, relative
-    to the articulation origin, for the force report.
+    axis stays inert there too. ``connect_lever`` keeps the parent and child anchors relative to
+    each body's COM, for the force report.
     """
     tid = wp.tid()
     k = tid // CONNECT_MAX_ROWS
@@ -4086,8 +4093,12 @@ def populate_connect_J_for_size(
         rel_b = rel_a
     if r == 0:
         connect_at_midpoint[k] = int(at_midpoint)
-        connect_lever[k, 0] = rel_a
-        connect_lever[k, 1] = rel_b
+        # The force report places each lever at its body's COM, in the frame of its other terms.
+        if body_p >= 0 and not prescribed:
+            com_a = body_rel_t[body_p] + wp.quat_rotate(wp.transform_get_rotation(body_q[body_p]), body_com[body_p])
+            connect_lever[k, 0] = rel_a - (com_a - origin)
+        com_b = body_rel_t[body_c] + wp.quat_rotate(wp.transform_get_rotation(body_q[body_c]), body_com[body_c])
+        connect_lever[k, 1] = rel_b - (com_b - origin)
 
     if r < 3:
         axis = r

@@ -8679,6 +8679,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._connect_row_inv_norm,
                     self._art_to_world,
                     state_in.body_q,
+                    model.body_com,
                     self._body_to_articulation,
                     self._articulation_origin,
                     self._constraint_count,

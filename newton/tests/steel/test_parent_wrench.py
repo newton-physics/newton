@@ -620,6 +620,7 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
                     inv_norm,
                     zero,  # art_to_world
                     body_q,
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # body_com
                     ints([0, 0]),  # body_to_articulation
                     origin,
                     ints([3]),  # world_constraint_count
@@ -726,6 +727,7 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     wp.array([[1.0, 0.0, 0.0]], dtype=float, device=device),  # connect_row_inv_norm
                     zero,  # art_to_world
                     body_q,
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # body_com
                     ints([0, 0]),  # body_to_articulation
                     wp.zeros(1, dtype=wp.vec3, device=device),
                     ints([3]),  # world_constraint_count
@@ -834,6 +836,7 @@ def test_closure_force_uses_the_row_lever_far_from_the_origin(test, device):
             wp.array([[0.0, 1.0, 0.0]], dtype=float, device=device),  # connect_row_inv_norm
             zero,  # art_to_world
             body_q,
+            wp.zeros(2, dtype=wp.vec3, device=device),  # body_com
             ints([0, 0]),  # body_to_articulation
             articulation_point,  # articulation_origin
             ints([3]),  # world_constraint_count
@@ -847,6 +850,62 @@ def test_closure_force_uses_the_row_lever_far_from_the_origin(test, device):
     # A unit force along y at the anchors' common point, 0.15 mm along x from both hinges.
     expected = [[0.0, 1.0, 0.0, 0.0, 0.0, lever], [0.0, -1.0, 0.0, 0.0, 0.0, -lever]]
     np.testing.assert_allclose(wrench.numpy(), expected, rtol=1.0e-5, atol=1.0e-12)
+
+
+def test_closure_reaction_reports_no_torque_far_from_the_origin(test, device):
+    """A closure that cancels a force reports the same child wrench at the origin and far from it.
+
+    "world": a fixed root with an off-COM offset carries a Y-prismatic child closed to the world at its origin, with
+    10 N along Y on the child. "carrier": a Y-prismatic root driven with 1 N carries a child welded 0.2 mm along X,
+    closed at its COM to a kinematic carrier. The report places the closure lever at the child's COM about the same
+    origin as its other terms, so the float32 rounding of the root COM far out cancels instead of becoming a torque.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+    for kind in ("world", "carrier"):
+        reports = []
+        for x in (0.0, 4096.0, 1.0e6):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            at_x = wp.transform((x, 0.0, 0.0), wp.quat_identity())
+            if kind == "world":
+                root = builder.add_link(xform=at_x, mass=1.0, inertia=inertia, com=wp.vec3(0.01, 0.0, 0.0))
+                child = builder.add_link(xform=at_x, mass=1.0, inertia=inertia)
+                joints = [
+                    builder.add_joint_fixed(-1, root, parent_xform=at_x),
+                    builder.add_joint_prismatic(root, child, axis=(0.0, 1.0, 0.0)),
+                ]
+                builder.add_articulation(joints)
+                builder.add_joint_ball(-1, child, parent_xform=at_x)
+            else:
+                weld = wp.transform((2.0e-4, 0.0, 0.0), wp.quat_identity())
+                carrier = builder.add_body(
+                    xform=wp.transform((x + 2.0e-4, 0.0, 0.0), wp.quat_identity()), is_kinematic=True
+                )
+                root = builder.add_link(xform=at_x, mass=1.0, inertia=inertia)
+                child = builder.add_link(
+                    xform=wp.transform((x + 2.0e-4, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                )
+                joints = [
+                    builder.add_joint_prismatic(-1, root, parent_xform=at_x, axis=(0.0, 1.0, 0.0)),
+                    builder.add_joint_fixed(root, child, parent_xform=weld),
+                ]
+                builder.add_articulation(joints)
+                builder.add_joint_ball(carrier, child)
+            model = builder.finalize(device=device)
+            state = model.state()
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            control = model.control()
+            if kind == "world":
+                body_f = np.zeros((model.body_count, 6), dtype=np.float32)
+                body_f[child, 1] = 10.0
+                state.body_f.assign(body_f)
+            else:
+                joint_f = np.zeros(model.joint_dof_count, dtype=np.float32)
+                joint_f[model.joint_qd_start.numpy()[joints[0]]] = 1.0
+                control.joint_f.assign(joint_f)
+            wrench, _state_out = _first_step(model, state, control, SolverSteel(model, iterations=32))
+            reports.append(wrench[child])
+        for x, report in zip((4096.0, 1.0e6), reports[1:], strict=True):
+            np.testing.assert_allclose(report, reports[0], rtol=0.0, atol=1.0e-5, err_msg=f"{kind}, root at x = {x}")
 
 
 def test_parent_wrench_of_a_near_redundant_closure(test, device):
@@ -1240,6 +1299,7 @@ for _name in (
     "test_closure_force_uses_the_row_builder_norm",
     "test_open_closure_force_acts_where_the_rows_do",
     "test_closure_force_uses_the_row_lever_far_from_the_origin",
+    "test_closure_reaction_reports_no_torque_far_from_the_origin",
     "test_parent_wrench_matches_inverse_dynamics_on_every_path",
     "test_parent_wrench_excludes_joint_armature",
     "test_parent_wrench_of_a_contact_stop_with_armature",
