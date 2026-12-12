@@ -8,7 +8,17 @@ friction locations, with an equal share of the region's total normal impulse.
 Locations sit at the footprint's axial extremes along its principal axis, with
 the transverse offset and height of the members near each end, avoiding a
 diagonal friction couple on symmetric narrow footprints. Isotropic footprints
-retain a canonical farthest pair because they have no unique axis.
+retain a canonical farthest pair because they have no unique axis; a pair off the
+centroid (three contacts on a cylinder's rim) moves onto the line through it.
+
+Each location bounds its tangential impulse by a disk of half the region's
+Coulomb budget, so the region's limit surface is the sum of two disks. A pure
+slide holds mu N in any direction. A pure twist about the centroid holds
+mu N d, d half the span between the locations, which is the twist of all the
+load at the footprint's extremes: 1.5 (disk), 1.85 (square), 1.69 (2:1 plate)
+to 1.98 (10:1 bar) times that of uniform pressure. Combined slide and twist is
+an ellipse along the span and a diamond across it.
+
 In a region that touches, only members separated by at most ``_TOUCH_TOLERANCE``
 times the smaller body's radius are friction locations, so a separated member
 never carries the region's pooled load. A region that is only speculatively in
@@ -630,6 +640,10 @@ _SUPPORT_EDGE_FRACTION = wp.constant(0.05)
 An empirical endpoint band: it sets which members give an anchor its transverse offset and height, while the axial
 position always comes from the footprint's extreme."""
 
+_CENTERING_TOLERANCE = wp.constant(1.0e-4)
+"""Offset of an isotropic footprint's farthest pair from the centroid, relative to the region radius, beyond which its
+anchors are moved onto the line through the centroid."""
+
 
 @wp.kernel(enable_backward=False)
 def _list_flood_pairs(
@@ -985,6 +999,31 @@ def _build(
                 location1 = location1 + wp.dot(end1 - centroid, across) * across
                 location0 = location0 + wp.dot(end0 - centroid, normal) * normal
                 location1 = location1 + wp.dot(end1 - centroid, normal) * normal
+            else:
+                # The farthest pair of an odd footprint (three rim contacts of a cylinder) is a chord off the
+                # centroid; its anchors would turn a slide into spin and a spin into slide. Keep the pair's
+                # direction but put it through the centroid, as for anisotropic footprints. A pair that already
+                # straddles the centroid (square corners) stays bitwise unchanged.
+                mean = sum_center / member_count
+                centroid = wp.vec3(float(mean[0]), float(mean[1]), float(mean[2]))
+                normal = frame.normal[seed]
+                axis = location1 - location0
+                axis -= normal * wp.dot(axis, normal)
+                offset = 0.5 * (location0 + location1) - centroid
+                offset -= normal * wp.dot(offset, normal)
+                tolerance = _CENTERING_TOLERANCE * frame.radius[seed]
+                if wp.length_sq(offset) > tolerance * tolerance and wp.length_sq(axis) > 0.0:
+                    axis = wp.normalize(axis)
+                    location0 = (
+                        centroid
+                        + wp.dot(location0 - centroid, axis) * axis
+                        + wp.dot(location0 - centroid, normal) * normal
+                    )
+                    location1 = (
+                        centroid
+                        + wp.dot(location1 - centroid, axis) * axis
+                        + wp.dot(location1 - centroid, normal) * normal
+                    )
         for aidx in range(anchors):
             c = first
             if aidx == 1:
