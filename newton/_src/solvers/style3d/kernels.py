@@ -3,9 +3,31 @@
 
 import warp as wp
 
+from ...core.reset import reset_world_selected
 from ...geometry import ParticleFlags
 from ...sim import BodyFlags
 from .affine_body import affine_mass_multiply, inertia_to_second_moment
+
+
+@wp.kernel
+def reset_tet_volume_targets_kernel(
+    tet_indices: wp.array2d[wp.int32],
+    particle_world: wp.array[wp.int32],
+    world_mask: wp.array[wp.bool],
+    reset_all: bool,
+    world_count: int,
+    volume_targets: wp.array[wp.mat33],
+):
+    """Reset projection history for tetrahedra in selected worlds."""
+    tid = wp.tid()
+    selected = reset_all
+    if not reset_all:
+        for vertex in range(4):
+            world = particle_world[tet_indices[tid, vertex]]
+            if reset_world_selected(world, world_mask, world_count):
+                selected = True
+    if selected:
+        volume_targets[tid] = wp.identity(3, dtype=float)
 
 
 @wp.kernel
@@ -54,6 +76,163 @@ def triangle_deformation_gradient(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, inv_dm:
     return Fu, Fv
 
 
+@wp.func
+def volume_roots(s: wp.vec3, multiplier: float, small_root: bool):
+    result = wp.vec3(0.0)
+    for i in range(3):
+        root = wp.sqrt(wp.max(0.0, s[i] * s[i] + 4.0 * multiplier))
+        if s[i] < 0.0:
+            result[i] = 2.0 * multiplier / (root - s[i])
+        else:
+            result[i] = 0.5 * (s[i] + root)
+    if small_root:
+        result[2] = -2.0 * multiplier / (s[2] + wp.sqrt(wp.max(0.0, s[2] * s[2] + 4.0 * multiplier)))
+    return result
+
+
+@wp.func
+def _volume_multiplier_bracket(s: wp.vec3, product: float, small: bool):
+    """Bound the multiplier for the selected root of the smallest stretch."""
+    lower = float(0.0)
+    upper = float(0.0)
+    active = bool(False)
+    if product <= 1.0 and not small:
+        # At this upper bound every positive root is at least one.
+        upper = wp.max(1.0, 1.0 - s[2])
+        if s[1] > 0.0:
+            # r * (r - s[2]) is the multiplier for the smallest stretch r.
+            # Holding the two larger stretches fixed gives an upper bound on r.
+            target_min = 1.0 / (s[0] * s[1])
+            upper = wp.min(upper, target_min * wp.max(0.0, target_min - s[2]))
+        active = True
+    elif product > 1.0:
+        lower = -0.25 * s[2] * s[2]
+        end = volume_roots(s, lower, False)
+        end_product = end[0] * end[1] * end[2]
+        active = (not small and end_product <= 1.0) or (small and end_product >= 1.0)
+    return lower, upper, active
+
+
+@wp.func
+def _solve_volume_stretches(s: wp.vec3, lower: float, upper: float, small: bool):
+    """Solve the unit-product constraint with bracketed Newton iterations."""
+    roots = wp.vec3(0.0)
+    multiplier = 0.5 * (lower + upper)
+    for _iteration in range(12):
+        roots = volume_roots(s, multiplier, small)
+        volume_ratio = roots[0] * roots[1] * roots[2]
+        if wp.abs(volume_ratio - 1.0) <= 1.0e-7:
+            break
+        below = volume_ratio < 1.0
+        if below != small:
+            lower = multiplier
+        else:
+            upper = multiplier
+
+        # Solve log(det(diag(roots))) = 0 with a bracketed Newton step.
+        derivative = float(0.0)
+        for i in range(3):
+            derivative += 1.0 / (roots[i] * (2.0 * roots[i] - s[i]))
+        candidate_multiplier = multiplier - wp.log(volume_ratio) / derivative
+        if not wp.isfinite(candidate_multiplier) or candidate_multiplier <= lower or candidate_multiplier >= upper:
+            candidate_multiplier = 0.5 * (lower + upper)
+        if candidate_multiplier == multiplier:
+            break
+        multiplier = candidate_multiplier
+    roots[2] = 1.0 / (roots[0] * roots[1])
+    return roots
+
+
+@wp.func
+def project_tet_volume(F: wp.mat33, previous: wp.mat33):
+    """Return the proper rotation and a feasible SL(3) target from the same SVD.
+
+    Scalar KKT roots give the compression projection. For expansion, test
+    both bracketed branches plus a normalized feasible seed. This is an
+    approximate local minimizer, not an exact global closest-point oracle.
+    """
+    U, s, V = wp.svd3(F)
+    # Warp's signed SVD places orientation in the smallest singular value.
+    correction = wp.identity(3, dtype=float)
+    if wp.determinant(U * wp.transpose(V)) < 0.0:
+        correction[2, 2] = -1.0
+    rotation = U * correction * wp.transpose(V)
+    Q = rotation
+    residual = F - Q
+    best = wp.ddot(residual, residual)
+    # Align the history stretches with F so the volume force has no net torque.
+    _, previous_s, _ = wp.svd3(previous)
+    candidate = U * wp.diag(previous_s) * wp.transpose(V)
+    residual = F - candidate
+    if wp.ddot(residual, residual) < best:
+        Q = candidate
+        best = wp.ddot(residual, residual)
+    product = s[0] * s[1] * s[2]
+    if product > 0.0:
+        candidate = F / wp.pow(product, 1.0 / 3.0)
+        residual = F - candidate
+        if wp.ddot(residual, residual) < best:
+            Q = candidate
+            best = wp.ddot(residual, residual)
+    for branch in range(2):
+        small = branch == 1
+        lower, upper, active = _volume_multiplier_bracket(s, product, small)
+        if active:
+            roots = _solve_volume_stretches(s, lower, upper, small)
+            if product > 0.0 and product <= 1.0:
+                # Apply the increment to preserve large, nearly unchanged components.
+                candidate = F + U * wp.diag(roots - s) * wp.transpose(V)
+            else:
+                candidate = U * wp.diag(roots) * wp.transpose(V)
+            residual = F - candidate
+            if wp.ddot(residual, residual) < best:
+                Q = candidate
+                best = wp.ddot(residual, residual)
+    return rotation, Q
+
+
+@wp.func
+def tet_deformation_gradient(
+    pos: wp.array[wp.vec3], tet_indices: wp.array2d[wp.int32], tet_poses: wp.array[wp.mat33], tet_id: int
+):
+    """Return ``Ds * inverse(Dm)`` for one tetrahedron."""
+    i0 = tet_indices[tet_id, 0]
+    ds = wp.matrix_from_cols(
+        pos[tet_indices[tet_id, 1]] - pos[i0],
+        pos[tet_indices[tet_id, 2]] - pos[i0],
+        pos[tet_indices[tet_id, 3]] - pos[i0],
+    )
+    return ds * tet_poses[tet_id]
+
+
+@wp.kernel
+def eval_tet_constraint_kernel(
+    pos: wp.array[wp.vec3],
+    tet_indices: wp.array2d[wp.int32],
+    tet_poses: wp.array[wp.mat33],
+    tet_materials: wp.array2d[float],
+    volume_targets: wp.array[wp.mat33],
+    # outputs
+    forces: wp.array[wp.vec3],
+):
+    """Evaluate co-rotational tet elasticity with a volumetric penalty."""
+    tid = wp.tid()
+    inv_dm = tet_poses[tid]
+    F = tet_deformation_gradient(pos, tet_indices, tet_poses, tid)
+    rotation, target = project_tet_volume(F, volume_targets[tid])
+
+    volume = 1.0 / (6.0 * wp.determinant(inv_dm))
+    mu = tet_materials[tid, 0]
+    lam = tet_materials[tid, 1]
+    stress = (2.0 * mu * volume) * (F - rotation)
+    volume_targets[tid] = target
+    stress += (3.0 * lam * volume) * (F - target)
+
+    for i in range(4):
+        gradient = -(inv_dm[0] + inv_dm[1] + inv_dm[2]) if i == 0 else inv_dm[i - 1]
+        wp.atomic_add(forces, tet_indices[tid, i], -(stress * gradient))
+
+
 @wp.kernel
 def eval_stretch_kernel(
     pos: wp.array[wp.vec3],
@@ -68,6 +247,9 @@ def eval_stretch_kernel(
     Ref. Large Steps in Cloth Simulation, Baraff & Witkin in 1998.
     """
     fid = wp.tid()
+
+    if aniso_ke[fid][0] == 0.0 and aniso_ke[fid][1] == 0.0 and aniso_ke[fid][2] == 0.0:
+        return
 
     inv_dm = inv_dms[fid]
     face_area = face_areas[fid]
@@ -127,6 +309,8 @@ def eval_bend_kernel(
     if edges[eid][0] < 0 or edges[eid][1] < 0:
         return
     edge = edges[eid]
+    if edge_bending_properties[eid][0] == 0.0:
+        return
     edge_stiff = edge_bending_properties[eid][0] * (3.0 / edge_rest_area[eid])
     bend_weight = wp.vec4(0.0)
     bend_weight[2] = edge_bending_cot[eid][2] + edge_bending_cot[eid][3]
