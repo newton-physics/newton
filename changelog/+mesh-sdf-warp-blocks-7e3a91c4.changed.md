@@ -1,0 +1,1 @@
+Launch the mesh-SDF contact kernels with one-warp blocks on CUDA when no mesh has more than 1,024 edges. Scenes of small meshes, such as piles of box meshes, run this kernel about 1.9x faster with the same contacts.
