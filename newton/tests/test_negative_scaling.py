@@ -433,6 +433,74 @@ class TestUsdNegativeScale(unittest.TestCase):
         source_indices = np.asarray(mesh.GetFaceVertexIndicesAttr().Get())
         assert_np_equal(imported_vertices[imported_mesh.indices], expected_vertices[source_indices], tol=1e-6)
 
+    @requires("pxr.Usd")
+    def test_import_visual_shapes_under_mirrored_parent_match_usd(self):
+        """Verify visual shapes under a mirrored parent keep their USD world-space geometry."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        tet_points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]])
+        tet_indices = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+        corners = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)])
+        x_axis, z_axis = np.eye(3)[0], np.eye(3)[2]
+        # Gprim, its axis, its points in the USD prim frame, and whether their order is fixed.
+        # The mesh corners and the cone's apex and base are ordered; a box or capsule maps onto
+        # itself in more than one way.
+        cases = (
+            ("Mesh", None, tet_points[tet_indices], True),
+            ("Cube", None, corners, False),
+            ("Capsule", "X", np.array([0.5 * x_axis, -0.5 * x_axis]), False),
+            ("Cone", "X", np.array([x_axis, -x_axis]), True),
+            ("Cone", "Z", np.array([z_axis, -z_axis]), True),
+        )
+
+        for mounted in (False, True):
+            for type_name, axis, usd_points, ordered in cases:
+                with self.subTest(type=type_name, axis=axis, mounted=mounted):
+                    stage = Usd.Stage.CreateInMemory()
+                    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                    mirror = UsdGeom.Xform.Define(stage, "/World/Mirror")
+                    mirror.AddTranslateOp().Set(Gf.Vec3d(1.0, 2.0, 3.0))
+                    mirror.AddScaleOp().Set(Gf.Vec3f(-1.0, 1.0, 1.0))
+                    if mounted:
+                        UsdPhysics.RigidBodyAPI.Apply(mirror.GetPrim())
+                    gprim = getattr(UsdGeom, type_name).Define(stage, "/World/Mirror/Visual")
+                    if type_name == "Mesh":
+                        gprim.CreatePointsAttr().Set([Gf.Vec3f(*p) for p in tet_points.tolist()])
+                        gprim.CreateFaceVertexCountsAttr().Set([3, 3, 3, 3])
+                        gprim.CreateFaceVertexIndicesAttr().Set(tet_indices)
+                    if axis is not None:
+                        gprim.CreateAxisAttr().Set(axis)
+                    gprim.AddTranslateOp().Set(Gf.Vec3d(0.5, 0.25, -0.75))
+                    gprim.AddRotateXYZOp().Set(Gf.Vec3f(10.0, 20.0, 30.0))
+                    gprim.AddScaleOp().Set(Gf.Vec3f(2.0, 2.0, 2.0))
+
+                    builder = newton.ModelBuilder()
+                    shape_id = builder.add_usd(stage)["path_shape_map"]["/World/Mirror/Visual"]
+
+                    scale = np.array(builder.shape_scale[shape_id])
+                    if type_name == "Mesh":
+                        source = builder.shape_source[shape_id]
+                        shape_points = (np.asarray(source.vertices) * scale)[source.indices]
+                    elif type_name == "Cube":
+                        shape_points = corners * scale
+                    else:
+                        shape_points = np.array([scale[1] * z_axis, -scale[1] * z_axis])
+                    body = builder.shape_body[shape_id]
+                    self.assertEqual(body >= 0, mounted)
+                    xform = builder.shape_transform[shape_id]
+                    if mounted:
+                        xform = builder.body_q[body] * xform
+                    imported = np.array([wp.transform_point(xform, wp.vec3(*p)) for p in shape_points.tolist()])
+
+                    to_world = gprim.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+                    expected = np.array([to_world.Transform(Gf.Vec3d(*p)) for p in usd_points.tolist()])
+                    if ordered:
+                        assert_np_equal(imported, expected, tol=1e-5)
+                    else:
+                        distances = np.linalg.norm(imported[:, None] - expected[None], axis=2)
+                        self.assertLess(distances.min(axis=0).max(), 1e-5)
+                        self.assertLess(distances.min(axis=1).max(), 1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()
