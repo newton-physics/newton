@@ -389,6 +389,35 @@ of one colour can be in contact; they then update in Jacobi fashion. The
 update is Gauss-Seidel across colours and Jacobi inside a colour. Rigid blocks
 are solved before particle blocks in every iteration.
 
+The particle iteration starts at the inertial target
+:math:`\mathbf{y} = \mathbf{x} + h\,\mathbf{v} + h^2\,\mathbf{a}`, where
+:math:`\mathbf{a}` is gravity plus the external force over the mass. With a
+finite iteration count the result depends on this starting point. A particle
+that rests on a support starts :math:`h^2 |\mathbf{a}|` inside it, and the
+iterations must lift it back; where the support is inclined, as on a fold or a
+slope, this lift has a tangential part that friction resists. With stiff
+friction the iterations then end with slips in arbitrary directions, which show
+as jitter and as wrong creep speeds.
+``particle_adaptive_initialization=True`` starts the iteration at
+:math:`\mathbf{x} + h\,\mathbf{v} + h^2 s\,\mathbf{a}` instead, where
+:math:`s` is the part of :math:`\mathbf{a}` that nothing supports. The support is
+the force :math:`\mathbf{f}` that contacts, springs and attachments applied to
+the particle in the last iteration of the previous step:
+:math:`s = \operatorname{clamp}(1 + \mathbf{f} \cdot \mathbf{a} /
+(m\,|\mathbf{a}|^2),\ 0,\ 1)`. A particle that rests on a support gets
+:math:`s = 0`; a falling or swinging particle, or one held only by triangle or
+tetrahedron elasticity, gets :math:`s = 1` and starts at :math:`\mathbf{y}` as
+before. Explicit springs count as support, like contacts. The VBD paper's
+adaptive initialization estimates :math:`s` from the acceleration of the
+previous step instead; with a truncated solve that estimate feeds back into the
+next guess, and a particle released from rest keeps starting without gravity
+and stalls. The iteration also starts at :math:`\mathbf{y}` when
+:math:`\mathbf{a}` is zero, on the first step, on the first step after
+:meth:`~newton.solvers.SolverVBD.reset`, and with zero ``iterations``; a coupled solver that repeats a step
+restores the support of the first pass. Particles held only by the surrounding
+cloth, for example between the contacts of a folded layer, count as unsupported.
+The objective, and with it the minimizer, is unchanged.
+
 The real call tree, with the control flow written out:
 
 .. code-block:: text

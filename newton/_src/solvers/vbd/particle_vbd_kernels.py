@@ -1084,13 +1084,16 @@ def reset_particle_state(
     model_particle_qd: wp.array[wp.vec3],
     particle_q: wp.array[wp.vec3],
     particle_qd: wp.array[wp.vec3],
+    support_force: wp.array[wp.vec3],
 ):
     """Copy model-default particle state into selected worlds' particles.
 
     A non-null ``particle_q`` / ``particle_qd`` output is the caller's request to
     reset that field. The shared ``_reset_world_selected()`` predicate applies
     the same per-world masking as the rigid reset, mapping global particles
-    (``particle_world == -1``) to the mask's final slot.
+    (``particle_world == -1``) to the mask's final slot. A non-null
+    ``support_force`` is cleared, so the next step of these particles starts its
+    iteration at the inertial target.
     """
     tid = wp.tid()
     if not _reset_world_selected(particle_world[tid], world_mask, reset_all, world_count):
@@ -1099,6 +1102,8 @@ def reset_particle_state(
         particle_q[tid] = model_particle_q[tid]
     if particle_qd:
         particle_qd[tid] = model_particle_qd[tid]
+    if support_force:
+        support_force[tid] = wp.vec3(0.0)
 
 
 @wp.func
@@ -1129,9 +1134,27 @@ def forward_step(
     inv_mass: wp.array[float],
     external_force: wp.array[wp.vec3],
     particle_flags: wp.array[wp.int32],
+    adaptive_initialization: bool,
     inertia_out: wp.array[wp.vec3],
     displacements_out: wp.array[wp.vec3],
+    support_force: wp.array[wp.vec3],
 ):
+    """Compute the inertial target ``y = x + dt v + dt^2 a`` and the initial guess of the VBD iteration.
+
+    ``a`` is the external acceleration (gravity plus external force over mass). Without
+    ``adaptive_initialization`` the iteration starts at ``y``. With it, the iteration starts at
+    ``x + dt v + dt^2 s a``, an adaptive initialization in the spirit of Vertex Block Descent
+    (Chen et al. 2024): ``s = clamp(1 - c, 0, 1)`` is the part of ``a`` that nothing supports.
+    ``support_force`` holds the force ``f`` that contacts, springs and attachments applied to the
+    particle in the last iteration of the previous step, and ``c = -dot(f, a) / (m |a|^2)`` is the
+    fraction of ``a`` it carried. A particle that rests on a support has ``c = 1`` and does not start
+    the iteration ``dt^2 |a|`` inside its support; a falling or swinging particle, or one held only by
+    triangle or tetrahedron elasticity, has ``c = 0`` and starts at ``y``. Explicit springs count as
+    support, like contacts. The paper instead estimates ``s`` from the acceleration of the
+    previous step, which a truncated solve feeds back into the next guess: a released particle then
+    keeps starting without gravity and stalls. A zero ``support_force`` (first step, after
+    :meth:`reset`) and a zero ``a`` start at ``y``. The minimizer of the step does not change.
+    """
     particle = wp.tid()
 
     flags = particle_flags[particle]
@@ -1141,12 +1164,21 @@ def forward_step(
             displacements_out[particle] = wp.vec3(0.0, 0.0, 0.0)
         return
     world_idx = particle_world[particle]
-    world_g = gravity[world_idx]
-    vel_new = vel[particle] + (world_g + external_force[particle] * inv_mass[particle]) * dt
+    acceleration = gravity[world_idx] + external_force[particle] * inv_mass[particle]
+    vel_new = vel[particle] + acceleration * dt
     inertia = pos[particle] + vel_new * dt
     inertia_out[particle] = inertia
     if displacements_out:
-        displacements_out[particle] = vel_new * dt
+        displacement = vel_new * dt
+        if adaptive_initialization and support_force:
+            acceleration_sq = wp.dot(acceleration, acceleration)
+            if acceleration_sq > 0.0:
+                carried = -wp.dot(support_force[particle], acceleration) * inv_mass[particle] / acceleration_sq
+                # An unsupported particle keeps the inertial start bit for bit.
+                if carried > 0.0:
+                    scale = wp.clamp(1.0 - carried, 0.0, 1.0)
+                    displacement = vel[particle] * dt + acceleration * (scale * dt * dt)
+        displacements_out[particle] = displacement
 
 
 @wp.kernel

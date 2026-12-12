@@ -466,6 +466,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         dat_conservative_bound_relaxation: float = 0.85,
         integrate_with_external_rigid_solver: bool = False,
         # Particle parameters
+        particle_adaptive_initialization: bool = False,
         particle_enable_self_contact: bool = False,
         particle_self_contact_radius: float | None = None,
         particle_self_contact_margin: float | None = None,
@@ -528,6 +529,20 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             integrate_with_external_rigid_solver: Indicator for coupled rigid body-cloth simulation. When set to `True`,
                 the solver assumes rigid bodies are integrated by an external solver (one-way coupling).
 
+            particle_adaptive_initialization: Whether to start each step's particle iteration from an
+                adaptive initial guess instead of the inertial target ``x + dt v + dt^2 a``, in the
+                spirit of the adaptive initialization of Vertex Block Descent (Chen et al. 2024). The
+                guess leaves out the part of the external acceleration ``a`` (gravity and external
+                forces) that contacts, springs and attachments carried in the previous step: a particle
+                that rests on a support starts at ``x + dt v`` instead of ``dt^2 |a|`` inside the
+                support, while a falling or swinging particle, or one held only by triangle or
+                tetrahedron elasticity, starts at the inertial target as before. The minimizer of the step does not change; with a finite
+                iteration count the result gets closer to it when particles rest or slide on supports
+                with friction, for example cloth stacks that otherwise jitter at rest. Particles held
+                only by the surrounding cloth count as unsupported. The support is the one measured in
+                the previous step, so a particle that has just lost its support starts one step later
+                at the inertial target. The first step, the first step after :meth:`reset`, and steps
+                with zero ``iterations`` start at the inertial target.
             particle_enable_self_contact: Whether to enable self-contact detection for particles.
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
@@ -1026,6 +1041,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Common parameters
         self.iterations = iterations
         self.friction_epsilon = friction_epsilon
+        self.particle_adaptive_initialization = bool(particle_adaptive_initialization)
         self.rigid_soft_contact_use_log_barrier = bool(rigid_soft_contact_use_log_barrier)
 
         self.tendon_max_sweeps = tendon_max_sweeps
@@ -1176,6 +1192,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         enable_fast_math: bool,
     ):
         """Initialize particle-specific data structures and settings."""
+        # Support force of the adaptive initial guess, allocated only when the option is on.
+        self._particle_support_force = None
+        self._coupling_particle_support_force_snapshot = None
+
         # Early exit if no particles
         if model.particle_count == 0:
             return
@@ -1192,6 +1212,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # ``_coupling_body_q_prev_snapshot`` by the coupling harvest hooks.
         self._coupling_particle_q_prev_snapshot = wp.clone(model.particle_q, device=self.device)
         self.inertia = wp.zeros_like(model.particle_q, device=self.device)  # inertial target positions
+        if self.particle_adaptive_initialization:
+            self._allocate_particle_support_force()
 
         # Particle adjacency info: reuse the shared device copy built once at finalize (the VBD
         # solver and the collision pipeline both use it, so it is uploaded only once).
@@ -1266,6 +1288,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.pos_prev_collision_detection = wp.zeros_like(model.particle_q, device=self.device)
         self.particle_displacements = wp.zeros(self.model.particle_count, dtype=wp.vec3, device=self.device)
         self.truncation_ts = wp.zeros(self.model.particle_count, dtype=float, device=self.device)
+
+    def _allocate_particle_support_force(self) -> None:
+        """Allocate the support force of the adaptive initial guess.
+
+        ``_particle_support_force`` holds the force that contacts, springs and attachments applied to
+        each particle in the last iteration of the previous step; zero starts the next step at the
+        inertial target. The snapshot holds the value of pass 0 for restarted coupling iterations.
+        """
+        count = self.model.particle_count
+        self._particle_support_force = wp.zeros(count, dtype=wp.vec3, device=self.device)
+        self._coupling_particle_support_force_snapshot = wp.zeros_like(self._particle_support_force)
 
     def _init_rigid_system(
         self,
@@ -1689,6 +1722,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         ):
             # Restarted iterations restore the same input particle pose, so they keep the pass-0 snapshot.
             wp.copy(dest=self._coupling_particle_q_prev_snapshot, src=state.particle_q)
+
+        if dt > 0.0 and self._particle_support_force is not None:
+            # A pass updates the support force of the adaptive initial guess; a restarted pass
+            # starts from the value of pass 0, like the body pose history below. Only the particle
+            # state hand-off at the start of the coupled step takes the snapshot; force-only proxy
+            # notifications within the step must not replace it.
+            if iteration_restart:
+                wp.copy(dest=self._particle_support_force, src=self._coupling_particle_support_force_snapshot)
+            elif flags & (StateFlags.PARTICLE_Q | StateFlags.PARTICLE_QD):
+                wp.copy(dest=self._coupling_particle_support_force_snapshot, src=self._particle_support_force)
 
         if (
             not (flags & StateFlags.BODY_Q)
@@ -2869,6 +2912,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if residual_history is not None and world_residual is not None and self.iterations > 0:
             wp.copy(world_residual, residual_history[self.iterations - 1])
 
+        if self._particle_support_force is not None:
+            if self.iterations > 0:
+                # Contact, spring and attachment forces of the last iteration: the support of the
+                # next step's adaptive initial guess.
+                wp.copy(self._particle_support_force, self.particle_forces)
+            else:
+                # Without iterations no support was measured; the next step starts at the inertial target.
+                self._particle_support_force.zero_()
+
         update_tendon_diagnostics = self.tendon_segment_lambda is not None and self._solves_tendon_material
         if update_tendon_diagnostics:
             # The final body update changes tendon geometry after the last
@@ -2941,11 +2993,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         integrates the bodies or the model has none. A requested particle field is
         skipped if its *state* array is ``None``. Particle and body-particle solver
         history is intentionally left untouched except for retained attachment
-        multipliers, which are cleared in selected worlds.
-        ``particle_q_prev`` is rebaselined
+        multipliers and the support force of the adaptive initial guess
+        (``particle_adaptive_initialization``), which are cleared in selected worlds
+        regardless of *flags*; the next step of those particles starts its iteration
+        at the inertial target. ``particle_q_prev`` is rebaselined
         from the incoming state at the start of the next :meth:`step`, self-contact
         and body-particle contacts rebuild per step, and tet/cloth elasticity is
-        stateless, so no particle history cold-start is required. Reset does not
+        stateless, so no other particle history cold-start is required. Reset does not
         refresh the particle self-contact BVH; the next :meth:`step` refits it from
         the incoming positions. After a large reset displacement, call
         :meth:`rebuild_bvh` to restore acceleration-structure quality. Both reset
@@ -3030,7 +3084,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         f"expected solver device {self.device}."
                     )
                 particle_qd = state.particle_qd
-            if particle_q is not None or particle_qd is not None:
+            # The support force of the adaptive initial guess is cleared regardless of flags, so
+            # the reset particles start at the inertial target.
+            if particle_q is not None or particle_qd is not None or self._particle_support_force is not None:
                 wp.launch(
                     kernel=reset_particle_state,
                     dim=model.particle_count,
@@ -3042,7 +3098,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         model.particle_q,
                         model.particle_qd,
                     ],
-                    outputs=[particle_q, particle_qd],
+                    outputs=[particle_q, particle_qd, self._particle_support_force],
                     device=self.device,
                 )
 
@@ -3590,6 +3646,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self.pos_prev_collision_detection.assign(state_in.particle_q)
             self.particle_displacements.zero_()
 
+        if self.particle_adaptive_initialization and self._particle_support_force is None:
+            # Enabled after construction. A captured graph would replay the initialization of the
+            # support force every step, so it must exist before capture.
+            if self.device.is_capturing:
+                raise RuntimeError(
+                    "particle_adaptive_initialization was enabled after construction; pass it to the "
+                    "SolverVBD constructor or run one step before graph capture."
+                )
+            self._allocate_particle_support_force()
+
         wp.launch(
             kernel=forward_step,
             inputs=[
@@ -3601,10 +3667,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.model.particle_inv_mass,
                 state_in.particle_f,
                 self.model.particle_flags,
+                # Without iterations the initial guess is the result, so keep the inertial target.
+                self.particle_adaptive_initialization and self.iterations > 0,
             ],
             outputs=[
                 self.inertia,
                 self.particle_displacements,
+                self._particle_support_force,
             ],
             dim=self.model.particle_count,
             device=self.device,
