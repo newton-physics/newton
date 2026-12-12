@@ -783,6 +783,40 @@ def damp_collision(
 
 
 @wp.func
+def same_color_contact_hessian_scales(weights: wp.vec4, same_color: wp.vec4):
+    """Factors that turn the contact Hessian blocks ``w_i^2 B`` into ``|w_i| S B``.
+
+    A self-contact couples its four vertices through ``H_ij = w_i w_j B``, with the
+    signed closest-point weights ``w_i`` and the positive semidefinite pair matrix
+    ``B``. VBD solves every vertex of one color at the same time, each with its own
+    block ``w_i^2 B``. When a contact has more than one vertex in that color, these
+    blocks underestimate the curvature of the simultaneous step and the vertices
+    overshoot. With ``S`` the sum of ``|w_j|`` over the contact vertices solved in the
+    current color, Cauchy-Schwarz gives
+    ``||sum_j w_j d_j||_B^2 <= S sum_j |w_j| ||d_j||_B^2`` for their displacements
+    ``d_j``, so the blocks ``|w_i| S B`` bound the coupled contact curvature.
+
+    Args:
+        weights: Signed closest-point weights of the four contact vertices.
+        same_color: One for each contact vertex that the current color solves, zero
+            otherwise. All zeros leaves every block unchanged.
+
+    Returns:
+        Per-vertex factors ``S / |w_i|`` for the vertices marked in ``same_color``
+        and one for the others.
+    """
+    weight_sum = float(0.0)
+    for j in range(4):
+        weight_sum += same_color[j] * wp.abs(weights[j])
+    scales = wp.vec4(1.0)
+    for j in range(4):
+        w = wp.abs(weights[j])
+        if same_color[j] > 0.0 and w > 1.0e-12:
+            scales[j] = weight_sum / w
+    return scales
+
+
+@wp.func
 def evaluate_edge_edge_contact_2_vertices(
     e1: int,
     e2: int,
@@ -796,6 +830,7 @@ def evaluate_edge_edge_contact_2_vertices(
     friction_epsilon: float,
     dt: float,
     edge_edge_parallel_epsilon: float,
+    same_color: wp.vec4 = wp.vec4(0.0),  # noqa: B008  # Warp bakes @wp.func defaults at compile time
 ):
     r"""
     Returns the edge-edge contact force and hessian, including the friction force.
@@ -809,6 +844,8 @@ def evaluate_edge_edge_contact_2_vertices(
         collision_radius
         collision_stiffness
         dt
+        same_color: Marks the vertices (e1 v0, e1 v1, e2 v0, e2 v1) whose Hessian blocks
+            are scaled by :func:`same_color_contact_hessian_scales`; zeros disable it.
     """
     e1_v1 = edge_indices[e1, 2]
     e1_v2 = edge_indices[e1, 3]
@@ -903,6 +940,12 @@ def evaluate_edge_edge_contact_2_vertices(
         collision_force_1 += damping_force + bs[1] * friction_force
         collision_hessian_1 += damping_hessian + bs[1] * bs[1] * friction_hessian
 
+        # One or no marked vertex leaves every factor at one, so skip the scaling.
+        if wp.dot(same_color, wp.vec4(1.0)) > 1.0:
+            hessian_scales = same_color_contact_hessian_scales(bs, same_color)
+            collision_hessian_0 = hessian_scales[0] * collision_hessian_0
+            collision_hessian_1 = hessian_scales[1] * collision_hessian_1
+
         return True, collision_force_0, collision_force_1, collision_hessian_0, collision_hessian_1
     else:
         collision_force = wp.vec3(0.0, 0.0, 0.0)
@@ -924,7 +967,13 @@ def evaluate_vertex_triangle_collision_force_hessian_4_vertices(
     friction_coefficient: float,
     friction_epsilon: float,
     dt: float,
+    same_color: wp.vec4 = wp.vec4(0.0),  # noqa: B008  # Warp bakes @wp.func defaults at compile time
 ):
+    """Return the vertex-triangle contact force and Hessian of all four vertices.
+
+    ``same_color`` marks the vertices (triangle a, b, c, then the vertex) whose Hessian
+    blocks are scaled by :func:`same_color_contact_hessian_scales`; zeros disable it.
+    """
     a = pos[tri_indices[tri, 0]]
     b = pos[tri_indices[tri, 1]]
     c = pos[tri_indices[tri, 2]]
@@ -1012,6 +1061,14 @@ def evaluate_vertex_triangle_collision_force_hessian_4_vertices(
         damping_force, damping_hessian = damp_collision(gap_rate, bs[3], collision_normal, collision_damping, dt)
         collision_force_3 += damping_force + bs[3] * friction_force
         collision_hessian_3 += damping_hessian + bs[3] * bs[3] * friction_hessian
+
+        # One or no marked vertex leaves every factor at one, so skip the scaling.
+        if wp.dot(same_color, wp.vec4(1.0)) > 1.0:
+            hessian_scales = same_color_contact_hessian_scales(bs, same_color)
+            collision_hessian_0 = hessian_scales[0] * collision_hessian_0
+            collision_hessian_1 = hessian_scales[1] * collision_hessian_1
+            collision_hessian_2 = hessian_scales[2] * collision_hessian_2
+            collision_hessian_3 = hessian_scales[3] * collision_hessian_3
         return (
             True,
             collision_force_0,
@@ -1106,6 +1163,22 @@ def vbd_particle_is_fixed(flags: wp.int32, mass: float) -> bool:
     return (flags & ParticleFlags.ACTIVE) == 0 or mass == 0.0 or (flags & ParticleFlags.KINEMATIC) != 0
 
 
+@wp.func
+def vbd_particle_moves_in_color(
+    particle: int,
+    color: int,
+    particle_colors: wp.array[int],
+    particle_flags: wp.array[wp.int32],
+    particle_mass: wp.array[float],
+) -> float:
+    """Return one when ``color`` solves a displacement for ``particle``, zero otherwise."""
+    if particle_colors[particle] != color:
+        return 0.0
+    if vbd_particle_is_fixed(particle_flags[particle], particle_mass[particle]):
+        return 0.0
+    return 1.0
+
+
 @wp.kernel
 def vbd_apply_particle_kinematic_targets(
     particle_flags: wp.array[wp.int32],
@@ -1155,148 +1228,217 @@ def update_velocity(dt: float, pos_prev: wp.array[wp.vec3], pos: wp.array[wp.vec
     vel[particle] = (pos[particle] - pos_prev[particle]) / dt
 
 
-@wp.kernel
-def accumulate_self_contact_force_and_hessian(
-    # inputs
-    dt: float,
-    current_color: int,
-    pos_prev: wp.array[wp.vec3],
-    pos: wp.array[wp.vec3],
-    particle_colors: wp.array[int],
-    tri_indices: wp.array2d[wp.int32],
-    edge_indices: wp.array2d[wp.int32],
-    # self contact
-    collision_info: TriMeshCollisionInfo,
-    collision_radius: float,
-    soft_contact_ke: float,
-    soft_contact_kd: float,
-    friction_mu: float,
-    friction_epsilon: float,
-    edge_edge_parallel_epsilon: float,
-    # outputs: particle force and hessian
-    particle_forces: wp.array[wp.vec3],
-    particle_hessians: wp.array[wp.mat33],
-):
-    t_id = wp.tid()
-    primitive_id = t_id // NUM_THREADS_PER_COLLISION_PRIMITIVE
-    t_id_current_primitive = t_id % NUM_THREADS_PER_COLLISION_PRIMITIVE
+@functools.cache
+def make_accumulate_self_contact_force_and_hessian(hessian_scaling: bool):
+    """Build the soft self-contact accumulation kernel, specialized at code generation.
 
-    # process edge-edge collisions
-    if primitive_id < collision_info.edge_colliding_edges_buffer_sizes.shape[0]:
-        e1_idx = primitive_id
+    The kernel accumulates the soft self-contact force and Hessian of the vertices in
+    ``current_color``. A contact vertex with the signed closest-point weight ``w``
+    receives the Hessian block ``w^2 B``. With ``hessian_scaling``, a vertex that moves
+    in the current color receives ``|w| S B`` instead, see
+    :func:`same_color_contact_hessian_scales`. The forces are the same in both variants.
 
-        collision_buffer_counter = t_id_current_primitive
-        collision_buffer_offset = collision_info.edge_colliding_edges_offsets[primitive_id]
-        collision_count = get_edge_colliding_edges_count(collision_info, primitive_id)
-        while collision_buffer_counter < collision_count:
-            e2_idx = collision_info.edge_colliding_edges[2 * (collision_buffer_offset + collision_buffer_counter) + 1]
+    ``hessian_scaling`` is static: the variant without it contains no scaling code, so
+    it needs no more registers than a kernel that never had the option. A runtime flag
+    would keep the scaling code in the kernel and size its register allocation for it
+    even when the flag is off. Variants are memoized and belong to this module, so they
+    share its module options.
+    """
 
-            if e1_idx != -1 and e2_idx != -1:
-                e1_v1 = edge_indices[e1_idx, 2]
-                e1_v2 = edge_indices[e1_idx, 3]
+    @wp.kernel
+    def accumulate_self_contact_force_and_hessian_kernel(
+        # inputs
+        dt: float,
+        current_color: int,
+        pos_prev: wp.array[wp.vec3],
+        pos: wp.array[wp.vec3],
+        particle_colors: wp.array[int],
+        tri_indices: wp.array2d[wp.int32],
+        edge_indices: wp.array2d[wp.int32],
+        # self contact
+        collision_info: TriMeshCollisionInfo,
+        collision_radius: float,
+        soft_contact_ke: float,
+        soft_contact_kd: float,
+        friction_mu: float,
+        friction_epsilon: float,
+        edge_edge_parallel_epsilon: float,
+        particle_flags: wp.array[wp.int32],
+        particle_mass: wp.array[float],
+        # outputs: particle force and hessian
+        particle_forces: wp.array[wp.vec3],
+        particle_hessians: wp.array[wp.mat33],
+    ):
+        t_id = wp.tid()
+        primitive_id = t_id // NUM_THREADS_PER_COLLISION_PRIMITIVE
+        t_id_current_primitive = t_id % NUM_THREADS_PER_COLLISION_PRIMITIVE
 
-                c_e1_v1 = particle_colors[e1_v1]
-                c_e1_v2 = particle_colors[e1_v2]
-                if c_e1_v1 == current_color or c_e1_v2 == current_color:
-                    has_contact, collision_force_0, collision_force_1, collision_hessian_0, collision_hessian_1 = (
-                        evaluate_edge_edge_contact_2_vertices(
-                            e1_idx,
-                            e2_idx,
+        # process edge-edge collisions
+        if primitive_id < collision_info.edge_colliding_edges_buffer_sizes.shape[0]:
+            e1_idx = primitive_id
+
+            collision_buffer_counter = t_id_current_primitive
+            collision_buffer_offset = collision_info.edge_colliding_edges_offsets[primitive_id]
+            collision_count = get_edge_colliding_edges_count(collision_info, primitive_id)
+            while collision_buffer_counter < collision_count:
+                e2_idx = collision_info.edge_colliding_edges[
+                    2 * (collision_buffer_offset + collision_buffer_counter) + 1
+                ]
+
+                if e1_idx != -1 and e2_idx != -1:
+                    e1_v1 = edge_indices[e1_idx, 2]
+                    e1_v2 = edge_indices[e1_idx, 3]
+
+                    c_e1_v1 = particle_colors[e1_v1]
+                    c_e1_v2 = particle_colors[e1_v2]
+                    if c_e1_v1 == current_color or c_e1_v2 == current_color:
+                        same_color = wp.vec4(0.0)
+                        if wp.static(hessian_scaling):
+                            same_color = wp.vec4(
+                                vbd_particle_moves_in_color(
+                                    e1_v1, current_color, particle_colors, particle_flags, particle_mass
+                                ),
+                                vbd_particle_moves_in_color(
+                                    e1_v2, current_color, particle_colors, particle_flags, particle_mass
+                                ),
+                                vbd_particle_moves_in_color(
+                                    edge_indices[e2_idx, 2],
+                                    current_color,
+                                    particle_colors,
+                                    particle_flags,
+                                    particle_mass,
+                                ),
+                                vbd_particle_moves_in_color(
+                                    edge_indices[e2_idx, 3],
+                                    current_color,
+                                    particle_colors,
+                                    particle_flags,
+                                    particle_mass,
+                                ),
+                            )
+                        has_contact, collision_force_0, collision_force_1, collision_hessian_0, collision_hessian_1 = (
+                            evaluate_edge_edge_contact_2_vertices(
+                                e1_idx,
+                                e2_idx,
+                                pos,
+                                pos_prev,
+                                edge_indices,
+                                collision_radius,
+                                soft_contact_ke,
+                                soft_contact_kd,
+                                friction_mu,
+                                friction_epsilon,
+                                dt,
+                                edge_edge_parallel_epsilon,
+                                same_color,
+                            )
+                        )
+
+                        if has_contact:
+                            # here we only handle the e1 side, because e2 will also detection this contact and add force and hessian on its own
+                            if c_e1_v1 == current_color:
+                                wp.atomic_add(particle_forces, e1_v1, collision_force_0)
+                                wp.atomic_add(particle_hessians, e1_v1, collision_hessian_0)
+                            if c_e1_v2 == current_color:
+                                wp.atomic_add(particle_forces, e1_v2, collision_force_1)
+                                wp.atomic_add(particle_hessians, e1_v2, collision_hessian_1)
+                collision_buffer_counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
+
+        # process vertex-triangle collisions
+        if primitive_id < collision_info.vertex_colliding_triangles_buffer_sizes.shape[0]:
+            particle_idx = primitive_id
+            collision_buffer_counter = t_id_current_primitive
+            collision_buffer_offset = collision_info.vertex_colliding_triangles_offsets[primitive_id]
+            collision_count = get_vertex_colliding_triangles_count(collision_info, primitive_id)
+            while collision_buffer_counter < collision_count:
+                tri_idx = collision_info.vertex_colliding_triangles[
+                    (collision_buffer_offset + collision_buffer_counter) * 2 + 1
+                ]
+
+                if particle_idx != -1 and tri_idx != -1:
+                    tri_a = tri_indices[tri_idx, 0]
+                    tri_b = tri_indices[tri_idx, 1]
+                    tri_c = tri_indices[tri_idx, 2]
+
+                    c_v = particle_colors[particle_idx]
+                    c_tri_a = particle_colors[tri_a]
+                    c_tri_b = particle_colors[tri_b]
+                    c_tri_c = particle_colors[tri_c]
+
+                    if (
+                        c_v == current_color
+                        or c_tri_a == current_color
+                        or c_tri_b == current_color
+                        or c_tri_c == current_color
+                    ):
+                        same_color = wp.vec4(0.0)
+                        if wp.static(hessian_scaling):
+                            same_color = wp.vec4(
+                                vbd_particle_moves_in_color(
+                                    tri_a, current_color, particle_colors, particle_flags, particle_mass
+                                ),
+                                vbd_particle_moves_in_color(
+                                    tri_b, current_color, particle_colors, particle_flags, particle_mass
+                                ),
+                                vbd_particle_moves_in_color(
+                                    tri_c, current_color, particle_colors, particle_flags, particle_mass
+                                ),
+                                vbd_particle_moves_in_color(
+                                    particle_idx, current_color, particle_colors, particle_flags, particle_mass
+                                ),
+                            )
+                        (
+                            has_contact,
+                            collision_force_0,
+                            collision_force_1,
+                            collision_force_2,
+                            collision_force_3,
+                            collision_hessian_0,
+                            collision_hessian_1,
+                            collision_hessian_2,
+                            collision_hessian_3,
+                        ) = evaluate_vertex_triangle_collision_force_hessian_4_vertices(
+                            particle_idx,
+                            tri_idx,
                             pos,
                             pos_prev,
-                            edge_indices,
+                            tri_indices,
                             collision_radius,
                             soft_contact_ke,
                             soft_contact_kd,
                             friction_mu,
                             friction_epsilon,
                             dt,
-                            edge_edge_parallel_epsilon,
+                            same_color,
                         )
-                    )
 
-                    if has_contact:
-                        # here we only handle the e1 side, because e2 will also detection this contact and add force and hessian on its own
-                        if c_e1_v1 == current_color:
-                            wp.atomic_add(particle_forces, e1_v1, collision_force_0)
-                            wp.atomic_add(particle_hessians, e1_v1, collision_hessian_0)
-                        if c_e1_v2 == current_color:
-                            wp.atomic_add(particle_forces, e1_v2, collision_force_1)
-                            wp.atomic_add(particle_hessians, e1_v2, collision_hessian_1)
-            collision_buffer_counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
+                        if has_contact:
+                            # particle
+                            if c_v == current_color:
+                                wp.atomic_add(particle_forces, particle_idx, collision_force_3)
+                                wp.atomic_add(particle_hessians, particle_idx, collision_hessian_3)
 
-    # process vertex-triangle collisions
-    if primitive_id < collision_info.vertex_colliding_triangles_buffer_sizes.shape[0]:
-        particle_idx = primitive_id
-        collision_buffer_counter = t_id_current_primitive
-        collision_buffer_offset = collision_info.vertex_colliding_triangles_offsets[primitive_id]
-        collision_count = get_vertex_colliding_triangles_count(collision_info, primitive_id)
-        while collision_buffer_counter < collision_count:
-            tri_idx = collision_info.vertex_colliding_triangles[
-                (collision_buffer_offset + collision_buffer_counter) * 2 + 1
-            ]
+                            # tri_a
+                            if c_tri_a == current_color:
+                                wp.atomic_add(particle_forces, tri_a, collision_force_0)
+                                wp.atomic_add(particle_hessians, tri_a, collision_hessian_0)
 
-            if particle_idx != -1 and tri_idx != -1:
-                tri_a = tri_indices[tri_idx, 0]
-                tri_b = tri_indices[tri_idx, 1]
-                tri_c = tri_indices[tri_idx, 2]
+                            # tri_b
+                            if c_tri_b == current_color:
+                                wp.atomic_add(particle_forces, tri_b, collision_force_1)
+                                wp.atomic_add(particle_hessians, tri_b, collision_hessian_1)
 
-                c_v = particle_colors[particle_idx]
-                c_tri_a = particle_colors[tri_a]
-                c_tri_b = particle_colors[tri_b]
-                c_tri_c = particle_colors[tri_c]
+                            # tri_c
+                            if c_tri_c == current_color:
+                                wp.atomic_add(particle_forces, tri_c, collision_force_2)
+                                wp.atomic_add(particle_hessians, tri_c, collision_hessian_2)
+                collision_buffer_counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
 
-                if (
-                    c_v == current_color
-                    or c_tri_a == current_color
-                    or c_tri_b == current_color
-                    or c_tri_c == current_color
-                ):
-                    (
-                        has_contact,
-                        collision_force_0,
-                        collision_force_1,
-                        collision_force_2,
-                        collision_force_3,
-                        collision_hessian_0,
-                        collision_hessian_1,
-                        collision_hessian_2,
-                        collision_hessian_3,
-                    ) = evaluate_vertex_triangle_collision_force_hessian_4_vertices(
-                        particle_idx,
-                        tri_idx,
-                        pos,
-                        pos_prev,
-                        tri_indices,
-                        collision_radius,
-                        soft_contact_ke,
-                        soft_contact_kd,
-                        friction_mu,
-                        friction_epsilon,
-                        dt,
-                    )
+    return accumulate_self_contact_force_and_hessian_kernel
 
-                    if has_contact:
-                        # particle
-                        if c_v == current_color:
-                            wp.atomic_add(particle_forces, particle_idx, collision_force_3)
-                            wp.atomic_add(particle_hessians, particle_idx, collision_hessian_3)
 
-                        # tri_a
-                        if c_tri_a == current_color:
-                            wp.atomic_add(particle_forces, tri_a, collision_force_0)
-                            wp.atomic_add(particle_hessians, tri_a, collision_hessian_0)
-
-                        # tri_b
-                        if c_tri_b == current_color:
-                            wp.atomic_add(particle_forces, tri_b, collision_force_1)
-                            wp.atomic_add(particle_hessians, tri_b, collision_hessian_1)
-
-                        # tri_c
-                        if c_tri_c == current_color:
-                            wp.atomic_add(particle_forces, tri_c, collision_force_2)
-                            wp.atomic_add(particle_hessians, tri_c, collision_hessian_2)
-            collision_buffer_counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
+accumulate_self_contact_force_and_hessian = make_accumulate_self_contact_force_and_hessian(False)
+"""The soft self-contact accumulation kernel without Hessian scaling."""
 
 
 @wp.func
