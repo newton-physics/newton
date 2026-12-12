@@ -3760,6 +3760,29 @@ class TestImportSampleAssetsBasic(unittest.TestCase):
         )
         self.assertNotIn(gaussian.GetPath().pathString, result_no_visuals["path_shape_map"])
 
+    @requires("pxr.Usd")
+    def test_gaussian_under_mirrored_parent_keeps_its_transform(self):
+        """Leave Gaussian splats on the plain decomposition under a mirrored parent.
+
+        The builder drops the sign of a Gaussian's scale, so the axis flip that carries the mirror of
+        other visual shapes would only turn the cloud about its origin.
+        """
+        from pxr import Gf, Sdf, Usd, UsdGeom
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        mirrored = UsdGeom.Xform.Define(stage, "/World")
+        mirrored.AddScaleOp().Set(Gf.Vec3f(1.0, -1.0, 1.0))
+        gaussian = stage.DefinePrim("/World/Gaussian", "ParticleField3DGaussianSplat")
+        gaussian.CreateAttribute("positions", Sdf.ValueTypeNames.Point3fArray).Set([(1.0, 0.0, 0.0)])
+
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(stage)
+        shape = result["path_shape_map"][gaussian.GetPath().pathString]
+
+        center = wp.transform_point(builder.shape_transform[shape], wp.vec3(1.0, 0.0, 0.0))
+        np.testing.assert_allclose(np.array(center), [1.0, 0.0, 0.0], atol=1.0e-6)
+
     @staticmethod
     def _define_gaussian_prim(
         stage,

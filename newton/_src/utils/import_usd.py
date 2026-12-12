@@ -1205,9 +1205,11 @@ def parse_usd(
         # returns an unrelated rotation and drops the reflection. Flip one local axis first,
         # chosen perpendicular to the gprim's axis so that the flip leaves axisymmetric
         # gprims unchanged, and give it back to meshes as the sign of that scale component.
-        # Sites keep their frame until their mirrored convention is settled.
+        # Sites keep their frame until their mirrored convention is settled, and Gaussian splats
+        # theirs because the builder drops the sign of their scale: the flip alone would turn
+        # the cloud about its origin.
         mirror = wp.vec3(1.0)
-        if not is_site and wp.determinant(rel_mat) < 0.0:
+        if not is_site and type_name != "particlefield3dgaussiansplat" and wp.determinant(rel_mat) < 0.0:
             mirror[1 if usd.get_gprim_axis(prim) == Axis.X else 0] = -1.0
             rel_mat = rel_mat @ wp.transform_compose(wp.vec3(), wp.quat_identity(), mirror)
         xform_pos, xform_rot, scale = wp.transform_decompose(rel_mat)
