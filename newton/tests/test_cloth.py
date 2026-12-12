@@ -1432,6 +1432,68 @@ def test_kinematic_particle_xpbd_spring_neighbor(test, device):
     test.assertLess(abs(np.linalg.norm(q[1] - q[0]) - 0.1), 1.0e-5)
 
 
+def test_kinematic_particle_explicit_damper_neighbor(test, device):
+    """Explicit solvers apply a KINEMATIC particle's damping to its neighbors on the step it moves."""
+    dt = 1.0e-2
+    kd = 10.0
+    for name, make_solver in (
+        ("semi_implicit", newton.solvers.SolverSemiImplicit),
+        ("featherstone", newton.solvers.SolverFeatherstone),
+    ):
+        with test.subTest(solver=name):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0)
+            builder.add_particle(pos=wp.vec3(1.0, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0)
+            builder.add_spring(0, 1, ke=0.0, kd=kd, control=0.0)
+            builder.particle_flags[0] |= int(ParticleFlags.KINEMATIC)
+            model = builder.finalize(device=device)
+            solver = make_solver(model)
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            offset = 0.01
+            wp.launch(
+                _kinematic_offset_target_kernel,
+                dim=1,
+                inputs=[0, model.particle_q, wp.vec3(offset, 0.0, 0.0)],
+                outputs=[control.particle_target_q],
+                device=device,
+            )
+            driver_speed = offset / dt
+
+            # The driver moves: its neighbor feels the damper on the same step.
+            qd_in = state_0.particle_qd.numpy().copy()
+            solver.step(state_0, state_1, control, None, dt)
+            np.testing.assert_array_equal(state_0.particle_qd.numpy(), qd_in)
+            qd = state_1.particle_qd.numpy()
+            np.testing.assert_allclose(qd[0], (driver_speed, 0.0, 0.0), rtol=1.0e-5)
+            neighbor_speed = kd * driver_speed * dt
+            np.testing.assert_allclose(qd[1], (neighbor_speed, 0.0, 0.0), rtol=1.0e-4, atol=1.0e-7)
+            state_0, state_1 = state_1, state_0
+
+            # The driver holds: the damper now only slows the neighbor down.
+            solver.step(state_0, state_1, control, None, dt)
+            qd = state_1.particle_qd.numpy()
+            np.testing.assert_allclose(qd[0], (0.0, 0.0, 0.0), atol=1.0e-6)
+            np.testing.assert_allclose(qd[1], (neighbor_speed * (1.0 - kd * dt), 0.0, 0.0), rtol=1.0e-4, atol=1.0e-7)
+
+    for name, make_solver in (
+        ("semi_implicit_no_target", newton.solvers.SolverSemiImplicit),
+        ("featherstone_no_target", newton.solvers.SolverFeatherstone),
+    ):
+        with test.subTest(solver=name):
+            # Without a target the driver holds still, so a stale velocity must not push its neighbor.
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.0), vel=wp.vec3(1.0, 0.0, 0.0), mass=1.0)
+            builder.add_particle(pos=wp.vec3(1.0, 0.0, 0.0), vel=wp.vec3(0.0), mass=1.0)
+            builder.add_spring(0, 1, ke=0.0, kd=kd, control=0.0)
+            builder.particle_flags[0] |= int(ParticleFlags.KINEMATIC)
+            model = builder.finalize(device=device)
+            solver = make_solver(model)
+            state_0, state_1 = model.state(), model.state()
+            solver.step(state_0, state_1, None, None, dt)
+            np.testing.assert_allclose(state_1.particle_qd.numpy(), np.zeros((2, 3)), atol=1.0e-7)
+
+
 def test_kinematic_particle_vbd_hard_attachment(test, device):
     """A light KINEMATIC particle drags a heavy body through a hard VBD attachment."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -1506,6 +1568,7 @@ def test_kinematic_particle_unsupported_solvers(test, device):
 for _test in (
     test_kinematic_particle_parity,
     test_kinematic_particle_xpbd_spring_neighbor,
+    test_kinematic_particle_explicit_damper_neighbor,
     test_kinematic_particle_vbd_hard_attachment,
     test_kinematic_particle_control_defaults,
 ):
