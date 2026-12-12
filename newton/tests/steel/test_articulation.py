@@ -18,10 +18,13 @@ from newton._src.core.types import MAXVAL
 from newton._src.solvers.steel import kernels as steel_kernels
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import (
+    CONNECT_MAX_ROWS,
+    CONNECT_ROW_REL_TOL,
     PGS_CONSTRAINT_TYPE_CONNECT,
     PGS_CONSTRAINT_TYPE_CONTACT,
     PGS_CONSTRAINT_TYPE_MIMIC,
     integrate_generalized_joints,
+    rebasis_connect_rows_for_size,
     remove_free_root_transport_from_qdd,
     update_qdd_from_velocity,
 )
@@ -5155,6 +5158,65 @@ def test_weak_closure_row_next_to_a_kinematic_column_stays_live(test, device):
             test.assertEqual(int((solver._connect_row_inv_norm.numpy()[0, :3] > 0.0).sum()), 3)
 
 
+def test_closure_row_below_the_relative_floor_is_inert(test, device):
+    """An eigenbasis row above the absolute floor but below ``CONNECT_ROW_REL_TOL`` of its group's largest is inert.
+
+    Point rows and REVOLUTE hinge rows of norms 100 and 5e-4 along rotated directions: the weak row is above the
+    absolute ``1e-4`` floor and below the relative ``1e-3``, so only the relative floor drops it.
+    """
+    rng = np.random.default_rng(7)
+    u, v = (np.linalg.qr(rng.standard_normal((3, 3)))[0] for _ in range(2))
+    turn = np.array([[np.cos(0.4), -np.sin(0.4)], [np.sin(0.4), np.cos(0.4)]])
+    cases = {
+        "ball": (u @ np.diag([100.0, 1.0, 5.0e-4]) @ v.T, 3, [2]),
+        "revolute": (np.vstack((u @ v.T, turn @ np.diag([100.0, 5.0e-4]) @ v.T[:2])), 5, [4]),
+    }
+
+    def ints(values):
+        return wp.array(values, dtype=int, device=device)
+
+    for name, (rows_J, rows, weak) in cases.items():
+        # Launched with the solver's floor the weak row is inert; without a relative floor it stays live.
+        for rel_tol, weak_live in ((CONNECT_ROW_REL_TOL, False), (0.0, True)):
+            with test.subTest(closure=name, rel_tol=rel_tol):
+                J = wp.array(rows_J[None].astype(np.float32), dtype=float, device=device)
+                inv_norm = wp.zeros((1, CONNECT_MAX_ROWS), dtype=float, device=device)
+                wp.launch(
+                    rebasis_connect_rows_for_size,
+                    dim=1,
+                    # One closure of one articulation over three responding DOFs: dof start, world, group
+                    # (both ways), support offset, length and DOFs, midpoint, kinematic mask, slot, articulation.
+                    inputs=[
+                        ints([0]),
+                        ints([0]),
+                        ints([0]),
+                        ints([0]),
+                        ints([0]),
+                        ints([3]),
+                        ints([0, 2, 4]),
+                        ints([0]),
+                        ints([0, 0, 0]),
+                        ints([0]),
+                        ints([0]),
+                        ints([rows]),
+                        rel_tol,
+                    ],
+                    outputs=[
+                        J,
+                        wp.zeros((1, rows), dtype=float, device=device),
+                        wp.zeros((1, rows), dtype=float, device=device),
+                        inv_norm,
+                        wp.zeros((1, CONNECT_MAX_ROWS), dtype=wp.vec3, device=device),
+                    ],
+                    device=device,
+                )
+                live = inv_norm.numpy()[0, :rows] > 0.0
+                test.assertEqual(live[weak].tolist(), [weak_live])
+                test.assertEqual(int(live.sum()), rows - (not weak_live))
+                np.testing.assert_allclose(np.linalg.norm(J.numpy()[0][live], axis=1), 1.0, rtol=1.0e-4)
+                test.assertFalse(np.any(J.numpy()[0][~live]))
+
+
 def test_closure_row_basis_rejects_unknown_values(test, device):
     """Construction rejects a closure row basis other than "eig" and "world"."""
     model = _build_four_bar().finalize(device=device)
@@ -5306,6 +5368,7 @@ for _name in (
     "test_revolute_closure_keeps_an_unreachable_hinge_error_out_of_its_live_hinge_row",
     "test_flat_parallelogram_closure_keeps_its_weak_live_row",
     "test_weak_closure_row_next_to_a_kinematic_column_stays_live",
+    "test_closure_row_below_the_relative_floor_is_inert",
     "test_closure_row_basis_rejects_unknown_values",
 ):
     add_function_test(TestSteelClosureRowBasis, _name, globals()[_name], devices=get_test_devices())
