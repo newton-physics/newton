@@ -3853,8 +3853,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         the model arrays are edited in place. A captured
         notification reads the arrays it was captured with; after replacing a model array,
         notify eagerly or recapture. Body notifications read ``body_flags`` on the host.
-        Sleeping, and the positive-restitution check of sparse mass factors (with restitution
-        enabled), also read model data on the host, so issue those
+        The positive-restitution check of sparse mass factors (with restitution
+        enabled) also reads model data on the host, so issue those
         notifications outside CUDA graph capture.
 
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
@@ -3982,14 +3982,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _non_graphable_model_flags(self) -> int:
         # The kinematic-state refresh reads body flags on the host.
         flags = ModelFlags.BODY_PROPERTIES
-        if self._sleeping is not None:
-            # Sleeping compares the tracked model arrays on the host to find the islands to wake.
-            flags |= (
-                ModelFlags.JOINT_PROPERTIES
-                | ModelFlags.JOINT_DOF_PROPERTIES
-                | ModelFlags.BODY_INERTIAL_PROPERTIES
-                | ModelFlags.SHAPE_PROPERTIES
-            )
         mujoco = getattr(self.model, "mujoco", None)
         if int(getattr(mujoco, "equality_constraint_count", 0) or 0):
             # MuJoCo equality rows are validated on the host.
