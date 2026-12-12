@@ -2718,6 +2718,10 @@ class CollisionPipeline:
                 1, dtype=wp.int32, device="cpu", pinned=wp.get_device(device).is_cuda
             )
 
+        # Integrate hull centroids now so a CUDA graph capture of collide() only rescales them.
+        if self.narrow_phase._needs_interior_point:
+            self.narrow_phase.prepare_hull_centroids(model.shape_type, model.shape_source_ptr, device)
+
         # Analytic and convex manifolds use compact unique sub-keys even when
         # matching; complex contact families retain the full fingerprint width.
         self._contact_sort_sub_key_bits = getattr(
@@ -3653,7 +3657,8 @@ class CollisionPipeline:
             shape_collision_aabb_lower=model.shape_collision_aabb_lower,
             shape_collision_aabb_upper=model.shape_collision_aabb_upper,
             shape_voxel_resolution=self.narrow_phase.shape_voxel_resolution,
-            shape_interior_point=model._shape_interior_point,
+            # Let the narrow phase scale cached hull centroids by the current shape scale, so runtime rescaling stays valid.
+            shape_interior_point=None,
             shape_heightfield_index=model.shape_heightfield_index,
             heightfield_data=model.heightfield_data,
             heightfield_elevations=model.heightfield_elevations,
