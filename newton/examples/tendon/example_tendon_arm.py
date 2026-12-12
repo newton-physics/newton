@@ -303,8 +303,6 @@ class Example:
             drive_joints.append(joint)
 
             height = self.route_heights[i]
-            # Both segments of an elbow tendon act in series.
-            compliance = route_compliance / 2 if elbow else route_compliance
             start = (0, 0, height)
             guides = [newton.TendonGuide(body=slider, offset=start)]
             self._add_anchor_peg(builder, slider, start, self.slider_top, color, visual)
@@ -315,16 +313,18 @@ class Example:
                         body=-1,
                         guide_type=newton.TendonGuideType.PINHOLE,
                         offset=pinhole,
-                        compliance=compliance,
                     )
                 )
                 _add_disc(builder, -1, pinhole, self.anchor_radius, 0.0015, color, visual)
                 end_body, end = forearm, (0.0, sign * self.elbow_anchor_y, height)
             else:
                 end_body, end = upper_arm, (0.008, sign * self.shoulder_anchor_y, height)
-            guides.append(newton.TendonGuide(body=end_body, offset=end, compliance=compliance))
+            guides.append(newton.TendonGuide(body=end_body, offset=end))
             self._add_anchor_peg(builder, end_body, end, self.crossbar_top, color, visual)
-            builder.add_tendon(guides, label=name)
+            length = (
+                np.hypot(self.actuator_x, slider_y) + np.hypot(self.L, end[1]) if elbow else end[0] - self.actuator_x
+            )
+            builder.add_tendon(guides, compliance=route_compliance / length, label=name)
             self.routes.append((slider_y, np.array(end[:2])))
         return drive_joints
 

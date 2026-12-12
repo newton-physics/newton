@@ -311,7 +311,7 @@ def _sample_texture_sdf_from_array_kernel(
 
 @wp.kernel
 def _bvh_ground_truth_kernel(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     query_points: wp.array[wp.vec3],
     results: wp.array[float],
 ):
@@ -321,7 +321,7 @@ def _bvh_ground_truth_kernel(
 
 @wp.kernel
 def _bvh_ground_truth_grad_kernel(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     query_points: wp.array[wp.vec3],
     results: wp.array[float],
     gradients: wp.array[wp.vec3],

@@ -32,7 +32,7 @@ from ...sim import (
     StateFlags,
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
-from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from . import contact_compliance as _contact_compliance
@@ -85,6 +85,8 @@ from .kernels import (
     ROW_WATERMARK_CONTACT_SLOT,
     ROW_WATERMARK_FAMILY_STRIDE,
     WARP_DETERMINISM_OFF,
+    _get_tree_augmented_drives_kernel,
+    _get_tree_composite_inertia_kernel,
     _get_tree_fk_kernel,
     _get_tree_tau_kernel,
     accumulate_connect_wrenches_from_impulses,
@@ -156,7 +158,6 @@ from .kernels import (
     crba_fill_par_dof,
     diag_from_JY_par_art,
     diag_from_JY_world,
-    eval_augmented_drives,
     eval_joint_friction_load,
     eval_post_solve_parent_wrenches,
     eval_rigid_fk_kinematics,
@@ -215,6 +216,7 @@ from .kernels import (
     reserve_world_row_slots,
     reserve_world_row_slots_serial,
     reset_row_warmstart,
+    restore_body_velocities,
     rotate_mf_body_Hinv_to_free_root_anchor,
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
@@ -228,6 +230,7 @@ from .kernels import (
     snapshot_step_warmstart,
     solve_compact_diagonal_mass,
     solve_diagonal_mass,
+    stash_body_velocities,
     subtract_arrays,
     trisolve_loop,
     update_body_qd_from_featherstone,
@@ -264,6 +267,13 @@ _ATTRIBUTE_NAMESPACE = "steel"
 _ROW_SLOT_UNBOUNDED = 2**31 - 1
 # Sentinel of the first-invalid-shape flags, larger than any shape index.
 _NO_INVALID_SHAPE = 2**31 - 1
+_VALID_FRICTION_MODE_MASK = sum(1 << int(mode) for mode in ShapeFrictionMode)
+# Bits of the eager shape-notification status: an invalid mode, and per angular component enabled / invalid.
+_NOTIFY_BAD_MODE = wp.constant(1)
+_NOTIFY_TORSIONAL_ENABLED = wp.constant(2)
+_NOTIFY_TORSIONAL_INVALID = wp.constant(4)
+_NOTIFY_ROLLING_ENABLED = wp.constant(8)
+_NOTIFY_ROLLING_INVALID = wp.constant(16)
 _CONTACT_BUILD_THREAD_CAP = 65536
 _CONTACT_JACOBIAN_WORKER_CAP = 4096
 _CONTACT_JACOBIAN_MAX_DOF = 10
@@ -857,6 +867,46 @@ def _flag_disabled_tree_joints(
     disabled_tree_joint[world] = True
 
 
+@wp.func
+def _angular_coefficient_invalid(value: wp.float32, scale: wp.float32) -> bool:
+    """Whether a torsional or rolling coefficient is negative or non-finite, or non-finite once scaled."""
+    return not (wp.isfinite(value) and value >= 0.0 and wp.isfinite(value * scale))
+
+
+@wp.kernel(enable_backward=False)
+def _check_shape_notify_status(
+    shape_count: int,
+    shape_mu_invalid: wp.array[wp.int32],
+    modes: wp.array[wp.int32],
+    mu_torsional: wp.array[wp.float32],
+    mu_rolling: wp.array[wp.float32],
+    friction_scale: wp.float32,
+    valid_mode_mask: int,
+    # outputs: [first shape with a non-finite scaled mu, _NOTIFY_* bits of the angular friction inputs]
+    status: wp.array[wp.int32],
+):
+    """Gather the eager shape-notification checks into one two-entry status array; ``status[1]`` must start at zero."""
+    i = wp.tid()
+    if i == 0:
+        status[0] = shape_mu_invalid[0]
+    if i >= shape_count:
+        return
+    bits = int(0)
+    m = modes[i]
+    if m < 0 or m >= 31 or ((valid_mode_mask >> m) & 1) == 0:
+        bits |= _NOTIFY_BAD_MODE
+    if (m & FRICTION_TORSIONAL_BIT) != 0:
+        bits |= _NOTIFY_TORSIONAL_ENABLED
+    if (m & FRICTION_ROLLING_BIT) != 0:
+        bits |= _NOTIFY_ROLLING_ENABLED
+    if _angular_coefficient_invalid(mu_torsional[i], friction_scale):
+        bits |= _NOTIFY_TORSIONAL_INVALID
+    if _angular_coefficient_invalid(mu_rolling[i], friction_scale):
+        bits |= _NOTIFY_ROLLING_INVALID
+    if bits != 0:
+        wp.atomic_or(status, 1, bits)
+
+
 @wp.kernel
 def _warn_preeliminated_closure_reactions(connect_slot: wp.array[int], warning_emitted: wp.array[wp.int32]):
     """Emit one device-side warning the first time a requested wrench leaves out an active closure's reaction."""
@@ -1134,32 +1184,98 @@ class _SteelTreePlan:
         """Return a plan, or ``None`` when no articulation branches or the topology is unsupported."""
         if not model.articulation_count or not model.joint_count:
             return None
-        starts = model.articulation_start.numpy()
-        ends = np.asarray(articulation_joint_end)
+        starts = model.articulation_start.numpy().astype(np.int64)
+        ends = np.asarray(articulation_joint_end, dtype=np.int64)
         parents = model.joint_parent.numpy()
         children = model.joint_child.numpy()
-        if not np.array_equal(ends, starts[1:]):
+        count = model.articulation_count
+        # Loop-closing joints sit between a tree's end and the next articulation's start; the
+        # serial passes skip them and so does the plan. They own no body.
+        if np.any(ends < starts[:count]) or np.any(ends > starts[1 : count + 1]):
             return None
-        if np.any(children < 0):
+        sizes = ends - starts[:count]
+        tree_art = np.repeat(np.arange(count), sizes)
+        tree_joints = (np.arange(int(sizes.sum())) - np.repeat(np.cumsum(sizes) - sizes, sizes)) + starts[tree_art]
+        if np.any(children[tree_joints] < 0):
             return None
-        owners = np.bincount(children, minlength=model.body_count)
+        owners = np.bincount(children[tree_joints], minlength=model.body_count)
         if np.any(owners > 1):
             return None
-        body_owner = np.full(model.body_count, -1, dtype=np.int32)
-        body_owner[children] = np.arange(model.joint_count, dtype=np.int32)
-        joint_children = [[] for _ in range(model.joint_count)]
-        joint_depth = np.zeros(model.joint_count, dtype=np.int32)
-        for art in range(model.articulation_count):
-            start, end = int(starts[art]), int(ends[art])
-            for joint in range(start, end):
-                parent = int(parents[joint])
-                if parent >= 0:
-                    parent_joint = int(body_owner[parent])
-                    # Parents must precede their children within the articulation.
-                    if not start <= parent_joint < joint:
-                        return None
-                    joint_children[parent_joint].append(joint)
-                    joint_depth[joint] = joint_depth[parent_joint] + 1
+        body_owner = np.full(model.body_count, -1, dtype=np.int64)
+        body_owner[children[tree_joints]] = tree_joints
+        # Parents must precede their children within the articulation.
+        tree_parents = parents[tree_joints]
+        rooted = tree_parents < 0
+        parent_joints = np.where(rooted, -1, body_owner[np.maximum(tree_parents, 0)])
+        art_starts = starts[tree_art]
+        if np.any(~rooted & ((parent_joints < art_starts) | (parent_joints >= tree_joints))):
+            return None
+        # Articulations of one topology share a schedule, shifted by their first joint.
+        relative_parents = np.where(rooted, -1, parent_joints - art_starts).astype(np.int32)
+        bounds = np.concatenate(([0], np.cumsum(sizes)))
+        templates = {}
+        grouped = {}
+        has_branches = False
+        for art in range(count):
+            key = relative_parents[bounds[art] : bounds[art + 1]].tobytes()
+            template = templates.get(key)
+            if template is None:
+                template = templates[key] = _SteelTreePlan._template(relative_parents[bounds[art] : bounds[art + 1]])
+            has_branches |= template["lanes"] > 1
+            grouped.setdefault(template["lanes"], []).append((art, template))
+        if not has_branches:
+            return None
+        groups = []
+        for lanes, trees in sorted(grouped.items()):
+            max_levels = max(len(template["level_counts"]) for _, template in trees)
+            offsets = np.empty((len(trees), max_levels + 1), dtype=np.int32)
+            segment_offsets, joints = [np.zeros(1, dtype=np.int64)], []
+            child_offsets, child_segments = [np.zeros(1, dtype=np.int64)], []
+            segment_base = joint_base = child_base = 0
+            for row, (art, template) in enumerate(trees):
+                level_counts = np.zeros(max_levels, dtype=np.int64)
+                level_counts[: len(template["level_counts"])] = template["level_counts"]
+                offsets[row, 0] = segment_base
+                offsets[row, 1:] = segment_base + np.cumsum(level_counts)
+                joints.append(template["segment_joints"] + starts[art])
+                segment_offsets.append(template["segment_offsets"][1:] + joint_base)
+                child_segments.append(template["child_segments"] + segment_base)
+                child_offsets.append(template["child_offsets"][1:] + child_base)
+                segment_base += len(template["segment_offsets"]) - 1
+                joint_base += len(template["segment_joints"])
+                child_base += len(template["child_segments"])
+
+            def device_array(parts):
+                return wp.array(np.concatenate(parts).astype(np.int32), dtype=wp.int32, device=model.device)
+
+            groups.append(
+                _SteelTreeGroup(
+                    lanes=lanes,
+                    articulation_count=len(trees),
+                    max_levels=max_levels,
+                    articulations=wp.array([art for art, _ in trees], dtype=wp.int32, device=model.device),
+                    level_offsets=wp.array(offsets, dtype=wp.int32, device=model.device),
+                    segment_offsets=device_array(segment_offsets),
+                    segment_joints=device_array(joints),
+                    child_offsets=device_array(child_offsets),
+                    child_segments=device_array(child_segments),
+                )
+            )
+        return cls(tuple(groups))
+
+    @staticmethod
+    def _template(relative_parents: np.ndarray) -> dict:
+        """Schedule one articulation topology given each joint's parent joint relative to the first (-1: root).
+
+        Joint and segment indices of the returned arrays are relative to the articulation.
+        """
+        joint_count = len(relative_parents)
+        joint_children = [[] for _ in range(joint_count)]
+        joint_depth = [0] * joint_count
+        for joint, parent_joint in enumerate(relative_parents.tolist()):
+            if parent_joint >= 0:
+                joint_children[parent_joint].append(joint)
+                joint_depth[joint] = joint_depth[parent_joint] + 1
 
         def schedule_cost(levels):
             width = max(map(len, levels), default=1)
@@ -1169,75 +1285,50 @@ class _SteelTreePlan:
             )
             return lanes, rounds
 
-        segment_depth = np.zeros(model.joint_count, dtype=np.int32)
-        grouped = {}
-        has_branches = False
-        for art in range(model.articulation_count):
-            start, end = int(starts[art]), int(ends[art])
-            levels = []
-            joint_levels = []
-            for joint in range(start, end):
-                joint_level = int(joint_depth[joint])
-                if joint_level == len(joint_levels):
-                    joint_levels.append([])
-                joint_levels[joint_level].append([joint])
-                parent = int(parents[joint])
-                level = 0
-                if parent >= 0:
-                    parent_joint = int(body_owner[parent])
-                    if len(joint_children[parent_joint]) == 1:
-                        continue
-                    level = int(segment_depth[parent_joint]) + 1
-                segment = [joint]
-                while len(joint_children[segment[-1]]) == 1:
-                    segment.append(joint_children[segment[-1]][0])
-                segment_depth[segment] = level
-                if level == len(levels):
-                    levels.append([])
-                levels[level].append(segment)
-            lanes, rounds = schedule_cost(levels)
-            joint_lanes, joint_rounds = schedule_cost(joint_levels)
-            # A long chain can hold up the other branches of its level. Keep the schedule with
-            # fewer sequential joint rounds; this is a topology proxy, not a runtime guarantee.
-            if rounds > joint_rounds:
-                levels, lanes = joint_levels, joint_lanes
-            has_branches |= lanes > 1
-            grouped.setdefault(lanes, []).append((art, levels))
-        if not has_branches:
-            return None
-        groups = []
-        for lanes, trees in sorted(grouped.items()):
-            max_levels = max(len(levels) for _, levels in trees)
-            offsets = np.empty((len(trees), max_levels + 1), dtype=np.int32)
-            segments = []
-            for row, (_, levels) in enumerate(trees):
-                offsets[row, 0] = len(segments)
-                for level in range(max_levels):
-                    if level < len(levels):
-                        segments.extend(levels[level])
-                    offsets[row, level + 1] = len(segments)
-            segment_ids = {segment[0]: index for index, segment in enumerate(segments)}
-            segment_offsets, joints = [0], []
-            child_offsets, child_segments = [0], []
-            for segment in segments:
-                joints.extend(segment)
-                segment_offsets.append(len(joints))
-                child_segments.extend(segment_ids[child] for child in reversed(joint_children[segment[-1]]))
-                child_offsets.append(len(child_segments))
-            groups.append(
-                _SteelTreeGroup(
-                    lanes=lanes,
-                    articulation_count=len(trees),
-                    max_levels=max_levels,
-                    articulations=wp.array([art for art, _ in trees], dtype=wp.int32, device=model.device),
-                    level_offsets=wp.array(offsets, dtype=wp.int32, device=model.device),
-                    segment_offsets=wp.array(segment_offsets, dtype=wp.int32, device=model.device),
-                    segment_joints=wp.array(joints, dtype=wp.int32, device=model.device),
-                    child_offsets=wp.array(child_offsets, dtype=wp.int32, device=model.device),
-                    child_segments=wp.array(child_segments, dtype=wp.int32, device=model.device),
-                )
-            )
-        return cls(tuple(groups))
+        segment_depth = [0] * joint_count
+        levels = []
+        joint_levels = []
+        for joint, parent_joint in enumerate(relative_parents.tolist()):
+            joint_level = joint_depth[joint]
+            if joint_level == len(joint_levels):
+                joint_levels.append([])
+            joint_levels[joint_level].append([joint])
+            level = 0
+            if parent_joint >= 0:
+                if len(joint_children[parent_joint]) == 1:
+                    continue
+                level = segment_depth[parent_joint] + 1
+            segment = [joint]
+            while len(joint_children[segment[-1]]) == 1:
+                segment.append(joint_children[segment[-1]][0])
+            for member in segment:
+                segment_depth[member] = level
+            if level == len(levels):
+                levels.append([])
+            levels[level].append(segment)
+        lanes, rounds = schedule_cost(levels)
+        joint_lanes, joint_rounds = schedule_cost(joint_levels)
+        # A long chain can hold up the other branches of its level. Keep the schedule with
+        # fewer sequential joint rounds; this is a topology proxy, not a runtime guarantee.
+        if rounds > joint_rounds:
+            levels, lanes = joint_levels, joint_lanes
+        segments = [segment for level in levels for segment in level]
+        segment_ids = {segment[0]: index for index, segment in enumerate(segments)}
+        segment_offsets, joints = [0], []
+        child_offsets, child_segments = [0], []
+        for segment in segments:
+            joints.extend(segment)
+            segment_offsets.append(len(joints))
+            child_segments.extend(segment_ids[child] for child in reversed(joint_children[segment[-1]]))
+            child_offsets.append(len(child_segments))
+        return {
+            "lanes": lanes,
+            "level_counts": np.array([len(level) for level in levels], dtype=np.int64),
+            "segment_offsets": np.array(segment_offsets, dtype=np.int64),
+            "segment_joints": np.array(joints, dtype=np.int64),
+            "child_offsets": np.array(child_offsets, dtype=np.int64),
+            "child_segments": np.array(child_segments, dtype=np.int64),
+        }
 
 
 _DENSE_META_ROW_TYPE_BITS = 3
@@ -1756,7 +1847,9 @@ class SolverSteel(SolverBase, CouplingInterface):
     - Kinematic bodies (:attr:`~newton.BodyFlags.KINEMATIC`) and heterogeneous worlds. A body
       outside every articulation, such as a link without a joint, enters contacts, including
       the friction-patch slide check, with its pose and zero velocity; :meth:`step` passes its
-      input ``body_q`` and ``body_qd`` through to the output.
+      input ``body_q`` and ``body_qd`` through to the output. A joint whose parent is such a body
+      treats it as a world-fixed frame at that pose in its kinematics and dynamics. It is otherwise a
+      joint below a body: a FREE joint on it is not damped, and a DISTANCE joint on it takes no limits.
     - CUDA graph capture of :meth:`step` and :meth:`reset`.
     - Experimental passive-island sleeping (``enable_sleeping``): settled, supported islands
       of articulations freeze their published state and skip their rows and dynamics until a
@@ -2432,12 +2525,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 mimic rows iterative, which avoids a singular block when a mimic row is
                 nearly dependent on a closure.
             parallel_tree: Traverse the independent branches of each articulation tree in
-                parallel (forward kinematics and dynamics, the inverse-dynamics backward pass
-                and state publication), with up to 32 threads per articulation instead of
-                one. Results match the serial traversal up to floating-point summation order.
+                parallel (forward kinematics and dynamics, the inverse-dynamics backward pass,
+                the drive pass, the composite-inertia reduction and state publication), with up
+                to 32 threads per articulation instead of one. Forward kinematics and inverse
+                dynamics match the serial traversal up to floating-point summation order; the
+                drive pass and the composite inertias match it bit for bit. Articulations closed
+                by loop joints traverse their spanning tree; the loop joints stay constraint rows.
                 Unbranched articulations, models whose joints are not ordered parent before
-                child, and CPU devices keep the serial traversal. Broad trees can benefit; narrow trees can be
-                slower, so measure the full step before enabling it.
+                child, and CPU devices keep the serial traversal. Broad trees can benefit; narrow
+                trees can be slower, so measure the full step before enabling it.
             reuse_kinematics: Opt in to carrying the kinematics and inverse-dynamics terms the solver
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with
@@ -3262,6 +3358,15 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._tree_plan is not None
             else ()
         )
+        # The cooperative drive pass splits each articulation's joints into chunks of its lanes.
+        self._tree_max_joints = ()
+        if self._tree_plan is not None:
+            starts = model.articulation_start.numpy()
+            ends = self._articulation_joint_end.numpy()
+            self._tree_max_joints = tuple(
+                int(np.max(ends[arts] - starts[arts]))
+                for arts in (group.articulations.numpy() for group in self._tree_plan.groups)
+            )
         self._setup_propagation(model)
         self._articulation_constraint_max = self._requested_dense_max_constraints
         self._setup_diagonal_mass(model)
@@ -3381,6 +3486,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._composite_articulation_count and model.device.is_cuda
             else None
         )
+        # With a tree plan the composite reduction walks the tree levels instead.
+        self._tree_composite_launches = self._tree_plan_rows(composite_articulations)
         self._dummy_is_free_rigid = wp.zeros((1,), dtype=wp.int32, device=model.device)
         self._dummy_mf_slot_counter = wp.zeros((self._world_count,), dtype=wp.int32, device=model.device)
         self._dummy_contact_count = wp.zeros((1,), dtype=wp.int32, device=model.device)
@@ -3428,6 +3535,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Free-rigid angular coefficients, clamped; the kernels read them only when the rows are enabled.
         self._free_rigid_mu_torsional = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
         self._free_rigid_mu_rolling = wp.zeros(max(model.shape_count, 1), dtype=wp.float32, device=model.device)
+        self._shape_notify_status = wp.zeros(2, dtype=wp.int32, device=model.device)
         self._refresh_shape_materials()
         self._validate_shape_friction()
 
@@ -3539,11 +3647,42 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         refresh_free_rigid_angular_friction(self)
 
-    def _validate_shape_friction(self) -> None:
-        """Raise if the last material refresh found a scaled friction coefficient that is not finite."""
-        shape = int(self._shape_mu_invalid.numpy()[0])
+    def _validate_shape_friction(self, shape: int | None = None) -> None:
+        """Raise if the last material refresh found a scaled friction coefficient that is not finite.
+
+        ``shape`` is the refresh's first invalid shape when the caller already read it; ``None`` reads it.
+        """
+        if shape is None:
+            shape = int(self._shape_mu_invalid.numpy()[0])
         if shape != _NO_INVALID_SHAPE:
             raise ValueError(f"Steel: shape_material_mu * contact_friction_scale is not finite for shape {shape}")
+
+    def _read_shape_notify_status(self) -> tuple[int, int]:
+        """Return the last material refresh's first invalid shape and the ``_NOTIFY_*`` bits, with one readback.
+
+        Without free-body angular rows only the invalid shape is read, and the bits are zero.
+        """
+        if not self._free_rigid_angular_rows:
+            return int(self._shape_mu_invalid.numpy()[0]), 0
+        model = self.model
+        self._shape_notify_status.zero_()
+        wp.launch(
+            _check_shape_notify_status,
+            dim=model.shape_count,
+            inputs=[
+                model.shape_count,
+                self._shape_mu_invalid,
+                model.shape_material_friction_mode,
+                model.shape_material_mu_torsional,
+                model.shape_material_mu_rolling,
+                self._contact_friction_scale,
+                _VALID_FRICTION_MODE_MASK,
+            ],
+            outputs=[self._shape_notify_status],
+            device=model.device,
+        )
+        status = self._shape_notify_status.numpy()
+        return int(status[0]), int(status[1])
 
     @property
     def _rebound_velocity_threshold(self) -> float:
@@ -3750,8 +3889,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_friction` and ``steel:joint_friction_load_coefficient`` on the host and
         raises :class:`ValueError` for invalid values, after applying every other update. Likewise, on a
-        solver constructed with free-body angular rows, an eager shape notification reads the friction modes and the
-        torsional and rolling coefficients they enable on the host and raises :class:`ValueError` for a mode outside
+        solver constructed with free-body angular rows, an eager shape notification checks the friction modes and the
+        torsional and rolling coefficients they enable on the device and raises :class:`ValueError` for a mode outside
         :class:`~newton.ShapeFrictionMode` or an invalid coefficient, as construction does; a captured one skips
         this check. With loop-closing
         REVOLUTE joints, an eager joint, joint DOF, DOF force or DOF inertial notification also reads their
@@ -3759,8 +3898,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         Steel spring, an eager joint DOF or DOF force notification also reads
         :attr:`~newton.Model.joint_stiffness` on the host, whatever its values, to warn about stiffness
         Steel ignores. A captured notification skips these host reads. An eager shape notification
-        reads the scaled friction coefficients on the host and raises :class:`ValueError` when one is not finite
-        in float32; a captured one leaves the error to :meth:`check_constraint_capacity`.
+        reads the result of its device checks of the scaled friction coefficients (and, with free-body angular rows,
+        of the friction modes and angular coefficients) on the host as one status of at most two entries, and raises
+        :class:`ValueError` when a coefficient is not finite in float32; a captured one leaves the error to
+        :meth:`check_constraint_capacity`.
 
         Args:
             flags: Bit-mask of :class:`~newton.ModelFlags` indicating which model properties changed.
@@ -3849,15 +3990,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._clear_warmstart_history(world_mask)
         if self._enable_joint_friction and flags & dof_force and not wp.get_stream(self.model.device).is_capturing:
             self._validate_joint_friction()
+        shape_status = None
         if flags & ModelFlags.SHAPE_PROPERTIES and not self.model.device.is_capturing:
-            self._validate_shape_friction()
+            shape_status = self._read_shape_notify_status()
+            self._validate_shape_friction(shape_status[0])
         joint_inputs = ModelFlags.JOINT_PROPERTIES | dof_force | dof_inertial
         if flags & joint_inputs and not (self.model.device.is_cuda and wp.get_stream(self.model.device).is_capturing):
             self._warn_ignored_revolute_loop_inputs(stacklevel=3)
             if flags & dof_force:
                 self._warn_ignored_spring_stiffness(stacklevel=3)
-        if flags & ModelFlags.SHAPE_PROPERTIES and not self.model.device.is_capturing:
-            validate_free_rigid_angular_friction(self)
+        if shape_status is not None:
+            bits = shape_status[1]
+            torsional = _NOTIFY_TORSIONAL_ENABLED | _NOTIFY_TORSIONAL_INVALID
+            rolling = _NOTIFY_ROLLING_ENABLED | _NOTIFY_ROLLING_INVALID
+            if bits & _NOTIFY_BAD_MODE or (bits & torsional) == torsional or (bits & rolling) == rolling:
+                # Read the inputs on the host only to name the rejected one.
+                validate_free_rigid_angular_friction(self)
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -4442,6 +4590,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         else:
             unarticulated = np.flatnonzero(self._body_to_articulation.numpy() < 0).astype(np.int32)
         self._unarticulated_bodies = wp.array(unarticulated, dtype=wp.int32, device=model.device)
+        self._unplaced_parents = wp.array(self._find_unplaced_parents(model), dtype=wp.int32, device=model.device)
+        self._unplaced_parent_qd = wp.zeros(self._unplaced_parents.size, dtype=wp.spatial_vector, device=model.device)
         self._classify_free_rigid_bodies(model)
         self._compact_contact_jacobian = bool(
             model.device.is_cuda
@@ -4835,7 +4985,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         if not np.all(root):
             raise NotImplementedError(
-                f"SolverSteel enforces DISTANCE joint limits only on articulation roots, not joint {joints[~root][0]}."
+                "SolverSteel enforces DISTANCE joint limits only on a joint from the world to an articulation, "
+                f"not joint {joints[~root][0]}."
             )
         response = self._model_plan.response_dof_count
         joints = joints[response[joint_articulation[joints]] > 0]
@@ -6464,6 +6615,22 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._world_group_to_art[int(size)] = wp.array(flat_np, dtype=wp.int32, device=device)
             self._world_response_group_art_start[int(size)] = wp.array(response_starts, dtype=wp.int32, device=device)
             self._world_response_group_to_art[int(size)] = wp.array(response_flat_np, dtype=wp.int32, device=device)
+
+    def _find_unplaced_parents(self, model) -> np.ndarray:
+        """Return the bodies outside every articulation that parent an articulation's tree joint."""
+        if self._body_to_articulation is None:
+            return np.zeros(0, dtype=np.int32)
+        body_to_articulation = self._body_to_articulation.numpy()
+        joint_parent = model.joint_parent.numpy()
+        articulation_start = model.articulation_start.numpy()
+        joint_end = self._model_plan.articulation_joint_end
+        parents = {
+            int(joint_parent[joint])
+            for articulation in range(model.articulation_count)
+            for joint in range(int(articulation_start[articulation]), int(joint_end[articulation]))
+            if joint_parent[joint] >= 0 and body_to_articulation[joint_parent[joint]] < 0
+        }
+        return np.array(sorted(parents), dtype=np.int32)
 
     def _build_body_maps(self, model):
         if not model.body_count or not model.articulation_count:
@@ -9219,8 +9386,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         target._joint_S_s = wp.empty((model.joint_dof_count,), dtype=wp.spatial_vector, device=model.device)
         target._body_q_com = wp.empty_like(model.body_q)
         target._body_I_s = wp.empty((model.body_count,), dtype=wp.spatial_matrix, device=model.device)
-        target._body_v_s = wp.empty((model.body_count,), dtype=wp.spatial_vector, device=model.device)
-        target._body_a_s = wp.empty((model.body_count,), dtype=wp.spatial_vector, device=model.device)
+        # No kernel writes the entries of a body that no articulation joint places (a link without a joint), but a
+        # joint parented to that body reads them: zeros make it a world-fixed frame at its body_q pose, as for a
+        # parent of -1 and as in the contact rows and the zero-filled parent-wrench scratch.
+        target._body_v_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
+        target._body_a_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         target._body_f_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         target._body_ft_s = wp.zeros((model.body_count,), dtype=wp.spatial_vector, device=model.device)
         target._featherstone_augmented = True
@@ -9450,36 +9620,40 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._tree_plan is not None:
             self._launch_tree_tau(tau_inputs, state_aug)
             if self._articulation_max_dofs > 0:
-                wp.launch(
-                    eval_augmented_drives,
-                    dim=model.articulation_count,
-                    inputs=[
-                        model.articulation_start,
-                        self._articulation_joint_end,
-                        self._articulation_H_rows,
-                        model.joint_type,
-                        model.joint_qd_start,
-                        model.joint_q_start,
-                        model.joint_dof_dim,
-                        state_in.joint_q,
-                        state_in.joint_qd,
-                        self._passive_joint_damping,
-                        self._drive_mode == "augmented",
-                        model.joint_target_ke,
-                        model.joint_target_kd,
-                        control.joint_target_q,
-                        model.joint_target_q_start,
-                        control.joint_target_qd,
-                        model.joint_effort_limit,
-                        self._articulation_max_dofs,
-                        dt,
-                        self._drive_stiffness_theta,
-                        self._dynamics_art_active,
-                    ],
-                    outputs=[self._aug_row_counts, self._aug_row_dof_index, self._aug_row_K, state_aug._joint_tau],
-                    block_dim=self._serial_kernel_block_dim,
-                    device=model.device,
-                )
+                for group, max_joints in zip(self._tree_plan.groups, self._tree_max_joints, strict=True):
+                    per_warp = 32 // group.lanes
+                    wp.launch(
+                        _get_tree_augmented_drives_kernel(group.lanes),
+                        dim=((group.articulation_count + per_warp - 1) // per_warp, 32),
+                        inputs=[
+                            group.articulation_count,
+                            max_joints,
+                            group.articulations,
+                            model.articulation_start,
+                            self._articulation_joint_end,
+                            self._articulation_H_rows,
+                            model.joint_type,
+                            model.joint_qd_start,
+                            model.joint_q_start,
+                            model.joint_dof_dim,
+                            state_in.joint_q,
+                            state_in.joint_qd,
+                            self._passive_joint_damping,
+                            self._drive_mode == "augmented",
+                            model.joint_target_ke,
+                            model.joint_target_kd,
+                            control.joint_target_q,
+                            model.joint_target_q_start,
+                            control.joint_target_qd,
+                            model.joint_effort_limit,
+                            self._articulation_max_dofs,
+                            dt,
+                            self._dynamics_art_active,
+                        ],
+                        outputs=[self._aug_row_counts, self._aug_row_dof_index, self._aug_row_K, state_aug._joint_tau],
+                        block_dim=32,
+                        device=model.device,
+                    )
         elif self._articulation_max_dofs > 0:
             wp.launch(
                 eval_rigid_tau_and_augmented_drives,
@@ -9570,6 +9744,22 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device=self.model.device,
             )
 
+    def _tree_plan_rows(self, articulations: np.ndarray) -> tuple:
+        """Return the cooperative launches over ``articulations``, one per tree-plan group holding any.
+
+        Each launch is ``(group, count, plan_rows)``: the plan rows of the selected articulations in
+        that group. Empty without a plan.
+        """
+        if self._tree_plan is None:
+            return ()
+        selected = {int(art) for art in articulations}
+        launches = []
+        for group in self._tree_plan.groups:
+            plan_rows = [row for row, art in enumerate(group.articulations.numpy()) if int(art) in selected]
+            if plan_rows:
+                launches.append((group, len(plan_rows), wp.array(plan_rows, dtype=wp.int32, device=self.model.device)))
+        return tuple(launches)
+
     def _stage1_crba(self, state_aug: State, dt: float):
         """Build the joint-space mass matrix of articulations due for a refresh and add drive terms."""
         model = self.model
@@ -9609,7 +9799,31 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[state_aug._body_I_s, self._body_inertia_terms],
                 device=model.device,
             )
-        if self._composite_inertia_warp_kernel is not None:
+        if self._tree_composite_launches:
+            for group, count, plan_rows in self._tree_composite_launches:
+                per_warp = 32 // group.lanes
+                wp.launch(
+                    _get_tree_composite_inertia_kernel(group.lanes),
+                    dim=((count + per_warp - 1) // per_warp, 32),
+                    inputs=[
+                        count,
+                        group.max_levels,
+                        plan_rows,
+                        group.articulations,
+                        group.level_offsets,
+                        group.segment_offsets,
+                        group.segment_joints,
+                        group.child_offsets,
+                        group.child_segments,
+                        model.joint_child,
+                        state_aug._body_I_s,
+                        self._mass_update_mask,
+                    ],
+                    outputs=[self._body_I_c],
+                    block_dim=32,
+                    device=model.device,
+                )
+        elif self._composite_inertia_warp_kernel is not None:
             # Reduce the responding articulations selected by the device refresh mask,
             # one warp per articulation.
             wp.launch_tiled(
@@ -11695,6 +11909,33 @@ class SolverSteel(SolverBase, CouplingInterface):
         With ``reuse_kinematics`` the publication runs the first stage's kernels on the integrated
         coordinates and keeps their results for the next step, which then skips its own.
         """
+        unplaced = self._unplaced_parents
+        if self._reuse_kinematics_enabled or not unplaced.size:
+            self._publish_kinematics(state_out)
+            return
+        # Forward kinematics adds a parent's body_qd to its children's, but a joint treats a parent that no
+        # joint places as world-fixed, as the dynamics and the carried-kinematics publication do: publish
+        # with that parent at rest, then restore the velocity the step passed through for it.
+        device = self.model.device
+        saved = self._unplaced_parent_qd
+        wp.launch(
+            stash_body_velocities,
+            dim=unplaced.size,
+            inputs=[unplaced],
+            outputs=[state_out.body_qd, saved],
+            device=device,
+        )
+        self._publish_kinematics(state_out)
+        wp.launch(
+            restore_body_velocities,
+            dim=unplaced.size,
+            inputs=[unplaced, saved],
+            outputs=[state_out.body_qd],
+            device=device,
+        )
+
+    def _publish_kinematics(self, state_out: State) -> None:
+        """Run the publication :meth:`_stage7_update_kinematics` describes."""
         model = self.model
         if self._reuse_kinematics_enabled:
             wp.launch(
