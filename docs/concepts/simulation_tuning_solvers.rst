@@ -249,7 +249,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``enable_joint_velocity_limits``, ``velocity_limit_activation_fraction``,
        ``articulation_constraint_max``, ``free_body_constraint_max``,
        ``propagation_constraint_max``, ``warn_constraint_overflow``,
-       ``drive_mode``,
+       ``drive_mode``, ``drive_stiffness_theta``,
        ``fuse_joint_velocity_limits``, ``enable_bilateral_preelimination``,
        ``bilateral_preelimination_include_mimics``, ``friction_anchor_beta``,
        ``reuse_kinematics``,
@@ -341,7 +341,23 @@ repository examples spend tuning effort, not a shared solver API.
        step can be captured, and ``check_constraint_capacity()`` reports input
        a captured step rejected.
        Joint drives are integrated implicitly by default, which keeps large
-       drive gains stable at ordinary ``dt``; ``drive_mode="rows"`` solves
+       drive gains stable at ordinary ``dt`` but removes a share of the
+       energy a drive stores every step, so a mechanism that flexes on impact
+       and springs back rebounds low at large ``dt``.
+       ``drive_stiffness_theta=0`` integrates the drive stiffness
+       symplectically instead (damping stays implicit), as MuJoCo integrates
+       position actuators, which removes that numerical damping of the
+       stiffness and can improve rebound. For an undamped, unsaturated drive
+       mode of constant ``w = sqrt(ke / m_eff)`` at fixed ``dt``, ``0``
+       conserves a modified energy and needs ``w * dt < 2``. Intermediate
+       values are stable for any ``dt`` at ``0.5`` or more and need
+       ``w * dt < 2 / sqrt(1 - 2 * theta)`` below ``0.5``; while
+       ``w * dt < 2 / (1 - theta)`` they decay the mode's oscillation envelope
+       by ``1 / sqrt(1 + theta * (w * dt)^2)`` per step; above that bound two
+       real eigenvalues set the response, which decays more slowly inside
+       the stability bound and grows outside it. Damping, contacts and effort limits still change the
+       energy, and these bounds do not cover a whole constrained mechanism.
+       ``drive_mode="rows"`` solves
        them as PGS rows together with contacts and limits instead, and each
        driven DOF then uses one row of ``articulation_constraint_max``. By default
        ``articulation_constraint_max`` is sized from the model: the joint rows of the
