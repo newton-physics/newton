@@ -1844,9 +1844,10 @@ class CollisionPipeline:
 
         Automatic coverage uses fixed body-local collider-group bounds and
         shares the SDF reducer's normalized voxel grid. Near-contact and speculative
-        layers have independent cells. Cells with separation
-        variation above ``1e-5`` of the reference group's largest extent keep
-        all their contacts. Contacts outside the bounds, or without a finite
+        layers have independent depth buckets. Each voxel separates depth bands
+        at ``1e-5`` of the reference group's largest extent. If bands alias into
+        the same bucket and the separation range exceeds this tolerance, the
+        bucket keeps all its contacts. Contacts outside the bounds, or without a finite
         reference group, also pass through. An explicit ``cell_size`` retains
         the legacy projected grid without this depth-variation safeguard.
 

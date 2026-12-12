@@ -58,10 +58,10 @@ Depth is ranked with the canonical signed effective-surface separation
 representative and its sign gates the touching slot family; it never biases
 the ordering inside a spatial slot. Automatic coverage shares the SDF reducer's
 normalized voxel mapping and grid sizing on fixed body-local group bounds.
-Near-contact and speculative layers have independent cells. Cells whose
-separation varies by more than ``1e-5`` of the reference extent
-keep all their contacts. An explicit ``cell_size`` retains the legacy
-projected grid and its length scale.
+Near-contact and speculative layers use independent depth buckets. If
+bands alias into a single bucket and the separation varies by more than
+``1e-5`` of the reference extent, that bucket keeps all its contacts.
+An explicit ``cell_size`` retains the legacy projected grid and its length scale.
 
 Reduction never crosses a normal bin, so multi-patch configurations (a body
 touching floor and wall at once) keep representatives of every patch.  On
@@ -106,8 +106,11 @@ import numpy as np
 import warp as wp
 
 from ..sim.model import Model
-from .contact_reduction import NUM_SPATIAL_DIRECTIONS, compute_voxel_resolution_from_aabb
+from ..sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology
+from .contact_reduction import compute_voxel_resolution_from_aabb
 from .contact_reduction_global import (
+    GROUP_AUTO_DEPTH_BUCKETS,
+    GROUP_AUTO_VOXEL_BUDGET,
     GROUP_STAT_CELL_CLAMP_EVENTS,
     GROUP_STAT_COUNT,
     GROUP_STAT_COVERAGE_FALLBACK_CONTACTS,
@@ -129,8 +132,6 @@ from .contact_reduction_global import (
 from .flags import ShapeFlags
 from .types import GeoType
 
-# Automatic coverage splits a pair's contacts into a touching and a speculative layer.
-GROUP_DEPTH_LAYERS = 2
 # Normal bins budgeted per group pair: a sizing heuristic, not an occupancy bound.
 GROUP_AUTO_BINS_PER_PAIR = 3
 
@@ -319,41 +320,28 @@ def build_group_reduction_config(
     primitive_shapes = (shape_type != int(GeoType.MESH)) & (shape_type != int(GeoType.HFIELD))
     # An explicit broad phase collides exactly its list; SAP and NXN follow the model's
     # topology, whatever pair array the model carries.
-    topology = model._shape_contact_pair_data
     if shape_pairs is not None:
         pairs = shape_pairs.numpy().reshape(-1, 2)
-        if not np.any(primitive_shapes[pairs[:, 0]] & primitive_shapes[pairs[:, 1]]):
-            return None, 0, 0
-    elif topology is not None:
-        if int(topology.count_pairs(primitive_shapes).sum()) == 0:
+        primitive_pairs = primitive_shapes[pairs[:, 0]] & primitive_shapes[pairs[:, 1]]
+        if not np.any(primitive_pairs):
             return None, 0, 0
     else:
-        # Replacing the model's pair array drops its topology summary; decide from the shape arrays.
-        active = ((model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0) & (
-            model.shape_collision_group.numpy() != 0
-        )
-        shape_body = np.maximum(model.shape_body.numpy(), -1)
-        primitive_body = shape_body[active & primitive_shapes]
-        dynamic_bodies = np.unique(primitive_body[primitive_body >= 0])
-        static_count = int(np.count_nonzero(primitive_body < 0))
-        if len(dynamic_bodies) < 2 and not (len(dynamic_bodies) == 1 and static_count > 0):
+        # SAP and NXN are built from the current model arrays. The finalized
+        # pair cache can retain flags and groups edited before pipeline creation.
+        topology = _shape_contact_pair_broad_phase_topology(model, shape_flags=model.shape_flags.numpy())
+        if int(topology.count_pairs(primitive_shapes).sum()) == 0:
             return None, 0, 0
+        active = topology._active()
     shape_group, group_count = build_reduction_groups(model, material_attributes)
     if group_count > MAX_GROUP_ID + 1:
         raise ValueError(f"body_pair_reduction supports at most {MAX_GROUP_ID + 1} groups, got {group_count}")
     # Size the group table from the broad phase's own candidate pairs; enumerate only an explicit list.
     if shape_pairs is not None:
         group_pair_bound = build_reduction_group_pair_bound(pairs, shape_group)
-    elif topology is not None:
+    else:
         group_pair_bound = min(
             int(topology.count_pairs().sum()),
-            build_reduction_group_pair_upper_bound(
-                topology.shape_body, topology.shape_world, topology._active(), shape_group
-            ),
-        )
-    else:
-        group_pair_bound = build_reduction_group_pair_upper_bound(
-            shape_body, model.shape_world.numpy(), active, shape_group
+            build_reduction_group_pair_upper_bound(topology.shape_body, topology.shape_world, active, shape_group),
         )
     # A replicated scene can have one reachable pair per body, yet each pair spans
     # several bins and cells: reserve four patch entries per group at half load.
@@ -362,9 +350,18 @@ def build_group_reduction_config(
     voxel_grids = {}
     if cell_size is None:
         voxel_grids = build_group_voxel_grids(model, shape_group)
-        # Automatic coverage keys a pair by bin, voxel and depth layer, so each pair owns several entries.
+        # Automatic coverage keys a pair by bin, voxel and depth bucket, so each pair owns several entries.
         voxels = int(np.prod(voxel_grids["group_resolution"], axis=1).max(initial=1))
-        pair_entries = GROUP_AUTO_BINS_PER_PAIR * voxels * GROUP_DEPTH_LAYERS
+        # Single-collider pairs supply one manifold each. Keep their original sizing heuristic and
+        # reserve the full depth fan-out only when a group can aggregate multiple manifolds.
+        if shape_pairs is None:
+            eligible = active & primitive_shapes
+        else:
+            eligible = np.zeros_like(primitive_shapes)
+            eligible[pairs[primitive_pairs]] = True
+        primitive_group_sizes = np.bincount(shape_group[eligible], minlength=group_count)
+        depth_budget = GROUP_AUTO_DEPTH_BUCKETS if primitive_group_sizes.max(initial=0) > 1 else 2
+        pair_entries = GROUP_AUTO_BINS_PER_PAIR * voxels * depth_budget
     # Cap in float: an extreme size factor would overflow the integer conversion.
     capacity_request = min(
         float(max(group_pair_bound * pair_entries, group_budget)) * float(hashtable_size_factor), staging_capacity
@@ -427,7 +424,7 @@ def build_group_voxel_grids(model, shape_group) -> dict:
     for group in np.unique(groups):
         # Each cell already keeps a full footprint, unlike the SDF grid's one
         # depth sample. A coarse budget avoids multiplying small manifolds.
-        resolution[group] = compute_voxel_resolution_from_aabb(lower[group], upper[group], NUM_SPATIAL_DIRECTIONS)
+        resolution[group] = compute_voxel_resolution_from_aabb(lower[group], upper[group], GROUP_AUTO_VOXEL_BUDGET)
     valid = np.all(np.isfinite(lower) & np.isfinite(upper), axis=1)
     lower[~valid] = 0.0
     upper[~valid] = 0.0

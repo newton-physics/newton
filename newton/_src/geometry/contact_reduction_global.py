@@ -2382,12 +2382,18 @@ MAX_GROUP_ID = (1 << GROUP_ID_BITS) - 1
 # body: +/-31 cells, beyond which a coordinate clamps to the border cell.
 GROUP_CELL_COORD_BITS = 6
 GROUP_CELL_COORD_MAX = (1 << (GROUP_CELL_COORD_BITS - 1)) - 1
+GROUP_AUTO_VOXEL_BUDGET = NUM_SPATIAL_DIRECTIONS
+_GROUP_AUTO_GRID_COLUMNS = GROUP_CELL_COORD_MAX + 1
+_GROUP_AUTO_GRID_ROWS = (GROUP_AUTO_VOXEL_BUDGET + _GROUP_AUTO_GRID_COLUMNS - 1) // _GROUP_AUTO_GRID_COLUMNS
+_GROUP_DEPTH_BUCKETS_PER_LAYER = 4
+GROUP_AUTO_DEPTH_BUCKETS = 2 * _GROUP_DEPTH_BUCKETS_PER_LAYER
+assert _GROUP_AUTO_GRID_ROWS * GROUP_AUTO_DEPTH_BUCKETS <= _GROUP_AUTO_GRID_COLUMNS
 GROUP_DEEPEST_SLOT = NUM_SPATIAL_DIRECTIONS
 GROUP_TOUCHING_SLOT_OFFSET = NUM_SPATIAL_DIRECTIONS + 1
 GROUP_SHALLOWEST_SLOT = 2 * NUM_SPATIAL_DIRECTIONS + 1
 GROUP_VALUES_PER_KEY = GROUP_SHALLOWEST_SLOT + 1
 # Relative to the finite collider group's extent, above float32 reconstruction
-# noise in flat-patch probes. Varying-depth cells conservatively keep their rows.
+# noise in flat-patch probes. Aliased depth bands conservatively keep their rows.
 GROUP_DEPTH_TOLERANCE = 1.0e-5
 # A probe chain this long means the table is saturated for this frame; the whole
 # frame then writes its staged contacts unreduced, so scheduling never picks which groups fit.
@@ -2481,6 +2487,18 @@ def _group_pos_key(pos_2d: wp.vec2, cell_size: float) -> wp.uint64:
     qx = wp.int32(wp.clamp(wp.floor(lx * 32768.0), -16384.0, 16383.0)) + 16384
     qy = wp.int32(wp.clamp(wp.floor(ly * 32768.0), -16384.0, 16383.0)) + 16384
     return (wp.uint64(qx) << wp.uint64(16)) | (wp.uint64(qy) << wp.uint64(1)) | wp.uint64(1)
+
+
+@wp.func
+def _group_depth_bucket(gap: float) -> int:
+    """Map normalized gaps into bounded depth buckets within each contact layer."""
+    # Limit the conversion of large gaps to integers. A bucket may contain more
+    # than one band, so the export still checks the actual gap range.
+    band = wp.int32(wp.round(wp.min(wp.abs(gap), 1.0) / wp.static(GROUP_DEPTH_TOLERANCE)))
+    bucket = band % wp.static(_GROUP_DEPTH_BUCKETS_PER_LAYER)
+    if gap > wp.static(GROUP_DEPTH_TOLERANCE):
+        bucket += wp.static(_GROUP_DEPTH_BUCKETS_PER_LAYER)
+    return bucket
 
 
 @wp.func
@@ -2700,17 +2718,15 @@ def _register_group_contact(
             group_data.contact_entry[contact_id] = wp.static(GROUP_ENTRY_PASSTHROUGH)
             return
         voxel = compute_voxel_index(local, lower, upper, group_data.group_resolution[reference_group])
-        cx = voxel % 32
-        cy = voxel / 32
+        cx = voxel % wp.static(_GROUP_AUTO_GRID_COLUMNS)
+        cy = voxel / wp.static(_GROUP_AUTO_GRID_COLUMNS)
         pos_2d = project_point_to_plane(bin_id, wp.transform_vector(pose, relative))
         # Match the position-key quantum before tie-breaking coincident contacts.
         pos_2d = wp.vec2(wp.round(pos_2d[0] * 16384.0), wp.round(pos_2d[1] * 16384.0)) / 16384.0
         gap = gap / extent
-        # Keep near-contact and speculative layers independent, as the SDF
-        # reducer does for its support and clearance representatives. Otherwise
-        # a remote speculative layer forces a flat touching patch to pass through.
-        if gap > wp.static(GROUP_DEPTH_TOLERANCE):
-            cy = cy + 4
+        # Use spare bits in the automatic voxel key to separate depth bands.
+        # Touching and speculative contacts use disjoint sets of buckets.
+        cy += _group_depth_bucket(gap) * wp.static(_GROUP_AUTO_GRID_ROWS)
     key = make_group_contact_key(ga, gb, bin_id, cx, cy)
     entry_idx = _group_find_or_insert(key, reducer_data.ht_keys, reducer_data.ht_active_slots)
     group_data.contact_entry[contact_id] = entry_idx

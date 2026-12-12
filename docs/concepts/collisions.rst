@@ -1415,13 +1415,13 @@ approximation: support is sampled, not exact, and keeping
 rim points can strengthen torsional friction. Selection is memoryless, so on
 curved or mesh supports the kept set can change between steps.
 
-Near-contact and speculative layers have independent coverage cells, so a distant
-speculative layer does not prevent reduction of a flat touching patch.
-The automatic mode conservatively keeps all contacts in cells whose
-separations vary by more than ``1e-5`` of the reference group's largest extent.
-This protects shallow touching regions from competing with deeper regions in
-the same cell. Contacts without a finite reference grid, or outside its fixed
-bounds, also pass through. These safeguards can reduce the savings on curved
+Near-contact and speculative layers have independent depth buckets. In each
+automatic voxel, bands of ``1e-5`` of the reference group's largest extent
+use four reusable buckets per layer. If separated bands land in the same
+bucket and their separation range exceeds the tolerance, all contacts in that
+bucket pass through. This protects shallow touching regions that share a voxel
+with deeper regions. Contacts without a finite reference grid, or outside its
+fixed bounds, also pass through. These safeguards can reduce the savings on curved
 or tilted patches; they do not guarantee exact pressure or friction-torque
 distribution. An explicit ``cell_size`` selects the previous projected grid
 without the automatic depth-variation safeguard.
@@ -1456,7 +1456,8 @@ or the group table was too small and frames skipped reduction. Such a pass sets
 ``BodyPairReductionConfig.hashtable_size_factor`` to fit the table, and read
 :meth:`~CollisionPipeline.body_pair_reduction_stats` for how close it runs to full.
 With automatic coverage the table reserves several entries per body pair (one
-per budgeted normal bin, voxel and depth layer); lower ``hashtable_size_factor``
+per budgeted normal bin, voxel and depth bucket). Scenes with compound collider
+groups budget for the full depth fan-out. Lower ``hashtable_size_factor``
 when :meth:`~CollisionPipeline.body_pair_reduction_stats` shows a table far
 larger than ``max_hashtable_entries``.
 
