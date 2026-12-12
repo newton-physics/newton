@@ -4398,6 +4398,96 @@ def test_xpbd_spin_reaction_bounds_accumulated_impulse(test, device):
                     test.assertAlmostEqual(angular_impulse, 0.0, delta=1.0e-7)
 
 
+def test_xpbd_immovable_hard_span_does_not_accumulate_tension(test, device):
+    """Keep a hard span between immovable endpoints from growing its impulse with iterations."""
+    dt = 0.01
+    k = newton.solvers.SolverXPBD.ObservableKind
+    with wp.ScopedDevice(device):
+        for movable in (False, True):
+            tensions = []
+            for iterations in (1, 2, 8):
+                with test.subTest(movable=movable, iterations=iterations):
+                    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                    body = builder.add_body(
+                        xform=wp.transform(p=(1.0, 0.0, 0.0)),
+                        mass=1.0 if movable else 0.0,
+                        inertia=wp.diag(wp.vec3(0.1 if movable else 0.0)),
+                        is_kinematic=not movable,
+                    )
+                    builder.add_tendon(
+                        [newton.TendonGuide(body=-1), newton.TendonGuide(body=body, compliance=0.0, rest_length=0.9)]
+                    )
+                    model = builder.finalize()
+                    solver = newton.solvers.SolverXPBD(model, iterations=iterations)
+                    state, output = model.state(), model.state()
+                    obs = solver.observables({k.TENDON_SEGMENT_TENSION, k.TENDON_SEGMENT_ELONGATION})
+                    solver.step(state, output, model.control(), None, dt, observables=obs)
+                    tension = float(obs.tendon_segment_tension.numpy()[0])
+                    test.assertTrue(np.isfinite(tension))
+                    tensions.append(tension)
+                    if not movable:
+                        np.testing.assert_allclose(output.body_q.numpy()[body, :3], [1.0, 0.0, 0.0], atol=1.0e-7)
+                        np.testing.assert_allclose(obs.tendon_segment_elongation.numpy(), [0.1], atol=1.0e-6)
+            if movable:
+                # A hard span that can pull its endpoint must still report its reaction.
+                test.assertTrue(all(tension > 100.0 for tension in tensions), tensions)
+            else:
+                # The length error cannot be corrected, so extra iterations must not add impulse.
+                np.testing.assert_allclose(tensions, tensions[0], atol=1.0e-6)
+
+
+def test_xpbd_zero_effective_mass_hard_spans_do_not_accumulate_tension(test, device):
+    """Keep other zero-effective-mass hard spans from growing their impulse with iterations."""
+    dt = 0.01
+    k = newton.solvers.SolverXPBD.ObservableKind
+
+    def same_body(builder):
+        # Both guides sit on one dynamic body, so the endpoint Jacobians cancel.
+        body = builder.add_body(mass=1.0, inertia=wp.diag(wp.vec3(0.1)))
+        builder.add_tendon(
+            [
+                newton.TendonGuide(body=body, offset=(-0.5, 0.0, 0.0)),
+                newton.TendonGuide(body=body, offset=(0.5, 0.0, 0.0), compliance=0.0, rest_length=0.9),
+            ]
+        )
+        return body
+
+    def routed(builder):
+        # World anchor -> world pinhole -> hanging body; only the second span can move.
+        body = builder.add_body(xform=wp.transform(p=(1.0, -1.0, 0.0)), mass=1.0, inertia=wp.diag(wp.vec3(0.1)))
+        builder.add_tendon(
+            [
+                newton.TendonGuide(body=-1),
+                newton.TendonGuide(
+                    body=-1, guide_type=int(TendonGuideType.PINHOLE), offset=(1.0, 0.0, 0.0), compliance=0.0
+                ),
+                newton.TendonGuide(body=body, compliance=0.0),
+            ]
+        )
+        return body
+
+    with wp.ScopedDevice(device):
+        for name, build, gravity in (("same_body", same_body, 0.0), ("routed", routed, -9.81)):
+            tensions = []
+            for iterations in (1, 2, 8):
+                with test.subTest(case=name, iterations=iterations):
+                    builder = newton.ModelBuilder(gravity=(0.0, gravity, 0.0))
+                    build(builder)
+                    model = builder.finalize()
+                    solver = newton.solvers.SolverXPBD(model, iterations=iterations)
+                    state, output = model.state(), model.state()
+                    obs = solver.observables({k.TENDON_SEGMENT_TENSION})
+                    solver.step(state, output, model.control(), None, dt, observables=obs)
+                    seg_tension = obs.tendon_segment_tension.numpy()
+                    test.assertTrue(np.all(np.isfinite(seg_tension)))
+                    tensions.append(float(seg_tension[0]))
+                    if name == "routed":
+                        # The span to the hanging body still carries its load.
+                        test.assertGreater(float(seg_tension[1]), 1.0)
+            # The first span has zero effective mass, so extra iterations must not add impulse.
+            np.testing.assert_allclose(tensions, tensions[0], atol=1.0e-6)
+
+
 def test_tendon_slip_uses_active_route_segments(test, device):
     """The slip cone should use the current routed neighbors and their physical tension."""
     with wp.ScopedDevice(device):
@@ -5623,6 +5713,18 @@ add_test(
     "xpbd_spin_reaction_bounds_accumulated_impulse",
     devices,
     test_xpbd_spin_reaction_bounds_accumulated_impulse,
+)
+add_test(
+    TestTendonCapstan,
+    "xpbd_immovable_hard_span_does_not_accumulate_tension",
+    devices,
+    test_xpbd_immovable_hard_span_does_not_accumulate_tension,
+)
+add_test(
+    TestTendonCapstan,
+    "xpbd_zero_effective_mass_hard_spans_do_not_accumulate_tension",
+    devices,
+    test_xpbd_zero_effective_mass_hard_spans_do_not_accumulate_tension,
 )
 
 
