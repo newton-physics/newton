@@ -139,8 +139,13 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        guarantee for every model. See
        :ref:`mujoco-determinism` for configuration and downstream limits.
    * - :class:`~solvers.SolverStyle3D`
-     - No
-     - Accumulates cloth and contact forces with floating-point atomics.
+     - Yes
+     - Pass ``deterministic=warp.DeterministicMode.RUN_TO_RUN`` to enable Warp's
+       deterministic atomic accumulation for cloth, affine bodies, and contact
+       forces in all :class:`~solvers.SolverStyle3D.Dynamics` modes. The
+       self-contact narrow-phase uses a fixed record bound; particle-shape and
+       rigid contact use Warp's static record count. See the
+       :ref:`memory and graph-capture limits <style3d-determinism-cost>`.
    * - :class:`~solvers.SolverImplicitMPM`
      - No
      - Has no ``deterministic`` option. In our measurements the default PIC
@@ -202,6 +207,30 @@ Some combinations currently hit record-buffer limits:
 - :class:`~solvers.SolverMuJoCo` sizes MuJoCo Warp's deterministic record
   buffers by ``njmax``, ``nconmax``, and the world count, so larger models with
   many worlds can exceed device memory or Warp's 32-bit array limit.
+
+.. _style3d-determinism-cost:
+
+:class:`~solvers.SolverStyle3D` bounds each self-contact kernel at
+``3 * (candidate_buffer_rows - 1) + 2`` records per thread per output array
+(currently 95). In :attr:`~solvers.SolverStyle3D.Dynamics.DEFORMABLE` mode,
+the particle-shape contact kernel needs one record per thread per output array
+and launches ``shape_count * particle_count``
+threads. Each record holds an 8-byte key and a value: 12 bytes for a force or
+36 bytes for a Hessian. Both output buffers together therefore require about
+``64 * threads * records_per_thread`` bytes per launch, plus sorting workspace
+and minimum allocation sizes.
+
+With affine body dynamics enabled, rigid and particle-shape contact kernels
+launch over the rigid and soft contact buffer capacities. Warp infers their
+per-thread record counts from the fixed four-block body stencils; their
+matrix-vector products also use recorded atomics.
+
+During CUDA graph capture, each launch retains its own buffers. Memory grows
+with the sum of these allocations over all captured substeps and nonlinear
+iterations; graph replay sorts their full capacities. Large cloth scenes or
+graphs with many substeps can still exceed device memory, and each record
+buffer must also fit Warp's 32-bit capacity limit. Reduce the number of steps
+captured together or use eager stepping if capture runs out of memory.
 
 In practice:
 
