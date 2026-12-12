@@ -395,8 +395,9 @@ repository examples spend tuning effort, not a shared solver API.
        normal of a Sarrus linkage) stays an inert row instead of a near copy of
        a live one; the default ``"world"`` builds them along fixed directions.
        ``"eig"`` can be less robust: a closure ladder resting on the ground went
-       non-finite with it where ``"world"`` stayed finite, so check a scene before
-       switching it. On CUDA,
+       non-finite with it where ``"world"`` stayed finite, and a tilted Sarrus
+       linkage lost kinetic energy with it through its straight-link
+       configuration, so check a scene before switching it. On CUDA,
        branched articulations of one shared
        topology select sparse mass factors automatically from the model's
        structure when contacts use hard point friction or persistent friction
