@@ -235,11 +235,17 @@ class SolverKaminoImpl(SolverBase):
         integrate_singular_bodies = self._config.dynamics_solver == "lox"
         # External contacts are evaluated at the start of a step; Moreau requires midpoint detection.
         if self._config.integrator == "euler":
-            self._integrator = IntegratorEuler(model=self._model, integrate_singular_bodies=integrate_singular_bodies)
+            self._integrator = IntegratorEuler(
+                model=self._model,
+                alpha=self._config.angular_velocity_damping,
+                integrate_singular_bodies=integrate_singular_bodies,
+            )
         elif self._config.integrator == "moreau":
             if midpoint_detection:
                 self._integrator = IntegratorMoreauJean(
-                    model=self._model, integrate_singular_bodies=integrate_singular_bodies
+                    model=self._model,
+                    alpha=self._config.angular_velocity_damping,
+                    integrate_singular_bodies=integrate_singular_bodies,
                 )
             else:
                 logger.warning(
@@ -247,7 +253,9 @@ class SolverKaminoImpl(SolverBase):
                     "a solver-owned collision pipeline to generate contacts at the mid-point."
                 )
                 self._integrator = IntegratorEuler(
-                    model=self._model, integrate_singular_bodies=integrate_singular_bodies
+                    model=self._model,
+                    alpha=self._config.angular_velocity_damping,
+                    integrate_singular_bodies=integrate_singular_bodies,
                 )
         else:
             raise ValueError(

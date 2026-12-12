@@ -163,7 +163,7 @@ def collision_cost(
     # geo: wp.sim.ModelShapeGeometry,
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     margin: float,
     weighting: float,
     cost: wp.array[wp.float32],
