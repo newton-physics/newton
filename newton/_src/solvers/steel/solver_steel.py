@@ -1773,8 +1773,10 @@ class SolverSteel(SolverBase, CouplingInterface):
       closures inside the articulation move with it. A kinematic root gets no rows and is not
       moved. Any other
       DISTANCE joint raises :class:`NotImplementedError` when limits are enabled, whatever its
-      current bounds, since bounds are read every step. Joint limits are not enforced by default. Joint velocity limits
-      (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
+      current bounds, since bounds are read every step. Joint limits are ignored by default, with a construction
+      warning when a dynamic tree DOF this solver simulates has a finite limit; ``enable_joint_limits=False`` ignores
+      them silently.
+      Joint velocity limits (:attr:`~newton.Model.joint_velocity_limit`) are enforced as rows when
       ``enable_joint_velocity_limits`` is set.
     - Experimental dry joint friction: with ``enable_joint_friction=True``,
       :attr:`~newton.Model.joint_friction` of PRISMATIC, REVOLUTE, BALL and D6 DOFs bounds one
@@ -2273,7 +2275,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         cfm: float = 1.0e-6,
         relaxation: float = 1.0,
         update_mass_matrix_interval: int = 1,
-        enable_joint_limits: bool = False,
+        enable_joint_limits: bool | None = None,
         joint_limit_activation_gap: float = float("inf"),
         enable_joint_velocity_limits: bool = False,
         velocity_limit_activation_fraction: float = 0.0,
@@ -2371,9 +2373,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             enable_joint_limits: Enforce :attr:`~newton.Model.joint_limit_lower` and
                 :attr:`~newton.Model.joint_limit_upper` of PRISMATIC, REVOLUTE and D6 DOFs, and the
                 anchor-distance bounds of root DISTANCE joints, as unilateral rows. When ``False``
-                (the default), no joint-limit rows are created, joint position limits are not
-                enforced, and limits use no
-                ``articulation_constraint_max`` capacity. The default matches the Steel
+                or ``None`` (the default), all of these limits are ignored and use no
+                ``articulation_constraint_max`` capacity; with ``None`` the constructor also warns
+                if a tree PRISMATIC, REVOLUTE or D6 DOF that is not kinematic at construction has a limit
+                below ``MAXVAL`` in magnitude.
+                The attribute reads ``False`` for both. Ignoring limits by default matches the Steel
                 reference implementation this solver is ported from.
             joint_limit_activation_gap: Distance from a finite position limit [m or rad] at
                 which its row is created, when ``enable_joint_limits`` is set. ``inf`` creates
@@ -3284,6 +3288,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._enable_joint_friction:
             self._validate_joint_friction()
         self._warn_unsolvable_global_contacts(model)
+        if enable_joint_limits is None:
+            self._warn_ignored_joint_limits(model)
         self._build_distance_limit_plan(model)
         self._build_mimic_plan(model)
         self._build_connect_plan(model)
@@ -4678,6 +4684,27 @@ class SolverSteel(SolverBase, CouplingInterface):
             for art in self._group_to_art[size].numpy():
                 start = int(dof_start[art])
                 rows[int(art_to_world[art])] += int(np.sum(per_dof[start : start + size]))
+
+    def _warn_ignored_joint_limits(self, model) -> None:
+        """Warn that the finite position limits of dynamic tree joint DOFs are ignored, if any DOF has one."""
+        if not model.joint_count:
+            return
+        limit_joint = np.isin(
+            model.joint_type.numpy(), (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.D6))
+        ) & (model.joint_articulation.numpy() >= 0)
+        # Limits cannot move a kinematic DOF, so only DOFs dynamic at construction count.
+        limit_dof = np.repeat(limit_joint, np.diff(model.joint_qd_start.numpy())) & (self._kinematic_dof_mask_host == 0)
+        # The builder's default +/-MAXVAL bounds stand for unlimited joints, so only tighter ones count.
+        finite = (np.abs(model.joint_limit_lower.numpy()) < MAXVAL) | (np.abs(model.joint_limit_upper.numpy()) < MAXVAL)
+        limited = int(np.count_nonzero(limit_dof & finite))
+        if limited:
+            warnings.warn(
+                f"SolverSteel ignores the finite position limits of {limited} joint DOF(s) because "
+                "enable_joint_limits is not set. Pass enable_joint_limits=True to enforce them, or "
+                "enable_joint_limits=False to ignore them without this warning.",
+                NewtonWarning,
+                stacklevel=3,
+            )
 
     def _warn_persistent_row_capacity(self, model) -> None:
         """Warn once at construction if every step is certain to exceed ``articulation_constraint_max``."""

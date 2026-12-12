@@ -331,9 +331,9 @@ def _settled_wrench(test, model, ids, configuration, steps, *, joint_f=None, cap
     set_torsion_radius(model, options.pop("torsion_radius", 0.0))
     if options.get("contact_shared_anchor"):
         with test.assertWarnsRegex(NewtonWarning, "Patch friction selects"):
-            solver = SolverSteel(model, **options)
+            solver = SolverSteel(model, enable_joint_limits=False, **options)
     else:
-        solver = SolverSteel(model, **options)
+        solver = SolverSteel(model, enable_joint_limits=False, **options)
     solver._rigid_body_angular_damping.zero_()
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=256, contact_matching="sticky")
     observables = solver.observables(FLAGS)

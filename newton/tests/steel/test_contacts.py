@@ -2819,6 +2819,7 @@ def _pressed_solver(model, response, drive_mode="augmented"):
         solve_mode="colored" if response == "colored" else "serial",
         articulated_contact_response="propagation" if response == "colored" else response,
         drive_mode=drive_mode,
+        enable_joint_limits=False,
     )
 
 
@@ -4364,8 +4365,8 @@ def test_nesterov_momentum_on_articulated_rows(test, device):
     model = builder.finalize(device=device)
 
     # The specialized owners have no momentum sweep, so the option must route around them.
-    test.assertTrue(SolverSteel(model)._local_internal_fast_path)
-    general = SolverSteel(model, nesterov_momentum=True)
+    test.assertTrue(SolverSteel(model, enable_joint_limits=False)._local_internal_fast_path)
+    general = SolverSteel(model, enable_joint_limits=False, nesterov_momentum=True)
     for name in ("_local_internal_fast_path", "_paired_factor_coordinates", "_sparse_diagonal_contact_solve"):
         test.assertFalse(getattr(general, name), name)
     test.assertIsNone(general._sparse_mass_matrix_size)

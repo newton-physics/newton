@@ -252,7 +252,7 @@ solvers = {
     "featherstone": (lambda model: newton.solvers.SolverFeatherstone(model, angular_damping=0.0), False),
     "semi_implicit": (lambda model: newton.solvers.SolverSemiImplicit(model, angular_damping=0.0), True),
     "kamino": (newton.solvers.SolverKamino, False),
-    "steel": (newton.solvers.SolverSteel, False),
+    "steel": (lambda model: newton.solvers.SolverSteel(model, enable_joint_limits=False), False),
 }
 
 for device in devices:
