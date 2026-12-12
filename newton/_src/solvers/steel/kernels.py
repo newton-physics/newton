@@ -2080,6 +2080,7 @@ def _get_tree_augmented_drives_kernel(lanes: int):
         joint_effort_limit: wp.array[float],
         max_dofs: int,
         dt: float,
+        stiffness_theta: float,
         articulation_active: wp.array[int],
         row_counts: wp.array[int],
         row_dof_index: wp.array[int],
@@ -2124,14 +2125,13 @@ def _get_tree_augmented_drives_kernel(lanes: int):
                 for axis in range(joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]):
                     dof = joint_qd_start[joint] + axis
                     K = wp.max(joint_damping[dof], 0.0) * dt
+                    # A drive keeps its row even when theta zeroes its diagonal, as in the serial pass.
+                    drive = False
                     if augment_drives and type != JointType.BALL:
                         ke = joint_target_ke[dof]
                         kd = joint_target_kd[dof]
-                        if ke > 0.0 or kd > 0.0:
-                            drive_K = ke * dt * dt + kd * dt
-                            if drive_K > 0.0:
-                                K += drive_K
-                    if K > 0.0:
+                        drive = (ke > 0.0 or kd > 0.0) and ke * dt * dt + kd * dt > 0.0
+                    if drive or K > 0.0:
                         count += 1
             inclusive = _tree_lane_inclusive_scan(count, lanes)
             slot = base + inclusive - count
@@ -2149,19 +2149,21 @@ def _get_tree_augmented_drives_kernel(lanes: int):
                         ke = joint_target_ke[dof_index]
                         kd = joint_target_kd[dof_index]
                     drive = augment_drives and type != JointType.BALL and (ke > 0.0 or kd > 0.0)
-                    drive_K = ke * dt * dt + kd * dt
-                    drive = drive and drive_K > 0.0
-                    if not drive:
-                        drive_K = 0.0
+                    drive = drive and ke * dt * dt + kd * dt > 0.0
+                    drive_K = float(0.0)
+                    if drive:
+                        drive_K = stiffness_theta * ke * dt * dt + kd * dt
                     K = drive_K + wp.max(joint_damping[dof_index], 0.0) * dt
-                    if K <= 0.0:
+                    if not drive and K <= 0.0:
                         continue
                     u0 = float(0.0)
                     if drive:
                         q = joint_q[coord_start + axis]
                         qd = joint_qd[dof_index]
                         target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
-                        u0 = -(ke * (q - target_pos + dt * qd) + kd * (qd - joint_target_vel[dof_index]))
+                        u0 = -(
+                            ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index])
+                        )
                         effort_limit = joint_effort_limit[dof_index]
                         if effort_limit > 0.0:
                             u0 = wp.clamp(u0, -effort_limit, effort_limit)

@@ -32,6 +32,7 @@ from newton._src.solvers.steel.kernels import (
 from newton._src.solvers.steel.solver_steel import _get_joint_limit_warp_kernel, _use_resident_mfgs_metadata
 from newton.solvers import SolverBase, SolverSteel
 from newton.solvers.experimental.coupled import SolverCoupled
+from newton.tests.steel._fixtures import _trajectory, _tree
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -1575,6 +1576,22 @@ def test_drive_stiffness_theta_matches_theta_reference(test, device):
             )
 
 
+def test_drive_stiffness_theta_in_the_parallel_tree(test, device):
+    """Weight the drive stiffness by theta in the parallel tree's drive pass bit for bit with the serial pass."""
+    model = _tree(device, 7, branched=True)
+    target_kd = model.joint_target_kd.numpy()
+    for theta in (0.0, 0.5, 1.0):
+        # Without drive damping a theta of 0 leaves a drive row with a zero diagonal, which stays in the row list.
+        for undamped in (False, True):
+            with test.subTest(theta=theta, undamped=undamped):
+                model.joint_target_kd.assign(np.zeros_like(target_kd) if undamped else target_kd)
+                solver, q, qd = _trajectory(model, drive_stiffness_theta=theta, parallel_tree=True)
+                test.assertIsNotNone(solver._tree_plan)
+                _, q_serial, qd_serial = _trajectory(model, drive_stiffness_theta=theta)
+                np.testing.assert_array_equal(q, q_serial)
+                np.testing.assert_array_equal(qd, qd_serial)
+
+
 def test_undamped_drive_matches_closed_form_discrete_response(test, device):
     """Follow the closed-form response of an undamped PD drive for every theta.
 
@@ -1762,6 +1779,14 @@ for _name, _func in (
     ("test_passive_damping_with_changing_timestep", test_passive_damping_with_changing_timestep),
 ):
     add_function_test(TestSteelAugmentedDrives, _name, _func, devices=all_devices)
+
+
+add_function_test(
+    TestSteelAugmentedDrives,
+    "test_drive_stiffness_theta_in_the_parallel_tree",
+    test_drive_stiffness_theta_in_the_parallel_tree,
+    devices=devices,
+)
 
 
 add_function_test(

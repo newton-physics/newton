@@ -9648,6 +9648,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             model.joint_effort_limit,
                             self._articulation_max_dofs,
                             dt,
+                            self._drive_stiffness_theta,
                             self._dynamics_art_active,
                         ],
                         outputs=[self._aug_row_counts, self._aug_row_dof_index, self._aug_row_K, state_aug._joint_tau],
