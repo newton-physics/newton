@@ -325,7 +325,7 @@ def test_mesh_sdf_normal_at_slab_midplane(test, device, *, reverse_winding=False
 
 @wp.kernel(enable_backward=False)
 def _flat_witness(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     sdf: TextureSDFData,
     scale: wp.vec3,
     depth: float,

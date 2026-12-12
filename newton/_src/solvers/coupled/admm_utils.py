@@ -1973,7 +1973,7 @@ def particle_contact_count_reset_kernel(particle_contact_count: wp.array[int]):
 
 @wp.kernel(enable_backward=False)
 def particle_particle_contacts_hashgrid_kernel(
-    grid: wp.uint64,
+    grid: wp.handle,
     particle_q: wp.array[wp.vec3],
     particle_radius: wp.array[float],
     particle_flags: wp.array[wp.int32],

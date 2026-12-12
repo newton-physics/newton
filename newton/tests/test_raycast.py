@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+import weakref
 
 import numpy as np
 import warp as wp
@@ -31,7 +32,7 @@ def kernel_test_geom(
     geomtype: int,
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
 ):
     """Dispatch to the ray-shape or ray-mesh routine and write hit distance + normal."""
     tid = wp.tid()
@@ -56,7 +57,7 @@ def kernel_test_mesh(
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
     size: wp.vec3,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
 ):
     tid = wp.tid()
     ray_origin_local, ray_direction_local = map_ray_to_local(geom_to_world, ray_origin, ray_direction, size)
@@ -794,9 +795,12 @@ def test_intersect_ray(test: TestRaycast, device: str, backend: str = "warp"):
         masks = shapes.instances.numpy()["visibility_mask"]
         np.testing.assert_array_equal(masks[np.argsort(shapes.instance_shapes.numpy())], [255, 0])
         test.assertEqual(shapes.out_of_cell.numpy()[0], 1)
+        old_shapes = weakref.ref(shapes)
+        del shapes
 
         # A larger extent leaves room for the move.
         model.bvh_build_shapes(state, backend="optix", optix_extent=200.0)
+        test.assertIsNone(old_shapes(), "A cached raycast kernel retained the previous OptiX shapes")
         far = wp.array([[100.0, 0.0, 2.0]], dtype=wp.vec3, device=device)
         newton.intersect_ray(
             model,

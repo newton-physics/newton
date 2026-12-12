@@ -307,8 +307,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         See :ref:`Joint feature support` for the full comparison across solvers.
 
     Tendon limitations:
-        - Static routes and isolated dynamic ROLLER guides are supported. Zero
-          segment compliance is approximated as ``1.0e-8`` m/N.
+        - Static routes and isolated dynamic ROLLER guides are supported.
+          Every tendon segment has a minimum effective compliance of ``1.0e-8`` m/N.
         - Call :meth:`newton.ModelBuilder.color` after adding tendons so that
           segment endpoints receive different rigid-body colors.
 
@@ -718,13 +718,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             tendon_settle_atol: Absolute projected capstan-force residual tolerance [N].
                 Combined with the relative tolerance; must be finite and nonnegative.
             tendon_activation_tol: Relative radius gap that inactive dynamic rollers must cross before activation.
-            tendon_material_direct: Select the linear finite-friction material projection.
+            tendon_material_direct: Solve material transfer jointly across each anchor-to-anchor route.
 
                 .. experimental::
                     The direct material solver option may change.
 
-                Tendons outside its size or compliance range, or without a verified direct result,
-                use sweeps with the configured count and stopping tolerances.
+                Inextensible tendons and oversized routes use sweeps. If direct projection cannot
+                settle a valid tendon, it retries with the configured sweep budget and tolerances.
                 Direct mode requires at least one iteration and internal rigid-body integration.
                 The direct solve is not differentiable.
 
@@ -2792,7 +2792,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._load_tendon_history(state_in)
             self._snapshot_tendon_step_state()
             self._update_tendon_guide_active(self.model, state_in.body_q)
-            self._prepare_tendon_route(self.model, state_in.body_q, 1.0e-8)
+            self._prepare_tendon_route(self.model, 1.0e-8)
             self._rebaseline_tendon_geometry(state_in.body_q)
             self.tendon_segment_material_tension.zero_()
             if self.iterations == 0 or self.integrate_with_external_rigid_solver:
@@ -4480,8 +4480,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 model.tendon_guide_body,
                 self.tendon_segment_attachment_l_local,
                 self.tendon_segment_attachment_r_local,
-                self.tendon_segment_rest_length,
-                self.tendon_segment_active_compliance,
+                self.tendon_segment_material_length,
+                self._tendon_elasticity,
                 self.tendon_segment_active_damping,
                 self._tendon_extension_start,
                 self._tendon_other_rates,
@@ -4754,10 +4754,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self.tendon_guide_cone_seg_l,
                     self.tendon_guide_cone_seg_r,
                     self.tendon_guide_cap_ratio,
-                    self.tendon_segment_rest_length,
+                    self.tendon_segment_material_length,
                     self.tendon_segment_attachment_l_local,
                     self.tendon_segment_attachment_r_local,
-                    self.tendon_segment_active_compliance,
+                    self._tendon_elasticity,
                     self.tendon_segment_active_damping,
                     self._tendon_extension_start,
                     self._tendon_other_rates,

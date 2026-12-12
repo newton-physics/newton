@@ -24,7 +24,7 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 @wp.kernel(enable_backward=False)
 def _find_exit(
-    wall: wp.uint64, probe: wp.uint64, offset: float, flags: wp.array[wp.uint8], exits: wp.array[PlanarExit]
+    wall: wp.handle, probe: wp.handle, offset: float, flags: wp.array[wp.uint8], exits: wp.array[PlanarExit]
 ):
     exits[0] = planar_exit(
         wall,

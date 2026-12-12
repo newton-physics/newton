@@ -2955,7 +2955,17 @@ def test_distance_joint_below_a_link_is_rejected(test, device):
     ]
     builder.add_articulation(joints)
     model = builder.finalize(device=device)
-    with test.assertRaisesRegex(NotImplementedError, "DISTANCE joint limits only on articulation roots"):
+    with test.assertRaisesRegex(NotImplementedError, "DISTANCE joint limits only on a joint from the world"):
+        SolverSteel(model, enable_joint_limits=True)
+    SolverSteel(model)
+
+    # A jointless parent is a fixed frame, but its DISTANCE joint is still a joint below a body.
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    anchor = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+    weight = builder.add_link(mass=0.2, inertia=wp.mat33(np.eye(3) * 1.0e-4))
+    builder.add_articulation([builder.add_joint_distance(anchor, weight, max_distance=0.1)])
+    model = builder.finalize(device=device)
+    with test.assertRaisesRegex(NotImplementedError, "DISTANCE joint limits only on a joint from the world"):
         SolverSteel(model, enable_joint_limits=True)
     SolverSteel(model)
 

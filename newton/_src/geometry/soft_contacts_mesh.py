@@ -58,7 +58,7 @@ for (int level = 0; level < depth; ++level) {
 }
 return root;
 """)
-def _mesh_query_partition(mesh_id: wp.uint64, lane: int, depth: int) -> int:
+def _mesh_query_partition(mesh_id: wp.handle, lane: int, depth: int) -> int:
     """Partition the existing mesh BVH; -2 marks an unused shallow-tree lane."""
     ...
 
@@ -88,7 +88,7 @@ return wp::vec2i(sign, recovery_face);
 #endif
 """)
 def _mesh_partition_sign(
-    mesh_id: wp.uint64, point: wp.vec3, radius: float, recovery_radius: float, lanes: int, parity: bool
+    mesh_id: wp.handle, point: wp.vec3, radius: float, recovery_radius: float, lanes: int, parity: bool
 ) -> wp.vec2i:
     """Share the resolved sign and optional recovery face within a CUDA query group.
 
@@ -122,7 +122,7 @@ def _segment_triangle_hit(p: wp.vec3, q: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.
 
 
 @wp.func
-def _is_inside(mesh: wp.uint64, X_sw: wp.transform, scale: wp.vec3, point: wp.vec3, sign_method: int) -> bool:
+def _is_inside(mesh: wp.handle, X_sw: wp.transform, scale: wp.vec3, point: wp.vec3, sign_method: int) -> bool:
     """Whether a world point lies inside the mesh, excluding an exact surface hit."""
     local = wp.cw_div(wp.transform_point(X_sw, point), scale)
     query = mesh_query_point_sign(mesh, local, 1.0e6, sign_method)
@@ -150,7 +150,7 @@ def _crossing_owner(
 
 @wp.func
 def _cone_valid(
-    mesh: wp.uint64, scale: wp.vec3, point: wp.vec3, diff: wp.vec3, span: wp.vec3i, neighbors: wp.array[int]
+    mesh: wp.handle, scale: wp.vec3, point: wp.vec3, diff: wp.vec3, span: wp.vec3i, neighbors: wp.array[int]
 ):
     # Outward separation must not point into any incident feature. The allowance
     # bounds position-subtraction roundoff, rather than imposing a world-unit gap.
@@ -170,7 +170,7 @@ def _cone_valid(
 
 @wp.func
 def _face_valid(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     scale: wp.vec3,
     point: wp.vec3,
     diff: wp.vec3,
@@ -552,7 +552,7 @@ def _oriented_contact_normal(diff: wp.vec3, d: float, reference: wp.vec3):
 
 
 @wp.func
-def _face_vertex_velocity(mesh: wp.uint64, index: wp.int32):
+def _face_vertex_velocity(mesh: wp.handle, index: wp.int32):
 
     face = index / 3
     corner = index - face * 3
@@ -563,7 +563,7 @@ def _face_vertex_velocity(mesh: wp.uint64, index: wp.int32):
 
 @wp.func
 def _feature_mesh_sign(
-    mesh: wp.uint64, X_sw: wp.transform, scale: wp.vec3, soft: wp.vec3, sign_method: int, feature_distance: float
+    mesh: wp.handle, X_sw: wp.transform, scale: wp.vec3, soft: wp.vec3, sign_method: int, feature_distance: float
 ):
     """Sign a soft feature point: -1 inside, 1 outside, 2 on the surface, 0 without a surface.
 
@@ -603,7 +603,7 @@ def _detect_mesh_vertex_contacts(
     shape_body: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_lower: wp.array[wp.vec3],
     shape_upper: wp.array[wp.vec3],
@@ -703,11 +703,11 @@ def _detect_mesh_face_contacts(
     shape_body: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_world: wp.array[wp.int32],
     shape_margin: wp.array[float],
-    bvh_tris_id: wp.uint64,
+    bvh_tris_id: wp.handle,
     bvh_tris_group_roots: wp.array[wp.int32],
     world_count: wp.int32,
     gap: float,
@@ -814,11 +814,11 @@ def _detect_mesh_edge_contacts(
     shape_body: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_world: wp.array[wp.int32],
     shape_margin: wp.array[float],
-    bvh_edges_id: wp.uint64,
+    bvh_edges_id: wp.handle,
     bvh_edges_group_roots: wp.array[wp.int32],
     world_count: wp.int32,
     gap: float,
@@ -929,10 +929,10 @@ def _detect_mesh_edge_penetrations(
     shape_body: wp.array[wp.int32],
     shape_flags: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_world: wp.array[wp.int32],
-    bvh_edges_id: wp.uint64,
+    bvh_edges_id: wp.handle,
     bvh_edges_group_roots: wp.array[wp.int32],
     world_count: wp.int32,
     contact_max: wp.int32,
@@ -1037,7 +1037,7 @@ def _detect_mesh_edge_penetrations(
 
 @wp.func
 def _nearest_surface_contact(
-    mesh: wp.uint64, X_bs: wp.transform, X_sw: wp.transform, scale: wp.vec3, point: wp.vec3, sign_method: int
+    mesh: wp.handle, X_bs: wp.transform, X_sw: wp.transform, scale: wp.vec3, point: wp.vec3, sign_method: int
 ):
     """Body-frame position and velocity of the mesh surface point nearest to a world point.
 
@@ -1065,7 +1065,7 @@ def _evaluate_mesh_contacts(
     shape_transform: wp.array[wp.transform],
     shape_body: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     params: wp.array[float],
     rigid_vertex_table: wp.array[wp.vec2i],
@@ -1450,7 +1450,7 @@ def mesh_contact_valid(
     shape_transform: wp.array[wp.transform],
     shape_body: wp.array[wp.int32],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     rigid_vertex_table: wp.array[wp.vec2i],
     rigid_edge_table: wp.array[wp.vec3i],
     face_offsets: wp.array[int],
@@ -1541,7 +1541,7 @@ class _SoftContactFilterData:
     shape_transform: wp.array[wp.transform]
     shape_body: wp.array[wp.int32]
     shape_scale: wp.array[wp.vec3]
-    shape_source_ptr: wp.array[wp.uint64]
+    shape_source_ptr: wp.array[wp.handle]
     rigid_vertex_table: wp.array[wp.vec2i]
     rigid_edge_table: wp.array[wp.vec3i]
     face_offsets: wp.array[int]
