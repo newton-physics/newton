@@ -1,0 +1,1 @@
+Fix mesh contacts through the whole thickness of a wide box. A mesh triangle inside the box is now culled as back-facing when its one-sided contact would be deeper than the mesh's bounding box is in the box, even if the box's center, far to its side, is in front of its plane. A mesh triangle without area is no longer treated as one-sided.

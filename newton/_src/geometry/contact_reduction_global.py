@@ -70,6 +70,7 @@ from ..utils.heightfield import HeightfieldData, get_triangle_shape_from_heightf
 from .collision_core import (
     create_compute_gjk_mpr_contacts,
     get_triangle_shape_from_mesh,
+    mesh_triangle_exceeds_mesh_depth_in_box,
 )
 from .collision_primitive import collide_sphere_sphere
 from .contact_data import (
@@ -3156,6 +3157,8 @@ def mesh_triangle_contacts_to_reducer_kernel(
     support_neighbors: wp.array[int],
     shape_interior_point: wp.array[wp.vec3],
     shape_gap: wp.array[float],
+    shape_collision_aabb_lower: wp.array[wp.vec3],
+    shape_collision_aabb_upper: wp.array[wp.vec3],
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
     heightfield_elevations: wp.array[wp.float32],
@@ -3226,6 +3229,22 @@ def mesh_triangle_contacts_to_reducer_kernel(
         # Mesh triangles were back-face culled in the midphase against an
         # interior point of the convex shape. TRIANGLE_PRISM (heightfields)
         # stays one-sided through its extruded support function.
+
+        # A triangle inside a box that can only leave it deeper than its mesh
+        # is in the box faces out of it, whatever the box's center says.
+        if type_a == GeoType.MESH and shape_data_b.shape_type == GeoType.BOX:
+            if mesh_triangle_exceeds_mesh_depth_in_box(
+                shape_data_a,
+                quat_a,
+                pos_a,
+                shape_data_b,
+                quat_b,
+                pos_b,
+                X_ws_a,
+                shape_collision_aabb_lower[shape_a],
+                shape_collision_aabb_upper[shape_a],
+            ):
+                continue
 
         # Extract margin offset for shape A (signed distance padding)
         margin_offset_a = shape_data[shape_a][3]

@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.geometry.penetration import _box_triangle_depth
 from newton._src.geometry.support_function import _CONVEX_HULL_VALID
 from newton.tests.test_convex_contact_witness import (
     _create_witness_kernel,
@@ -388,19 +389,114 @@ def test_refinement_triangle_box_tilted_face(test, device):
 
     The triangle's front faces away from the box, so the front-side exit crosses the box's
     28 mm thickness, but the box can slide off the 1 mm triangle along the triangle's plane.
+    Lowered by 0.2 mm the triangle lies entirely inside the box and still slides out.
     """
     half = np.array([0.1, 0.4, 0.0139])
     vertices = np.array(
         [[-0.00907, 0.14372, 0.0139], [-0.00903, 0.144, 0.01401], [-0.00937, 0.14382, 0.01387]], dtype=np.float32
     )
-    for swap in (False, True):
-        with test.subTest(swap=swap):
+    for lowered, swap in product((0.0, 2.0e-4), (False, True)):
+        with test.subTest(lowered=lowered, swap=swap):
+            pose = wp.transform(wp.vec3(0.0, 0.0, -lowered), wp.quat_identity())
             pa, pb, normals = _contacts(
-                test, device, half, vertices, [0, 1, 2], wp.transform_identity(), np.ones(3), swap=swap, triangle=True
+                test, device, half, vertices, [0, 1, 2], pose, np.ones(3), swap=swap, triangle=True
             )
             depths = np.sum((pa - pb) * normals, axis=1)
-            test.assertAlmostEqual(float(np.max(depths)), 3.0e-5, delta=1.0e-6)
+            test.assertAlmostEqual(float(np.max(depths)), 3.0e-5 + lowered, delta=1.0e-6)
             np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+
+
+def test_refinement_triangle_inside_wide_box(test, device):
+    """Keep a thin mesh pressed below a wide box's top face at its true depth.
+
+    The mesh's upper triangles lie inside the box and face its top face, tilted
+    5 degrees toward the box's center a third of a meter to the side. The center
+    is then in front of their planes although the box reaches 45 mm behind them
+    and 5 mm in front, and their only front-side exit crosses the box.
+    """
+    half = np.array([0.55, 0.7, 0.025])
+    depth, tilt = 0.0075, float(np.radians(5.0))
+    plate = newton.Mesh.create_box(
+        0.006, 0.006, 0.001, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+    )
+    vertices = np.asarray(plate.vertices, dtype=np.float32)
+    for offset, swap in product(((-0.12, 0.31), (0.3, -0.45)), (False, True)):
+        with test.subTest(offset=offset, swap=swap):
+            # Lean the plate's upper face toward the box's center.
+            toward = -np.array(offset) / np.linalg.norm(offset)
+            rotation = wp.quat_from_axis_angle(wp.vec3(float(-toward[1]), float(toward[0]), 0.0), tilt)
+            lowest = min(float(wp.quat_rotate(rotation, wp.vec3(vertex))[2]) for vertex in vertices)
+            pose = wp.transform(wp.vec3(offset[0], offset[1], half[2] - depth - lowest), rotation)
+            pa, pb, normals = _contacts(
+                test, device, half, vertices, plate.indices, pose, np.ones(3), swap=swap, triangle=True
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), depth, delta=1.0e-5)
+            # Every contact pushes the mesh up out of the top face.
+            test.assertGreater(float(np.min(normals[:, 2])), np.cos(2.0 * tilt))
+            np.testing.assert_allclose(pa[:, 2], half[2], atol=1.0e-5)
+
+
+def test_refinement_triangle_inside_box_far_from_origin(test, device):
+    """Keep a triangle resting inside a box when both are a kilometer from the origin.
+
+    The triangle's depth is measured from world coordinates, which round by 0.1 mm
+    at 1024 m, and the depth of its mesh's bounding box from the mesh's local frame.
+    The two differ by more than they do at the origin, where the triangle is kept.
+    """
+    half = np.array([1.0, 1.0, 0.1])
+    vertices = np.array([[0.99, -0.2, 0.07999], [-0.99, 0.0, 0.07999], [0.99, 0.2, 0.07999]], dtype=np.float32)
+    for height, swap in product((0.0, 1024.0), (False, True)):
+        with test.subTest(height=height, swap=swap):
+            pose = wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_identity())
+            pa, pb, normals = _contacts(
+                test, device, half, vertices, [0, 1, 2], pose, np.ones(3), swap=swap, triangle=True, ground=pose
+            )
+            spacing = float(np.spacing(np.float32(height + 1.0)))
+            depths = np.sum((pa - pb) * normals, axis=1)
+            np.testing.assert_allclose(depths, half[2] - 0.07999, atol=1.0e-5 + 4.0 * spacing)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+
+
+@wp.kernel(enable_backward=False)
+def _mesh_triangle_box_depth_kernel(
+    half: wp.vec3, first: wp.vec3, second: wp.vec3, third: wp.vec3, result: wp.array[wp.vec4]
+):
+    depth, direction = _box_triangle_depth(half, first, second, third, True)
+    result[0] = wp.vec4(direction[0], direction[1], direction[2], depth)
+
+
+def test_refinement_zero_area_triangle_box_depth(test, device):
+    """Resolve a mesh triangle without area at a box face through that face, in any vertex order.
+
+    The triangle was captured in the frame of a wide box from a mesh with duplicated
+    vertices: a segment 0.02 to 0.24 mm below the top face. With fused multiply-adds
+    the cross product of its two equal edges is not zero but rounding noise along +z
+    alone, which made the segment a triangle facing the top face exactly, and its only
+    front-side exit crossed the box.
+    """
+    half = wp.vec3(0.55, 0.7, 0.025)
+    low = wp.vec3(-0.126405776, 0.311390579, 0.0247639418)
+    high = wp.vec3(-0.126712084, 0.31161353, 0.0249829292)
+    # A needle 0.1 um wide across the top face: its angle is almost zero at one
+    # vertex and a right angle at another, so every vertex has to come first once.
+    tip = wp.vec3(0.30, 0.0, 0.019)
+    base = wp.vec3(0.37, 0.0, 0.026)
+    side = wp.vec3(0.37, 1.0e-7, 0.026)
+    result = wp.zeros(1, dtype=wp.vec4, device=device)
+    for lowest, triangle in (
+        (low, (high, low, low)),
+        (low, (low, high, low)),
+        (low, (high, high, low)),
+        (tip, (tip, base, side)),
+        (tip, (base, side, tip)),
+        (tip, (side, tip, base)),
+    ):
+        with test.subTest(triangle=triangle):
+            wp.launch(_mesh_triangle_box_depth_kernel, dim=1, inputs=[half, *triangle], outputs=[result], device=device)
+            direction_depth = result.numpy()[0]
+            np.testing.assert_allclose(direction_depth[:3], [0.0, 0.0, 1.0], atol=1.0e-6)
+            test.assertAlmostEqual(float(direction_depth[3]), half[2] - lowest[2], delta=1.0e-6)
 
 
 def test_refinement_triangle_above_wide_ground(test, device):
@@ -620,6 +716,9 @@ for function in (
     test_refinement_triangle_box_tilted_rest,
     test_refinement_triangle_thin_box_face,
     test_refinement_triangle_box_tilted_face,
+    test_refinement_triangle_inside_wide_box,
+    test_refinement_triangle_inside_box_far_from_origin,
+    test_refinement_zero_area_triangle_box_depth,
     test_refinement_triangle_above_wide_ground,
     test_refinement_resting_box_stack,
     test_refinement_box_hull_depth,
