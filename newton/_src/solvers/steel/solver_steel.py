@@ -3308,10 +3308,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._body_rel_t = None
         self._articulation_ref_t = None
         self._joint_pivot_rel_t = None
+        self._body_rel_joint_order = None
         if self._connect_count > 0:
             self._body_rel_t = wp.zeros(model.body_count, dtype=wp.vec3, device=model.device)
             self._articulation_ref_t = wp.zeros(model.articulation_count, dtype=wp.vec3, device=model.device)
             self._joint_pivot_rel_t = wp.zeros(model.joint_count, dtype=wp.vec3, device=model.device)
+            self._body_rel_joint_order = wp.array(
+                _parent_first_joint_order(
+                    model.articulation_start.numpy(), self._articulation_joint_end.numpy(), model.joint_ancestor.numpy()
+                ),
+                dtype=wp.int32,
+                device=model.device,
+            )
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
             self._requested_dense_max_constraints = self._auto_articulation_constraint_max(model)
@@ -5444,6 +5452,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.joint_axis,
                 model.joint_dof_dim,
                 state_in.body_q,
+                self._body_rel_joint_order,
             ],
             outputs=[self._body_rel_t, self._articulation_ref_t, self._joint_pivot_rel_t],
             device=model.device,
@@ -23940,3 +23949,29 @@ _MF_COULOMB_NEWTON_FRICTION_SOURCE = """
                     new_impulse = new_lambda_t1;
                 }
 """
+
+
+def _parent_first_joint_order(
+    articulation_start: np.ndarray, articulation_joint_end: np.ndarray, joint_ancestor: np.ndarray
+):
+    """Return all joint indices with each articulation's non-root tree joints reordered parents first."""
+    order = np.arange(len(joint_ancestor), dtype=np.int32)
+    for start, end in zip(articulation_start[: len(articulation_joint_end)], articulation_joint_end, strict=True):
+        joints = range(int(start) + 1, int(end))
+        if all(joint_ancestor[j] < j for j in joints):
+            continue
+        placed, pending, out = {int(start)}, list(joints), []
+        while pending:
+            ready = [
+                j
+                for j in pending
+                if joint_ancestor[j] < start or joint_ancestor[j] >= end or joint_ancestor[j] in placed
+            ]
+            if not ready:  # not a tree: keep the stored order for the rest
+                out += pending
+                break
+            out += ready
+            placed.update(ready)
+            pending = [j for j in pending if j not in placed]
+        order[int(start) + 1 : int(end)] = out
+    return order

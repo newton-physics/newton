@@ -1274,6 +1274,7 @@ def eval_body_relative_poses(
     joint_axis: wp.array[wp.vec3],
     joint_dof_dim: wp.array2d[int],
     body_q: wp.array[wp.transform],
+    joint_order: wp.array[int],
     # outputs
     body_rel_t: wp.array[wp.vec3],
     articulation_ref_t: wp.array[wp.vec3],
@@ -1294,8 +1295,8 @@ def eval_body_relative_poses(
     rounding a far-away position. Rotations do not depend on the world position, so the chain
     takes them from ``body_q`` and only the translations are stored. ``joint_pivot_rel_t[j]`` is
     the point joint ``j``'s rotation axes pass through, after its own translation, measured the
-    same way. Joints run in articulation order, parents before children, as in
-    :func:`eval_rigid_fk_kinematics`. One thread per articulation.
+    same way. The root joint runs first, then the others in ``joint_order``, which puts a parent's
+    joint before its children's. One thread per articulation.
     """
     art = wp.tid()
     start = articulation_start[art]
@@ -1337,7 +1338,8 @@ def eval_body_relative_poses(
     articulation_ref_t[art] = ref_t
     body_rel_t[joint_child[start]] = root_rel
     joint_pivot_rel_t[start] = pivot_rel
-    for i in range(start + 1, end):
+    for slot in range(start + 1, end):
+        i = joint_order[slot]
         parent = joint_parent[i]
         X_wpj = joint_X_p[i]
         in_tree = False
@@ -3165,7 +3167,8 @@ def accumulate_connect_wrenches_from_impulses(
     ``connect_at_midpoint``, otherwise each body's own anchor). A body of the closure's
     articulation takes the row builder's anchor offset from its COM, ``connect_lever``, placed at
     its COM about the articulation origin as the report's other terms are, so the reported torque
-    about the COM is the one the solved row applied; a prescribed parent outside it takes its
+    about the COM is the one the solved row applied. At a midpoint both reactions take the
+    parent's arm, so they add no couple. A prescribed parent outside the articulation takes its
     world anchor. A REVOLUTE closure's two hinge rows and a FIXED closure's three rotation rows
     map back to the couple ``e_i * lambda * inv_norm / dt`` the same way.
     """
@@ -3190,6 +3193,9 @@ def accumulate_connect_wrenches_from_impulses(
     if parent_in_articulation:
         arm_a = wp.transform_point(body_q[body_p], body_com[body_p]) - origin + connect_lever[k, 0]
     arm_b = wp.transform_point(body_q[body_c], body_com[body_c]) - origin + connect_lever[k, 1]
+    if connect_at_midpoint[k] != 0:
+        # Both reactions act at the midpoint: one arm keeps their couple at zero.
+        arm_b = arm_a
     for axis in range(3):
         slot = base_slot + axis
         if slot >= world_constraint_count[world] or world_row_type[world, slot] != PGS_CONSTRAINT_TYPE_CONNECT:

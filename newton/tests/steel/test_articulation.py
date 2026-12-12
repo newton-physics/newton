@@ -4810,6 +4810,35 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
             np.testing.assert_array_equal(active[1], active[0])
 
 
+def test_closure_rows_follow_a_joint_listed_before_its_parent(test, device):
+    """A joint listed before the joint that places its parent still gets its parent's root-relative pose.
+
+    The leaf's prismatic joint comes before the fixed joint that places its parent 1 m along x, and a world closure
+    holds the leaf where forward kinematics puts it, so the first step must see no gap and leave the leaf at rest.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, inertia=inertia)
+    parent = builder.add_link(mass=1.0, inertia=inertia)
+    leaf = builder.add_link(xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=inertia)
+    joints = [
+        builder.add_joint_fixed(-1, root),
+        builder.add_joint_prismatic(parent, leaf, axis=(1.0, 0.0, 0.0)),
+        builder.add_joint_fixed(root, parent, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())),
+    ]
+    builder.add_articulation(joints)
+    builder.add_joint_ball(-1, leaf, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()))
+    model = builder.finalize(device=device)
+    gaps, inv_norm = _first_step_closure_gaps(model)
+    test.assertTrue(np.all(inv_norm[:, 0] > 0.0))
+    np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-6)
+    solver = SolverSteel(model, iterations=16)
+    state, out = model.state(), model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    solver.step(state, out, model.control(), None, 1.0 / 240.0)
+    np.testing.assert_allclose(out.joint_qd.numpy(), 0.0, atol=1.0e-5)
+
+
 class TestSteelRevoluteLoop(unittest.TestCase):
     pass
 
@@ -4830,6 +4859,7 @@ for _name in (
     "test_world_parent_closure_rows_are_translation_invariant",
     "test_second_root_closure_rows_are_translation_invariant",
     "test_closure_rows_do_not_depend_on_the_launch_shape",
+    "test_closure_rows_follow_a_joint_listed_before_its_parent",
     "test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin",
 ):
     add_function_test(TestSteelRevoluteLoop, _name, globals()[_name], devices=get_cuda_test_devices())
