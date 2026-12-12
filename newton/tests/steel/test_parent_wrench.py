@@ -646,8 +646,9 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
     p_a, p_b = np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.2, 0.0])
     force = np.array([1.0, 0.0, 0.0])
     midpoint = 0.5 * (p_a + p_b)
+    # A prescribed parent of another articulation, anchored off the force's line, takes the force at its world anchor.
+    p_external = np.array([1.0, 0.3, 0.0])
     zero = ints([0])
-    parent_xform = wp.array([wp.transform(p_a, wp.quat_identity())], dtype=wp.transform, device=device)
     child_xform = wp.array([wp.transform(p_b, wp.quat_identity())], dtype=wp.transform, device=device)
     body_q = wp.array([wp.transform_identity()] * 2, dtype=wp.transform, device=device)
     # A root hinge carrying a child hinge; the closure joins the root to the child.
@@ -655,9 +656,11 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
         ("dynamic root", 0, [0, 1, 2], [0, 0], midpoint, midpoint),
         ("fixed root", 0, [0, 0, 1], [0], p_a, p_b),
         ("kinematic root", 0, [0, 1, 2], [1, 0], p_a, p_b),
-        ("prescribed parent", 1, [0, 1, 2], [0, 0], p_a, p_b),
+        ("prescribed parent", 1, [0, 1, 2], [0, 0], p_external, p_b),
     ):
         with test.subTest(case=case):
+            anchor_a = p_external if prescribed else p_a
+            parent_xform = wp.array([wp.transform(anchor_a, wp.quat_identity())], dtype=wp.transform, device=device)
             n_dofs = qd_start[-1]
             J = wp.zeros((1, 3, n_dofs), dtype=float, device=device)
             row_type = wp.zeros((1, 3), dtype=wp.int32, device=device)
@@ -728,8 +731,8 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     zero,  # art_to_world
                     body_q,
                     wp.zeros(2, dtype=wp.vec3, device=device),  # body_com
-                    ints([0, 0]),  # body_to_articulation
-                    wp.zeros(1, dtype=wp.vec3, device=device),
+                    ints([1 if prescribed else 0, 0]),  # body_to_articulation
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # articulation_origin
                     ints([3]),  # world_constraint_count
                     row_type,
                     wp.array([[1.0, 0.0, 0.0]], dtype=wp.float32, device=device),
@@ -747,6 +750,8 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
             np.testing.assert_allclose(J.numpy()[0], rows / norms, atol=1.0e-6)
             expected = [[*force, *np.cross(parent_point, force)], [*-force, *np.cross(child_point, -force)]]
             np.testing.assert_allclose(wrench.numpy(), expected, atol=1.0e-6)
+            if prescribed:
+                test.assertGreater(abs(float(wrench.numpy()[0, 5])), 0.1)
 
 
 def test_closure_force_uses_the_row_lever_far_from_the_origin(test, device):
@@ -902,8 +907,13 @@ def test_closure_reaction_reports_no_torque_far_from_the_origin(test, device):
                 joint_f = np.zeros(model.joint_dof_count, dtype=np.float32)
                 joint_f[model.joint_qd_start.numpy()[joints[0]]] = 1.0
                 control.joint_f.assign(joint_f)
-            wrench, _state_out = _first_step(model, state, control, SolverSteel(model, iterations=32))
+            wrench, state_out = _first_step(model, state, control, SolverSteel(model, iterations=32))
+            # The closure holds the load: nothing moves.
+            np.testing.assert_allclose(state_out.joint_qd.numpy(), 0.0, atol=1.0e-4, err_msg=f"{kind}, x = {x}")
             reports.append(wrench[child])
+        # The world closure takes the whole load; the carrier's weld carries the 1 N drive with no torque at the COM.
+        expected = [0.0] * 6 if kind == "world" else [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+        np.testing.assert_allclose(reports[0], expected, rtol=0.0, atol=1.0e-4, err_msg=kind)
         for x, report in zip((4096.0, 1.0e6), reports[1:], strict=True):
             np.testing.assert_allclose(report, reports[0], rtol=0.0, atol=1.0e-5, err_msg=f"{kind}, root at x = {x}")
 

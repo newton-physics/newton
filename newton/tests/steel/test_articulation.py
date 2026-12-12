@@ -4803,6 +4803,8 @@ def test_closure_rows_keep_sub_ulp_offsets_far_from_the_origin(test, device):
                 if name == "anchor on a hinge axis":
                     np.testing.assert_array_equal(inv_norm, 0.0)
                 else:
+                    # The mechanism moves its anchors along x, so that row stays live.
+                    test.assertTrue(np.all(inv_norm[:, 0] > 0.0))
                     np.testing.assert_allclose(gaps, 0.0, rtol=0.0, atol=1.0e-9)
         with test.subTest(mechanism=name):
             np.testing.assert_array_equal(active[1], active[0])
