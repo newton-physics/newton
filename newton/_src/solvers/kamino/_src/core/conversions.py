@@ -1596,6 +1596,41 @@ def _warn_ignored_free_joint_friction(
         logger.warning("Ignoring joint friction on FREE joint %d (%r).", jid, model.joint_label[jid])
 
 
+def _validate_joint_friction_load(model: Model | ModelView, joint_dof_type: np.ndarray) -> None:
+    """Validate the load coefficient, friction constraint, and optional force cap."""
+    if not hasattr(model, "joint_friction_load") or model.joint_count == 0:
+        return
+    load = model.joint_friction_load.numpy()
+    loaded = np.flatnonzero(load != 0.0)
+    if loaded.size == 0:
+        return
+    joint_of_dof = np.searchsorted(model.joint_qd_start.numpy(), loaded, side="right") - 1
+    active_load = load[loaded]
+    invalid_load = np.flatnonzero(~np.isfinite(active_load) | (active_load < 0.0))
+    if invalid_load.size:
+        jid = int(joint_of_dof[invalid_load[0]])
+        raise ValueError(
+            f"Joint {jid} ({model.joint_label[jid]!r}) sets joint_friction_load, which must be finite and non-negative."
+        )
+
+    revolute = joint_dof_type[joint_of_dof] == JointDoFType.REVOLUTE
+    invalid = ~revolute | ~(model.joint_friction.numpy()[loaded] > 0.0)
+    if np.any(invalid):
+        jid = int(joint_of_dof[np.flatnonzero(invalid)[0]])
+        raise ValueError(
+            f"Joint {jid} ({model.joint_label[jid]!r}) sets joint_friction_load; only revolute joints with "
+            "joint_friction > 0 have the friction constraint it bounds."
+        )
+    if hasattr(model, "joint_friction_radial_force_limit"):
+        invalid_limits = np.flatnonzero(~(model.joint_friction_radial_force_limit.numpy()[loaded] > 0.0))
+        if invalid_limits.size:
+            jid = int(joint_of_dof[invalid_limits[0]])
+            raise ValueError(
+                f"Joint {jid} ({model.joint_label[jid]!r}) sets joint_friction_load with a "
+                "joint_friction_radial_force_limit that is not positive."
+            )
+
+
 def _validate_model_joint_pd_gains(model: Model | ModelView) -> None:
     """Raises if a Newton joint's selected implicit-PD mode has no effective gain."""
     target_mode = model.joint_target_mode.numpy()
@@ -1704,6 +1739,7 @@ def convert_joints(
         joint = int(unsupported_joints[0])
         raise ValueError(f"Unsupported joint layout for SolverKamino at joint {joint} ({model.joint_label[joint]!r}).")
     _warn_ignored_free_joint_friction(model, joint_dof_type_np)
+    _validate_joint_friction_load(model, joint_dof_type_np)
     d6_axis_count = model.joint_count if np.any(joint_dof_type_np == JointDoFType.D6) else 0
     joint_d6_axes = wp.empty(d6_axis_count, dtype=D6JointAxes, device=model.device)
 
@@ -2118,6 +2154,14 @@ def convert_joints(
         a_j=model.joint_armature,
         b_j=model.joint_damping,
         f_j=model.joint_friction,
+        f_load_j=(
+            model.joint_friction_load if hasattr(model, "joint_friction_load") else wp.zeros_like(model.joint_friction)
+        ),
+        f_load_force_max_j=(
+            model.joint_friction_radial_force_limit
+            if hasattr(model, "joint_friction_radial_force_limit")
+            else wp.full_like(model.joint_friction, float("inf"))
+        ),
         k_p_j=model.joint_target_ke,
         k_d_j=model.joint_target_kd,
         q_j_rest=model.joint_rest_q,
