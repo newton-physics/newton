@@ -4,6 +4,7 @@
 """BODY_PARENT_F of SolverSteel: joint wrenches accounted from the solved step."""
 
 import unittest
+import warnings
 
 import numpy as np
 import warp as wp
@@ -11,6 +12,8 @@ import warp as wp
 import newton
 from newton import NewtonWarning
 from newton._src.solvers.steel.kernels import (
+    CONNECT_MAX_ROWS,
+    PGS_CONSTRAINT_TYPE_CONNECT,
     accumulate_connect_wrenches_from_impulses,
     populate_connect_J_for_size,
 )
@@ -559,13 +562,15 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
             row_fields = [wp.zeros((1, 3), dtype=float, device=device) for _ in range(3)]
             inv_norm = wp.zeros((1, 3), dtype=float, device=device)
             at_midpoint = wp.zeros(1, dtype=wp.int32, device=device)
+            lever_arms = wp.zeros((1, 2), dtype=wp.vec3, device=device)
             wp.launch(
                 populate_connect_J_for_size,
-                dim=1,
+                dim=CONNECT_MAX_ROWS,
                 inputs=[
                     zero,  # articulation_dof_start
                     zero,  # art_to_world
                     zero,  # group_to_art
+                    zero,  # art_group_idx
                     2,
                     zero,  # connect_slot
                     zero,  # connect_art
@@ -585,9 +590,14 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
                     ancestor,
                     qd_start,
                     motion,
-                    origin,
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: body_q sits at the origin
+                    wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
+                    wp.array([(0.0, 0.0, 0.0), (1.0 - lever, 0.0, 0.0)], dtype=wp.vec3, device=device),  # pivots
+                    ints([int(newton.JointType.REVOLUTE)] * 2),  # joint_type
+                    wp.zeros(1, dtype=wp.int32, device=device),  # articulation_start
+                    wp.zeros(1, dtype=wp.int32, device=device),  # joint_child
                 ],
-                outputs=[J, row_type, row_parent, *row_fields, inv_norm, at_midpoint],
+                outputs=[J, row_type, row_parent, *row_fields, inv_norm, at_midpoint, lever_arms],
                 device=device,
             )
             wrench = wp.zeros(2, dtype=wp.spatial_vector, device=device)
@@ -607,9 +617,11 @@ def test_closure_force_uses_the_row_builder_norm(test, device):
                     anchor_xform,
                     anchor_xform,
                     at_midpoint,
+                    lever_arms,
                     inv_norm,
                     zero,  # art_to_world
                     body_q,
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # body_com
                     ints([0, 0]),  # body_to_articulation
                     origin,
                     ints([3]),  # world_constraint_count
@@ -635,8 +647,9 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
     p_a, p_b = np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.2, 0.0])
     force = np.array([1.0, 0.0, 0.0])
     midpoint = 0.5 * (p_a + p_b)
+    # A prescribed parent of another articulation, anchored off the force's line, takes the force at its world anchor.
+    p_external = np.array([1.0, 0.3, 0.0])
     zero = ints([0])
-    parent_xform = wp.array([wp.transform(p_a, wp.quat_identity())], dtype=wp.transform, device=device)
     child_xform = wp.array([wp.transform(p_b, wp.quat_identity())], dtype=wp.transform, device=device)
     body_q = wp.array([wp.transform_identity()] * 2, dtype=wp.transform, device=device)
     # A root hinge carrying a child hinge; the closure joins the root to the child.
@@ -644,20 +657,24 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
         ("dynamic root", 0, [0, 1, 2], [0, 0], midpoint, midpoint),
         ("fixed root", 0, [0, 0, 1], [0], p_a, p_b),
         ("kinematic root", 0, [0, 1, 2], [1, 0], p_a, p_b),
-        ("prescribed parent", 1, [0, 1, 2], [0, 0], p_a, p_b),
+        ("prescribed parent", 1, [0, 1, 2], [0, 0], p_external, p_b),
     ):
         with test.subTest(case=case):
+            anchor_a = p_external if prescribed else p_a
+            parent_xform = wp.array([wp.transform(anchor_a, wp.quat_identity())], dtype=wp.transform, device=device)
             n_dofs = qd_start[-1]
             J = wp.zeros((1, 3, n_dofs), dtype=float, device=device)
             row_type = wp.zeros((1, 3), dtype=wp.int32, device=device)
             at_midpoint = wp.zeros(1, dtype=wp.int32, device=device)
+            lever_arms = wp.zeros((1, 2), dtype=wp.vec3, device=device)
             wp.launch(
                 populate_connect_J_for_size,
-                dim=1,
+                dim=CONNECT_MAX_ROWS,
                 inputs=[
                     zero,  # articulation_dof_start
                     zero,  # art_to_world
                     zero,  # group_to_art
+                    zero,  # art_group_idx
                     n_dofs,
                     zero,  # connect_slot
                     zero,  # connect_art
@@ -677,7 +694,12 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     ints([-1, 0]),  # joint_ancestor
                     ints(qd_start),
                     wp.array([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]] * n_dofs, dtype=wp.spatial_vector, device=device),
-                    wp.zeros(1, dtype=wp.vec3, device=device),
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: body_q sits at the origin
+                    wp.zeros(1, dtype=wp.vec3, device=device),  # articulation_ref_t
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # joint pivots: both hinges at the origin
+                    ints([int(newton.JointType.REVOLUTE)] * 2),  # joint_type
+                    ints([0]),  # articulation_start
+                    ints([0]),  # joint_child
                 ],
                 outputs=[
                     J,
@@ -685,6 +707,7 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     wp.zeros((1, 3), dtype=wp.int32, device=device),  # world_row_parent
                     *[wp.zeros((1, 3), dtype=float, device=device) for _ in range(4)],
                     at_midpoint,
+                    lever_arms,
                 ],
                 device=device,
             )
@@ -704,11 +727,13 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
                     parent_xform,
                     child_xform,
                     at_midpoint,
+                    lever_arms,
                     wp.array([[1.0, 0.0, 0.0]], dtype=float, device=device),  # connect_row_inv_norm
                     zero,  # art_to_world
                     body_q,
-                    ints([0, 0]),  # body_to_articulation
-                    wp.zeros(1, dtype=wp.vec3, device=device),
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # body_com
+                    ints([1 if prescribed else 0, 0]),  # body_to_articulation
+                    wp.zeros(2, dtype=wp.vec3, device=device),  # articulation_origin
                     ints([3]),  # world_constraint_count
                     row_type,
                     wp.array([[1.0, 0.0, 0.0]], dtype=wp.float32, device=device),
@@ -726,6 +751,222 @@ def test_open_closure_force_acts_where_the_rows_do(test, device):
             np.testing.assert_allclose(J.numpy()[0], rows / norms, atol=1.0e-6)
             expected = [[*force, *np.cross(parent_point, force)], [*-force, *np.cross(child_point, -force)]]
             np.testing.assert_allclose(wrench.numpy(), expected, atol=1.0e-6)
+            if prescribed:
+                test.assertGreater(abs(float(wrench.numpy()[0, 5])), 0.1)
+
+
+def test_closure_force_uses_the_row_lever_far_from_the_origin(test, device):
+    """Report a closure's force with the lever arm its row used, 256 m from the origin.
+
+    A root hinge carries a child hinge, both at x = 256 m, and the closure anchors sit 0.15 mm from the hinges along x.
+    The row takes that lever from root-relative poses. The world anchor 256.00015 m rounds to 256.000153 m, so a
+    report that rebuilds the lever from world positions applies about 1.7% more torque than the row did.
+    """
+
+    def ints(values):
+        return wp.array(values, dtype=wp.int32, device=device)
+
+    zero = ints([0])
+    far = (256.0, 0.0, 0.0)
+    lever = 1.5e-4
+    anchor_xform = wp.array([wp.transform((lever, 0.0, 0.0), wp.quat_identity())], dtype=wp.transform, device=device)
+    body_q = wp.array([wp.transform(far, wp.quat_identity())] * 2, dtype=wp.transform, device=device)
+    articulation_point = wp.array([far], dtype=wp.vec3, device=device)  # reference point and world origin
+    J = wp.zeros((1, 3, 2), dtype=float, device=device)
+    row_type = wp.zeros((1, 3), dtype=wp.int32, device=device)
+    at_midpoint = wp.zeros(1, dtype=wp.int32, device=device)
+    lever_arms = wp.zeros((1, 2), dtype=wp.vec3, device=device)
+    wp.launch(
+        populate_connect_J_for_size,
+        dim=CONNECT_MAX_ROWS,
+        inputs=[
+            zero,  # articulation_dof_start
+            zero,  # art_to_world
+            zero,  # group_to_art
+            zero,  # art_group_idx
+            2,
+            zero,  # connect_slot
+            zero,  # connect_art
+            zero,  # connect_joint
+            zero,  # connect_body_p
+            ints([1]),  # connect_body_c
+            ints([3]),  # connect_rows
+            wp.zeros(1, dtype=wp.vec3, device=device),  # joint_axis
+            anchor_xform,
+            anchor_xform,
+            zero,  # connect_parent_prescribed
+            ints([0, 0]),  # kinematic_dof_mask
+            body_q,
+            wp.zeros(2, dtype=wp.spatial_vector, device=device),
+            wp.zeros(2, dtype=wp.vec3, device=device),  # body_com
+            ints([0, 1]),  # body_to_joint
+            ints([-1, 0]),  # joint_ancestor
+            ints([0, 1, 2]),  # joint_qd_start
+            wp.array([[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]] * 2, dtype=wp.spatial_vector, device=device),
+            wp.zeros(2, dtype=wp.vec3, device=device),  # body_rel_t: both bodies at the reference point
+            articulation_point,  # articulation_ref_t
+            wp.zeros(2, dtype=wp.vec3, device=device),  # joint pivots: both hinges at the reference point
+            ints([int(newton.JointType.REVOLUTE)] * 2),  # joint_type
+            zero,  # articulation_start
+            zero,  # joint_child
+        ],
+        outputs=[
+            J,
+            row_type,
+            wp.zeros((1, 3), dtype=wp.int32, device=device),  # world_row_parent
+            *[wp.zeros((1, 3), dtype=float, device=device) for _ in range(3)],
+            wp.zeros((1, 3), dtype=float, device=device),  # connect_row_inv_norm (the report gets unit factors)
+            at_midpoint,
+            lever_arms,
+        ],
+        device=device,
+    )
+    test.assertEqual(int(row_type.numpy()[0, 1]), int(PGS_CONSTRAINT_TYPE_CONNECT))
+    wrench = wp.zeros(2, dtype=wp.spatial_vector, device=device)
+    wp.launch(
+        accumulate_connect_wrenches_from_impulses,
+        dim=1,
+        inputs=[
+            zero,  # connect_slot
+            zero,  # connect_art
+            zero,  # connect_body_p
+            ints([1]),  # connect_body_c
+            zero,  # connect_joint
+            ints([3]),  # connect_rows
+            wp.zeros(1, dtype=wp.vec3, device=device),  # joint_axis
+            zero,  # joint_qd_start
+            anchor_xform,
+            anchor_xform,
+            at_midpoint,
+            lever_arms,
+            wp.array([[0.0, 1.0, 0.0]], dtype=float, device=device),  # connect_row_inv_norm
+            zero,  # art_to_world
+            body_q,
+            wp.zeros(2, dtype=wp.vec3, device=device),  # body_com
+            ints([0, 0]),  # body_to_articulation
+            articulation_point,  # articulation_origin
+            ints([3]),  # world_constraint_count
+            row_type,
+            wp.array([[0.0, 1.0, 0.0]], dtype=wp.float32, device=device),
+            1.0,
+        ],
+        outputs=[wrench],
+        device=device,
+    )
+    # A unit force along y at the anchors' common point, 0.15 mm along x from both hinges.
+    expected = [[0.0, 1.0, 0.0, 0.0, 0.0, lever], [0.0, -1.0, 0.0, 0.0, 0.0, -lever]]
+    np.testing.assert_allclose(wrench.numpy(), expected, rtol=1.0e-5, atol=1.0e-12)
+
+
+def test_closure_reaction_reports_no_torque_far_from_the_origin(test, device):
+    """A closure that cancels a force reports the same child wrench at the origin and far from it.
+
+    "world": a fixed root with an off-COM offset carries a Y-prismatic child closed to the world at its origin, with
+    10 N along Y on the child. "carrier": a Y-prismatic root driven with 1 N carries a child welded 0.2 mm along X,
+    closed at its COM to a kinematic carrier. The report places the closure lever at the child's COM about the same
+    origin as its other terms, so the float32 rounding of the root COM far out cancels instead of becoming a torque.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+    for kind in ("world", "carrier"):
+        reports = []
+        for x in (0.0, 4096.0, 1.0e6):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            at_x = wp.transform((x, 0.0, 0.0), wp.quat_identity())
+            if kind == "world":
+                root = builder.add_link(xform=at_x, mass=1.0, inertia=inertia, com=wp.vec3(0.01, 0.0, 0.0))
+                child = builder.add_link(xform=at_x, mass=1.0, inertia=inertia)
+                joints = [
+                    builder.add_joint_fixed(-1, root, parent_xform=at_x),
+                    builder.add_joint_prismatic(root, child, axis=(0.0, 1.0, 0.0)),
+                ]
+                builder.add_articulation(joints)
+                builder.add_joint_ball(-1, child, parent_xform=at_x)
+            else:
+                weld = wp.transform((2.0e-4, 0.0, 0.0), wp.quat_identity())
+                carrier = builder.add_body(
+                    xform=wp.transform((x + 2.0e-4, 0.0, 0.0), wp.quat_identity()), is_kinematic=True
+                )
+                root = builder.add_link(xform=at_x, mass=1.0, inertia=inertia)
+                child = builder.add_link(
+                    xform=wp.transform((x + 2.0e-4, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                )
+                joints = [
+                    builder.add_joint_prismatic(-1, root, parent_xform=at_x, axis=(0.0, 1.0, 0.0)),
+                    builder.add_joint_fixed(root, child, parent_xform=weld),
+                ]
+                builder.add_articulation(joints)
+                builder.add_joint_ball(carrier, child)
+            model = builder.finalize(device=device)
+            state = model.state()
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            control = model.control()
+            if kind == "world":
+                body_f = np.zeros((model.body_count, 6), dtype=np.float32)
+                body_f[child, 1] = 10.0
+                state.body_f.assign(body_f)
+            else:
+                joint_f = np.zeros(model.joint_dof_count, dtype=np.float32)
+                joint_f[model.joint_qd_start.numpy()[joints[0]]] = 1.0
+                control.joint_f.assign(joint_f)
+            wrench, state_out = _first_step(model, state, control, SolverSteel(model, iterations=32))
+            # The closure holds the load: nothing moves.
+            np.testing.assert_allclose(state_out.joint_qd.numpy(), 0.0, atol=1.0e-4, err_msg=f"{kind}, x = {x}")
+            reports.append(wrench[child])
+        # The world closure takes the whole load; the carrier's weld carries the 1 N drive with no torque at the COM.
+        expected = [0.0] * 6 if kind == "world" else [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+        np.testing.assert_allclose(reports[0], expected, rtol=0.0, atol=1.0e-4, err_msg=kind)
+        for x, report in zip((4096.0, 1.0e6), reports[1:], strict=True):
+            np.testing.assert_allclose(report, reports[0], rtol=0.0, atol=1.0e-5, err_msg=f"{kind}, root at x = {x}")
+
+
+def test_midpoint_closure_reactions_add_no_couple_far_from_the_origin(test, device):
+    """A closure whose two reactions act at the anchors' midpoint adds no couple to its subtree at 4096 m.
+
+    Two Z hinges 2**-13 m apart close through a ball at 2**-10 m, so the child's drive is held by a Y reaction pair
+    at one point. The root reports the same wrench as at the origin; the child's own moment may differ by its force
+    times the float32 spacing of its COM, which the report's world frame cannot hold.
+    """
+    inertia = wp.mat33(np.eye(3) * 0.01)
+    offset, anchor = 2.0**-13, 2.0**-10
+    reports = {}
+    for x in (0.0, 4096.0):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        at_x = wp.transform((x, 0.0, 0.0), wp.quat_identity())
+        root = builder.add_link(xform=at_x, mass=1.0, inertia=inertia)
+        child = builder.add_link(
+            xform=wp.transform((x + offset, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=inertia
+        )
+        joints = [
+            builder.add_joint_revolute(-1, root, parent_xform=at_x, axis=(0.0, 0.0, 1.0)),
+            builder.add_joint_revolute(
+                root, child, parent_xform=wp.transform((offset, 0.0, 0.0), wp.quat_identity()), axis=(0.0, 0.0, 1.0)
+            ),
+        ]
+        builder.add_articulation(joints)
+        # The closure intentionally parallels the child's hinge.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+            builder.add_joint_ball(
+                root,
+                child,
+                parent_xform=wp.transform((anchor, 0.0, 0.0), wp.quat_identity()),
+                child_xform=wp.transform((anchor - offset, 0.0, 0.0), wp.quat_identity()),
+            )
+        model = builder.finalize(device=device)
+        state = model.state()
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        control = model.control()
+        joint_f = np.zeros(model.joint_dof_count, dtype=np.float32)
+        joint_f[model.joint_qd_start.numpy()[joints[1]]] = 0.1
+        control.joint_f.assign(joint_f)
+        wrench, _state_out = _first_step(model, state, control, SolverSteel(model, iterations=32))
+        reports[x] = (wrench[root], wrench[child])
+    force = abs(float(reports[0.0][1][1]))
+    test.assertGreater(force, 50.0)  # the reaction pair holds the drive
+    np.testing.assert_allclose(reports[4096.0][0], reports[0.0][0], rtol=0.0, atol=1.0e-4)
+    np.testing.assert_allclose(reports[4096.0][1][:3], reports[0.0][1][:3], rtol=1.0e-4, atol=1.0e-4)
+    spacing = float(np.spacing(np.float32(4096.0)))
+    np.testing.assert_allclose(reports[4096.0][1][3:], reports[0.0][1][3:], rtol=0.0, atol=force * spacing)
 
 
 def test_parent_wrench_of_a_near_redundant_closure(test, device):
@@ -1118,6 +1359,9 @@ for _name in (
     "test_jointless_model_reports_zero",
     "test_closure_force_uses_the_row_builder_norm",
     "test_open_closure_force_acts_where_the_rows_do",
+    "test_closure_force_uses_the_row_lever_far_from_the_origin",
+    "test_closure_reaction_reports_no_torque_far_from_the_origin",
+    "test_midpoint_closure_reactions_add_no_couple_far_from_the_origin",
     "test_parent_wrench_matches_inverse_dynamics_on_every_path",
     "test_parent_wrench_excludes_joint_armature",
     "test_parent_wrench_of_a_contact_stop_with_armature",
