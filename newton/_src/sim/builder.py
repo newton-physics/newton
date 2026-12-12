@@ -130,6 +130,7 @@ if TYPE_CHECKING:
     from ..actuators.motor_dc import MotorDC
     from ..actuators.power_supplies.base import PowerSupplyBase
     from ..actuators.sensors.base import ActuatorSensorBase
+    from ..actuators.space import FeedbackSpace
     from ..actuators.transmissions.base import TransmissionBase
     from ..geometry.types import TetMesh
 
@@ -295,6 +296,26 @@ def _offset_entry_indices(values: list[Any], offset: int) -> list[int | tuple[in
     if _all_int(values):
         return [value + offset for value in values]
     return [_entry_index(tuple(i + offset for i in _joint_tuple(value))) for value in values]
+
+
+def _actuator_body_attrs(transmission_class: type | None) -> dict[str, str]:
+    """Return the Actuator state and output attributes for the arrays a transmission reads and writes per body."""
+    if transmission_class is None:
+        return {}
+    positions, velocities, output = transmission_class.attribute_frequencies()
+    body = Model.AttributeFrequency.BODY
+    attrs = {"state_pos_attr": ("body_q", positions), "state_vel_attr": ("body_qd", velocities)}
+    attrs["control_output_attr"] = ("body_f", output)
+    return {name: attr for name, (attr, frequency) in attrs.items() if frequency == body}
+
+
+def _actuator_index_frequencies(
+    transmission_class: type | None,
+) -> tuple[Model.AttributeFrequency, Model.AttributeFrequency]:
+    """Return the frequencies of the *index* and *pos_index* an actuator with this transmission stores."""
+    from ..actuators.transmissions.base import TransmissionBase  # noqa: PLC0415
+
+    return (transmission_class or TransmissionBase)._builder_index_frequencies()
 
 
 def _check_actuator_index_range(
@@ -1100,11 +1121,13 @@ class ModelBuilder:
     class _ActuatorEntry:
         """Stores accumulated specs for one group of compatible composed actuators.
 
-        Each element in ``indices`` and ``pos_indices`` is
-        the DOF index of the actuator's joint, or a tuple holding one DOF index
-        per driven joint when the actuator drives several.  The entry key is
+        Each element in ``indices`` and ``pos_indices`` is the index of the
+        actuator's joint, or a tuple holding one index per driven joint when
+        the actuator drives several, at the frequencies of the transmission's
+        ``_builder_index_frequencies``: DOF and coordinate indices by default,
+        site shape indices for :class:`~newton.actuators.TransmissionSite`.  The entry key is
         ``(control_class, command_interface_key, clamping_key, control_shared_key, motor_key,
-        sensor_key, transmission_key, joint_count)``
+        sensor_key, transmission_key, joint_count, feedback_space)``
         where shared params (e.g. ``model_path``, lookup tables) must
         be identical across all actuators in a group.  Per-actuator params
         such as delay step values may differ within a group.
@@ -1114,8 +1137,8 @@ class ModelBuilder:
         clamping_classes: tuple  # Tuple of Clamping subclass types (in order)
         clamping_shared_kwargs: tuple  # Tuple of dicts: shared kwargs per clamping class
         drive_shared_kwargs: dict  # Shared drive kwargs (e.g. model_path)
-        indices: list[int | tuple[int, ...]]  # Per-actuator DOF indices (joint_qd layout)
-        pos_indices: list[int | tuple[int, ...]]  # Per-actuator position indices (joint_q layout)
+        indices: list[int | tuple[int, ...]]  # Per-actuator indices, e.g. DOFs (joint_qd layout)
+        pos_indices: list[int | tuple[int, ...]]  # Per-actuator position indices, e.g. joint_q layout
         drive_args: list[dict[str, Any]]  # Per-actuator drive array params
         clamping_args: list[list[dict[str, Any]]]  # Per-actuator per-clamping array params
         command_interface_class: type | None = None  # Command interface class (e.g. CommandInterfaceDelay), or None
@@ -1133,6 +1156,7 @@ class ModelBuilder:
         transmission_class: type | None = None  # Transmission class (e.g. TransmissionFixed), or None
         transmission_shared_kwargs: dict = field(default_factory=dict)  # Shared transmission kwargs
         transmission_args: list[dict[str, list]] = field(default_factory=list)  # Per-actuator per-joint params
+        feedback_space: str = "transmission"  # FeedbackSpace of the control's position and velocity
 
         def __init__(
             self,
@@ -1159,6 +1183,7 @@ class ModelBuilder:
             transmission_class: type | None = None,
             transmission_shared_kwargs: dict | None = None,
             transmission_args: list[dict[str, list]] | None = None,
+            feedback_space: str = "transmission",
             _internal: bool = False,
         ):
             """Initialize an actuator entry.
@@ -1206,6 +1231,7 @@ class ModelBuilder:
                 transmission_shared_kwargs if transmission_shared_kwargs is not None else {}
             )
             self.transmission_args = transmission_args if transmission_args is not None else []
+            self.feedback_space = feedback_space
             self.sensor_class = sensor_class
             self.sensor_shared_kwargs = sensor_shared_kwargs if sensor_shared_kwargs is not None else {}
             self.sensor_args = sensor_args if sensor_args is not None else []
@@ -1947,6 +1973,7 @@ class ModelBuilder:
         # shapes (each shape has an entry in these arrays)
         self.shape_label: list[str] = []
         """Shape labels accumulated for :attr:`Model.shape_label`."""
+        self._label_indices: dict[str, tuple[list[str], int, dict[tuple[str, int], list[int]]]] = {}
         self.shape_transform: list[Transform] = []
         """Shape-to-body transforms accumulated for :attr:`Model.shape_transform`."""
         self.shape_body: list[int] = []
@@ -3379,6 +3406,7 @@ class ModelBuilder:
         motor: tuple[type[MotorDC], dict[str, Any]] | None = None,
         sensor: tuple[type[ActuatorSensorBase], dict[str, Any]] | None = None,
         transmission: tuple[type[TransmissionBase], dict[str, Any]] | None = None,
+        feedback_space: FeedbackSpace | str = "transmission",
         drive_class: type[ActuatorControlBase] | None = None,
         **kwargs: Any,
     ) -> int:
@@ -3400,7 +3428,9 @@ class ModelBuilder:
                 the default transmission, and forces), or a sequence with one DOF per driven joint. With more
                 than one, a *transmission* other than
                 :class:`~newton.actuators.TransmissionDirect` must map them
-                onto one actuator coordinate.
+                onto one actuator coordinate. Omit it with
+                :class:`~newton.actuators.TransmissionSite`, which takes the
+                body from its ``site``.
             clamping: Optional list of ``(ClampingClass, kwargs)`` tuples applied
                 post-control. E.g. ``[(ClampingMaxEffort, {'max_effort': 50.0})]``.
                 Clamps must accept the control output space. DUTY clamps run
@@ -3429,7 +3459,10 @@ class ModelBuilder:
                 the actuator effort back onto them. Its
                 parameters, except its ``SHARED_PARAMS``, take one value per
                 driven joint or one for all of them. E.g.
-                ``(TransmissionFixed, {"gear": [0.5, 0.5]})`` for a gripper.
+                ``(TransmissionFixed, {"gear": [0.5, 0.5]})`` for a gripper,
+                or ``(TransmissionSite, {"site": "rotor", "gear": [0, 0, 1, 0, 0, 0.01]})``
+                for a wrench at a site, given by index or label, with the
+                site's body and pose.
                 With a transmission other than
                 :class:`~newton.actuators.TransmissionDirect`, the targets and
                 feedforward are per actuator, in
@@ -3437,6 +3470,11 @@ class ModelBuilder:
                 ``actuator_feedforward``, which :meth:`finalize` registers;
                 control gains, targets and clamp limits are then in actuator
                 units.
+            feedback_space: Space of the position and velocity the control
+                reads, see :class:`~newton.actuators.FeedbackSpace`. With
+                ``"actuator"``, :meth:`finalize` registers
+                ``Control.actuator_pos`` and ``actuator_vel``, one entry per
+                actuator, and the targets and feedforward are per actuator.
             drive_class: Deprecated in Newton 1.9; use *control_class* instead.
             **kwargs: Per-actuator control parameters (e.g. ``kp``, ``kd``).
 
@@ -3465,6 +3503,18 @@ class ModelBuilder:
         if control_class is None:
             raise TypeError("add_actuator() requires 'control_class'")
 
+        from ..actuators.transmissions.transmission_direct import TransmissionDirect  # noqa: PLC0415
+
+        transmission_class, transmission_kwargs = transmission if transmission is not None else (None, {})
+        if transmission_class is not None:
+            index, pos_index, transmission_kwargs = transmission_class._resolve_builder_target(
+                self, index, pos_index, transmission_kwargs
+            )
+        index_frequency, pos_frequency = _actuator_index_frequencies(transmission_class)
+        joint_indexed = index_frequency == Model.AttributeFrequency.JOINT_DOF
+        if sensor is not None and sensor[0].JOINT_PARAMS and not joint_indexed:
+            raise ValueError(f"add_actuator: {transmission_class.__name__} does not support {sensor[0].__name__}")
+
         if index is None:
             raise TypeError("add_actuator() missing required argument: 'index'")
         input_dofs = _joint_tuple(index)
@@ -3478,56 +3528,24 @@ class ModelBuilder:
                 raise ValueError(
                     f"add_actuator: pos_index has {len(input_pos)} indices for {len(input_dofs)} joint(s) of index"
                 )
-        for dof in input_dofs:
-            if 0 <= dof < self.joint_dof_count:
-                dof_world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
-                if dof_world not in (-1, self.current_world):
-                    raise ValueError(
-                        f"add_actuator: DOF index {dof} belongs to world {dof_world}, "
-                        f"but the actuator is added to world {self.current_world}"
-                    )
-        for coord in input_pos if pos_index is not None else ():
-            if 0 <= coord < self.joint_coord_count:
-                coord_world = self.joint_world[bisect_right(self.joint_q_start, coord) - 1]
-                if coord_world not in (-1, self.current_world):
-                    raise ValueError(
-                        f"add_actuator: position index {coord} belongs to world {coord_world}, "
-                        f"but the actuator is added to world {self.current_world}"
-                    )
-        from ..actuators.transmissions.transmission_direct import TransmissionDirect  # noqa: PLC0415
-
-        if len(input_dofs) > 1 and (transmission is None or issubclass(transmission[0], TransmissionDirect)):
+        for frequency, values, name in (
+            (index_frequency, input_dofs, "DOF index" if joint_indexed else f"{index_frequency.name.lower()} index"),
+            (pos_frequency, input_pos if pos_index is not None else (), "position index"),
+        ):
+            count, _ = self._actuator_index_count(frequency)
+            for value in values:
+                if 0 <= value < count:
+                    world = self._actuator_index_world(frequency, value)
+                    if world not in (-1, self.current_world):
+                        raise ValueError(
+                            f"add_actuator: {name} {value} belongs to world {world}, "
+                            f"but the actuator is added to world {self.current_world}"
+                        )
+        if len(input_dofs) > 1 and (transmission_class is None or issubclass(transmission_class, TransmissionDirect)):
             raise ValueError(
                 f"add_actuator: index has {len(input_dofs)} joints; add a transmission that maps them onto one "
                 "actuator coordinate, e.g. TransmissionFixed"
             )
-
-        def _resolve_transmission(component: tuple[type, dict[str, Any]] | None, count: int):
-            """Split a transmission spec into its class, shared params and per-joint params."""
-            if component is None:
-                return None, {}, {}
-            component_class, component_kwargs = component
-            resolved = component_class.resolve_arguments(component_kwargs)
-            unrecognized = set(component_kwargs) - set(resolved)
-            if unrecognized:
-                raise ValueError(
-                    f"add_actuator: {component_class.__name__} got unknown parameter(s): "
-                    f"{', '.join(sorted(unrecognized))}"
-                )
-            shared_names = getattr(component_class, "SHARED_PARAMS", set())
-            shared, per_joint = {}, {}
-            for name, value in resolved.items():
-                if name in shared_names:
-                    shared[name] = value
-                    continue
-                values = [value] * count if np.ndim(value) == 0 else list(value)
-                if len(values) != count:
-                    raise ValueError(
-                        f"add_actuator: {component_class.__name__} '{name}' has {len(values)} value(s) "
-                        f"for {count} joint(s)"
-                    )
-                per_joint[name] = values
-            return component_class, shared, per_joint
 
         clamping = clamping or []
         if delay_steps is not None:
@@ -3636,12 +3654,17 @@ class ModelBuilder:
             sensor_shared = {k: resolved_sensor[k] for k in sensor_shared_names if k in resolved_sensor}
             sensor_array_params = {k: v for k, v in resolved_sensor.items() if k not in sensor_shared_names}
         # --- Resolve transmission kwargs into shared and per-joint params ---
-        transmission_class, transmission_shared, transmission_joint_params = _resolve_transmission(
-            transmission, len(input_dofs)
+        transmission_shared, transmission_joint_params = (
+            transmission_class._resolve_builder_args(transmission_kwargs, len(input_dofs))
+            if transmission_class is not None
+            else ({}, {})
         )
 
-        from ..actuators.space import _validate_spaces  # noqa: PLC0415
+        from ..actuators.space import FeedbackSpace, _validate_spaces  # noqa: PLC0415
 
+        feedback_space = FeedbackSpace(feedback_space)
+        if sensor is not None and feedback_space not in sensor[0].FEEDBACK_SPACES:
+            raise NotImplementedError(f"add_actuator: {sensor[0].__name__} does not support {feedback_space!r}")
         _validate_spaces(
             resolved_control.get("output_space", control_class.output_space),
             (cc.input_space for cc in clamping_classes),
@@ -3682,6 +3705,7 @@ class ModelBuilder:
             sensor_key,
             transmission_key,
             len(input_dofs),
+            feedback_space,
         )
 
         entry = self._actuator_entries.setdefault(
@@ -3703,6 +3727,7 @@ class ModelBuilder:
                 transmission_shared_kwargs=transmission_shared,
                 sensor_class=sensor_class,
                 sensor_shared_kwargs=sensor_shared,
+                feedback_space=feedback_space,
                 _internal=True,
             ),
         )
@@ -3759,7 +3784,11 @@ class ModelBuilder:
             raise ValueError("add_power_supply: an actuator is listed more than once")
         with_power_supply = self._actuators_with_power_supply()
         rows = {
-            row: (dof, entry.motor_args[i] if entry.motor_args else {})
+            row: (
+                dof,
+                _actuator_index_frequencies(entry.transmission_class)[0],
+                entry.motor_args[i] if entry.motor_args else {},
+            )
             for entry in self._actuator_entries.values()
             for i, (row, (dof, *_)) in enumerate(
                 zip(entry.actuator_indices, map(_joint_tuple, entry.indices), strict=False)
@@ -3768,9 +3797,9 @@ class ModelBuilder:
         for actuator in actuators:
             if not 0 <= actuator < self.actuator_count:
                 raise ValueError(f"add_power_supply: actuator {actuator} does not exist")
-            dof, motor_args = rows.get(actuator, (None, {}))
+            dof, frequency, motor_args = rows.get(actuator, (None, None, {}))
             if dof is not None:
-                world = self.joint_world[bisect_right(self.joint_qd_start, dof) - 1]
+                world = self._actuator_index_world(frequency, dof)
                 if world != self.current_world:
                     raise ValueError(f"add_power_supply: actuator {actuator} belongs to world {world}")
             if not motor_args.get("use_power_supply"):
@@ -3796,6 +3825,62 @@ class ModelBuilder:
             for actuator in actuators
         }
 
+    def _actuator_index_count(self, frequency: Model.AttributeFrequency) -> tuple[int, str]:
+        """Return the number of entities an actuator index of *frequency* indexes, and their name."""
+        frequencies = Model.AttributeFrequency
+        counts = {
+            frequencies.JOINT_DOF: (self.joint_dof_count, "DOFs"),
+            frequencies.JOINT_COORD: (self.joint_coord_count, "joint coordinates"),
+            frequencies.BODY: (self.body_count, "bodies"),
+            frequencies.SHAPE: (self.shape_count, "shapes"),
+        }
+        if frequency not in counts:
+            raise ValueError(
+                f"Actuator indices of frequency {frequency.name} are not supported; "
+                f"use one of {', '.join(f.name for f in counts)}"
+            )
+        return counts[frequency]
+
+    def _actuator_index_world(self, frequency: Model.AttributeFrequency, index: int) -> int:
+        """Return the world of the entity an actuator index of *frequency* names; a shape takes its body's."""
+        frequencies = Model.AttributeFrequency
+        if frequency == frequencies.JOINT_DOF:
+            return self.joint_world[bisect_right(self.joint_qd_start, index) - 1]
+        if frequency == frequencies.JOINT_COORD:
+            return self.joint_world[bisect_right(self.joint_q_start, index) - 1]
+        if frequency == frequencies.SHAPE:
+            body = self.shape_body[index]
+            return self.body_world[body] if body >= 0 else self.shape_world[index]
+        return self.body_world[index]
+
+    def _find_label(self, labels_attr: str, label: str, worlds: list[int], world: int | None) -> list[int]:
+        """Return the indices whose label in ``self.<labels_attr>`` is *label*, of *world* or global.
+
+        Keeps an index of each label list by label and world, extended as
+        labels are appended, so repeated lookups do not scan the whole list.
+        A result other than one match is confirmed by a full scan.
+        """
+        labels = getattr(self, labels_attr)
+        cached = self._label_indices.get(labels_attr)
+        if cached is None or cached[0] is not labels or cached[1] > len(labels):
+            cached = (labels, 0, {})
+        positions = cached[2]
+        for i in range(cached[1], len(labels)):
+            positions.setdefault((labels[i], worlds[i]), []).append(i)
+        self._label_indices[labels_attr] = (labels, len(labels), positions)
+
+        def matches_label(i: int) -> bool:
+            return labels[i] == label and (world is None or worlds[i] in (-1, world))
+
+        if world is None:
+            matches = [i for i, candidate in enumerate(labels) if candidate == label]
+        else:
+            candidates = {i for key in {(label, -1), (label, world)} for i in positions.get(key, ())}
+            matches = sorted(i for i in candidates if matches_label(i))
+        if len(matches) != 1:
+            matches = [i for i in range(len(labels)) if matches_label(i)]
+        return matches
+
     def _resolve_actuator_joint(self, joint: int | str, owner: str, name: str, world: int | None = None) -> int:
         """Resolve a joint index or joint label to a single-DOF joint index.
 
@@ -3803,11 +3888,7 @@ class ModelBuilder:
         (world ``-1``), and a label is looked up among those joints only.
         """
         if isinstance(joint, str):
-            matches = [
-                i
-                for i, label in enumerate(self.joint_label)
-                if label == joint and (world is None or self.joint_world[i] in (-1, world))
-            ]
+            matches = self._find_label("joint_label", joint, self.joint_world, world)
             if len(matches) != 1:
                 problem = "unknown" if not matches else f"ambiguous ({len(matches)} joints with this)"
                 raise ValueError(f"{owner}: '{name}' references {problem} joint label '{joint}'")
@@ -3868,15 +3949,6 @@ class ModelBuilder:
                 result[key] = wp.array(values, dtype=wp.float32, device=device, requires_grad=requires_grad)
 
         return result
-
-    @staticmethod
-    def _stack_joint_args_to_array(
-        values: list[list[float]], device: Devicelike, requires_grad: bool
-    ) -> wp.array2d[float]:
-        """Stack one list of per-joint values per actuator into a ``(joints, N)`` float array."""
-        return wp.array(
-            np.asarray(values, dtype=np.float32).T.copy(), dtype=wp.float32, device=device, requires_grad=requires_grad
-        )
 
     @staticmethod
     def _build_joint_index_array(indices: list[int | tuple[int, ...]], device: Devicelike) -> wp.array2d[wp.uint32]:
@@ -4741,16 +4813,17 @@ class ModelBuilder:
             )
             if has_actuators or has_power_supplies:
                 actuator_starts = starts("actuator").tolist()
-                joint_dof_starts_list = joint_dof_starts.tolist()
-                joint_coord_starts_list = joint_coord_starts.tolist()
+                index_starts = {
+                    "joint_dof": joint_dof_starts.tolist(),
+                    "joint_coord": joint_coord_starts.tolist(),
+                    "body": starts("body").tolist(),
+                    "shape": starts("shape").tolist(),
+                }
                 for copy_index, world in enumerate(worlds.tolist()):
                     act_offset = actuator_starts[copy_index]
                     if has_actuators:
                         self._merge_builder_actuators(
-                            builder,
-                            joint_dof_starts_list[copy_index],
-                            joint_coord_starts_list[copy_index],
-                            act_offset,
+                            builder, {kind: values[copy_index] for kind, values in index_starts.items()}, act_offset
                         )
                     if has_power_supplies:
                         self._merge_builder_power_supplies(builder, act_offset, world)
@@ -4765,8 +4838,12 @@ class ModelBuilder:
                 if has_actuators:
                     self._merge_builder_actuators(
                         builder,
-                        int(joint_dof_starts[copy_index]),
-                        int(joint_coord_starts[copy_index]),
+                        {
+                            "joint_dof": int(joint_dof_starts[copy_index]),
+                            "joint_coord": int(joint_coord_starts[copy_index]),
+                            "body": entity_offsets["body"],
+                            "shape": entity_offsets["shape"],
+                        },
                         entity_offsets["actuator"],
                     )
                 if has_power_supplies:
@@ -6776,13 +6853,9 @@ class ModelBuilder:
             entry.actuators.extend([idx + actuator_offset for idx in actuators] for actuators in sub_entry.actuators)
             entry.world.extend([world] * len(sub_entry.world))
 
-    def _merge_builder_actuators(
-        self,
-        builder: ModelBuilder,
-        joint_dof_offset: int,
-        joint_coord_offset: int,
-        actuator_offset: int,
-    ) -> None:
+    def _merge_builder_actuators(self, builder: ModelBuilder, offsets: dict[str, int], actuator_offset: int) -> None:
+        """Merge the actuators of *builder*, with the index offsets of each frequency, keyed by its lowercase name."""
+        joint_dof_offset, joint_coord_offset = offsets["joint_dof"], offsets["joint_coord"]
         for entry_key, sub_entry in builder._actuator_entries.items():
             entry = self._actuator_entries.setdefault(
                 entry_key,
@@ -6803,17 +6876,21 @@ class ModelBuilder:
                     transmission_shared_kwargs=sub_entry.transmission_shared_kwargs,
                     sensor_class=sub_entry.sensor_class,
                     sensor_shared_kwargs=sub_entry.sensor_shared_kwargs,
+                    feedback_space=sub_entry.feedback_space,
                     _internal=True,
                 ),
             )
-            for name, values, count, kind in (
-                ("index", sub_entry.indices, builder.joint_dof_count, "DOFs"),
-                ("pos_index", sub_entry.pos_indices, builder.joint_coord_count, "joint coordinates"),
+            index_frequency, pos_frequency = _actuator_index_frequencies(sub_entry.transmission_class)
+            for name, values, frequency in (
+                ("index", sub_entry.indices, index_frequency),
+                ("pos_index", sub_entry.pos_indices, pos_frequency),
             ):
-                _check_actuator_index_range(name, values, count, kind, sub_entry.actuator_indices)
-            entry.indices.extend(_offset_entry_indices(sub_entry.indices, joint_dof_offset))
+                _check_actuator_index_range(
+                    name, values, *builder._actuator_index_count(frequency), sub_entry.actuator_indices
+                )
+            entry.indices.extend(_offset_entry_indices(sub_entry.indices, offsets[index_frequency.name.lower()]))
             entry.actuator_indices.extend(idx + actuator_offset for idx in sub_entry.actuator_indices)
-            entry.pos_indices.extend(_offset_entry_indices(sub_entry.pos_indices, joint_coord_offset))
+            entry.pos_indices.extend(_offset_entry_indices(sub_entry.pos_indices, offsets[pos_frequency.name.lower()]))
             entry.drive_args.extend(sub_entry.drive_args)
             entry.clamping_args.extend(sub_entry.clamping_args)
             entry.motor_args.extend(sub_entry.motor_args)
@@ -9645,6 +9722,7 @@ class ModelBuilder:
         original_ = self.joint_world[:] if self.joint_world else []
 
         self.joint_label.clear()
+        self._label_indices.pop("joint_label", None)
         self.joint_type.clear()
         self.joint_parent.clear()
         self.joint_child.clear()
@@ -17718,16 +17796,36 @@ class ModelBuilder:
                             f"ActuatorEntry of {entry.drive_class.__name__}: {name} has {len(values)} entries "
                             f"for {num_entry_actuators} actuators"
                         )
-                for name, values, count, kind in (
-                    ("index", entry.indices, self.joint_dof_count, "DOFs"),
-                    ("pos_index", entry.pos_indices, self.joint_coord_count, "joint coordinates"),
+                index_frequency, pos_frequency = _actuator_index_frequencies(entry.transmission_class)
+                for name, values, frequency in (
+                    ("index", entry.indices, index_frequency),
+                    ("pos_index", entry.pos_indices, pos_frequency),
                 ):
-                    _check_actuator_index_range(name, values, count, kind, entry.actuator_indices)
-                indices = self._build_joint_index_array(entry.indices, device)
-
+                    _check_actuator_index_range(
+                        name, values, *self._actuator_index_count(frequency), entry.actuator_indices
+                    )
+                transmission_obj, entry_indices, entry_pos_indices = (
+                    entry.transmission_class._from_builder(
+                        self,
+                        m,
+                        entry.indices,
+                        entry.pos_indices,
+                        entry.transmission_args,
+                        entry.transmission_shared_kwargs,
+                        device,
+                        requires_grad,
+                    )
+                    if entry.transmission_class is not None
+                    else (None, entry.indices, entry.pos_indices)
+                )
+                transmission_attrs = _actuator_body_attrs(entry.transmission_class)
+                if entry.feedback_space == "actuator":
+                    transmission_attrs.pop("state_pos_attr", None)
+                    transmission_attrs.pop("state_vel_attr", None)
+                indices = self._build_joint_index_array(entry_indices, device)
                 pos_indices_arg = None
-                if entry.pos_indices != entry.indices:
-                    pos_indices_arg = self._build_joint_index_array(entry.pos_indices, device)
+                if entry_pos_indices != entry_indices:
+                    pos_indices_arg = self._build_joint_index_array(entry_pos_indices, device)
 
                 # Build control from stacked per-DOF arrays + shared kwargs
                 control_arrays = self._stack_args_to_arrays(
@@ -17806,18 +17904,6 @@ class ModelBuilder:
                     )
                     clamping_objs.append(comp_class(**comp_arrays, **shared_kw))
 
-                transmission_obj = None
-                if entry.transmission_class is not None:
-                    transmission_arrays = {
-                        key: self._stack_joint_args_to_array(
-                            [args[key] for args in entry.transmission_args], device, requires_grad
-                        )
-                        for key in (entry.transmission_args[0] if entry.transmission_args else ())
-                    }
-                    transmission_obj = entry.transmission_class(
-                        **transmission_arrays, **entry.transmission_shared_kwargs
-                    )
-
                 has_rows = len(entry.actuator_indices) == len(entry.indices)
                 actuator = Actuator(
                     indices=indices,
@@ -17830,6 +17916,8 @@ class ModelBuilder:
                     sensor=sensor_obj,
                     transmission=transmission_obj,
                     actuator_indices=self._build_index_array(entry.actuator_indices, device) if has_rows else None,
+                    feedback_space=entry.feedback_space,
+                    **transmission_attrs,
                 )
 
                 actuator.register_custom_attributes(self)

@@ -71,7 +71,7 @@ Building a multi-world gripper (the classes mirror Newton's Builder -> Model -> 
     attach_seal_seated(model, state, gripper_model, state_in_prev, state_out, state_in_curr, ...)
     evaluate_seal_quality(model, state, gripper_model, state_in_curr, state_out, ...)
     ...caller's break logic, which may clear state_in_curr...
-    evaluate_gripper_force(model, state, gripper_model, state_in_curr, state_out, control, dt)
+    evaluate_gripper_force(model, state, sim_control.body_f, gripper_model, state_in_curr, state_out, control, dt)
     ...solver step...
     state_in_prev, state_in_curr = state_in_curr, state_in_prev
 
@@ -1046,7 +1046,8 @@ class Example:
                 self.crate_grip_q_wp,
                 self.state_0,
             )
-            self.state_0.clear_forces()  # zero body_f each sub-step (the surface gripper accumulates into it)
+            self.state_0.clear_forces()
+            self.control.body_f.zero_()  # the surface gripper accumulates into it each sub-step
 
             # On each pad's rising edge cache pad_anchor_b (the seal frame in the gripped body).
             # SEAL_SEAT_ON_ENGAGE: anchor to the on-device fitted (seated) box pose instead of the actual
@@ -1117,6 +1118,7 @@ class Example:
             evaluate_gripper_force(
                 self.model,
                 self.state_0,
+                self.control.body_f,
                 self.gripper_model,
                 self.gripper_state_input_curr,
                 self.gripper_state_output,

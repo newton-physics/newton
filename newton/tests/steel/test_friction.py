@@ -606,9 +606,9 @@ def _slide(
     force[0, :2] = direction * 1.2 * 0.3 * 9.81
     hz = 240
     for step in range(hz // 5 + hz // 2):
-        state.clear_forces()
+        control.body_f.zero_()
         if step >= hz // 5:
-            state.body_f.assign(force)
+            control.body_f.assign(force)
         pipeline.collide(state, contacts)
         solver.step(state, next_state, control, contacts, 1.0 / hz)
         state, next_state = next_state, state
@@ -2357,7 +2357,7 @@ class TestSteelFrictionRolling(unittest.TestCase):
                 s0, s1 = model.state(), model.state()
                 control = model.control()
                 for _ in range(100):
-                    s0.body_f.assign([[0, 0, 0, 0, 0, torque]])
+                    control.body_f.assign([[0, 0, 0, 0, 0, torque]])
                     pipeline.collide(s0, contacts)
                     solver.step(s0, s1, control, contacts, 0.005)
                     s0, s1 = s1, s0
@@ -2406,10 +2406,10 @@ class TestSteelFrictionGraspHistory(unittest.TestCase):
                             s0.joint_q.assign(q)
                             newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
                         pipeline.collide(s0, contacts)
-                        s0.clear_forces()
-                        force = s0.body_f.numpy()
+                        control.body_f.zero_()
+                        force = control.body_f.numpy()
                         force[obj, 4] = 2.0e-4 * np.sin(step * 0.07)
-                        s0.body_f.assign(force)
+                        control.body_f.assign(force)
                         solver.step(s0, s1, control, contacts, 0.005)
                         s0, s1 = s1, s0
                         pose = s0.body_q.numpy()
@@ -2657,9 +2657,10 @@ class TestSteelFrictionAnchorSelection(unittest.TestCase):
         contacts.rigid_contact_point0.assign(points + np.array([0, 0, -0.1], dtype=np.float32))
         contacts.rigid_contact_point1.assign(points)
         # The x force and z torque correspond to an off-centre tangential load.
-        s1.body_f.assign([[1, 0, 0, 0, 0, 0.05]])
+        control = model.control()
+        control.body_f.assign([[1, 0, 0, 0, 0, 0.05]])
         observables = solver.observables({newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
-        solver.step(s1, s0, model.control(), contacts, dt, observables=observables)
+        solver.step(s1, s0, control, contacts, dt, observables=observables)
         self.assertGreater(np.count_nonzero(solver._friction_patches.current.source.numpy() >= 0), 0)
         count = int(solver._mf_constraint_count.numpy()[0])
         self.assertTrue(np.all(solver._contact_path.numpy()[:4] == 1))

@@ -40,7 +40,7 @@ from ...sim.joint_mimic import has_supported_joint_mimics
 from ...utils import is_graph_capture_allocation_enabled
 from ...utils.mesh import build_vertex_adjacency_with_warp
 from ..coupled.interface import CouplingInterface
-from ..solver import SolverBase
+from ..solver import SolverBase, external_body_wrenches
 from ..tendon_state import TendonStateMixin
 from ..xpbd import kernels as xpbd_kernels
 from ..xpbd.kernels import apply_joint_forces
@@ -3998,9 +3998,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
 
             # Accumulate joint_f into body wrenches (scratch buffer avoids mutating user state).
-            body_f_for_integration = state_in.body_f
+            body_f_for_integration = external_body_wrenches(state_in, control, out=self._body_f_for_integration)
             if model.joint_count > 0 and control is not None and control.joint_f is not None:
-                wp.copy(self._body_f_for_integration, state_in.body_f)
+                if body_f_for_integration is None:
+                    self._body_f_for_integration.zero_()
+                elif body_f_for_integration is not self._body_f_for_integration:
+                    wp.copy(self._body_f_for_integration, body_f_for_integration)
                 body_f_for_integration = self._body_f_for_integration
                 wp.launch(
                     kernel=apply_joint_forces,

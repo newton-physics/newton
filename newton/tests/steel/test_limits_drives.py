@@ -1203,8 +1203,9 @@ def test_pgs_drive_bounds_complete_reaction_under_external_load(test, device):
                 solver = SolverSteel(model, drive_mode="rows")
                 state_0, state_1 = model.state(), model.state()
                 newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-                state_0.body_f.assign(np.array([[force, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
-                solver.step(state_0, state_1, model.control(), None, dt)
+                control = model.control()
+                control.body_f.assign(np.array([[force, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+                solver.step(state_0, state_1, control, None, dt)
                 reaction = float(state_1.joint_qd.numpy()[0]) / dt - force
                 test.assertLessEqual(abs(reaction), 1.05 * effort_limit)
                 test.assertAlmostEqual(reaction, -np.sign(force) * effort_limit, delta=0.05)

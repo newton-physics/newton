@@ -1100,9 +1100,10 @@ class TestSCCSolver(NewtonTestCase):
                 solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                 state_0 = model.state()
                 state_1 = model.state()
+                control = model.control()
+                control.body_f.assign(body_force)
                 for _ in range(100):
-                    state_0.body_f.assign(body_force)
-                    solver.step(state_0, state_1, control=None, contacts=None, dt=dt)
+                    solver.step(state_0, state_1, control=control, contacts=None, dt=dt)
                     state_0, state_1 = state_1, state_0
 
                 solver_kamino = solver._solver_kamino
@@ -4821,8 +4822,9 @@ class TestSCCSolver(NewtonTestCase):
                 solver = SolverKamino(model, config=config, collision_pipeline=_make_pipeline(model, 16))
                 state_0 = model.state()
                 state_1 = model.state()
-                state_0.body_f.assign(body_force)
-                solver.step(state_0, state_1, control=None, contacts=None, dt=dt)
+                control = model.control()
+                control.body_f.assign(body_force)
+                solver.step(state_0, state_1, control=control, contacts=None, dt=dt)
 
                 self.assertEqual(int(solver._contacts_kamino.world_active_contacts.numpy()[0]), 1)
                 body_qd = state_1.body_qd.numpy()[body]

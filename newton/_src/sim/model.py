@@ -2906,7 +2906,7 @@ class Model:
         if self.body_count:
             s.body_q = wp.clone(self.body_q, requires_grad=requires_grad)
             s.body_qd = wp.clone(self.body_qd, requires_grad=requires_grad)
-            s.body_f = wp.zeros_like(self.body_qd, requires_grad=requires_grad)
+            s._body_f = wp.zeros_like(self.body_qd, requires_grad=requires_grad)
 
         # joints
         if self.joint_count:
@@ -2958,7 +2958,8 @@ class Model:
             requires_grad: Whether the control variables should have `requires_grad` enabled.
                 If None, uses the model's :attr:`requires_grad` setting.
             clone_variables: If True, clone the control input arrays; if False, use references.
-                With ``False``, :attr:`Control.particle_target_q` is ``None``.
+                With ``False``, :attr:`Control.particle_target_q` and
+                :attr:`Control.body_f` are ``None``.
 
         Returns:
             The initialized control object.
@@ -2982,6 +2983,8 @@ class Model:
                 c.muscle_activations = wp.clone(self.muscle_activations, requires_grad=requires_grad)
             if self.particle_count:
                 c.particle_target_q = wp.clone(self.particle_q, requires_grad=requires_grad)
+            if self.body_count:
+                c.body_f = wp.zeros_like(self.body_qd, requires_grad=requires_grad)
         else:
             c.joint_target_q = self.joint_target_q
             c.joint_target_qd = self.joint_target_qd

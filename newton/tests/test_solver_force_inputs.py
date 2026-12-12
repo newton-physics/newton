@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton import NewtonDeprecationWarning
 from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_test_devices, requires
 
 
@@ -114,13 +115,13 @@ def _run_force_input_contract(test, device, solver_fn, model, alias_forces: bool
     state_in, state_out = model.state(), model.state()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
     if alias_forces:
-        state_out.body_f = state_in.body_f
+        state_out._body_f = state_in._body_f
         state_out.particle_f = state_in.particle_f
 
     states = (state_in, state_out)
     expected = {}
     for index, state in enumerate(states):
-        for name in ("body_f", "particle_f"):
+        for name in ("_body_f", "particle_f"):
             array = getattr(state, name)
             if array is None or (alias_forces and index == 1):
                 continue
@@ -170,11 +171,11 @@ def test_cloth_force_inputs_unchanged(test, device, solver_fn):
 def _simulate_substeps(model, solver, pipeline, contacts, body_f, particle_f, write_once: bool, use_graph: bool):
     """Run substeps with forces written once per step or cleared and reapplied per substep."""
     state_0, state_1 = model.state(), model.state()
+    control = model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
     if write_once:
-        state_1.body_f = state_0.body_f
         state_1.particle_f = state_0.particle_f
-        state_0.body_f.assign(body_f)
+        control.body_f.assign(body_f)
         state_0.particle_f.assign(particle_f)
     pipeline.collide(state_0, contacts)
 
@@ -183,9 +184,10 @@ def _simulate_substeps(model, solver, pipeline, contacts, body_f, particle_f, wr
         for _ in range(4):
             if not write_once:
                 state_0.clear_forces()
-                state_0.body_f.assign(body_f)
+                control.body_f.zero_()
+                control.body_f.assign(body_f)
                 state_0.particle_f.assign(particle_f)
-            solver.step(state_0, state_1, None, contacts, 1.0e-3)
+            solver.step(state_0, state_1, control, contacts, 1.0e-3)
             state_0, state_1 = state_1, state_0
 
     if use_graph:
@@ -218,6 +220,55 @@ def test_write_once_forces_match_reapplied(test, device, solver_fn):
                 )
 
 
+def _step_free_body(device, solver_fn, jointless, state_wrench, control_wrench) -> np.ndarray:
+    """Step a free body without gravity under external wrenches and return its final pose and twist."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    xform = wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity())
+    body = builder.add_link(xform=xform) if jointless else builder.add_body(xform=xform)
+    builder.add_shape_box(body, hx=0.1, hy=0.2, hz=0.3)
+    model = builder.finalize(device=device)
+    solver = solver_fn(model)
+    state_0, state_1 = model.state(), model.state()
+    control = model.control()
+    state_0._body_f.fill_(wp.spatial_vector(*state_wrench))
+    state_1._body_f.fill_(wp.spatial_vector(*state_wrench))
+    control.body_f.fill_(wp.spatial_vector(*control_wrench))
+    for _ in range(5):
+        solver.step(state_0, state_1, control, None, 1.0e-2)
+        state_0, state_1 = state_1, state_0
+    return np.concatenate((state_0.body_q.numpy().ravel(), state_0.body_qd.numpy().ravel()))
+
+
+def test_control_body_f_adds_to_state_body_f(test, device, solver_fn, jointless):
+    """Apply Control.body_f like the deprecated State.body_f and sum both when present."""
+    zero = (0.0,) * 6
+    wrench = (1.0, -0.5, 0.25, 0.1, 0.2, -0.3)
+    state_only = _step_free_body(device, solver_fn, jointless, wrench, zero)
+    control_only = _step_free_body(device, solver_fn, jointless, zero, wrench)
+    both = _step_free_body(device, solver_fn, jointless, wrench, wrench)
+    doubled = _step_free_body(device, solver_fn, jointless, tuple(2.0 * w for w in wrench), zero)
+    rest = _step_free_body(device, solver_fn, jointless, zero, zero)
+    test.assertGreater(np.abs(state_only - rest).max(), 1.0e-3)
+    np.testing.assert_allclose(control_only, state_only, atol=1.0e-6)
+    np.testing.assert_allclose(both, doubled, atol=1.0e-6)
+
+
+def test_state_body_f_deprecated(test, device):
+    """Warn on State.body_f access and still apply the legacy wrench."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    state_0, state_1 = model.state(), model.state()
+    with test.assertWarns(NewtonDeprecationWarning):
+        body_f = state_0.body_f
+    with test.assertWarns(NewtonDeprecationWarning):
+        state_0.body_f = body_f
+    body_f.fill_(wp.spatial_vector(1.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    newton.solvers.SolverSemiImplicit(model).step(state_0, state_1, None, None, 1.0e-2)
+    test.assertGreater(state_1.body_qd.numpy()[0, 0], 0.0)
+
+
 @wp.kernel
 def _rollout_loss_kernel(
     body_q: wp.array[wp.transform],
@@ -244,8 +295,8 @@ def _rollout_gradients(model, solvers, contacts):
         states[0].body_qd.assign(qd)
     # Distinct inputs per step make each step's force work buffer hold different values.
     for i, state in enumerate(states):
-        if state.body_f is not None:
-            state.body_f.fill_(wp.spatial_vector(0.1 * (i + 1), 0.0, 0.0, 5.0 * (i + 1), -3.0 * i, 2.0))
+        if state._body_f is not None:
+            state._body_f.fill_(wp.spatial_vector(0.1 * (i + 1), 0.0, 0.0, 5.0 * (i + 1), -3.0 * i, 2.0))
         state.particle_f.fill_(wp.vec3(0.01 * i, 0.0, 0.01 * (i + 1)))
     loss = wp.zeros(1, dtype=float, device=model.device, requires_grad=True)
 
@@ -262,7 +313,7 @@ def _rollout_gradients(model, solvers, contacts):
         )
     tape.backward(loss)
     gradients = {}
-    for name in ("body_f", "particle_f", "body_qd", "particle_qd"):
+    for name in ("_body_f", "particle_f", "body_qd", "particle_qd"):
         for i, state in enumerate(states[:-1]):
             array = getattr(state, name)
             if array is not None and (i == 0 or name.endswith("_f")):
@@ -315,6 +366,13 @@ cloth_solvers = {
     "vbd": newton.solvers.SolverVBD,
     "xpbd": newton.solvers.SolverXPBD,
 }
+control_body_f_solvers = {
+    "featherstone": (newton.solvers.SolverFeatherstone, False),
+    "semi_implicit": (newton.solvers.SolverSemiImplicit, False),
+    "semi_implicit_jointless": (newton.solvers.SolverSemiImplicit, True),
+    "xpbd": (newton.solvers.SolverXPBD, False),
+    "xpbd_jointless": (newton.solvers.SolverXPBD, True),
+}
 # Featherstone keeps mass-matrix buffers on the solver, so its gradient check reuses
 # one solver only for a particle model.
 gradient_solvers = {
@@ -356,6 +414,18 @@ for device in devices:
             devices=[device],
             solver_fn=solver_fn,
         )
+    for solver_name, (solver_fn, jointless) in control_body_f_solvers.items():
+        add_function_test(
+            TestSolverForceInputs,
+            f"test_control_body_f_adds_to_state_body_f_{solver_name}",
+            test_control_body_f_adds_to_state_body_f,
+            devices=[device],
+            solver_fn=solver_fn,
+            jointless=jointless,
+        )
+    add_function_test(
+        TestSolverForceInputs, "test_state_body_f_deprecated", test_state_body_f_deprecated, devices=[device]
+    )
     for solver_name, (solver_fn, with_box) in gradient_solvers.items():
         add_function_test(
             TestSolverForceInputs,

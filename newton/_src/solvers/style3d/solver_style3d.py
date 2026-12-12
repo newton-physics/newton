@@ -13,7 +13,7 @@ import warp as wp
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...sim import Contacts, Control, Model, ModelBuilder, State
-from ..solver import SolverBase
+from ..solver import SolverBase, external_body_wrenches
 from .affine_body import AffineBody
 from .builder import PDMatrixBuilder, _compute_max_neighbors
 from .collision import Collision
@@ -546,6 +546,7 @@ class SolverStyle3D(SolverBase):
         self._A_diag = wp.zeros(self._dof_block_count, dtype=wp.mat33, device=self.device)
         # Per-body (S_01, S_02, S_12) / dt^2, refreshed alongside the mass diagonal.
         self._affine_mass_off_diag = wp.zeros(self._affine_body_count, dtype=wp.vec3, device=self.device)
+        self._body_f = wp.zeros(self._affine_body_count, dtype=wp.spatial_vector, device=self.device)
         # Inverse full diagonal blocks for Jacobi preconditioning.
         self._inv_A_diag = wp.zeros(self._dof_block_count, dtype=wp.mat33, device=self.device)
         # Matrix-free contribution to A x beyond the assembled base matrix.
@@ -593,7 +594,7 @@ class SolverStyle3D(SolverBase):
         Args:
             state_in: Input :class:`newton.State`.
             state_out: Output :class:`newton.State` with the final state.
-            control: :class:`newton.Control` input (currently unused).
+            control: :class:`newton.Control` input; :attr:`~newton.Control.body_f` is applied to affine bodies.
             contacts: :class:`newton.Contacts` used for collision response.
             dt: Time step in seconds.
             observables: Optional solver observable arrays allocated by :meth:`observables`.
@@ -614,7 +615,7 @@ class SolverStyle3D(SolverBase):
         if self._dof_block_count == 0:
             return
 
-        self._to_internal_state(state_in, dt)
+        self._to_internal_state(state_in, control, dt)
         particle_q = self._x[: self._particle_count] if self._particle_count else None
         particle_qd = self._v[: self._particle_count] if self._particle_count else None
 
@@ -979,7 +980,7 @@ class SolverStyle3D(SolverBase):
                     pd_matrix_builder = assemble(max_neighbors)
             self._pd_diag, self._pd_off_diag.num_nz, self._pd_off_diag.nz_ell = pd_matrix_builder.finalize(self.device)
 
-    def _to_internal_state(self, state: State, dt: float):
+    def _to_internal_state(self, state: State, control: Control | None, dt: float):
         """Populate internal solver state and refresh flags for all DOF blocks."""
         if self._particle_count > 0:
             wp.copy(self._x, state.particle_q, count=self._particle_count)
@@ -999,8 +1000,12 @@ class SolverStyle3D(SolverBase):
                 device=self.device,
             )
         if self._affine_body_count > 0:
+            body_f = external_body_wrenches(state, control, out=self._body_f)
+            if body_f is None:
+                self._body_f.zero_()
+                body_f = self._body_f
             self._affine_body.to_internal_state(
-                state, self._x[self._particle_count :], self._x_inertia[self._particle_count :], dt
+                state, body_f, self._x[self._particle_count :], self._x_inertia[self._particle_count :], dt
             )
 
     def _from_internal_state(self, state_in: State, state_out: State, dt: float):

@@ -1619,9 +1619,9 @@ class _SleepingContactForces:
         self.weight = np.linalg.norm(self.model.gravity.numpy()[0])
 
     def step(self, body_f=None, observables=True, collide=True):
-        self.states[0].clear_forces()
+        self.control.body_f.zero_()
         if body_f is not None:
-            self.states[0].body_f.assign(body_f)
+            self.control.body_f.assign(body_f)
         if collide:
             self.pipeline.collide(self.states[0], self.contacts)
         if observables:
@@ -2867,12 +2867,12 @@ def _roll_pressed_box(device, *, response, steps, initial_gap=0.0, initial_speed
     _reset_state(model, state_in, -initial_speed)
     wrench = np.zeros((model.body_count, 6), dtype=np.float32)
     wrench[body, 2] = -BOX_PRESS_FORCE
+    control = model.control()
+    control.body_f.assign(wrench)
     heights, speeds, forces = [], [], []
     for _ in range(steps):
-        state_in.clear_forces()
-        state_in.body_f.assign(wrench)
         pipeline.collide(state_in, contacts)
-        solver.step(state_in, state_out, model.control(), contacts, PRESSED_DT, observables=observables)
+        solver.step(state_in, state_out, control, contacts, PRESSED_DT, observables=observables)
         state_in, state_out = state_out, state_in
         count = int(contacts.rigid_contact_count.numpy()[0])
         heights.append(float(state_in.body_q.numpy()[body][2]) - BOX_HALF_HEIGHT)
@@ -2905,11 +2905,10 @@ def _sweep_separating_force(device, scene, response, forces, closing_speed):
     joint_qd[(2 if scene == "free" else 0) :: dofs_per_world] = -closing_speed
     state_in.joint_qd.assign(joint_qd)
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
-    state_in.clear_forces()
     if scene == "free":
         wrench = np.zeros((model.body_count, 6), dtype=np.float32)
         wrench[:, 2] = forces
-        state_in.body_f.assign(wrench)
+        control.body_f.assign(wrench)
     else:
         control.joint_f.assign(forces.astype(np.float32))
     pipeline.collide(state_in, contacts)
@@ -4173,7 +4172,7 @@ class TestSteelJointlessKinematicBody(unittest.TestCase):
             control = model.control()
             kept = []
             for _ in range(60):
-                states[0].body_f.assign(body_f)
+                control.body_f.assign(body_f)
                 pipeline.collide(states[0], contacts)
                 solver.step(states[0], states[1], control, contacts, DEFAULT_DT)
                 count = int(contacts.rigid_contact_count.numpy()[0])

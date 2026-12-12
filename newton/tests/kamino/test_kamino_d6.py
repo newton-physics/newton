@@ -356,7 +356,7 @@ class TestKaminoD6(unittest.TestCase):
             with self.subTest(backend=backend):
                 solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend))
                 state, result = model.state(), model.state()
-                state.body_f.assign(np.tile(wrench, (len(layouts), 1)))
+                control.body_f.assign(np.tile(wrench, (len(layouts), 1)))
                 solver.step(state, result, control, contacts=None, dt=dt)
                 np.testing.assert_allclose(result.body_qd.numpy(), expected_twists, atol=4.0e-4, rtol=0.0)
                 np.testing.assert_allclose(result.joint_qd.numpy(), expected_rates, atol=4.0e-4, rtol=0.0)
@@ -523,8 +523,9 @@ class TestKaminoD6(unittest.TestCase):
             with self.subTest(backend=backend):
                 solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend))
                 state, result = model.state(), model.state()
-                state.body_f.assign(wrench)
-                solver.step(state, result, model.control(), contacts=None, dt=0.01)
+                control = model.control()
+                control.body_f.assign(wrench)
+                solver.step(state, result, control, contacts=None, dt=0.01)
                 np.testing.assert_allclose(result.body_qd.numpy(), expected, atol=4.0e-4, rtol=0.0)
 
     def test_lox_proximal_preserves_translation_recovery_bounds(self):

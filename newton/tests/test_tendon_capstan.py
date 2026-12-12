@@ -1722,7 +1722,7 @@ def test_force_driven_dynamic_route_updates_inside_solver(test, device):
             nonlocal previous_active, previous_material_length
             state_0.clear_forces()
             body_f[candidate] = (force_x, 0.0, 0.0, 0.0, 0.0, 0.0)
-            state_0.body_f.assign(body_f)
+            control.body_f.assign(body_f)
             solver.step(state_0, state_1, control, contacts, dt, observables=obs)
             candidate_active = int(state_1.tendon_guide_active.numpy()[candidate_guide])
             active_history.append(candidate_active)
@@ -3427,8 +3427,9 @@ def test_dynamic_route_cuda_graph_capture(test, device):
         newton.eval_fk(warm_model, warm_model.joint_q, warm_model.joint_qd, warm_0)
         warm_force = np.zeros((warm_model.body_count, 6), dtype=np.float32)
         warm_force[warm_candidate] = (-2.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        warm_0.body_f.assign(warm_force)
-        warm_solver.step(warm_0, warm_1, warm_model.control(), None, 1.0 / 120.0)
+        warm_control = warm_model.control()
+        warm_control.body_f.assign(warm_force)
+        warm_solver.step(warm_0, warm_1, warm_control, None, 1.0 / 120.0)
 
         model, candidate, candidate_guide = build_force_driven_dynamic_route(device)
         solver = newton.solvers.SolverXPBD(model, iterations=8, joint_linear_relaxation=1.0)
@@ -3438,8 +3439,7 @@ def test_dynamic_route_cuda_graph_capture(test, device):
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_1)
         body_f = np.zeros((model.body_count, 6), dtype=np.float32)
         body_f[candidate] = (-2.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        state_0.body_f.assign(body_f)
-        state_1.body_f.assign(body_f)
+        control.body_f.assign(body_f)
 
         with wp.ScopedCapture(device=device) as capture:
             solver.step(state_0, state_1, control, None, 1.0 / 120.0)
@@ -5180,7 +5180,7 @@ def test_stiff_pinhole_capstan_matches_euler_eytelwein(test, device):
             for _ in range(substeps):
                 state_0.clear_forces()
                 body_f[slider] = (0.0, 0.0, -f_cmd, 0.0, 0.0, 0.0)  # pull slider along -Z
-                state_0.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector))
+                control.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector))
                 solver.step(state_0, state_1, control, contacts, sub_dt)
                 state_0, state_1 = state_1, state_0
             if 0.6 * fmax <= f_cmd <= 0.95 * fmax:
@@ -5234,7 +5234,7 @@ def test_settle_tol_early_out_matches_full_sweeps(test, device):
                 for _ in range(substeps):
                     state_0.clear_forces()
                     body_f[slider] = (0.0, 0.0, -f_cmd, 0.0, 0.0, 0.0)
-                    state_0.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector))
+                    control.body_f.assign(wp.array(body_f, dtype=wp.spatial_vector))
                     solver.step(state_0, state_1, control, contacts, sub_dt)
                     state_0, state_1 = state_1, state_0
                 if 0.6 * fmax <= f_cmd <= 0.95 * fmax:

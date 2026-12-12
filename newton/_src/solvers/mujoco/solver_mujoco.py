@@ -6690,7 +6690,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     def _apply_mjc_control(self, model: Model, state: State, control: Control | None, mj_data: MjWarpData | MjData):
         # Without applied forces only xfrc_applied is written, to clear the previous step's forces.
-        apply_control = (control is not None and control.joint_f is not None) or state.body_f is not None
+        control_body_f = control.body_f if control is not None else None
+        apply_control = (
+            (control is not None and control.joint_f is not None)
+            or control_body_f is not None
+            or state._body_f is not None
+        )
         if not apply_control:
             control = None
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
@@ -6752,27 +6757,28 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
-            wp.launch(
-                apply_mjc_qfrc_kernel,
-                dim=(nworld, joints_per_world),
-                inputs=[
-                    control.joint_f,
-                    state.joint_q,
-                    model.joint_type,
-                    model.joint_child,
-                    model.body_flags,
-                    model.joint_q_start,
-                    model.joint_qd_start,
-                    model.joint_dof_dim,
-                    model.joint_X_c,
-                    joints_per_world,
-                    self.mj_qd_start,
-                ],
-                outputs=[
-                    qfrc,
-                ],
-                device=model.device,
-            )
+            if control.joint_f is not None:
+                wp.launch(
+                    apply_mjc_qfrc_kernel,
+                    dim=(nworld, joints_per_world),
+                    inputs=[
+                        control.joint_f,
+                        state.joint_q,
+                        model.joint_type,
+                        model.joint_child,
+                        model.body_flags,
+                        model.joint_q_start,
+                        model.joint_qd_start,
+                        model.joint_dof_dim,
+                        model.joint_X_c,
+                        joints_per_world,
+                        self.mj_qd_start,
+                    ],
+                    outputs=[
+                        qfrc,
+                    ],
+                    device=model.device,
+                )
 
         # Runs every step, also without body forces: the free-joint kernel below adds to xfrc_applied.
         nbody = self.mjc_body_to_newton.shape[1]
@@ -6782,7 +6788,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             inputs=[
                 self.mjc_body_to_newton,
                 model.body_flags,
-                state.body_f,
+                control_body_f,
+                state._body_f,
             ],
             outputs=[
                 xfrc,

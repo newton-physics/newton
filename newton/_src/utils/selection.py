@@ -2498,6 +2498,10 @@ class ArticulationView:
         - actuator parameter index if that DOF is actuated
         - -1 if that DOF is not actuated by this actuator
         """
+        if actuator.transmission.attribute_frequencies()[2] != Model.AttributeFrequency.JOINT_DOF:
+            raise ValueError(
+                f"{type(actuator.transmission).__name__} does not drive joint DOFs, so its parameters have no DOF layout"
+            )
         # views that borrow the actuator methods may store the device as an alias string
         device = wp.get_device(self.device)
         dof_layout = self.frequency_layouts.get(AttributeFrequency.JOINT_DOF)

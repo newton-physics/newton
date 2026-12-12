@@ -3376,16 +3376,16 @@ def test_colored_sleeping_islands_drop_their_torsion_rows(test, device):
     )
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=128, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
-    state, output = model.state(), model.state()
+    state, output, control = model.state(), model.state(), model.control()
     body_art = solver._body_to_articulation.numpy()
 
     def step(force=None):
         nonlocal state, output
-        state.clear_forces()
+        control.body_f.zero_()
         if force is not None:
-            state.body_f.assign(force)
+            control.body_f.assign(force)
         pipeline.collide(state, contacts)
-        solver.step(state, output, model.control(), contacts, 1.0 / 240.0)
+        solver.step(state, output, control, contacts, 1.0 / 240.0)
         state, output = output, state
         solver.check_constraint_capacity()
 

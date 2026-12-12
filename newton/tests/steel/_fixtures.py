@@ -960,7 +960,8 @@ def _poison(fields, keep=()):
 def _run_stage1(solver, state, following):
     """Run stage 1 forward and backward passes; return the predictor input velocity."""
     qd = solver._stage1_fk_id(state, solver, following)
-    solver._stage1_joint_tau(state, solver, following, solver.model.control(), 1.0 / 240.0)
+    control = solver.model.control()
+    solver._stage1_joint_tau(state, solver, following, control, 1.0 / 240.0, control.body_f)
     return qd
 
 
@@ -1275,7 +1276,7 @@ def _advance(pipeline, solver, states, control, steps, *, clear=True, contacts=N
     contacts = contacts or pipeline.contacts()
     for _ in range(steps):
         if clear:
-            states[0].clear_forces()
+            control.body_f.zero_()
         pipeline.collide(states[0], contacts)
         solver.step(states[0], states[1], control, contacts, 0.005)
         states.reverse()

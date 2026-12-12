@@ -12,7 +12,7 @@ Actuators
    please file issues or discussion threads.
 
 Actuators provide composable implementations that read physics simulation
-state, compute effort, and **accumulate** (scatter-add) the effort into
+state, compute effort, and **accumulate** the mapped effort into
 control arrays for application to the simulation.  The caller must zero the
 output array before stepping actuators each frame.  The simulator does not
 need to be part of Newton: actuators can be used in any simulator that
@@ -54,14 +54,18 @@ An actuator is composed of six building blocks, applied in this order:
 .. code-block:: text
 
    Actuator
-   ├── Sensor        (optional: measures the joint positions and velocities, e.g. behind a backlash joint)
-   │   └── ActuatorSensorEncoder           (encoder behind a passive output joint)
-   ├── Transmission  (maps the joints onto one actuator coordinate, and the effort back)
+   ├── Sensor        (optional: measures the joint or body positions and velocities, e.g. behind a backlash joint)
+   │   └── SensorEncoder           (encoder behind a passive output joint)
+   ├── Transmission  (maps the joints or body onto one actuator coordinate, and the effort back)
    │   ├── TransmissionDirect      (default: one joint, effort applied without scaling)
-   │   └── TransmissionFixed       (constant gear ratio and efficiency per joint)
+   │   ├── TransmissionFixed       (constant gear ratio and efficiency per joint)
+   │   └── TransmissionSite        (wrench at a site on a body)
    ├── CommandInterface  (optional: transforms the targets and feedforward)
    │   └── CommandInterfaceDelay   (delays the commands by N actuator timesteps)
    ├── Control    (control law that computes raw effort, or the motor command)
+   │   ├── ControlPD               (proportional-derivative)
+   │   ├── ControlPID              (proportional-integral-derivative)
+   │   └── ControlNeuralMLP, ...LSTM, ...GRU  (neural-network controls)
    ├── Clamping[]  (optional: bounds the control output in its declared space)
    │   ├── ClampingMaxEffort       (±max_effort symmetric clamp; EFFORT only)
    │   ├── ClampingCurrentDuty     (current estimate and duty limits; DUTY only)
@@ -69,14 +73,14 @@ An actuator is composed of six building blocks, applied in this order:
    │   └── ClampingPositionBased   (position-dependent lookup table; EFFORT only)
    ├── Motor       (optional: converts motor voltage into actuator effort)
    │   └── MotorDC                 (DC motor, optionally on a power supply)
-   └── Transmission  (maps the actuator effort back onto the joints; the same object as above)
+   └── Transmission  (maps the actuator effort back onto the joints or body; the same object as above)
 
 **Sensor**
-   Measures the joint positions and velocities before the transmission maps
-   them, e.g. an encoder behind a passive backlash joint.  It works in joint
-   space, so the transmission turns the measurement into actuator units.  The
-   control reads the measurement; the clamps and the motor read the actuator
-   velocity of the simulated joints.  At most one sensor per actuator.
+   Measures the joint or body positions and velocities before the
+   transmission maps them, e.g. an encoder behind a passive backlash joint, so
+   the transmission turns the measurement into actuator units.  The control
+   reads the measurement; the clamps and the motor read the simulated
+   actuator velocity.  At most one sensor per actuator.
 
 **Transmission**
    Maps the state at the start of each step, after the sensor, and the
@@ -93,8 +97,7 @@ An actuator is composed of six building blocks, applied in this order:
 **Command interface**
    Models how the commands reach the actuator: it transforms the control
    targets (positions, velocities, feedforward effort) before the control,
-   e.g. a command delay.  It does not see the actuator position and
-   velocity; those come from the sensor and the transmission.  At most one
+   e.g. a command delay.  At most one
    command interface per actuator.
 
 **Control**
@@ -167,13 +170,6 @@ Typical transmissions:
 * Differential (e.g. a differential wrist, where two motors drive pitch and
   roll): two actuators share the two joints, e.g. with ``gear=[1, 1]`` and
   ``gear=[1, -1]``, and their efforts add up at the joints.
-
-Backlash is not a transmission: the actuator drives the actuated joint, and
-a :class:`ActuatorSensorEncoder` adds the passive backlash joint to the
-measured position and velocity, ``q_actuated + q_backlash`` and
-``q̇_actuated + q̇_backlash``.  The sensor runs before the transmission, so
-with a gear the control reads ``gear · (q_actuated + q_backlash)``, in actuator
-units.  The motor still reads ``gear · q̇_actuated``.
 
 The per-step pipeline is:
 
@@ -361,6 +357,40 @@ simulator or test harness:
 
    sim_control.effort.zero_()
    actuator.step(sim_state, sim_control, dt=0.01)
+
+
+Actuator state
+--------------
+
+:attr:`Actuator.indices`, :attr:`Actuator.pos_indices` and
+:attr:`Actuator.effort_indices` always name the joints or bodies the
+transmission connects.
+
+``feedback_space`` selects where the position and velocity of the control,
+clamps and motor come from:
+
+* :attr:`FeedbackSpace.TRANSMISSION` (default): the actuator reads the joint
+  or body state from ``state_pos_attr`` and ``state_vel_attr`` in
+  ``sim_state``, and the transmission maps it onto the actuator position and
+  velocity.  Setting either attribute to ``None`` reads zero actuator
+  positions or velocities, e.g. for an actuator driven by feedforward alone.
+* :attr:`FeedbackSpace.ACTUATOR`: the actuator reads one position and
+  velocity per actuator from ``sim_control``, through ``actuator_indices``,
+  e.g. a measured rotor speed the body state does not contain.  Like the
+  targets, ``state_pos_attr`` and ``state_vel_attr`` then name
+  ``sim_control`` attributes, and ``joint_q`` and ``joint_qd`` become
+  ``actuator_pos`` and ``actuator_vel``.
+  :meth:`~newton.ModelBuilder.add_actuator` registers them on
+  :class:`~newton.Control`.  Targets and feedforward are then per actuator,
+  as with any transmission other than :class:`TransmissionDirect`.  It does
+  not combine with implicit mode, and only with a sensor whose
+  :attr:`~ActuatorSensorBase.FEEDBACK_SPACES` include it; the sensor then
+  measures the per-actuator values.
+
+State a transmission needs to apply the effort, whatever the feedback space,
+it declares in :attr:`TransmissionBase.custom_state_inputs`, and the actuator
+reads it from ``sim_state`` in every step, e.g. the body poses for
+:class:`TransmissionSite`.
 
 
 .. _stateful-actuators:
@@ -969,6 +999,20 @@ Transmissions
   loses 20 % of the power.  The efficiency is constant and does not depend
   on the direction of the power flow: when the joint back-drives the
   actuator, the transmission creates energy instead of losing it.  Not supported in implicit mode.
+* :class:`TransmissionSite` — applies the actuator's effort as a wrench at a
+  site, a frame fixed to a body, scaled by a per-actuator ``gear`` of force
+  and moment in the site frame.  It writes per-body wrenches about the
+  center of mass, e.g. into :attr:`Control.body_f <newton.Control.body_f>`, so
+  zero ``body_f`` before stepping, as ``joint_f``.  It always reads the body
+  poses as a custom state input, ``body_q`` by default, and maps the body
+  poses and velocities from ``state_pos_attr`` and ``state_vel_attr`` onto
+  the actuator position and velocity.  With
+  :meth:`~newton.ModelBuilder.add_actuator`, pass the site instead of
+  *index*, e.g.
+  ``add_actuator(ActuatorControlPD, transmission=(TransmissionSite, {"site": "rotor", "gear": [0, 0, 1, 0, 0, 0.01]}))``;
+  the actuator takes its body and pose from the site and reads ``body_q``
+  and ``body_qd`` and writes ``body_f``.  Not supported in
+  implicit mode.
 
 Motors
 ^^^^^^

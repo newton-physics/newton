@@ -7904,8 +7904,9 @@ class TestMuJoCoConversion(unittest.TestCase):
             state_in = test_model.state()
             state_out = test_model.state()
             newton.eval_fk(test_model, test_model.joint_q, test_model.joint_qd, state_in)
-            state_in.body_f.assign([0.0, 0.0, 0.0, 0.1, 0.0, 0.0])
-            test_solver.step(state_in, state_out, test_model.control(), None, 0.01)
+            control = test_model.control()
+            control.body_f.assign([0.0, 0.0, 0.0, 0.1, 0.0, 0.0])
+            test_solver.step(state_in, state_out, control, None, 0.01)
             return state_out.body_qd.numpy()[test_body]
 
         actual_qd = step_with_torque(model, body, solver)
@@ -7931,8 +7932,9 @@ class TestMuJoCoConversion(unittest.TestCase):
             state_in = test_model.state()
             state_out = test_model.state()
             newton.eval_fk(test_model, test_model.joint_q, test_model.joint_qd, state_in)
-            state_in.body_f.assign([1.0, 0.0, 0.0, 0.1, 0.0, 0.0])
-            test_solver.step(state_in, state_out, test_model.control(), None, 0.01)
+            control = test_model.control()
+            control.body_f.assign([1.0, 0.0, 0.0, 0.1, 0.0, 0.0])
+            test_solver.step(state_in, state_out, control, None, 0.01)
             return state_out.body_qd.numpy()[test_body]
 
         com = np.array([0.05, 0.02, -0.03], dtype=np.float32)
@@ -10352,8 +10354,7 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
         # Pull the body along x through the pin (its center of mass).
         body_f = np.zeros((model.body_count, 6), dtype=np.float32)
         body_f[body, 0] = 1.0e4
-        state_0.body_f.assign(body_f)
-        state_1.body_f.assign(body_f)
+        control.body_f.assign(body_f)
         for _ in range(300):
             solver.step(state_0, state_1, control, None, 1.0e-3)
             state_0, state_1 = state_1, state_0
@@ -15873,7 +15874,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             load[:, 2] = -50.0
             for force, held in ((10.0, True), (40.0, False)):
                 load[:, 0] = force
-                state.body_f.assign(load)
+                state._body_f.assign(load)
                 solver.mjw_data.qacc_warmstart.zero_()
                 solver.step(state, output, None, contacts, 0.001)
                 body_velocity = output.body_qd.numpy()
@@ -15889,7 +15890,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                     np.testing.assert_allclose(velocity, speed, rtol=2.0e-4, atol=1.0e-7)
 
             load[:, 0] = 10.0
-            state.body_f.assign(load)
+            state._body_f.assign(load)
             discrete.mjw_data.qacc_warmstart.zero_()
             discrete.step(state, output, None, contacts, 0.001)
             # Discrete friction retains the floor's inertia and a small damping residual.
@@ -15899,14 +15900,14 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
 
             # At the impedance floor, friction must still balance the load at 0.5 mm/s.
             load[:, 0] = 10.0
-            state.body_f.assign(load)
+            state._body_f.assign(load)
             solver.mjw_data.qacc_warmstart.zero_()
             solver.step(state, output, None, contacts, 1.0e-7)
             np.testing.assert_allclose(output.body_qd.numpy()[:, 0], 5.0e-4, rtol=2.0e-4, atol=1.0e-7)
 
             # Upper impedance clamping must not amplify the implicit response.
             contacts.rigid_contact_stiffness.assign(1.0e8 * contacts.rigid_contact_stiffness.numpy())
-            state.body_f.zero_()
+            state._body_f.zero_()
             for tau, velocity in ((0.0, 0.0), (0.02, -0.1)):
                 contacts.rigid_contact_damping.assign(tau * contacts.rigid_contact_stiffness.numpy())
                 contacts.contact_generation.fill_(6 + int(tau > 0.0))
@@ -17407,8 +17408,8 @@ class TestMuJoCoPerWorldMeshContacts(unittest.TestCase):
 
 
 @requires(*MUJOCO_MODULES)
-class TestMuJoCoWithoutBodyForces(unittest.TestCase):
-    """Steps with ``State.body_f = None``."""
+class TestMuJoCoBodyForces(unittest.TestCase):
+    """Body force inputs of MuJoCo steps."""
 
     DT = 0.01
 
@@ -17422,13 +17423,30 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                 solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
                 states = [model.state(), model.state()]
                 for state in states:
-                    state.body_f = None
+                    state._body_f = None
                 control = model.control()
                 control.joint_f.assign([0.0, 0.0, 10.0, 0.0, 0.0, 0.0])
                 for _ in range(3):
                     solver.step(states[0], states[1], control, None, self.DT)
                     states.reverse()
                 np.testing.assert_allclose(states[0].body_qd.numpy()[0], np.zeros(6), atol=1.0e-5)
+
+    def test_control_body_f_adds_to_state_body_f(self):
+        """Apply ``Control.body_f`` summed with the deprecated ``State.body_f``."""
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                builder.add_body(mass=2.0, inertia=wp.mat33(np.eye(3)))
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+                state_0, state_1 = model.state(), model.state()
+                control = model.control()
+                control.body_f.assign([[4.0, 0.0, 0.0, 0.0, 0.0, 1.0]])
+                state_0._body_f.assign([[0.0, 6.0, 0.0, 0.0, 0.0, 0.0]])
+                solver.step(state_0, state_1, control, None, self.DT)
+                np.testing.assert_allclose(
+                    state_1.body_qd.numpy()[0], [0.02, 0.03, 0.0, 0.0, 0.0, 0.01], rtol=1.0e-4, atol=1.0e-6
+                )
 
 
 if __name__ == "__main__":

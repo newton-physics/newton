@@ -157,8 +157,8 @@ The protocol currently covers these concepts:
   entry names. The evaluation runs on the host, so issue those notifications
   outside graph capture.
 
-Force injection itself is not a hook. Couplers write into public
-``state.body_f``, ``state.particle_f``, and ``control.joint_f`` buffers, then
+Force injection itself is not a hook. Couplers write into the solvers'
+external body-wrench, ``state.particle_f``, and ``control.joint_f`` inputs, then
 call the normal solver step. Likewise, virtual and proximal mass changes are
 applied to a ``ModelView`` and refreshed through the usual
 ``notify_model_changed()`` path when a solver must rebuild private caches.
@@ -410,8 +410,8 @@ inertia and ADMM endpoint weights can use articulated mass estimates rather than
 raw body mass.
 
 :class:`~newton.solvers.SolverSteel` can own rigid bodies and articulations as a
-proxy source or an ADMM entry. It consumes coupling forces through
-``state.body_f`` and reports articulated effective mass as the inverse of the
+proxy source or an ADMM entry. It consumes coupling forces as external body
+wrenches and reports articulated effective mass as the inverse of the
 axis mean of the endpoint mobility ``J H^-1 J^T``, where ``H`` is the tree-only
 joint-space mass matrix with armature at ``model.joint_q``; kinematic DOFs take
 the large armature that Steel's solve gives them. The endpoint is a body-frame

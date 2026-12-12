@@ -581,7 +581,7 @@ def test_planar_mesh_recovery_under_load(test, device, *, reduce_contacts=True, 
                     state, next_state = model.state(), model.state()
                     solver.reset(state)
                     for _ in range(4):
-                        state.body_f.fill_(wp.spatial_vector(20.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+                        control.body_f.fill_(wp.spatial_vector(20.0, 0.0, 0.0, 0.0, 0.0, 0.0))
                         previous_x = float(state.body_q.numpy()[body, 0])
                         solver.step(state, next_state, control, None, dt, observables=observables)
                         displacement = float(next_state.body_q.numpy()[body, 0]) - previous_x
@@ -605,7 +605,7 @@ def test_planar_mesh_recovery_under_load(test, device, *, reduce_contacts=True, 
         for i in range(200 if mujoco else 136):
             if i:
                 pipeline.collide(state, contacts)
-            state.body_f.fill_(wp.spatial_vector(20.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+            control.body_f.fill_(wp.spatial_vector(20.0, 0.0, 0.0, 0.0, 0.0, 0.0))
             solver.step(state, next_state, control, contacts, dt, observables=observables)
             state, next_state = next_state, state
             if not i:
@@ -851,6 +851,7 @@ def test_planar_recovery_solver_consumers(test, device):
         pipeline = newton.CollisionPipeline(model, rigid_contact_max=32)
         contacts = pipeline.contacts()
         state, result = model.state(), model.state()
+        control = model.control()
         dt = 1.0 / 1440.0
         # Filtered buffers have their own generation counter. Start them after
         # several collision passes so sharing just the source descriptor fails.
@@ -859,10 +860,10 @@ def test_planar_recovery_solver_consumers(test, device):
         for response in ("immediate", "propagation"):
             with test.subTest(solver="SolverSteel", response=response):
                 state, result = model.state(), model.state()
-                state.body_f.fill_(wp.spatial_vector(20.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+                control.body_f.fill_(wp.spatial_vector(20.0, 0.0, 0.0, 0.0, 0.0, 0.0))
                 pipeline.collide(state, contacts)
                 solver = newton.solvers.SolverSteel(model, articulated_contact_response=response)
-                solver.step(state, result, None, contacts, dt)
+                solver.step(state, result, control, contacts, dt)
                 displacement = float(result.body_q.numpy()[body, 0])
                 test.assertLess(displacement, 0.0)
                 test.assertGreaterEqual(displacement, -0.001 / 32.0 - 1.0e-6)
@@ -871,9 +872,9 @@ def test_planar_recovery_solver_consumers(test, device):
                 joint_q = state.joint_q.numpy()
                 joint_q[1] = 0.00025
                 state.joint_q.assign(joint_q)
-                solver.step(state, result, None, contacts, dt)
+                solver.step(state, result, control, contacts, dt)
                 reference = model.state()
-                solver.step(state, reference, None, None, dt)
+                solver.step(state, reference, control, None, dt)
                 np.testing.assert_allclose(result.body_q.numpy(), reference.body_q.numpy(), rtol=0.0, atol=1.0e-7)
         for solver_type in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
             for coupled in (False, True):
@@ -881,7 +882,7 @@ def test_planar_recovery_solver_consumers(test, device):
                     with test.subTest(solver=solver_type.__name__, coupled=coupled, spin=spin):
                         state, result = model.state(), model.state()
                         state.body_qd.fill_(wp.spatial_vector(0.0, 0.0, 0.0, *spin))
-                        state.body_f.fill_(wp.spatial_vector(20.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+                        control.body_f.fill_(wp.spatial_vector(20.0, 0.0, 0.0, 0.0, 0.0, 0.0))
                         pipeline.collide(state, contacts)
                         if coupled:
                             solver = SolverCoupled(
@@ -896,13 +897,13 @@ def test_planar_recovery_solver_consumers(test, device):
                             )
                         else:
                             solver = solver_type(model, iterations=4)
-                        solver.step(state, result, None, contacts, dt)
+                        solver.step(state, result, control, contacts, dt)
                         displacement = float(result.body_q.numpy()[body, 0])
                         test.assertLess(displacement, 0.0)
                         test.assertGreaterEqual(displacement, -0.001 / 32.0 - 1.0e-6)
                         if coupled and solver_type is newton.solvers.SolverXPBD and spin == (0.0, 0.0, 0.0):
                             with wp.ScopedCapture(device=device) as capture:
-                                solver.step(state, result, None, contacts, dt)
+                                solver.step(state, result, control, contacts, dt)
                             result.body_q.fill_(wp.transform(wp.vec3(float("nan")), wp.quat_identity()))
                             wp.capture_launch(capture.graph)
                             test.assertAlmostEqual(float(result.body_q.numpy()[body, 0]), displacement, delta=1.0e-7)
@@ -914,7 +915,7 @@ def test_planar_recovery_solver_consumers(test, device):
                             pipeline.collide(state, contacts)
                             wp.capture_launch(capture.graph)
                             reference = model.state()
-                            solver_type(model, iterations=4).step(state, reference, None, contacts, dt)
+                            solver_type(model, iterations=4).step(state, reference, control, contacts, dt)
                             np.testing.assert_allclose(
                                 result.body_q.numpy(), reference.body_q.numpy(), rtol=1.0e-5, atol=1.0e-7
                             )
