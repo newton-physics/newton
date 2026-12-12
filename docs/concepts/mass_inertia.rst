@@ -378,6 +378,15 @@ is positive.  For the full inertia tensor expressions, see
      - Always 0
      - Regardless of density.
 
+A :class:`~newton.Mesh` computes its cached mass properties
+(:attr:`~newton.Mesh.mass`, :attr:`~newton.Mesh.com` and
+:attr:`~newton.Mesh.inertia`) once, at construction. Assigning or editing
+:attr:`~newton.Mesh.vertices` or :attr:`~newton.Mesh.indices` afterwards does
+not refresh them, so importers and collision proxies can attach mass
+properties that differ from the geometry. After a geometry edit, call
+:meth:`~newton.Mesh.compute_mass_properties` to recompute them from the new
+geometry, as you would call :meth:`~newton.Mesh.build_sdf` to rebuild an SDF.
+
 Hollow shapes (``ShapeConfig.is_solid=False``) compute shell inertia by
 subtracting the inner volume's contribution, using
 :attr:`ShapeConfig.margin <newton.ModelBuilder.ShapeConfig.margin>` as shell thickness.

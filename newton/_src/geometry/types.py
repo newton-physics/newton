@@ -153,7 +153,10 @@ class Mesh:
 
     Attributes:
         mass [kg]: Mesh mass in local coordinates, computed with density 1.0 when
-            ``compute_inertia`` is ``True``.
+            ``compute_inertia`` is ``True``. :attr:`mass`, :attr:`com` and
+            :attr:`inertia` are computed at construction and are not refreshed
+            when :attr:`vertices` or :attr:`indices` change; call
+            :meth:`compute_mass_properties` after a geometry edit.
         com [m]: Mesh center of mass in local coordinates.
         inertia [kg*m^2]: Mesh inertia tensor about :attr:`com` in local coordinates.
         enable_surface_velocity: If True, rigid contacts sample the finalized Warp
@@ -271,19 +274,28 @@ class Mesh:
         self.sdf = sdf
 
         if compute_inertia:
-            self._compute_mass_properties()
+            self.compute_mass_properties()
         else:
             self.inertia = wp.mat33(np.eye(3))
             self.mass = 1.0
             self.com = wp.vec3()
 
-    def _compute_mass_properties(self) -> None:
-        """Compute :attr:`mass`, :attr:`com` and :attr:`inertia` at unit density from the current geometry."""
+    def compute_mass_properties(self) -> None:
+        """Compute :attr:`mass`, :attr:`com` and :attr:`inertia` from the current geometry.
+
+        The mass properties are computed at density 1.0, using :attr:`is_solid`,
+        and :attr:`has_inertia` is set to ``True``. The constructor calls this
+        when ``compute_inertia`` is ``True``. Assigning or editing
+        :attr:`vertices` or :attr:`indices` does not refresh the mass
+        properties, so call this method after a geometry edit, as with
+        :meth:`build_sdf`.
+        """
         from .inertia import compute_inertia_mesh  # noqa: PLC0415
 
         self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
             1.0, self._vertices, self._indices, is_solid=self.is_solid
         )
+        self.has_inertia = True
 
     @staticmethod
     def _normalize_indices(indices: Sequence[int] | np.ndarray) -> np.ndarray:
@@ -1203,8 +1215,8 @@ class Mesh:
         in place (e.g. ``mesh.vertices[0] = ...``), which bypasses the
         property setters and would otherwise leave stale cached data.
         This method does not recompute :attr:`mass`, :attr:`com` or
-        :attr:`inertia`; reassign :attr:`vertices` (e.g.
-        ``mesh.vertices = mesh.vertices``) to refresh them after an in-place edit.
+        :attr:`inertia`; call :meth:`compute_mass_properties` after a geometry
+        edit to refresh them.
         Also call this after modifying :attr:`normals` or :attr:`uvs` in place
         to invalidate the rendering identity.
         """
@@ -1229,10 +1241,10 @@ class Mesh:
     def vertices(self):
         """Vertex positions [m], shape ``(N, 3)``.
 
-        Assigning new vertices invalidates the cached geometry data and, if the mesh
-        computes inertia (``compute_inertia=True``), recomputes :attr:`mass`,
-        :attr:`com` and :attr:`inertia` at unit density. Editing the array in place
-        does neither; see :meth:`invalidate_cache`.
+        Assigning new vertices invalidates the cached geometry data; editing the
+        array in place does not (see :meth:`invalidate_cache`). Neither refreshes
+        :attr:`mass`, :attr:`com` or :attr:`inertia`; call
+        :meth:`compute_mass_properties` for that.
         """
         return self._vertices
 
@@ -1242,15 +1254,13 @@ class Mesh:
         self._validate_indices(vertices, self._indices)
         self._vertices = vertices
         self.invalidate_cache()
-        if self.has_inertia:
-            self._compute_mass_properties()
 
     @property
     def indices(self):
         """Flattened triangle vertex indices, shape ``(3 * M,)``.
 
-        Assigning new indices refreshes cached data and mass properties as
-        assigning :attr:`vertices` does.
+        Assigning new indices invalidates the cached geometry data as assigning
+        :attr:`vertices` does, and likewise leaves the mass properties unchanged.
         """
         return self._indices
 
@@ -1260,8 +1270,6 @@ class Mesh:
         self._validate_indices(self._vertices, indices)
         self._indices = indices
         self.invalidate_cache()
-        if self.has_inertia:
-            self._compute_mass_properties()
 
     def _canonical_vertex_ids(self) -> np.ndarray:
         """Per-vertex canonical IDs that fold geometrically coincident vertices

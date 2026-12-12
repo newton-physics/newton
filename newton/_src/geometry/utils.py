@@ -1008,9 +1008,8 @@ def remesh_mesh(
         remeshing_kwargs["maxhullvert"] = mesh.maxhullvert
     vertices, indices = remesh(mesh.vertices, mesh.indices.reshape(-1, 3), method=method, **remeshing_kwargs)
     if inplace:
-        # Replace the geometry without the setters' mass-property refresh, so
-        # ``recompute_inertia=False`` keeps the source mass properties as ``copy()`` does.
-        mesh._replace_geometry(vertices, indices.flatten())
+        mesh.vertices = vertices
+        mesh.indices = indices.flatten()
         if recompute_inertia:
             mesh.mass, mesh.com, mesh.inertia, _ = compute_inertia_mesh(1.0, vertices, indices, is_solid=mesh.is_solid)
     else:
