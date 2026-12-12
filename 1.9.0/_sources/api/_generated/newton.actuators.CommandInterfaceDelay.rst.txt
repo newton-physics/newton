@@ -1,0 +1,8 @@
+﻿newton.actuators.CommandInterfaceDelay
+======================================
+
+.. autoclass:: newton.actuators.CommandInterfaceDelay
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise

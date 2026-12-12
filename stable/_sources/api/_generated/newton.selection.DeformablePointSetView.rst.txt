@@ -1,0 +1,48 @@
+﻿newton.selection.DeformablePointSetView
+=======================================
+
+.. currentmodule:: newton.selection
+
+.. autoclass:: DeformablePointSetView
+   :members:
+   :inherited-members:
+   :member-order: groupwise
+   
+   
+
+   
+   .. rubric:: Methods
+
+   .. autosummary::
+   
+      ~DeformablePointSetView.__init__
+      ~DeformablePointSetView.deformable_object_ranges
+      ~DeformablePointSetView.element_count
+      ~DeformablePointSetView.get_particle_flags
+      ~DeformablePointSetView.get_particle_inv_masses
+      ~DeformablePointSetView.get_particle_positions
+      ~DeformablePointSetView.get_particle_velocities
+      ~DeformablePointSetView.ranges
+      ~DeformablePointSetView.set_mask_from_indices
+      ~DeformablePointSetView.set_particle_positions
+      ~DeformablePointSetView.set_particle_velocities
+      ~DeformablePointSetView.starts
+   
+   
+
+   
+   
+   .. rubric:: Attributes
+
+   .. autosummary::
+   
+      ~DeformablePointSetView.particle_count
+      ~DeformablePointSetView.count
+      ~DeformablePointSetView.count_per_world
+      ~DeformablePointSetView.family
+      ~DeformablePointSetView.labels
+      ~DeformablePointSetView.worlds
+      ~DeformablePointSetView.deformable_object_boundaries
+      ~DeformablePointSetView.worlds_device
+   
+   

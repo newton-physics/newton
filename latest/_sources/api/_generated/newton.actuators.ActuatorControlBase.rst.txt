@@ -1,0 +1,8 @@
+﻿newton.actuators.ActuatorControlBase
+====================================
+
+.. autoclass:: newton.actuators.ActuatorControlBase
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise

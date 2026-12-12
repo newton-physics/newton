@@ -1,0 +1,8 @@
+﻿newton.actuators.ClampingEffortSpeed
+====================================
+
+.. autoclass:: newton.actuators.ClampingEffortSpeed
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :member-order: groupwise
