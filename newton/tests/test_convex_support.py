@@ -102,6 +102,40 @@ class TestConvexSupportAcceleration(unittest.TestCase):
                     )
                     self.assertEqual(_convex_hull_adjacency(source) is not None, valid)
 
+    def test_hull_adjacency_orients_mixed_windings_outward(self):
+        """Orient both faces of each edge outward even with mixed input winding."""
+        mesh = newton.Mesh.create_box(1.0, 1.0, 1.0, duplicate_vertices=False, compute_inertia=False)
+        triangles = np.asarray(mesh.indices).reshape(-1, 3).copy()
+        triangles[::2] = triangles[::2, ::-1]
+        # Degenerate faces must not misalign the face normals and triangles.
+        triangles = np.vstack((triangles[:5], [0, 0, 0], triangles[5:]))
+        for scale in (1.0e-3, 1.0, 1.0e3):
+            with self.subTest(scale=scale):
+                vertices = np.asarray(mesh.vertices, dtype=np.float64) * scale
+                source = newton.Mesh(compute_inertia=False, vertices=vertices, indices=triangles)
+                result = _convex_hull_adjacency(source)
+                self.assertIsNotNone(result)
+                adjacency, edges = result
+                center = vertices.mean(axis=0)
+                for a, b, c1, c2 in edges:
+                    self.assertIn(b, adjacency[a])
+                    self.assertGreater(
+                        float(
+                            np.dot(
+                                np.cross(vertices[b] - vertices[a], vertices[c1] - vertices[a]), vertices[a] - center
+                            )
+                        ),
+                        0.0,
+                    )
+                    self.assertGreater(
+                        float(
+                            np.dot(
+                                np.cross(vertices[c2] - vertices[a], vertices[b] - vertices[a]), vertices[a] - center
+                            )
+                        ),
+                        0.0,
+                    )
+
     @requires("scipy")
     def test_hull_validation_does_not_weld_away_a_missing_small_face(self):
         """Keep a narrow opening visible when validating a nearly closed source mesh."""
