@@ -45,8 +45,7 @@ expose users before a fix is available.
 Use the **Security** tab of the
 [Newton repository](https://github.com/newton-physics/newton/security) and
 select **Report a vulnerability**. This confidential process delivers the report
-to the appropriate Newton maintainers. For other repositories in the
-organization, use that repository's Security tab.
+to the appropriate Newton maintainers.
 
 Include the following information:
 

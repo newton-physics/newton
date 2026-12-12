@@ -40,7 +40,7 @@ def _ray_intersect_mesh_smooth(
     scale: wp.vec3f,
     ray_origin: wp.vec3f,
     ray_direction: wp.vec3f,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     shape_mesh_data_id: wp.int32,
     mesh_data: wp.array[MeshData],
     enable_backface_culling: wp.bool,
@@ -72,7 +72,7 @@ def _ray_intersect_mesh_smooth(
 def _mesh_hit_normal(
     transform: wp.transformf,
     scale: wp.vec3f,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     shape_mesh_data_id: wp.int32,
     mesh_data: wp.array[MeshData],
     normal_local: wp.vec3f,
@@ -109,14 +109,14 @@ def create_closest_hit_function(
     def closest_hit_shape(
         closest_hit: ClosestHit,
         bvh_shapes_size: wp.int32,
-        bvh_shapes_id: wp.uint64,
+        bvh_shapes_id: wp.handle,
         bvh_shapes_group_roots: wp.array[wp.int32],
         world_index: wp.int32,
         shape_enabled: wp.array[wp.uint32],
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
         shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_mesh_data_ids: wp.array[wp.int32],
         mesh_data: wp.array[MeshData],
         gaussians_data: wp.array[Gaussian.Data],
@@ -214,7 +214,7 @@ def create_closest_hit_function(
                     for gi in range(num_gaussians_hit):
                         si = gaussians_hit[gi]
 
-                        gaussian_id = shape_source_ptr[si]
+                        gaussian_id = int(shape_source_ptr[si])
                         hit_distance, hit_normal, hit_color = shade_gaussians(
                             shape_transforms[si],
                             shape_sizes[si],
@@ -238,7 +238,7 @@ def create_closest_hit_function(
     def closest_hit_particles(
         closest_hit: ClosestHit,
         bvh_particles_size: wp.int32,
-        bvh_particles_id: wp.uint64,
+        bvh_particles_id: wp.handle,
         bvh_particles_group_roots: wp.array[wp.int32],
         world_index: wp.int32,
         particles_position: wp.array[wp.vec3f],
@@ -279,7 +279,7 @@ def create_closest_hit_function(
     @wp.func
     def closest_hit_triangle_mesh(
         closest_hit: ClosestHit,
-        triangle_mesh_id: wp.uint64,
+        triangle_mesh_id: wp.handle,
         triangle_mesh_group_roots: wp.array[wp.int32],
         world_index: wp.int32,
         ray_origin_world: wp.vec3f,
@@ -333,10 +333,10 @@ def create_closest_hit_function(
     @wp.func
     def closest_hit(
         bvh_shapes_size: wp.int32,
-        bvh_shapes_id: wp.uint64,
+        bvh_shapes_id: wp.handle,
         bvh_shapes_group_roots: wp.array[wp.int32],
         bvh_particles_size: wp.int32,
-        bvh_particles_id: wp.uint64,
+        bvh_particles_id: wp.handle,
         bvh_particles_group_roots: wp.array[wp.int32],
         world_index: wp.int32,
         max_distance: wp.float32,
@@ -344,13 +344,13 @@ def create_closest_hit_function(
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
         shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_mesh_data_ids: wp.array[wp.int32],
         mesh_data: wp.array[MeshData],
         particles_position: wp.array[wp.vec3f],
         particles_radius: wp.array[wp.float32],
         topology_particle_mask: wp.array[wp.bool],
-        triangle_mesh_id: wp.uint64,
+        triangle_mesh_id: wp.handle,
         triangle_mesh_group_roots: wp.array[wp.int32],
         gaussians_data: wp.array[Gaussian.Data],
         ray_origin_world: wp.vec3f,
@@ -411,14 +411,14 @@ def create_first_hit_function(
     @wp.func
     def first_hit_shape(
         bvh_shapes_size: wp.int32,
-        bvh_shapes_id: wp.uint64,
+        bvh_shapes_id: wp.handle,
         bvh_shapes_group_roots: wp.array[wp.int32],
         world_index: wp.int32,
         shape_enabled: wp.array[wp.uint32],
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
         shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         ray_origin_world: wp.vec3f,
         ray_dir_world: wp.vec3f,
         max_dist: wp.float32,
@@ -467,7 +467,7 @@ def create_first_hit_function(
     @wp.func
     def first_hit_particles(
         bvh_particles_size: wp.int32,
-        bvh_particles_id: wp.uint64,
+        bvh_particles_id: wp.handle,
         bvh_particles_group_roots: wp.array[wp.int32],
         world_index: wp.int32,
         particles_position: wp.array[wp.vec3f],
@@ -504,7 +504,7 @@ def create_first_hit_function(
 
     @wp.func
     def first_hit_triangle_mesh(
-        triangle_mesh_id: wp.uint64,
+        triangle_mesh_id: wp.handle,
         triangle_mesh_group_roots: wp.array[wp.int32],
         world_index: wp.int32,
         ray_origin_world: wp.vec3f,
@@ -536,21 +536,21 @@ def create_first_hit_function(
     @wp.func
     def first_hit(
         bvh_shapes_size: wp.int32,
-        bvh_shapes_id: wp.uint64,
+        bvh_shapes_id: wp.handle,
         bvh_shapes_group_roots: wp.array[wp.int32],
         bvh_particles_size: wp.int32,
-        bvh_particles_id: wp.uint64,
+        bvh_particles_id: wp.handle,
         bvh_particles_group_roots: wp.array[wp.int32],
         world_index: wp.int32,
         shape_enabled: wp.array[wp.uint32],
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
         shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         particles_position: wp.array[wp.vec3f],
         particles_radius: wp.array[wp.float32],
         topology_particle_mask: wp.array[wp.bool],
-        triangle_mesh_id: wp.uint64,
+        triangle_mesh_id: wp.handle,
         triangle_mesh_group_roots: wp.array[wp.int32],
         ray_origin_world: wp.vec3f,
         ray_dir_world: wp.vec3f,
