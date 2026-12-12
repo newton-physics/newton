@@ -507,6 +507,7 @@ def _eval_compliant_sliding_contact_metric_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0, 0.0, 1.0),
         0.01,
+        0.01,
         100.0,
         1000.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -901,6 +902,7 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         normal,
         0.06,
+        0.06,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -933,6 +935,7 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         normal,
+        0.06,
         0.06,
         100.0,
         100.0,
@@ -1209,6 +1212,7 @@ def _eval_rigid_contact_rigid_motion_kernel(
         wp.vec3(0.0),
         contact_normal[sample],
         0.06,
+        0.06,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -1241,6 +1245,7 @@ def _eval_rigid_contact_rigid_motion_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         contact_normal[sample],
+        0.06,
         0.06,
         100.0,
         100.0,
@@ -3465,6 +3470,97 @@ def _body_body_contact_damping_ignores_rho(test, device):
         damping_low_rho = force_np[2] - force_np[3]
         np.testing.assert_allclose(damping_high_rho, damping_low_rho, rtol=1.0e-6, atol=1.0e-6)
         np.testing.assert_allclose(damping_low_rho, [0.0, 0.0, 2.0], rtol=1.0e-6, atol=1.0e-6)
+
+
+def _body_body_contact_damping_stops_thin_plate(test, device):
+    """Stop a fast thin plate on a thin support with damped contacts.
+
+    The plate starts each impact step separated and moves twice its thickness per step. If the
+    damper strokes over the free flight before touching, it alone exceeds the stopping force,
+    the iterates alternate between bouncing clear and free flight, and an even iteration count
+    ends below the support.
+    """
+    half_thickness = 0.001
+    support_top = 0.1
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e5, kd=100.0, mu=0.4, density=2700.0)
+    builder.add_shape_box(
+        -1,
+        xform=wp.transform(wp.vec3(0.0, 0.0, support_top - half_thickness), wp.quat_identity()),
+        hx=0.075,
+        hy=0.015,
+        hz=half_thickness,
+        cfg=cfg,
+    )
+    body = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, support_top + 0.005 + half_thickness), wp.quat_identity())
+    )
+    builder.add_shape_box(body, hx=0.015, hy=0.075, hz=half_thickness, cfg=cfg)
+    builder.color()
+    model = builder.finalize(device=device)
+
+    # The stabilized contact (deprecated ``rigid_avbd_contact_alpha``) offsets the constraint value,
+    # so it checks that damping starts at geometric touch, not at the offset value.
+    for alpha, iterations in ((None, 10), (1.0, 2)):
+        with test.subTest(alpha=alpha, iterations=iterations):
+            if alpha is None:
+                solver = newton.solvers.SolverVBD(model, iterations=iterations)
+            else:
+                with test.assertWarns(newton.NewtonDeprecationWarning):
+                    solver = newton.solvers.SolverVBD(model, iterations=iterations, rigid_avbd_contact_alpha=alpha)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            body_qd = state_0.body_qd.numpy()
+            body_qd[body, 2] = -5.0
+            state_0.body_qd.assign(body_qd)
+
+            lowest = np.inf
+            for _ in range(25):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, 0.002)
+                state_0, state_1 = state_1, state_0
+                lowest = min(lowest, float(state_0.body_q.numpy()[body, 2]))
+
+            # Penetration stays far below the plate thickness, and the plate comes to rest on top.
+            test.assertGreater(lowest, support_top + half_thickness - 0.5e-3)
+            test.assertLess(abs(float(state_0.body_qd.numpy()[body, 2])), 0.05)
+            if alpha is None:
+                # Full stabilization keeps the step-start penetration, so only the default resolves it.
+                test.assertAlmostEqual(
+                    float(state_0.body_q.numpy()[body, 2]), support_top + half_thickness, delta=0.1e-3
+                )
+
+
+def _body_particle_contact_damping_lands_particle(test, device):
+    """Land a light particle with the default contact damping at any iteration count.
+
+    The damper must stroke only over the penetration gained after touching. Stroking over the free
+    flight that closes a step-start gap makes it exceed the stopping force, and an even iteration
+    count then ends the step deep in the ground, from where the particle is ejected.
+    """
+    radius = 0.001
+    for iterations in (1, 2):
+        with test.subTest(iterations=iterations):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+            builder.add_ground_plane()
+            builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.006), vel=wp.vec3(0.0, 0.0, -1.0), mass=5.0e-6, radius=radius)
+            builder.color()
+            model = builder.finalize(device=device)
+            solver = newton.solvers.SolverVBD(model, iterations=iterations, particle_enable_self_contact=False)
+            pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.005)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            heights = []
+            for _ in range(8):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, 0.002)
+                state_0, state_1 = state_1, state_0
+                heights.append(float(state_0.particle_q.numpy()[0, 2]))
+            test.assertGreater(min(heights), 0.5 * radius)
+            test.assertAlmostEqual(heights[-1], radius, delta=0.05 * radius)
 
 
 def _spring_damping_is_axial(test, device):
@@ -7927,6 +8023,18 @@ add_function_test(
     TestSolverVBD,
     "test_body_body_contact_damping_ignores_rho",
     _body_body_contact_damping_ignores_rho,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_body_body_contact_damping_stops_thin_plate",
+    _body_body_contact_damping_stops_thin_plate,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_body_particle_contact_damping_lands_particle",
+    _body_particle_contact_damping_lands_particle,
     devices=devices,
 )
 add_function_test(

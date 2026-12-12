@@ -1868,6 +1868,7 @@ def _evaluate_rigid_contact_for_body(
     offset_a_local: wp.vec3,
     offset_b_local: wp.vec3,
     contact_normal: wp.vec3,
+    geometric_depth: float,
     normal_primal_k: float,
     f_n: float,
     lam_n: float,
@@ -1883,7 +1884,14 @@ def _evaluate_rigid_contact_for_body(
     """Evaluate normal/sliding contact force, torque, and 3x3 Hessian blocks for one body of an active contact.
 
     The caller applies the normal law and activity rule and passes ``normal_primal_k``, ``f_n``,
-    ``lam_n`` and ``contact_lam_eff``, then adds the angular (torsional/rolling) friction torque and metric.
+    ``lam_n`` and ``contact_lam_eff``, then adds the angular (torsional/rolling) friction torque and
+    metric. ``geometric_depth`` is the unstabilized penetration ``C_n``: the stabilization offset
+    in the constraint value ``f_n`` is built from does not mark when the surfaces touch.
+
+    Normal damping strokes only over the penetration gained in this step: a contact separated at
+    the step start is damped from the moment it touches, not over the free flight before it. The
+    normal force then vanishes continuously as the penetration does, so the iterations reach a
+    fixed point even when the damper alone could stop the approach.
     The body solve calls this for its own body; :func:`evaluate_rigid_contact_normal_sliding`
     calls it for both bodies.
 
@@ -1907,6 +1915,9 @@ def _evaluate_rigid_contact_for_body(
     # Normal approach rate from the geometric points (not the rotating anchor).
     v_rel_n = (x_s_b_now - x_s_b_prev - x_s_a_now + x_s_a_prev) / dt
     v_dot_n = wp.dot(contact_normal, v_rel_n)
+    # Penetration rate since touching: the step-start depth is geometric_depth + v_dot_n * dt,
+    # and the free flight that closed a step-start gap does not stroke the damper.
+    v_dot_n += wp.max(-(geometric_depth + v_dot_n * dt), 0.0) / dt
 
     # Tangential slip from the surface anchor (required for finite-radius friction).
     v_rel_t = (x_c_b_now - x_c_b_prev - x_c_a_now + x_c_a_prev) / dt + surface_velocity
@@ -1972,6 +1983,7 @@ def evaluate_rigid_contact_normal_sliding(
     contact_offset_b_local: wp.vec3,
     contact_normal: wp.vec3,
     penetration_depth: float,
+    geometric_depth: float,
     normal_solve_weight: float,
     contact_material_ke: float,
     contact_tangent_rho: wp.mat22,
@@ -1984,7 +1996,9 @@ def evaluate_rigid_contact_normal_sliding(
     """Compute normal/sliding contact forces and 3x3 Hessian blocks for a contact pair.
 
     Contacts use displacement-based projected Coulomb friction.
-    Normal damping acts only while the gap closes.
+    Normal damping acts only while the gap closes, over the penetration gained since touching.
+    ``penetration_depth`` is the stabilized constraint value the normal force is built from;
+    ``geometric_depth`` is the unstabilized penetration that marks when the surfaces touch.
 
     Torsional and rolling friction contribute separate pure torques;
     see :func:`evaluate_rigid_contact_angular_friction`.
@@ -2043,6 +2057,7 @@ def evaluate_rigid_contact_normal_sliding(
         contact_offset_a_local,
         contact_offset_b_local,
         contact_normal,
+        geometric_depth,
         normal_primal_k,
         f_n,
         lam_n,
@@ -2067,6 +2082,7 @@ def evaluate_rigid_contact_normal_sliding(
         contact_offset_a_local,
         contact_offset_b_local,
         contact_normal,
+        geometric_depth,
         normal_primal_k,
         f_n,
         lam_n,
@@ -2143,17 +2159,23 @@ def _compute_body_particle_contact_force(
 
     All geometry and kinematics (distance, contact radius, normal, relative displacement) are
     resolved by the caller.  This function only computes the contact force and
-    Hessian from those scalar/vector inputs. Damping acts only while the gap closes.
+    Hessian from those scalar/vector inputs. Damping acts only while the gap closes, and only over
+    the penetration gained in this step: a contact separated at the step start is damped from the
+    moment it touches, not over the free flight before it (see
+    :func:`_evaluate_rigid_contact_for_body`).
     """
     dE_dD, d2E_dDdD = _evaluate_rigid_soft_contact_force_norm(distance, collision_radius, ke, use_log_barrier)
     f_n = -dE_dD
     force = n * f_n
     hessian = d2E_dDdD * wp.outer(n, n)
 
-    if wp.dot(n, relative_translation) < 0.0:
+    # Normal stroke since touching; the step-start penetration is (collision_radius - distance) + approach.
+    approach = wp.dot(n, relative_translation)
+    approach += wp.max(-(collision_radius - distance + approach), 0.0)
+    if approach < 0.0:
         damping_hessian = (kd / dt) * wp.outer(n, n)
         hessian = hessian + damping_hessian
-        force = force - damping_hessian * relative_translation
+        force = force - (kd / dt) * approach * n
 
     eps_u = friction_epsilon * dt
     friction_force, friction_hessian = compute_projected_isotropic_friction(mu, f_n, n, relative_translation, eps_u)
@@ -5302,6 +5324,7 @@ def create_accumulate_body_body_contacts_per_body():
                 rigid_contact_offset0[contact_idx],
                 rigid_contact_offset1[contact_idx],
                 contact_normal,
+                C_n,
                 normal_primal_k,
                 f_n,
                 lam_n_eff,
@@ -5480,6 +5503,7 @@ def _evaluate_body_body_contact_slot(
         cp1_offset_local,
         contact_normal,
         C_eff,
+        C_n,
         normal_solve_weight,
         material_k,
         contact_tangent_rho[contact_idx],
