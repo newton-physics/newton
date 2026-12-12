@@ -34,12 +34,6 @@ ENABLE_MULTI_CONTACT = True
 # is restored by the post-processors below, so a reported distance is the true surface distance.
 MINKOWSKI_CORE_RADIUS = wp.constant(1.0e-4)
 
-# Type definitions for multi-contact manifolds
-_mat53f = wp.types.matrix((5, 3), wp.float32)
-
-# Type definitions for single-contact mode
-_vec1 = wp.types.vector(1, wp.float32)
-
 
 @wp.func
 def is_discrete_shape(shape_type: int) -> bool:

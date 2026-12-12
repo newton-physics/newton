@@ -146,7 +146,6 @@ class Example:
             config = newton.solvers.SolverKamino.Config.from_model(
                 self.model, dynamics_solver=self.kamino_backend, sparse_dynamics=use_scc
             )
-            config.use_collision_detector = False
             if use_scc:
                 config.dynamics.preconditioning = False
                 config.dynamics.linear_solver_type = "CR"

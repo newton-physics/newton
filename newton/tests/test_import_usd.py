@@ -11,6 +11,9 @@ import tempfile
 import types
 import unittest
 import warnings
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler
+from threading import Thread
 from typing import ClassVar
 from unittest import mock
 from urllib.parse import urlparse
@@ -31,7 +34,8 @@ from newton._src.solvers.mujoco.constants import (
 )
 from newton._src.solvers.mujoco.utils import MjcEqualityTargetKind
 from newton._src.usd import utils as usd_utils
-from newton._src.utils.color import color_linear_to_srgb
+from newton._src.usd._mesh_loading import _UdimTexture
+from newton._src.utils.color import ColorSpace, color_linear_to_srgb
 from newton.math import quat_between_axes
 from newton.solvers import SolverMuJoCo
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
@@ -5263,6 +5267,61 @@ def Xform "Articulation" (
         self.assertTrue(np.any(geom_priority == 1))
         self.assertTrue(np.any(geom_priority == 0))
 
+    @requires("pxr.Usd")
+    def test_shape_solref_mode_from_usd(self):
+        """Explicit USD contact modes override inference without discarding the raw pair."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        cases = (
+            ("/ImplicitDefault", None, False, SOLREF_MODE_MJCF_DEFAULT),
+            ("/ImplicitRaw", None, True, SOLREF_MODE_RAW),
+            ("/ForceSpace", SOLREF_MODE_FORCE_SPACE, False, SOLREF_MODE_FORCE_SPACE),
+            ("/ForceOverRaw", SOLREF_MODE_FORCE_SPACE, True, SOLREF_MODE_FORCE_SPACE),
+            ("/ExplicitRaw", SOLREF_MODE_RAW, True, SOLREF_MODE_RAW),
+            ("/DefaultOverRaw", SOLREF_MODE_MJCF_DEFAULT, True, SOLREF_MODE_MJCF_DEFAULT),
+        )
+        raw_solref = [0.01, 0.5]
+        for path, mode, has_raw, _ in cases:
+            prim = UsdGeom.Cube.Define(stage, path).GetPrim()
+            UsdPhysics.CollisionAPI.Apply(prim)
+            if mode is not None:
+                prim.CreateAttribute("newton:mujoco:solref_mode", Sdf.ValueTypeNames.Int).Set(mode)
+            if has_raw:
+                prim.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set(raw_solref)
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        shapes = builder.add_usd(stage, load_visual_shapes=False)["path_shape_map"]
+        model = builder.finalize(device="cpu")
+        modes = model.mujoco.solref_mode.numpy()
+        solrefs = model.mujoco.solref.numpy()
+        for path, _, has_raw, expected in cases:
+            with self.subTest(path=path):
+                self.assertEqual(modes[shapes[path]], expected)
+                if has_raw:
+                    np.testing.assert_array_equal(solrefs[shapes[path]], np.float32(raw_solref))
+
+    @requires("pxr.Usd")
+    def test_invalid_shape_solref_mode_from_usd(self):
+        """Reject unsupported contact modes and raw mode without a per-shape solref."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        for usd_type, value in (
+            (Sdf.ValueTypeNames.Int, 3),
+            (Sdf.ValueTypeNames.Float, 0.0),
+            (Sdf.ValueTypeNames.Int, SOLREF_MODE_RAW),
+        ):
+            with self.subTest(value=value, usd_type=usd_type):
+                stage = Usd.Stage.CreateInMemory()
+                prim = UsdGeom.Cube.Define(stage, "/Box").GetPrim()
+                UsdPhysics.CollisionAPI.Apply(prim)
+                prim.CreateAttribute("newton:mujoco:solref_mode", usd_type).Set(value)
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                with self.assertRaisesRegex(ValueError, r"/Box\.newton:mujoco:solref_mode"):
+                    builder.add_usd(stage, load_visual_shapes=False)
+
     @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_geom_group_parsing_and_conversion(self):
         """Test USD geom groups are imported and converted to MuJoCo."""
@@ -6694,6 +6753,130 @@ def Xform "Articulation" (
             shape_path = "/Body/VisualMesh"
 
         return stage, shape_path
+
+    @requires("pxr.Usd", "PIL")
+    def test_horizontal_udim_texture(self):
+        """Pack the referenced layer's tiles and compose the atlas transform for both mesh import paths."""
+        from PIL import Image
+        from pxr import Sdf, Usd, UsdGeom, UsdShade
+
+        stage, shape_path = self._build_uvless_textured_visual_mesh_stage(material_subset=False)
+        mesh = UsdGeom.Mesh.Get(stage, shape_path)
+        coords = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex).Set(
+            coords
+        )
+        albedo = UsdShade.Shader.Get(stage, "/Materials/Textured/Albedo")
+        albedo.GetInput("file").Set(Sdf.AssetPath("albedo.<UDIM>.png"))
+        albedo.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("raw")
+        transform = UsdShade.Shader.Define(stage, "/Materials/Textured/Transform")
+        transform.CreateIdAttr("UsdTransform2d")
+        transform.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set((0.5, 2))
+        transform.CreateInput("rotation", Sdf.ValueTypeNames.Float).Set(90)
+        transform.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set((3, 0.25))
+        albedo.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            transform.CreateOutput("result", Sdf.ValueTypeNames.Float2)
+        )
+        layer = stage.GetRootLayer()
+        Sdf.CopySpec(layer, mesh.GetPath(), layer, "/Body/Other")
+        other = UsdGeom.Mesh.Get(stage, "/Body/Other")
+        UsdGeom.PrimvarsAPI(other).GetPrimvar("st").Set([(0, 0.5), (1, 0.5), (1, 1), (0, 1)])
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = os.path.join(directory, "source")
+            os.mkdir(source)
+            stage.GetRootLayer().Export(os.path.join(source, "mesh.usda"))
+            for tile, red in ((1002, 0), (1003, 128)):
+                Image.new("RGBA", (4, 2), (red, 0, 255, 127)).save(os.path.join(source, f"albedo.{tile}.png"))
+            composed = Usd.Stage.CreateNew(os.path.join(directory, "scene.usda"))
+            composed.GetRootLayer().subLayerPaths.append("source/mesh.usda")
+            composed.GetAttributeAtPath(albedo.GetInput("file").GetAttr().GetPath()).SetDocumentation(
+                "Metadata override"
+            )
+            builder = newton.ModelBuilder()
+            result = builder.add_usd(composed)
+            full = builder.shape_source[result["path_shape_map"][shape_path]]
+            self.assertIs(full.texture, builder.shape_source[result["path_shape_map"]["/Body/Other"]].texture)
+            # Mesh approximation copies meshes; the read-only atlas must stay shared.
+            self.assertIs(full.copy().texture, full.texture)
+            prim = composed.GetPrimAtPath(shape_path)
+            material_color = color_linear_to_srgb((0.25, 0.5, 0.75))
+            # get_mesh() chooses the tiles from the material's UVs even when it does not return them, and
+            # keeps the material's color instead of the importer's white display color.
+            for imported, expected_uvs, expected_color in (
+                (full, coords, (1.0, 1.0, 1.0)),
+                (usd.get_mesh(prim, load_uvs=True), coords, material_color),
+                (usd.get_mesh(prim), None, material_color),
+            ):
+                self.assertIsInstance(imported.texture, np.ndarray)
+                self.assertEqual(imported.texture.shape, (2, 8, 4))
+                np.testing.assert_array_equal(imported.texture[0, [1, 5]], [[0, 0, 255, 127], [188, 0, 255, 127]])
+                np.testing.assert_allclose(imported.texture_transform, ((0, -1, 1), (0.5, 0, 0.25)), atol=1e-7)
+                if expected_uvs is None:
+                    self.assertIsNone(imported.uvs)
+                else:
+                    np.testing.assert_allclose(imported.uvs, expected_uvs)
+                np.testing.assert_allclose(imported.color, expected_color, rtol=1e-6)
+
+            # UVs just inside a tile's right edge select that tile, and small outer overshoot is admitted.
+            Image.new("RGBA", (2, 2), (255, 0, 0, 255)).save(os.path.join(source, "edge.1001.png"))
+            edge = _UdimTexture(os.path.join(source, "edge.<UDIM>.png"), ColorSpace.SRGB)
+            for edge_uvs in ([(0.99992, 0), (0.99994, 0), (0.99994, 1)], [(-1e-5, 0), (1, 0), (1, 1)]):
+                triangle = newton.Mesh(
+                    np.eye(3, dtype=np.float32), np.array([0, 1, 2]), uvs=np.array(edge_uvs), compute_inertia=False
+                )
+                self.assertEqual(edge.apply_to([triangle]), {id(triangle)}, edge_uvs)
+
+            os.remove(os.path.join(source, "albedo.1003.png"))
+            with self.assertLogs("newton", level="WARNING") as logs:
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(composed)
+            self.assertTrue(any("albedo.1003.png" in line for line in logs.output))
+            skipped = result["path_shape_map"][shape_path]
+            other = result["path_shape_map"]["/Body/Other"]
+            self.assertIsNone(builder.shape_source[skipped].texture)
+            np.testing.assert_array_equal(builder.shape_source[other].texture[0, 0], (0, 0, 255, 127))
+            # Shapes take their color from the atlas pass: the material's base color without the texture,
+            # white with it.
+            np.testing.assert_allclose(builder.shape_color[skipped], color_linear_to_srgb((0.25, 0.5, 0.75)), rtol=1e-6)
+            np.testing.assert_allclose(builder.shape_color[other], (1.0, 1.0, 1.0))
+
+    @requires("pxr.Usd", "PIL")
+    def test_horizontal_udim_http_subset(self):
+        """Load numbered HTTP tiles for a material subset and bound the resulting atlas size."""
+        from PIL import Image
+        from pxr import Sdf, UsdGeom, UsdShade
+
+        stage, shape_path = self._build_uvless_textured_visual_mesh_stage(material_subset=True)
+        mesh = UsdGeom.Mesh.Get(stage, "/Body/VisualMesh")
+        uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+        uv.Set([(0, 0), (2, 0), (2, 1), (0, 1)])
+        with tempfile.TemporaryDirectory() as directory:
+            for tile, color in ((1001, "red"), (1002, "blue")):
+                Image.new("RGB", (2050, 4), color).save(os.path.join(directory, f"tile.{tile}.png"))
+            handler = partial(SimpleHTTPRequestHandler, directory=directory)
+            with HTTPServer(("127.0.0.1", 0), handler) as server:
+                albedo = UsdShade.Shader.Get(stage, "/Materials/Textured/Albedo")
+                albedo.GetInput("file").Set(Sdf.AssetPath(f"http://127.0.0.1:{server.server_port}/tile.<UDIM>.png"))
+                thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                thread.start()
+                try:
+                    builder = newton.ModelBuilder()
+                    result = builder.add_usd(stage)
+                finally:
+                    server.shutdown()
+                    thread.join()
+        imported = builder.shape_source[result["path_shape_map"][shape_path]]
+        self.assertEqual(imported.texture.shape[1], 4096)
+        np.testing.assert_array_equal(imported.texture[0, [0, 4095]], [[255, 0, 0, 255], [0, 0, 255, 255]])
+        np.testing.assert_allclose(imported.texture_transform, ((0.5, 0, 0), (0, 1, 0)))
+
+        uv.Set([(0, 0), (2, 0), (2, 2), (0, 2)])
+        with self.assertLogs("newton", level="WARNING") as logs:
+            builder = newton.ModelBuilder()
+            result = builder.add_usd(stage)
+        self.assertTrue(any("1001-1010" in line for line in logs.output))
+        self.assertIsNone(builder.shape_source[result["path_shape_map"][shape_path]].texture)
 
     @requires("pxr.Usd")
     def test_uvless_textured_visual_mesh_disables_uv_sampling(self):

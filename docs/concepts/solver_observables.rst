@@ -65,50 +65,6 @@ Body- and joint-only observables need neither a pipeline nor contacts; if contac
 are supplied for such requests or an empty request, they are ignored and
 ``observables.contacts`` is ``None``.
 
-The live contact counts do not determine allocation sizes. ``contact_f`` has
-``contacts.rigid_contact_max + contacts.soft_contact_max`` entries, with rigid slots
-followed by soft slots. Kernels use the contact counts to process valid entries.
-If the solver owns a collision pipeline, ``contacts`` defaults to ``solver.contacts``.
-
-A step may use any buffer accepted by
-:meth:`~newton.solvers.SolverBase.validate_observables`, so allocate from the
-largest buffer the container will be used with. Rows follow the step's buffer:
-its contact counts give the valid rows, and the soft segment begins at its
-``rigid_contact_max``. ``observables.contacts_for_kind(kind)`` reports the buffer
-each contact-indexed array was last produced with (``observables.contacts`` for
-``contact_f``).
-:class:`~newton.sensors.SensorContact` and the viewer require that buffer, and
-custom consumers should check it together with ``observables.model is model``.
-Newly allocated forces are zero and can be read by a sensor or viewer before the
-first step. Allocate observables and contacts before graph capture; neither
-ordinary nor conditional graph execution needs deferred observable allocation.
-Other solver scratch buffers may still need their usual warmup. Graph replays do
-not update the buffer record; call ``validate_observables()`` with a replayed
-graph's buffer before consuming its outputs.
-
-Native collision backends
--------------------------
-
-With MuJoCo's internal collision detection, construct the solver first and size
-the pipeline for the backend's export capacity:
-
-.. code-block:: python
-
-   solver = newton.solvers.SolverMuJoCo(model)
-   pipeline = newton.CollisionPipeline(
-       model, rigid_contact_max=solver.get_max_contact_count(), soft_contact_max=0
-   )
-   contacts = pipeline.contacts()
-   observables = solver.observables(kinds={solver.ObservableKind.CONTACT_F}, contacts=contacts)
-   solver.step(state_in, state_out, control, contacts, dt, observables=observables)
-
-There is no ``pipeline.collide()`` call in this mode: the solver fills contact
-geometry and forces. Native Kamino similarly seeds the model's rigid capacity
-when constructed before the pipeline. Both MuJoCo backends and Kamino reject
-observable storage smaller than their configured export capacity.
-With ``use_mujoco_cpu=True``, ``nconmax`` bounds contact export, not simulation;
-excess contacts are omitted with a warning.
-
 A solver advertises available entries through
 :attr:`~newton.solvers.SolverBase.supported_observables` and rejects an
 unsupported request during allocation. Passing an observable container to a
@@ -132,7 +88,8 @@ Standard observables
      - Incoming parent-joint wrenches on rigid bodies
      - :class:`~newton.solvers.SolverMuJoCo`,
        :class:`~newton.solvers.SolverFeatherstone`,
-       :class:`~newton.solvers.SolverSteel`, and
+       :class:`~newton.solvers.SolverSteel`,
+       :class:`~newton.solvers.SolverKamino` (PADMM and SCC), and
        :class:`~newton.solvers.SolverXPBD`
    * - ``CONTACT_F`` / ``observables.contact_f``
      - Contact spatial forces in the row layout of the step's contacts
@@ -169,18 +126,27 @@ inertia, without joint armature, so a dynamic joint's projected wrench is its ge
 ``armature * qdd``. :class:`~newton.solvers.SolverFeatherstone` reports the start-of-step inverse
 dynamics at zero joint acceleration instead.
 
-:class:`~newton.solvers.SolverSteel` reports only the linear part of each rigid
-contact force; the torque part is zero. Contacts whose rows were dropped for capacity
-report zero. Contacts of sleeping islands whose rows are skipped report the force from the
-previous solver step on the same contacts buffer, when every step requests ``CONTACT_F``
-and each collision pass matches to the preceding step's recorded contact set; otherwise they
-report zero until their island wakes. See :ref:`steel_sleep_observable`.
+:class:`~newton.solvers.SolverKamino` with PADMM or SCC reports the sum of all incoming joints'
+actuation, constraint, friction, and limit wrenches on each body in ``BODY_PARENT_F``. This
+includes all joints that have the body as a child/follower.
 
-Kamino exports contact points in the step's input body frames and world-frame
-wrenches about the input centers of mass.
-Use the input state when consuming those contacts, including for native contact
-detection. In-place callers must preserve the input poses separately if a
-consumer needs to transform the contact points back to world coordinates.
+The wrench is expressed in world coordinates about the body's center of mass
+at the dynamics evaluation (the input pose for Euler integration, and the midpoint
+for Moreau--Jean integration).
+
+For articulations that have a tree structure (no loops), ``BODY_PARENT_F`` is well-defined.
+In closed-loop systems, however, it does not necessarily have an easy interpretation for bodies
+participating in a loop:
+
+- Some bodies have more than one incoming joint; those report the sum of the incoming wrenches
+  across all incoming joints.
+- In a loop, the forces between the bodies that lead to given dynamics are typically not unique,
+  therefore the joint wrenches are not well-defined. The solver may not recover a minimum-norm
+  solution.
+- As a result, the reported wrenches will depend on both the solver and the exact joint topology
+  that was authored, as well as the degree of solver convergence.
+
+LOX does not support this observable yet.
 
 :class:`~newton.solvers.experimental.coupled.SolverCoupled` exposes a body
 observable when every entry that owns bodies supports that kind. It allocates an
@@ -286,6 +252,197 @@ bodies, including every entity of a model built without
 ``iterations=0`` the array is zero, and with
 ``integrate_with_external_rigid_solver=True`` only particles contribute. VBD also
 records this value for every iteration; see :ref:`vbd_residual_history`.
+
+.. _contact_force_observables:
+
+Contact forces
+--------------
+
+``CONTACT_F`` exports one world-frame wrench per contact row through
+``observables.contact_f``: the force on the body of the contact's first shape
+exerted by the second, with its torque about that body's center of mass. Request
+it with ``contacts=`` so the array is sized for that buffer, as in the example
+above. If the solver owns a collision pipeline, ``contacts`` defaults to
+``solver.contacts``, and ``step()`` takes ``contacts=None``.
+
+A step may use any buffer accepted by
+:meth:`~newton.solvers.SolverBase.validate_observables`, so allocate from the
+largest buffer the container will be used with. Rows follow the step's buffer:
+its contact counts give the valid rows, and the soft segment begins at its
+``rigid_contact_max``. ``observables.contacts_for_kind(kind)`` reports the buffer
+each contact-indexed array was last produced with (``observables.contacts`` for
+``contact_f``).
+:class:`~newton.sensors.SensorContact` and the viewer require that buffer, and
+custom consumers should check it together with ``observables.model is model``.
+Newly allocated forces are zero and can be read by a sensor or viewer before the
+first step. Allocate observables and contacts before graph capture; neither
+ordinary nor conditional graph execution needs deferred observable allocation.
+Other solver scratch buffers may still need their usual warmup. Graph replays do
+not update the buffer record; call ``validate_observables()`` with a replayed
+graph's buffer before consuming its outputs.
+
+.. _contact_row_layout:
+
+Row layout
+^^^^^^^^^^
+
+Contact-indexed observables have one row per contact slot of the
+:class:`~newton.Contacts` buffer, not per active contact. Three experimental row domains
+describe the contact storage layouts:
+
+* ``CONTACT_RIGID``: ``rigid_contact_max`` rigid-rigid slots.
+* ``CONTACT_SOFT``: ``soft_contact_max`` soft-rigid slots. This does not include
+  the separate soft self-contact storage.
+* ``CONTACT``: the packed sum of both capacities, used by ``contact_f``. The soft
+  segment begins at ``rigid_contact_max``, not at the live rigid contact count.
+
+Capacity determines allocation; live counts determine which slots can be read.
+Packed storage does not guarantee that a solver produces forces for both
+segments: only :ref:`SolverVBD <vbd_contact_forces>` writes the soft segment.
+:class:`~newton.sensors.SensorContact` consumes only rigid-rigid forces, using
+``rigid_contact_count`` and rigid shape endpoints.
+
+These row domains are reserved for solver observables:
+:meth:`ModelBuilder.add_custom_attribute <newton.ModelBuilder.add_custom_attribute>`
+rejects them because builder finalization does not allocate contact rows.
+
+Native contact detection
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+With MuJoCo's internal collision detection, construct the solver first and size
+the pipeline for the backend's export capacity:
+
+.. code-block:: python
+
+   solver = newton.solvers.SolverMuJoCo(model)
+   pipeline = newton.CollisionPipeline(
+       model, rigid_contact_max=solver.get_max_contact_count(), soft_contact_max=0
+   )
+   contacts = pipeline.contacts()
+   observables = solver.observables(kinds={solver.ObservableKind.CONTACT_F}, contacts=contacts)
+   solver.step(state_in, state_out, control, contacts, dt, observables=observables)
+
+There is no ``pipeline.collide()`` call in this mode: the solver fills contact
+geometry and forces. Both MuJoCo backends reject observable storage smaller
+than their configured export capacity.
+With ``use_mujoco_cpu=True``, ``nconmax`` bounds contact export, not simulation;
+excess contacts are omitted with a warning.
+
+Solver notes
+^^^^^^^^^^^^
+
+:class:`~newton.solvers.SolverSteel` reports only the linear part of each rigid
+contact force; the torque part is zero. Contacts whose rows were dropped for capacity
+report zero. Contacts of sleeping islands whose rows are skipped report the force from the
+previous solver step on the same contacts buffer, when every step requests ``CONTACT_F``
+and each collision pass matches to the preceding step's recorded contact set; otherwise they
+report zero until their island wakes. See :ref:`steel_sleep_observable`.
+
+Kamino exports contact points in the step's input body frames and world-frame
+wrenches about the input centers of mass.
+Use the input state when consuming those contacts, including ``solver.contacts``
+of an owned collision pipeline. In-place callers must preserve the input poses separately if a
+consumer needs to transform the contact points back to world coordinates.
+
+.. _vbd_contact_forces:
+
+VBD contact forces
+^^^^^^^^^^^^^^^^^^
+
+Unlike the other solvers, :class:`~newton.solvers.SolverVBD` also fills the soft segment of
+``contact_f`` with contacts between particles and rigid shapes. It exports one wrench per contact
+record it solves -- body-body
+contacts, and rigid-soft particle, edge, and face records against rigid shapes -- through
+:attr:`~newton.solvers.SolverBase.Observables.contact_f`:
+
+1. Create the :class:`~newton.CollisionPipeline` and its contacts, then request
+   ``SolverBase.ObservableKind.CONTACT_F`` with ``solver.observables(contacts=contacts, kinds=...)``. This allocates the entire
+   force array before stepping or graph capture; no contact attributes need to be requested.
+2. Each frame, run collision detection and pass the container to ``solver.step(...,
+   observables=observables)``. The step evaluates the wrenches directly into the array only
+   when ``CONTACT_F`` is selected, without changing the simulation result. Omit ``observables``
+   or pass a selection without ``CONTACT_F`` to skip reporting on earlier substeps.
+3. Rows ``[0, rigid_contact_max)`` hold the body-body contacts (``i < rigid_contact_count``) when
+   VBD integrates the rigid bodies: the force on body 0 by body 1 with its torque about body 0's
+   center of mass, the convention shared by every solver writing ``contact_f``. The torque
+   includes any torsional and rolling friction couple. With
+   ``integrate_with_external_rigid_solver=True``, VBD's rigid rows are zero: request and consume
+   the external solver's forces through its own observable container. Rows
+   ``rigid_contact_max + i`` for ``i < soft_contact_count`` hold the rigid-soft records. Rows
+   past either active count are zero.
+
+Each soft row is expressed in world frame. Its first three entries are the force [N] exerted on
+the contacted shape's body (``model.shape_body[contacts.soft_contact_shape[i]]``, ``-1`` for a
+static shape) by the soft feature; its last three entries are the torque [N·m] of that force about
+the body's center of mass, or about the world origin for a static shape. The force acts at the
+shape-side contact point (``soft_contact_body_pos`` mapped to world space). Negate the force to get
+the force on the soft contact point, and distribute it to the record's particles with
+``soft_contact_barycentric``. All values are the solver's own contact law evaluated once at the
+final configuration of the step -- the forces the last iteration balanced -- not time-step
+averages; records without penetration are zero.
+
+For soft contacts this is the penalty law at the contact's mixed material stiffness, damping
+on the normal gap rate while the contact point approaches the surface, and regularized Coulomb
+friction on the step's slip, bounded by the elastic normal load. Body-body contacts use the
+compliant ALM contact law with its multipliers. Both evaluations retain the step-start pose history used
+by the iterations.
+
+Soft self-contact forces are not exported. :class:`~newton.sensors.SensorContact` reads the
+rigid-contact rows, so it reports VBD's body-body contacts, but it does not read the soft rows.
+Pass the container as ``sensor.update(state_out, contacts, observables=observables)``.
+
+.. testcode::
+
+   import numpy as np
+   import warp as wp
+   import newton
+   from newton.solvers import SolverBase
+
+   builder = newton.ModelBuilder()
+   builder.add_ground_plane()
+   builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.045), vel=wp.vec3(0.0), mass=1.0, radius=0.05)
+   ball = builder.add_body(xform=wp.transform(wp.vec3(1.0, 0.0, 0.099), wp.quat_identity()))
+   ball_shape = builder.add_shape_sphere(ball, radius=0.1)
+   builder.color()
+   model = builder.finalize()
+
+   pipeline = newton.CollisionPipeline(model)
+   contacts = pipeline.contacts()
+   solver = newton.solvers.SolverVBD(model)
+   observables = solver.observables(kinds={solver.ObservableKind.CONTACT_F}, contacts=contacts)
+   state_in, state_out = model.state(), model.state()
+
+   pipeline.collide(state_in, contacts)
+   solver.step(state_in, state_out, None, contacts, dt=1.0 / 60.0, observables=observables)
+
+   # Body-body rows: force on body 0 by body 1; flip the sign of rows where the ball is shape 1.
+   n_rigid = int(contacts.rigid_contact_count.numpy()[0])
+   rigid = observables.contact_f.numpy()[:n_rigid]
+   shape0 = contacts.rigid_contact_shape0.numpy()[:n_rigid]
+   sign = np.where(shape0 == ball_shape, 1.0, -1.0)
+   force_on_ball = (sign[:, None] * rigid[:, :3]).sum(axis=0)  # [N], world frame
+
+   # Soft rows follow the rigid rows.
+   n_soft = int(contacts.soft_contact_count.numpy()[0])
+   start = contacts.rigid_contact_max
+   wrenches = observables.contact_f.numpy()[start : start + n_soft]
+   force_on_shape = wrenches[:, :3]  # [N], on the ground (static shape), world frame
+   torque = wrenches[:, 3:]  # [N·m], about the world origin for the static ground
+
+   # Reaction on the soft side: negate and distribute by barycentric weights.
+   corners = contacts.soft_contact_indices.numpy()[:n_soft]
+   weights = contacts.soft_contact_barycentric.numpy()[:n_soft]
+   particle_force = np.zeros((model.particle_count, 3))
+   for row in range(n_soft):
+       for corner, weight in zip(corners[row], weights[row]):
+           if corner >= 0:
+               particle_force[corner] -= weight * force_on_shape[row]
+
+   print(n_rigid > 0, force_on_ball[2] > 0.0, n_soft, force_on_shape[0, 2] < 0.0, particle_force[0, 2] > 0.0)
+
+.. testoutput::
+
+   True True 1 True True
 
 Solver-specific observables
 ---------------------------
@@ -490,27 +647,6 @@ compares the two buffer capacities before conversion. A capacity mismatch can oc
 without actual overflow, and no Python warning or exception is automatically
 raised for a nonzero runtime mask.
 
-Selection
----------
-
-:class:`~newton.selection.ArticulationView` reads frequencies from a
-``SolverBase.Observables`` source rather than requiring field registration on the
-model. Standard and custom fields using supported static layouts, such as
-``BODY`` and ``JOINT_DOF``, can therefore be selected directly:
-
-.. code-block:: python
-
-   view = newton.selection.ArticulationView(model, "robot_*")
-   accelerations = view.get_attribute("body_qdd", observables)
-
-The container must belong to the same model and the field must be allocated.
-Custom string frequencies still need the model's articulation-ownership
-metadata. Raw contact rows do not have stable, unique articulation ownership:
-their order changes during collision detection and their endpoints can belong
-to different articulations. The view rejects contact frequencies. Filter using
-contact endpoints or reduce forces to a ``BODY``-frequency field before using
-an articulation view; automatic contact filtering and reduction are not provided.
-
 Sensors
 -------
 
@@ -541,6 +677,27 @@ requested observables in the inspection workspace without logging contacts:
    viewer.log_contacts(contacts, state_in, observables=observables)
    # Or, when not logging contacts:
    viewer.log_observables(observables)
+
+Selection
+---------
+
+:class:`~newton.selection.ArticulationView` reads frequencies from a
+``SolverBase.Observables`` source rather than requiring field registration on the
+model. Standard and custom fields using supported static layouts, such as
+``BODY`` and ``JOINT_DOF``, can therefore be selected directly:
+
+.. code-block:: python
+
+   view = newton.selection.ArticulationView(model, "robot_*")
+   accelerations = view.get_attribute("body_qdd", observables)
+
+The container must belong to the same model and the field must be allocated.
+Custom string frequencies still need the model's articulation-ownership
+metadata. Raw contact rows do not have stable, unique articulation ownership:
+their order changes during collision detection and their endpoints can belong
+to different articulations. The view rejects contact frequencies. Filter using
+contact endpoints or reduce forces to a ``BODY``-frequency field before using
+an articulation view; automatic contact filtering and reduction are not provided.
 
 Substep scheduling
 ------------------
@@ -601,153 +758,6 @@ needed by the dynamics or other requested fields. MuJoCo currently keeps its pos
 stage enabled after its first request, so omitting those observables does not
 necessarily avoid that internal computation on subsequent steps.
 
-.. _vbd_contact_forces:
-
-Contact forces from SolverVBD
------------------------------
-
-:class:`~newton.solvers.SolverVBD` exports one wrench per contact record it solves -- body-body
-contacts, and rigid-soft particle, edge, and face records against rigid shapes -- through
-:attr:`~newton.solvers.SolverBase.Observables.contact_f`:
-
-1. Create the :class:`~newton.CollisionPipeline` and its contacts, then request
-   ``SolverBase.ObservableKind.CONTACT_F`` with ``solver.observables(contacts=contacts, kinds=...)``. This allocates the entire
-   force array before stepping or graph capture; no contact attributes need to be requested.
-2. Each frame, run collision detection and pass the container to ``solver.step(...,
-   observables=observables)``. The step evaluates the wrenches directly into the array only
-   when ``CONTACT_F`` is selected, without changing the simulation result. Omit ``observables``
-   or pass a selection without ``CONTACT_F`` to skip reporting on earlier substeps.
-3. Rows ``[0, rigid_contact_max)`` hold the body-body contacts (``i < rigid_contact_count``) when
-   VBD integrates the rigid bodies: the force on body 0 by body 1 with its torque about body 0's
-   center of mass, the convention shared by every solver writing ``contact_f``. The torque
-   includes any torsional and rolling friction couple. With
-   ``integrate_with_external_rigid_solver=True``, VBD's rigid rows are zero: request and consume
-   the external solver's forces through its own observable container. Rows
-   ``rigid_contact_max + i`` for ``i < soft_contact_count`` hold the rigid-soft records. Rows
-   past either active count are zero.
-
-Each soft row is expressed in world frame. Its first three entries are the force [N] exerted on
-the contacted shape's body (``model.shape_body[contacts.soft_contact_shape[i]]``, ``-1`` for a
-static shape) by the soft feature; its last three entries are the torque [N·m] of that force about
-the body's center of mass, or about the world origin for a static shape. The force acts at the
-shape-side contact point (``soft_contact_body_pos`` mapped to world space). Negate the force to get
-the force on the soft contact point, and distribute it to the record's particles with
-``soft_contact_barycentric``. All values are the solver's own contact law evaluated once at the
-final configuration of the step -- the forces the last iteration balanced -- not time-step
-averages; records without penetration are zero.
-
-For soft contacts this is the penalty law at the contact's mixed material stiffness, damping
-on the normal gap rate (while the contact point approaches the surface and, with the default
-``soft_contact_damping_bidirectional=True``, while it separates), and regularized Coulomb
-friction on the step's slip, bounded by the elastic normal load. Body-body contacts use the
-compliant ALM contact law with its multipliers. Both evaluations retain the step-start pose history used
-by the iterations.
-
-Soft self-contact forces are not exported. :class:`~newton.sensors.SensorContact` reads the
-rigid-contact rows, so it reports VBD's body-body contacts, but it does not read the soft rows.
-Pass the container as ``sensor.update(state_out, contacts, observables=observables)``.
-
-.. testcode::
-
-   import numpy as np
-   import warp as wp
-   import newton
-   from newton.solvers import SolverBase
-
-   builder = newton.ModelBuilder()
-   builder.add_ground_plane()
-   builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.045), vel=wp.vec3(0.0), mass=1.0, radius=0.05)
-   ball = builder.add_body(xform=wp.transform(wp.vec3(1.0, 0.0, 0.099), wp.quat_identity()))
-   ball_shape = builder.add_shape_sphere(ball, radius=0.1)
-   builder.color()
-   model = builder.finalize()
-
-   pipeline = newton.CollisionPipeline(model)
-   contacts = pipeline.contacts()
-   solver = newton.solvers.SolverVBD(model)
-   observables = solver.observables(kinds={solver.ObservableKind.CONTACT_F}, contacts=contacts)
-   state_in, state_out = model.state(), model.state()
-
-   pipeline.collide(state_in, contacts)
-   solver.step(state_in, state_out, None, contacts, dt=1.0 / 60.0, observables=observables)
-
-   # Body-body rows: force on body 0 by body 1; flip the sign of rows where the ball is shape 1.
-   n_rigid = int(contacts.rigid_contact_count.numpy()[0])
-   rigid = observables.contact_f.numpy()[:n_rigid]
-   shape0 = contacts.rigid_contact_shape0.numpy()[:n_rigid]
-   sign = np.where(shape0 == ball_shape, 1.0, -1.0)
-   force_on_ball = (sign[:, None] * rigid[:, :3]).sum(axis=0)  # [N], world frame
-
-   # Soft rows follow the rigid rows.
-   n_soft = int(contacts.soft_contact_count.numpy()[0])
-   start = contacts.rigid_contact_max
-   wrenches = observables.contact_f.numpy()[start : start + n_soft]
-   force_on_shape = wrenches[:, :3]  # [N], on the ground (static shape), world frame
-   torque = wrenches[:, 3:]  # [N·m], about the world origin for the static ground
-
-   # Reaction on the soft side: negate and distribute by barycentric weights.
-   corners = contacts.soft_contact_indices.numpy()[:n_soft]
-   weights = contacts.soft_contact_barycentric.numpy()[:n_soft]
-   particle_force = np.zeros((model.particle_count, 3))
-   for row in range(n_soft):
-       for corner, weight in zip(corners[row], weights[row]):
-           if corner >= 0:
-               particle_force[corner] -= weight * force_on_shape[row]
-
-   print(n_rigid > 0, force_on_ball[2] > 0.0, n_soft, force_on_shape[0, 2] < 0.0, particle_force[0, 2] > 0.0)
-
-.. testoutput::
-
-   True True 1 True True
-
-Migrating from extended attributes
-----------------------------------
-
-.. versionchanged:: 1.9
-
-   The extended ``State`` and ``Contacts`` attributes deprecated in Newton 1.7
-   were removed.
-
-Solver-produced arrays are no longer allocated on ``State`` or ``Contacts``.
-Replace each removed API as follows:
-
-.. list-table::
-   :header-rows: 1
-   :widths: 37 63
-
-   * - Removed API
-     - Replacement
-   * - ``State.body_qdd``
-     - ``SolverBase.ObservableKind.BODY_QDD`` and ``observables.body_qdd``
-   * - ``State.body_parent_f``
-     - ``SolverBase.ObservableKind.BODY_PARENT_F`` and ``observables.body_parent_f``
-   * - ``State.mujoco.qfrc_actuator``
-     - ``SolverMuJoCo.ObservableKind.QFRC_ACTUATOR`` and
-       ``observables.qfrc_actuator``
-   * - ``Contacts.force``
-     - ``SolverBase.ObservableKind.CONTACT_F`` and ``observables.contact_f``
-   * - ``Model.request_state_attributes()`` and
-       ``ModelBuilder.request_state_attributes()``
-     - ``solver.observables(kinds={...})``
-   * - ``Model.request_contact_attributes()`` and
-       ``ModelBuilder.request_contact_attributes()``
-     - ``solver.observables(kinds={...}, contacts=contacts)``
-   * - Force export through ``solver.update_contacts()``
-     - Pass contact observables to ``solver.step(..., observables=observables)``
-   * - ``SensorIMU(request_state_attributes=...)`` and
-       ``SensorContact(request_contact_attributes=...)``
-     - Omit the argument and pass ``observables=`` to the sensor's ``update()``
-
-MuJoCo and Kamino keep geometry-only ``update_contacts()`` for their native
-contact detection.
-
-This removal does not affect custom attributes registered with
-:meth:`ModelBuilder.add_custom_attribute <newton.ModelBuilder.add_custom_attribute>`.
-Existing custom model, state, and control data remain supported; the migration
-only covers built-in solver-produced diagnostics. The new ``CONTACT*`` frequencies
-are reserved for solver observables: ``ModelBuilder.add_custom_attribute()`` rejects
-them because builder finalization does not allocate dynamic contact rows.
-
 Adding solver observables
 -------------------------
 
@@ -781,7 +791,8 @@ The field name supplies its kind, so the string is declared only once. Pass
 :meth:`SolverBase.Observables.field() <newton.solvers.SolverBase.Observables.field>`
 when the public kind differs from the field name, for example a qualified name
 such as ``"thermal:temperature"``. Each field also declares its Warp dtype and
-row frequency: the indexing domain, not how often it is updated.
+row frequency: the indexing domain, not how often it is updated. Contact-indexed
+fields use one of the :ref:`contact row domains <contact_row_layout>`.
 
 ``ObservableKind`` subclasses inherit standard and custom constants without
 modifying their parents. Class definition rejects empty or non-string public
@@ -847,22 +858,3 @@ Other custom metadata is shallow-copied.
 
 Field declarations describe runtime diagnostics and do not introduce
 USD-authorable model attributes.
-
-Contact row domains
-^^^^^^^^^^^^^^^^^^^
-
-Three experimental frequencies describe the existing contact storage layouts:
-
-* ``CONTACT_RIGID``: ``rigid_contact_max`` rigid-rigid slots.
-* ``CONTACT_SOFT``: ``soft_contact_max`` soft-rigid slots. This does not include
-  the separate soft self-contact storage.
-* ``CONTACT``: the packed sum of both capacities, used by ``contact_f`` for
-  compatibility. The soft segment begins at ``rigid_contact_max``, not at the
-  live rigid contact count.
-
-These frequencies currently describe solver observables, not builder custom
-attributes. Capacity determines allocation; live counts determine which slots
-can be read. Packed storage does not guarantee that a solver produces forces for
-both segments. :class:`~newton.sensors.SensorContact` currently consumes only
-rigid-rigid forces, using ``rigid_contact_count`` and rigid shape endpoints.
-See :ref:`vbd_contact_forces` for SolverVBD's soft-contact output.

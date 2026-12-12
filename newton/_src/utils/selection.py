@@ -2582,7 +2582,7 @@ class ArticulationView:
             actuator: Actuator instance whose DOF indices determine which
                 view DOFs are considered actuated.
             component: The component that owns the parameter — a
-                :class:`~newton.actuators.DriveBase`,
+                :class:`~newton.actuators.ActuatorControlBase`,
                 :class:`~newton.actuators.ClampingBase`,
                 :class:`~newton.actuators.MotorDC`, or
                 :class:`~newton.actuators.CommandInterfaceDelay` instance.
@@ -2644,7 +2644,7 @@ class ArticulationView:
             actuator: Actuator instance whose DOF indices determine which
                 view DOFs are considered actuated.
             component: The component that owns the parameter — a
-                :class:`~newton.actuators.DriveBase`,
+                :class:`~newton.actuators.ActuatorControlBase`,
                 :class:`~newton.actuators.ClampingBase`,
                 :class:`~newton.actuators.MotorDC`, or
                 :class:`~newton.actuators.CommandInterfaceDelay` instance.

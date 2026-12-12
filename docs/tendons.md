@@ -20,7 +20,7 @@ The route geometry follows Müller et al., *Cable Joints* (SCA 2018), and the
 Newton tendon model supports finite capstan friction at circular rollers and
 pinholes. Both {class}`~newton.solvers.SolverXPBD` and
 {class}`~newton.solvers.SolverVBD` consume the same tendon model and mutable
-routing state.
+routing state. Other built-in solvers do not simulate native tendons.
 
 ## Model construction
 
@@ -40,7 +40,7 @@ current world. Body-attached guides retain body-local offsets and axes.
 When using `add_world` or `replicate`, author world-attached routes in the source
 builder. Adding them afterward does not infer ownership from a copied body's
 world: outside a world context, new world-attached guides belong to world `-1`.
-Routes are open and do not implicitly form loops. Internal anchors are allowed;
+Routes are open and must start and end with an `ANCHOR` (the default guide type). Internal anchors are allowed;
 they prevent material transfer between their incoming and outgoing spans.
 
 ```python
@@ -132,9 +132,9 @@ Both tendon-capable solvers expose these controls:
 - `tendon_max_sweeps`: maximum capstan material-relaxation sweeps per solver
   iteration (default `256`). It accepts positive 32-bit integers; long routes
   may require a larger budget.
-- `tendon_settle_tol`: relative final capstan-force residual tolerance for
+- `tendon_settle_tol`: relative projected capstan-force residual tolerance for
   stopping sweeps early. Zero disables early-out, including the absolute tolerance.
-- `tendon_settle_atol`: absolute final capstan-force residual tolerance in
+- `tendon_settle_atol`: absolute projected capstan-force residual tolerance in
   newtons (default `1.0e-6`). Each guide must satisfy
   `error <= atol + tol * max(T_left, T_right)`. Slipping guides must reach
   the appropriate friction boundary; sticking guides must stay inside it.
@@ -142,6 +142,13 @@ Both tendon-capable solvers expose these controls:
   a depleted span cannot supply more material, but it can receive material again.
 - `tendon_activation_tol`: radius-relative activation gap for dynamic
   rollers. The default is `2.0e-3`.
+
+The sweep tolerances apply before segment rest lengths are stored as float32.
+For a taut segment, a rest-length rounding error changes the reconstructed
+elastic tension by the length error divided by compliance. When damping is
+within its stroke limits, the tension error also includes the length error
+times `damping / dt`. On stiff segments the stored forces can miss the sweep
+tolerance even after the projected forces have converged.
 
 XPBD solves tendon stretch and rolling slip as constraint rows. VBD evaluates
 the same routed material state as body force and positive-semidefinite local
@@ -158,10 +165,66 @@ torque. For pre-tension, set incoming-span `rest_length` values shorter than
 their initial free-span lengths; automatic rest lengths (`-1`) do not add
 pre-tension.
 
+VBD keeps each roller's local tangent points and capstan ratio fixed during a
+body-color sweep and evaluates segment forces at the current trial poses.
+It updates the route at the next iteration and at the accepted pose. The final
+material update does not move the bodies again, so converged material tensions
+alone do not establish that the body reactions have converged.
+
 XPBD applies `joint_linear_relaxation` to tendon stretch corrections.
 Rolling slip bounds the accumulated spin reaction and applies its change,
 including retraction when tension falls. As with other parallel XPBD
 constraints, relaxation may need adjustment for strongly coupled routes.
+
+### Checking for material failures
+
+With either sweeps or direct projection, call `solver.check_tendon_material(state_out)`
+after stepping or replaying a CUDA graph. The check synchronizes with the device,
+so call it outside graph capture. It raises `RuntimeError` with the world and tendon
+indices if material transfer failed at an accepted pose. For example, an expanding
+wrap can require more material than the tendon contains.
+
+A failed trial pose can recover before the end of the step. A failure at an accepted
+pose stays with the trajectory through later steps and `State.assign()`. Discard
+the invalid results, correct the input, and reset the tendon history before retrying.
+
+### Direct material projection (experimental)
+
+Both solvers accept `tendon_material_direct=True` to try a coupled finite-friction
+solve of each anchor-separated tendon component.
+It supports the existing linear compliance and damping law, full rolling
+transport, and dynamic circular guides. Sweeps remain the default.
+Warp 1.20 or newer avoids zero-initializing the direct solver's scratch arrays on each cold solve.
+
+If a tendon has more than 32 authored segments between anchors or an authored
+compliance below `1e-25 m/N`, it goes straight to sweeps. If a direct result fails
+its numerical or bound checks, only that tendon retries with sweeps from the
+same material allocation. With axial damping, the direct solver also checks the
+projected tensions against the elongation-based damping law and retries with
+sweeps if a guide misses tolerance. A large compliance difference between segments makes numerical
+rejection more likely, even if every compliance exceeds the minimum. The outcome
+also depends on the applied load and route; there is no fixed supported ratio
+between the largest and smallest compliance. Fallback uses `tendon_max_sweeps`, `tendon_settle_tol`,
+and `tendon_settle_atol`. Like ordinary sweeps, fallback keeps the material
+distribution reached at the sweep limit. Zero relative tolerance disables early-out.
+VBD retains its effective compliance floor. Reconstruct the solver to switch
+modes. Direct mode does not support differentiation or external rigid-body integration.
+
+An unresolved guide connection between two active spans is rejected rather than
+treated as two independent components. In particular, a zero or very short span
+at a pinhole can leave its routing direction undefined.
+
+Direct projection also reports invalid guide connections and non-finite material data
+through `check_tendon_material()`.
+
+Slack cable can have more than one zero-tension allocation. Direct keeps an
+already feasible allocation. If material must move, it minimizes the sum of
+squared transfers across the guides: a stretched middle segment between two
+equally slack neighbors draws equally from both sides. The resulting segment
+rest lengths carry over to the next step and are stored as float32.
+
+Select direct mode in Python. USD selection is tracked in
+[#5502](https://github.com/newton-physics/newton/issues/5502).
 
 ### Observing a tendon
 
@@ -292,13 +355,17 @@ and reject unsupported semantics rather than silently discard them.
 - Segment compliance applies to the straight free spans. Wrapped arc length is
   included in material transport but is not independently stretchable.
 - Free-span rest lengths are limited to at least `1.0e-6 m` during material
-  transfer and dynamic-route transitions. If enforcing this floor adds material
-  beyond float32 roundoff at the accepted pose, XPBD and VBD emit an `ERROR`
+  transfer and dynamic-route transitions. With material sweeps, if enforcing this
+  floor adds material beyond float32 roundoff at the accepted pose, XPBD and VBD emit an `ERROR`
   diagnostic identifying the tendon and added length. This can happen when
   growing wrapped arcs exhaust the available material, or material transfers
   have not converged. The diagnostic also runs during CUDA graph replay, without
   host synchronization. It does not stop the simulation or repair the material
   budget; reported rest lengths and tensions are invalid after this error.
+  Direct mode rejects incompatible material bounds, including an activation
+  whose wrapped arc exhausts the available cable. In both modes,
+  `solver.check_tendon_material(state)` raises `RuntimeError` with status
+  `BOUND_INCOMPATIBLE` for the affected world and tendon.
 - Fixed roller wraps must remain in `[0, pi]`. Zero wrap is a valid tangent
   boundary; crossing below zero or beyond pi is unsupported and emits a
   diagnostic from the accepted pose. The diagnostic does not repair the route.

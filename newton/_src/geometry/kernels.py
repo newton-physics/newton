@@ -1487,6 +1487,8 @@ def triangle_triangle_collision_detection_kernel(
     bvh_id: wp.uint64,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
+    tri_groups: wp.array[wp.int32],
+    global_group: wp.int32,
     triangle_intersecting_triangles_offsets: wp.array[wp.int32],
     # outputs
     triangle_intersecting_triangles: wp.array[wp.int32],
@@ -1494,6 +1496,7 @@ def triangle_triangle_collision_detection_kernel(
     resize_flags: wp.array[wp.int32],
 ):
     tri_index = wp.tid()
+    group = tri_groups[tri_index]
     t1_v1 = tri_indices[tri_index, 0]
     t1_v2 = tri_indices[tri_index, 1]
     t1_v3 = tri_indices[tri_index, 2]
@@ -1511,6 +1514,11 @@ def triangle_triangle_collision_detection_kernel(
     tri_index_2 = wp.int32(0)
     intersection_count = wp.int32(0)
     while wp.bvh_query_next(query, tri_index_2):
+        # Local worlds are isolated. The global group can intersect any world.
+        other_group = tri_groups[tri_index_2]
+        if group != other_group and group != global_group and other_group != global_group:
+            continue
+
         t2_v1 = tri_indices[tri_index_2, 0]
         t2_v2 = tri_indices[tri_index_2, 1]
         t2_v3 = tri_indices[tri_index_2, 2]

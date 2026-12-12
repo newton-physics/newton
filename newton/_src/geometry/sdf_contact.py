@@ -2307,7 +2307,9 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                         aabb_upper_tri,
                                         voxel_res_tri,
                                         reducer_data,
-                                        wp.static(reducer_deterministic),
+                                        # Zero stays a compile-time constant; otherwise pass the
+                                        # reducer's contact_id width.
+                                        wp.static(reducer_deterministic) * reducer_data.deterministic,
                                     )
                                     if wp.static(speculative):
                                         if dist >= inner_spatial_depth:

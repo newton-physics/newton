@@ -372,16 +372,6 @@ def parse_joint(
         d6_dof_axes = []
         linear_solref_modes: list[int] = []
         angular_solref_modes: list[int] = []
-        # print(joint_desc.jointLimits, joint_desc.jointDrives)
-        # print(joint_desc.body0)
-        # print(joint_desc.body1)
-        # print(joint_desc.jointLimits)
-        # print("Limits")
-        # for limit in joint_desc.jointLimits:
-        #     print("joint_path :", joint_path, limit.first, limit.second.lower, limit.second.upper)
-        # print("Drives")
-        # for drive in joint_desc.jointDrives:
-        #     print("joint_path :", joint_path, drive.first, drive.second.targetPosition, drive.second.targetVelocity)
 
         for limit in joint_desc.jointLimits:
             dof = limit.first

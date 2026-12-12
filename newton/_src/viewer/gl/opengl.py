@@ -1689,7 +1689,6 @@ class RendererGL:
         self.contact_normal_max_pixels = 80.0
         self.contact_force_max_pixels = 64.0
         self.contact_disk_scale = 0.85
-        self.arrow_length_scale = 1.0  # multiplier on contact-arrow world-space length
         self.joint_scale = 1.0  # multiplier on joint-axis line length
         self.com_scale = 1.0  # multiplier on COM sphere radius
         self.draw_edges = False

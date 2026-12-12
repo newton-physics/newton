@@ -321,6 +321,11 @@ def _create_ray_pipeline(
     fast_math: bool,
 ) -> wo.Pipeline:
     grid, extent, world_count = shapes.grid, shapes.extent, shapes.world_count
+    # Warp retains kernel closures. Capture only the constants needed for traversal.
+    global_planes = shapes.planes
+    planes_per_world = shapes.world_planes.shape[1]
+    has_instances = shapes.has_instances
+    traversal_count = 2 if enable_global_world and shapes.has_global_instances else 1
 
     @wp.func
     def nearest_plane(
@@ -363,9 +368,9 @@ def _create_ray_pipeline(
         normal = wp.vec3(0.0)
         # Planes first: a nearer hit shortens the traversals.
         if wp.static(enable_global_world) or ray_worlds[tid] < 0:
-            for p in range(wp.static(len(shapes.planes))):
+            for p in range(wp.static(len(global_planes))):
                 distance, shape, normal = nearest_plane(
-                    wp.static(shapes.planes[p]),
+                    wp.static(global_planes[p]),
                     shape_transforms,
                     shape_sizes,
                     origin,
@@ -375,17 +380,17 @@ def _create_ray_pipeline(
                     normal,
                 )
         if ray_worlds[tid] >= 0:
-            for p in range(wp.static(shapes.world_planes.shape[1])):
+            for p in range(wp.static(planes_per_world)):
                 si = world_planes[ray_worlds[tid], p]
                 if si >= 0:
                     distance, shape, normal = nearest_plane(
                         si, shape_transforms, shape_sizes, origin, direction, distance, shape, normal
                     )
         # Match the camera's unrolled local/global traversal (OptiX 0.3.0).
-        for i in range(wp.static(2 if enable_global_world and shapes.has_global_instances else 1)):
+        for i in range(wp.static(traversal_count)):
             world = wp.where(i == 1 or ray_worlds[tid] < 0, wp.static(world_count), ray_worlds[tid])
             interval = ray_interval(origin, direction, wp.static(extent), distance)
-            if wp.static(shapes.has_instances) and interval[1] >= interval[0]:
+            if wp.static(has_instances) and interval[1] >= interval[0]:
                 packed_origin = origin + world_offset(world, wp.static(grid), wp.static(extent))
                 query = wo.accel_query_ray(handle, packed_origin, direction, interval[1], interval[0])
                 if query.result and query.t < distance:

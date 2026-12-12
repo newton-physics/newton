@@ -56,8 +56,6 @@ GIMP_MIN_OVERLAP_FRACTION = wp.constant(1.0e-6)
 
 vec6 = wp.types.vector(length=6, dtype=wp.float32)
 mat66 = wp.types.matrix(shape=(6, 6), dtype=wp.float32)
-mat63 = wp.types.matrix(shape=(6, 3), dtype=wp.float32)
-mat36 = wp.types.matrix(shape=(3, 6), dtype=wp.float32)
 mat13 = wp.types.matrix(shape=(1, 3), dtype=wp.float32)
 mat31 = wp.types.matrix(shape=(3, 1), dtype=wp.float32)
 

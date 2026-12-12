@@ -1056,6 +1056,8 @@ class TriMeshCollisionDetector:
                 self.bvh_tris.id,
                 self.vertex_positions,
                 self.model.tri_indices,
+                self.tri_groups,
+                self.model.world_count,
                 self.triangle_intersecting_triangles_offsets,
             ],
             outputs=[

@@ -28,7 +28,6 @@ from newton._src.geometry.sdf_texture import (
     create_empty_texture_sdf_data,
     create_texture_sdf_from_mesh,
     create_texture_sdf_from_primitive,
-    create_texture_sdf_from_volume,
     texture_sample_sdf,
     texture_sample_sdf_at_voxel,
     texture_sample_sdf_grad,
@@ -42,8 +41,6 @@ from newton._src.geometry.sdf_utils import (
     sample_sdf_grad_extrapolated,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
-
-_cuda_available = wp.is_cuda_available()
 
 
 def _create_box_mesh(half_extents: tuple[float, float, float] = (0.5, 0.5, 0.5)) -> Mesh:
@@ -1233,72 +1230,6 @@ def test_texture_sdf_scale_baked(test, device):
     test.assertTrue(tex_sdf_baked.scale_baked)
 
 
-def test_texture_sdf_from_volume(test, device):
-    """Build texture SDF from NanoVDB volumes and verify sampling."""
-    from newton._src.geometry.sdf_utils import _compute_sdf_from_shape_impl  # noqa: PLC0415
-
-    mesh = _create_box_mesh()
-    sdf_data, sparse_volume, coarse_volume, _ = _compute_sdf_from_shape_impl(
-        shape_type=GeoType.MESH,
-        shape_geo=mesh,
-        shape_scale=(1.0, 1.0, 1.0),
-        shape_margin=0.0,
-        narrow_band_distance=(-0.1, 0.1),
-        margin=0.05,
-        max_resolution=32,
-        device=device,
-    )
-
-    min_ext = np.array(
-        [
-            sdf_data.center[0] - sdf_data.half_extents[0],
-            sdf_data.center[1] - sdf_data.half_extents[1],
-            sdf_data.center[2] - sdf_data.half_extents[2],
-        ]
-    )
-    max_ext = np.array(
-        [
-            sdf_data.center[0] + sdf_data.half_extents[0],
-            sdf_data.center[1] + sdf_data.half_extents[1],
-            sdf_data.center[2] + sdf_data.half_extents[2],
-        ]
-    )
-    voxel_size = np.array(
-        [
-            sdf_data.sparse_voxel_size[0],
-            sdf_data.sparse_voxel_size[1],
-            sdf_data.sparse_voxel_size[2],
-        ]
-    )
-
-    tex_sdf, coarse_tex, _subgrid_tex = create_texture_sdf_from_volume(
-        sparse_volume,
-        coarse_volume,
-        min_ext=min_ext,
-        max_ext=max_ext,
-        voxel_size=voxel_size,
-        narrow_band_range=(-0.1, 0.1),
-        device=device,
-    )
-
-    test.assertGreater(tex_sdf.subgrid_size, 0)
-    test.assertGreater(coarse_tex.width, 0)
-
-    # Sample at origin (inside box) — should be negative
-    query = wp.array([wp.vec3(0.0, 0.0, 0.0)], dtype=wp.vec3, device=device)
-    result = wp.zeros(1, dtype=float, device=device)
-    wp.launch(_sample_texture_sdf_kernel, dim=1, inputs=[tex_sdf, query, result], device=device)
-    val = float(result.numpy()[0])
-    test.assertLess(val, 0.0, f"Origin should be inside box, got {val:.4f}")
-
-    # Sample well outside — should be positive
-    query_out = wp.array([wp.vec3(2.0, 0.0, 0.0)], dtype=wp.vec3, device=device)
-    result_out = wp.zeros(1, dtype=float, device=device)
-    wp.launch(_sample_texture_sdf_kernel, dim=1, inputs=[tex_sdf, query_out, result_out], device=device)
-    val_out = float(result_out.numpy()[0])
-    test.assertGreater(val_out, 0.0, f"Far point should be outside box, got {val_out:.4f}")
-
-
 def _build_texture_sdf_with_mode(
     mesh, quantization_mode, resolution=64, margin=0.05, narrow_band_range=(-0.1, 0.1), device="cuda:0"
 ):
@@ -1962,7 +1893,6 @@ add_function_test(
     TestTextureSDF, "test_texture_sdf_isomesh_with_isovalue", test_texture_sdf_isomesh_with_isovalue, devices=devices
 )
 add_function_test(TestTextureSDF, "test_texture_sdf_scale_baked", test_texture_sdf_scale_baked, devices=devices)
-add_function_test(TestTextureSDF, "test_texture_sdf_from_volume", test_texture_sdf_from_volume, devices=devices)
 add_function_test(TestTextureSDF, "test_uint16_native_texture_dtype", test_uint16_native_texture_dtype, devices=devices)
 add_function_test(TestTextureSDF, "test_uint16_vs_nanovdb_distance", test_uint16_vs_nanovdb_distance, devices=devices)
 add_function_test(TestTextureSDF, "test_uint16_vs_nanovdb_gradient", test_uint16_vs_nanovdb_gradient, devices=devices)

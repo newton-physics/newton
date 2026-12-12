@@ -244,14 +244,14 @@ class LLTBlockedRCMTraversalSolver(LLTBlockedRCMSolver):
         )
 
     @override
-    def _solve_impl(self, b: wp.array[Any], x: wp.array[Any]) -> None:
+    def _solve_impl(self, b: wp.array[Any], x: wp.array[Any], active_dim: wp.array[wp.int32] | None = None) -> None:
         info = self._operator.info
         # Solve L L^T x_hat = P b over the nonzero tiles and scatter x_hat -> x.
         wp.launch_tiled(
             self._traversal_solve_kernel,
             dim=info.num_blocks,
             inputs=[
-                info.dim,
+                info.dim if active_dim is None else active_dim,
                 self._stride(),
                 info.vio,
                 self._tpo,

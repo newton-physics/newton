@@ -3,8 +3,6 @@
 
 """Provides utilities to efficiently compare discrete information across worlds."""
 
-from __future__ import annotations
-
 from collections.abc import Iterable
 from dataclasses import dataclass
 
