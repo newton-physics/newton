@@ -326,8 +326,9 @@ class ParticleStreaming:
         anchor_worlds = model.body_world.numpy()[indices]
         if np.any((anchor_worlds >= 0) & (anchor_worlds != np.arange(world_count))):
             raise ValueError("Each streaming anchor must belong to its pool's world.")
+        # In a coupled solver the given state is the MPM entry's, which holds only that entry's bodies.
         solver._validate_reset_array(
-            state.body_q, name="body_q", shape=(model.body_count,), dtype=wp.transform, device=device
+            state.body_q, name="body_q", shape=(solver.model.body_count,), dtype=wp.transform, device=device
         )
         self.body_indices = wp.array(indices, dtype=int, device=device)
 
