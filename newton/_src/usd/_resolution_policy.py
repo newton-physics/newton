@@ -15,6 +15,7 @@ from ..sim.enums import FRICTION_TORSIONAL_BIT, JointTargetMode, ShapeFrictionMo
 from ..solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT, SOLREF_MODE_RAW
 from . import utils as usd
 from .schema_resolver import PrimType, SchemaResolver, SchemaResolverManager
+from .schemas import SchemaResolverMjc
 
 if TYPE_CHECKING:
     from pxr import Usd, UsdPhysics
@@ -756,3 +757,58 @@ def _resolve_shape_shell(
         inertia_margin = margin_val
 
     return shape_is_solid, inertia_margin, shell_thickness_val
+
+
+def _resolve_mesh_inertia(prim: Usd.Prim, resolver: SchemaResolverManager, *, verbose: bool) -> tuple[str | None, int]:
+    """Resolve MuJoCo mesh inertia mode and authored hull vertex limit in resolver priority order.
+
+    An unauthored mode falls back to the inference of MuJoCo's USD decoder on meshes with ``MjcMeshCollisionAPI``,
+    ``NewtonMeshCollisionAPI`` or ``NewtonMassAPI``: ``(None, 0)`` for a shell mass model, which keeps Newton's
+    thickness-based shell inertia, ``"convex"`` for ``physics:approximation = "convexHull"``, and ``"exact"`` otherwise.
+    """
+    from ..utils.import_mjcf import _MESH_INERTIA_MODES  # noqa: PLC0415
+
+    mass_model_resolved = False
+    for idx, r in enumerate(resolver.resolvers):
+        mode = r.get_value(prim, PrimType.SHAPE, "mesh_inertia")
+        if mode is not None:
+            resolver._collect_on_first_use(r, prim)
+            if mode not in _MESH_INERTIA_MODES:
+                raise ValueError(
+                    f"USD mesh {prim.GetPath()} has unsupported mjc:inertia {mode!r}; "
+                    f"expected one of {sorted(_MESH_INERTIA_MODES)}."
+                )
+            hullvert = int(resolver.get_value(prim, PrimType.SHAPE, "max_hull_vertices", default=-1, verbose=verbose))
+            return mode, max(hullvert, 0)
+        if not mass_model_resolved:
+            mass_model = r.get_value(prim, PrimType.SHAPE, "mass_model")
+            if mass_model is not None:
+                mass_model_resolved = True
+                if mass_model == "shell" or any(
+                    later.get_value(prim, PrimType.SHAPE, "mesh_inertia") is not None
+                    for later in resolver.resolvers[idx + 1 :]
+                ):
+                    resolver._collect_on_first_use(r, prim)
+                    return None, 0
+
+    # MuJoCo's USD decoder infers the mode for meshes carrying any of these schemas.
+    if (
+        prim
+        and prim.IsValid()
+        and any(
+            usd.has_applied_api_schema(prim, schema)
+            for schema in ("MjcMeshCollisionAPI", "NewtonMeshCollisionAPI", "NewtonMassAPI")
+        )
+    ):
+        for r in resolver.resolvers:
+            if isinstance(r, SchemaResolverMjc):
+                resolver._collect_on_first_use(r, prim)
+                approximation = usd.get_attribute(prim, "physics:approximation", None)
+                fallback_mode = (
+                    "convex" if isinstance(approximation, str) and approximation.lower() == "convexhull" else "exact"
+                )
+                hullvert = int(
+                    resolver.get_value(prim, PrimType.SHAPE, "max_hull_vertices", default=-1, verbose=verbose)
+                )
+                return fallback_mode, max(hullvert, 0)
+    return None, 0
