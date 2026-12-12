@@ -1833,7 +1833,7 @@ def test_same_body_filter_is_inherent(test, device):
         test.assertEqual(model.shape_collision_filter_pairs, set())
         expected_pairs = {(shape_a, shape_c), (shape_b, shape_c)}
 
-        for broad_phase in ("explicit", "nxn", "sap"):
+        for broad_phase in ("explicit", "nxn", "sap", "tree"):
             pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase)
             contacts = pipeline.contacts()
             pipeline.collide(model.state(), contacts)
@@ -1857,6 +1857,13 @@ add_function_test(
     test_shape_collision_filter_pairs,
     devices=devices,
     broad_phase="sap",
+)
+add_function_test(
+    TestCollisionPipelineFilterPairs,
+    "test_shape_collision_filter_pairs_tree",
+    test_shape_collision_filter_pairs,
+    devices=devices,
+    broad_phase="tree",
 )
 add_function_test(
     TestCollisionPipelineFilterPairs,
@@ -2322,7 +2329,7 @@ def test_rigid_contact_normal_sphere_sphere(test, device, broad_phase: str):
                 )
 
 
-for bp_name in ("explicit", "nxn", "sap"):
+for bp_name in ("explicit", "nxn", "sap", "tree"):
     add_function_test(
         TestRigidContactNormal,
         f"test_rigid_contact_normal_sphere_sphere_{bp_name}",

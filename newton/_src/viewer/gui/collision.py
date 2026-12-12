@@ -241,9 +241,12 @@ class CollisionInspector:
         for i, (name, pipeline) in enumerate(self.pipelines):
             parent = ("collision_pipeline", i)
             self._node(parent, name.replace("_", " ").capitalize(), self.root)
-            mode = {"nxn": "All pairs", "sap": "Sweep and prune", "explicit": "Explicit pairs"}[
-                pipeline.broad_phase_mode
-            ]
+            mode = {
+                "nxn": "All pairs",
+                "sap": "Sweep and prune",
+                "tree": "Implicit tree",
+                "explicit": "Explicit pairs",
+            }[pipeline.broad_phase_mode]
             self._node(("collision_broad", i), f"Broadphase · {mode}", parent)
             self._node(("collision_narrow", i), "Narrowphase", parent)
             if paused and ws._at_live_frame():

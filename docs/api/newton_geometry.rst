@@ -15,6 +15,7 @@ newton.geometry
 
    BroadPhaseAllPairs
    BroadPhaseExplicit
+   BroadPhaseImplicitTree
    BroadPhaseSAP
    DeformableVisualMesh
    DeformableVisuals

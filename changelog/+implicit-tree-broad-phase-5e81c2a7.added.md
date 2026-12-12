@@ -1,0 +1,1 @@
+Add the experimental `newton.geometry.BroadPhaseImplicitTree` and `CollisionPipeline(broad_phase="tree")`. The tree rebuilds a bounding volume hierarchy on every collision update and can speed up candidate-pair generation in worlds with thousands of shapes, such as piles.
