@@ -502,6 +502,9 @@ must consist of unit-length, mutually orthogonal axes. Both families must
 use the same orthonormal frame, so every linear axis must be parallel or
 perpendicular to every angular axis. Either direction along a frame axis
 is allowed. Omitted degrees of freedom are locked.
+All rigid joint types except free, spherical, and rod joints use the same
+internal D6 layout. The coordinates, rates, and efforts remain in the authored
+axis order.
 On models with D6 joints, issue ``ModelFlags.JOINT_PROPERTIES`` notifications
 outside CUDA graph capture so Kamino can validate axis updates.
 
@@ -524,7 +527,7 @@ When a reset reconstructs joint coordinates from body poses, Kamino uses the
 requested joint or actuator coordinates to select equivalent angle sets and
 quaternion signs.
 When preserving body poses, it uses ``state.joint_q``. Joints without a
-supplied reference use the model's initial coordinates. General D6 joints
+supplied reference use the model's initial coordinates. D6 joints
 use the angle reference when ``rotation_correction`` is ``"twopi"`` or
 ``"continuous"``. At gimbal lock, Kamino adjusts the outer-angle split when
 needed to represent the body angular velocity and uses the minimum-norm split

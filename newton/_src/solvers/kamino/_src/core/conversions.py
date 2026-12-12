@@ -27,7 +27,6 @@ from .geometry import GeometriesModel
 from .joints import (
     JOINT_QMAX,
     JOINT_QMIN,
-    D6JointAxes,
     DofActuationPath,
     JointActuationType,
     JointDoFType,
@@ -38,6 +37,7 @@ from .joints import (
     has_effort_cts_wp,
     has_friction_cts_wp,
     has_rod_dynamic_cts_wp,
+    pack_d6_layout,
 )
 from .shapes import max_contacts_for_shape_pair
 from .size import SizeKamino
@@ -82,13 +82,10 @@ class StructuralUpdateViolation(IntEnum):
     ACTUATION_PARTITION = 2
     INVALID_TARGET_MODE = 3
     NONORTHONORMAL_AXES = 4
-    GIMBAL_HANDEDNESS = 5
-    IMMOVABILITY_FLIP = 6
-    FRICTION_CTS = 7
-    EFFORT_CTS = 8
-    CARTESIAN_HANDEDNESS = 9
-    CYLINDRICAL_AXES = 10
-    D6_AXIS_FRAME = 11
+    IMMOVABILITY_FLIP = 5
+    FRICTION_CTS = 6
+    EFFORT_CTS = 7
+    D6_AXIS_FRAME = 8
 
 
 ###
@@ -330,7 +327,7 @@ def validate_joint_axes_kernel(
     joint = wp.tid()
     dof_type = joint_dof_type[joint]
     dof_start = joint_qd_start[joint]
-    if dof_type == JointDoFType.D6 or dof_type == JointDoFType.CYLINDRICAL:
+    if dof_type == JointDoFType.D6:
         linear_count = joint_dof_dim[joint, 0]
         angular_count = joint_dof_dim[joint, 1]
         start = dof_start
@@ -346,64 +343,16 @@ def validate_joint_axes_kernel(
                         wp.atomic_min(violations, StructuralUpdateViolation.NONORTHONORMAL_AXES, joint)
                         return
             start += count
-        if dof_type == JointDoFType.CYLINDRICAL:
-            if wp.length_sq(joint_axis[dof_start] - joint_axis[dof_start + 1]) > 1.0e-12:
-                wp.atomic_min(violations, StructuralUpdateViolation.CYLINDRICAL_AXES, joint)
-        else:
-            for i in range(linear_count):
-                linear_axis = joint_axis[dof_start + i]
-                for j in range(angular_count):
-                    angular_axis = joint_axis[dof_start + linear_count + j]
-                    if (
-                        wp.abs(wp.dot(linear_axis, angular_axis)) > 1.0e-6
-                        and wp.length_sq(wp.cross(linear_axis, angular_axis)) > 1.0e-12
-                    ):
-                        wp.atomic_min(violations, StructuralUpdateViolation.D6_AXIS_FRAME, joint)
-                        return
-        return
-
-    is_universal = dof_type == JointDoFType.UNIVERSAL
-    is_gimbal = dof_type == JointDoFType.GIMBAL or dof_type == JointDoFType.GIMBAL_LEFT_HANDED
-    is_cartesian = dof_type == JointDoFType.CARTESIAN
-    if not is_universal and not is_gimbal and not is_cartesian:
-        return
-
-    axis_0 = joint_axis[dof_start]
-    axis_1 = joint_axis[dof_start + 1]
-    valid = (
-        wp.isfinite(axis_0[0])
-        and wp.isfinite(axis_0[1])
-        and wp.isfinite(axis_0[2])
-        and wp.isfinite(axis_1[0])
-        and wp.isfinite(axis_1[1])
-        and wp.isfinite(axis_1[2])
-        and wp.abs(wp.dot(axis_0, axis_0) - 1.0) <= 1.0e-6
-        and wp.abs(wp.dot(axis_1, axis_1) - 1.0) <= 1.0e-6
-        and wp.abs(wp.dot(axis_0, axis_1)) <= 1.0e-6
-    )
-    if is_gimbal or is_cartesian:
-        axis_2 = joint_axis[dof_start + 2]
-        valid = (
-            valid
-            and wp.isfinite(axis_2[0])
-            and wp.isfinite(axis_2[1])
-            and wp.isfinite(axis_2[2])
-            and wp.abs(wp.dot(axis_2, axis_2) - 1.0) <= 1.0e-6
-            and wp.abs(wp.dot(axis_0, axis_2)) <= 1.0e-6
-            and wp.abs(wp.dot(axis_1, axis_2)) <= 1.0e-6
-        )
-        if valid:
-            left_handed = wp.dot(wp.cross(axis_0, axis_1), axis_2) < 0.0
-            if is_cartesian:
-                # The Cartesian joint frame is built from the three axes, so they must form a rotation.
-                if left_handed:
-                    wp.atomic_min(violations, StructuralUpdateViolation.CARTESIAN_HANDEDNESS, joint)
+        for i in range(linear_count):
+            linear_axis = joint_axis[dof_start + i]
+            for j in range(angular_count):
+                angular_axis = joint_axis[dof_start + linear_count + j]
+                if (
+                    wp.abs(wp.dot(linear_axis, angular_axis)) > 1.0e-6
+                    and wp.length_sq(wp.cross(linear_axis, angular_axis)) > 1.0e-12
+                ):
+                    wp.atomic_min(violations, StructuralUpdateViolation.D6_AXIS_FRAME, joint)
                     return
-            elif left_handed != (dof_type == JointDoFType.GIMBAL_LEFT_HANDED):
-                wp.atomic_min(violations, StructuralUpdateViolation.GIMBAL_HANDEDNESS, joint)
-                return
-    if not valid:
-        wp.atomic_min(violations, StructuralUpdateViolation.NONORTHONORMAL_AXES, joint)
 
 
 @wp.kernel
@@ -507,7 +456,6 @@ def joint_conversion_kernel(
     model_joint_dof_dim: wp.array2d[wp.int32],
     model_joint_q_start: wp.array[wp.int32],
     model_joint_qd_start: wp.array[wp.int32],
-    model_joint_axis: wp.array[wp.vec3f],
     model_joint_target_mode: wp.array[wp.int32],
     model_joint_target_ke: wp.array[wp.float32],
     model_joint_target_kd: wp.array[wp.float32],
@@ -539,10 +487,7 @@ def joint_conversion_kernel(
     q_count_j = model_joint_q_start[joint_id + 1] - model_joint_q_start[joint_id]
     dofs_start_j = model_joint_qd_start[joint_id]
     qd_count_j = model_joint_qd_start[joint_id + 1] - dofs_start_j
-    dof_axes_j = mat63f()
-    for i in range(wp.min(qd_count_j, 6)):
-        dof_axes_j[i] = model_joint_axis[dofs_start_j + i]
-    dof_type_j = JointDoFType.from_newton_wp(type_j, q_count_j, qd_count_j, dof_dim_j, dof_axes_j)
+    dof_type_j = JointDoFType.from_newton_wp(type_j, q_count_j, qd_count_j, dof_dim_j)
     joint_dof_type[joint_id] = dof_type_j
     if dof_type_j < 0:
         return
@@ -624,6 +569,46 @@ def joint_conversion_kernel(
         joint_num_bounded_cts[joint_id] = num_friction_cts_j + num_effort_cts_j
 
 
+@wp.func
+def _fold_d6_layout(axes: mat63f, linear_count: int, angular_count: int) -> tuple[wp.mat33f, int]:
+    # Complete both families in the same frame. With fewer than two angular
+    # axes, use a linear axis if available to fix the remaining orientation.
+    chart = wp.identity(3, dtype=wp.float32)
+    left_handed = False
+    if angular_count == 0:
+        chart = complete_joint_axis_basis(axes, 0, wp.min(linear_count, 2))
+    elif angular_count == 1:
+        chart = complete_joint_axis_basis(axes, linear_count, 1)
+        first = wp.vec3f(chart[:, 0])
+        for i in range(linear_count):
+            cross = wp.cross(first, axes[i])
+            if wp.length_sq(cross) > 0.5:
+                third = wp.normalize(cross)
+                chart = wp.matrix_from_cols(first, wp.cross(third, first), third)
+                break
+    elif angular_count == 2:
+        first = wp.normalize(axes[linear_count])
+        middle = wp.normalize(wp.cross(axes[linear_count + 1], first))
+        chart = wp.matrix_from_cols(first, middle, wp.cross(first, middle))
+    else:
+        first = wp.normalize(axes[linear_count])
+        third = wp.normalize(wp.cross(first, axes[linear_count + 1]))
+        chart = wp.matrix_from_cols(first, wp.cross(third, first), third)
+        left_handed = wp.dot(third, axes[linear_count + 2]) < 0.0
+
+    # Snap the authored linear axes to signed coordinate axes before completing
+    # the locked directions. Validation has already checked the shared frame.
+    linear_axes = mat63f()
+    for i in range(linear_count):
+        local = wp.transpose(chart) @ axes[i]
+        slot = int(wp.argmax(wp.abs(local)))
+        axis = wp.vec3f(0.0)
+        axis[slot] = wp.sign(local[slot])
+        linear_axes[i] = axis
+    linear_basis = complete_joint_axis_basis(linear_axes, 0, linear_count)
+    return chart, pack_d6_layout(linear_count, angular_count, left_handed, linear_basis)
+
+
 @wp.kernel
 def joint_frame_conversion_kernel(
     # Inputs:
@@ -642,7 +627,7 @@ def joint_frame_conversion_kernel(
     joint_F_r_F: wp.array[wp.vec3f],
     joint_X_B: wp.array[wp.mat33f],
     joint_X_F: wp.array[wp.mat33f],
-    joint_d6_axes: wp.array[D6JointAxes],
+    joint_d6_layout: wp.array[wp.int32],
 ):
     # Retrieve the joint index
     joint_id = wp.tid()
@@ -673,26 +658,10 @@ def joint_frame_conversion_kernel(
         dof_axes_j[i] = model_joint_axis[dofs_start_j + i]
     R_axis_j = JointDoFType.axes_matrix_from_joint_type(dof_type_j, dof_axes_j)
     if dof_type_j == JointDoFType.D6:
-        axes = D6JointAxes()
-        axes.linear_count = model_joint_dof_dim[joint_id, 0]
-        axes.angular_count = model_joint_dof_dim[joint_id, 1]
-        axes.linear = complete_joint_axis_basis(dof_axes_j, 0, axes.linear_count)
-        axes.third_axis_sign = 1.0
-        if axes.angular_count == 2:
-            # Complete the intrinsic XYZ chart with the locked angle in the middle.
-            first = dof_axes_j[axes.linear_count]
-            last = dof_axes_j[axes.linear_count + 1]
-            axes.angular = wp.matrix_from_cols(first, wp.cross(last, first), last)
-        elif axes.angular_count == 3:
-            first = dof_axes_j[axes.linear_count]
-            second = dof_axes_j[axes.linear_count + 1]
-            third = wp.cross(first, second)
-            if wp.dot(third, dof_axes_j[axes.linear_count + 2]) < 0.0:
-                axes.third_axis_sign = -1.0
-            axes.angular = wp.matrix_from_cols(first, second, third)
-        else:
-            axes.angular = complete_joint_axis_basis(dof_axes_j, axes.linear_count, axes.angular_count)
-        joint_d6_axes[joint_id] = axes
+        R_axis_j, layout = _fold_d6_layout(
+            dof_axes_j, model_joint_dof_dim[joint_id, 0], model_joint_dof_dim[joint_id, 1]
+        )
+        joint_d6_layout[joint_id] = layout
     X_B_j = wp.quat_to_matrix(q_p_j) @ R_axis_j
     X_F_j = wp.quat_to_matrix(q_c_j) @ R_axis_j
 
@@ -1204,12 +1173,9 @@ def validate_model_structural_updates(
     - :attr:`StructuralUpdateViolation.ACTUATION_PARTITION`: passive/actuated partition changed
     - :attr:`StructuralUpdateViolation.INVALID_TARGET_MODE`: unsupported target-mode combination
     - :attr:`StructuralUpdateViolation.NONORTHONORMAL_AXES`: nonorthonormal D6 axis bases
-    - :attr:`StructuralUpdateViolation.GIMBAL_HANDEDNESS`: gimbal axis handedness changed
     - :attr:`StructuralUpdateViolation.IMMOVABILITY_FLIP`: a body's Kamino immovability status changed
     - :attr:`StructuralUpdateViolation.FRICTION_CTS`: joint friction constraint topology changed
     - :attr:`StructuralUpdateViolation.EFFORT_CTS`: effort-row topology changed
-    - :attr:`StructuralUpdateViolation.CARTESIAN_HANDEDNESS`: Cartesian axes changed handedness
-    - :attr:`StructuralUpdateViolation.CYLINDRICAL_AXES`: cylindrical axes became distinct
     - :attr:`StructuralUpdateViolation.D6_AXIS_FRAME`: linear and angular axes do not share an orthonormal frame
 
     An entry equal to the maximum of the body, joint, and DoF counts indicates that no
@@ -1370,39 +1336,33 @@ def _validate_joint_axes(
     violations_np = violations.numpy()
     invalid_joint = int(violations_np[StructuralUpdateViolation.NONORTHONORMAL_AXES])
     if invalid_joint < model.joint_count:
-        raise ValueError(
-            f"Invalid joint configuration for SolverKamino:\n"
-            f"  - joint {invalid_joint} ({model.joint_label[invalid_joint]!r}): "
-            "universal, Cartesian, and gimbal axes must be unit length and orthogonal. "
-            "D6 linear and angular bases must each be orthonormal."
-        )
+        raise ValueError(d6_axis_error(model, invalid_joint, shared_frame=False))
     invalid_joint = int(violations_np[StructuralUpdateViolation.D6_AXIS_FRAME])
     if invalid_joint < model.joint_count:
-        raise ValueError(d6_axis_frame_error(model, invalid_joint))
-    invalid_joint = int(violations_np[StructuralUpdateViolation.GIMBAL_HANDEDNESS])
-    if invalid_joint < model.joint_count:
-        raise ValueError(
-            f"Invalid joint configuration for SolverKamino:\n"
-            f"  - joint {invalid_joint} ({model.joint_label[invalid_joint]!r}): "
-            "gimbal axes must preserve the solver's original handedness"
-        )
-    invalid_joint = int(violations_np[StructuralUpdateViolation.CARTESIAN_HANDEDNESS])
-    if invalid_joint < model.joint_count:
-        raise ValueError(
-            f"Invalid joint configuration for SolverKamino:\n"
-            f"  - joint {invalid_joint} ({model.joint_label[invalid_joint]!r}): "
-            "three translational axes must form a right-handed set, unlike those of a USD D6 joint "
-            "whose physics:body1 is the world"
-        )
+        raise ValueError(d6_axis_error(model, invalid_joint, shared_frame=True))
 
 
-def d6_axis_frame_error(model: Model, joint: int) -> str:
+def d6_axis_error(model: Model, joint: int, *, shared_frame: bool) -> str:
     """Describe the rejected D6 layout and preserve its authored label."""
     linear, angular = model.joint_dof_dim.numpy()[joint]
+    layout = {
+        (0, 0): "fixed",
+        (1, 0): "prismatic",
+        (0, 1): "revolute",
+        (0, 2): "universal",
+        (0, 3): "gimbal",
+        (3, 0): "Cartesian",
+    }.get((linear, angular), "D6")
+    axis_family = layout[0].upper() + layout[1:]
+    reason = (
+        f"{axis_family} linear and angular axes must use the same orthonormal frame."
+        if shared_frame
+        else f"{axis_family} axes must be unit length and orthogonal within each linear or angular basis."
+    )
     return (
         f"Invalid joint configuration for SolverKamino:\n"
-        f"  - joint {joint} ({model.joint_label[joint]!r}, D6 with {linear} linear and {angular} angular DoFs): "
-        "D6 linear and angular axes must use the same orthonormal frame."
+        f"  - joint {joint} ({model.joint_label[joint]!r}, {layout} with {linear} linear and {angular} angular DoFs): "
+        f"{reason}"
     )
 
 
@@ -1441,7 +1401,7 @@ def convert_model_joint_transforms(model: Model, joints: JointsModel) -> None:
             joints.F_r_Fj,
             joints.X_Bj,
             joints.X_Fj,
-            joints.d6_axes,
+            joints.d6_layout,
         ],
         device=model.device,
     )
@@ -1672,7 +1632,6 @@ def convert_joints(
             model.joint_dof_dim,
             model.joint_q_start,
             model.joint_qd_start,
-            model.joint_axis,
             model.joint_target_mode,
             model.joint_target_ke,
             model.joint_target_kd,
@@ -1705,7 +1664,7 @@ def convert_joints(
         raise ValueError(f"Unsupported joint layout for SolverKamino at joint {joint} ({model.joint_label[joint]!r}).")
     _warn_ignored_free_joint_friction(model, joint_dof_type_np)
     d6_axis_count = model.joint_count if np.any(joint_dof_type_np == JointDoFType.D6) else 0
-    joint_d6_axes = wp.empty(d6_axis_count, dtype=D6JointAxes, device=model.device)
+    joint_d6_layout = wp.empty(d6_axis_count, dtype=wp.int32, device=model.device)
 
     axis_validation_violations = wp.empty(len(StructuralUpdateViolation), dtype=wp.int32, device=model.device)
     _validate_joint_axes(model, joint_dof_type, axis_validation_violations)
@@ -1730,7 +1689,7 @@ def convert_joints(
             joint_F_r_F,
             joint_X_B,
             joint_X_F,
-            joint_d6_axes,
+            joint_d6_layout,
         ],
         device=model.device,
     )
@@ -2094,7 +2053,7 @@ def convert_joints(
 
     # Joints
     model_joints = JointsModel(
-        d6_axes=joint_d6_axes,
+        d6_layout=joint_d6_layout,
         num_joints=model.joint_count,
         label=model.joint_label,
         wid=model.joint_world,

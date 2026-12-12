@@ -14,7 +14,7 @@ from functools import cache
 
 import warp as wp
 
-from ...core.joints import D6JointAxes, JointActuationType, JointCorrectionMode, JointDoFType
+from ...core.joints import JointActuationType, JointCorrectionMode, JointDoFType, d6_layout_linear_count
 from ...core.math import compute_body_pose_update_with_logmap, contact_wrench_matrix_from_points
 from ...core.types import mat36f, mat66f, vec6f
 from ...geometry.contacts import ContactMode
@@ -1041,7 +1041,7 @@ def make_update_proximal_structural_multipliers_kernel(correction: JointCorrecti
         rotation_tolerance: wp.float32,
         model_joints_wid: wp.array[wp.int32],
         model_joints_dof_type: wp.array[wp.int32],
-        model_joints_d6_axes: wp.array[D6JointAxes],
+        model_joints_d6_layout: wp.array[wp.int32],
         model_joints_coords_offset: wp.array[wp.int32],
         model_joints_dofs_offset: wp.array[wp.int32],
         model_joints_kinematic_cts_offset: wp.array[wp.int32],
@@ -1104,9 +1104,7 @@ def make_update_proximal_structural_multipliers_kernel(correction: JointCorrecti
 
         # Evaluate the exact joint residual at the candidate poses
         dof_type = model_joints_dof_type[jid]
-        full_position_block = (
-            dof_type == JointDoFType.FIXED or dof_type == JointDoFType.REVOLUTE or dof_type == JointDoFType.SPHERICAL
-        )
+        full_position_block = dof_type == JointDoFType.SPHERICAL
         a_pose = wp.transform_identity(dtype=wp.float32)
         if bid_a >= 0:
             a_pose = compute_body_pose_update_with_logmap(
@@ -1133,7 +1131,7 @@ def make_update_proximal_structural_multipliers_kernel(correction: JointCorrecti
         )
         wp.static(make_write_joint_data(correction))(
             dof_type,
-            model_joints_d6_axes,
+            model_joints_d6_layout,
             jid,
             row_begin,
             model_joints_dofs_offset[jid],
@@ -1162,7 +1160,7 @@ def make_update_proximal_structural_multipliers_kernel(correction: JointCorrecti
         if full_position_block:
             position_rows = 3
         elif dof_type == JointDoFType.D6:
-            position_rows = 3 - model_joints_d6_axes[jid].linear_count
+            position_rows = 3 - d6_layout_linear_count(model_joints_d6_layout[jid])
 
         # Update the multipliers of the joint rows, and the multiplier impulses on its bodies
         residual_max = wp.float32(0.0)

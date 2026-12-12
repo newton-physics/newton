@@ -658,7 +658,7 @@ class SolverKaminoImpl(SolverBase):
             actuator_u = config.body_velocities.actuator_u
         use_actuator_q_ref = (
             self._solver_fk is not None
-            and self._solver_fk.has_actuated_d6_or_gimbal
+            and self._solver_fk.has_actuated_d6
             and joint_q is None
             and actuator_q is None
             and (joint_u is not None or actuator_u is not None)

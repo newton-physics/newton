@@ -5,18 +5,14 @@
 
 import warp as wp
 
-from ..core.joints import D6JointAxes, JointCorrectionMode, JointDoFType
+from ..core.joints import JointCorrectionMode, JointDoFType
 from ..core.model import ModelKamino
 from ..core.state import StateKamino
 from ..kinematics.joints import (
-    align_locked_gimbal_coords_to_velocity,
     com_relative_twist,
     compute_joint_pose_and_relative_motion,
     correct_joint_coords_in_place,
     get_joint_coords_mapping_function,
-    map_gimbal_angular_velocity_to_rates,
-    select_gimbal_coords,
-    universal_intermediary_axes,
     write_d6_joint_motion,
 )
 
@@ -81,36 +77,18 @@ def make_compute_and_write_joint_coords(dof_type: JointDoFType):
 def make_compute_and_write_joint_vel(dof_type: JointDoFType):
     """
     Generate a function computing the dof-space joint velocity, from the joint-frame relative
-    body velocity (and from the joint-frame relative body orientation, for universal joints).
+    body velocity.
     """
     num_dofs = dof_type.num_dofs
     assert num_dofs > 0
     dof_axes = dof_type.dofs_axes
-    third_axis_sign = -1.0 if dof_type == JointDoFType.GIMBAL_LEFT_HANDED else 1.0
 
     @wp.func
     def _compute_and_write_joint_vel(
-        q_j: wp.quatf,
         u_j: wp.spatial_vectorf,
         dofs_offset: wp.int32,
         joint_u: wp.array[wp.float32],
     ):
-        # Convert angular velocity to intermediary body frame for universal joint
-        if wp.static(dof_type == JointDoFType.UNIVERSAL):
-            axes = universal_intermediary_axes(q_j)
-            omega_intermediary = wp.transpose(axes) @ wp.spatial_bottom(u_j)
-            u_j = wp.spatial_vectorf(*wp.spatial_top(u_j), *omega_intermediary)
-
-        if wp.static(dof_type == JointDoFType.GIMBAL or dof_type == JointDoFType.GIMBAL_LEFT_HANDED):
-            rates = map_gimbal_angular_velocity_to_rates(
-                wp.vec3f(joint_u[dofs_offset], joint_u[dofs_offset + 1], joint_u[dofs_offset + 2]),
-                wp.spatial_bottom(u_j),
-                third_axis_sign,
-            )
-            for i in range(3):
-                joint_u[dofs_offset + i] = rates[i]
-            return
-
         # Write out joint velocity (=components of relative velocity along unconstrained axes)
         for i in range(num_dofs):
             joint_u[dofs_offset + i] = u_j[dof_axes[i]]
@@ -130,66 +108,15 @@ def _compute_and_write_joint_coords_and_vel(
     joint_q: wp.array[wp.float32],
     joint_u: wp.array[wp.float32],
 ):
-    if dof_type == JointDoFType.CARTESIAN:
-        wp.static(make_compute_and_write_joint_coords(JointDoFType.CARTESIAN))(
-            r_j, q_j, coords_offset, joint_q_ref, joint_q
-        )
-        wp.static(make_compute_and_write_joint_vel(JointDoFType.CARTESIAN))(q_j, u_j, dofs_offset, joint_u)
-
-    elif dof_type == JointDoFType.CYLINDRICAL:
-        wp.static(make_compute_and_write_joint_coords(JointDoFType.CYLINDRICAL))(
-            r_j, q_j, coords_offset, joint_q_ref, joint_q
-        )
-        wp.static(make_compute_and_write_joint_vel(JointDoFType.CYLINDRICAL))(q_j, u_j, dofs_offset, joint_u)
-
-    elif dof_type == JointDoFType.FIXED:
-        pass  # 0 coords and dofs
-
-    elif dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD:
+    if dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD:
         wp.static(make_compute_and_write_joint_coords(JointDoFType.FREE))(r_j, q_j, coords_offset, joint_q_ref, joint_q)
-        wp.static(make_compute_and_write_joint_vel(JointDoFType.FREE))(q_j, u_j, dofs_offset, joint_u)
-
-    elif dof_type == JointDoFType.GIMBAL or dof_type == JointDoFType.GIMBAL_LEFT_HANDED:
-        # Gimbal resets use select_gimbal_coords and reuse those coords for rate mapping in one step.
-        # Keep this inline so the shared make_compute_and_write_joint_* factories stay decoupled.
-        third_axis_sign = 1.0
-        if dof_type == JointDoFType.GIMBAL_LEFT_HANDED:
-            third_axis_sign = -1.0
-        coords = select_gimbal_coords(
-            q_j,
-            wp.vec3f(joint_q_ref[coords_offset], joint_q_ref[coords_offset + 1], joint_q_ref[coords_offset + 2]),
-            third_axis_sign,
-        )
-        omega = wp.spatial_bottom(u_j)
-        coords = align_locked_gimbal_coords_to_velocity(coords, omega, third_axis_sign)
-        rates = map_gimbal_angular_velocity_to_rates(coords, omega, third_axis_sign)
-        for i in range(3):
-            joint_q[coords_offset + i] = coords[i]
-            joint_u[dofs_offset + i] = rates[i]
-
-    elif dof_type == JointDoFType.PRISMATIC:
-        wp.static(make_compute_and_write_joint_coords(JointDoFType.PRISMATIC))(
-            r_j, q_j, coords_offset, joint_q_ref, joint_q
-        )
-        wp.static(make_compute_and_write_joint_vel(JointDoFType.PRISMATIC))(q_j, u_j, dofs_offset, joint_u)
-
-    elif dof_type == JointDoFType.REVOLUTE:
-        wp.static(make_compute_and_write_joint_coords(JointDoFType.REVOLUTE))(
-            r_j, q_j, coords_offset, joint_q_ref, joint_q
-        )
-        wp.static(make_compute_and_write_joint_vel(JointDoFType.REVOLUTE))(q_j, u_j, dofs_offset, joint_u)
+        wp.static(make_compute_and_write_joint_vel(JointDoFType.FREE))(u_j, dofs_offset, joint_u)
 
     elif dof_type == JointDoFType.SPHERICAL:
         wp.static(make_compute_and_write_joint_coords(JointDoFType.SPHERICAL))(
             r_j, q_j, coords_offset, joint_q_ref, joint_q
         )
-        wp.static(make_compute_and_write_joint_vel(JointDoFType.SPHERICAL))(q_j, u_j, dofs_offset, joint_u)
-
-    elif dof_type == JointDoFType.UNIVERSAL:
-        wp.static(make_compute_and_write_joint_coords(JointDoFType.UNIVERSAL))(
-            r_j, q_j, coords_offset, joint_q_ref, joint_q
-        )
-        wp.static(make_compute_and_write_joint_vel(JointDoFType.UNIVERSAL))(q_j, u_j, dofs_offset, joint_u)
+        wp.static(make_compute_and_write_joint_vel(JointDoFType.SPHERICAL))(u_j, dofs_offset, joint_u)
 
 
 @wp.kernel
@@ -295,7 +222,7 @@ def _reset_joints_state_from_bodies_state(
     rotation_correction: int,
     joint_world_id: wp.array[wp.int32],
     joint_dof_type: wp.array[wp.int32],
-    joint_d6_axes: wp.array[D6JointAxes],
+    joint_d6_layout: wp.array[wp.int32],
     joint_coords_offset: wp.array[wp.int32],
     joint_dofs_offset: wp.array[wp.int32],
     joint_kinematic_cts_offset: wp.array[wp.int32],
@@ -360,7 +287,7 @@ def _reset_joints_state_from_bodies_state(
     reference_q = angular_q_ref if angular_q_ref else joint_q_0
     if dof_type == JointDoFType.D6:
         write_d6_joint_motion(
-            joint_d6_axes[jid],
+            joint_d6_layout[jid],
             rotation_correction,
             dofs_offset,
             coords_offset,
@@ -784,7 +711,7 @@ def reset_joints_state_from_bodies_state(
         model: Kamino model.
         state: Kamino state.
         world_mask: Per-world boolean mask. If provided, indicates in which worlds to perform the operation.
-        rotation_correction: Angular coordinate correction mode for general D6 joints.
+        rotation_correction: Angular coordinate correction mode for D6 joints.
         angular_q_ref: Joint coordinates used to select equivalent angles and quaternion signs.
             Defaults to the model coordinates.
     """
@@ -795,7 +722,7 @@ def reset_joints_state_from_bodies_state(
             rotation_correction,
             model.joints.wid,
             model.joints.dof_type,
-            model.joints.d6_axes,
+            model.joints.d6_layout,
             model.joints.coords_offset,
             model.joints.dofs_offset,
             model.joints.kinematic_cts_offset,

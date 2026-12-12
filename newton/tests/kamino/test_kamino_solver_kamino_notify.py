@@ -320,13 +320,13 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
             X_Bj[:, 0],
             R_parent @ axis,
             atol=1e-6,
-            err_msg="X_Bj first column must equal R(q_pj) * joint axis",
+            err_msg="Parent-side hinge axis must equal R(q_pj) * joint axis",
         )
         np.testing.assert_allclose(
             X_Fj[:, 0],
             R_child @ axis,
             atol=1e-6,
-            err_msg="X_Fj first column must equal R(q_cj) * joint axis",
+            err_msg="Child-side hinge axis must equal R(q_cj) * joint axis",
         )
 
     def test_joint_transform_update_redetects_redundant_kinematics(self):
@@ -762,11 +762,11 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         axes[qd_start + 1] = [1.0, 0.0, 0.0]
         model.joint_axis.assign(axes)
 
-        with self.assertRaisesRegex(ValueError, "gimbal axes must be unit length and orthogonal"):
+        with self.assertRaisesRegex(ValueError, "Gimbal axes must be unit length and orthogonal"):
             solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
 
-    def test_gimbal_handedness_change_raises(self):
-        """Reject reflected gimbal axes that flip handedness while staying orthonormal."""
+    def test_gimbal_handedness_change_updates_basis(self):
+        """Refresh D6 basis metadata when an orthonormal angular basis flips handedness."""
         model, gimbal = _build_gimbal()
         solver = SolverKamino(model)
         qd_start = model.joint_qd_start.numpy()[gimbal]
@@ -774,8 +774,8 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         axes[qd_start + 2] = -axes[qd_start + 2]
         model.joint_axis.assign(axes)
 
-        with self.assertRaisesRegex(ValueError, "gimbal axes must preserve the solver's original handedness"):
-            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+        solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+        self.assertTrue(solver._model_kamino.joints.d6_layout.numpy()[gimbal] & 16)
 
     def test_actuation_mode_change_raises(self):
         """Actuation type changes between active and passive raise under either relevant model flag."""

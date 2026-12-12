@@ -14,17 +14,19 @@ from ....rod_kernels import compute_geometric_rod_kappa_cached_z, measure_rod_be
 from ..core.data import DataKamino
 from ..core.joints import (
     JOINT_MIN_INERTIA,
-    D6JointAxes,
     DofActuationPath,
     JointActuationType,
     JointCorrectionMode,
     JointDoFType,
     clamp_joint_effort_wp,
+    d6_layout_angular_count,
+    d6_layout_linear_count,
+    d6_layout_third_axis_sign,
+    d6_linear_components,
 )
-from ..core.math import FLOAT32_MAX, quat_left_jacobian_inverse, quat_log, quat_positive, quat_twist_angle
+from ..core.math import FLOAT32_MAX, quat_left_jacobian_inverse, quat_log, quat_positive
 from ..core.model import ModelKamino
 from ..core.types import (
-    vec1f,
     vec6f,
     vec7f,
 )
@@ -53,9 +55,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 ###
 
 
-DEFAULT_LIMIT_V1F = vec1f(FLOAT32_MAX)
-DEFAULT_LIMIT_V2F = wp.vec2f(FLOAT32_MAX)
-DEFAULT_LIMIT_V3F = wp.vec3f(FLOAT32_MAX)
 DEFAULT_LIMIT_V4F = wp.vec4f(FLOAT32_MAX)
 DEFAULT_LIMIT_V7F = vec7f(FLOAT32_MAX)
 
@@ -74,14 +73,6 @@ def correct_rotational_coord(q_j_in: wp.float32, q_j_ref: wp.float32 = 0.0) -> w
     Corrects a rotational joint coordinate to be as close as possible to a reference coordinate.
     """
     return q_j_in + wp.round((q_j_ref - q_j_in) / wp.tau) * wp.tau  # Note: wp.tau is 2 * pi
-
-
-@wp.func
-def correct_rotational_coord_with_limit(
-    q_j_in: wp.float32, q_j_ref: wp.float32 = 0.0, q_j_limit: wp.float32 = FLOAT32_MAX
-) -> wp.float32:
-    """Corrects a rotational coordinate relative to a reference and wraps it within a limit."""
-    return wp.mod(correct_rotational_coord(q_j_in, q_j_ref), q_j_limit)
 
 
 @wp.func
@@ -106,61 +97,11 @@ def correct_joint_coord_free(q_j_in: vec7f, q_j_ref: vec7f, q_j_limit: vec7f = D
 
 
 @wp.func
-def correct_joint_coord_revolute(q_j_in: vec1f, q_j_ref: vec1f, q_j_limit: vec1f = DEFAULT_LIMIT_V1F) -> vec1f:
-    """Corrects the rotational joint coordinate."""
-    q_j_in[0] = correct_rotational_coord_with_limit(q_j_in[0], q_j_ref[0], q_j_limit[0])
-    return q_j_in
-
-
-@wp.func
-def correct_joint_coord_prismatic(q_j_in: vec1f, q_j_ref: vec1f, q_j_limit: vec1f = DEFAULT_LIMIT_V1F) -> vec1f:
-    """No correction needed for prismatic coordinates."""
-    return q_j_in
-
-
-@wp.func
-def correct_joint_coord_cylindrical(
-    q_j_in: wp.vec2f, q_j_ref: wp.vec2f, q_j_limit: wp.vec2f = DEFAULT_LIMIT_V2F
-) -> wp.vec2f:
-    """Corrects only the rotational joint coordinate."""
-    q_j_in[1] = correct_rotational_coord_with_limit(q_j_in[1], q_j_ref[1], q_j_limit[1])
-    return q_j_in
-
-
-@wp.func
-def correct_joint_coord_universal(
-    q_j_in: wp.vec2f, q_j_ref: wp.vec2f, q_j_limit: wp.vec2f = DEFAULT_LIMIT_V2F
-) -> wp.vec2f:
-    """Corrects each of the two rotational joint coordinates individually."""
-    q_j_in[0] = correct_rotational_coord_with_limit(q_j_in[0], q_j_ref[0], q_j_limit[0])
-    q_j_in[1] = correct_rotational_coord_with_limit(q_j_in[1], q_j_ref[1], q_j_limit[1])
-    return q_j_in
-
-
-@wp.func
-def correct_joint_coord_gimbal(
-    q_j_in: wp.vec3f, q_j_ref: wp.vec3f, q_j_limit: wp.vec3f = DEFAULT_LIMIT_V3F
-) -> wp.vec3f:
-    """Correct each intrinsic Euler coordinate against its previous value."""
-    for i in range(3):
-        q_j_in[i] = correct_rotational_coord_with_limit(q_j_in[i], q_j_ref[i], q_j_limit[i])
-    return q_j_in
-
-
-@wp.func
 def correct_joint_coord_spherical(
     q_j_in: wp.vec4f, q_j_ref: wp.vec4f, q_j_limit: wp.vec4f = DEFAULT_LIMIT_V4F
 ) -> wp.vec4f:
     """Corrects a quaternion joint coordinate to be as close as possible to a reference."""
     return correct_quat_vector_coord(q_j_in, q_j_ref)
-
-
-@wp.func
-def correct_joint_coord_cartesian(
-    q_j_in: wp.vec3f, q_j_ref: wp.vec3f, q_j_limit: wp.vec3f = DEFAULT_LIMIT_V3F
-) -> wp.vec3f:
-    """No correction needed for Cartesian coordinates."""
-    return q_j_in
 
 
 def get_joint_coord_correction_function(dof_type: JointDoFType):
@@ -170,32 +111,10 @@ def get_joint_coord_correction_function(dof_type: JointDoFType):
     """
     if dof_type == JointDoFType.FREE:
         return correct_joint_coord_free
-    elif dof_type == JointDoFType.REVOLUTE:
-        return correct_joint_coord_revolute
-    elif dof_type == JointDoFType.PRISMATIC:
-        return correct_joint_coord_prismatic
-    elif dof_type == JointDoFType.CYLINDRICAL:
-        return correct_joint_coord_cylindrical
-    elif dof_type == JointDoFType.UNIVERSAL:
-        return correct_joint_coord_universal
-    elif dof_type == JointDoFType.GIMBAL:
-        return correct_joint_coord_gimbal
-    elif dof_type == JointDoFType.GIMBAL_LEFT_HANDED:
-        return correct_joint_coord_gimbal
     elif dof_type == JointDoFType.SPHERICAL:
         return correct_joint_coord_spherical
-    elif dof_type == JointDoFType.CARTESIAN:
-        return correct_joint_coord_cartesian
-    elif dof_type == JointDoFType.FIXED:
-        return None
     else:
         raise ValueError(f"Unknown joint DoF type: {dof_type}")
-
-
-@wp.func
-def _correct_rotational_coord_in_place(coords: wp.array[wp.float32], coords_ref: wp.array[wp.float32], slot: wp.int32):
-    """Correct one angular coordinate stored at ``slot`` against its reference (in-place, ±2π)."""
-    coords[slot] = correct_rotational_coord(coords[slot], coords_ref[slot])
 
 
 @wp.func
@@ -221,32 +140,20 @@ def correct_joint_coords_in_place(
     for quaternions. No limit wrapping is applied; use :func:`get_joint_coord_correction_function`
     if bounded wrapping is needed.
 
-    The runtime ``dof_type`` dispatches to the appropriate per-type correction, matching the
-    joint DoF layouts defined in :class:`JointDoFType`. Types with no correction (Cartesian,
-    Fixed, Prismatic) are no-ops, and unrecognized values are also silently skipped to accommodate
-    solver-specific extensions with disjoint coord slots (e.g. FK's Axis type).
+    This dispatch corrects quaternion signs for the spherical, free, and rod layouts.
+    D6 scalar coordinates are corrected using their per-joint axis layout.
     """
-    if dof_type == JointDoFType.CARTESIAN or dof_type == JointDoFType.FIXED or dof_type == JointDoFType.PRISMATIC:
-        return
-    elif dof_type == JointDoFType.CYLINDRICAL:
-        _correct_rotational_coord_in_place(coords, coords_ref, offset + 1)
-    elif dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD:
+    if dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD:
         _correct_quat_coord_in_place(coords, coords_ref, offset + 3)
-    elif dof_type == JointDoFType.REVOLUTE:
-        _correct_rotational_coord_in_place(coords, coords_ref, offset)
     elif dof_type == JointDoFType.SPHERICAL:
         _correct_quat_coord_in_place(coords, coords_ref, offset)
-    elif dof_type == JointDoFType.UNIVERSAL:
-        _correct_rotational_coord_in_place(coords, coords_ref, offset)
-        _correct_rotational_coord_in_place(coords, coords_ref, offset + 1)
-    elif dof_type == JointDoFType.GIMBAL or dof_type == JointDoFType.GIMBAL_LEFT_HANDED:
-        for i in range(3):
-            _correct_rotational_coord_in_place(coords, coords_ref, offset + i)
 
 
 @wp.func
-def select_gimbal_coords(j_q_j: wp.quatf, reference: wp.vec3f, third_axis_sign: wp.float32) -> wp.vec3f:
-    """Select the authored intrinsic-XYZ chart nearest to a reference triple."""
+def select_gimbal_coords(
+    j_q_j: wp.quatf, reference: wp.vec3f, third_axis_sign: wp.float32, use_reference: bool = True
+) -> wp.vec3f:
+    """Select the authored intrinsic-XYZ chart, optionally using a reference triple."""
     rotation = wp.quat_to_matrix(j_q_j)
     sin_middle = rotation[0, 2]
     cos_middle = wp.length(wp.vec2f(rotation[1, 2], rotation[2, 2]))
@@ -255,12 +162,15 @@ def select_gimbal_coords(j_q_j: wp.quatf, reference: wp.vec3f, third_axis_sign: 
         # angle first can hide rank loss on some float32 math implementations.
         side = wp.sign(sin_middle)
         outer_sign = side * third_axis_sign
-        reference_sum = reference[0] + outer_sign * reference[2]
         outer_sum = wp.atan2(rotation[2, 1], rotation[1, 1])
+        middle = side * wp.pi * 0.5
+        if not use_reference:
+            return wp.vec3f(outer_sum, middle, 0.0)
+        reference_sum = reference[0] + outer_sign * reference[2]
         delta = 0.5 * (correct_rotational_coord(outer_sum, reference_sum) - reference_sum)
         return wp.vec3f(
             reference[0] + delta,
-            correct_rotational_coord(side * wp.pi * 0.5, reference[1]),
+            correct_rotational_coord(middle, reference[1]),
             reference[2] + outer_sign * delta,
         )
 
@@ -269,9 +179,10 @@ def select_gimbal_coords(j_q_j: wp.quatf, reference: wp.vec3f, third_axis_sign: 
         wp.atan2(sin_middle, cos_middle),
         wp.atan2(-rotation[0, 1], rotation[0, 0]),
     )
-    alternative = wp.vec3f(principal[0] + wp.pi, wp.pi - principal[1], principal[2] + wp.pi)
     principal[2] *= third_axis_sign
-    alternative[2] *= third_axis_sign
+    if not use_reference:
+        return principal
+    alternative = wp.vec3f(principal[0] + wp.pi, wp.pi - principal[1], principal[2] + third_axis_sign * wp.pi)
     principal = wp.vec3f(
         correct_rotational_coord(principal[0], reference[0]),
         correct_rotational_coord(principal[1], reference[1]),
@@ -357,19 +268,17 @@ def d6_locked_axis(linear_count: int, angular_count: int, row: int) -> int:
 
 @wp.func
 def d6_angular_coordinates(
-    axes: D6JointAxes, relative_q: wp.quatf, reference: wp.vec3f, use_reference: bool
+    layout: int, relative_q: wp.quatf, reference: wp.vec3f, use_reference: bool
 ) -> tuple[wp.vec3f, wp.mat33f]:
     """Return angular coordinates and the columns that map angular velocity to their rates.
 
     The active angular coordinates precede the locked residuals. The returned
-    covectors are expressed in the authored parent anchor frame.
+    covectors are expressed in the folded joint frame.
     """
-    count = axes.angular_count
+    count = d6_layout_angular_count(layout)
+    q = relative_q
     if count == 0:
-        return quat_log(relative_q), wp.transpose(quat_left_jacobian_inverse(relative_q))
-
-    basis_q = wp.quat_from_matrix(axes.angular)
-    q = wp.quat_inverse(basis_q) * relative_q * basis_q
+        return quat_log(q), wp.transpose(quat_left_jacobian_inverse(q))
     if count == 1:
         q = quat_positive(q)
         twist_norm_sq = q.x * q.x + q.w * q.w
@@ -402,12 +311,12 @@ def d6_angular_coordinates(
         swing_gradient = quat_left_jacobian_inverse(swing) @ swing_velocity
         residual = quat_log(swing)
         covectors = wp.matrix_from_cols(twist_gradient, wp.vec3f(swing_gradient[1]), wp.vec3f(swing_gradient[2]))
-        return wp.vec3f(angle, residual[1], residual[2]), axes.angular @ covectors
+        return wp.vec3f(angle, residual[1], residual[2]), covectors
 
     if count == 2:
         # Keep the locked middle angle on its principal branch.
         coords = wp.quat_to_euler(q, 2, 1, 0)
-        covectors = axes.angular @ gimbal_reciprocal_axes(coords, 1.0)
+        covectors = gimbal_reciprocal_axes(coords, 1.0)
         angles = wp.vec3f(coords[0], coords[2], coords[1])
         if use_reference:
             angles[0] = correct_rotational_coord(angles[0], reference[0])
@@ -415,25 +324,22 @@ def d6_angular_coordinates(
         return angles, wp.matrix_from_cols(
             wp.vec3f(covectors[:, 0]), wp.vec3f(covectors[:, 2]), wp.vec3f(covectors[:, 1])
         )
-    if use_reference:
-        coords = select_gimbal_coords(q, reference, axes.third_axis_sign)
-    else:
-        coords = wp.quat_to_euler(q, 2, 1, 0)
-        coords[2] *= axes.third_axis_sign
-    return coords, axes.angular @ gimbal_reciprocal_axes(coords, axes.third_axis_sign)
+    third_axis_sign = d6_layout_third_axis_sign(layout)
+    coords = select_gimbal_coords(q, reference, third_axis_sign, use_reference)
+    return coords, gimbal_reciprocal_axes(coords, third_axis_sign)
 
 
 @wp.func
-def d6_angular_reference(axes: D6JointAxes, coords_offset: int, joint_q: wp.array[wp.float32]) -> wp.vec3f:
+def d6_angular_reference(layout: int, coords_offset: int, joint_q: wp.array[wp.float32]) -> wp.vec3f:
     reference = wp.vec3f(0.0)
-    for i in range(axes.angular_count):
-        reference[i] = joint_q[coords_offset + axes.linear_count + i]
+    for i in range(d6_layout_angular_count(layout)):
+        reference[i] = joint_q[coords_offset + d6_layout_linear_count(layout) + i]
     return reference
 
 
 @wp.func
 def write_d6_joint_motion(
-    axes: D6JointAxes,
+    layout: int,
     correction: int,
     dofs_offset: int,
     coords_offset: int,
@@ -446,25 +352,24 @@ def write_d6_joint_motion(
     align_locked_chart: bool = False,
 ) -> tuple[vec6f, vec6f]:
     """Write authored coordinates and rates and return the full six-axis measurement."""
-    reference = d6_angular_reference(axes, coords_offset, reference_q)
+    reference = d6_angular_reference(layout, coords_offset, reference_q)
     angles, angular_covectors = d6_angular_coordinates(
-        axes, orientation, reference, correction != JointCorrectionMode.NONE
+        layout, orientation, reference, correction != JointCorrectionMode.NONE
     )
-    if align_locked_chart and axes.angular_count == 3:
-        omega = wp.transpose(axes.angular) @ wp.spatial_bottom(twist)
-        angles = align_locked_gimbal_coords_to_velocity(angles, omega, axes.third_axis_sign)
-        angular_covectors = axes.angular @ gimbal_reciprocal_axes(angles, axes.third_axis_sign)
-    linear_covectors_t = wp.transpose(axes.linear)
-    translation = linear_covectors_t @ position
-    linear_rates = linear_covectors_t @ wp.spatial_top(twist)
+    if align_locked_chart and d6_layout_angular_count(layout) == 3:
+        third_axis_sign = d6_layout_third_axis_sign(layout)
+        angles = align_locked_gimbal_coords_to_velocity(angles, wp.spatial_bottom(twist), third_axis_sign)
+        angular_covectors = gimbal_reciprocal_axes(angles, third_axis_sign)
+    translation = d6_linear_components(layout, position)
+    linear_rates = d6_linear_components(layout, wp.spatial_top(twist))
     angular_rates = wp.transpose(angular_covectors) @ wp.spatial_bottom(twist)
     values = vec6f(*translation, *angles)
     rates = vec6f(*linear_rates, *angular_rates)
-    count = axes.linear_count + axes.angular_count
+    count = d6_layout_linear_count(layout) + d6_layout_angular_count(layout)
     for i in range(count):
-        axis = d6_dof_axis(axes.linear_count, i)
+        axis = d6_dof_axis(d6_layout_linear_count(layout), i)
         value = values[axis]
-        if i >= axes.linear_count and correction == JointCorrectionMode.TWOPI:
+        if i >= d6_layout_linear_count(layout) and correction == JointCorrectionMode.TWOPI:
             value = wp.mod(value, wp.tau)
         joint_q[coords_offset + i] = value
         joint_qd[dofs_offset + i] = rates[axis]
@@ -495,69 +400,9 @@ def map_to_joint_coords_free(j_r_j: wp.vec3f, j_q_j: wp.quatf) -> vec7f:
 
 
 @wp.func
-def map_to_joint_coords_revolute(j_r_j: wp.vec3f, j_q_j: wp.quatf) -> vec1f:
-    """Returns the 1D rotation angle about the local X-axis."""
-    # Measure rotation around the x-axis only
-    axis = wp.vec3f(1.0, 0.0, 0.0)
-    return vec1f(quat_twist_angle(j_q_j, axis))
-
-
-@wp.func
-def map_to_joint_coords_prismatic(j_r_j: wp.vec3f, j_q_j: wp.quatf) -> vec1f:
-    """Returns the 1D translation distance along the local X-axis."""
-    return vec1f(j_r_j[0])
-
-
-@wp.func
-def map_to_joint_coords_cylindrical(j_r_j: wp.vec3f, j_q_j: wp.quatf) -> wp.vec2f:
-    """Returns the 2D vector of translation and rotation about the local X-axis."""
-    j_p_j = quat_log(j_q_j)
-    return wp.vec2f(j_r_j[0], j_p_j[0])
-
-
-@wp.func
-def map_to_joint_coords_universal(j_r_j: wp.vec3f, j_q_j: wp.quatf) -> wp.vec2f:
-    """Returns the 2D vector of joint angles for the two revolute DoFs."""
-    # X and Y axis in base frame
-    a_x_B = wp.vec3f(1.0, 0.0, 0.0)
-    a_y_B = wp.vec3f(0.0, 1.0, 0.0)
-
-    # X and Y axis in follower frame
-    a_x_F = wp.quat_rotate(j_q_j, a_x_B)
-    a_y_F = wp.quat_rotate(j_q_j, a_y_B)
-
-    # Extract theta_x, as the angle of the rotation about a_x_B mapping a_y_B to a_y_F
-    theta_x = wp.atan2(a_y_F[2], a_y_F[1])
-
-    # Extract theta_y, as the angle of the rotation about a_y_F mapping a_x_B to a_x_F
-    theta_y = wp.atan2(wp.dot(wp.cross(a_x_B, a_x_F), a_y_F), a_x_F[0])
-
-    return wp.vec2f(theta_x, theta_y)
-
-
-@wp.func
-def map_to_joint_coords_gimbal(j_r_j: wp.vec3f, j_q_j: wp.quatf) -> wp.vec3f:
-    """Return intrinsic XYZ Euler coordinates for a canonical gimbal frame."""
-    return wp.quat_to_euler(j_q_j, 2, 1, 0)
-
-
-@wp.func
-def map_to_joint_coords_gimbal_left_handed(j_r_j: wp.vec3f, j_q_j: wp.quatf) -> wp.vec3f:
-    """Return authored coordinates for a left-handed gimbal frame."""
-    coords = map_to_joint_coords_gimbal(j_r_j, j_q_j)
-    return wp.vec3f(coords[0], coords[1], -coords[2])
-
-
-@wp.func
 def map_to_joint_coords_spherical(j_r_j: wp.vec3f, j_q_j: wp.quatf) -> wp.vec4f:
     """Returns the 4D unit-quaternion representing the joint rotation."""
     return wp.vec4f(*j_q_j)
-
-
-@wp.func
-def map_to_joint_coords_cartesian(j_r_j: wp.vec3f, j_q_j: wp.quatf) -> wp.vec3f:
-    """Returns the 3D translational."""
-    return j_r_j
 
 
 def get_joint_coords_mapping_function(dof_type: JointDoFType):
@@ -567,24 +412,8 @@ def get_joint_coords_mapping_function(dof_type: JointDoFType):
     """
     if dof_type == JointDoFType.FREE:
         return map_to_joint_coords_free
-    elif dof_type == JointDoFType.REVOLUTE:
-        return map_to_joint_coords_revolute
-    elif dof_type == JointDoFType.PRISMATIC:
-        return map_to_joint_coords_prismatic
-    elif dof_type == JointDoFType.CYLINDRICAL:
-        return map_to_joint_coords_cylindrical
-    elif dof_type == JointDoFType.UNIVERSAL:
-        return map_to_joint_coords_universal
-    elif dof_type == JointDoFType.GIMBAL:
-        return map_to_joint_coords_gimbal
-    elif dof_type == JointDoFType.GIMBAL_LEFT_HANDED:
-        return map_to_joint_coords_gimbal_left_handed
     elif dof_type == JointDoFType.SPHERICAL:
         return map_to_joint_coords_spherical
-    elif dof_type == JointDoFType.CARTESIAN:
-        return map_to_joint_coords_cartesian
-    elif dof_type == JointDoFType.FIXED:
-        return None
     else:
         raise ValueError(f"Unknown joint DoF type: {dof_type}")
 
@@ -599,35 +428,6 @@ def joint_constraint_angular_residual_free(j_q_j: wp.quatf) -> wp.vec3f:
     return wp.vec3f(0.0, 0.0, 0.0)
 
 
-@wp.func
-def joint_constraint_angular_residual_revolute(j_q_j: wp.quatf) -> wp.vec3f:
-    """Returns the joint constraint residual for a revolute joint that rotates about the local X-axis."""
-    # x-axis attached to the base body
-    j_x_B = wp.vec3f(1.0, 0.0, 0.0)
-
-    # x-axis attached to the follower body, expressed in the joint frame on the base body.
-    j_x_F = wp.quat_rotate(j_q_j, j_x_B)
-
-    # Residual vector = sin(res_angle) * axis, where axis only has y, and z components.
-    # For small angles this is equal to res_angle * axis
-    return wp.cross(j_x_B, j_x_F)
-
-
-@wp.func
-def joint_constraint_angular_residual_universal(j_q_j: wp.quatf) -> wp.vec3f:
-    """Returns the joint constraint residual for a universal joint."""
-    e_y = wp.vec3f(0.0, 1.0, 0.0)
-    a_x_dot_a_y = wp.quat_rotate(j_q_j, e_y)[0]
-
-    return wp.vec3f(0.0, 0.0, -a_x_dot_a_y)
-
-
-@wp.func
-def joint_constraint_angular_residual_fixed(j_q_j: wp.quatf) -> wp.vec3f:
-    """Returns the joint constraint residual for a fixed joint."""
-    return quat_log(j_q_j)
-
-
 def get_joint_constraint_angular_residual_function(dof_type: JointDoFType):
     """
     Retrieves the function that computes the joint constraint residual as a 6D local vector
@@ -636,46 +436,10 @@ def get_joint_constraint_angular_residual_function(dof_type: JointDoFType):
     # Use the fixed joint residual as the generic implementation.
     if dof_type == JointDoFType.FREE:
         return joint_constraint_angular_residual_free
-    elif dof_type == JointDoFType.REVOLUTE:
-        return joint_constraint_angular_residual_revolute
-    elif dof_type == JointDoFType.PRISMATIC:
-        return joint_constraint_angular_residual_fixed
-    elif dof_type == JointDoFType.CYLINDRICAL:
-        return joint_constraint_angular_residual_revolute
-    elif dof_type == JointDoFType.UNIVERSAL:
-        return joint_constraint_angular_residual_universal
     elif dof_type == JointDoFType.SPHERICAL:
         return joint_constraint_angular_residual_free
-    elif dof_type == JointDoFType.GIMBAL:
-        return joint_constraint_angular_residual_free
-    elif dof_type == JointDoFType.GIMBAL_LEFT_HANDED:
-        return joint_constraint_angular_residual_free
-    elif dof_type == JointDoFType.CARTESIAN:
-        return joint_constraint_angular_residual_fixed
-    elif dof_type == JointDoFType.FIXED:
-        return joint_constraint_angular_residual_fixed
     else:
         raise ValueError(f"Unknown joint DoF type: {dof_type}")
-
-
-@wp.func
-def universal_intermediary_axes(rel_ori_joint: wp.quatf) -> wp.mat33f:
-    """
-    Compute the columns of the universal-joint intermediary body frame, expressed as a rotation
-    matrix in the Base-side joint frame. Column 1 is the x-axis on the Base; column 2 is the y-axis
-    on the Follower (orthogonalized against the Base x-axis in case constraints are violated);
-    column 3 is their cross product.
-
-    Args:
-        rel_ori_joint: Relative orientation of the Follower joint frame w.r.t. the Base joint frame.
-    """
-    e_x = wp.vec3f(1.0, 0.0, 0.0)
-    e_y = wp.vec3f(0.0, 1.0, 0.0)
-    a_x = e_x
-    a_y = wp.quat_rotate(rel_ori_joint, e_y)
-    a_y = wp.normalize(a_y - wp.dot(a_y, a_x) * a_x)
-    a_z = wp.cross(a_x, a_y)
-    return wp.matrix_from_cols(a_x, a_y, a_z)
 
 
 ###
@@ -702,7 +466,6 @@ def make_typed_write_joint_data(dof_type: JointDoFType, correction: JointCorrect
 
     # Define the coordinate bound for correction
     q_j_limit = _coordsvec(dof_type.coords_bound(correction)) if _coordsvec is not None else None
-    third_axis_sign = -1.0 if dof_type == JointDoFType.GIMBAL_LEFT_HANDED else 1.0
 
     # Generate a joint type-specific function to write the
     # computed joint state into the model data arrays
@@ -722,12 +485,6 @@ def make_typed_write_joint_data(dof_type: JointDoFType, correction: JointCorrect
         q_j_out: wp.array[wp.float32],  # Flat array of joint DoF coordinates
         dq_j_out: wp.array[wp.float32],  # Flat array of joint DoF velocities
     ):
-        # Convert angular velocity to intermediary body frame for universal joint
-        if wp.static(dof_type == JointDoFType.UNIVERSAL):
-            axes = universal_intermediary_axes(j_q_j)
-            omega_intermediary = wp.transpose(axes) @ wp.spatial_bottom(j_u_j)
-            j_u_j = wp.spatial_vectorf(*wp.spatial_top(j_u_j), *omega_intermediary)
-
         # Only write the constraint residual and velocity if the joint defines constraints
         # NOTE: This will be disabled for free joints
         if wp.static(num_cts > 0):
@@ -741,18 +498,11 @@ def make_typed_write_joint_data(dof_type: JointDoFType, correction: JointCorrect
                     dr_j_out[cts_offset + j] = j_u_j[cts_axes[j]]
 
         # Only write the DoF coordinates and velocities if the joint defines DoFs
-        # NOTE: This will be disabled for fixed joints
         if wp.static(num_dofs > 0):
             # Map the joint relative pose to joint DoF coordinates
             q_j = wp.static(get_joint_coords_mapping_function(dof_type))(j_r_j, j_q_j)
 
-            if wp.static(dof_type == JointDoFType.GIMBAL or dof_type == JointDoFType.GIMBAL_LEFT_HANDED):
-                q_j_prev = _coordsvec()
-                for j in range(num_coords):
-                    q_j_prev[j] = q_j_p[coords_offset + j]
-                q_j = select_gimbal_coords(j_q_j, q_j_prev, third_axis_sign)
-            # Optionally generate code to correct the joint coordinates
-            elif wp.static(correction != JointCorrectionMode.NONE):
+            if wp.static(correction != JointCorrectionMode.NONE):
                 q_j_prev = _coordsvec()
                 for j in range(num_coords):
                     q_j_prev[j] = q_j_p[coords_offset + j]
@@ -762,13 +512,8 @@ def make_typed_write_joint_data(dof_type: JointDoFType, correction: JointCorrect
             for j in range(num_coords):
                 q_j_out[coords_offset + j] = q_j[j]
             # Store the joint DoF velocities
-            if wp.static(dof_type == JointDoFType.GIMBAL or dof_type == JointDoFType.GIMBAL_LEFT_HANDED):
-                rates = map_gimbal_angular_velocity_to_rates(q_j, wp.spatial_bottom(j_u_j), third_axis_sign)
-                for j in range(3):
-                    dq_j_out[dofs_offset + j] = rates[j]
-            else:
-                for j in range(num_dofs):
-                    dq_j_out[dofs_offset + j] = j_u_j[dof_axes[j]]
+            for j in range(num_dofs):
+                dq_j_out[dofs_offset + j] = j_u_j[dof_axes[j]]
 
     # Return the function
     return _write_typed_joint_data
@@ -784,7 +529,7 @@ def make_write_joint_data(correction: JointCorrectionMode = JointCorrectionMode.
     def _write_joint_data(
         # Inputs:
         dof_type: wp.int32,
-        d6_axes: wp.array[D6JointAxes],
+        d6_layout: wp.array[wp.int32],
         joint_id: wp.int32,
         cts_offset: wp.int32,
         dofs_offset: wp.int32,
@@ -804,7 +549,7 @@ def make_write_joint_data(correction: JointCorrectionMode = JointCorrectionMode.
 
         Args:
             dof_type: The type of joint DoF.
-            d6_axes: Precomputed bases for general D6 joints.
+            d6_layout: Packed layouts for D6 joints.
             joint_id: The index of the joint.
             cts_offset: Index offset of the joint constraints.
             dofs_offset: Index offset of the joint DoFs.
@@ -820,9 +565,9 @@ def make_write_joint_data(correction: JointCorrectionMode = JointCorrectionMode.
         # TODO: Use wp.static to include conditionals at compile time based on the joint types present in the builder
 
         if dof_type == JointDoFType.D6:
-            axes = d6_axes[joint_id]
+            layout = d6_layout[joint_id]
             values, rates = write_d6_joint_motion(
-                axes,
+                layout,
                 wp.static(int(correction)),
                 dofs_offset,
                 coords_offset,
@@ -834,132 +579,12 @@ def make_write_joint_data(correction: JointCorrectionMode = JointCorrectionMode.
                 data_dq_j,
             )
             if cts_offset >= 0:
-                for i in range(6 - axes.linear_count - axes.angular_count):
-                    axis = d6_locked_axis(axes.linear_count, axes.angular_count, i)
+                for i in range(6 - d6_layout_linear_count(layout) - d6_layout_angular_count(layout)):
+                    axis = d6_locked_axis(d6_layout_linear_count(layout), d6_layout_angular_count(layout), i)
                     data_r_j[cts_offset + i] = values[axis]
                     data_dr_j[cts_offset + i] = rates[axis]
-        elif dof_type == JointDoFType.REVOLUTE:
-            wp.static(make_typed_write_joint_data(JointDoFType.REVOLUTE, correction))(
-                cts_offset,
-                dofs_offset,
-                coords_offset,
-                j_r_j,
-                j_q_j,
-                j_u_j,
-                q_j_p,
-                data_r_j,
-                data_dr_j,
-                data_q_j,
-                data_dq_j,
-            )
-
-        elif dof_type == JointDoFType.PRISMATIC:
-            wp.static(make_typed_write_joint_data(JointDoFType.PRISMATIC))(
-                cts_offset,
-                dofs_offset,
-                coords_offset,
-                j_r_j,
-                j_q_j,
-                j_u_j,
-                q_j_p,
-                data_r_j,
-                data_dr_j,
-                data_q_j,
-                data_dq_j,
-            )
-
-        elif dof_type == JointDoFType.CYLINDRICAL:
-            wp.static(make_typed_write_joint_data(JointDoFType.CYLINDRICAL, correction))(
-                cts_offset,
-                dofs_offset,
-                coords_offset,
-                j_r_j,
-                j_q_j,
-                j_u_j,
-                q_j_p,
-                data_r_j,
-                data_dr_j,
-                data_q_j,
-                data_dq_j,
-            )
-
-        elif dof_type == JointDoFType.UNIVERSAL:
-            wp.static(make_typed_write_joint_data(JointDoFType.UNIVERSAL, correction))(
-                cts_offset,
-                dofs_offset,
-                coords_offset,
-                j_r_j,
-                j_q_j,
-                j_u_j,
-                q_j_p,
-                data_r_j,
-                data_dr_j,
-                data_q_j,
-                data_dq_j,
-            )
-
-        elif dof_type == JointDoFType.GIMBAL:
-            wp.static(make_typed_write_joint_data(JointDoFType.GIMBAL, correction))(
-                cts_offset,
-                dofs_offset,
-                coords_offset,
-                j_r_j,
-                j_q_j,
-                j_u_j,
-                q_j_p,
-                data_r_j,
-                data_dr_j,
-                data_q_j,
-                data_dq_j,
-            )
-
-        elif dof_type == JointDoFType.GIMBAL_LEFT_HANDED:
-            wp.static(make_typed_write_joint_data(JointDoFType.GIMBAL_LEFT_HANDED, correction))(
-                cts_offset,
-                dofs_offset,
-                coords_offset,
-                j_r_j,
-                j_q_j,
-                j_u_j,
-                q_j_p,
-                data_r_j,
-                data_dr_j,
-                data_q_j,
-                data_dq_j,
-            )
-
         elif dof_type == JointDoFType.SPHERICAL:
             wp.static(make_typed_write_joint_data(JointDoFType.SPHERICAL))(
-                cts_offset,
-                dofs_offset,
-                coords_offset,
-                j_r_j,
-                j_q_j,
-                j_u_j,
-                q_j_p,
-                data_r_j,
-                data_dr_j,
-                data_q_j,
-                data_dq_j,
-            )
-
-        elif dof_type == JointDoFType.CARTESIAN:
-            wp.static(make_typed_write_joint_data(JointDoFType.CARTESIAN))(
-                cts_offset,
-                dofs_offset,
-                coords_offset,
-                j_r_j,
-                j_q_j,
-                j_u_j,
-                q_j_p,
-                data_r_j,
-                data_dr_j,
-                data_q_j,
-                data_dq_j,
-            )
-
-        elif dof_type == JointDoFType.FIXED:
-            wp.static(make_typed_write_joint_data(JointDoFType.FIXED))(
                 cts_offset,
                 dofs_offset,
                 coords_offset,
@@ -1454,7 +1079,7 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
         model_time_dt: wp.array[wp.float32],
         model_joint_wid: wp.array[wp.int32],
         model_joint_dof_type: wp.array[wp.int32],
-        model_joint_d6_axes: wp.array[D6JointAxes],
+        model_joint_d6_layout: wp.array[wp.int32],
         model_joint_dof_act_types: wp.array[wp.int32],
         model_joint_coords_offset: wp.array[wp.int32],
         model_joint_dofs_offset: wp.array[wp.int32],
@@ -1547,7 +1172,7 @@ def make_compute_joints_data_kernel(correction: JointCorrectionMode = JointCorre
         # Store the joint constraint residuals and motion
         wp.static(make_write_joint_data(correction))(
             dof_type,
-            model_joint_d6_axes,
+            model_joint_d6_layout,
             jid,
             kinematic_cts_offset,
             dofs_offset,
@@ -1736,7 +1361,7 @@ def compute_joints_data(
             model.time.dt,
             model.joints.wid,
             model.joints.dof_type,
-            model.joints.d6_axes,
+            model.joints.d6_layout,
             model.joints.dof_act_types,
             model.joints.coords_offset,
             model.joints.dofs_offset,
