@@ -28,6 +28,10 @@ current viewer session, or a persistent artifact:
       - Interactive development and live debugging
       - Docked inspection workspace; opt-in frame history; frame capture
       - pyglet, imgui_bundle
+    * - :class:`~newton.viewer.ViewerOptix`
+      - Interactive path tracing on NVIDIA RTX GPUs
+      - DLSS Ray Reconstruction, frame extraction, and MP4 recording
+      - Warp OptiX (``uv sync --extra optix``)
     * - :class:`~newton.viewer.ViewerRTX`
       - Path-traced visualization on NVIDIA GPUs
       - Real-time display; frame capture
@@ -100,12 +104,12 @@ All viewer backends inherit from :class:`~newton.viewer.ViewerBase` and share a 
 - :meth:`~newton.viewer.ViewerBase.is_running` — check whether the viewer is still open (useful as a loop condition)
 - :meth:`~newton.viewer.ViewerBase.is_paused` — check whether the simulation is paused (toggled with ``SPACE`` in :class:`~newton.viewer.ViewerGL`)
 - :meth:`~newton.viewer.ViewerBase.should_step` — call exactly once per frame; returns ``True`` when running, or ``True`` once after a single-step request (triggered with ``.`` or the "Step" button in :class:`~newton.viewer.ViewerGL`) and ``False`` otherwise, including while :class:`~newton.viewer.ViewerGL` replays recorded history; prefer this over composing ``is_paused()`` manually
-- :meth:`~newton.viewer.ViewerBase.set_rendering_paused` / :meth:`~newton.viewer.ViewerBase.is_rendering_paused` — freeze or resume the displayed image independently of simulation stepping in GL and RTX
+- :meth:`~newton.viewer.ViewerBase.set_rendering_paused` / :meth:`~newton.viewer.ViewerBase.is_rendering_paused` — freeze or resume the displayed image independently of simulation stepping in GL, RTX, and OptiX
 - :meth:`~newton.viewer.ViewerBase.close` — close the viewer and release resources
 
-**Rendering pause (GL and RTX):**
+**Rendering pause (GL, RTX, and OptiX):**
 
-Click **Pause Rendering**, or call ``viewer.set_rendering_paused(True)``, to
+Press ``V``, click **Pause Rendering**, or call ``viewer.set_rendering_paused(True)``, to
 freeze the last displayed image while simulation may continue. UI controls,
 plots, window resize, and close events remain active. Camera navigation and
 scene picking/gizmos are disabled while the image is frozen. The ordinary
@@ -328,6 +332,8 @@ Viewer controls:
       - Toggle the workspace log console
     * - ``SPACE``
       - Pause or continue the simulation
+    * - ``V``
+      - Pause or resume rendering; the simulation keeps running
     * - ``.``
       - Step the simulation by one frame while paused
     * - ``ESC``
@@ -550,6 +556,87 @@ Editing, history, and rebuilding
   caches, and history while keeping display preferences. Runtime inspector
   edits are in-memory only and are not written back to USD.
 
+OptiX Viewer
+~~~~~~~~~~~~
+
+.. experimental::
+    :class:`~newton.viewer.ViewerOptix` and its OptiX-specific options may change
+    without the normal deprecation period while the Warp OptiX renderer is at a 0.x
+    release. The supported interface is :class:`~newton.viewer.ViewerBase` plus the
+    members documented on :class:`~newton.viewer.ViewerOptix`; other attributes
+    inherited from the Warp OptiX renderer are implementation details.
+
+:class:`~newton.viewer.ViewerOptix` provides interactive path-traced rendering through
+NVIDIA OptiX, with DLSS Ray Reconstruction when it is available on the system. It uses
+the same Newton model/state logging interface as :class:`~newton.viewer.ViewerGL` and
+supports camera navigation, right-click body picking, pause and single-step controls,
+custom ImGui callbacks, depth-tested debug lines and contact arrows, headless rendering,
+and :meth:`~newton.viewer.ViewerOptix.get_frame`. Plane geometry uses a light neutral
+gray by default. Pass ``ground_color=`` to change it, or ``exposure=``, ``contrast=``,
+and ``saturation=`` to adjust tone mapping without remapping authored material inputs.
+The rendering panel provides procedural-sky time-of-day and intensity controls, plus a
+``Grayscale Sky`` slider that blends sky color toward grayscale, keeping the brightest RGB
+component. A value of ``1.0`` removes the chroma completely. These controls are also available through ``time_of_day=``,
+``sky_intensity=``, and ``grayscale_sky=``. Automatically
+colored shapes use a saturated rainbow palette without pink. Pass
+``default_color_palette=`` or call
+:meth:`~newton.viewer.ViewerOptix.set_default_color_palette` before or after scene
+setup to replace it. Authored colors and explicit shape colors remain unchanged, except
+an explicit color equal to the automatic color Newton assigns to that shape. Un-authored
+primitive materials use a moderately rough dielectric with a subtle clearcoat; tune
+it with ``default_roughness=``, ``default_ior=``, ``default_specular=``,
+``default_clearcoat=``, and ``default_clearcoat_roughness=``.
+
+Install Newton's ``optix`` extra to use the packaged Warp OptiX renderer. Include
+the ``examples`` extra to run examples and enable the Newton GUI:
+
+.. code-block:: bash
+
+    uv sync --python 3.12 --extra examples --extra optix
+
+The extra supports Python 3.12 on Linux x86-64 and ARM64 and Windows x86-64.
+A CUDA-capable NVIDIA RTX GPU and compatible driver are required. DLSS Ray
+Reconstruction uses the driver runtime on supported systems with an NVIDIA R620
+or newer driver. When DLSS is unavailable, the viewer uses automatic denoising
+at full render resolution. The rendering panel displays the active denoiser.
+
+Run any compatible example by selecting the ``optix`` viewer:
+
+.. code-block:: bash
+
+    uv run --extra examples --extra optix -m newton.examples basic_shapes --viewer optix
+
+Press **R** to start an MP4 recording, or **Shift+R** to include the current
+viewer FPS in the upper-left corner. Press **T** to save the recording in
+``~/Videos/NewtonRecordings/``. The label shows the measured render rate
+during capture. The recorder targets 60 video frames per simulated second and
+drops frames when the encoder falls behind.
+Recording uses FFmpeg on PATH or the optional ``imageio-ffmpeg`` package.
+
+Or construct it directly:
+
+.. code-block:: python
+
+    viewer = newton.viewer.ViewerOptix(enable_dlss_rr=True)
+    viewer.set_model(model)
+
+    while viewer.is_running():
+        if viewer.should_step():
+            viewer.apply_forces(state)
+            solver.step(state, ...)
+
+        viewer.begin_frame(sim_time)
+        viewer.log_state(state)
+        viewer.end_frame()
+
+    viewer.close()
+
+.. note::
+    The OptiX backend uses a single scene layer, and :meth:`~newton.viewer.ViewerOptix.activate`
+    raises ``NotImplementedError`` for any named layer, including the first. It currently ignores textures passed directly to ``log_mesh()``,
+    debug points, image windows, and transform gizmos. Examples relying on those
+    features still run, but those elements are not rendered.
+
 RTX Viewer
 ~~~~~~~~~~
 
@@ -717,8 +804,8 @@ and lets ``label_prefixes`` root each world's labels at its own environment:
 Headless Mode and Frame Capture
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:class:`~newton.viewer.ViewerGL` and :class:`~newton.viewer.ViewerRTX` support
-``headless=True`` to render off-screen without opening a window. Both implement
+:class:`~newton.viewer.ViewerGL`, :class:`~newton.viewer.ViewerRTX`, and :class:`~newton.viewer.ViewerOptix` support
+``headless=True`` to render off-screen without opening a window. All three implement
 :meth:`~newton.viewer.ViewerBase.get_frame` to capture the last rendered frame
 as an RGB Warp array on the viewer device with shape ``(height, width, 3)``,
 dtype ``wp.uint8``, and a top-left origin. Other viewers inherit the base
@@ -750,8 +837,8 @@ Use an image library to save the captured pixels, for example:
     Image.fromarray(rgb).save("screenshot.png")
 
 UI overlays are excluded by default. ``ViewerGL`` supports
-``get_frame(render_ui=True)`` to include them; ``ViewerRTX`` does not support
-that option. In a visible ``ViewerGL`` window, the default inspection
+``get_frame(render_ui=True)`` to include them; ``ViewerRTX`` and ``ViewerOptix`` do not
+support that option. In a visible ``ViewerGL`` window, the default inspection
 workspace shows the scene in a docked viewport. ``get_frame()`` still returns
 the scene at full window size, so recordings keep the same framing as with
 ``legacy_gui=True``; ``ViewerGL`` renders the scene once more for such a
