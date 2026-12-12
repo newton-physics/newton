@@ -1504,6 +1504,15 @@ all solvers and content already added to the shared builder. Inside
 outside a world, the global/default gravity is changed. A later import
 with ``gravity="enable"`` does not restore the previous gravity vector.
 
+An authored ``<option gravity="x y z"/>`` takes precedence the same way: it
+replaces the gravity of the builder (or of the current world inside
+``begin_world()`` / ``end_world()``) rather than being added to it. The vector
+is rotated from the MJCF up axis into the builder's up axis and then by the
+``xform`` passed to ``add_mjcf()``; with ``override_root_xform=True`` only the
+up-axis rotation applies. Pass ``parse_mujoco_options=False`` to ignore the
+``<option>`` gravity, or set ``ModelBuilder.gravity`` after the import, to keep
+a different value.
+
 .. _mujoco-sleeping:
 
 Sleeping

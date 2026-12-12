@@ -540,6 +540,51 @@ class TestImportMjcfBasic(unittest.TestCase):
             builder.end_world()
         np.testing.assert_array_equal(builder.finalize().gravity.numpy(), [[0, 0, 0], [0, 0, -3], [0, 0, -3]])
 
+    def test_option_gravity_vector(self):
+        """Apply ``<option gravity>`` to the builder; a disabled gravity flag still wins."""
+
+        def imported_gravity(option, **kwargs):
+            builder = newton.ModelBuilder()
+            builder.add_mjcf(f"<mujoco>{option}<worldbody/></mujoco>", **kwargs)
+            return np.array(builder.gravity)
+
+        cases = {
+            '<option gravity="0 0 0"/>': [0, 0, 0],
+            '<option gravity="0 0 -3"/>': [0, 0, -3],
+            '<option gravity="-4 4 -10"/>': [-4, 4, -10],
+            '<option gravity="0 0 -3"/><option timestep="0.01"/>': [0, 0, -3],
+            '<option gravity="0 0 -3"><flag gravity="disable"/></option>': [0, 0, 0],
+            '<option gravity="0 0 -3"/><option gravity="0 0 -5"/>': [0, 0, -5],
+            "<option/>": [0, 0, -9.81],
+        }
+        for option, expected in cases.items():
+            with self.subTest(option=option):
+                np.testing.assert_allclose(imported_gravity(option), expected, atol=1e-6)
+
+        with self.subTest("up_axis"):
+            gravity = imported_gravity('<option gravity="0 -3 0"/>', up_axis="Y")
+            np.testing.assert_allclose(gravity, [0, 0, -3], atol=1e-6)
+
+        with self.subTest("xform"):
+            xform = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi))
+            option = '<option gravity="0 0 -3"/>'
+            np.testing.assert_allclose(imported_gravity(option, xform=xform), [0, 3, 0], atol=1e-6)
+            np.testing.assert_allclose(
+                imported_gravity(option, xform=xform, override_root_xform=True), [0, 0, -3], atol=1e-6
+            )
+
+        with self.subTest("world"):
+            builder = newton.ModelBuilder()
+            builder.begin_world()
+            builder.add_mjcf('<mujoco><option gravity="0 0 -3"/><worldbody/></mujoco>')
+            builder.end_world()
+            np.testing.assert_allclose(builder.world_gravity[0], [0, 0, -3], atol=1e-6)
+
+        with self.subTest("parse_mujoco_options"):
+            builder = newton.ModelBuilder()
+            builder.add_mjcf('<mujoco><option gravity="0 0 -3"/><worldbody/></mujoco>', parse_mujoco_options=False)
+            np.testing.assert_allclose(builder.gravity, [0, 0, -9.81], atol=1e-6)
+
     @requires(*MUJOCO_MODULES)
     def test_option_flag_bits_match_native_mujoco(self):
         """Match each supported flag to native MuJoCo while retaining Newton defaults."""
