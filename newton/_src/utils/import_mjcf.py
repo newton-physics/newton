@@ -2735,9 +2735,12 @@ def parse_mjcf(
     def authored_geom_names(elements) -> set[str]:
         """Names of the geoms in elements and their nested frames, which all share one label prefix."""
         names = set()
-        for element in elements:
+        # A stack, not recursion, so deeply nested frames cannot hit the recursion limit.
+        stack = list(elements)
+        while stack:
+            element = stack.pop()
             names.update(geom.attrib["name"] for geom in element.findall("geom") if "name" in geom.attrib)
-            names |= authored_geom_names(element.findall("frame"))
+            stack.extend(element.findall("frame"))
         return names
 
     def parse_body(

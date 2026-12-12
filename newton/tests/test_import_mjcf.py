@@ -8169,6 +8169,19 @@ class TestImportMjcfActuatorsFrames(unittest.TestCase):
             ["world_geom_0", "other", "world_geom_2", "world_geom_1", "world_geom_3"],
         )
 
+    def test_deeply_nested_frame_geoms(self):
+        """Test that a geom in deeply nested frames imports with its own label."""
+        depth = 1500
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(
+            '<mujoco><worldbody><body name="b"><geom size="0.1"/>'
+            + "<frame>" * depth
+            + '<geom size="0.1"/>'
+            + "</frame>" * depth
+            + "</body></worldbody></mujoco>"
+        )
+        self.assertEqual(len(set(builder.shape_label)), 2, builder.shape_label)
+
     def test_site_size_defaults(self):
         """Test that site size matches MuJoCo behavior for partial values.
 
