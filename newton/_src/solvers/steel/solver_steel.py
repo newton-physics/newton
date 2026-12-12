@@ -2491,8 +2491,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             reuse_kinematics: Opt in to carrying the kinematics and inverse-dynamics terms the solver
                 forms when it publishes a step's body state into the next step, instead of re-deriving
                 them from the joint coordinates. The carry runs on CUDA only and stays off with
-                gradients, joint velocity limits, sleeping, the parallel tree, or a joint whose parent is
-                a body of another articulation (world-parented joints still carry); the attribute of
+                gradients, joint velocity limits, sleeping, the parallel tree, a joint whose parent is a
+                body of another articulation (world-parented joints still carry), or a joint listed
+                before its parent body's joint; the attribute of
                 the same name reports whether it runs. Off by default: every step then re-derives the kinematics
                 from its input state and publishes through :func:`newton.eval_fk`, as before. With the
                 carry on,
@@ -3495,7 +3496,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         # own articulation writes; eval_fk reads the parent's body_qd. A model with a joint of any type whose
         # parent body belongs to another articulation keeps publishing through eval_fk. A parent that no
         # articulation places stays at rest in that buffer, as both publications treat it.
+        # The carried publication also places bodies in joint index order, while eval_fk places a parent's joint
+        # first, so a model with a joint listed before its parent body's joint keeps publishing through eval_fk.
         outside_parent_joint = False
+        child_first_joint = False
         if reuse_requested and model.joint_count and model.joint_articulation is not None:
             joint_articulation = model.joint_articulation.numpy()
             joint_parent = model.joint_parent.numpy()
@@ -3505,6 +3509,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             parent_articulation = np.where(joint_parent >= 0, body_articulation[np.maximum(joint_parent, 0)], -1)
             outside = (parent_articulation >= 0) & (parent_articulation != joint_articulation)
             outside_parent_joint = bool(np.any(placed & outside))
+            child_first_joint = bool(np.any(placed & (model.joint_ancestor.numpy() > np.arange(model.joint_count))))
         self._reuse_kinematics_enabled = bool(
             reuse_requested
             and model.device.is_cuda
@@ -3515,6 +3520,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             and self._tree_plan is None
             and self._sleeping is None
             and not outside_parent_joint
+            and not child_first_joint
         )
         # The public attribute reports whether the carry runs, as ``deterministic`` reports the mode in effect.
         self._reuse_kinematics = self._reuse_kinematics_enabled
