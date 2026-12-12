@@ -422,6 +422,11 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
 
         iter_count = int(MAX_ITER)
 
+        fallback_dist_sq = float(1.0e30)
+        fallback_v = wp.vec3(0.0)
+        fallback_a = wp.vec3(0.0)
+        fallback_b = wp.vec3(0.0)
+
         # Get geometric center
         center = geometric_center(geom_a, geom_b, orientation_b, position_b, data_provider)
 
@@ -434,7 +439,6 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
         support_scale = float(0.0)
 
         while iter_count > 0:
-            iter_count -= 1
             duplicate_epsilon = wp.max(EPSILON, GJK_REFINE_TOLERANCE * support_scale)
 
             if dist_sq < COLLIDE_EPSILON * COLLIDE_EPSILON:
@@ -517,6 +521,9 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
             indices = wp.vec4i(index0, index1, index2, index3)
             use_count = used_count + 1
 
+            previous_mask = simplex_usage_mask
+            previous_barycentric = simplex_barycentric
+
             # Set vertex in simplex using new storage convention: B, then BtoA
             simplex_v[2 * free_slot] = w.B
             simplex_v[2 * free_slot + 1] = w.BtoA
@@ -561,11 +568,27 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
                 point_a, point_b = simplex_get_closest(simplex_v, simplex_barycentric, simplex_usage_mask)
                 return False, point_a, point_b, wp.vec3(0.0), 0.0
 
+            if previous_mask != wp.uint32(0) and wp.length_sq(new_v) >= dist_sq:
+                # |v| decreases strictly in exact arithmetic; rounding can cycle until
+                # MAX_ITER and end on a farther simplex with a tilted normal.
+                if dist_sq < fallback_dist_sq:
+                    fallback_a, fallback_b = simplex_get_closest(simplex_v, previous_barycentric, previous_mask)
+                    fallback_v = v
+                    fallback_dist_sq = dist_sq
+
             v = new_v
             dist_sq = wp.length_sq(v)
+            # Decremented last so that a converged exit leaves iter_count > 0.
+            iter_count -= 1
 
         # Compute closest points first
         point_a, point_b = simplex_get_closest(simplex_v, simplex_barycentric, simplex_usage_mask)
+        # A converged simplex can be farther than a saved one by rounding alone.
+        if iter_count == 0 and fallback_dist_sq < dist_sq:
+            point_a = fallback_a
+            point_b = fallback_b
+            v = fallback_v
+            dist_sq = fallback_dist_sq
 
         if dist_sq < COLLIDE_EPSILON * COLLIDE_EPSILON:
             near_normal = wp.normalize(-v)
