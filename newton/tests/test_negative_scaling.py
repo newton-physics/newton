@@ -436,7 +436,7 @@ class TestUsdNegativeScale(unittest.TestCase):
     @requires("pxr.Usd")
     def test_import_visual_shapes_under_mirrored_parent_match_usd(self):
         """Verify visual shapes under a mirrored parent keep their USD world-space geometry."""
-        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
         tet_points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]])
         tet_indices = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
@@ -470,6 +470,9 @@ class TestUsdNegativeScale(unittest.TestCase):
                         gprim.CreateFaceVertexIndicesAttr().Set(tet_indices)
                     if axis is not None:
                         gprim.CreateAxisAttr().Set(axis)
+                    else:
+                        # These gprims have no axis: an attribute of that name is not read.
+                        gprim.GetPrim().CreateAttribute("axis", Sdf.ValueTypeNames.Token).Set("unused")
                     gprim.AddTranslateOp().Set(Gf.Vec3d(0.5, 0.25, -0.75))
                     gprim.AddRotateXYZOp().Set(Gf.Vec3f(10.0, 20.0, 30.0))
                     gprim.AddScaleOp().Set(Gf.Vec3f(2.0, 2.0, 2.0))
