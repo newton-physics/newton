@@ -5448,8 +5448,8 @@ def test_closure_row_below_the_relative_floor_is_inert(test, device):
 
     Point rows and REVOLUTE hinge rows of norms 100 and 5e-4 along rotated directions: the weak row is above the
     absolute ``1e-4`` floor and below the relative ``1e-3``, so only the relative floor drops it. With every row
-    live, each group's sum of stored direction times unnormalized row equals the input's, so a stored direction
-    matches the row the kernel wrote.
+    live, each unnormalized row is its stored direction applied to the input rows, to within 5% of its norm, so a stored
+    direction matches the row the kernel wrote.
     """
     rng = np.random.default_rng(7)
     u, v = (np.linalg.qr(rng.standard_normal((3, 3)))[0] for _ in range(2))
@@ -5512,12 +5512,11 @@ def test_closure_row_below_the_relative_floor_is_inert(test, device):
                     dirs_out = dirs.numpy()[0, :rows].astype(np.float64)
                     for group in ((0, 3), (3, rows)):
                         rows_in = slice(*group)
-                        np.testing.assert_allclose(
-                            dirs_out[rows_in].T @ unnormalized[rows_in],
-                            dirs_in[rows_in].T @ rows_J[rows_in],
-                            rtol=0.0,
-                            atol=2.0e-3,
-                        )
+                        # Each row is its stored direction applied to the input rows, to a tolerance of its own norm,
+                        # so a reversed direction fails even on the weak row.
+                        expected = dirs_out[rows_in] @ (dirs_in[rows_in].T @ rows_J[rows_in])
+                        error = np.linalg.norm(unnormalized[rows_in] - expected, axis=1)
+                        test.assertTrue(np.all(error <= 0.05 * np.linalg.norm(expected, axis=1)), error)
 
 
 def test_closure_row_basis_rejects_unknown_values(test, device):
