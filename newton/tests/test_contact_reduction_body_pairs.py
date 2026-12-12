@@ -470,7 +470,7 @@ class TestBodyPairReductionCounts(unittest.TestCase):
             np.testing.assert_allclose(points[:, :2].max(axis=0), (0.5, 0.5), atol=1e-5)
         self.assertEqual(counts, [counts[0]] * len(counts))
 
-    def _check_default_depth_coverage(self, depth_offset):
+    def _check_default_depth_coverage(self, depth_offset, *, preserve_all=False):
         builder = newton.ModelBuilder()
         cfg = builder.default_shape_cfg.copy()
         cfg.gap = 0.0
@@ -498,10 +498,15 @@ class TestBodyPairReductionCounts(unittest.TestCase):
         model = builder.finalize(device=wp.get_device())
         pipeline = _make_pipeline(model, True)
         contacts = pipeline.contacts()
-        pipeline.collide(model.state(), contacts)
+        state = model.state()
+        pipeline.collide(state, contacts)
         n, s0, s1, *_ = _contact_snapshot(contacts)
         self.assertGreater(n, 0)
-        self.assertTrue(np.any((s0 == pad) | (s1 == pad)), "shallower touching pad lost every contact")
+        kept_pad_contacts = np.count_nonzero((s0 == pad) | (s1 == pad))
+        self.assertGreater(kept_pad_contacts, 0, "shallower touching pad lost every contact")
+        if preserve_all:
+            _, raw_s0, raw_s1, *_ = _contact_snapshot(_collide_once(model, state, False))
+            self.assertEqual(kept_pad_contacts, np.count_nonzero((raw_s0 == pad) | (raw_s1 == pad)))
         return pipeline._body_pair_reducer.stats()["coverage_fallback_contacts"]
 
     def test_default_separates_shallower_interior_patch(self):
@@ -509,8 +514,8 @@ class TestBodyPairReductionCounts(unittest.TestCase):
         self.assertEqual(self._check_default_depth_coverage(5.0e-5), 0)
 
     def test_default_preserves_aliased_depth_bands(self):
-        """A shallow pad four bands away aliases and must trigger coverage fallback."""
-        self.assertGreater(self._check_default_depth_coverage(4.0e-5), 0)
+        """Keep every contact on a shallow pad whose depth band aliases."""
+        self.assertGreater(self._check_default_depth_coverage(4.0e-5, preserve_all=True), 0)
 
     def test_default_reduces_tilted_compound_plate_contacts(self):
         """Resolve depth variation across a tilted stack without a frame-wide fallback."""
@@ -1307,7 +1312,7 @@ class TestBodyPairReductionTableSizing(unittest.TestCase):
         self.assertGreater(bigger._body_pair_reducer.describe()["group_pair_bound"], desc["group_pair_bound"])
 
     def test_visual_primitive_does_not_raise_automatic_capacity(self):
-        """Without an explicit pair, a visual shape cannot add a contact manifold."""
+        """Exclude unpaired visual shapes from the automatic capacity budget."""
         plain = self._scene(8)
         decorated = self._scene(8, with_visual_primitive=True)
         config = newton.CollisionPipeline.BodyPairReductionConfig()
@@ -1320,6 +1325,25 @@ class TestBodyPairReductionTableSizing(unittest.TestCase):
                     for model in (plain, decorated)
                 ]
                 self.assertEqual(requests[0], requests[1])
+
+    def test_current_shape_flags_control_depth_capacity(self):
+        """Budget compound collisions using the shape flags at pipeline construction."""
+        model = self._scene(8, with_visual_primitive=True)
+        config = newton.CollisionPipeline.BodyPairReductionConfig()
+        flags = model.shape_flags.numpy().copy()
+        # The second shape is the visual sphere on the first dynamic body.
+        enabled_flags = flags.copy()
+        enabled_flags[1] |= int(newton.ShapeFlags.COLLIDE_SHAPES)
+        for broad_phase in ("nxn", "sap"):
+            with self.subTest(broad_phase=broad_phase):
+                requests = []
+                for shape_flags in (flags, enabled_flags):
+                    model.shape_flags.assign(shape_flags)
+                    pipeline = newton.CollisionPipeline(
+                        model, broad_phase=broad_phase, body_pair_reduction=config, rigid_contact_max=65536
+                    )
+                    requests.append(pipeline._body_pair_reducer.describe()["hashtable_capacity_request"])
+                self.assertGreater(requests[1], requests[0])
 
     def test_explicit_pairs_control_depth_capacity(self):
         """Budget a visual collider only when the caller explicitly pairs it."""

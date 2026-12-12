@@ -106,6 +106,7 @@ import numpy as np
 import warp as wp
 
 from ..sim.model import Model
+from ..sim.shape_contact_pairs import _shape_contact_pair_broad_phase_topology
 from .contact_reduction import compute_voxel_resolution_from_aabb
 from .contact_reduction_global import (
     GROUP_AUTO_DEPTH_BUCKETS,
@@ -319,41 +320,28 @@ def build_group_reduction_config(
     primitive_shapes = (shape_type != int(GeoType.MESH)) & (shape_type != int(GeoType.HFIELD))
     # An explicit broad phase collides exactly its list; SAP and NXN follow the model's
     # topology, whatever pair array the model carries.
-    topology = model._shape_contact_pair_data
     if shape_pairs is not None:
         pairs = shape_pairs.numpy().reshape(-1, 2)
         primitive_pairs = primitive_shapes[pairs[:, 0]] & primitive_shapes[pairs[:, 1]]
         if not np.any(primitive_pairs):
             return None, 0, 0
-    elif topology is not None:
+    else:
+        # SAP and NXN are built from the current model arrays. The finalized
+        # pair cache can retain flags and groups edited before pipeline creation.
+        topology = _shape_contact_pair_broad_phase_topology(model, shape_flags=model.shape_flags.numpy())
         if int(topology.count_pairs(primitive_shapes).sum()) == 0:
             return None, 0, 0
         active = topology._active()
-    else:
-        # Replacing the model's pair array drops its topology summary; decide from the shape arrays.
-        active = ((model.shape_flags.numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0) & (
-            model.shape_collision_group.numpy() != 0
-        )
-        shape_body = np.maximum(model.shape_body.numpy(), -1)
-        primitive_body = shape_body[active & primitive_shapes]
-        dynamic_bodies = np.unique(primitive_body[primitive_body >= 0])
-        static_count = int(np.count_nonzero(primitive_body < 0))
-        if len(dynamic_bodies) < 2 and not (len(dynamic_bodies) == 1 and static_count > 0):
-            return None, 0, 0
     shape_group, group_count = build_reduction_groups(model, material_attributes)
     if group_count > MAX_GROUP_ID + 1:
         raise ValueError(f"body_pair_reduction supports at most {MAX_GROUP_ID + 1} groups, got {group_count}")
     # Size the group table from the broad phase's own candidate pairs; enumerate only an explicit list.
     if shape_pairs is not None:
         group_pair_bound = build_reduction_group_pair_bound(pairs, shape_group)
-    elif topology is not None:
+    else:
         group_pair_bound = min(
             int(topology.count_pairs().sum()),
             build_reduction_group_pair_upper_bound(topology.shape_body, topology.shape_world, active, shape_group),
-        )
-    else:
-        group_pair_bound = build_reduction_group_pair_upper_bound(
-            shape_body, model.shape_world.numpy(), active, shape_group
         )
     # A replicated scene can have one reachable pair per body, yet each pair spans
     # several bins and cells: reserve four patch entries per group at half load.
