@@ -15082,6 +15082,7 @@ class ModelBuilder:
 
         - Body references: shape_body, joint_parent, joint_child, equality_constraint_body1/2
         - Joint references: equality_constraint_joint1/2
+        - Material references: shape_material_id
         - Particle references: spring, triangle, edge, and tetrahedron connectivity
         - Self-referential joints: joint_parent[i] != joint_child[i]
         - Start array monotonicity: joint_q_start, joint_qd_start, articulation_start, articulation_end
@@ -15130,6 +15131,20 @@ class ModelBuilder:
                 raise ValueError(
                     f"Invalid body reference in shape_body: shape {idx} ('{shape_label}') references body {shape_body[idx]}, "
                     f"but valid range is [-1, {body_count - 1}] (body_count={body_count})."
+                )
+
+        # Validate shape_material_id references: must be -1 or an ID returned by add_material()
+        if self._shape_material_id is not None:
+            material_count = len(self._material_names)
+            shape_material_id = np.array(self._shape_material_id, dtype=np.int64)
+            invalid_mask = (shape_material_id < -1) | (shape_material_id >= material_count)
+            if np.any(invalid_mask):
+                idx = np.where(invalid_mask)[0][0]
+                shape_label = self.shape_label[idx] or f"shape_{idx}"
+                raise ValueError(
+                    f"Invalid material reference in shape_material_id: shape {idx} ('{shape_label}') references "
+                    f"material {shape_material_id[idx]}, but valid range is [-1, {material_count - 1}] "
+                    f"(material_count={material_count}). Use an ID returned by add_material()."
                 )
 
         # Validate joint_parent references: must be in [-1, body_count-1]
@@ -16277,8 +16292,8 @@ class ModelBuilder:
                 Skipped checks include finiteness, symmetry,
                 positive-definiteness, bounds, and triangle-inequality checks. Does not undo earlier importer
                 processing, shape mass computation, or fixed-joint merging. Default is False.
-            skip_validation_structure: If True, skips validation of structural invariants (body/joint references,
-                particle topology, array lengths, monotonicity). Default is False.
+            skip_validation_structure: If True, skips validation of structural invariants (body/joint/material
+                references, particle topology, array lengths, monotonicity). Default is False.
             skip_validation_joint_ordering: If True, skips validation of DFS topological joint ordering within
                 articulations. Default is True (opt-in) because this check has O(n log n) complexity.
 
