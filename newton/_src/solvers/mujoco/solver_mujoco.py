@@ -6030,7 +6030,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
             return
         self._hydroelastic_shape_enabled = wp.array(enabled, dtype=bool, device=self.device)
-        # Whether each input row of the converted contact set is a pressure contact.
+        # Whether each input row of the converted contact set uses the patch response.
         self._hydroelastic_pressure = wp.zeros(map_size, dtype=bool, device=self.device)
         self._converted_contact_set = wp.zeros(1, dtype=ConvertedContactSet, device=self.device)
 

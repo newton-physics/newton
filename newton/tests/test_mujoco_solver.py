@@ -15827,26 +15827,29 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             wp.capture_launch(graphs[0])
             np.testing.assert_allclose(output.body_qd.numpy(), expected[0], rtol=2.0e-4, atol=1.0e-7)
             wp.capture_launch(capture.graph)
-            np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1], 0.95)
+            np.testing.assert_array_equal(solver.mjw_data.contact.efc_address.numpy()[:10], -1)
+            np.testing.assert_array_equal(output.body_qd.numpy(), 0.0)
+
+            # Close the gap without regenerating contacts: recover the same spring-damper response.
+            moved = pose.copy()
+            moved[:, 2] -= 0.02
+            state.body_q.assign(moved)
+            for dt, velocity in zip((0.05, 0.001), reversed(expected), strict=True):
+                solver.mjw_data.qacc_warmstart.zero_()
+                solver.step(state, output, None, separated, dt)
+                np.testing.assert_allclose(output.body_qd.numpy(), velocity, rtol=2.0e-4, atol=1.0e-7)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(output.body_qd.numpy(), expected[0], rtol=2.0e-4, atol=1.0e-7)
+            state.body_q.assign(pose)
 
             # Rebind the original buffer with refreshed collision data before replaying its old graph.
             contacts.contact_generation.fill_(2)
             solver.step(state, output, None, contacts, 0.001)
-            # Changing the timestep at a moved pose must not reclassify held activation rows.
-            moved = pose.copy()
-            moved[:, 2] -= 0.1
-            state.body_q.assign(moved)
-            for graph in (graphs[1], graphs[0]):
-                solver.mjw_data.qacc_warmstart.zero_()
-                wp.capture_launch(graph)
-                activation = solver.mjw_data.contact.dist.numpy()[:10] > -0.09
-                self.assertEqual(np.count_nonzero(activation), 2)
-                np.testing.assert_allclose(solver.mjw_data.contact.solimp.numpy()[:10, 1][activation], 0.95)
+            wp.capture_launch(graphs[0])
             reused_velocity = output.body_qd.numpy().copy()
             solver.mjw_data.qacc_warmstart.zero_()
             solver.step(state, output, None, alias, 0.001)
             np.testing.assert_allclose(output.body_qd.numpy(), reused_velocity, rtol=2.0e-4, atol=1.0e-7)
-            state.body_q.assign(pose)
 
             # Unrelated patches and separated activation rows must not change this body's response.
             contacts.rigid_contact_count.fill_(1)

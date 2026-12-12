@@ -830,11 +830,9 @@ def convert_newton_contacts_to_mjwarp_kernel(
         is_pressure = False
         if hydroelastic_shape_enabled:
             if new_contact_set:
-                # A speculative row carries an activation stiffness, not a pressure stiffness, and
-                # keeps it after it closes. Classify each row once, when its set is first converted.
-                hydroelastic_pressure[tid] = (
-                    hydroelastic_shape_enabled[shape_a] and hydroelastic_shape_enabled[shape_b] and dist < margin
-                )
+                # Area-based activation stiffness uses the patch response before penetration too.
+                # Classify each row once, when its set is first converted.
+                hydroelastic_pressure[tid] = hydroelastic_shape_enabled[shape_a] and hydroelastic_shape_enabled[shape_b]
             is_pressure = hydroelastic_pressure[tid]
 
         # Only SLIDING_ROLLING shapes give condim 6 to a contact in which no shape enables torsional friction.
