@@ -85,13 +85,21 @@ class CompoundBodyPairReduction:
         if not 0 < self.kept_rows < self.contacts.rigid_contact_max:
             raise RuntimeError("Compound contact workload is empty or overflowed")
         self.raw_rows = self.kept_rows
-        self.table_capacity = 0
+        self.table_capacity = self.table_peak_entries = 0
+        self.coverage_fallback_rows_per_pass = 0.0
         if self.automatic:
             stats = self.pipeline.body_pair_reduction_stats()
             self.raw_rows = stats["max_contacts_in"]
             self.table_capacity = stats["hashtable_capacity"]
-            if self.kept_rows >= self.raw_rows or stats["fallback_frames"] or stats["input_overflow_frames"]:
+            self.table_peak_entries = stats["max_hashtable_entries"]
+            if (
+                not stats["total_frames"]
+                or self.kept_rows >= self.raw_rows
+                or stats["fallback_frames"]
+                or stats["input_overflow_frames"]
+            ):
                 raise RuntimeError("Compound contact workload did not exercise automatic reduction")
+            self.coverage_fallback_rows_per_pass = stats["coverage_fallback_contacts"] / stats["total_frames"]
 
     def _step(self):
         self.state.clear_forces()
@@ -118,6 +126,12 @@ class CompoundBodyPairReduction:
 
     def track_group_table_capacity(self, device_name, geometry, reduction):
         return self.table_capacity
+
+    def track_peak_group_table_entries(self, device_name, geometry, reduction):
+        return self.table_peak_entries
+
+    def track_coverage_fallback_rows_per_pass(self, device_name, geometry, reduction):
+        return self.coverage_fallback_rows_per_pass
 
     def teardown(self, device_name, geometry, reduction):
         self.measured_pipeline = None
