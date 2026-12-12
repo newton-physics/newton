@@ -1295,26 +1295,28 @@ def eval_body_relative_poses(
     rounding a far-away position. Rotations do not depend on the world position, so the chain
     takes them from ``body_q`` and only the translations are stored. ``joint_pivot_rel_t[j]`` is
     the point joint ``j``'s rotation axes pass through, after its own translation, measured the
-    same way. The root joint runs first, then the others in ``joint_order``, which puts a parent's
-    joint before its children's. One thread per articulation.
+    same way. Joints run in ``joint_order``, which puts each articulation's root joint first and a
+    parent's joint before its children's. One thread per articulation.
     """
     art = wp.tid()
     start = articulation_start[art]
     end = articulation_joint_end[art]
     if start >= end:
         return
-    root_parent = joint_parent[start]
+    # The articulation's root joint in the parent-first order: usually its first joint.
+    seed = joint_order[start]
+    root_parent = joint_parent[seed]
     X_j = jcalc_transform(
-        joint_type[start],
+        joint_type[seed],
         joint_axis,
-        joint_qd_start[start],
-        joint_dof_dim[start, 0],
-        joint_dof_dim[start, 1],
+        joint_qd_start[seed],
+        joint_dof_dim[seed, 0],
+        joint_dof_dim[seed, 1],
         joint_q,
-        joint_q_start[start],
+        joint_q_start[seed],
     )
-    X_pj = joint_X_p[start]
-    X_cinv = wp.transform_inverse(joint_X_c[start])
+    X_pj = joint_X_p[seed]
+    X_cinv = wp.transform_inverse(joint_X_c[seed])
     if root_parent < 0:
         frame_t = wp.transform_get_translation(X_pj)
         move_t = wp.quat_rotate(wp.transform_get_rotation(X_pj), wp.transform_get_translation(X_j))
@@ -1336,8 +1338,8 @@ def eval_body_relative_poses(
         pivot_rel = wp.quat_rotate(R_parent, wp.transform_point(X_pj, wp.transform_get_translation(X_j)))
         root_rel = wp.quat_rotate(R_parent, wp.transform_get_translation(X_pj * X_j * X_cinv))
     articulation_ref_t[art] = ref_t
-    body_rel_t[joint_child[start]] = root_rel
-    joint_pivot_rel_t[start] = pivot_rel
+    body_rel_t[joint_child[seed]] = root_rel
+    joint_pivot_rel_t[seed] = pivot_rel
     for slot in range(start + 1, end):
         i = joint_order[slot]
         parent = joint_parent[i]

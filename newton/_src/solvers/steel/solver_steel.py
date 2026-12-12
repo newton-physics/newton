@@ -23954,13 +23954,14 @@ _MF_COULOMB_NEWTON_FRICTION_SOURCE = """
 def _parent_first_joint_order(
     articulation_start: np.ndarray, articulation_joint_end: np.ndarray, joint_ancestor: np.ndarray
 ):
-    """Return all joint indices with each articulation's non-root tree joints reordered parents first."""
+    """Return all joint indices with each articulation's tree joints reordered parents first, its root joint first."""
     order = np.arange(len(joint_ancestor), dtype=np.int32)
-    for start, end in zip(articulation_start[: len(articulation_joint_end)], articulation_joint_end, strict=True):
-        joints = range(int(start) + 1, int(end))
+    starts = articulation_start[: len(articulation_joint_end)].tolist()
+    for start, end in zip(starts, articulation_joint_end.tolist(), strict=True):
+        joints = range(start, end)
         if all(joint_ancestor[j] < j for j in joints):
             continue
-        placed, pending, out = {int(start)}, list(joints), []
+        placed, pending, out = set(), list(joints), []
         while pending:
             ready = [
                 j
@@ -23973,5 +23974,5 @@ def _parent_first_joint_order(
             out += ready
             placed.update(ready)
             pending = [j for j in pending if j not in placed]
-        order[int(start) + 1 : int(end)] = out
+        order[start:end] = out
     return order
