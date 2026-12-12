@@ -72,7 +72,24 @@ def _parse_articulations(
     from pxr import Sdf, UsdPhysics
 
     parent_prim = None
-    body_data = {}
+
+    def is_tree_joint(joint_path: Sdf.Path) -> bool:
+        joint_key = str(joint_path)
+        return (
+            joint_key not in mjc_equality_connect_or_weld_paths
+            and not joint_descriptions[joint_key].excludeFromArticulation
+        )
+
+    # Excluded joints include their far endpoint in OpenUSD's articulatedBodies.
+    # Keep it with the articulation that reaches it or contains it under its root.
+    articulation_roots = [path for path, _ in articulation_entries]
+    tree_bodies = {
+        str(body)
+        for _, desc in articulation_entries
+        for joint_path in desc.articulatedJoints
+        if is_tree_joint(joint_path)
+        for body in (joint_descriptions[str(joint_path)].body0, joint_descriptions[str(joint_path)].body1)
+    }
     for path, desc in articulation_entries:
         if warn_invalid_desc(path, desc):
             continue
@@ -112,6 +129,19 @@ def _parse_articulations(
             articulation_custom_attrs = usd.get_custom_attribute_values(parent_prim, builder_custom_attr_articulation)
         if verbose and articulation_custom_attrs:
             logger.info("Extracted articulation custom attributes: %s", articulation_custom_attrs)
+        body_data = {}
+        tree_body_paths = set()
+        excluded_local_bodies = set()
+        for joint_path in desc.articulatedJoints:
+            joint_desc = joint_descriptions[str(joint_path)]
+            endpoints = (joint_desc.body0, joint_desc.body1)
+            if is_tree_joint(joint_path):
+                tree_body_paths.update(str(body) for body in endpoints)
+            elif Sdf.Path.emptyPath not in endpoints:
+                # USD may omit the local endpoint of an excluded joint.
+                excluded_local_bodies.update(
+                    body for body in endpoints if body.HasPrefix(path) and str(body) in body_specs
+                )
         body_ids = {}
         body_labels = []
         current_body_id = 0
@@ -130,12 +160,16 @@ def _parse_articulations(
                         world_links.add(body)
             if not world_links.issubset(articulated_bodies):
                 articulated_bodies = sorted({*articulated_bodies, *world_links})
+        articulated_bodies.extend(sorted(excluded_local_bodies.difference(articulated_bodies)))
         for p in articulated_bodies:
             if p == Sdf.Path.emptyPath:
                 continue
             key = str(p)
             if key in ignored_body_paths:
                 continue
+            if key not in tree_body_paths and not p.HasPrefix(path):
+                if key not in body_specs or key in tree_bodies or any(p.HasPrefix(root) for root in articulation_roots):
+                    continue
 
             usd_prim = stage.GetPrimAtPath(p)
             if collect_schema_attrs:
@@ -199,8 +233,11 @@ def _parse_articulations(
                 continue
             if str(joint_desc.body1) in ignored_body_paths:
                 continue
+            if joint_desc.excludeFromArticulation:
+                joint_plan.joint_excluded.add(joint_path)
+                continue
             parent_id, child_id = resolve_joint_parent_child(joint_desc, body_ids, get_transforms=False)  # pyright: ignore[reportAssignmentType]
-            joint_plan.add_joint(joint_path, parent_id, child_id, excluded=joint_desc.excludeFromArticulation)
+            joint_plan.add_joint(joint_path, parent_id, child_id, excluded=False)
 
         joint_names = joint_plan.joint_names
         joint_edges = joint_plan.joint_edges
