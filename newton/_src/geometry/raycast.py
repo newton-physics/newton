@@ -531,33 +531,40 @@ def ray_intersect_cone(
     m5 = wp.dot(oa, oa)
     m9 = wp.dot(ob, ba)
 
-    # caps
-    if m1 < 0.0:
-        temp = oa * m2 - ray_direction * m1
-        if wp.dot(temp, temp) < (ra * ra * m2 * m2):
-            if wp.abs(m2) > MINVAL:
-                t_hit = -m1 / m2
-    elif m9 > 0.0:
-        if wp.abs(m2) > MINVAL:
-            t = -m9 / m2
-            temp_ob = ob + ray_direction * t
-            if wp.dot(temp_ob, temp_ob) < (rb * rb):
-                t_hit = t
+    min_t = 1.0e10
 
-    if t_hit < 0.0:
-        # body
-        rr = ra - rb
-        hy = m0 + rr * rr
-        k2 = m0 * m0 - m2 * m2 * hy
-        k1 = m0 * m0 * m3 - m1 * m2 * hy + m0 * ra * (rr * m2 * 1.0)
-        k0 = m0 * m0 * m5 - m1 * m1 * hy + m0 * ra * (rr * m1 * 2.0 - m0 * ra)
-        h = k1 * k1 - k2 * k0
+    # base cap (the tip has zero radius, so it has no cap)
+    if wp.abs(m2) > MINVAL:
+        t = -m9 / m2
+        temp_ob = ob + ray_direction * t
+        if t >= 0.0 and wp.dot(temp_ob, temp_ob) < (rb * rb):
+            min_t = t
 
-        if h >= 0.0 and wp.abs(k2) >= MINVAL:
-            t = (-k1 - wp.sqrt(h)) / k2
-            y = m1 + t * m2
-            if y >= 0.0 and y <= m0:
-                t_hit = t
+    # body
+    rr = ra - rb
+    hy = m0 + rr * rr
+    k2 = m0 * m0 - m2 * m2 * hy
+    k1 = m0 * m0 * m3 - m1 * m2 * hy + m0 * ra * (rr * m2 * 1.0)
+    k0 = m0 * m0 * m5 - m1 * m1 * hy + m0 * ra * (rr * m1 * 2.0 - m0 * ra)
+    h = k1 * k1 - k2 * k0
+
+    # Roots of k2 t^2 + 2 k1 t + k0 = 0 in the cancellation-free form. k2 is
+    # zero for rays parallel to a generator, leaving the single root k0 / q.
+    if h >= 0.0:
+        q = -k1 - wp.sign(k1) * wp.sqrt(h)
+        if wp.abs(k2) >= MINVAL:
+            t1 = q / k2
+            y1 = m1 + t1 * m2
+            if t1 >= 0.0 and y1 >= 0.0 and y1 <= m0:
+                min_t = wp.min(min_t, t1)
+        if wp.abs(q) >= MINVAL:
+            t2 = k0 / q
+            y2 = m1 + t2 * m2
+            if t2 >= 0.0 and y2 >= 0.0 and y2 <= m0:
+                min_t = wp.min(min_t, t2)
+
+    if min_t < 1.0e9:
+        t_hit = min_t
 
     if t_hit >= 0.0:
         hit_local = ray_origin + t_hit * ray_direction
