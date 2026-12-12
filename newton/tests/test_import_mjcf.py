@@ -5430,6 +5430,40 @@ f 4 5 8
             self.assertAlmostEqual(t.p[0], 3.0, places=1)
 
     @requires("trimesh")
+    def test_fit_box_to_small_mesh_inertia(self):
+        """The inertia-box fit keeps MuJoCo's volume threshold, not compute_inertia_box()'s cutoff."""
+        # The small bar's volume (2.5e-13) is below compute_inertia_box()'s cutoff but above MuJoCo's.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for unit in (1.0, 5e-5):
+                with self.subTest(unit=unit):
+                    stl = f"bar_{unit}.stl"
+                    self._write_box_stl(
+                        os.path.join(tmpdir, stl), hx=2.0 * unit, hy=0.5 * unit, hz=0.25 * unit, cx=1.0 * unit
+                    )
+                    mjcf = f"""\
+<mujoco>
+    <compiler meshdir="{tmpdir}"/>
+    <asset><mesh name="bar" file="{stl}"/></asset>
+    <worldbody>
+        <body name="b">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <geom name="g" type="box" mesh="bar"/>
+        </body>
+    </worldbody>
+</mujoco>"""
+                    builder = newton.ModelBuilder()
+                    builder.add_mjcf(mjcf)
+                    self.assertEqual(builder.shape_type[0], GeoType.BOX)
+                    s = builder.shape_scale[0]
+                    np.testing.assert_allclose(
+                        [s[0], s[1], s[2]], np.array([0.25, 0.5, 2.0]) * unit, rtol=1e-3, atol=0.0
+                    )
+                    t = builder.shape_transform[0]
+                    np.testing.assert_allclose(
+                        [t.p[0], t.p[1], t.p[2]], np.array([1.0, 0.0, 0.0]) * unit, atol=1e-4 * unit
+                    )
+
+    @requires("trimesh")
     def test_fit_box_to_mesh_inertia_rotated(self):
         """Inertia-box fitting aligns the primitive to the principal axes."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -5571,7 +5605,7 @@ f 4 5 8
     @requires("trimesh")
     def test_fit_cylinder_and_capsule_to_mesh_aabb_along_long_axis(self):
         """AABB-fitted cylinders and capsules run along the mesh's long principal axis."""
-        # The small bar's volume (1.6e-13) is below compute_inertia_box()'s cutoff but above MuJoCo's.
+        # The small bar's volume (2.5e-13) is below compute_inertia_box()'s cutoff but above MuJoCo's.
         with tempfile.TemporaryDirectory() as tmpdir:
             for unit in (1.0, 5e-5):
                 stl = f"bar_{unit}.stl"
