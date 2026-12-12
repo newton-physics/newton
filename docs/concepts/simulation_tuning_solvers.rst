@@ -400,7 +400,8 @@ repository examples spend tuning effort, not a shared solver API.
        and a world count whose sparse rows would pass 2**31 - 1 elements
        keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
-       worth measuring on broad trees such as hands. The opt-in
+       worth measuring on broad trees such as hands and on articulations with
+       many loop closures, whose spanning tree it traverses. The opt-in
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,
@@ -475,27 +476,35 @@ repository examples spend tuning effort, not a shared solver API.
        tracked example disables triangle contact with ``enable_tri_contact``.
    * - :class:`~newton.solvers.SolverStyle3D`
      - :class:`~newton.solvers.SolverStyle3D.Config`, including ``iterations``,
-       ``linear_iterations``, ``drag_spring_stiff``, and ``enable_mouse_dragging``.
+       ``linear_iterations``, ``affine_rigidity_ratio``, ``drag_spring_stiff``,
+       and ``enable_mouse_dragging``.
        The public ``solver.config`` object can be edited between steps, and the
        updated values take effect on the next step. Recapture CUDA graphs after
        changing the configuration.
      - Cloth material stiffness is usually authored when calling
        :mod:`newton.solvers.style3d` helper functions. Examples tune
        ``Config.iterations`` and keep interaction-specific drag knobs
-       separate from material stiffness. The original constructor keyword
+       separate from material stiffness. For affine bodies,
+       ``affine_rigidity_ratio`` controls the SO(3) penalty relative to mean
+       directional inertia; it does not set contact stiffness. Rigid contacts
+       use shape material coefficients, while particle-rigid contacts use
+       ``Model.soft_contact_ke``, ``soft_contact_kd``, ``soft_contact_kf``, and
+       ``soft_contact_mu``. See :doc:`/solvers/style3d` for formulas and mixing
+       rules. The original constructor keyword
        options and solver attribute aliases are deprecated as of Newton 1.8;
        use ``Config`` and ``solver.config`` instead. Deprecated constructor
        options cannot be combined with an explicit ``config``.
    * - :class:`~newton.solvers.SolverKamino`
      - :class:`~newton.solvers.SolverKamino.Config`, including
-       ``sparse_jacobian``, ``sparse_dynamics``, ``use_collision_detector``,
-       ``use_fk_solver``, ``collision_detector``, ``constraints``,
-       ``dynamics``, ``padmm``, ``fk``, ``rotation_correction``, and
-       ``integrator``.
-     - Experimental. Keep tuning guidance conservative and prefer a dedicated
-       Kamino guide for detailed PADMM or closed-loop mechanism tuning.
-       Examples construct and pass a ``Config`` object, often with
-       ``Config.from_model``.
+       ``dynamics_solver`` (``"padmm"``, ``"scc"``, or ``"lox"``),
+       ``sparse_jacobian``, ``sparse_dynamics``, ``use_fk_solver``,
+       ``constraints``, ``dynamics``, ``padmm``, ``scc``, ``lox``, ``fk``,
+       ``rotation_correction``, and ``integrator``.
+     - Experimental. See :doc:`/solvers/kamino` for choosing a dynamics solver,
+       constraint recovery and contact or limit compliance, and backend
+       settings. Select ``dynamics_solver`` when constructing the ``Config`` so
+       dependent defaults initialize consistently. Examples construct and pass
+       a ``Config`` object, often with ``Config.from_model``.
 
 Drive Gain Sanity Checks
 ------------------------

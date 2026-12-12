@@ -24,7 +24,7 @@ from newton._src.geometry.multicontact import (
     update_incremental_plane_tracker,
 )
 from newton._src.geometry.support_function import GenericShapeData, SupportMapDataProvider, support_map
-from newton.tests.unittest_utils import add_function_test, get_test_devices, requires
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices, requires
 
 
 def test_box_contact_nearby_face(test, device, *, split=False):
@@ -169,8 +169,6 @@ add_function_test(
 @requires("scipy")
 def test_box_mesh_minimum_depth_split(test, device):
     """Check the cooperative axis search against the independent hull oracle."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_box_mesh_minimum_depth(test, device)
 
@@ -179,7 +177,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_box_mesh_minimum_depth_split",
     test_box_mesh_minimum_depth_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -190,8 +188,6 @@ add_function_test(
 
 def test_box_contact_nearby_face_split(test, device):
     """Use the nearby slab face through the split CUDA collision kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_box_contact_nearby_face(test, device, split=True)
 
@@ -200,14 +196,12 @@ add_function_test(
     TestBoxContactNormal,
     "test_box_contact_nearby_face_split",
     test_box_contact_nearby_face_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
 def test_box_contact_split_reuse(test, device):
     """Reuse captured box work across overlap, separation, and empty queues."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     half = (0.0126257, 0.0126257, 0.0252514)
     for use_mesh in (False, True):
         builder = newton.ModelBuilder()
@@ -267,7 +261,7 @@ def test_box_contact_split_reuse(test, device):
 
 
 add_function_test(
-    TestBoxContactNormal, "test_box_contact_split_reuse", test_box_contact_split_reuse, devices=get_test_devices()
+    TestBoxContactNormal, "test_box_contact_split_reuse", test_box_contact_split_reuse, devices=get_cuda_test_devices()
 )
 
 
@@ -380,8 +374,6 @@ add_function_test(
 
 def test_convex_contact_near_plate_end_split(test, device):
     """Check plate-end contacts through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_convex_contact_near_plate_end(test, device, split=True)
 
@@ -390,7 +382,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_convex_contact_near_plate_end_split",
     test_convex_contact_near_plate_end_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -462,8 +454,6 @@ add_function_test(
 
 def test_small_convex_contact_footprint_split(test, device):
     """Preserve small contact faces through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_small_convex_contact_footprint(test, device, split=True)
 
@@ -472,7 +462,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_small_convex_contact_footprint_split",
     test_small_convex_contact_footprint_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -517,8 +507,6 @@ add_function_test(
 
 def test_capsule_box_edge_contact_split(test, device):
     """Check capsule endpoint and segment contacts through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_capsule_box_edge_contact(test, device, split=True)
 
@@ -527,7 +515,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_capsule_box_edge_contact_split",
     test_capsule_box_edge_contact_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -584,8 +572,6 @@ add_function_test(
 
 def test_capsule_cylinder_tangent_contact_split(test, device):
     """Check tangent capsule-cylinder contacts through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_capsule_cylinder_tangent_contact(test, device, split=True)
 
@@ -594,7 +580,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_capsule_cylinder_tangent_contact_split",
     test_capsule_cylinder_tangent_contact_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -649,8 +635,6 @@ add_function_test(
 
 def test_resized_primitive_contact_split(test, device):
     """Check runtime primitive resizing through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_resized_primitive_contact(test, device, split=True)
 
@@ -659,7 +643,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_resized_primitive_contact_split",
     test_resized_primitive_contact_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -778,8 +762,6 @@ add_function_test(
 
 def test_parallel_cylinder_contact_endpoints_split(test, device):
     """Retain parallel-cylinder endpoints through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD", 0):
         test_parallel_cylinder_contact_endpoints(test, device, split=True)
 
@@ -788,7 +770,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_parallel_cylinder_contact_endpoints_split",
     test_parallel_cylinder_contact_endpoints_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 
@@ -830,8 +812,6 @@ add_function_test(
 
 def test_crossed_plank_sliver_contact_split(test, device):
     """Collapse crossed-plank slivers through the split CUDA kernels."""
-    if not device.is_cuda:
-        test.skipTest("Split collision kernels run only on CUDA")
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", 0):
         test_crossed_plank_sliver_contact(test, device, split=True)
 
@@ -840,7 +820,7 @@ add_function_test(
     TestBoxContactNormal,
     "test_crossed_plank_sliver_contact_split",
     test_crossed_plank_sliver_contact_split,
-    devices=get_test_devices(),
+    devices=get_cuda_test_devices(),
 )
 
 

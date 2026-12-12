@@ -13,11 +13,12 @@ Success criteria:
 - Boxes respond through contact without explosive motion.
 
 Runs:
+- `python -m newton.examples pyramid`
 - `python -m newton.examples pyramid --broad-phase nxn`
 - `python -m newton.examples pyramid --broad-phase sap --num-pyramids 5 --pyramid-size 40`
 - `python -m newton.examples pyramid --broad-phase explicit --num-pyramids 40 --pyramid-size 5`
-- `python -m newton.examples pyramid`
 - `python -m newton.examples pyramid --solver kamino`
+- `python -m newton.examples pyramid --solver style3d`
 """
 
 import logging
@@ -46,6 +47,12 @@ RAMP_THICKNESS = 0.5
 XPBD_ITERATIONS = 2
 XPBD_CONTACT_RELAXATION = 0.8
 
+SUBSTEPS = {
+    "xpbd": 10,
+    "kamino": 40,
+    "style3d": 2,
+}
+
 
 class Example:
     def __init__(self, viewer, args):
@@ -58,7 +65,7 @@ class Example:
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
         # Resolve the heavy-ball impact before deep ground penetration develops.
-        self.sim_substeps = 40 if self.solver_type == "kamino" else 10
+        self.sim_substeps = SUBSTEPS[self.solver_type]
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         num_pyramids = args.num_pyramids
@@ -70,6 +77,8 @@ class Example:
         self.pyramid_size = pyramid_size
 
         builder = newton.ModelBuilder()
+        if self.solver_type == "style3d":
+            builder.default_shape_cfg.ke = 2.0e8
         if self.solver_type == "kamino":
             newton.solvers.SolverKamino.register_custom_attributes(builder)
         builder.add_shape_plane(xform=wp.transform_identity(), width=0.0, length=0.0)
@@ -112,6 +121,8 @@ class Example:
             )
             ball_cfg = newton.ModelBuilder.ShapeConfig()
             ball_cfg.density = builder.default_shape_cfg.density * WRECKING_BALL_DENSITY_MULT
+            if self.solver_type == "style3d":
+                ball_cfg.ke = 1e10
             builder.add_shape_sphere(body_ball, radius=WRECKING_BALL_RADIUS, cfg=ball_cfg)
 
             # Ramp (static)
@@ -141,29 +152,32 @@ class Example:
                 sparse_dynamics=True,
                 sparse_jacobian=True,
             )
-            solver_config.use_collision_detector = True
             solver_config.integrator = "moreau"
-            solver_config.collision_detector.broadphase = args.broad_phase
             # Resolve coupled ball/ground contacts at the roughly 6500:1 mass ratio.
             solver_config.scc.max_alternating_iterations = 8
             solver_config.constraints.gamma = 0.5
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
-            self.collision_pipeline = None
-            self.contacts = newton.Contacts(
-                self.model.rigid_contact_max,
-                0,
-                device=self.model.device,
+            self.solver = newton.solvers.SolverKamino(
+                self.model,
+                config=solver_config,
+                collision_pipeline=newton.CollisionPipeline(self.model, broad_phase=args.broad_phase),
             )
+            self.collision_pipeline = None
+            self.contacts = self.solver.contacts
         else:
             self.collision_pipeline = newton.CollisionPipeline(
                 self.model,
                 broad_phase=args.broad_phase,
             )
-            self.solver = newton.solvers.SolverXPBD(
-                self.model,
-                iterations=XPBD_ITERATIONS,
-                rigid_contact_relaxation=XPBD_CONTACT_RELAXATION,
-            )
+            if self.solver_type == "xpbd":
+                self.solver = newton.solvers.SolverXPBD(
+                    self.model,
+                    iterations=XPBD_ITERATIONS,
+                    rigid_contact_relaxation=XPBD_CONTACT_RELAXATION,
+                )
+            elif self.solver_type == "style3d":
+                self.solver = newton.solvers.SolverStyle3D(
+                    self.model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY
+                )
             self.contacts = self.collision_pipeline.contacts()
 
         self.state_0 = self.model.state()
@@ -194,7 +208,7 @@ class Example:
             self.graph = None
 
     def simulate(self):
-        contacts = None if self.solver_type == "kamino" else self.contacts
+        contacts = None if self.collision_pipeline is None else self.contacts
         for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
             if self.collision_pipeline is not None:
@@ -217,10 +231,8 @@ class Example:
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        if self.contacts is not None:
-            if self.solver_type == "kamino" and self.viewer.show_contacts:
-                self.solver.update_contacts(self.contacts, self.state_0)
-            self.viewer.log_contacts(self.contacts, self.state_0)
+        # The contacts are expressed in the pre-step poses, held by state_1 after the swap.
+        self.viewer.log_contacts(self.contacts, self.state_1)
         self.viewer.end_frame()
 
     def test_final(self):
@@ -257,7 +269,7 @@ class Example:
         parser.set_defaults(broad_phase="sap")
         parser.add_argument(
             "--solver",
-            choices=["xpbd", "kamino"],
+            choices=["xpbd", "kamino", "style3d"],
             default="xpbd",
             help="Solver backend to use.",
         )

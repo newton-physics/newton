@@ -42,6 +42,7 @@ from ..solvers.mujoco.utils import (
 from ..usd import require_newton_usd_schemas
 from ..usd import utils as usd
 from ..usd._asset_download import resolve_usd_from_url  # noqa: F401
+from ..usd._mesh_loading import _UNMATERIALED_VISUAL_COLOR
 from ..usd._resolution_policy import (
     _PhysicsMaterial,
     _resolve_physics_material,
@@ -50,7 +51,6 @@ from ..usd._resolution_policy import (
 from ..usd.particles import find_particle_prims, import_particles
 from ..usd.schema_resolver import PrimType, SchemaResolver, SchemaResolverManager
 from ..usd.schemas import SchemaResolverNewton
-from .color import color_linear_to_srgb
 from .deprecation import warn_deprecation
 from .import_usd_deformable_attachments import (
     _deformable_import_attachments,
@@ -75,13 +75,6 @@ from .import_usd_deformable_volume import _deformable_import_volume
 logger = logging.getLogger(__name__)
 
 AttributeFrequency = Model.AttributeFrequency
-
-
-# `UsdPreviewSurface`'s schema default for `diffuseColor`. A visual shape whose prim binds no
-# material is given this rather than left for ModelBuilder's per-shape debug palette, which
-# would render an unmaterialed scene in colours the asset never authored. Display-encoded to
-# match the colours that are resolved from a material.
-_UNMATERIALED_VISUAL_COLOR = color_linear_to_srgb((0.18, 0.18, 0.18))
 
 
 def _is_uniform_scale(scale, rel_tol: float = 1.0e-6) -> bool:
@@ -817,6 +810,29 @@ def parse_usd(
         if not any(re.match(pattern, str(scene.GetPath())) for pattern in ignore_paths)
     ]
     physics_scene_prim = physics_scenes[0].GetPrim() if physics_scenes else None
+    # MuJoCo angle units (``mjc:compiler:angle``) are a scene-level compiler setting of the stage.
+    # A subtree import may not contain a PhysicsScene. Resolve units from the first
+    # scene on the composed stage; scenes outside a referenced default prim are not composed.
+    # This supplies joint parsing context without selecting the scene for other settings.
+    units_scene_prim = physics_scene_prim
+    units_scene_pending = physics_scene_prim is None and root_path != "/"
+
+    def _units_scene_prim() -> Usd.Prim | None:
+        nonlocal units_scene_prim, units_scene_pending
+        if units_scene_pending and (mjc_resolver is not None or builder_custom_attr_joint):
+            units_scene_pending = False
+            for prim in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies(Usd.PrimDefaultPredicate)):
+                if not prim.IsA(UsdPhysics.Scene):
+                    continue
+                path = prim.GetPath()
+                while path != Sdf.Path.absoluteRootPath:
+                    if any(re.match(pattern, str(path)) for pattern in ignore_paths):
+                        break
+                    path = path.GetParentPath()
+                else:
+                    units_scene_prim = prim
+                    break
+        return units_scene_prim
 
     legacy_rigid_object_types = (
         UsdPhysics.ObjectType.RigidBody,
@@ -1497,7 +1513,7 @@ def parse_usd(
             path_body_map=path_body_map,
             path_joint_map=path_joint_map,
             builder_custom_attr_joint=builder_custom_attr_joint,
-            physics_scene_prim=physics_scene_prim,
+            physics_scene_prim=_units_scene_prim(),
             usd_axis_to_axis=usd_axis_to_axis,
             DegreesToRadian=DegreesToRadian,
             default_joint_armature=default_joint_armature,
@@ -1535,7 +1551,7 @@ def parse_usd(
             path_joint_map=path_joint_map,
             merged_dof_offset=merged_dof_offset,
             builder_custom_attr_joint=builder_custom_attr_joint,
-            physics_scene_prim=physics_scene_prim,
+            physics_scene_prim=_units_scene_prim(),
             usd_axis_to_axis=usd_axis_to_axis,
             default_joint_velocity_limit=default_joint_velocity_limit,
             joint_drive_gains_scaling=joint_drive_gains_scaling,
@@ -2282,6 +2298,9 @@ def parse_usd(
             )
             has_inertia_tensor = inertia_tensor_val is not None and len(inertia_tensor_val) > 0
             if has_inertia_tensor:
+                # Same tolerance as newton-usd-schemas' InertiaValidator: 1e-9 relative to the largest
+                # element, so rounding noise on a rank-deficient tensor is not rejected as negative.
+                inertia_tolerance = 1e-9 * max((abs(v) for v in inertia_tensor_val), default=0.0)
                 if len(inertia_tensor_val) != 6:
                     warnings.warn(
                         f"Body {body_path}: newton:inertia has {len(inertia_tensor_val)} elements, expected 6. Ignoring.",
@@ -2296,7 +2315,7 @@ def parse_usd(
                         stacklevel=2,
                     )
                     has_inertia_tensor = False
-                elif any(v < 0.0 for v in inertia_tensor_val[:3]):
+                elif any(v < -inertia_tolerance for v in inertia_tensor_val[:3]):
                     warnings.warn(
                         f"Body {body_path}: newton:inertia has negative diagonal elements. Ignoring.",
                         NewtonWarning,
@@ -2306,7 +2325,7 @@ def parse_usd(
                 else:
                     ixx, iyy, izz, ixy, ixz, iyz = inertia_tensor_val
                     inertia_np = np.array([[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=np.float64)
-                    if np.any(np.linalg.eigvalsh(inertia_np) < 0.0):
+                    if np.any(np.linalg.eigvalsh(inertia_np) < -inertia_tolerance):
                         warnings.warn(
                             f"Body {body_path}: newton:inertia is not positive semidefinite. Ignoring.",
                             NewtonWarning,

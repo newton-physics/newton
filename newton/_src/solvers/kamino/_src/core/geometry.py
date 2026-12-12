@@ -8,12 +8,8 @@ KAMINO: Geometry Model Types & Containers
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import warp as wp
-
-if TYPE_CHECKING:
-    from .....utils.heightfield import HeightfieldData
 
 ###
 # Module interface
@@ -52,12 +48,6 @@ class GeometriesModel:
 
     num_collidable: int = 0
     """Total number of collidable geometry entities in the model (host-side)."""
-
-    num_collidable_pairs: int = 0
-    """Total number of collidable geometry pairs in the model (host-side)."""
-
-    num_excluded_pairs: int = 0
-    """Total number of excluded geometry pairs in the model (host-side)."""
 
     model_minimum_contacts: int = 0
     """The minimum number of contacts required for the entire model (host-side)."""
@@ -112,11 +102,10 @@ class GeometriesModel:
     Shape of ``(num_geoms,)``.
     """
 
-    ptr: wp.array[wp.uint64] | None = None
+    ptr: wp.array[wp.handle] | None = None
     """
-    Pointer to the source data of the shape.
-    For primitive shapes this is `0` indicating NULL, otherwise it points to
-    the shape data, which can correspond to a mesh, heightfield, or SDF.
+    Source IDs for each geometry entity. Mesh-backed shapes, including heightfields,
+    store Warp mesh IDs. Shapes without a geometry source store zero.
     Shape of ``(num_geoms,)``.
     """
 
@@ -167,69 +156,6 @@ class GeometriesModel:
 
     Shape of ``(num_geoms,)``.
     """
-
-    gap: wp.array[wp.float32] | None = None
-    """
-    Additional detection threshold [m] for each collision geometry.
-    Pairwise additive.  Used by both broadphase (AABB expansion) and
-    narrowphase (contact retention).
-    Shape of ``(num_geoms,)``.
-    """
-
-    margin: wp.array[wp.float32] | None = None
-    """
-    Surface offset [m] for each collision geometry.
-    Pairwise additive.  Determines resting separation between shapes.
-    Shape of ``(num_geoms,)``.
-    """
-
-    collidable_pairs: wp.array[wp.vec2i] | None = None
-    """
-    Geometry-pair indices that are explicitly considered for collision detection.
-    This array is used in broad-phase collision detection.
-    Shape of ``(num_collidable_pairs,)``.
-    """
-
-    excluded_pairs: wp.array[wp.vec2i] | None = None
-    """
-    Geometry-pair indices that are explicitly excluded from collision detection.
-    This array is used in broad-phase collision detection.
-    Shape of ``(num_excluded_geom_pairs,)``.
-    """
-
-    ###
-    # Mesh / Heightfield Data
-    ###
-
-    heightfield_index: wp.array[wp.int32] | None = None
-    """Per-shape heightfield index (``-1`` for non-heightfield shapes)."""
-
-    heightfield_data: wp.array[HeightfieldData] | None = None
-    """Concatenated :class:`HeightfieldData` structs for all heightfields."""
-
-    heightfield_elevations: wp.array[wp.float32] | None = None
-    """Concatenated elevation samples for all heightfields."""
-
-    collision_aabb_lower: wp.array[wp.vec3f] | None = None
-    """Per-shape local-space collision AABB lower bounds."""
-
-    collision_aabb_upper: wp.array[wp.vec3f] | None = None
-    """Per-shape local-space collision AABB upper bounds."""
-
-    interior_point: wp.array[wp.vec3f] | None = None
-    """Per-shape unscaled local-space point inside the shape, used by narrow-phase queries."""
-
-    mesh_boundary_flags: wp.array[wp.uint8] | None = None
-    """Packed per-face open-boundary bits for mesh signed-distance queries."""
-
-    mesh_boundary_start: wp.array[wp.int32] | None = None
-    """Per-shape start into :attr:`mesh_boundary_flags`, or ``-1`` without boundary bits."""
-
-    collision_radius: wp.array[wp.float32] | None = None
-    """Per-shape bounding-sphere radius for broadphase AABB computation."""
-
-    voxel_resolution: wp.array[wp.vec3i] | None = None
-    """Per-shape voxel resolution for mesh contact reduction."""
 
 
 @dataclass

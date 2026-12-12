@@ -68,9 +68,7 @@ The importer reverses a swapped D6 joint, or single-axis joints merged into one
 D6 joint, the same way when the joint has no rotational axis, or one rotational
 axis with every translational axis parallel to it. Negating three translational
 axes flips their handedness, so a swapped D6 joint with X, Y, and Z translational
-axes gets a left-handed axis set. :class:`~newton.solvers.SolverKamino` supports
-this layout with its default ``use_fk_solver=False`` setting; its optional
-forward-kinematics solver requires a right-handed Cartesian axis set.
+axes gets a left-handed axis set.
 Newton cannot reverse any other swapped D6 or merged joint. It keeps
 the authored axes and emits a :class:`~newton.NewtonWarning`, because
 any limits, drives, or initial state may act in the mirrored direction. Author
@@ -153,6 +151,46 @@ particles in a composed model.
 The authored workflow is demonstrated by
 ``python -m newton.examples mpm_granular --from-usd`` and
 ``newton/examples/assets/mpm_sand.usda``.
+
+.. _mpm-collider-materials:
+
+MPM collider materials
+----------------------
+
+Per-shape MPM contact properties use Newton's existing :ref:`custom_attributes`
+USD framework. Call :meth:`newton.solvers.SolverImplicitMPM.register_custom_attributes`
+before :meth:`newton.ModelBuilder.add_usd`, then author these float properties
+directly on a collider prim carrying ``PhysicsCollisionAPI``:
+
+* ``newton:mpm:collider_margin``: surface offset [m]; negative values (default
+  ``-1``) inherit the rigid shape margin.
+* ``newton:mpm:collider_friction``: Coulomb coefficient; negative values (default
+  ``-1``) inherit rigid friction, including its friction mode. An explicit
+  nonnegative value overrides even a frictionless rigid shape.
+* ``newton:mpm:collider_adhesion``: adhesion [Pa], default ``0``.
+* ``newton:mpm:collider_projection_threshold``: allowed penetration before
+  projection [m]; negative values (default ``-1``) use the solver's voxel-scaled
+  default.
+
+For example, this collider retains its rigid contact settings while giving MPM
+a 3 cm margin and a friction coefficient of 0.4:
+
+.. code-block:: usda
+
+    def Cube "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    ) {
+        custom float newton:mpm:collider_margin = 0.03
+        custom float newton:mpm:collider_friction = 0.4
+    }
+
+These solver-specific properties need no additional schema package. They are
+scalar shape overrides, not bound-material or face-subset properties. Values
+use SI units, independently of prim scale; the rigid collider importer supports
+meter/kilogram stages. Zero is an explicit value, not a request for the default.
+Builder composition and replication preserve the attributes. Explicit
+:meth:`~newton.solvers.SolverImplicitMPM.setup_collider` arguments take precedence;
+call that method again to apply later changes to model attributes.
 
 Mapping loaded vertices to authored points
 ------------------------------------------
@@ -749,6 +787,17 @@ the file attribute, and converts linear/raw color textures to display/sRGB when
 they are loaded. Display/sRGB textures stay display-encoded, as do untagged
 textures, whose ``sourceColorSpace`` is ``auto`` or unset and whose file
 attribute has no color-space metadata or ``auto``.
+
+For a mesh whose transformed UVs use a contiguous span of UDIM tiles in the
+first row (1001 through 1010), Newton packs that span into one horizontal
+base-color texture, shared by meshes using the same UDIM texture and color
+space in a USD import. It composes the atlas mapping with the authored
+``UsdTransform2d`` and preserves the mesh UVs. Each atlas side is limited to
+4096 pixels, and tiles that differ in size from the first loaded tile are
+resampled to its size with a warning. Texture filtering can blend adjacent
+tiles at their edges.
+A mesh that requires another row or a missing tile imports without the texture
+and keeps its material color, or the mid-grey default if it has none.
 
 Gaussian splat spherical-harmonics radiance uses the color space of its
 coefficient attribute only (``radiance:sphericalHarmonicsCoefficients``, or its

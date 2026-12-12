@@ -101,6 +101,7 @@ from .body_variants import (
     _VariantShapeRows,
 )
 from .camera import CAMERA_DEFAULT_VERTICAL_APERTURE, CameraLensType
+from .custom_attributes import CustomAttribute, CustomFrequency
 from .enums import (
     BodyFlags,
     JointTargetMode,
@@ -1789,517 +1790,8 @@ class ModelBuilder:
                 limit_kd=0.0,
             )
 
-    @dataclass
-    class CustomAttribute:
-        """
-        Represents a custom attribute definition for the ModelBuilder.
-        This is used to define custom attributes that are not part of the standard ModelBuilder API.
-        Custom attributes can be defined for the :class:`~newton.Model`, :class:`~newton.State`, :class:`~newton.Control`, or :class:`~newton.Contacts` objects, depending on the :class:`Model.AttributeAssignment` category.
-        Custom attributes must be declared before use via the :meth:`newton.ModelBuilder.add_custom_attribute` method.
-
-        See :ref:`custom_attributes` for more information.
-        """
-
-        name: str
-        """Variable name to expose on the Model. Must be a valid Python identifier."""
-
-        dtype: type
-        """Warp dtype (e.g., wp.float32, wp.int32, wp.bool, wp.vec3) that is compatible with Warp arrays,
-        or ``str`` for string attributes that remain as Python lists."""
-
-        frequency: Model.AttributeFrequency | str
-        """Frequency category that determines how the attribute is indexed in the Model.
-
-        Can be either:
-            - A :class:`Model.AttributeFrequency` enum value for built-in frequencies (BODY, SHAPE, JOINT, etc.)
-              Uses dict-based storage where keys are entity indices, allowing sparse assignment.
-            - A string for custom frequencies using the full frequency key (e.g., ``"mujoco:pair"``).
-              Uses list-based storage for sequential data appended via :meth:`~newton.ModelBuilder.add_custom_values`. All attributes
-              sharing the same custom frequency must have the same count, validated by
-              :meth:`finalize <ModelBuilder.finalize>`."""
-
-        assignment: Model.AttributeAssignment = Model.AttributeAssignment.MODEL
-        """Assignment category (see :class:`Model.AttributeAssignment`), defaults to :attr:`Model.AttributeAssignment.MODEL`"""
-
-        namespace: str | None = None
-        """Namespace for the attribute. If None, the attribute is added directly to the assigned object without a namespace."""
-
-        references: Model.AttributeFrequency | str | None = None
-        """For attributes containing entity indices, specifies how values are transformed during add_builder/add_world/replicate merging.
-
-        Use :class:`Model.AttributeFrequency` for a built-in reference domain, such as
-        ``Model.AttributeFrequency.CURVE``, or a string for a custom frequency.
-        Unlike :attr:`frequency`, which indexes the attribute's rows, this field
-        identifies what its stored integer values refer to.
-
-        Built-in string names are also supported (values are offset by entity count):
-            - ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``, ``"joint_coord"``, ``"articulation"``,
-              ``"particle"``, ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
-              ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``
-
-        For experimental deformable object types, use ``Model.AttributeFrequency.CURVE``,
-        ``SURFACE``, ``VOLUME``, or ``POINT_SET``. The strings ``"curve"``, ``"surface"``,
-        ``"volume"``, and ``"point_set"`` refer to custom frequencies, regardless of
-        registration order.
-        Registration preserves the supplied value of this field.
-
-        Special handling:
-            - ``"world"``: Missing custom-frequency row values are initialized from
-              :attr:`ModelBuilder.current_world`. During builder merging, values are
-              replaced with the destination builder's active world context (not offset).
-
-        Custom frequencies (values are offset by that frequency's count):
-            - Any custom frequency string, e.g., ``"mujoco:pair"``
-        """
-
-        default: Any = None
-        """Default value for the attribute. If None, the default value is determined based on the dtype."""
-
-        notify_flags: int | None = field(default=None, kw_only=True)
-        """:class:`~newton.ModelFlags` announcing an edit of a model-assigned attribute in a finalized
-        :class:`~newton.Model`, to pass to :meth:`~newton.solvers.SolverBase.notify_model_changed`, or
-        ``None`` when no flag covers it, for example because solvers read the attribute only at
-        construction. :attr:`ModelFlags.NONE <newton.ModelFlags.NONE>` declares that solvers read the
-        attribute at every step. Only attributes assigned to :attr:`Model.AttributeAssignment.MODEL`
-        declare it. Solvers set it for the custom attributes they register.
-        :meth:`Model.get_attribute_notify_flags() <newton.Model.get_attribute_notify_flags>` returns it.
-
-        A redeclaration of the attribute without flags, for example from an imported asset, is
-        compatible with the declared flags and keeps them; two different non-``None`` flags conflict."""
-
-        values: dict[int, Any] | list[Any] | None = None
-        """Storage for specific values (overrides).
-
-        For enum frequencies (BODY, SHAPE, etc.): dict[int, Any] mapping entity indices to values.
-        For ``WORLD``, keys are world indices, and key ``-1`` is global world ``-1``, whose value is
-        also the default of local worlds without one unless the attribute stores
-        references through :attr:`references` or :attr:`reference_value_transformer`.
-        For string frequencies ("mujoco:pair", etc.): list[Any] for sequential custom data.
-
-        If None, the attribute is not initialized with any values. Values can be assigned in subsequent
-        ``ModelBuilder.add_*(..., custom_attributes={...})`` method calls for specific entities after
-        the CustomAttribute has been added through the :meth:`ModelBuilder.add_custom_attribute` method."""
-
-        usd_attribute_name: str | None = None
-        """Name of the USD attribute to read values from during USD parsing.
-
-        - If ``None`` (default), the name is derived automatically as ``"newton:<key>"``
-          where ``<key>`` is ``"<namespace>:<name>"`` or just ``"<name>"`` if no namespace is set.
-        - If set to ``"*"``, the :attr:`usd_value_transformer` is called for every prim matching
-          the attribute's frequency, regardless of which USD attributes exist on the prim. The transformer
-          receives ``None`` as the value argument. This is useful for computing attribute values from
-          arbitrary prim data rather than reading a specific USD attribute.
-          A :attr:`usd_value_transformer` **must** be provided when using ``"*"``; otherwise,
-          :meth:`~newton.ModelBuilder.add_custom_attribute` raises a :class:`ValueError`.
-        """
-
-        mjcf_attribute_name: str | None = None
-        """Name of the attribute in the MJCF definition. If None, the attribute name is used."""
-
-        urdf_attribute_name: str | None = None
-        """Name of the attribute in the URDF definition. If None, the attribute name is used."""
-
-        usd_value_transformer: Callable[[Any, dict[str, Any]], Any] | None = None
-        """Transformer function that converts a USD attribute value to a valid Warp dtype. If undefined, the generic converter from :func:`newton.usd.value_to_warp` is used. Receives a context dict with the following keys:
-        - ``"prim"``: The USD prim to query.
-        - ``"attr"``: The :class:`~newton.ModelBuilder.CustomAttribute` object to get the value for."""
-
-        mjcf_value_transformer: Callable[[str, dict[str, Any] | None], Any] | None = None
-        """Transformer function that converts a MJCF attribute value string to a valid Warp dtype. If undefined, the generic converter from :func:`newton.utils.string_to_warp` is used. Receives an optional context dict with parsing-time information (e.g., use_degrees, joint_type)."""
-
-        urdf_value_transformer: Callable[[str, dict[str, Any] | None], Any] | None = None
-        """Transformer function that converts a URDF attribute value string to a valid Warp dtype. If undefined, the generic converter from :func:`newton.utils.string_to_warp` is used. Receives an optional context dict with parsing-time information."""
-
-        reference_value_transformer: Callable[[list[Any], dict[str, Any]], list[Any]] | None = None
-        """Batch transformer for entity references copied by :meth:`ModelBuilder.add_builder`.
-
-        Use this instead of :attr:`references` when the referenced entity type depends on
-        other values in the same row. For each copied builder, the callback is invoked once
-        for this attribute if its value container is nonempty. It receives a list of the
-        source builder's authored values and a context dictionary with these keys:
-
-        - ``"builder"`` (:class:`ModelBuilder`): Source builder. Companion attribute values
-          can be read using ``row_indices``.
-        - ``"destination_builder"`` (:class:`ModelBuilder`): Builder receiving the copy.
-          It is partway through merging; callbacks must not depend on which other custom
-          attributes have already been copied.
-        - ``"entity_offsets"`` (``dict[str, int]``): Index offsets for this copy's built-in
-          entities. Keys are ``"body"``, ``"shape"``, ``"joint"``, ``"joint_dof"``,
-          ``"joint_coord"``, ``"joint_constraint"``, ``"articulation"``, ``"particle"``,
-          ``"edge"``, ``"triangle"``, ``"tetrahedron"``, ``"spring"``,
-          ``"tendon"``, ``"tendon_guide"``, ``"tendon_segment"``, and
-          ``"attachment_particle_body"``.
-        - ``"custom_frequency_offsets"`` (``dict[str, int]``): Destination row counts
-          before this copy's custom attributes are merged, keyed by full frequency name
-          (for example, ``"mujoco:tendon"``). Missing keys have offset zero.
-        - ``"row_indices"`` (``Sequence[int]``): Source index corresponding to each input
-          value. Custom-frequency lists use consecutive indices; sparse enum-frequency
-          attributes use their authored dictionary keys, which need not be sorted.
-        - ``"world"`` (``int``): Destination world for this copy, or ``-1`` for global
-          entities. Use this value for world references instead of adding an offset.
-        - ``"label_prefix"`` (``str | None``): Optional label prefix for this copy.
-
-        The callback must return a list in the same order and of the same length, preserving
-        ``None`` entries for unset rows. Treat the supplied builders, mappings, and source
-        values as read-only; create replacement values instead of mutating source objects.
-        Replication invokes the callback separately for each copy with its own offsets.
-
-        Mutually exclusive with :attr:`references`; the callback owns reference remapping.
-        """
-
-        def __post_init__(self):
-            """Initialize default values and validate dtype compatibility."""
-            if self.references is not None and self.reference_value_transformer is not None:
-                raise ValueError("references and reference_value_transformer cannot both be specified.")
-            # Allow str dtype for string attributes (stored as Python lists, not warp arrays)
-            if self.dtype is not str:
-                # ensure dtype is a valid Warp dtype
-                try:
-                    _size = wp.types.type_size_in_bytes(self.dtype)
-                except TypeError as e:
-                    raise ValueError(f"Invalid dtype: {self.dtype}. Must be a valid Warp dtype or str.") from e
-
-            # Set dtype-specific default value if none was provided
-            if self.default is None:
-                self.default = self._default_for_dtype(self.dtype)
-
-            # Initialize values with correct container type based on frequency
-            if self.values is None:
-                self.values = self._create_empty_values_container()
-            if self.usd_attribute_name is None:
-                self.usd_attribute_name = f"newton:{self.key}"
-            if self.mjcf_attribute_name is None:
-                self.mjcf_attribute_name = self.name
-            if self.urdf_attribute_name is None:
-                self.urdf_attribute_name = self.name
-
-        @staticmethod
-        def _default_for_dtype(dtype: object) -> Any:
-            """Get default value for dtype when not specified."""
-            # string type gets empty string
-            if dtype is str:
-                return ""
-            # quaternions get identity quaternion
-            if wp.types.type_is_quaternion(dtype):
-                return wp.quat_identity(dtype._wp_scalar_type_)
-            if dtype is wp.bool or dtype is bool:
-                return False
-            # vectors, matrices, scalars
-            return dtype(0)
-
-        @property
-        def key(self) -> str:
-            """Return the full name of the attribute, formatted as "namespace:name" or "name" if no namespace is specified."""
-            return f"{self.namespace}:{self.name}" if self.namespace else self.name
-
-        @property
-        def is_custom_frequency(self) -> bool:
-            """Check if this attribute uses a custom (string) frequency.
-
-            Returns:
-                True if the frequency is a string (custom frequency), False if it's a
-                Model.AttributeFrequency enum (built-in frequency like BODY, SHAPE, etc.).
-            """
-            return isinstance(self.frequency, str)
-
-        def _create_empty_values_container(self) -> list | dict:
-            """Create appropriate empty container based on frequency type."""
-            return [] if self.is_custom_frequency else {}
-
-        def _values_with_defaults(self, count: int) -> dict[int, Any] | list[Any]:
-            """Return explicit values for existing rows without changing this declaration."""
-            if self.is_custom_frequency:
-                values = list(self.values or [])
-                values.extend([None] * max(0, count - len(values)))
-                return [self.default if value is None else value for value in values]
-            return {**dict.fromkeys(range(count), self.default), **(self.values or {})}
-
-        def _build_default_array(
-            self, count: int, device: Devicelike | None = None, requires_grad: bool = False
-        ) -> wp.array[Any] | list:
-            """Build an attribute array when every entry is the default value."""
-            if self.dtype is str:
-                return [self.default] * count
-
-            if isinstance(self.default, (list, tuple, np.ndarray)):
-                arr = [self.default] * count
-                return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
-
-            # Empty numeric custom attributes are common for registered solver
-            # defaults. Let Warp fill the array directly instead of first
-            # allocating a large Python list of repeated default values.
-            return wp.full(
-                count,
-                self.default,
-                dtype=self.dtype,
-                requires_grad=requires_grad,
-                device=device,
-            )
-
-        def build_array(
-            self, count: int, device: Devicelike | None = None, requires_grad: bool = False
-        ) -> wp.array[Any] | list:
-            """Build wp.array (or list for string dtype) from count, dtype, default and overrides.
-
-            For string dtype, returns a Python list[str] instead of a Warp array.
-            """
-            if self.values is None or len(self.values) == 0:
-                return self._build_default_array(count, device=device, requires_grad=requires_grad)
-
-            if self.dtype is not str:
-                warp_dtype = {int: wp.int32, float: wp.float32, bool: wp.bool}.get(self.dtype, self.dtype)
-                if not wp.types.type_is_struct(warp_dtype):
-                    try:
-                        elem_shape = tuple(getattr(warp_dtype, "_shape_", ()) or ())
-                        scalar_type = getattr(warp_dtype, "_wp_scalar_type_", None) or warp_dtype
-                        # wp.dtype_to_numpy(wp.bfloat16) returns np.uint16 (raw bits), so
-                        # NumPy would cast floats to integers instead of bfloat16 values.
-                        scalar_np_dtype = None if scalar_type is wp.bfloat16 else wp.dtype_to_numpy(scalar_type)
-                    except TypeError:
-                        scalar_np_dtype = None
-                        elem_shape = ()
-                    if scalar_np_dtype is not None:
-                        if count <= 0:
-                            return wp.zeros(0, dtype=self.dtype, requires_grad=requires_grad, device=device)
-
-                        def _pack_items(items: Sequence[Any]) -> np.ndarray:
-                            packed = join_warp_values(items, warp_dtype) if elem_shape else None
-                            if packed is None:
-                                packed = np.asarray(items, dtype=scalar_np_dtype)
-                            if packed.shape != (len(items), *elem_shape):
-                                raise ValueError("Custom attribute rows have mismatched shape")
-                            return packed
-
-                        try:
-                            if elem_shape:
-                                default_np = _pack_items([self.default])[0]
-                            else:
-                                default_np = np.asarray(self.default, dtype=scalar_np_dtype)
-                                if default_np.ndim != 0:
-                                    # Scalar dtypes also support array-valued rows through the general path.
-                                    raise ValueError("Scalar attribute default has trailing dimensions")
-
-                            if self.is_custom_frequency:
-                                src = self.values if len(self.values) <= count else self.values[:count]
-                                n = len(src)
-                                out = np.empty((count, *elem_shape), dtype=scalar_np_dtype)
-                                if n < count:
-                                    out[n:] = default_np
-                                if n > 0:
-                                    if not any(v is None for v in src):
-                                        out[:n] = _pack_items(src)
-                                    else:
-                                        out[:n] = default_np
-                                        present_idx = [i for i, v in enumerate(src) if v is not None]
-                                        if present_idx:
-                                            out[np.asarray(present_idx, dtype=np.intp)] = _pack_items(
-                                                [src[i] for i in present_idx]
-                                            )
-                            else:
-                                fill_default = default_np
-                                has_world_global = (
-                                    self.frequency == Model.AttributeFrequency.WORLD and -1 in self.values
-                                )
-                                global_np = None
-                                upper = count
-                                if has_world_global:
-                                    if elem_shape:
-                                        global_np = _pack_items([self.values[-1]])[0]
-                                    else:
-                                        global_np = np.asarray(self.values[-1], dtype=scalar_np_dtype)
-                                        if global_np.ndim != 0:
-                                            raise ValueError("Scalar attribute global value has trailing dimensions")
-                                    if self.references is None and self.reference_value_transformer is None:
-                                        fill_default = global_np
-                                        upper = count - 1
-                                out = np.empty((count, *elem_shape), dtype=scalar_np_dtype)
-                                out[:] = fill_default
-                                keys = np.fromiter(
-                                    map(operator.index, self.values), dtype=np.int64, count=len(self.values)
-                                )
-                                valid_mask = (keys >= 0) & (keys < upper)
-                                if np.any(valid_mask):
-                                    vals_list = list(self.values.values())
-                                    if bool(np.all(valid_mask)):
-                                        out[keys] = _pack_items(vals_list)
-                                    else:
-                                        valid_pos = np.flatnonzero(valid_mask)
-                                        out[keys[valid_pos]] = _pack_items([vals_list[p] for p in valid_pos.tolist()])
-                                if has_world_global:
-                                    out[-1] = global_np
-
-                            return wp.array(out, dtype=self.dtype, requires_grad=requires_grad, device=device)
-                        except (TypeError, ValueError, OverflowError):
-                            pass
-
-            if self.is_custom_frequency:
-                # Custom frequency: vals is a list, replace None with defaults and pad/truncate as needed
-                arr = [val if val is not None else self.default for val in self.values]
-                arr = arr + [self.default] * max(0, count - len(arr))
-                arr = arr[:count]  # Truncate if needed
-            else:
-                # Enum frequency: vals is a dict, use get() to fill gaps with defaults
-                arr = [self.values.get(i, self.default) for i in range(count)]
-                if self.frequency == Model.AttributeFrequency.WORLD and count > 0 and -1 in self.values:
-                    # Key -1 is global world -1, stored after the local worlds. Like builder
-                    # gravity, it is also the default of local worlds without their own value.
-                    global_value = self.values[-1]
-                    if self.references is None and self.reference_value_transformer is None:
-                        arr = [self.values.get(i, global_value) for i in range(count - 1)]
-                        arr.append(global_value)
-                    else:
-                        arr[-1] = global_value
-
-            # String dtype: return as Python list instead of warp array
-            if self.dtype is str:
-                return arr
-
-            return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
-
-    @dataclass
-    class CustomFrequency:
-        """
-        Represents a custom frequency definition for the ModelBuilder.
-
-        Custom frequencies allow defining entity types beyond the built-in ones (BODY, SHAPE, JOINT, etc.).
-        They must be registered via :meth:`ModelBuilder.add_custom_frequency` before assigning them
-        to an attribute's :attr:`CustomAttribute.frequency` field.
-
-        The optional ``usd_prim_filter`` callback enables automatic USD parsing for this frequency.
-        When provided, :meth:`ModelBuilder.add_usd` will call this function for each prim in the USD
-        stage to determine whether custom attribute values with this frequency should be extracted from it.
-
-        See :ref:`custom_attributes` for more information on custom frequencies.
-
-        Example:
-
-            .. code-block:: python
-
-                # Define a custom frequency for MuJoCo actuators with USD parsing support
-                def is_actuator_prim(prim: Usd.Prim, context: dict[str, Any]) -> bool:
-                    return prim.GetTypeName() == "MjcActuator"
-
-
-                builder.add_custom_frequency(
-                    ModelBuilder.CustomFrequency(
-                        name="actuator",
-                        namespace="mujoco",
-                        usd_prim_filter=is_actuator_prim,
-                    )
-                )
-        """
-
-        name: str
-        """The name of the custom frequency (e.g., ``"actuator"``, ``"pair"``)."""
-
-        namespace: str | None = None
-        """Namespace for the custom frequency. If provided, the frequency key becomes ``"namespace:name"``.
-        If None, the custom frequency is registered without a namespace."""
-
-        usd_prim_filter: Callable[[Usd.Prim, dict[str, Any]], bool] | None = None
-        """Select which USD prims are used for this frequency.
-
-        Called by :meth:`newton.ModelBuilder.add_usd` for each visited prim with:
-
-        - ``prim``: current ``Usd.Prim``
-        - ``context``: callback context dictionary with ``prim``, ``result``,
-          and ``builder``
-
-        Return ``True`` to parse this prim for the frequency, or ``False`` to skip it.
-        If this is ``None``, the frequency is not parsed automatically from USD.
-
-        Example:
-
-            .. code-block:: python
-
-                def is_actuator_prim(prim: Usd.Prim, context: dict[str, Any]) -> bool:
-                    return prim.GetTypeName() == "MjcActuator"
-        """
-
-        usd_entry_expander: Callable[[Usd.Prim, dict[str, Any]], Iterable[dict[str, Any]]] | None = None
-        """Build row entries for a matching USD prim.
-
-        Called by :meth:`newton.ModelBuilder.add_usd` after :attr:`usd_prim_filter`
-        returns ``True``. Return an iterable of dictionaries; each dictionary is one
-        row passed to :meth:`newton.ModelBuilder.add_custom_values`.
-
-        Use this when one prim should produce multiple rows. Missing keys in a row are
-        filled with ``None`` so defaults still apply. Returning an empty iterable adds
-        no rows.
-
-        See also:
-            When this callback is set, :meth:`newton.ModelBuilder.add_usd` does not run
-            default per-attribute extraction for this frequency on matched prims
-            (``usd_attribute_name`` / ``usd_value_transformer``).
-
-        Example:
-
-            .. code-block:: python
-
-                def expand_tendon_rows(prim: Usd.Prim, context: dict[str, Any]) -> Iterable[dict[str, Any]]:
-                    for joint_path in prim.GetCustomDataByKey("joint_paths") or []:
-                        yield {"joint": joint_path, "stiffness": prim.GetCustomDataByKey("stiffness")}
-        """
-
-        articulation_owner_attribute: str | None = None
-        """Full key of the attribute that assigns each row to an articulation.
-
-        The key must be named ``<frequency>_articulation``.
-        The attribute must use this custom frequency, be assigned to the model,
-        and declare ``references="articulation"``. When provided,
-        :class:`~newton.selection.ArticulationView` automatically exposes every
-        array that uses this frequency.
-        """
-
-        articulation_owner_resolver: Callable[[ModelBuilder], Sequence[int]] | None = None
-        """Optional callback that computes the articulation owner for every row.
-
-        The callback runs before this builder is merged or finalized and its
-        results populate :attr:`articulation_owner_attribute`. This keeps
-        solver-specific ownership logic local to the custom-frequency
-        registration while preserving ordinary reference remapping. Rows whose
-        ownership was already remapped by a merge are preserved when later rows
-        are appended and resolved.
-        """
-
-        label_attribute: str | None = None
-        """Optional full key of a string attribute containing row labels.
-
-        The key must be named ``<frequency>_label``.
-        The attribute must use this custom frequency and be assigned to the model.
-        :class:`~newton.selection.ArticulationView` uses it to expose labels for
-        the template articulation. Builder merging applies ``label_prefix`` to
-        these values like other entity labels.
-        """
-
-        def __post_init__(self):
-            """Validate frequency naming and callback relationships."""
-            if not self.name or ":" in self.name:
-                raise ValueError(f"name must be non-empty and colon-free, got '{self.name}'")
-            if self.namespace is not None and (not self.namespace or ":" in self.namespace):
-                raise ValueError(f"namespace must be non-empty and colon-free, got '{self.namespace}'")
-            if self.usd_entry_expander is not None and self.usd_prim_filter is None:
-                raise ValueError("usd_entry_expander requires usd_prim_filter")
-            if self.articulation_owner_resolver is not None and self.articulation_owner_attribute is None:
-                raise ValueError("articulation_owner_resolver requires articulation_owner_attribute")
-            for field_name, attribute_key, expected_key in (
-                (
-                    "articulation_owner_attribute",
-                    self.articulation_owner_attribute,
-                    f"{self.key}_articulation",
-                ),
-                ("label_attribute", self.label_attribute, f"{self.key}_label"),
-            ):
-                if attribute_key is not None and attribute_key != expected_key:
-                    raise ValueError(
-                        f"{field_name} for custom frequency '{self.key}' must be '{expected_key}', "
-                        f"got '{attribute_key}'"
-                    )
-
-        @property
-        def key(self) -> str:
-            """The key of the custom frequency (e.g., ``"mujoco:actuator"`` or ``"pair"``)."""
-            return f"{self.namespace}:{self.name}" if self.namespace else self.name
+    CustomAttribute = CustomAttribute
+    CustomFrequency = CustomFrequency
 
     def __init__(
         self,
@@ -2350,19 +1842,20 @@ class ModelBuilder:
         """Default particle radius used when particle radius is not provided explicitly."""
 
         self.default_tri_ke = 100.0
-        """Default triangle elastic stiffness for cloth/soft-triangle constraints."""
+        """Default triangle elastic stiffness [N/m] for cloth/soft-triangle constraints.
+        Per unit length, not a pressure: see :attr:`Model.tri_materials`."""
 
         self.default_tri_ka = 100.0
-        """Default triangle area stiffness for cloth/soft-triangle constraints."""
+        """Default triangle area stiffness [N/m] for cloth/soft-triangle constraints."""
 
         self.default_tri_kd = 10.0
-        """Default triangle damping for cloth/soft-triangle constraints."""
+        """Default triangle damping [N·s/m] for cloth/soft-triangle constraints."""
 
         self.default_tri_drag = 0.0
-        """Default aerodynamic drag coefficient for triangle elements."""
+        """Default aerodynamic drag coefficient [kg/m³] for triangle elements."""
 
         self.default_tri_lift = 0.0
-        """Default aerodynamic lift coefficient for triangle elements."""
+        """Default aerodynamic lift coefficient [kg/m³] for triangle elements."""
 
         self.default_spring_ke = 100.0
         """Default spring elastic stiffness for distance constraints."""
@@ -2593,6 +2086,10 @@ class ModelBuilder:
         """Names of authored tendon routes."""
         self.tendon_world: list[int] = []
         """Owning world of each tendon route."""
+        self.tendon_compliance: list[float] = []
+        """Uniform tendon compliance 1/EA [1/N]."""
+        self.tendon_damping: list[float] = []
+        """Axial viscosity times cross-sectional area [N·s]."""
         self.tendon_start: list[int] = []
         """Start index into guide arrays for each tendon."""
         self.tendon_guide_body: list[int] = []
@@ -2603,6 +2100,8 @@ class ModelBuilder:
         """Contact radius [m] for each tendon guide."""
         self.tendon_guide_orientation: list[int] = []
         """Winding direction (+1/-1) for each tendon guide."""
+        self.tendon_guide_initial_turns: list[int] = []
+        """Initial extra roller turns; -1 selects the signed short arc."""
         self.tendon_guide_mu: list[float] = []
         """Friction coefficient at each tendon guide."""
         self.tendon_guide_flags: list[int] = []
@@ -2611,12 +2110,8 @@ class ModelBuilder:
         """Local-frame offset of the cable plane center on each body [m]."""
         self.tendon_guide_axis: list[tuple[float, float, float]] = []
         """Local-frame normal of the cable plane on each body."""
-        self.tendon_segment_compliance: list[float] = []
-        """Compliance [m/N] for each tendon segment."""
-        self.tendon_segment_damping: list[float] = []
-        """Damping coefficient [N·s/m] for each tendon segment."""
-        self.tendon_segment_rest_length: list[float] = []
-        """Initial rest length [m] for each tendon segment."""
+        self.tendon_segment_material_length: list[float] = []
+        """Authored unstretched length [m] of each incoming tendon segment; negative requests automatic measurement."""
 
         # triangles
         self.tri_indices: list[tuple[int, int, int]] = []
@@ -3102,7 +2597,7 @@ class ModelBuilder:
     @property
     def tendon_segment_count(self) -> int:
         """Number of incoming straight spans across all tendon routes."""
-        return len(self.tendon_segment_rest_length)
+        return len(self.tendon_segment_material_length)
 
     @property
     def shape_collision_filter_pairs(self) -> list[tuple[int, int]]:
@@ -6722,7 +6217,7 @@ class ModelBuilder:
         ) -> ModelBuilder.CustomAttribute:
             merged = self.custom_attributes.get(full_key)
             if merged is None:
-                merged = replace(attr, values=[] if is_custom_frequency else {})
+                merged = replace(attr, values=None)
                 self.custom_attributes[full_key] = merged
                 self._custom_schema_epoch += 1
                 self._index_custom_world_reference_attribute(merged)
@@ -6732,8 +6227,7 @@ class ModelBuilder:
                     f"Custom attribute '{full_key}' default mismatch when merging builders: "
                     f"existing={merged.default}, incoming={attr.default}"
                 )
-            if merged.values is None:
-                merged.values = [] if is_custom_frequency else {}
+            merged._ensure_values_container()
             return merged
 
         fallback_attributes: dict[str, ModelBuilder.CustomAttribute] = {}
@@ -6822,9 +6316,15 @@ class ModelBuilder:
                         merged.values.extend(padded * (copy_count - 1))
                         merged.values.extend(src_list)
                 elif source_values:
-                    all_keys = (idx_starts[:, None] + src_keys[None, :]).ravel().tolist()
-                    all_vals = list(source_values.values()) * copy_count
-                    merged.values.update(zip(all_keys, all_vals, strict=False))
+                    # Copies of in-range rows cannot overlap, so defer them until values are read.
+                    if not (
+                        int(src_keys.min()) >= 0
+                        and int(src_keys.max()) < src_freq_count
+                        and merged._defer_tiled_values(idx_starts, src_keys, list(source_values.values()))
+                    ):
+                        all_keys = (idx_starts[:, None] + src_keys[None, :]).ravel().tolist()
+                        all_vals = list(source_values.values()) * copy_count
+                        merged.values.update(zip(all_keys, all_vals, strict=False))
                 continue
 
             if use_current_world:
@@ -8674,13 +8174,17 @@ class ModelBuilder:
         custom_attributes: dict[str, Any] | None = None,
         **kwargs,
     ) -> int:
-        """Adds a generic joint with custom linear and angular axes. The number of axes determines the number of degrees of freedom of the joint.
+        """Add a joint with ordered translation and rotation axes.
+
+        Each axis contributes one scalar coordinate. Translation comes first,
+        followed by intrinsic rotations in the supplied order. See
+        :ref:`d6-joint-conventions` for the coordinate and rate conventions.
 
         Args:
             parent: The index of the parent body.
             child: The index of the child body.
-            linear_axes: A list of linear axes.
-            angular_axes: A list of angular axes.
+            linear_axes: Enabled translation axes in the parent anchor frame at zero joint position.
+            angular_axes: Enabled rotation axes in the parent anchor frame at zero joint position.
             label: The label of the joint.
             parent_xform: The transform from the parent body frame to the joint parent anchor frame.
             child_xform: The transform from the child body frame to the joint child anchor frame.
@@ -8875,11 +8379,17 @@ class ModelBuilder:
         return joint_id
 
     def add_tendon(
-        self, route: Sequence[TendonGuide], *, label: str | None = None, custom_attributes: dict[str, Any] | None = None
+        self,
+        route: Sequence[TendonGuide],
+        *,
+        compliance: float = 0.0,
+        damping: float = 0.0,
+        label: str | None = None,
+        custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Add a complete experimental massless routed tendon atomically.
 
-        Each guide after the first owns the incoming span's material parameters.
+        Each guide after the first can specify the material length of its incoming segment.
         All guides must belong to one simulation world. A guide with ``body=-1``
         is fixed in world space and belongs to :attr:`current_world`. Roller guides
         may be dynamic only when internal and not adjacent to another dynamic guide.
@@ -8894,6 +8404,9 @@ class ModelBuilder:
 
         Args:
             route: At least two ordered guides. The first and last must be anchors.
+            compliance: Axial strain per unit tension (1/EA) [1/N]. Zero requests an inextensible
+                tendon (the default).
+            damping: Axial damping force per unit strain rate [N·s]. Must be zero for an inextensible tendon.
             label: Tendon name; defaults to ``tendon_{index}``.
             custom_attributes: Values of declared ``TENDON``-frequency attributes.
                 Guide and incoming-span attributes are supplied on each :class:`TendonGuide`.
@@ -8910,6 +8423,14 @@ class ModelBuilder:
         route = tuple(route)
         if len(route) < 2:
             raise ValueError("A tendon requires at least two route guides")
+        compliance = float(compliance)
+        if compliance != 0.0 and not np.finfo(np.float32).tiny <= compliance <= float(np.finfo(np.float32).max):
+            raise ValueError("Tendon compliance must be zero or a finite positive float32 normal value [1/N]")
+        damping = float(damping)
+        if not 0.0 <= damping <= float(np.finfo(np.float32).max):
+            raise ValueError("Tendon damping must be finite and non-negative [N·s]")
+        if damping > 0.0 and compliance == 0.0:
+            raise ValueError("Positive tendon damping requires positive tendon compliance")
 
         # Validate every custom-attribute batch before mutating the builder.
         batches = [(self.tendon_count, dict(custom_attributes or {}), Model.AttributeFrequency.TENDON)]
@@ -8965,30 +8486,35 @@ class ModelBuilder:
                 raise ValueError(f"The {end} guide of an open tendon must be an ANCHOR, got {guide_type.name}")
             if guide.orientation not in (-1, 1):
                 raise ValueError("Tendon guide orientation must be -1 or 1")
+            turns = guide.initial_turns
+            if turns is not None:
+                if guide_type != TendonGuideType.ROLLER or index in (0, len(route) - 1):
+                    raise ValueError("initial_turns requires an internal roller")
+                if (
+                    isinstance(turns, (bool, np.bool_))
+                    or not self._is_integer_scalar(turns)
+                    or not 0 <= int(turns) <= 2**31 - 1
+                ):
+                    raise ValueError("initial_turns must be a nonnegative int32")
+                turns = int(turns)
 
             values = {}
             for name, raw_value in (
                 ("radius", guide.radius),
                 ("friction coefficient", guide.mu),
-                ("compliance", guide.compliance),
-                ("damping", guide.damping),
-                ("rest length", guide.rest_length),
+                ("material length", guide.material_length),
             ):
                 try:
                     value = float(raw_value)
                 except (TypeError, ValueError, OverflowError) as error:
                     raise ValueError(f"Tendon {name} must be finite") from error
-                if not math.isfinite(value) or (name != "rest length" and value < 0.0):
+                if not math.isfinite(value) or (name != "material length" and value < 0.0):
                     raise ValueError(f"Tendon {name} must be finite and non-negative")
                 values[name] = value
             if guide_type == TendonGuideType.ROLLER and values["radius"] == 0.0:
                 raise ValueError("ROLLER tendon guides require a positive radius")
-            if index == 0 and (
-                values["compliance"] != 0.0 or values["damping"] != 0.0 or values["rest length"] != -1.0
-            ):
-                raise ValueError(
-                    "The first tendon guide has no incoming segment; leave its material parameters at defaults"
-                )
+            if index == 0 and values["material length"] != -1.0:
+                raise ValueError("The first tendon guide has no incoming segment; leave material_length at its default")
             try:
                 offset = tuple(float(value) for value in guide.offset)
                 axis = tuple(float(value) for value in guide.axis)
@@ -9014,33 +8540,33 @@ class ModelBuilder:
                     guide_type=guide_type,
                     radius=values["radius"],
                     orientation=guide.orientation,
+                    initial_turns=turns,
                     mu=values["friction coefficient"],
                     dynamic=guide.dynamic,
                     offset=offset,
                     axis=axis,
-                    compliance=values["compliance"],
-                    damping=values["damping"],
-                    rest_length=values["rest length"],
+                    material_length=values["material length"],
                 )
             )
 
         tendon_idx = len(self.tendon_start)
         self.tendon_label.append(label or f"tendon_{tendon_idx}")
         self.tendon_world.append(tendon_world)
+        self.tendon_compliance.append(compliance)
+        self.tendon_damping.append(damping)
         self.tendon_start.append(len(self.tendon_guide_body))
         for index, guide in enumerate(normalized):
             self.tendon_guide_body.append(guide.body)
             self.tendon_guide_type.append(int(guide.guide_type))
             self.tendon_guide_radius.append(guide.radius)
             self.tendon_guide_orientation.append(guide.orientation)
+            self.tendon_guide_initial_turns.append(-1 if guide.initial_turns is None else guide.initial_turns)
             self.tendon_guide_mu.append(guide.mu)
             self.tendon_guide_flags.append(int(TendonGuideFlags.DYNAMIC) if guide.dynamic else 0)
             self.tendon_guide_offset.append(guide.offset)
             self.tendon_guide_axis.append(guide.axis)
             if index > 0:
-                self.tendon_segment_compliance.append(guide.compliance)
-                self.tendon_segment_damping.append(guide.damping)
-                self.tendon_segment_rest_length.append(guide.rest_length)
+                self.tendon_segment_material_length.append(guide.material_length)
         for index, attributes, frequency in batches:
             self._process_custom_attributes(index, attributes, frequency)
         return tendon_idx
@@ -16980,7 +16506,7 @@ class ModelBuilder:
                         generated_sdf_edge_meshes.append(unit_box_edge_mesh)
                     generated_shape_sources[shape_idx] = unit_box_edge_mesh
 
-            # build array of ids for geometry sources (meshes, sdfs, heightfields)
+            # Stage mesh IDs and Gaussian indices in NumPy before uploading as wp.handle.
             geo_sources = np.zeros(n_shapes, dtype=np.uint64)
             finalized_geos = {}  # content hash -> finalized geometry
             finalized_geos_by_identity = {}  # object id -> finalized geometry
@@ -17088,7 +16614,7 @@ class ModelBuilder:
                 shape_mesh_properties[collidable_mesh_indices] = group_mesh_properties[shape_group]
 
             m.shape_type = wp.array(shape_type_arr, dtype=wp.int32)
-            m.shape_source_ptr = wp.array(geo_sources, dtype=wp.uint64)
+            m.shape_source_ptr = wp.array(geo_sources, dtype=wp.handle)
             m.heightfield_meshes = heightfield_meshes
             m._mesh_keep_alive = mesh_keep_alive
 
@@ -17811,8 +17337,10 @@ class ModelBuilder:
             tendon_count = len(self.tendon_start)
             m.tendon_label = list(self.tendon_label)
             m.tendon_world = wp.array(self.tendon_world, dtype=int)
+            m.tendon_compliance = wp.array(self.tendon_compliance, dtype=float)
+            m.tendon_damping = wp.array(self.tendon_damping, dtype=float)
             guide_count = len(self.tendon_guide_body)
-            seg_count = len(self.tendon_segment_rest_length)
+            seg_count = len(self.tendon_segment_material_length)
 
             if tendon_count > 0:
                 tendon_end = [*self.tendon_start[1:], guide_count]
@@ -17832,18 +17360,13 @@ class ModelBuilder:
                     self.tendon_guide_radius, dtype=wp.float32, requires_grad=requires_grad
                 )
                 m.tendon_guide_orientation = wp.array(self.tendon_guide_orientation, dtype=wp.int32)
+                m.tendon_guide_initial_turns = wp.array(self.tendon_guide_initial_turns, dtype=wp.int32)
                 m.tendon_guide_mu = wp.array(self.tendon_guide_mu, dtype=wp.float32, requires_grad=requires_grad)
                 m.tendon_guide_flags = wp.array(self.tendon_guide_flags, dtype=wp.int32)
                 m.tendon_guide_offset = wp.array(self.tendon_guide_offset, dtype=wp.vec3)
                 m.tendon_guide_axis = wp.array(self.tendon_guide_axis, dtype=wp.vec3)
-                m.tendon_segment_compliance = wp.array(
-                    self.tendon_segment_compliance, dtype=wp.float32, requires_grad=requires_grad
-                )
-                m.tendon_segment_damping = wp.array(
-                    self.tendon_segment_damping, dtype=wp.float32, requires_grad=requires_grad
-                )
-                m.tendon_segment_rest_length = wp.array(
-                    self.tendon_segment_rest_length, dtype=wp.float32, requires_grad=requires_grad
+                m.tendon_segment_material_length = wp.array(
+                    self.tendon_segment_material_length, dtype=wp.float32, requires_grad=requires_grad
                 )
 
             m.tendon_count = tendon_count
