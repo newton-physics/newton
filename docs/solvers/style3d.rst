@@ -2,7 +2,7 @@
 .. SPDX-License-Identifier: CC-BY-4.0
 
 Style3D
-=======
+========
 
 :class:`~newton.solvers.SolverStyle3D` solves cloth with projective dynamics
 and free rigid bodies with affine body dynamics. Cloth and rigid bodies can
@@ -193,6 +193,26 @@ accepts the correction when it reduces the preconditioned residual norm.
 Finite contact stiffness permits penetration. Tune the contact material
 separately from ``affine_rigidity_ratio``.
 
+Mesh-contact coupling
+---------------------
+
+By default, the PCG solve uses only the per-particle diagonal blocks of the
+mesh-contact Hessian. To include coupling between vertices in a vertex-face
+contact, edge-edge contact, or edge-face untangling constraint, enable the
+option on a solver with deformable mesh collisions before stepping or
+capturing a CUDA graph:
+
+.. code-block:: python
+
+   solver.collision.enable_contact_off_diagonal = True
+
+If you change this option after capturing a solver step, recapture the CUDA
+graph before replaying it.
+
+The solver caches each active contact's vertex indices, weights, and local
+Hessian to apply the cross-vertex blocks during matrix-vector products.
+The preconditioner uses the per-particle diagonal blocks in both modes.
+
 Examples
 --------
 
@@ -201,11 +221,11 @@ The ``basic_shapes``, ``basic_dzhanibekov``, ``balance_bird``,
 
 .. code-block:: console
 
-   uv run -m newton.examples basic_shapes --solver style3d
-   uv run -m newton.examples basic_dzhanibekov --solver style3d
-   uv run -m newton.examples balance_bird --solver style3d
-   uv run -m newton.examples domino_spiral --solver style3d
-   uv run -m newton.examples pyramid --solver style3d
+   uv run --extra examples -m newton.examples basic_shapes --solver style3d
+   uv run --extra examples -m newton.examples basic_dzhanibekov --solver style3d
+   uv run --extra examples -m newton.examples balance_bird --solver style3d
+   uv run --extra examples -m newton.examples domino_spiral --solver style3d
+   uv run --extra examples -m newton.examples pyramid --solver style3d
 
 The coupled ``balls_dropped_into_bag`` example drops five rigid balls
 into an open cloth bag suspended by two fixed handles at 60 FPS with two
@@ -213,4 +233,49 @@ substeps per frame:
 
 .. code-block:: console
 
-   uv run -m newton.examples balls_dropped_into_bag
+   uv run --extra examples -m newton.examples balls_dropped_into_bag
+
+Tetrahedral elasticity
+---------------------
+
+Style3D supports co-rotational tetrahedral elasticity with a
+volume-preserving projection. Build tetrahedra with
+:meth:`~newton.ModelBuilder.add_tetrahedron`, :meth:`~newton.ModelBuilder.add_soft_grid`, or
+:meth:`~newton.ModelBuilder.add_soft_mesh`; the solver consumes the standard
+``tet_indices``, ``tet_poses``, and ``tet_materials`` model arrays. The existing surface collision path requires surface triangles and edges,
+along with
+:meth:`~newton.solvers.SolverStyle3D.register_custom_attributes` and the corresponding cloth
+attributes. Models containing only tetrahedra without surface topology are
+not supported by this integration. Disable surface stiffness when only volumetric elasticity is desired.
+
+The elastic energy per element is
+``V * mu * ||F - R||^2 + 1.5 * V * lambda * ||F - Q||^2``, where ``R`` is
+a proper rotation and ``Q`` has determinant one. The volume projection uses
+an approximate local minimizer and retains its previous feasible target when
+that gives a smaller residual. This is a projective co-rotational model,
+not the full stable Neo-Hookean constitutive law.
+
+The volume projection retains history in the solver, outside
+:class:`~newton.State`. After restoring particle positions and velocities,
+call :meth:`solver.reset(state) <newton.solvers.SolverStyle3D.reset>` to clear
+this history before stepping again. This restarts projection from identity,
+matching a newly constructed solver at the restored state. It does not restore
+the projection history of an arbitrary saved frame or guarantee exact
+continuation of that frame's trajectory. Optional ``world_mask`` and ``flags``
+arguments select which worlds and particle state changes reset the history.
+For tetrahedra spanning worlds, selecting any vertex's world resets the element's history.
+The example browser's Reset button recreates the example and its solver.
+
+The volume term uses the tetrahedron's material Lamé parameter ``lambda``
+directly. Rest tetrahedra must
+have positive orientation, and material coefficients must be finite and
+nonnegative. Consequently, a USD material with a negative Poisson ratio is
+valid input to the shared deformable-volume importer but is rejected by
+Style3D because its converted ``lambda`` is negative. The tetrahedral damping
+coefficient is currently unused.
+
+USD-authored volumes use the existing deformable-volume importer and its
+standard tetrahedral model arrays; no additional material schema is introduced.
+Contact handling continues
+to use surface triangles, edges, and particle contacts; tetrahedra do not
+implicitly generate a collision surface.

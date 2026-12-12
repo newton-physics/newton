@@ -13,6 +13,7 @@ Success criteria:
 
 Runs:
 - `python -m newton.examples softbody_gift`
+- `python -m newton.examples softbody_gift --solver style3d`
 """
 
 import numpy as np
@@ -20,6 +21,7 @@ import warp as wp
 
 import newton
 import newton.examples
+from newton.solvers import SolverStyle3D, style3d
 
 
 # =============================================================================
@@ -143,12 +145,12 @@ class Example:
         self.sim_time = 0.0
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
-        self.sim_substeps = 10
+        self.sim_substeps = 2 if self.solver_type == "style3d" else 10
         self.iterations = 15
         self.sim_dt = self.frame_dt / self.sim_substeps
 
-        if self.solver_type != "vbd":
-            raise ValueError("The falling gift example only supports the VBD solver.")
+        if self.solver_type not in {"vbd", "style3d"}:
+            raise ValueError("The falling gift example supports the VBD and Style3D solvers.")
 
         # Simulation parameters
         self.base_height = 20.0
@@ -159,6 +161,8 @@ class Example:
         strap2_verts, strap2_faces = cloth_loop_around_box(hx=1.015, hz=2.025, width=0.6)
 
         builder = newton.ModelBuilder()
+        if self.solver_type == "style3d":
+            SolverStyle3D.register_custom_attributes(builder)
         builder.add_ground_plane()
 
         # Add 4 stacked soft body blocks
@@ -176,37 +180,76 @@ class Example:
                 k_damp=1e0,
             )
 
-        # Add first cloth strap
-        builder.add_cloth_mesh(
-            pos=(1.0, 1.0, self.base_height + 1.5 * self.spacing + 0.5),
-            rot=wp.quat_identity(),
-            scale=1.0,
-            vel=(0.0, 0.0, 0.0),
-            vertices=strap1_verts,
-            indices=strap1_faces.flatten().tolist(),
-            density=0.02,
-            tri_ke=1e5,
-            tri_ka=1e5,
-            tri_kd=1e0,
-            edge_ke=0.01,
-            edge_kd=1e-4,
-        )
+        if self.solver_type == "vbd":
+            # Add first cloth strap
+            builder.add_cloth_mesh(
+                pos=(1.0, 1.0, self.base_height + 1.5 * self.spacing + 0.5),
+                rot=wp.quat_identity(),
+                scale=1.0,
+                vel=(0.0, 0.0, 0.0),
+                vertices=strap1_verts,
+                indices=strap1_faces.flatten().tolist(),
+                density=0.02,
+                tri_ke=1e5,
+                tri_ka=1e5,
+                tri_kd=1e0,
+                edge_ke=0.01,
+                edge_kd=1e-4,
+            )
 
-        # Add second cloth strap (rotated 90 degrees)
-        builder.add_cloth_mesh(
-            pos=(1.0, 1.0, self.base_height + 1.5 * self.spacing + 0.5),
-            rot=wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -np.pi / 2),
-            scale=1.0,
-            vel=(0.0, 0.0, 0.0),
-            vertices=strap2_verts,
-            indices=strap2_faces.flatten().tolist(),
-            density=0.02,
-            tri_ke=1e5,
-            tri_ka=1e5,
-            tri_kd=1e0,
-            edge_ke=0.01,
-            edge_kd=1e-4,
-        )
+            # Add second cloth strap (rotated 90 degrees)
+            builder.add_cloth_mesh(
+                pos=(1.0, 1.0, self.base_height + 1.5 * self.spacing + 0.5),
+                rot=wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -np.pi / 2),
+                scale=1.0,
+                vel=(0.0, 0.0, 0.0),
+                vertices=strap2_verts,
+                indices=strap2_faces.flatten().tolist(),
+                density=0.02,
+                tri_ke=1e5,
+                tri_ka=1e5,
+                tri_kd=1e0,
+                edge_ke=0.01,
+                edge_kd=1e-4,
+            )
+        elif self.solver_type == "style3d":
+            nu, nv = 120, 6
+            for vertices, faces, rot in (
+                (strap1_verts, strap1_faces, wp.quat_identity()),
+                (
+                    strap2_verts,
+                    strap2_faces,
+                    wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -np.pi / 2),
+                ),
+            ):
+                # Unroll the strap using its centerline arc length and duplicate
+                # the first row at the panel seam.
+                centerline = vertices.reshape(nu, nv, 3).mean(axis=1)
+                closed_centerline = np.vstack((centerline, centerline[0]))
+                along = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(closed_centerline, axis=0), axis=1))))
+                across = vertices[:nv, 1]
+                panel_verts = np.column_stack((np.repeat(along, nv), np.tile(across, nu + 1))).astype(np.float32)
+                panel_faces = faces.copy()
+                seam = panel_faces[-2 * (nv - 1) :]
+                seam[seam < nv] += len(vertices)
+                style3d.add_cloth_mesh(
+                    builder,
+                    pos=(1.0, 1.0, self.base_height + 1.5 * self.spacing + 0.5),
+                    rot=rot,
+                    scale=1.0,
+                    vel=(0.0, 0.0, 0.0),
+                    vertices=vertices,
+                    indices=faces.flatten().tolist(),
+                    tri_ka=1e5,  # no use for style3d
+                    tri_kd=1e0,  # no use for style3d
+                    edge_kd=1e-4,  # no use for style3d
+                    panel_verts=panel_verts,
+                    panel_indices=panel_faces.flatten().tolist(),
+                    density=10,
+                    particle_radius=0.003,
+                    tri_aniso_ke=wp.vec3(5e4, 5e4, 5e4),
+                    edge_aniso_ke=wp.vec3(2.0e-7),
+                )
 
         # Color the mesh for VBD solver
         builder.color()
@@ -218,15 +261,30 @@ class Example:
         self.model.soft_contact_kd = 5.0e-1
         self.model.soft_contact_mu = 1.0
 
-        self.solver = newton.solvers.SolverVBD(
-            model=self.model,
-            iterations=self.iterations,
-            particle_enable_self_contact=True,
-            particle_self_contact_margin=0.04,
-            particle_self_contact_gap=0.02,
-            particle_topological_contact_filter_threshold=1,
-            particle_enable_tile_solve=False,
-        )
+        if self.solver_type == "vbd":
+            self.solver = newton.solvers.SolverVBD(
+                model=self.model,
+                iterations=self.iterations,
+                particle_enable_self_contact=True,
+                particle_self_contact_margin=0.04,
+                particle_self_contact_gap=0.02,
+                particle_topological_contact_filter_threshold=1,
+                particle_enable_tile_solve=False,
+            )
+        elif self.solver_type == "style3d":
+            # self.model.soft_contact_ke = 1.0e6
+            # self.model.soft_contact_kd = 1.0e4
+            self.solver = SolverStyle3D(
+                self.model,
+                config=SolverStyle3D.Config(iterations=self.iterations, linear_iterations=10),
+            )
+            self.solver.collision.enable_contact_off_diagonal = True
+            # Leave clearance for ribbon triangles that span a block corner during impact.
+            self.solver.collision.radius = 0.022
+            self.solver.collision.stiff_vf = 3.0
+            self.solver.collision.stiff_ee = 1.0
+            # Several edges can intersect a compressed interface at once. Limit their combined push.
+            self.solver.collision.stiff_ef = 0.02
 
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
@@ -294,9 +352,9 @@ class Example:
         parser = newton.examples.create_parser()
         parser.add_argument(
             "--solver",
-            help="Type of solver (only 'vbd' supports this example)",
+            help="Type of solver",
             type=str,
-            choices=["vbd"],
+            choices=["vbd", "style3d"],
             default="vbd",
         )
         return parser
