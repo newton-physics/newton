@@ -49,15 +49,6 @@ class GeometriesModel:
     num_collidable: int = 0
     """Total number of collidable geometry entities in the model (host-side)."""
 
-    model_minimum_contacts: int = 0
-    """The minimum number of contacts required for the entire model (host-side)."""
-
-    world_minimum_contacts: list[int] | None = None
-    """
-    List of the minimum number of contacts required for each world in the model (host-side).
-    The sum of all elements in `world_minimum_contacts` should equal `model_minimum_contacts`.
-    """
-
     label: list[str] | None = None
     """
     A list containing the label of each geometry.

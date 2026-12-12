@@ -167,12 +167,14 @@ class RigidBodySim:
 
         # Cap contact counts to limit Delassus matrix size
         if max_contacts_per_world is not None:
-            self._newton_model.rigid_contact_max = max_contacts_per_world * num_worlds
+            settings.solver.max_contacts_per_world = max_contacts_per_world
 
         self.sim = Simulator(model=self._newton_model, config=settings)
         self.model: ModelKamino = self.sim.model
         logger.debug("Model size: %s", self.sim.model.size)
-        logger.debug("Contacts capacity: %s", self.sim.contacts.model_max_contacts_host)
+        logger.debug(
+            "Contacts capacity: %s", self.sim.contacts.world_max_contacts_host if self.sim.contacts is not None else 0
+        )
 
         # Apply body pose offset to initial body poses (affects all resets).
         # Kamino q_i stores COM positions, so we offset the COM directly.

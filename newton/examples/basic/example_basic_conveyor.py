@@ -402,6 +402,8 @@ class Example:
             solver_config = newton.solvers.SolverKamino.Config.from_model(
                 self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
+            # The full bag set can briefly exceed 256 contacts at segment seams.
+            solver_config.max_contacts_per_world = 384
             solver_config.integrator = "moreau"
             solver_config.scc.max_alternating_iterations = 1
             solver_config.scc.bilateral_solve_interval = 1

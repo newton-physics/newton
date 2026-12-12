@@ -1036,7 +1036,7 @@ class ConjugateResidualSolverFused(IterativeSolver[wp.float32, wp.int32]):
         self._device = device
 
         n_worlds = model.size.num_worlds
-        max_rows = int(model.size.max_of_max_total_cts)
+        max_rows = max(1, int(model.size.max_of_max_total_cts))
         # Pad the logical row count to a multiple of block_dim so the scatter tile divides evenly.
         self._max_rows = ((max_rows + self._block_dim - 1) // self._block_dim) * self._block_dim
         self._max_cols = 6 * int(model.size.max_of_num_bodies)
@@ -1132,7 +1132,7 @@ class ConjugateResidualSolverFused(IterativeSolver[wp.float32, wp.int32]):
         graph-captured. ``_solve_impl`` also calls this as a lazy fallback.
         """
         op = self._delassus_op
-        if not (op._raw_jacobian_needs_update or op._regularization_needs_update):
+        if self._total_rows == 0 or not (op._raw_jacobian_needs_update or op._regularization_needs_update):
             return
         device = op.device
         cj = op.constraint_jacobian  # raw constraint Jacobian J (coordinate block-sparse)
@@ -1184,6 +1184,14 @@ class ConjugateResidualSolverFused(IterativeSolver[wp.float32, wp.int32]):
         data = op._data
         device = op.device
         cj = op.constraint_jacobian  # raw constraint Jacobian J (coordinate block-sparse)
+
+        # Report a converged solve for systems without any row
+        if self._total_rows == 0:
+            self._iters.zero_()
+            self._resid.zero_()
+            self._solve_iterations = self._iters
+            self._solve_residual_norm = self._resid
+            return
 
         # Lazy fallback: build once per step if PADMM hasn't already done so before the loop.
         self.prepare_solve()

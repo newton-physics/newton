@@ -417,8 +417,8 @@ class DenseSquareMultiLinearInfo(Generic[ScalarType, IndexType]):
                 raise ValueError("Dimension must be a positive integer.")
             dims = [dims]
         elif isinstance(dims, list):
-            if len(dims) > 0 and not all(isinstance(d, int) and d > 0 for d in dims):
-                raise ValueError("All dimensions must be positive integers.")
+            if len(dims) > 0 and not all(isinstance(d, int) and d >= 0 for d in dims):
+                raise ValueError("All dimensions must be non-negative integers.")
         else:
             raise TypeError("Dimensions must be an positive integer or a list of positive integers.")
         return dims
