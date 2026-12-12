@@ -5162,7 +5162,9 @@ def test_closure_row_below_the_relative_floor_is_inert(test, device):
     """An eigenbasis row above the absolute floor but below ``CONNECT_ROW_REL_TOL`` of its group's largest is inert.
 
     Point rows and REVOLUTE hinge rows of norms 100 and 5e-4 along rotated directions: the weak row is above the
-    absolute ``1e-4`` floor and below the relative ``1e-3``, so only the relative floor drops it.
+    absolute ``1e-4`` floor and below the relative ``1e-3``, so only the relative floor drops it. With every row
+    live, each group's sum of stored direction times unnormalized row equals the input's, so a stored direction
+    matches the row the kernel wrote.
     """
     rng = np.random.default_rng(7)
     u, v = (np.linalg.qr(rng.standard_normal((3, 3)))[0] for _ in range(2))
@@ -5175,12 +5177,17 @@ def test_closure_row_below_the_relative_floor_is_inert(test, device):
     def ints(values):
         return wp.array(values, dtype=int, device=device)
 
+    # Input directions: point rows along the world axes, hinge rows along two normals of a turned hinge.
+    dirs_in = np.zeros((CONNECT_MAX_ROWS, 3))
+    dirs_in[:3] = np.eye(3)
+    dirs_in[3:5] = u.T[:2]
     for name, (rows_J, rows, weak) in cases.items():
         # Launched with the solver's floor the weak row is inert; without a relative floor it stays live.
         for rel_tol, weak_live in ((CONNECT_ROW_REL_TOL, False), (0.0, True)):
             with test.subTest(closure=name, rel_tol=rel_tol):
                 J = wp.array(rows_J[None].astype(np.float32), dtype=float, device=device)
                 inv_norm = wp.zeros((1, CONNECT_MAX_ROWS), dtype=float, device=device)
+                dirs = wp.array(dirs_in[None].astype(np.float32), dtype=wp.vec3, device=device)
                 wp.launch(
                     rebasis_connect_rows_for_size,
                     dim=1,
@@ -5206,7 +5213,7 @@ def test_closure_row_below_the_relative_floor_is_inert(test, device):
                         wp.zeros((1, rows), dtype=float, device=device),
                         wp.zeros((1, rows), dtype=float, device=device),
                         inv_norm,
-                        wp.zeros((1, CONNECT_MAX_ROWS), dtype=wp.vec3, device=device),
+                        dirs,
                     ],
                     device=device,
                 )
@@ -5215,6 +5222,17 @@ def test_closure_row_below_the_relative_floor_is_inert(test, device):
                 test.assertEqual(int(live.sum()), rows - (not weak_live))
                 np.testing.assert_allclose(np.linalg.norm(J.numpy()[0][live], axis=1), 1.0, rtol=1.0e-4)
                 test.assertFalse(np.any(J.numpy()[0][~live]))
+                if weak_live:
+                    unnormalized = J.numpy()[0].astype(np.float64) / inv_norm.numpy()[0, :rows, None]
+                    dirs_out = dirs.numpy()[0, :rows].astype(np.float64)
+                    for group in ((0, 3), (3, rows)):
+                        rows_in = slice(*group)
+                        np.testing.assert_allclose(
+                            dirs_out[rows_in].T @ unnormalized[rows_in],
+                            dirs_in[rows_in].T @ rows_J[rows_in],
+                            rtol=0.0,
+                            atol=2.0e-3,
+                        )
 
 
 def test_closure_row_basis_rejects_unknown_values(test, device):
