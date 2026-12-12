@@ -460,6 +460,95 @@ def _record_body_pair_fallback(group_fallback: wp.array[wp.int32], fallback: wp.
         fallback[0] = 1
 
 
+# Buffers whose use CollisionPipeline.buffer_usage() reports, in the order of the usage record, with the
+# argument that sets each capacity.
+_BUFFER_USAGE_OPTIONS = {
+    "broad_phase_pairs": "shape_pairs_max",
+    "triangle_pairs": "max_triangle_pairs",
+    "contact_reduction": "max_triangle_pairs",
+    "contact_reduction_hashtable": "contact_reduction_hashtable_size_factor or max_triangle_pairs",
+    "rigid_contacts": "rigid_contact_max",
+    "hydroelastic_broad_phase_blocks": "HydroelasticSDF.Config.buffer_fraction or buffer_mult_broad",
+    "hydroelastic_iso_subblocks_0": "HydroelasticSDF.Config.buffer_fraction or buffer_mult_iso",
+    "hydroelastic_iso_subblocks_1": "HydroelasticSDF.Config.buffer_fraction or buffer_mult_iso",
+    "hydroelastic_iso_subblocks_2": "HydroelasticSDF.Config.buffer_fraction or buffer_mult_iso",
+    "hydroelastic_iso_voxels": "HydroelasticSDF.Config.buffer_fraction or buffer_mult_iso",
+    "hydroelastic_face_contacts": "HydroelasticSDF.Config.buffer_fraction or buffer_mult_contact",
+}
+_BUFFER_USAGE_NAMES = tuple(_BUFFER_USAGE_OPTIONS)
+# The hydroelastic stage reports its own overflows; the pipeline only records their use.
+_BUFFER_USAGE_HYDROELASTIC_SLOT = _BUFFER_USAGE_NAMES.index("hydroelastic_broad_phase_blocks")
+# Collision passes between host checks of the usage record for overflows.
+_BUFFER_USAGE_POLL_INTERVAL = 120
+
+
+@wp.func
+def _record_usage(usage: wp.array[wp.int32], slot: int, needed: int, dropped: bool):
+    """Keep the peak need of one buffer and count the passes in which it dropped data."""
+    usage[2 * slot] = wp.max(usage[2 * slot], needed)
+    if dropped:
+        usage[2 * slot + 1] = usage[2 * slot + 1] + 1
+
+
+@wp.kernel(enable_backward=False)
+def _record_buffer_usage(
+    broad_phase_count: wp.array[wp.int32],
+    broad_phase_capacity: int,
+    triangle_count: wp.array[wp.int32],
+    triangle_capacity: int,
+    reduction_count: wp.array[wp.int32],
+    reduction_overflows: wp.array[wp.int32],
+    reduction_capacity: int,
+    hashtable_active_slots: wp.array[wp.int32],
+    hashtable_capacity: int,
+    hashtable_insert_failures: wp.array[wp.int32],
+    contact_count: wp.array[wp.int32],
+    contact_capacity: int,
+    usage: wp.array[wp.int32],
+):
+    """Update the usage record from this pass's counters; a negative capacity marks an absent buffer."""
+    count = broad_phase_count[0]
+    _record_usage(usage, 0, count, count > broad_phase_capacity)
+    if triangle_capacity >= 0:
+        count = triangle_count[0]
+        _record_usage(usage, 1, count, count > triangle_capacity)
+    if reduction_capacity >= 0:
+        # A full reducer rolls its counter back and counts the lost candidates separately.
+        _record_usage(usage, 2, reduction_count[0] + reduction_overflows[0], reduction_overflows[0] > 0)
+    if hashtable_capacity >= 0:
+        _record_usage(usage, 3, hashtable_active_slots[hashtable_capacity], hashtable_insert_failures[0] > 0)
+    count = contact_count[0]
+    _record_usage(usage, 4, count, count > contact_capacity)
+
+
+@wp.kernel(enable_backward=False)
+def _record_hydroelastic_usage(
+    broad_count: wp.array[wp.int32],
+    broad_capacity: int,
+    subblock_count_0: wp.array[wp.int32],
+    subblock_capacity_0: int,
+    subblock_count_1: wp.array[wp.int32],
+    subblock_capacity_1: int,
+    subblock_count_2: wp.array[wp.int32],
+    subblock_capacity_2: int,
+    voxel_count: wp.array[wp.int32],
+    voxel_capacity: int,
+    face_count: wp.array[wp.int32],
+    face_overflows: wp.array[wp.int32],
+    face_capacity: int,
+    first_slot: int,
+    usage: wp.array[wp.int32],
+):
+    """Update the usage record from this pass's hydroelastic stage counters."""
+    _record_usage(usage, first_slot, broad_count[0], broad_count[0] > broad_capacity)
+    _record_usage(usage, first_slot + 1, subblock_count_0[0], subblock_count_0[0] > subblock_capacity_0)
+    _record_usage(usage, first_slot + 2, subblock_count_1[0], subblock_count_1[0] > subblock_capacity_1)
+    _record_usage(usage, first_slot + 3, subblock_count_2[0], subblock_count_2[0] > subblock_capacity_2)
+    _record_usage(usage, first_slot + 4, voxel_count[0], voxel_count[0] > voxel_capacity)
+    # Like the mesh reducer, the face buffer rolls its counter back and counts the lost faces separately.
+    _record_usage(usage, first_slot + 5, face_count[0] + face_overflows[0], face_overflows[0] > 0)
+
+
 _EMPTY_AABB_EXTENT = wp.constant(1.0e30)
 _TETRAHEDRON_AABB_MIN_SHAPE_COUNT = 128
 
@@ -1059,7 +1148,8 @@ def _warn_large_rigid_contact_estimate(estimate: _RigidContactCountEstimate) -> 
         f"{weighting}; pair-estimate average: "
         f"{estimate.pair_estimate_contacts_per_pair}; selected estimate: {estimate.source}. "
         "Optional pipeline and solver features may allocate additional memory. Pass rigid_contact_max "
-        "explicitly to CollisionPipeline to choose the capacity and silence this warning.",
+        "explicitly to CollisionPipeline to choose the capacity and silence this warning; "
+        "CollisionPipeline.buffer_usage() reports the peak a run needs.",
         NewtonWarning,
         stacklevel=3,
     )
@@ -1355,7 +1445,8 @@ def _resolve_auto_triangle_pairs(
             f"Estimate inputs -- {estimate.budgeted_pair_count:,} budgeted of {estimate.mesh_pair_count:,} "
             f"mesh-routed pairs from {estimate.source}, at most {estimate.busiest_world_pair_count:,} in one of "
             f"{estimate.world_count:,} worlds, {_TRIANGLE_PAIRS_PER_MESH_PAIR} candidates per pair. Pass "
-            "max_triangle_pairs explicitly to choose the memory budget and silence this warning.",
+            "max_triangle_pairs explicitly to choose the memory budget and silence this warning; "
+            "CollisionPipeline.buffer_usage() reports the peak a run needs.",
             NewtonWarning,
             stacklevel=3,
         )
@@ -1948,7 +2039,8 @@ class CollisionPipeline:
                 grows linearly with replicated worlds, but it is not a guaranteed
                 worst-case bound. A warning reports automatic estimates whose base
                 rigid-contact buffers require at least 256 MiB. Pass an explicit
-                value to select the memory budget and silence the warning.
+                value to select the memory budget and silence the warning;
+                :meth:`buffer_usage` reports the peak a run needs.
                 With ``body_pair_reduction``, this sizes the reduced output. The
                 raw primitive and convex contacts are staged in a buffer of the
                 automatic estimate or this value, whichever is larger; contacts
@@ -1973,7 +2065,8 @@ class CollisionPipeline:
                 24-bit contact IDs of the deterministic packing can index, and warns
                 when that drops part of the estimate. It is a heuristic that assumes
                 small contact patches, so dense meshes under convex shapes may still
-                need an explicit value. Ignored when ``narrow_phase`` is provided.
+                need an explicit value; :meth:`buffer_usage` reports the peak a run
+                needs. Ignored when ``narrow_phase`` is provided.
             contact_reduction_hashtable_size_factor: Multiplier applied to
                 ``max_triangle_pairs`` when allocating the global contact
                 reduction hashtable. Increase this if hashtable fill/failure
@@ -2042,7 +2135,7 @@ class CollisionPipeline:
                 before writing, and ``"sap"`` is sparse by design -- so
                 the default sizing is typically 10-100x larger than what
                 gets emitted on real scenes. Set this to a tighter value
-                (e.g. measured peak with ~25% headroom) to avoid multi-GB
+                (e.g. the peak from :meth:`buffer_usage` with ~25% headroom) to avoid multi-GB
                 allocations on large scenes; a too-small value triggers
                 a buffer overflow warning at runtime. Ignored for the
                 ``"explicit"`` mode (which uses the filtered pair list
@@ -2955,6 +3048,13 @@ class CollisionPipeline:
         # _get_soft_self_contact_detector).
         self._soft_self_contact_detector: TriMeshCollisionDetector | None = None
 
+        # Peak need and overflowing passes of each capacity-limited buffer, kept on the device; see buffer_usage().
+        self._buffer_usage = wp.zeros(2 * len(_BUFFER_USAGE_NAMES), dtype=wp.int32, device=device)
+        self._buffer_usage_capacity = self._buffer_usage_capacities()
+        self._buffer_usage_reported: set[str] = set()
+        self._buffer_usage_poll_interval = _BUFFER_USAGE_POLL_INTERVAL
+        self._buffer_usage_passes = 0
+
         # Publish only after all construction succeeds.
         if publish_capacity:
             model.rigid_contact_max = rigid_contact_max
@@ -3006,6 +3106,176 @@ class CollisionPipeline:
         if self._body_pair_reducer is None:
             return None
         return self._body_pair_reducer.stats()
+
+    def buffer_usage(self) -> dict[str, dict[str, int]]:
+        """Report the peak use of the capacity-limited collision buffers over all passes of this pipeline.
+
+        The pipeline records the use of each buffer on the device in every :meth:`collide` call, also
+        under CUDA graph replay. To size a large batch of worlds, run a few worlds through the whole
+        scenario with automatic capacities, then scale each ``peak`` by the world ratio and add a margin.
+        Keep the contact-reduction hashtable below half full: fuller tables make mesh contact slow.
+        This method forces a device sync; call it outside CUDA graph capture.
+
+        A buffer that overflowed drops collision data, so contacts are missing. This method, and
+        :meth:`collide` every 120 passes outside graph capture, warn once per buffer when that happens.
+        The hydroelastic stage reports overflows of its own buffers itself.
+
+        Returns:
+            A dict that maps each buffer this pipeline allocates to a dict of ints:
+
+            - ``peak``: the most entries one pass needed. Above ``capacity`` when the buffer overflowed.
+              For the hashtable, the most entries in use; it can also fail an insert before it is full.
+            - ``capacity``: the allocated entries.
+            - ``overflow_passes``: passes that dropped data in this buffer.
+
+            The buffers and the arguments that set their capacities:
+
+            - ``broad_phase_pairs``: candidate shape pairs, ``shape_pairs_max``.
+            - ``triangle_pairs``: mesh and heightfield triangle pairs, ``max_triangle_pairs``.
+            - ``contact_reduction``: mesh contact candidates before reduction, ``max_triangle_pairs``.
+            - ``contact_reduction_hashtable``: reduction hashtable entries,
+              ``max_triangle_pairs * contact_reduction_hashtable_size_factor`` rounded up to a power of two.
+            - ``rigid_contacts``: rigid contacts, ``rigid_contact_max``.
+            - With hydroelastic pairs, ``hydroelastic_broad_phase_blocks``,
+              ``hydroelastic_iso_subblocks_0`` to ``_2``, ``hydroelastic_iso_voxels`` and
+              ``hydroelastic_face_contacts``: the stages of the hydroelastic contact surface. Their
+              capacities scale with :attr:`HydroelasticSDF.Config.buffer_fraction
+              <newton.geometry.HydroelasticSDF.Config.buffer_fraction>`, and with ``buffer_mult_broad``,
+              ``buffer_mult_iso`` and ``buffer_mult_contact`` per stage.
+
+        .. experimental::
+
+            The set of reported buffers and their names follow the pipeline's internal buffers and may
+            change without the normal deprecation period.
+        """
+        report = self._read_buffer_usage()
+        self._warn_buffer_overflow(report, stacklevel=3)
+        return report
+
+    def _buffer_usage_capacities(self) -> dict[str, int]:
+        """Return each reported buffer's capacity, or -1 when this pipeline does not allocate it."""
+        narrow_phase = self.narrow_phase
+        triangle_pairs = getattr(narrow_phase, "triangle_pairs", None)
+        if getattr(narrow_phase, "triangle_pairs_count", None) is None:
+            triangle_pairs = None
+        reducer = getattr(narrow_phase, "global_contact_reducer", None)
+        capacity = {
+            "broad_phase_pairs": self.broad_phase_shape_pairs.shape[0],
+            "triangle_pairs": -1 if triangle_pairs is None else triangle_pairs.shape[0],
+            "contact_reduction": -1 if reducer is None else reducer.capacity,
+            "contact_reduction_hashtable": -1 if reducer is None else reducer.hashtable.capacity,
+            "rigid_contacts": self.rigid_contact_max,
+        }
+        hydro = getattr(narrow_phase, "hydroelastic_sdf", None)
+        hydro_capacities = (
+            (-1,) * 6
+            if hydro is None
+            else (
+                hydro.max_num_blocks_broad,
+                *hydro.iso_max_dims[:3],
+                hydro.max_num_iso_voxels,
+                hydro.max_num_face_contacts,
+            )
+        )
+        capacity.update(zip(_BUFFER_USAGE_NAMES[_BUFFER_USAGE_HYDROELASTIC_SLOT:], hydro_capacities, strict=True))
+        return capacity
+
+    def _record_buffer_usage(self, contacts: Contacts) -> None:
+        """Record this pass's buffer use on the device and check it on the host every few passes."""
+        capacity = self._buffer_usage_capacity
+        capacity["rigid_contacts"] = contacts.rigid_contact_max
+        narrow_phase = self.narrow_phase
+        # Absent buffers get a placeholder counter, which the kernel does not read.
+        placeholder = contacts.rigid_contact_count
+        triangle_count = narrow_phase.triangle_pairs_count if capacity["triangle_pairs"] >= 0 else placeholder
+        reducer = narrow_phase.global_contact_reducer if capacity["contact_reduction"] >= 0 else None
+        wp.launch(
+            _record_buffer_usage,
+            dim=1,
+            inputs=[
+                self.broad_phase_pair_count,
+                capacity["broad_phase_pairs"],
+                triangle_count,
+                capacity["triangle_pairs"],
+                placeholder if reducer is None else reducer.contact_count,
+                placeholder if reducer is None else reducer.buffer_overflows,
+                capacity["contact_reduction"],
+                placeholder if reducer is None else reducer.hashtable.active_slots,
+                capacity["contact_reduction_hashtable"],
+                placeholder if reducer is None else reducer.ht_insert_failures,
+                contacts.rigid_contact_count,
+                contacts.rigid_contact_max,
+            ],
+            outputs=[self._buffer_usage],
+            device=self.device,
+            record_tape=False,
+        )
+        hydro = narrow_phase.hydroelastic_sdf
+        if hydro is not None:
+            counts = hydro.iso_buffer_counts
+            face_reducer = hydro.contact_reduction.reducer
+            wp.launch(
+                _record_hydroelastic_usage,
+                dim=1,
+                inputs=[
+                    counts[0],
+                    hydro.max_num_blocks_broad,
+                    counts[1],
+                    hydro.iso_max_dims[0],
+                    counts[2],
+                    hydro.iso_max_dims[1],
+                    counts[3],
+                    hydro.iso_max_dims[2],
+                    counts[4],
+                    hydro.max_num_iso_voxels,
+                    face_reducer.contact_count,
+                    face_reducer.buffer_overflows,
+                    hydro.max_num_face_contacts,
+                    _BUFFER_USAGE_HYDROELASTIC_SLOT,
+                ],
+                outputs=[self._buffer_usage],
+                device=self.device,
+                record_tape=False,
+            )
+        self._buffer_usage_passes += 1
+        if self._buffer_usage_passes % self._buffer_usage_poll_interval == 0 and not (
+            self.device.is_cuda and self.device.is_capturing
+        ):
+            self._warn_buffer_overflow(self._read_buffer_usage(), stacklevel=4)
+
+    def _read_buffer_usage(self) -> dict[str, dict[str, int]]:
+        """Copy the usage record to the host."""
+        usage = self._buffer_usage.numpy()
+        report = {}
+        for slot, name in enumerate(_BUFFER_USAGE_NAMES):
+            capacity = self._buffer_usage_capacity[name]
+            if capacity >= 0:
+                report[name] = {
+                    "peak": int(usage[2 * slot]),
+                    "capacity": int(capacity),
+                    "overflow_passes": int(usage[2 * slot + 1]),
+                }
+        return report
+
+    def _warn_buffer_overflow(self, report: dict[str, dict[str, int]], stacklevel: int) -> None:
+        """Warn once per buffer that dropped collision data; ``stacklevel`` points the warning at the caller."""
+        details = []
+        for name, usage in report.items():
+            if usage["overflow_passes"] == 0 or name in self._buffer_usage_reported or name.startswith("hydroelastic_"):
+                continue
+            self._buffer_usage_reported.add(name)
+            details.append(
+                f"{name} in {usage['overflow_passes']:,} passes (peak {usage['peak']:,}, capacity "
+                f"{usage['capacity']:,}; increase {_BUFFER_USAGE_OPTIONS[name]})"
+            )
+        if details:
+            warnings.warn(
+                "CollisionPipeline buffers overflowed, so contacts are missing: "
+                + "; ".join(details)
+                + ". CollisionPipeline.buffer_usage() reports the peak use of each buffer.",
+                NewtonWarning,
+                stacklevel=stacklevel,
+            )
 
     def refresh_body_pair_reduction_groups(self):
         """Rebuild body-pair material groups and fixed local coverage bounds.
@@ -3676,6 +3946,7 @@ class CollisionPipeline:
                     device=self.device,
                     record_tape=False,
                 )
+        self._record_buffer_usage(contacts)
         if self.narrow_phase.group_contact_reducer is not None:
             wp.launch(
                 _record_body_pair_fallback,

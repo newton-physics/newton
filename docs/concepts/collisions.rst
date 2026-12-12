@@ -1077,6 +1077,42 @@ and the inputs that produced it. Pass an explicit ``rigid_contact_max`` to selec
 memory budget and silence the warning. Optional collision features and solvers may
 allocate additional per-contact memory.
 
+With mesh, SDF, or hydroelastic pairs, the automatic capacity bounds every pair at its
+largest reduced contact set, while only a few pairs touch at once, so it can be tens to
+hundreds of times larger than a run needs. To size a large batch of worlds from a
+measurement, run a few worlds through the whole scenario with automatic capacities and read
+:meth:`~newton.CollisionPipeline.buffer_usage`. It reports the peak use and the capacity
+of each limited buffer over all collision passes. Scale each peak by the world ratio, add a
+margin, and pass the results as ``rigid_contact_max``, ``max_triangle_pairs``, and
+``shape_pairs_max``:
+
+.. code-block:: python
+
+    usage = small_pipeline.buffer_usage()
+    peak = {name: entry["peak"] for name, entry in usage.items()}
+    scale = 2.0 * large_world_count / small_world_count  # margin of two
+    # max_triangle_pairs also sizes the reduction hashtable, by the default factor of 0.25.
+    candidates = max(
+        peak.get("triangle_pairs", 0),
+        peak.get("contact_reduction", 0),
+        peak.get("contact_reduction_hashtable", 0) / 0.25,
+    )
+    pipeline = newton.CollisionPipeline(
+        large_model,
+        rigid_contact_max=int(scale * peak["rigid_contacts"]),
+        max_triangle_pairs=max(int(scale * candidates), 1),
+    )
+
+With hydroelastic pairs, the report also holds the stages of the hydroelastic contact
+surface. Their capacities scale together with
+:attr:`HydroelasticSDF.Config.buffer_fraction <newton.geometry.HydroelasticSDF.Config.buffer_fraction>`;
+``buffer_mult_broad`` raises the broad stage alone.
+
+A buffer that overflows drops collision data. The pipeline then warns once per buffer, from
+:meth:`~newton.CollisionPipeline.buffer_usage` and from
+:meth:`~newton.CollisionPipeline.collide` every 120 passes outside CUDA graph capture, and
+names the argument to increase.
+
 Pipeline construction publishes the resolved rigid and soft capacities as
 ``model.rigid_contact_max`` and ``model.soft_contact_max``, which later pipelines
 reuse as defaults; ``publish_capacity=False`` keeps a private pipeline's capacities
