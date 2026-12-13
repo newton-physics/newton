@@ -4270,7 +4270,7 @@ def allocate_joint_velocity_limit_slots(
     """Allocate lower/upper velocity-limit rows for every finitely limited DOF.
 
     For each non-locked DOF of a PRISMATIC / REVOLUTE / D6 joint
-    with ``joint_velocity_limit[i] > 0``, two slots are reserved in
+    with a finite, positive ``joint_velocity_limit[i]``, two slots are reserved in
     the per-world counter. The sign encodes which side of the bilateral box
     ``[-qdot_max, +qdot_max]`` each row enforces:
 
@@ -4335,10 +4335,9 @@ def allocate_joint_velocity_limit_slots(
             dof = qd_start + axis
             qdot_max = joint_velocity_limit[dof]
 
-            # Guard against degenerate limits. PhysX pins ``recipResponse``
-            # off for ``unitResponse <= 0``; here we drop the row entirely if
-            # the stored limit is non-positive (treated as "unlimited").
-            if qdot_max <= 0.0:
+            # Match prescaling and the fused clamp. Unbounded DOFs must not
+            # consume slots needed by finite velocity limits or contacts.
+            if qdot_max <= 0.0 or not wp.isfinite(qdot_max):
                 continue
 
             # Fused clamp: driven DOFs are limited inside the solve.
