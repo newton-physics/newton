@@ -535,8 +535,8 @@ python -m newton.examples --describe robot_omniwheel
       </a>
     </td>
     <td align="center" width="33%">
-      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/vbd/example_vbd_membrane_plasticity.py">
-        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_vbd_membrane_plasticity.jpg" alt="VBD Elastic and Elastoplastic Cloth">
+      <a href="./newton/examples/vbd/example_vbd_membrane_plasticity.py">
+        <img width="320" src="./docs/images/examples/example_vbd_membrane_plasticity.jpg" alt="VBD Elastic and Elastoplastic Cloth">
       </a>
     </td>
   </tr>
@@ -553,8 +553,8 @@ python -m newton.examples --describe robot_omniwheel
   </tr>
   <tr>
     <td align="center" width="33%">
-      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/vbd/example_vbd_cloth_through_tube.py">
-        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_vbd_cloth_through_tube.jpg" alt="Flat elastic cloth and wrinkled elastoplastic cloth after passing through thin-walled tubes">
+      <a href="./newton/examples/vbd/example_vbd_cloth_through_tube.py">
+        <img width="320" src="./docs/images/examples/example_vbd_cloth_through_tube.jpg" alt="Flat elastic cloth and wrinkled elastoplastic cloth after passing through thin-walled tubes">
       </a>
     </td>
     <td align="center" width="33%"></td>
