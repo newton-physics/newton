@@ -678,6 +678,40 @@ class TestImportUrdfBasic(unittest.TestCase):
         )
         assert_np_equal(builder.body_com[0], np.array([0.0, 0.0, 0.0]))
 
+    def test_capsule_length_takes_precedence_over_height(self):
+        for length, half_height in [("0.25", 0.125), ("0", 0.0)]:
+            with self.subTest(length=length):
+                builder = newton.ModelBuilder()
+                builder.add_urdf(f"""
+<robot name="capsule_test">
+    <link name="base_link">
+        <visual>
+            <geometry>
+                <capsule radius="0.5" length="{length}" height="0.75"/>
+            </geometry>
+        </visual>
+    </link>
+</robot>
+                """)
+                self.assertEqual(builder.shape_scale[0][1], half_height)
+
+    def test_capsule_rejects_nonfinite_length(self):
+        for length in ("nan", "inf"):
+            with self.subTest(length=length):
+                builder = newton.ModelBuilder()
+                with self.assertRaisesRegex(ValueError, "Capsule length must be finite"):
+                    builder.add_urdf(f"""
+<robot name="capsule_test" version="1.1">
+    <link name="base_link">
+        <visual>
+            <geometry>
+                <capsule radius="0.5" length="{length}"/>
+            </geometry>
+        </visual>
+    </link>
+</robot>
+                    """)
+
     def test_cylinder_shapes_preserved(self):
         """Test that cylinder geometries are properly imported as cylinders, not capsules."""
         # Create URDF content with cylinder geometry

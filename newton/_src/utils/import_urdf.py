@@ -551,12 +551,15 @@ def parse_urdf(
                 shapes.append(s)
 
             for capsule in geo.findall("capsule"):
+                length = float(capsule.get("length") or capsule.get("height") or "1")
+                if not np.isfinite(length):
+                    raise ValueError(f"Capsule length must be finite, got {length}")
                 # Apply axis rotation to transform
                 xform = wp.transform(tf.p, tf.q * quat_between_axes(Axis.Z, up_axis))
                 s = builder.add_shape_capsule(
                     xform=xform,
                     radius=float(capsule.get("radius") or "1") * scale,
-                    half_height=float(capsule.get("length") or capsule.get("height") or "1") * 0.5 * scale,
+                    half_height=length * 0.5 * scale,
                     color=material_info["color"],
                     **shape_kwargs,
                 )
