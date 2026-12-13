@@ -13831,7 +13831,7 @@ class TestImportMjcfJointDofLabels(unittest.TestCase):
                 <geom type="sphere" size="0.1"/>
                 <body name="hinge_slide" pos="0 0 0.2">
                     <joint name="hinge-a" type="hinge" axis="1 0 0"/>
-                    <joint name="slide_b" type="slide" axis="0 0 1"/>
+                    <joint name="slide_b" type="slide" axis="1 0 0"/>
                     <geom type="sphere" size="0.05"/>
                 </body>
                 <body name="underscore_ambig" pos="0 0 0.4">
