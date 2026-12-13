@@ -316,18 +316,15 @@ def _wave_terrain(
     # Create vertices and faces
     vertices = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()]).astype(np.float32)
 
-    faces = []
-    for i in range(resolution - 1):
-        for j in range(resolution - 1):
-            v0 = i * resolution + j
-            v1 = i * resolution + (j + 1)
-            v2 = (i + 1) * resolution + j
-            v3 = (i + 1) * resolution + (j + 1)
-            # Counter-clockwise winding for upward-facing triangles
-            faces.append([v0, v1, v2])
-            faces.append([v2, v1, v3])
+    # Emit two counter-clockwise triangles per cell in row-major order.
+    grid = np.arange(resolution * resolution, dtype=np.int32).reshape(resolution, resolution)
+    v0 = grid[:-1, :-1].ravel()
+    v1 = v0 + 1
+    v2 = v0 + resolution
+    v3 = v2 + 1
+    faces = np.column_stack((v0, v1, v2, v2, v1, v3))
 
-    return vertices, np.array(faces, dtype=np.int32).flatten()
+    return vertices, faces.ravel()
 
 
 def _box_terrain(
