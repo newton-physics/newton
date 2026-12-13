@@ -148,7 +148,7 @@ TEXTURED_DAE = """<?xml version="1.0" encoding="utf-8"?>
 TEXTURE_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 
 INERTIAL_URDF = """
-<robot name="inertial_test">
+<robot name="inertial_test" version="1.1">
     <link name="base_link">
         <inertial>
             <origin xyz="0 0 0" rpy="3 4 5"/>
@@ -159,7 +159,7 @@ INERTIAL_URDF = """
         </inertial>
         <visual>
             <geometry>
-                <capsule radius="0.5" length="1.0"/>
+                <capsule radius="0.5" length="0.25"/>
             </geometry>
             <origin xyz="1.0 2.0 3.0" rpy="1.5707963 0 0"/>
         </visual>
@@ -666,7 +666,7 @@ class TestImportUrdfBasic(unittest.TestCase):
 
         assert builder.shape_type[0] == newton.GeoType.CAPSULE
         assert builder.shape_scale[0][0] == 0.5
-        assert builder.shape_scale[0][1] == 0.5  # half height
+        assert builder.shape_scale[0][1] == 0.125  # half height
         assert_np_equal(
             np.array(builder.shape_transform[0][:]), np.array([1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0]), tol=1e-6
         )
@@ -700,7 +700,7 @@ class TestImportUrdfBasic(unittest.TestCase):
     <link name="second_link">
         <collision>
             <geometry>
-                <capsule radius="0.3" height="1.0"/>
+                <capsule radius="0.3" height="0.75"/>
             </geometry>
             <origin xyz="0 0 0" rpy="0 0 0"/>
         </collision>
@@ -722,6 +722,7 @@ class TestImportUrdfBasic(unittest.TestCase):
 
         # Third shape should be capsule
         self.assertEqual(shape_types[2], GeoType.CAPSULE)
+        self.assertAlmostEqual(builder.shape_scale[2][1], 0.375)  # legacy height/2
 
         # Check cylinder properties - radius and half_height
         # shape_scale stores (radius, half_height, 0) for cylinders
