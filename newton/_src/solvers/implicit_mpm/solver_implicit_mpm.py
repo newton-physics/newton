@@ -2299,6 +2299,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         # Only grid and smoothed stress warm starts read a grid-backed stress field.
         stress_field_read = self._stress_warmstart in ("grid", "smoothed")
         for name, field, scratch_field, field_read in (
+            # Rebuildable sparse grids read keyed impulses instead of this field, but on a
+            # shared grid those keys carry no world either, so grid impulses always block.
             ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field, True),
             ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field, stress_field_read),
         ):
@@ -2412,10 +2414,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         particle history is reset. Particle- and grid-backed warm starts are
         cleared for selected worlds. Grid-backed warm starts cannot be
         selectively cleared on a shared multi-world grid; use
-        :attr:`Config.separate_worlds` or a full reset. The grid stress field
-        counts only when :attr:`Config.warmstart_mode` is ``"grid"`` or
-        ``"smoothed"`` (including ``"auto"`` when it resolves to ``"grid"``),
-        since other modes never read it. A full reset clears
+        :attr:`Config.separate_worlds` or a full reset. On a shared grid, masked
+        reset is therefore refused when :attr:`Config.collider_basis` is not a
+        ``pic`` basis, or when :attr:`Config.warmstart_mode` is ``"grid"`` or
+        ``"smoothed"`` (including ``"auto"`` when it resolves to ``"grid"``)
+        and :attr:`Config.strain_basis` is not a ``pic`` basis. A full reset clears
         every warm-start field. Sparse-grid rebuild status is always cleared at
         a valid reset boundary, and the previous-collider-pose cache is
         refreshed from ``state``. When present, the final mask entry selects
