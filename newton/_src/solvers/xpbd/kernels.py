@@ -1336,8 +1336,8 @@ def solve_body_joints(
             if e < lower or e > upper or lower == upper or ke > 0.0 or kd > 0.0:
                 gamma = compliance * damping
                 ang_rows[dim] = angular_c
-                ang_rhs[dim] = -(err + gamma * (derr - target_vel)) / (dt + gamma)
-                ang_diag[dim] = compliance / (dt * (dt + gamma))
+                ang_rhs[dim] = -(err + gamma * (derr - target_vel)) * dt / (dt + gamma)
+                ang_diag[dim] = compliance / (dt + gamma)
                 if lower < upper and (e < lower or e > upper):
                     ang_limit[dim] = -wp.sign(err)
 
@@ -1523,8 +1523,8 @@ def solve_body_joints(
             if e < lower or e > upper or lower == upper or axis_stiffness[dim] > 0.0 or axis_damping[dim] > 0.0:
                 gamma = compliance * damping
                 ang_rows[dim] = angular_c
-                ang_rhs[dim] = -(err + gamma * derr_rel) / (dt + gamma)
-                ang_diag[dim] = compliance / (dt * (dt + gamma))
+                ang_rhs[dim] = -(err + gamma * derr_rel) * dt / (dt + gamma)
+                ang_diag[dim] = compliance / (dt + gamma)
                 if lower < upper and (e < lower or e > upper):
                     ang_limit[dim] = -wp.sign(err)
 
@@ -1534,7 +1534,7 @@ def solve_body_joints(
         q_body_p = wp.transform_get_rotation(pose_p)
         q_body_c = wp.transform_get_rotation(pose_c)
         torque = solve_angular_rows(
-            ang_rows, ang_rhs, ang_diag, ang_limit, ang_coupled, q_body_p, q_body_c, I_inv_p, I_inv_c
+            ang_rows, ang_rhs, ang_diag, ang_limit, ang_coupled, q_body_p, q_body_c, I_inv_p * dt, I_inv_c * dt
         )
         ang_delta_p -= torque * angular_relaxation
         ang_delta_c += torque * angular_relaxation
@@ -1893,9 +1893,10 @@ def solve_angular_rows(
     """Solve a joint's angular rows as one system and return the angular correction they apply to the child body.
 
     Each row of ``rows`` is a row's angular gradient for the child body (the parent's is its negative); a zero row
-    takes no correction. ``rhs`` and ``diag`` hold each row's right-hand side and compliance term divided by its
-    ``dt + compliance * damping``. ``limit`` is 1 for a row past its lower limit and -1 past its upper limit.
-    Rows that are not ``coupled`` keep the per-row solve.
+    takes no correction. ``rhs`` and ``diag`` hold each row's right-hand side and compliance term times
+    ``dt / (dt + compliance * damping)``, and ``I_inv_p`` and ``I_inv_c`` are the bodies' inverse inertia times ``dt``,
+    which keeps a compliance term in float32 range wherever ``compliance / dt`` is. ``limit`` is 1 for a row past its
+    lower limit and -1 past its upper limit. Rows that are not ``coupled`` keep the per-row solve.
     """
     k = rows_inverse_inertia(rows, q_c, I_inv_c) + wp.diag(diag)
     # the world and static or kinematic parents do not turn

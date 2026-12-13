@@ -693,7 +693,7 @@ def test_angular_limits_let_go_only_of_rows_that_would_pull(test, device):
     inv_inertia = turn @ np.diag((1.0, 10.0, 100.0)) @ turn.T
     rows = np.diag((1.0, 2.0, 1.0))
     # the first row is 0.05 rad past its upper limit and the second 0.02 rad past its lower one; the third is 0.1 rad
-    # off and locked, past its upper limit, or driven so softly (target_ke = 1e-35) that its compliance term overflows
+    # off and locked, past its upper limit, or driven so softly (target_ke = 1e-37) that its compliance term overflows
     rhs = np.array((-0.05, 0.02, -0.1))
     limits = np.array(((-1.0, 1.0, 0.0), (-1.0, 1.0, -1.0), (-1.0, 1.0, 0.0)))
     diags = np.array(((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, np.inf)))
@@ -718,12 +718,14 @@ def test_angular_limits_let_go_only_of_rows_that_would_pull(test, device):
             d_lambda = np.linalg.solve(rows.T, joint_torque)
             residual = k @ d_lambda - rhs
             held = d_lambda != 0.0
-            # a held limit row pushes, a let-go one ends within its range, and every held row is solved
+            # a held limit row pushes, a let-go one ends within its range, and every other row is solved whatever its
+            # multiplier, but the soft drive's, which drops out
+            solved = held | ((limit == 0.0) & np.isfinite(diag))
             test.assertTrue(np.all(limit * d_lambda >= 0.0), msg="A limit row pulls")
             test.assertTrue(
                 np.all(limit[~held] * residual[~held] >= -tolerance), msg="A let-go limit row stays past its limit"
             )
-            np.testing.assert_allclose(residual[held], 0.0, atol=tolerance, err_msg="A held row is not solved")
+            np.testing.assert_allclose(residual[solved], 0.0, atol=tolerance, err_msg="A row is not solved")
 
 
 def test_angular_rows_stay_finite_on_ill_conditioned_inertia(test, device):
