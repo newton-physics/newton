@@ -2924,6 +2924,110 @@ for _fn in (
     add_function_test(TestSteelFrictionAnchorCentering, _fn.__name__, _fn, devices=get_test_devices())
 
 
+def _end_loaded_plate(device, gravity=(0.0, 0.0, -9.81), velocity=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)):
+    """A light 1 m x 0.1 m plate with a heavy block at its +x end, flat on the ground: its center of pressure is
+    0.43 m from the middle of its footprint, where equal anchor shares put the friction resultant."""
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=gravity)
+    builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5))
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.02), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.5, hy=0.05, hz=0.02, cfg=newton.ModelBuilder.ShapeConfig(density=100.0, mu=0.5))
+    builder.add_shape_box(
+        body,
+        xform=wp.transform(wp.vec3(0.45, 0.0, 0.0), wp.quat_identity()),
+        hx=0.05,
+        hy=0.05,
+        hz=0.02,
+        cfg=newton.ModelBuilder.ShapeConfig(density=20000.0, mu=0.5),
+    )
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    states = [model.state(), model.state()]
+    states[0].joint_qd.assign(np.array(velocity, dtype=np.float32))
+    newton.eval_fk(model, model.joint_q, states[0].joint_qd, states[0])
+    return model, solver, pipeline, contacts, states
+
+
+def _yaw_degrees(q):
+    return math.degrees(2.0 * math.atan2(float(q[5]), float(q[6])))
+
+
+def test_end_loaded_body_slides_without_turning(test, device):
+    """A pure slide stays a pure slide: friction acts at the center of pressure, under the center of mass."""
+    model, solver, pipeline, contacts, states = _end_loaded_plate(device, velocity=(0.0, 1.0, 0.0, 0.0, 0.0, 0.0))
+    for _ in range(15):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    q = states[0].body_q.numpy()[0]
+    # Equal shares turned it 9.8 deg in these 0.25 s.
+    test.assertLess(abs(_yaw_degrees(q)), 0.05)
+    test.assertLess(abs(float(q[0])), 1.0e-4)
+
+
+def test_end_loaded_body_holds_on_a_slope(test, device):
+    """Hold an end-loaded body on a slope at 0.8 of the friction angle, as Coulomb friction does."""
+    slope = math.atan(0.8 * 0.5)
+    gravity = (0.0, -9.81 * math.sin(slope), -9.81 * math.cos(slope))
+    model, solver, pipeline, contacts, states = _end_loaded_plate(device, gravity=gravity)
+    for _ in range(60):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    q = states[0].body_q.numpy()[0]
+    # Equal shares cap the loaded end at mu N / 2: it slid 0.29 m in this second, from 0.54 of the friction angle.
+    test.assertLess(abs(float(q[1])), 1.0e-4)
+    test.assertLess(abs(_yaw_degrees(q)), 0.01)
+
+
+def test_end_loaded_anchor_shares_follow_the_center_of_pressure(test, device):
+    """Split the region's budget by the lever rule at the center of pressure; a symmetric box keeps equal shares."""
+    model, solver, pipeline, contacts, states = _end_loaded_plate(device)
+    for _ in range(3):
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], model.control(), contacts, 1.0 / 60.0)
+        states.reverse()
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    shares = solver._friction_patches.view.share.numpy()[:count][weights > 0.0]
+    anchors = solver._friction_patches.view.point_a.numpy()[:count][weights > 0.0]
+    com_x = float(model.body_com.numpy()[0][0])
+    test.assertAlmostEqual(float(shares.sum()), 1.0, places=6)
+    # The shares' lever-rule point along the plate is the center of mass.
+    np.testing.assert_allclose(float(shares @ anchors[:, 0]), com_x, atol=1.0e-3)
+
+    builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverSteel(model, friction_anchor_beta=0.2)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    s0, s1 = model.state(), model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, s0)
+    for _ in range(3):
+        pipeline.collide(s0, contacts)
+        solver.step(s0, s1, model.control(), contacts, 1.0 / 60.0)
+        s0, s1 = s1, s0
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    weights = solver._friction_patches.view.weight.numpy()[:count]
+    np.testing.assert_array_equal(solver._friction_patches.view.share.numpy()[:count][weights > 0.0], [0.5, 0.5])
+
+
+class TestSteelFrictionAnchorLoadSplit(unittest.TestCase):
+    pass
+
+
+for _fn in (
+    test_end_loaded_body_slides_without_turning,
+    test_end_loaded_body_holds_on_a_slope,
+    test_end_loaded_anchor_shares_follow_the_center_of_pressure,
+):
+    add_function_test(TestSteelFrictionAnchorLoadSplit, _fn.__name__, _fn, devices=get_test_devices())
+
+
 def _check_notified_friction_edit(test, device, replace, capture):
     """Edit friction after the anchors formed, notify, and require the next patch build to read it."""
     # A box held on a 0.3 rad incline by static friction carries patch anchors.

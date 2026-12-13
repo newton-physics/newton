@@ -4,20 +4,36 @@
 """Solver-owned friction regions, independent of collision contact identities.
 
 Normal contacts are never reduced here. Each compatible region selects up to two
-friction locations, with an equal share of the region's total normal impulse.
+friction locations that share the region's total normal impulse.
 Locations sit at the footprint's axial extremes along its principal axis, with
 the transverse offset and height of the members near each end, avoiding a
 diagonal friction couple on symmetric narrow footprints. Isotropic footprints
 retain a canonical farthest pair because they have no unique axis; a pair off the
 centroid (three contacts on a cylinder's rim) moves onto the line through it.
 
-Each location bounds its tangential impulse by a disk of half the region's
-Coulomb budget, so the region's limit surface is the sum of two disks. A pure
-slide holds mu N in any direction. A pure twist about the centroid holds
-mu N d, d half the span between the locations, which is the twist of all the
-load at the footprint's extremes: 1.5 (disk), 1.85 (square), 1.69 (2:1 plate)
-to 1.98 (10:1 bar) times that of uniform pressure. Combined slide and twist is
-an ellipse along the span and a diamond across it.
+For a body held by contacts alone (no joint other than a free joint) against
+static geometry, with a friction budget, the shares follow the region's center
+of pressure, the point where its normal resultant acts, estimated as the
+projection of the body's center of mass (exact for a body resting or sliding
+without tipping).
+They split the budget by the lever rule along the span, clamped to [0, 1], and
+the locations move across the span onto the center of pressure. A pure slide's
+friction resultant then acts at the center of pressure, so a sliding body that
+does not spin keeps not spinning, and an end-loaded body holds on a slope as
+long as Coulomb friction does. Loads centered within ``_SHARE_TOLERANCE`` keep
+equal shares and unmoved locations, and so does a center of mass beyond the
+footprint. Articulation links and rod segments (whose joints carry load) and
+regions between two moving bodies (grasps, stacks) have no such estimate and
+keep equal shares.
+
+Each location bounds its tangential impulse by a disk of its share of the
+region's Coulomb budget, so the region's limit surface is the sum of two disks.
+A pure slide holds mu N in any direction. With equal shares a pure twist about
+the centroid holds mu N d, d half the span between the locations, which is the
+twist of all the load at the footprint's extremes: 1.5 (disk), 1.85 (square),
+1.69 (2:1 plate) to 1.98 (10:1 bar) times that of uniform pressure; unequal
+shares hold 2 mu N d times the smaller share. Combined slide and twist is an
+ellipse along the span and a diamond across it.
 
 In a region that touches, only members separated by at most ``_TOUCH_TOLERANCE``
 times the smaller body's radius are friction locations, so a separated member
@@ -43,11 +59,12 @@ Sorting body pairs makes construction local to a pair and preserves CUDA graph
 capture: all buffers and the radix-sort workspace have fixed capacity.
 """
 
+import numpy as np
 import warp as wp
 
 from ...core.reset import reset_world_selected
 from ...math.spatial import velocity_at_point
-from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
+from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, JointType, ShapeFrictionMode
 from ..solver import contact_friction_mode
 from .friction import contact_tangent_basis
 
@@ -63,6 +80,8 @@ class FrictionPatches:
 
     enabled: int
     weight: wp.array[float]
+    # Share of the region's Coulomb budget per anchor: the lever rule at the region's center of pressure.
+    share: wp.array[float]
     next_contact: wp.array[int]
     point_a: wp.array[wp.vec3]
     point_b: wp.array[wp.vec3]
@@ -640,6 +659,10 @@ _SUPPORT_EDGE_FRACTION = wp.constant(0.05)
 An empirical endpoint band: it sets which members give an anchor its transverse offset and height, while the axial
 position always comes from the footprint's extreme."""
 
+_SHARE_TOLERANCE = wp.constant(1.0e-3)
+"""Offset of a region's center of pressure from its anchors' midpoint, as a fraction of their span, below which the two
+anchors keep equal shares of the region's Coulomb budget."""
+
 _CENTERING_TOLERANCE = wp.constant(1.0e-4)
 """Offset of an isotropic footprint's farthest pair from the centroid, relative to the region radius, beyond which its
 anchors are moved onto the line through the centroid."""
@@ -738,6 +761,8 @@ def _build(
     count: wp.array[int],
     q: wp.array[wp.transform],
     previous_q: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    split_bodies: wp.array[int],
     shape_transform: wp.array[wp.transform],
     shape_radius: wp.array[float],
     frozen_bodies: wp.array[int],
@@ -1024,6 +1049,66 @@ def _build(
                         + wp.dot(location1 - centroid, axis) * axis
                         + wp.dot(location1 - centroid, normal) * normal
                     )
+        # Equal shares put a pure slide's friction resultant at the anchors' midpoint. Place it at the region's
+        # center of pressure instead: split the budget by the lever rule along the anchor axis and move the anchor
+        # line across onto the center. Both shares lie in [0, 1] and sum to 1, so a pure slide still holds mu N.
+        share0 = 1.0 / float(anchors)
+        share1 = share0
+        body_a = frame.body_a[first]
+        body_b = frame.body_b[first]
+        # Only a body held by contacts alone (no joint but a free one) against static geometry, with a friction
+        # budget. There the center of pressure of the body resting or sliding without tipping lies under its center
+        # of mass, which every device computes alike. Joint loads move it away from there (an articulation link, a
+        # rod segment), and so do loads from a second moving body (a grasp, a stack); the solved normal impulses of
+        # redundant contacts do not fix it either: their split is the solver's and differs with summation order.
+        # All those regions keep equal shares and their anchors, as before.
+        if anchors == 2 and carry_only == 0 and (body_a < 0 or body_b < 0):
+            pressure_body = body_a
+            if pressure_body < 0:
+                pressure_body = body_b
+            if (
+                pressure_body < 0
+                or pressure_body >= split_bodies.shape[0]
+                or frame.mu[seed][0] + frame.mu[seed][1] <= 0.0
+            ):
+                pressure_body = -1
+            elif split_bodies[pressure_body] == 0:
+                pressure_body = -1
+            middle = 0.5 * (location0 + location1)
+            normal = frame.normal[seed]
+            span = location1 - location0
+            span -= normal * wp.dot(span, normal)
+            span_sq = wp.length_sq(span)
+            if span_sq > 0.0 and pressure_body >= 0 and pressure_body < body_com.shape[0]:
+                # The members' extent along and across the span, about the anchors' midpoint.
+                across = wp.normalize(wp.cross(normal, span))
+                along_low = float(0.0)
+                along_high = float(0.0)
+                across_low = float(0.0)
+                across_high = float(0.0)
+                for j in range(member_start, member_stop):
+                    member = frame.members[j]
+                    if frame.eligible[member] != 0:
+                        relative = frame.center[member] - middle
+                        along_low = wp.min(along_low, wp.dot(relative, span))
+                        along_high = wp.max(along_high, wp.dot(relative, span))
+                        across_low = wp.min(across_low, wp.dot(relative, across))
+                        across_high = wp.max(across_high, wp.dot(relative, across))
+                offset = wp.transform_point(q[pressure_body], body_com[pressure_body]) - middle
+                offset -= normal * wp.dot(offset, normal)
+                along = wp.dot(offset, span)
+                aside = wp.dot(offset, across)
+                # A center of mass beyond the footprint (a body rocking on an edge) gives no estimate. One within
+                # _SHARE_TOLERANCE of the span from the midpoint and from the anchor line keeps equal shares and
+                # the anchors in place, so symmetric loads are unchanged bit for bit.
+                if along >= along_low and along <= along_high and aside >= across_low and aside <= across_high:
+                    along = along / span_sq
+                    if wp.abs(along) > _SHARE_TOLERANCE:
+                        share1 = wp.clamp(0.5 + along, 0.0, 1.0)
+                        share0 = 1.0 - share1
+                    if aside * aside > _SHARE_TOLERANCE * _SHARE_TOLERANCE * span_sq:
+                        location0 = location0 + aside * across
+                        location1 = location1 + aside * across
         for aidx in range(anchors):
             c = first
             if aidx == 1:
@@ -1184,6 +1269,9 @@ def _build(
             frame.tangent_impulse[c] = carried_impulse
             frame.valid[c] = 1
             patches.weight[c] = 1.0 / float(anchors)
+            patches.share[c] = share0
+            if aidx == 1:
+                patches.share[c] = share1
             if carry_only != 0:
                 patches.weight[c] = 0.0
             if frame.flipped[c] != 0:
@@ -1529,6 +1617,7 @@ class _FrictionPatchState:
         device = model.device
         n = capacity if enabled else 0
         self.view.weight = wp.zeros(n, dtype=float, device=device)
+        self.view.share = wp.zeros(n, dtype=float, device=device)
         self.view.next_contact = wp.full(n, -1, dtype=int, device=device)
         self.view.point_a = wp.zeros(n, dtype=wp.vec3, device=device)
         self.view.point_b = wp.zeros(n, dtype=wp.vec3, device=device)
@@ -1553,7 +1642,31 @@ class _FrictionPatchState:
         self._flood_pair_count = wp.zeros(1, dtype=int, device=device)
         self._flood_tiles = min(pair_capacity, 1024)
         self._no_frozen_bodies = wp.zeros(0, dtype=int, device=device)
+        self._no_body_com = wp.zeros(0, dtype=wp.vec3, device=device)
+        self._split_bodies = self._contact_held_bodies(model, device)
         self._no_route_bodies = wp.zeros(0, dtype=wp.int32, device=device)
+
+    @staticmethod
+    def _contact_held_bodies(model, device):
+        """Flag the bodies held by contacts alone: no joint other than a free joint to the world.
+
+        Only those take the anchor load split; the result is empty for a model without joints.
+        """
+        body_count = int(getattr(model, "body_count", 0) or 0)
+        flags = np.ones(body_count, dtype=np.int32)
+        joint_type = getattr(model, "joint_type", None)
+        if joint_type is None or body_count == 0:
+            return wp.zeros(0, dtype=int, device=device)
+        types = joint_type.numpy()
+        parents = model.joint_parent.numpy()
+        children = model.joint_child.numpy()
+        for kind, parent, child in zip(types, parents, children, strict=True):
+            if kind == int(JointType.FREE) and parent < 0:
+                continue
+            for body in (parent, child):
+                if 0 <= body < body_count:
+                    flags[body] = 0
+        return wp.array(flags, dtype=int, device=device)
 
     def update_geometry(self, model):
         """Refresh body radii and retire history whose geometry changed, on the device."""
@@ -1731,6 +1844,10 @@ class _FrictionPatchState:
                 block_dim=32,
                 device=model.device,
             )
+        # Test fixtures may pass a model without centers of mass: their regions then start with equal shares.
+        body_com = getattr(model, "body_com", None)
+        if body_com is None:
+            body_com = self._no_body_com
         wp.launch(
             _build,
             dim=self.capacity,
@@ -1738,6 +1855,8 @@ class _FrictionPatchState:
                 contacts.rigid_contact_count,
                 state.body_q,
                 self.previous_q,
+                body_com,
+                self._split_bodies,
                 model.shape_transform,
                 model.shape_collision_radius,
                 frozen_bodies if frozen_bodies is not None else self._no_frozen_bodies,
@@ -1833,9 +1952,9 @@ def link_patch_rows(
 ):
     """Link only allocated rows and divide the Coulomb budget among surviving anchors.
 
-    Row builders write the unscaled friction coefficient; this kernel divides it by
-    the number of anchors that actually received rows, so the pooled normal load
-    is shared exactly once. Angular rows sit on one anchor per patch and keep the whole coefficient.
+    Row builders write the unscaled friction coefficient; this kernel scales it by each
+    anchor's share (the lever rule at the center of pressure for two anchors with
+    rows, else one over their count), so the pooled normal load is shared exactly once. Angular rows sit on one anchor per patch and keep the whole coefficient.
     """
     c = wp.tid()
     if c >= count[0] or slot[c] < 0 or path[c] != route:
@@ -1856,8 +1975,11 @@ def link_patch_rows(
         row = patches.next_contact[row]
     parents[world[c], slot[c]] = next_slot
     if patches.weight[c] > 0.0 and slots_needed[c] >= 3 and anchors > 0:
+        share = 1.0 / float(anchors)
+        if anchors == 2:
+            share = patches.share[c]
         for t in range(1, 3):
-            mu[world[c], slot[c] + t] /= float(anchors)
+            mu[world[c], slot[c] + t] *= share
 
 
 @wp.func
