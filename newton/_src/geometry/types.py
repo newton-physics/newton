@@ -289,9 +289,15 @@ class Mesh:
         :attr:`vertices` or :attr:`indices` does not refresh the mass
         properties, so call this method after a geometry edit, as with
         :meth:`build_sdf`.
+
+        Raises:
+            ValueError: If the current :attr:`indices` are not valid triangle
+                connectivity for :attr:`vertices` (e.g. after an in-place edit);
+                the cached mass properties are left unchanged.
         """
         from .inertia import compute_inertia_mesh  # noqa: PLC0415
 
+        self._validate_indices(self._vertices, self._indices)
         self.mass, self.com, self.inertia, _ = compute_inertia_mesh(
             1.0, self._vertices, self._indices, is_solid=self.is_solid
         )
