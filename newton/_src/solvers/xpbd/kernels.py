@@ -1336,7 +1336,8 @@ def solve_body_joints(
             if e < lower or e > upper or lower == upper or ke > 0.0 or kd > 0.0:
                 gamma = compliance * damping
                 ang_rows[dim] = angular_c
-                ang_rhs[dim] = -(err + gamma * (derr - target_vel)) * dt / (dt + gamma)
+                # (err + gamma * derr) * dt / (dt + gamma), with both fractions at most 1 to stay in float32 range
+                ang_rhs[dim] = -(err * (dt / (dt + gamma)) + (derr - target_vel) * (dt * (gamma / (dt + gamma))))
                 ang_diag[dim] = compliance / (dt + gamma)
                 if lower < upper and (e < lower or e > upper):
                     ang_limit[dim] = -wp.sign(err)
@@ -1523,7 +1524,8 @@ def solve_body_joints(
             if e < lower or e > upper or lower == upper or axis_stiffness[dim] > 0.0 or axis_damping[dim] > 0.0:
                 gamma = compliance * damping
                 ang_rows[dim] = angular_c
-                ang_rhs[dim] = -(err + gamma * derr_rel) * dt / (dt + gamma)
+                # (err + gamma * derr) * dt / (dt + gamma), with both fractions at most 1 to stay in float32 range
+                ang_rhs[dim] = -(err * (dt / (dt + gamma)) + derr_rel * (dt * (gamma / (dt + gamma))))
                 ang_diag[dim] = compliance / (dt + gamma)
                 if lower < upper and (e < lower or e > upper):
                     ang_limit[dim] = -wp.sign(err)
@@ -1854,6 +1856,9 @@ def limit_rows_held(k: wp.mat33, s: wp.vec3, rhs: wp.vec3, limit: wp.vec3, coupl
     for i in range(3):
         if s[i] == 0.0:
             k[i, i] = 0.0
+            rhs[i] = 0.0
+    # the pick is the same for any positive multiple of rhs: scale it so the energies stay in float32 range
+    rhs = rhs / wp.max(wp.abs(wp.cw_mul(s, rhs)))
     # letting go of every limit row pulls on none
     best = wp.vec3(1.0) - wp.abs(limit)
     lowest = float(wp.inf)

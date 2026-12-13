@@ -697,35 +697,38 @@ def test_angular_limits_let_go_only_of_rows_that_would_pull(test, device):
     rhs = np.array((-0.05, 0.02, -0.1))
     limits = np.array(((-1.0, 1.0, 0.0), (-1.0, 1.0, -1.0), (-1.0, 1.0, 0.0)))
     diags = np.array(((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, np.inf)))
-    torque = wp.zeros(len(limits), dtype=wp.vec3, device=device)
-    wp.launch(
-        _solve_angular_rows,
-        dim=len(limits),
-        inputs=[
-            wp.mat33(*rows.flatten()),
-            wp.mat33(*inv_inertia.flatten()),
-            wp.vec3(*rhs),
-            wp.array(diags, dtype=wp.vec3, device=device),
-            wp.array(limits, dtype=wp.vec3, device=device),
-        ],
-        outputs=[torque],
-        device=device,
-    )
     k = rows @ inv_inertia @ rows.T
-    tolerance = 1.0e-4 * np.abs(rhs).max()
-    for limit, diag, joint_torque in zip(limits, diags, torque.numpy(), strict=True):
-        with test.subTest(limits=int(np.abs(limit).sum()), soft_drive=bool(np.isinf(diag).any())):
-            d_lambda = np.linalg.solve(rows.T, joint_torque)
-            residual = k @ d_lambda - rhs
-            held = d_lambda != 0.0
-            # a held limit row pushes, a let-go one ends within its range, and every other row is solved whatever its
-            # multiplier, but the soft drive's, which drops out
-            solved = held | ((limit == 0.0) & np.isfinite(diag))
-            test.assertTrue(np.all(limit * d_lambda >= 0.0), msg="A limit row pulls")
-            test.assertTrue(
-                np.all(limit[~held] * residual[~held] >= -tolerance), msg="A let-go limit row stays past its limit"
-            )
-            np.testing.assert_allclose(residual[solved], 0.0, atol=tolerance, err_msg="A row is not solved")
+    # at 1e-30 and 1e22 times these errors the rows' energies, about rhs^2 / k, underflow and overflow float32: the pick
+    # must not change
+    for scale in (1.0e-30, 1.0, 1.0e22):
+        torque = wp.zeros(len(limits), dtype=wp.vec3, device=device)
+        wp.launch(
+            _solve_angular_rows,
+            dim=len(limits),
+            inputs=[
+                wp.mat33(*rows.flatten()),
+                wp.mat33(*inv_inertia.flatten()),
+                wp.vec3(*(scale * rhs)),
+                wp.array(diags, dtype=wp.vec3, device=device),
+                wp.array(limits, dtype=wp.vec3, device=device),
+            ],
+            outputs=[torque],
+            device=device,
+        )
+        tolerance = 1.0e-4 * scale * np.abs(rhs).max()
+        for limit, diag, joint_torque in zip(limits, diags, torque.numpy(), strict=True):
+            with test.subTest(scale=scale, limits=int(np.abs(limit).sum()), soft_drive=bool(np.isinf(diag).any())):
+                d_lambda = np.linalg.solve(rows.T, joint_torque)
+                residual = k @ d_lambda - scale * rhs
+                held = d_lambda != 0.0
+                # a held limit row pushes, a let-go one ends within its range, and every other row is solved whatever
+                # its multiplier, but the soft drive's, which drops out
+                solved = held | ((limit == 0.0) & np.isfinite(diag))
+                test.assertTrue(np.all(limit * d_lambda >= 0.0), msg="A limit row pulls")
+                test.assertTrue(
+                    np.all(limit[~held] * residual[~held] >= -tolerance), msg="A let-go limit row stays past its limit"
+                )
+                np.testing.assert_allclose(residual[solved], 0.0, atol=tolerance, err_msg="A row is not solved")
 
 
 def test_angular_rows_stay_finite_on_ill_conditioned_inertia(test, device):
@@ -755,6 +758,40 @@ def test_angular_rows_stay_finite_on_ill_conditioned_inertia(test, device):
     test.assertTrue(np.all(np.isfinite(state0.body_q.numpy())), msg="Link pose blew up")
     # both links settle, each turning about the one axis its inertia lets it
     test.assertLess(np.abs(state0.body_qd.numpy()).max(), 1.0, msg="Link kept spinning")
+
+
+def test_angular_rows_stay_finite_under_huge_damping(test, device):
+    """Damp a D6 and a revolute drive whose damping term is near the top of float32's range."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    # target_ke = 1 and target_kd = 2e38: the damping term, compliance * damping * rate, is about 2e38
+    drive = {"target_ke": 1.0, "target_kd": 2.0e38}
+    for y in (0.0, 1.0):
+        body = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, y, 1.0)), mass=10.0, inertia=wp.mat33(*(10.0 * np.eye(3)).flatten())
+        )
+        parent_xform = wp.transform(wp.vec3(0.0, y, 1.0))
+        if y == 0.0:
+            axes = [newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Z, **drive)]
+            axes.append(newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Y))
+            joint = builder.add_joint_d6(-1, body, angular_axes=axes, parent_xform=parent_xform)
+        else:
+            joint = builder.add_joint_revolute(-1, body, axis=newton.Axis.Z, parent_xform=parent_xform, **drive)
+        builder.add_articulation([joint])
+
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverXPBD(model)
+    # at a 2 s step dt times the damping term overflows float32, and at 0.1 us dt over it underflows
+    for dt in (2.0, 1.0e-7):
+        state0 = model.state()
+        state1 = model.state()
+        # both links spin 1 rad/s about their drive axis
+        state0.body_qd.assign(np.tile((0.0, 0.0, 0.0, 0.0, 0.0, 1.0), (2, 1)))
+        solver.step(state0, state1, None, None, dt)
+        body_qd = state1.body_qd.numpy()
+        with test.subTest(dt=dt):
+            test.assertTrue(np.all(np.isfinite(body_qd)), msg="Link velocity blew up")
+            # the damping takes effect: both links slow down
+            test.assertTrue(np.all(np.abs(body_qd[:, 5]) < 1.0), msg="Damping did not take effect")
 
 
 def test_optional_control_and_contacts(test, device):
@@ -3326,6 +3363,14 @@ add_function_test(
     TestSolverXPBD,
     "test_angular_rows_stay_finite_on_ill_conditioned_inertia",
     test_angular_rows_stay_finite_on_ill_conditioned_inertia,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverXPBD,
+    "test_angular_rows_stay_finite_under_huge_damping",
+    test_angular_rows_stay_finite_under_huge_damping,
     devices=devices,
     check_output=False,
 )
