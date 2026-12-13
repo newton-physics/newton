@@ -15136,16 +15136,14 @@ class ModelBuilder:
         # Validate shape_material_id references: must be -1 or an ID returned by add_material()
         if self._shape_material_id is not None:
             material_count = len(self._material_names)
-            shape_material_id = np.array(self._shape_material_id, dtype=np.int64)
-            invalid_mask = (shape_material_id < -1) | (shape_material_id >= material_count)
-            if np.any(invalid_mask):
-                idx = np.where(invalid_mask)[0][0]
-                shape_label = self.shape_label[idx] or f"shape_{idx}"
-                raise ValueError(
-                    f"Invalid material reference in shape_material_id: shape {idx} ('{shape_label}') references "
-                    f"material {shape_material_id[idx]}, but valid range is [-1, {material_count - 1}] "
-                    f"(material_count={material_count}). Use an ID returned by add_material()."
-                )
+            for idx, material_id in enumerate(self._shape_material_id):
+                if not self._is_integer_scalar(material_id) or not -1 <= material_id < material_count:
+                    shape_label = self.shape_label[idx] or f"shape_{idx}"
+                    raise ValueError(
+                        f"Invalid material reference in shape_material_id: shape {idx} ('{shape_label}') references "
+                        f"material {material_id}, but valid range is [-1, {material_count - 1}] "
+                        f"(material_count={material_count}). Use an ID returned by add_material()."
+                    )
 
         # Validate joint_parent references: must be in [-1, body_count-1]
         if joint_count > 0:

@@ -2692,7 +2692,7 @@ class TestModelMesh(unittest.TestCase):
     def test_validate_structure_invalid_shape_material_id(self):
         """Reject shape_material_id entries that are neither -1 nor an ID returned by add_material()."""
         for material_count in (0, 1):
-            for material_id in (material_count, -2):
+            for material_id in (material_count, -2, -1.5, 0.0):
                 with self.subTest(material_count=material_count, material_id=material_id):
                     builder = ModelBuilder()
                     for i in range(material_count):
@@ -2705,12 +2705,14 @@ class TestModelMesh(unittest.TestCase):
                     ):
                         builder.finalize(device="cpu")
 
-        builder = ModelBuilder()
-        material = builder.add_material("material_0")
-        builder.add_shape_sphere(body=-1, radius=0.1)
-        builder.add_shape_sphere(body=-1, radius=0.1)
-        builder.shape_material_id[:] = [material, -1]
-        np.testing.assert_array_equal(builder.finalize(device="cpu").shape_material_id.numpy(), [material, -1])
+        for valid_ids in ([0, -1], [np.int32(0), -1]):
+            with self.subTest(valid_ids=valid_ids):
+                builder = ModelBuilder()
+                builder.add_material("material_0")
+                builder.add_shape_sphere(body=-1, radius=0.1)
+                builder.add_shape_sphere(body=-1, radius=0.1)
+                builder.shape_material_id = valid_ids
+                np.testing.assert_array_equal(builder.finalize(device="cpu").shape_material_id.numpy(), [0, -1])
 
     def test_validate_structure_rejects_invalid_particle_topology(self):
         """Reject out-of-range particle references in every topology array."""
