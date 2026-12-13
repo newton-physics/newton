@@ -14084,6 +14084,56 @@ class TestImportMjcfMocapBodies(unittest.TestCase):
         self.assertEqual(int(keep_builder._eq_attr("equality_constraint_target").values[0]), remapped_eq_jnt)
         self.assertEqual(int(keep_builder._eq_attr("equality_constraint_target_kind").values[0]), 1)
 
+        # Equality weld to a standalone (non-articulated) FREE world root must not merge the dynamic body.
+        standalone_builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(standalone_builder)
+        unit_inertia = wp.mat33(np.eye(3, dtype=np.float32))
+        kin_body = standalone_builder.add_link(mass=1.0, inertia=unit_inertia, is_kinematic=True, label="kin_root")
+        standalone_builder.add_joint_fixed(parent=-1, child=kin_body, label="kin_fixed")
+        dyn_body = standalone_builder.add_link(mass=1.0, inertia=unit_inertia, label="dyn_root")
+        standalone_builder.add_joint_free(parent=-1, child=dyn_body, label="dyn_free")
+        weld_jnt = standalone_builder.add_joint_fixed(parent=kin_body, child=dyn_body, label="eq_weld")
+        standalone_builder.add_custom_values(
+            **{
+                "mujoco:equality_constraint_type": 1,
+                "mujoco:equality_constraint_body1": kin_body,
+                "mujoco:equality_constraint_body2": dyn_body,
+                "mujoco:equality_constraint_target": weld_jnt,
+                "mujoco:equality_constraint_target_kind": 1,
+            }
+        )
+        standalone_builder.collapse_fixed_joints()
+        standalone_model = standalone_builder.finalize(device="cpu")
+        self.assertEqual(standalone_model.body_label, ["kin_root", "dyn_root"])
+        self.assertEqual(standalone_model.joint_dof_count, 6)
+
+        # Explicitly retaining an equality weld in joints_to_keep remaps one merged endpoint while keeping
+        # both endpoints distinct so finalize() does not see a self-referential joint.
+        pair_builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(pair_builder)
+        body_a = pair_builder.add_link(mass=1.0, inertia=unit_inertia, label="body_a")
+        body_x = pair_builder.add_link(mass=1.0, inertia=unit_inertia, label="body_x")
+        body_y = pair_builder.add_link(mass=1.0, inertia=unit_inertia, label="body_y")
+        j_free = pair_builder.add_joint_free(parent=-1, child=body_a, label="j_free")
+        j_ax = pair_builder.add_joint_fixed(parent=body_a, child=body_x, label="j_ax")
+        j_ay = pair_builder.add_joint_fixed(parent=body_a, child=body_y, label="j_ay")
+        pair_builder.add_articulation([j_free, j_ax, j_ay])
+        j_weld = pair_builder.add_joint_fixed(parent=body_x, child=body_y, label="j_weld")
+        pair_builder.add_custom_values(
+            **{
+                "mujoco:equality_constraint_type": 1,
+                "mujoco:equality_constraint_body1": body_x,
+                "mujoco:equality_constraint_body2": body_y,
+                "mujoco:equality_constraint_target": j_weld,
+                "mujoco:equality_constraint_target_kind": 1,
+            }
+        )
+        pair_res = pair_builder.collapse_fixed_joints(joints_to_keep=[j_weld])
+        remapped_weld = pair_res["joint_remap"][j_weld]
+        self.assertNotEqual(pair_builder.joint_parent[remapped_weld], pair_builder.joint_child[remapped_weld])
+        pair_model = pair_builder.finalize(device="cpu")
+        self.assertEqual(pair_model.body_label, ["body_a", "body_y"])
+
     def test_mocap_body_validation_rejects_nested_or_jointed_bodies(self):
         nested_mjcf = """<mujoco>
           <worldbody>

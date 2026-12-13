@@ -9073,10 +9073,7 @@ class ModelBuilder:
             parent = self.joint_parent[i]
             child = self.joint_child[i]
             is_loop_equality_fixed = (
-                i in equality_joints
-                and self.joint_type[i] == JointType.FIXED
-                and self.joint_articulation[i] < 0
-                and any(k != i and self.joint_articulation[k] >= 0 for k in incoming[child])
+                i in equality_joints and self.joint_type[i] == JointType.FIXED and self.joint_articulation[i] < 0
             )
             if is_loop_equality_fixed and joint_lbl not in joints_to_keep and i not in joints_to_keep:
                 continue
@@ -9172,6 +9169,15 @@ class ModelBuilder:
             if int(flags) & int(BodyFlags.KINEMATIC):
                 bodies_requiring_body_frame.add(body_idx)
 
+        kept_equality_fixed_partners: dict[int, set[int]] = {}
+        for eq_joint in kept_equality_fixed_joints:
+            eq_parent = eq_joint["parent"]
+            eq_child = eq_joint["child"]
+            if eq_parent >= 0:
+                kept_equality_fixed_partners.setdefault(eq_parent, set()).add(eq_child)
+            if eq_child >= 0:
+                kept_equality_fixed_partners.setdefault(eq_child, set()).add(eq_parent)
+
         retained_joints = []
         retained_bodies = []
         body_remap = {-1: -1}
@@ -9213,8 +9219,12 @@ class ModelBuilder:
             entry_xform = incoming_xform
             entry_last_dynamic_body = last_dynamic_body
             joint = joint_data[(parent_body, child_body)][0]
-            # These constraints still require an actual body frame.
-            should_skip_merge = child_body in bodies_requiring_body_frame and last_dynamic_body == -1
+            # These constraints still require an actual body frame, and explicitly retained
+            # equality welds must keep distinct surviving endpoints.
+            should_skip_merge = (child_body in bodies_requiring_body_frame and last_dynamic_body == -1) or any(
+                body_merged_parent.get(other, other) == last_dynamic_body
+                for other in kept_equality_fixed_partners.get(child_body, ())
+            )
 
             # Don't merge fixed joints listed in joints_to_keep list
             joint_in_keep_list = joint["label"] in joints_to_keep or joint["original_id"] in joints_to_keep

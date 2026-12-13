@@ -644,13 +644,18 @@ def parse_mjcf(
               has an MJCF free joint keeps that joint's parameters.
             - ``False``: Creates a FIXED joint (0 DOF).
 
-            Cannot be specified together with ``base_joint``.
+            Cannot be specified together with ``base_joint``. World-root MJCF bodies authored with
+            ``mocap="true"`` always import as world-fixed ``BodyFlags.KINEMATIC`` bodies (0 DOF) and
+            ignore ``floating``.
         base_joint: Custom joint specification for connecting the root body to the world
             (or to ``parent_body`` if specified). This parameter enables hierarchical composition with
             custom mobility. Dictionary with joint parameters as accepted by
             :meth:`ModelBuilder.add_joint` (e.g., joint type, axes, limits, stiffness).
 
-            Cannot be specified together with ``floating``.
+            Cannot be specified together with ``floating``. World-root MJCF bodies authored with
+            ``mocap="true"`` remain world-fixed ``BodyFlags.KINEMATIC`` bodies when ``parent_body == -1``
+            and ignore ``base_joint``; attaching a ``mocap="true"`` root to ``parent_body != -1`` raises
+            a ``ValueError`` (kinematic bodies must be articulation roots).
         parent_body: Parent body index for hierarchical composition. If specified, attaches the
             imported root body to this existing body, making them part of the same kinematic articulation.
             The connection type is determined by ``floating`` or ``base_joint``. If ``-1`` (default),
