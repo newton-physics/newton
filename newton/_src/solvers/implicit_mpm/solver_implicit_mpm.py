@@ -2296,9 +2296,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self, world_mask: wp.array[wp.bool] | None
     ) -> tuple[fem.SpacePartition | None, fem.SpacePartition | None]:
         reset_partitions = []
-        for name, field, scratch_field in (
-            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field),
-            ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field),
+        # Only grid and smoothed stress warm starts read a grid-backed stress field.
+        stress_field_read = self._stress_warmstart in ("grid", "smoothed")
+        for name, field, scratch_field, field_read in (
+            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field, True),
+            ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field, stress_field_read),
         ):
             if field is None:
                 reset_partitions.append(None)
@@ -2314,6 +2316,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 reset_partitions.append(None)
                 continue
             if self._initial_world_count > 1 and not self._separate_worlds:
+                if not field_read:
+                    # The solver never reads this field, so leaving it uncleared is safe.
+                    reset_partitions.append(None)
+                    continue
                 raise RuntimeError(
                     "Masked reset cannot selectively clear grid-backed warm starts when "
                     "Config.separate_worlds=False for a multi-world model; set separate_worlds=True or reset all worlds."
