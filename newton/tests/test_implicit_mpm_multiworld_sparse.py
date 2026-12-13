@@ -655,34 +655,36 @@ def test_masked_reset_rejects_shared_grid_warmstarts_before_mutation(test, devic
 
 def test_masked_reset_clears_particle_warmstarts_on_shared_grid(test, device):
     """Verify masked reset on a shared grid clears particle warm starts when the grid stress field is unused."""
-    model = _make_two_world_particle_model(device)
-    config = _make_mpm_config()
-    config.separate_worlds = False
-    config.max_active_cell_count = 64
-    config.collider_basis = "pic"
-    config.warmstart_mode = "particles"
-    solver = SolverImplicitMPM(model, config=config, enable_timers=False)
-    state = model.state()
-    impulse = solver._last_step_data.ws_impulse_field
-    test.assertIsInstance(impulse.space.basis, fem.PointBasisSpace)
-    test.assertNotIsInstance(solver._last_step_data.ws_stress_field.space.basis, fem.PointBasisSpace)
+    for collider_basis in ("pic", "pic27"):
+        with test.subTest(collider_basis=collider_basis):
+            model = _make_two_world_particle_model(device)
+            config = _make_mpm_config()
+            config.separate_worlds = False
+            config.max_active_cell_count = 64
+            config.collider_basis = collider_basis
+            config.warmstart_mode = "particles"
+            solver = SolverImplicitMPM(model, config=config, enable_timers=False)
+            state = model.state()
+            impulse = solver._last_step_data.ws_impulse_field
+            test.assertIsInstance(impulse.space.basis, fem.PointBasisSpace)
+            test.assertNotIsInstance(solver._last_step_data.ws_stress_field.space.basis, fem.PointBasisSpace)
 
-    _assign_nondefault_mpm_history(state)
-    stress_before = state.mpm.particle_stress.numpy().copy()
-    impulse_before = np.arange(1, model.particle_count * 3 + 1, dtype=np.float32).reshape(-1, 3)
-    impulse.dof_values.assign(impulse_before)
-    starts = model.particle_world_start.numpy()
-    selected = slice(starts[0], starts[1])
-    unselected = slice(starts[1], starts[2])
+            _assign_nondefault_mpm_history(state)
+            stress_before = state.mpm.particle_stress.numpy().copy()
+            impulse_before = np.arange(1, model.particle_count * 3 + 1, dtype=np.float32).reshape(-1, 3)
+            impulse.dof_values.assign(impulse_before)
+            starts = model.particle_world_start.numpy()
+            selected = slice(starts[0], starts[1])
+            unselected = slice(starts[1], starts[2])
 
-    solver.reset(state, world_mask=wp.array((True, False, False), dtype=wp.bool, device=device))
+            solver.reset(state, world_mask=wp.array((True, False, False), dtype=wp.bool, device=device))
 
-    stress_after = state.mpm.particle_stress.numpy()
-    impulse_after = impulse.dof_values.numpy()
-    np.testing.assert_array_equal(stress_after[selected], np.zeros_like(stress_before[selected]))
-    np.testing.assert_array_equal(stress_after[unselected], stress_before[unselected])
-    np.testing.assert_array_equal(impulse_after[selected], np.zeros_like(impulse_before[selected]))
-    np.testing.assert_array_equal(impulse_after[unselected], impulse_before[unselected])
+            stress_after = state.mpm.particle_stress.numpy()
+            impulse_after = impulse.dof_values.numpy()
+            np.testing.assert_array_equal(stress_after[selected], np.zeros_like(stress_before[selected]))
+            np.testing.assert_array_equal(stress_after[unselected], stress_before[unselected])
+            np.testing.assert_array_equal(impulse_after[selected], np.zeros_like(impulse_before[selected]))
+            np.testing.assert_array_equal(impulse_after[unselected], impulse_before[unselected])
 
 
 def test_masked_reset_clears_only_selected_point_warmstarts(test, device):
