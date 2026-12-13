@@ -1755,18 +1755,19 @@ class SolverCoupled(SolverBase, CouplingInterface):
         spec = self.model._attribute_spec(attribute_name)
         if spec is None or spec.row_width != 1:
             return False
+        value = self._model_attribute_value(attribute_name)
+        # Finalization converts stored values without rewriting the registered default.
+        if isinstance(value, wp.array):
+            return value.ndim == 1 and value.dtype in (wp.int32, wp.int64)
+        if isinstance(value, np.ndarray):
+            return value.ndim == 1 and bool(np.issubdtype(value.dtype, np.integer)) and value.dtype != np.bool_
         if spec.default is not None and (
             isinstance(spec.default, bool)
             or (not isinstance(spec.default, (int, np.integer)) and type(spec.default) not in (wp.int32, wp.int64))
         ):
             return False
-        value = self._model_attribute_value(attribute_name)
         if value is None:
             return True
-        if isinstance(value, wp.array):
-            return value.ndim == 1 and value.dtype in (wp.int32, wp.int64)
-        if isinstance(value, np.ndarray):
-            return value.ndim == 1 and bool(np.issubdtype(value.dtype, np.integer)) and value.dtype != np.bool_
         if isinstance(value, list):
             return all(
                 (isinstance(item, (int, np.integer)) or type(item) in (wp.int32, wp.int64))

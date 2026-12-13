@@ -4913,7 +4913,7 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         for frequency in ("linkage", "entity", "link"):
             builder.add_custom_frequency(newton.ModelBuilder.CustomFrequency(name=frequency, namespace="test"))
 
-        def add_attribute(name, frequency, dtype, *, references=None, assignment=None):
+        def add_attribute(name, frequency, dtype, *, references=None, assignment=None, default=None):
             builder.add_custom_attribute(
                 newton.ModelBuilder.CustomAttribute(
                     name=name,
@@ -4921,6 +4921,7 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                     dtype=dtype,
                     namespace="test",
                     references=references,
+                    default=default,
                     assignment=assignment or newton.Model.AttributeAssignment.MODEL,
                 )
             )
@@ -4930,6 +4931,8 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         add_attribute("linkage_bodies", "test:linkage", wp.vec2i, references="body")
         add_attribute("links_adr", "test:linkage", wp.vec2i, references="body")
         add_attribute("links_num", "test:linkage", wp.int32)
+        add_attribute("empty_adr", "test:linkage", wp.int32, references="body", default=0.0)
+        add_attribute("empty_num", "test:linkage", wp.int32, default=0.0)
         add_attribute("linkage_world", "test:linkage", wp.int32, references="world")
         add_attribute("linkage_weight", "test:linkage", wp.float32)
         add_attribute("linkage_history", "test:linkage", wp.float32, assignment=newton.Model.AttributeAssignment.STATE)
@@ -4957,6 +4960,8 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                 "test:linkage_bodies": wp.vec2i(0, 2),
                 "test:links_adr": wp.vec2i(0, 2),
                 "test:links_num": 2,
+                "test:empty_adr": 0,
+                "test:empty_num": 0,
                 "test:linkage_world": 0,
                 "test:linkage_weight": 2.0,
                 "test:linkage_history": 20.0,
@@ -4969,6 +4974,8 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                 "test:linkage_bodies": wp.vec2i(1, 3),
                 "test:links_adr": wp.vec2i(1, 3),
                 "test:links_num": 2,
+                "test:empty_adr": 0,
+                "test:empty_num": 0,
                 "test:linkage_world": 0,
                 "test:linkage_weight": 4.0,
                 "test:linkage_history": 40.0,
@@ -4981,6 +4988,8 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
                 "test:linkage_bodies": wp.vec2i(-1, 1),
                 "test:links_adr": wp.vec2i(-1, 1),
                 "test:links_num": 2,
+                "test:empty_adr": 0,
+                "test:empty_num": 0,
                 "test:linkage_world": 0,
                 "test:linkage_weight": 6.0,
                 "test:linkage_history": 60.0,
@@ -5036,6 +5045,8 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         np.testing.assert_array_equal(view.test.linkage_bodies.numpy(), [[0, 1], [-1, 0]])
         np.testing.assert_array_equal(view.test.links_adr.numpy(), [[0, 1], [-1, 0]])
         np.testing.assert_array_equal(view.test.links_num.numpy(), [2, 2])
+        np.testing.assert_array_equal(view.test.empty_adr.numpy(), [0, 0])
+        np.testing.assert_array_equal(view.test.empty_num.numpy(), [0, 0])
         np.testing.assert_array_equal(view.test.entity_body.numpy(), [0, 1])
         np.testing.assert_array_equal(view.test.link_entity.numpy(), [0, 1])
         np.testing.assert_allclose(view.test.linkage_weight.numpy(), [4.0, 6.0])
