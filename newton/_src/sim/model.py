@@ -1996,7 +1996,7 @@ class Model:
         self.particle_color_groups: list[wp.array[wp.int32]] = []
         """Coloring of all particles for Gauss-Seidel iteration (see :class:`~newton.solvers.SolverVBD`). Each array contains indices of particles sharing the same color."""
         self.particle_colors: wp.array[wp.int32] | None = None
-        """Color assignment for every particle."""
+        """Color index for each particle, or -1 for a particle outside all color groups."""
 
         self.body_color_groups: list[wp.array[wp.int32]] = []
         """Coloring of all rigid bodies for Gauss-Seidel iteration (see :class:`~newton.solvers.SolverVBD`). Each array contains indices of bodies sharing the same color."""

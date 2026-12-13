@@ -553,7 +553,15 @@ devices = get_test_devices()
 
 
 class TestColoring(unittest.TestCase):
-    pass
+    def test_finalize_partial_particle_colors(self):
+        """Mark particles outside all color groups as unassigned."""
+        builder = ModelBuilder()
+        builder.add_particles([(0.0, 0.0, 0.0)] * 4, [(0.0, 0.0, 0.0)] * 4, [1.0] * 4)
+        for groups, expected in (([], [-1, -1, -1, -1]), ([[3], [0, 2]], [1, -1, 1, 0])):
+            with self.subTest(groups=groups):
+                builder.set_coloring(groups)
+                model = builder.finalize(device="cpu")
+                np.testing.assert_array_equal(model.particle_colors.numpy(), expected)
 
 
 add_function_test(TestColoring, "test_coloring_trimesh", test_coloring_trimesh, devices=devices, check_output=False)
