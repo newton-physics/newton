@@ -2412,7 +2412,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         particle history is reset. Particle- and grid-backed warm starts are
         cleared for selected worlds. Grid-backed warm starts cannot be
         selectively cleared on a shared multi-world grid; use
-        :attr:`Config.separate_worlds` or a full reset. A full reset clears
+        :attr:`Config.separate_worlds` or a full reset. The grid stress field
+        counts only when :attr:`Config.warmstart_mode` is ``"grid"`` or
+        ``"smoothed"`` (including ``"auto"`` when it resolves to ``"grid"``),
+        since other modes never read it. A full reset clears
         every warm-start field. Sparse-grid rebuild status is always cleared at
         a valid reset boundary, and the previous-collider-pose cache is
         refreshed from ``state``. When present, the final mask entry selects

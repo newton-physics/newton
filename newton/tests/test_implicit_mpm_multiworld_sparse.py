@@ -623,28 +623,34 @@ def test_masked_reset_clears_selected_fixed_dense_and_allocating_sparse_warmstar
 
 def test_masked_reset_rejects_shared_grid_warmstarts_before_mutation(test, device):
     """Verify masked reset rejects shared grid warm starts before mutation."""
-    model = _make_two_world_particle_model(device)
-    config = _make_mpm_config()
-    config.separate_worlds = SolverImplicitMPM.Config().separate_worlds
-    test.assertFalse(config.separate_worlds)
-    solver = SolverImplicitMPM(model, config=config, enable_timers=False)
-    state = model.state()
-    _assign_nondefault_mpm_history(state)
-    history_before = _mpm_history_snapshot(state)
-    fields = (solver._last_step_data.ws_impulse_field, solver._last_step_data.ws_stress_field)
-    field_values = []
-    for index, field in enumerate(fields, start=1):
-        values = np.full_like(field.dof_values.numpy(), float(index))
-        field.dof_values.assign(values)
-        field_values.append(values)
+    # Grid impulses, then grid stress warm starts alone with point-based impulses.
+    for collider_basis, warmstart_mode in ((None, "none"), ("pic", "grid"), ("pic", "smoothed")):
+        with test.subTest(collider_basis=collider_basis, warmstart_mode=warmstart_mode):
+            model = _make_two_world_particle_model(device)
+            config = _make_mpm_config()
+            config.separate_worlds = SolverImplicitMPM.Config().separate_worlds
+            test.assertFalse(config.separate_worlds)
+            if collider_basis is not None:
+                config.collider_basis = collider_basis
+            config.warmstart_mode = warmstart_mode
+            solver = SolverImplicitMPM(model, config=config, enable_timers=False)
+            state = model.state()
+            _assign_nondefault_mpm_history(state)
+            history_before = _mpm_history_snapshot(state)
+            fields = (solver._last_step_data.ws_impulse_field, solver._last_step_data.ws_stress_field)
+            field_values = []
+            for index, field in enumerate(fields, start=1):
+                values = np.full_like(field.dof_values.numpy(), float(index))
+                field.dof_values.assign(values)
+                field_values.append(values)
 
-    with test.assertRaisesRegex(RuntimeError, "cannot selectively clear grid-backed warm starts"):
-        solver.reset(state, world_mask=wp.array((True, False, False), dtype=wp.bool, device=device))
+            with test.assertRaisesRegex(RuntimeError, "cannot selectively clear grid-backed warm starts"):
+                solver.reset(state, world_mask=wp.array((True, False, False), dtype=wp.bool, device=device))
 
-    for name, expected in history_before.items():
-        np.testing.assert_array_equal(_mpm_history_snapshot(state)[name], expected)
-    for field, expected in zip(fields, field_values, strict=True):
-        np.testing.assert_array_equal(field.dof_values.numpy(), expected)
+            for name, expected in history_before.items():
+                np.testing.assert_array_equal(_mpm_history_snapshot(state)[name], expected)
+            for field, expected in zip(fields, field_values, strict=True):
+                np.testing.assert_array_equal(field.dof_values.numpy(), expected)
 
 
 def test_masked_reset_clears_particle_warmstarts_on_shared_grid(test, device):
