@@ -3,8 +3,9 @@
 
 """Camera traversal of :attr:`Model.optix_shapes`, with the Warp traversal signatures.
 
-``bvh_shapes_id`` is the OptiX instance structure and ``bvh_shapes_group_roots`` holds
-:attr:`OptixShapes.world_planes` flattened; the other Warp BVH arguments are unused.
+``bvh_shapes_id`` is the ``wp.uint64`` traversable ID of the OptiX instance structure.
+``bvh_shapes_group_roots`` holds flattened :attr:`OptixShapes.world_planes`.
+The other Warp BVH arguments are unused.
 """
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ def create_closest_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
         shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_mesh_data_ids: wp.array[wp.int32],
         mesh_data: wp.array[MeshData],
         gaussians_data: wp.array[Gaussian.Data],
@@ -176,7 +177,7 @@ def create_first_hit(config: RenderConfig, shapes: OptixShapes) -> wp.Function:
         shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3f],
         shape_transforms: wp.array[wp.transformf],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         origin: wp.vec3f,
         direction: wp.vec3f,
         max_dist: wp.float32,
