@@ -35,6 +35,11 @@ from .kernels import (
 )
 from .sdf_texture import TextureSDFData, texture_sample_sdf, texture_sample_sdf_grad
 from .types import Axis, GeoType
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 # Fixed iteration counts -> data-independent loops -> CUDA-graph-capturable. Tuned against a
 # brute-force grid reference
@@ -539,6 +544,8 @@ def _create_soft_face_contact_kernel(compact_sdf: bool):
     module_name = f"soft_face_contacts_{compact_sdf}"
 
     # Compaction is disabled under requires_grad, so its kernels never need an adjoint.
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=module_name)
+
     @wp.kernel(module=module_name, enable_backward=False if compact_sdf else None)
     def soft_face_contact_kernel(
         face_pairs: wp.array[wp.vec2i],
@@ -705,6 +712,8 @@ def _create_soft_sdf_contact_kernel(geo_filter: int, *, edge: bool = False):
     module_name = f"soft_sdf_contacts_{edge}_{geo_filter}"
 
     # Only consumes the compaction queue, which requires_grad disables.
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=module_name)
+
     @wp.kernel(module=module_name, enable_backward=False)
     def create_soft_sdf_contacts(
         fallback_tids: wp.array[wp.int32],
@@ -819,6 +828,8 @@ def _create_soft_edge_contact_kernel(compact_sdf: bool):
     module_name = f"soft_edge_contacts_{compact_sdf}"
 
     # Compaction is disabled under requires_grad, so its kernels never need an adjoint.
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=module_name)
+
     @wp.kernel(module=module_name, enable_backward=False if compact_sdf else None)
     def soft_edge_contact_kernel(
         edge_pairs: wp.array[wp.vec2i],

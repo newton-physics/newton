@@ -112,6 +112,29 @@ def _pack_joint_constraint_reactions(
         constraint_impulse[e_vio_j + row] = dt * data_joints_lambda_tau_j[e_cio_j + row]
 
 
+@wp.func
+def _add_joint_row_compliance_velocity(
+    vio_row: wp.int32,
+    m: wp.float32,
+    inv_m: wp.float32,
+    bound: wp.float32,
+    constraint_impulse: wp.array[wp.float32],
+    constraint_velocity: wp.array[wp.float32],
+):
+    """Add the compliance velocity ``inv_m * lambda`` of a joint dynamic or effort-limit row.
+
+    If the dual problem bounds the compliance below ``1 / m``, LOX's impulse ``h - m J u`` of the
+    unbounded row is first replaced by the impulse ``(dq_b - J u) / inv_m`` of the bounded row,
+    clamped to ``[-bound, bound]``. The equations of motion then measure the difference.
+    """
+    lambda_row = constraint_impulse[vio_row]
+    if inv_m != 1.0 / m:
+        # The velocity holds ``J u - dq_b`` before the compliance is added
+        lambda_row = wp.clamp(-constraint_velocity[vio_row] / inv_m, -bound, bound)
+        constraint_impulse[vio_row] = lambda_row
+    constraint_velocity[vio_row] += inv_m * lambda_row
+
+
 @wp.kernel
 def _add_joint_compliance_velocity(
     # Inputs:
@@ -121,10 +144,13 @@ def _add_joint_compliance_velocity(
     model_joint_num_effort_cts: wp.array[wp.int32],
     model_joint_effort_cts_offset: wp.array[wp.int32],
     model_joint_effort_cts_offset_total_cts: wp.array[wp.int32],
+    data_joints_m_j: wp.array[wp.float32],
     data_joints_inv_m_j: wp.array[wp.float32],
+    data_joints_m_a: wp.array[wp.float32],
     data_joints_inv_m_a: wp.array[wp.float32],
-    constraint_impulse: wp.array[wp.float32],
+    data_joints_bound_a: wp.array[wp.float32],
     # Outputs:
+    constraint_impulse: wp.array[wp.float32],
     constraint_velocity: wp.array[wp.float32],
 ):
     """Add the compliance of the joint dynamic and effort-limit rows.
@@ -146,11 +172,25 @@ def _add_joint_compliance_velocity(
     e_vio_j = model_joint_effort_cts_offset_total_cts[jid]
 
     for row in range(num_dyn_cts_j):
-        vio_row = dyn_vio_j + row
-        constraint_velocity[vio_row] += data_joints_inv_m_j[dyn_cio_j + row] * constraint_impulse[vio_row]
+        ct = dyn_cio_j + row
+        _add_joint_row_compliance_velocity(
+            dyn_vio_j + row,
+            data_joints_m_j[ct],
+            data_joints_inv_m_j[ct],
+            wp.inf,
+            constraint_impulse,
+            constraint_velocity,
+        )
     for row in range(num_e_cts_j):
-        vio_row = e_vio_j + row
-        constraint_velocity[vio_row] += data_joints_inv_m_a[e_cio_j + row] * constraint_impulse[vio_row]
+        ct = e_cio_j + row
+        _add_joint_row_compliance_velocity(
+            e_vio_j + row,
+            data_joints_m_a[ct],
+            data_joints_inv_m_a[ct],
+            data_joints_bound_a[ct],
+            constraint_impulse,
+            constraint_velocity,
+        )
 
 
 @wp.kernel
@@ -297,7 +337,9 @@ class DualSolution:
     solve. The velocity is the measured constraint velocity at the final body
     velocity, plus the compliance ``inv_m_j * lambda`` on the joint dynamic rows and
     ``inv_m_a * lambda`` on the effort-limit rows,
-    so metrics must be evaluated with ``use_solution_velocity=True``.
+    so metrics must be evaluated with ``use_solution_velocity=True``. The impulses of
+    these rows are expressed in the rows of the dual problem, whose compliance may be
+    bounded (see :data:`JOINT_MIN_RELATIVE_INERTIA`).
     """
 
     def __init__(self, model: ModelKamino, config: LOXSolverConfig):
@@ -427,11 +469,13 @@ class DualSolution:
                     model.joints.num_effort_cts,
                     model.joints.effort_cts_offset,
                     model.joints.effort_cts_offset_total_cts,
+                    data.joints.m_j,
                     data.joints.inv_m_j,
+                    data.joints.m_a,
                     data.joints.inv_m_a,
-                    self.lambdas,
+                    data.joints.bound_a,
                 ],
-                outputs=[self.v_plus],
+                outputs=[self.lambdas, self.v_plus],
                 device=model.device,
             )
 

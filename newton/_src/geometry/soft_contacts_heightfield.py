@@ -16,6 +16,11 @@ from .contact_reduction import float_flip
 from .flags import ShapeFlags
 from .kernels import triangle_closest_point
 from .soft_contacts_sdf import _emit_soft_ef_contact, _shape_frames
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 _HEIGHTFIELD_CELLS_PER_TASK = 256
 # The feature search sits near 128 registers per thread; smaller blocks keep occupancy from

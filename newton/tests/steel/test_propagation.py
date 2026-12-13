@@ -4,6 +4,7 @@
 """Propagation contact responses, colored sweeps, tree-parallel kernels and row schedules of SolverSteel."""
 
 import inspect
+import itertools
 import unittest
 from unittest.mock import patch
 
@@ -126,7 +127,7 @@ def _step(model, solver, steps=1, dt=1.0 / 240.0):
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
     # Sorted contacts, so solvers compared on separate pipelines see the same rows in the same order.
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     control = model.control()
     for _ in range(steps):
@@ -217,18 +218,16 @@ def test_native_tree_kernels_match_generic(test, device):
 def test_propagation_row_overflow_is_flagged_and_reset(test, device):
     """Flag a world whose propagation rows exceed their capacity until that world is reset."""
     builder = newton.ModelBuilder()
-    for root_z in (0.3, 3.0):
-        # World 1's chain hangs far above the ground and makes no contact.
+    for root_z in (0.25, 3.0):
+        # World 0's chain rests on the ground through several contacts; world 1's hangs far above it.
         world = newton.ModelBuilder()
         _chain(world, 0.0, 2, root_z)
         builder.add_world(world)
     builder.add_ground_plane()
     model = builder.finalize(device=device)
-    for response, capacity in (
-        # Dense rows hold the two rows of each joint limit; one contact's three rows fit.
-        ("propagation", {"free_body_constraint_max": 1, "articulation_constraint_max": 4}),
-        ("colored", {"free_body_constraint_max": 1, "articulation_constraint_max": 4}),
-    ):
+    # Dense rows hold the two rows of each joint limit; the propagation family holds one contact's three rows.
+    capacity = {"free_body_constraint_max": 1, "articulation_constraint_max": 4, "propagation_constraint_max": 3}
+    for response in ("propagation", "colored"):
         with test.subTest(response=response):
             solver = SolverSteel(model, **_response(response), warn_constraint_overflow=False, **capacity)
             state, contacts = _step(model, solver)
@@ -246,7 +245,7 @@ def test_captured_steps_match_eager(test, device):
     for response in RESPONSES:
         with test.subTest(response=response):
             model = _scene(device, "floating")
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
             control = model.control()
 
@@ -790,7 +789,7 @@ def _run_lockstep(model, response, n_steps, *, cache_max_bodies: int = 8, **solv
     control = model.control()
     state_in.joint_qd.assign(_seed_joint_qd(model))
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
-    collision_pipeline = newton.CollisionPipeline(model, deterministic=True)
+    collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = collision_pipeline.contacts()
 
     stats = _LockstepStats()
@@ -849,7 +848,7 @@ def _step_cached(model, steps):
     control = model.control()
     state_in.joint_qd.assign(_seed_joint_qd(model))
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
-    collision_pipeline = newton.CollisionPipeline(model, deterministic=True)
+    collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = collision_pipeline.contacts()
     for _ in range(steps):
         state_in.clear_forces()
@@ -1023,7 +1022,7 @@ def test_captured_cached_response_matches_eager(test, device):
             state_0, state_1 = model.state(), model.state()
             state_0.joint_qd.assign(_seed_joint_qd(model))
             newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
             control = model.control()
 
@@ -1045,7 +1044,8 @@ def test_captured_cached_response_matches_eager(test, device):
                 for _ in range(5):
                     substep()
             finals.append(state_0.joint_qd.numpy())
-        np.testing.assert_allclose(finals[1], finals[0], rtol=0.0, atol=1.0e-5)
+        # Body slots follow GPU thread order by default, which moves the result by up to ~1e-5.
+        np.testing.assert_allclose(finals[1], finals[0], rtol=0.0, atol=1.0e-4)
 
 
 class TestSteelPropagationCachedResponse(unittest.TestCase):
@@ -1123,7 +1123,9 @@ def _combination_solver(model, **kwargs):
 
 
 def _pipeline(model, warmstart=False):
-    return newton.CollisionPipeline(model, deterministic=True, contact_matching="latest" if warmstart else "disabled")
+    return newton.CollisionPipeline(
+        model, deterministic=wp.DeterministicMode.RUN_TO_RUN, contact_matching="latest" if warmstart else "disabled"
+    )
 
 
 def _settled_state(model, steps):
@@ -1438,7 +1440,7 @@ def _rollout(model, solver, joint_qd, steps):
     control = model.control()
     state_0.joint_qd.assign(joint_qd)
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     for _ in range(steps):
         pipeline.collide(state_0, contacts)
@@ -1520,7 +1522,7 @@ def test_graph_replay_matches_eager_steps(test, device):
             control = model.control()
             state.joint_qd.assign(np.array([-1.0], dtype=np.float32))
             newton.eval_fk(model, state.joint_q, state.joint_qd, state)
-            pipeline = newton.CollisionPipeline(model, deterministic=True)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             contacts = pipeline.contacts()
             pipeline.collide(state, contacts)
             solver.step(state, output, control, contacts, DT)
@@ -1967,7 +1969,9 @@ def _colored_variant_solver(model, regularization, **overrides):
 def _settled_heap(device, regularization):
     """A heap settled into resting contact with patch history, and its contacts."""
     model = _heap(device)
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=CONTACT_MAX, deterministic=True)
+    pipeline = newton.CollisionPipeline(
+        model, rigid_contact_max=CONTACT_MAX, deterministic=wp.DeterministicMode.RUN_TO_RUN
+    )
     contacts = pipeline.contacts()
     control = model.control()
     state_0, state_1 = model.state(), model.state()
@@ -2082,7 +2086,12 @@ def _colored_solver(model, **kwargs):
 
 
 def _settle(model, solver, steps=12):
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=CONTACT_MAX, deterministic=True)
+    pipeline = newton.CollisionPipeline(
+        model,
+        rigid_contact_max=CONTACT_MAX,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        include_static_kinematic_pairs=True,
+    )
     contacts = pipeline.contacts()
     state_0, state_1 = model.state(), model.state()
     control = model.control()
@@ -2518,7 +2527,7 @@ def test_mixed_units_match_serial_propagation(test, device):
         solver = _unit_capacity_solver(model, response)
         state_in, state_out = model.state(), model.state()
         _seed(model, state_in)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         runs[response] = (solver, state_in, state_out, pipeline, pipeline.contacts())
     control = model.control()
     for step in range(4):
@@ -2549,7 +2558,7 @@ def test_mixed_units_graph_matches_eager(test, device):
         solver = _unit_capacity_solver(model, "colored")
         state, output = model.state(), model.state()
         _seed(model, state)
-        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=True)
+        pipeline = newton.CollisionPipeline(model, broad_phase="nxn", deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         control = model.control()
 
@@ -2673,6 +2682,9 @@ def test_current_frames_and_inertial_notifications(test, device):
         after[-1]["tau"] = solver._joint_tau.numpy().copy()
     test.assertFalse(np.array_equal(before[1], after[1]["body_q"]))
     for name in after[0]:
+        # With update_mass_matrix_interval=2, stage 1 forms spatial inertias only for free bodies.
+        if name == "I":
+            continue
         np.testing.assert_allclose(after[1][name], after[0][name], rtol=3e-6, atol=3e-6, err_msg=name)
 
 
@@ -2831,6 +2843,62 @@ def _tree_ends(model):
     return model.articulation_start.numpy()[1:]
 
 
+def _build_looped_fingers(device="cpu", *, worlds=2):
+    """Build a palm with four three-link fingers per world, whose fingertips are closed by loop joints.
+
+    Each finger starts with a BALL joint, so the tree has 1- and 3-DOF joints. Neighbouring fingertips are
+    joined by BALL closures and the last tip to the palm by a REVOLUTE closure. The closure anchors need
+    not coincide: the tests compare single passes, not trajectories.
+    """
+    template = newton.ModelBuilder(gravity=(0.7, -1.2, -9.1))
+    inertia = wp.mat33(0.3, 0.02, 0.01, 0.02, 0.4, 0.03, 0.01, 0.03, 0.5)
+    palm = template.add_link(mass=1.0, inertia=inertia, com=wp.vec3(0.03, -0.02, 0.01))
+    joints = [
+        template.add_joint_revolute(
+            parent=-1,
+            child=palm,
+            axis=newton.Axis.Z,
+            parent_xform=wp.transform(wp.vec3(0.0, -0.3, 0.8), wp.quat_rpy(0.2, -0.1, 0.3)),
+            target_ke=40.0,
+            target_kd=2.0,
+        )
+    ]
+    tips = []
+    for finger in range(4):
+        parent = palm
+        for level in range(3):
+            child = template.add_link(mass=0.5 + 0.1 * level, inertia=inertia, com=wp.vec3(0.02, 0.01, -0.03))
+            xform = wp.transform(wp.vec3(0.05, 0.04 * finger, 0.08), wp.quat_rpy(0.1, -0.2, 0.05))
+            if level == 0:
+                joints.append(template.add_joint_ball(parent=parent, child=child, parent_xform=xform))
+            else:
+                joints.append(
+                    template.add_joint_revolute(
+                        parent=parent,
+                        child=child,
+                        axis=newton.Axis.Y if level % 2 else newton.Axis.X,
+                        parent_xform=xform,
+                        child_xform=wp.transform(wp.vec3(-0.01, 0.02, 0.03), wp.quat_identity()),
+                        target_ke=5.0 * level,
+                        target_kd=0.2,
+                        armature=0.001,
+                    )
+                )
+            parent = child
+        tips.append(parent)
+    template.add_articulation(joints)
+    anchor = wp.transform(wp.vec3(0.0, 0.02, 0.05), wp.quat_identity())
+    for left, right in itertools.pairwise(tips):
+        template.add_joint_ball(left, right, parent_xform=anchor, child_xform=anchor)
+    template.add_joint_revolute(tips[-1], palm, axis=newton.Axis.X, parent_xform=anchor, child_xform=anchor)
+    builder = newton.ModelBuilder(gravity=(0.7, -1.2, -9.1))
+    builder.replicate(template, worlds, spacing=(2.0, 0.0, 0.0))
+    model = builder.finalize(device=device)
+    model.joint_q.assign(np.linspace(-0.3, 0.4, model.joint_coord_count, dtype=np.float32))
+    model.joint_qd.assign(np.linspace(-0.7, 0.8, model.joint_dof_count, dtype=np.float32))
+    return model
+
+
 class TestSteelTreePlan(unittest.TestCase):
     def test_parallel_tree_is_keyword_only_and_defaults_to_serial(self):
         """Require an explicit keyword-only opt-in."""
@@ -2919,10 +2987,10 @@ class TestSteelTreePlan(unittest.TestCase):
         self.assertEqual(sorted(group.segment_joints.numpy().tolist()), list(range(model.joint_count)))
 
     def test_serial_and_unsafe_topologies_fall_back(self):
-        """Return no plan for wholly serial, aliased, cross-articulation and loop-trimmed topologies."""
+        """Return no plan for wholly serial, aliased and cross-articulation topologies."""
         model, _, _ = _build_model(chain=True)
         self.assertIsNone(_SteelTreePlan.build(model, _tree_ends(model)))
-        for unsafe in ("alias", "foreign_parent", "loop"):
+        for unsafe in ("alias", "foreign_parent"):
             with self.subTest(unsafe=unsafe):
                 model = _build_fingers(articulations=2)
                 ends = _tree_ends(model).copy()
@@ -2930,13 +2998,59 @@ class TestSteelTreePlan(unittest.TestCase):
                     children = model.joint_child.numpy().copy()
                     children[2] = children[1]
                     model.joint_child.assign(children)
-                elif unsafe == "foreign_parent":
+                else:
                     parents = model.joint_parent.numpy().copy()
                     parents[1] = model.joint_child.numpy()[model.articulation_start.numpy()[1]]
                     model.joint_parent.assign(parents)
-                else:
-                    ends[0] -= 1
                 self.assertIsNone(_SteelTreePlan.build(model, ends))
+
+    def test_loop_closures_keep_the_tree_plan(self):
+        """Schedule the tree joints of looped articulations and leave their loop-closing joints out."""
+        model = _build_looped_fingers()
+        solver = SolverSteel(model)
+        ends = solver._articulation_joint_end.numpy()
+        starts = model.articulation_start.numpy()
+        self.assertTrue(np.any(ends < starts[1:]))
+        plan = _SteelTreePlan.build(model, ends)
+        self.assertIsNotNone(plan)
+        scheduled = np.sort(np.concatenate([group.segment_joints.numpy() for group in plan.groups]))
+        tree = np.concatenate([np.arange(starts[art], ends[art]) for art in range(model.articulation_count)])
+        np.testing.assert_array_equal(scheduled, tree)
+        # A loop-trimmed range of a tree also keeps its plan; the trimmed joint is not scheduled.
+        model = _build_fingers(articulations=2)
+        ends = _tree_ends(model).copy()
+        ends[0] -= 1
+        plan = _SteelTreePlan.build(model, ends)
+        self.assertIsNotNone(plan)
+        scheduled = np.concatenate([group.segment_joints.numpy() for group in plan.groups])
+        self.assertNotIn(int(ends[0]), scheduled.tolist())
+
+    def test_shared_topologies_match_per_articulation_schedules(self):
+        """Give replicated articulations the schedule of one copy, shifted by their first joint."""
+        model = _build_looped_fingers(worlds=3)
+        ends = SolverSteel(model)._articulation_joint_end.numpy()
+        plan = _SteelTreePlan.build(model, ends)
+        starts = model.articulation_start.numpy()
+        group = plan.groups[0]
+        self.assertEqual(group.articulation_count, model.articulation_count)
+        offsets = group.level_offsets.numpy()
+        segment_offsets = group.segment_offsets.numpy()
+        joints = group.segment_joints.numpy()
+        child_offsets = group.child_offsets.numpy()
+        child_segments = group.child_segments.numpy()
+        first = None
+        for row in range(group.articulation_count):
+            lo, hi = offsets[row, 0], offsets[row, -1]
+            layout = (
+                np.diff(offsets[row]),
+                np.diff(segment_offsets[lo : hi + 1]),
+                joints[segment_offsets[lo] : segment_offsets[hi]] - starts[row],
+                child_segments[child_offsets[lo] : child_offsets[hi]] - lo,
+            )
+            if first is None:
+                first = layout
+            for a, b in zip(layout, first, strict=True):
+                np.testing.assert_array_equal(a, b)
 
 
 def test_serial_selection_skips_tree_setup(test, device):
@@ -2950,6 +3064,7 @@ def test_serial_selection_skips_tree_setup(test, device):
             build.assert_not_called()
             test.assertIsNone(solver._tree_plan)
             test.assertEqual(solver._tree_net_wrenches, ())
+            test.assertEqual(solver._tree_composite_launches, ())
             state = model.state()
             solver._prepare_augmented_state(state)
             solver._stage7_update_kinematics(state)
@@ -3127,6 +3242,93 @@ class TestSteelCpuTree(unittest.TestCase):
                 np.testing.assert_allclose(cpu, gpu, rtol=1.0e-4, atol=1.0e-4)
 
 
+def test_stage1_matches_serial_on_loop_closures(test, device):
+    """Match the serial forward kinematics and inverse dynamics of looped articulations."""
+    model = _build_looped_fingers(device)
+    solvers = [_solver(model, enabled=value) for value in (False, True)]
+    test.assertTrue(solvers[1]._connect_count)
+    states = [model.state() for _ in solvers]
+    outputs = [model.state() for _ in solvers]
+    for solver, state, following in zip(solvers, states, outputs, strict=True):
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        _poison(_dynamics_fields(solver, state), keep=("body_q",))
+        _run_stage1(solver, state, following)
+    fields = [_dynamics_fields(solver, state) for solver, state in zip(solvers, states, strict=True)]
+    for name, actual in fields[1].items():
+        np.testing.assert_allclose(actual.numpy(), fields[0][name].numpy(), rtol=3e-6, atol=3e-6, err_msg=name)
+    np.testing.assert_allclose(
+        solvers[1]._body_ft_s.numpy(), solvers[0]._body_ft_s.numpy(), rtol=3e-6, atol=3e-6, err_msg="_body_ft_s"
+    )
+    # Neither pass writes the loop-closing joints' DOF slots.
+    qd_start = model.joint_qd_start.numpy()
+    joint_end = solvers[0]._articulation_joint_end.numpy()
+    tree_dofs = np.concatenate(
+        [
+            np.arange(qd_start[start], qd_start[end])
+            for start, end in zip(model.articulation_start.numpy(), joint_end, strict=False)
+        ]
+    )
+    np.testing.assert_allclose(
+        solvers[1]._joint_tau.numpy()[tree_dofs],
+        solvers[0]._joint_tau.numpy()[tree_dofs],
+        rtol=3e-6,
+        atol=3e-6,
+        err_msg="_joint_tau",
+    )
+    # The drive rows depend on the joint state alone, so the cooperative scan reproduces them exactly.
+    for name in ("_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
+        np.testing.assert_array_equal(getattr(solvers[1], name).numpy(), getattr(solvers[0], name).numpy(), name)
+
+
+def test_composite_inertia_and_drive_rows_match_serial_bitwise(test, device):
+    """Match the serial drive rows and composite inertias bit for bit on looped and branched trees.
+
+    Both solvers reduce the composite inertias from the serial solver's body inertias.
+    """
+    dt = 1.0 / 240.0
+    for name, model in (
+        ("loops", _build_looped_fingers(device)),
+        ("trees", _build_fingers(device, include_chain=True, ragged=True)),
+    ):
+        with test.subTest(model=name):
+            # Drives and damping on the tree DOFs; loop-closing joints ignore them.
+            qd_start = model.joint_qd_start.numpy()
+            tree_dof = np.zeros(model.joint_dof_count, dtype=bool)
+            for joint in np.flatnonzero(model.joint_articulation.numpy() >= 0):
+                tree_dof[qd_start[joint] : qd_start[joint + 1]] = True
+            for array, low, high in (
+                (model.joint_target_ke, 0.0, 8.0),
+                (model.joint_target_kd, 0.5, 0.0),
+                (model.joint_damping, 0.0, 0.3),
+            ):
+                array.assign(np.where(tree_dof, np.linspace(low, high, model.joint_dof_count), 0.0).astype(np.float32))
+            solvers = [_solver(model, enabled=value) for value in (False, True)]
+            serial, tree = solvers
+            test.assertTrue(tree._tree_composite_launches)
+            states = [model.state() for _ in solvers]
+            outputs = [model.state() for _ in solvers]
+            control = model.control()
+            for solver, state, following in zip(solvers, states, outputs, strict=True):
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                solver._stage1_fk_id(state, solver, following)
+                solver._joint_tau.zero_()
+                solver._stage1_joint_tau(state, solver, following, control, dt)
+            for label in ("_aug_row_counts", "_aug_row_dof_index", "_aug_row_K"):
+                np.testing.assert_array_equal(getattr(tree, label).numpy(), getattr(serial, label).numpy(), label)
+            test.assertGreater(int(np.sum(serial._aug_row_counts.numpy())), 0)
+            # The interval-2 refresh re-materializes masked body inertias from each solver's own COM poses and
+            # origins, which the tree forward kinematics forms up to summation order: start both from the serial ones.
+            for array in ("_joint_S_s", "_body_I_s", "_body_q_com", "_articulation_origin"):
+                wp.copy(getattr(tree, array), getattr(serial, array))
+            wp.copy(states[1].body_q, states[0].body_q)
+            for solver in solvers:
+                solver._body_I_c.fill_(-123.25)
+                solver._stage1_crba(solver, dt)
+            np.testing.assert_array_equal(tree._body_I_c.numpy(), serial._body_I_c.numpy(), "_body_I_c")
+            tree_bodies = model.joint_child.numpy()[model.joint_articulation.numpy() >= 0]
+            test.assertFalse(np.any(serial._body_I_c.numpy()[tree_bodies] == -123.25))
+
+
 class TestSteelTreeExecution(unittest.TestCase):
     pass
 
@@ -3138,6 +3340,8 @@ for _name in (
     "test_stage1_matches_serial_with_velocity_prescale",
     "test_publication_matches_public_fk",
     "test_contact_trajectory_matches_serial",
+    "test_stage1_matches_serial_on_loop_closures",
+    "test_composite_inertia_and_drive_rows_match_serial_bitwise",
 ):
     add_function_test(TestSteelTreeExecution, _name, globals()[_name], devices=devices)
 
@@ -3218,7 +3422,7 @@ def _schedule_solver(model, **kwargs):
 def _schedule_step(model, solver, steps=1):
     state_0, state_1 = model.state(), model.state()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     control = model.control()
     for _ in range(steps):
@@ -3348,7 +3552,7 @@ def test_captured_schedules_match_eager(test, device):
                 solver = _schedule_solver(model, iterations=4, row_schedule=schedule)
                 state_0, state_1 = model.state(), model.state()
                 newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-                pipeline = newton.CollisionPipeline(model, deterministic=True)
+                pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
                 contacts = pipeline.contacts()
                 control = model.control()
 

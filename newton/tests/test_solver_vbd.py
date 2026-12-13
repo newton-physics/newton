@@ -16,6 +16,7 @@ import warp as wp
 
 import newton
 from newton import NewtonDeprecationWarning
+from newton._src.core.types import MAXVAL
 from newton._src.geometry.sdf_planar_recovery import MeshRecoveryData
 from newton._src.geometry.soft_contacts_mesh import _SoftContactFilterData
 from newton._src.geometry.tri_mesh_collision import build_tri_mesh_collision_info
@@ -38,10 +39,12 @@ from newton._src.solvers.vbd.particle_vbd_kernels import (
     gather_particle_body_contact_force_and_hessian,
     make_solve_elasticity_tile,
     scatter_particle_body_contact_force_and_hessian,
+    solve_elasticity,
 )
 from newton._src.solvers.vbd.rigid_vbd_kernels import (
     RigidContactHistory,
     _alm_relaxed_ascent,
+    _anchor_hinge_angle,
     _angular_compliance_from_hessian,
     _compliant_alm_coefficients,
     _compute_body_particle_contact_force,
@@ -397,6 +400,12 @@ def _eval_compliant_alm_coefficients_kernel(
 
 
 @wp.kernel
+def _eval_anchor_hinge_angle_kernel(cases: wp.array2d[float], result: wp.array[float]):
+    i = wp.tid()
+    result[i] = _anchor_hinge_angle(cases[i, 0], cases[i, 1], cases[i, 2], cases[i, 3], cases[i, 4])
+
+
+@wp.kernel
 def _eval_joint_angular_rho_seed_kernel(
     body_inv_mass: wp.array[float],
     body_inv_inertia: wp.array[wp.mat33],
@@ -506,7 +515,6 @@ def _eval_compliant_sliding_contact_metric_kernel(
         0.5,
         0.01,
         wp.vec3(0.0),
-        False,
     )
     force_out[0] = force_a
     hessian_out[0] = hessian_a
@@ -691,7 +699,6 @@ def accumulate_particle_body_contact_force_and_hessian(
                 shape_margin,
                 dt,
                 use_log_barrier,
-                False,
             )
             wp.atomic_add(particle_forces, particle_idx, body_contact_force)
             wp.atomic_add(particle_hessians, particle_idx, body_contact_hessian)
@@ -721,7 +728,6 @@ def accumulate_particle_body_contact_force_and_hessian(
             shape_margin,
             dt,
             use_log_barrier,
-            False,
         )
         for i in range(3):
             ci = corners[i]
@@ -809,34 +815,27 @@ def _eval_vertex_triangle_uniform_motion_kernel(
         0.0,
         0.01,
         0.1,
-        False,
     )
     forces[i] = force_3
     hessians[i] = hessian_3
 
 
 @wp.kernel
-def _eval_separating_contact_damping_kernel(
+def _eval_contact_damping_kernel(
     soft_pos: wp.array[wp.vec3],
     soft_pos_prev: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     body_q: wp.array[wp.transform],
     body_q_prev: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
-    damping_forces: wp.array2d[wp.vec3],
-    damping_hessians: wp.array2d[wp.mat33],
+    damping_forces: wp.array[wp.vec3],
+    damping_hessians: wp.array[wp.mat33],
 ):
-    """Row 0 uses one-sided damping, row 1 bidirectional damping (the default for soft contacts).
-
-    Columns: soft-soft vertex-triangle, rigid-soft body-particle, rigid-rigid body-body.
-    Every contact separates along +z, so one-sided damping must stay zero.
-    """
-    mode = wp.tid()
-    bidirectional = mode == 1
+    """Measure damping for vertex-triangle, body-particle and body-body contacts."""
     dt = 0.1
     normal = wp.vec3(0.0, 0.0, 1.0)
 
-    # Soft-soft: vertex 3 moves away from triangle (0, 1, 2) while inside the contact radius.
+    # Soft-soft: vertex 3 stays within the contact radius of triangle (0, 1, 2).
     (
         _has_contact_damped,
         _soft_force_0_damped,
@@ -848,7 +847,7 @@ def _eval_separating_contact_damping_kernel(
         _soft_hessian_2_damped,
         soft_hessian_damped,
     ) = evaluate_vertex_triangle_collision_force_hessian_4_vertices(
-        3, 0, soft_pos, soft_pos_prev, tri_indices, 0.1, 100.0, 50.0, 0.0, 0.01, dt, bidirectional
+        3, 0, soft_pos, soft_pos_prev, tri_indices, 0.1, 100.0, 50.0, 0.0, 0.01, dt
     )
     (
         _has_contact_undamped,
@@ -861,23 +860,23 @@ def _eval_separating_contact_damping_kernel(
         _soft_hessian_2_undamped,
         soft_hessian_undamped,
     ) = evaluate_vertex_triangle_collision_force_hessian_4_vertices(
-        3, 0, soft_pos, soft_pos_prev, tri_indices, 0.1, 100.0, 0.0, 0.0, 0.01, dt, bidirectional
+        3, 0, soft_pos, soft_pos_prev, tri_indices, 0.1, 100.0, 0.0, 0.0, 0.01, dt
     )
-    damping_forces[mode, 0] = soft_force_damped - soft_force_undamped
-    damping_hessians[mode, 0] = soft_hessian_damped - soft_hessian_undamped
+    damping_forces[0] = soft_force_damped - soft_force_undamped
+    damping_hessians[0] = soft_hessian_damped - soft_hessian_undamped
 
-    # Rigid-soft: the shared body-particle force law with a separating relative translation.
-    relative_translation = wp.vec3(0.0, 0.0, 0.01)
+    # Rigid-soft: use the same relative motion as the body-body row.
+    relative_translation = wp.transform_get_translation(body_q[0]) - wp.transform_get_translation(body_q_prev[0])
     body_particle_force_damped, body_particle_hessian_damped = _compute_body_particle_contact_force(
-        0.05, 0.1, normal, relative_translation, 100.0, 20.0, 0.0, 0.01, dt, False, bidirectional
+        0.05, 0.1, normal, relative_translation, 100.0, 20.0, 0.0, 0.01, dt, False
     )
     body_particle_force_undamped, body_particle_hessian_undamped = _compute_body_particle_contact_force(
-        0.05, 0.1, normal, relative_translation, 100.0, 0.0, 0.0, 0.01, dt, False, bidirectional
+        0.05, 0.1, normal, relative_translation, 100.0, 0.0, 0.0, 0.01, dt, False
     )
-    damping_forces[mode, 1] = body_particle_force_damped - body_particle_force_undamped
-    damping_hessians[mode, 1] = body_particle_hessian_damped - body_particle_hessian_undamped
+    damping_forces[1] = body_particle_force_damped - body_particle_force_undamped
+    damping_hessians[1] = body_particle_hessian_damped - body_particle_hessian_undamped
 
-    # Rigid-rigid: body 0 lifts off a static shape (body index -1) along the contact normal.
+    # Rigid-rigid: body 0 is in contact with a static shape (body index -1).
     (
         _force_a_damped,
         _torque_a_damped,
@@ -910,7 +909,6 @@ def _eval_separating_contact_damping_kernel(
         0.0,
         dt,
         wp.vec3(0.0),
-        bidirectional,
     )
     (
         _force_a_undamped,
@@ -944,10 +942,9 @@ def _eval_separating_contact_damping_kernel(
         0.0,
         dt,
         wp.vec3(0.0),
-        bidirectional,
     )
-    damping_forces[mode, 2] = force_b_damped - force_b_undamped
-    damping_hessians[mode, 2] = h_ll_b_damped - h_ll_b_undamped
+    damping_forces[2] = force_b_damped - force_b_undamped
+    damping_hessians[2] = h_ll_b_damped - h_ll_b_undamped
 
 
 @wp.kernel
@@ -1220,7 +1217,6 @@ def _eval_rigid_contact_rigid_motion_kernel(
         0.0,
         dt,
         wp.vec3(0.0),
-        False,
     )
     (
         force_a_undamped,
@@ -1254,7 +1250,6 @@ def _eval_rigid_contact_rigid_motion_kernel(
         0.0,
         dt,
         wp.vec3(0.0),
-        False,
     )
     rigid_delta = wp.max(wp.length(force_a_damped - force_a_undamped), wp.length(force_b_damped - force_b_undamped))
     rigid_delta = wp.max(rigid_delta, wp.length(torque_a_damped - torque_a_undamped))
@@ -1269,7 +1264,6 @@ def _eval_vertex_triangle_contact_rigid_motion_kernel(
     tri_indices: wp.array2d[wp.int32],
     damping_delta_norms: wp.array[float],
 ):
-    # Two-sided damping: a rigid motion of the pair must leave the gap rate itself at zero.
     sample = wp.tid()
     dt = 0.1
     vertex = 4 * sample + 3
@@ -1295,7 +1289,6 @@ def _eval_vertex_triangle_contact_rigid_motion_kernel(
         0.0,
         0.01,
         dt,
-        True,
     )
     (
         _has_contact_undamped,
@@ -1319,7 +1312,6 @@ def _eval_vertex_triangle_contact_rigid_motion_kernel(
         0.0,
         0.01,
         dt,
-        True,
     )
     soft_delta = wp.max(wp.length(force_0_damped - force_0_undamped), wp.length(force_1_damped - force_1_undamped))
     soft_delta = wp.max(soft_delta, wp.length(force_2_damped - force_2_undamped))
@@ -1334,8 +1326,7 @@ def _eval_edge_edge_contact_rigid_motion_kernel(
     edge_indices: wp.array2d[wp.int32],
     damping_delta_norms: wp.array[float],
 ):
-    """Largest two-sided damping force on the two vertices of edge 1 under one rigid motion of an edge pair."""
-    # Two-sided damping: a rigid motion of the pair must leave the gap rate itself at zero.
+    """Largest damping force on the two vertices of edge 1 under one rigid motion of an edge pair."""
     sample = wp.tid()
     dt = 0.1
     e1 = 2 * sample
@@ -1347,7 +1338,7 @@ def _eval_edge_edge_contact_rigid_motion_kernel(
         _hessian_0_damped,
         _hessian_1_damped,
     ) = evaluate_edge_edge_contact_2_vertices(
-        e1, e2, edge_pos, edge_pos_anchor, edge_indices, 0.1, 100.0, 20.0, 0.0, 0.01, dt, 1.0e-5, True
+        e1, e2, edge_pos, edge_pos_anchor, edge_indices, 0.1, 100.0, 20.0, 0.0, 0.01, dt, 1.0e-5
     )
     (
         _has_contact_undamped,
@@ -1356,7 +1347,7 @@ def _eval_edge_edge_contact_rigid_motion_kernel(
         _hessian_0_undamped,
         _hessian_1_undamped,
     ) = evaluate_edge_edge_contact_2_vertices(
-        e1, e2, edge_pos, edge_pos_anchor, edge_indices, 0.1, 100.0, 0.0, 0.0, 0.01, dt, 1.0e-5, True
+        e1, e2, edge_pos, edge_pos_anchor, edge_indices, 0.1, 100.0, 0.0, 0.0, 0.01, dt, 1.0e-5
     )
     damping_delta_norms[sample] = wp.max(
         wp.length(force_0_damped - force_0_undamped), wp.length(force_1_damped - force_1_undamped)
@@ -2797,7 +2788,6 @@ def _body_particle_contact_gather_damping_is_absolute(test, device):
                 particle_q,
                 0.01,
                 False,  # quadratic rigid-soft normal law
-                False,  # one-sided contact damping
                 particle_radius,
                 contact_indices,
                 contact_head,
@@ -2934,7 +2924,6 @@ def _launch_particle_contact_gather(data, contact_count, contact_head, contact_n
                 data["particle_q"],
                 1.0,
                 False,  # rigid_body_particle_contact_use_log_barrier
-                False,  # contact_damping_bidirectional
                 data["particle_radius"],
                 data["contact_indices"],
                 contact_head,
@@ -2997,7 +2986,6 @@ def _particle_contact_gather_order_pinned(test, device):
                     data["particle_q"],
                     1.0,
                     False,  # rigid_body_particle_contact_use_log_barrier
-                    False,  # contact_damping_bidirectional
                     data["particle_radius"],
                     data["contact_indices"],
                     rev_head_wp,
@@ -3239,7 +3227,6 @@ def _launch_particle_contact_scatter(data, contact_count, worker_count, forces, 
                 data["particle_colors"],
                 1.0,
                 False,  # rigid_body_particle_contact_use_log_barrier
-                False,  # contact_damping_bidirectional
                 data["particle_radius"],
                 data["contact_indices"],
                 contact_count,
@@ -3468,7 +3455,6 @@ def _body_body_contact_damping_ignores_rho(test, device):
                 MeshRecoveryData(),
                 wp.zeros(1, dtype=int, device=device),
                 0.95,
-                False,
             ],
             outputs=[body0, body1, point0_world, point1_world, force_on_body1, pure_torque_on_body1],
             device=device,
@@ -3761,9 +3747,7 @@ def _elastic_damping_ignores_rigid_motion(test, device):
 def _contact_damping_ignores_rigid_motion(test, device):
     """Contact damping should not add force under fixed-seed rigid rotations.
 
-    The self-contact rows run two-sided, so their gap rate itself must vanish under a rigid motion of
-    the pair. The rigid rows keep the closing-only gate: the fixture rotates the stored contact normal
-    with the pair, which the production rigid paths do not do within a step.
+    The rigid-contact fixtures rotate the stored contact normal with the pair.
     """
     sample_count = 100
     data = _contact_damping_rigid_motion_data(sample_count=sample_count, seed=29)
@@ -3890,8 +3874,8 @@ def _self_contact_damping_uses_relative_gap_rate(test, device):
         np.testing.assert_allclose(hessians.numpy()[1], hessians.numpy()[0], rtol=1.0e-6, atol=1.0e-6)
 
 
-def _contact_damping_bidirectional_damps_separation(test, device):
-    """Separating contacts receive damping only with the bidirectional option of their contact type."""
+def _contact_damping_direction(test, device):
+    """Check the damping force and normal Hessian on approach, at rest, and on release."""
     with wp.ScopedDevice(device):
         soft_pos_np = np.array(
             [
@@ -3903,55 +3887,39 @@ def _contact_damping_bidirectional_damps_separation(test, device):
             dtype=np.float32,
         )
         soft_pos_prev_np = soft_pos_np.copy()
-        soft_pos_prev_np[3, 2] = 0.02  # the vertex rises by 0.03 over dt = 0.1
         soft_pos = wp.array(soft_pos_np, dtype=wp.vec3, device=device)
-        soft_pos_prev = wp.array(soft_pos_prev_np, dtype=wp.vec3, device=device)
+        soft_pos_prev = wp.empty_like(soft_pos)
         tri_indices = wp.array(np.array([[0, 1, 2]], dtype=np.int32), dtype=wp.int32, ndim=2, device=device)
         body_q = wp.array(
             [wp.transform(wp.vec3(0.0, 0.0, 0.05), wp.quat_identity())], dtype=wp.transform, device=device
         )
-        body_q_prev = wp.array(
-            [wp.transform(wp.vec3(0.0, 0.0, 0.04), wp.quat_identity())], dtype=wp.transform, device=device
-        )
+        body_q_prev = wp.empty_like(body_q)
         body_com = wp.zeros(1, dtype=wp.vec3, device=device)
-        damping_forces = wp.zeros((2, 3), dtype=wp.vec3, device=device)
-        damping_hessians = wp.zeros((2, 3), dtype=wp.mat33, device=device)
+        damping_forces = wp.zeros(3, dtype=wp.vec3, device=device)
+        damping_hessians = wp.zeros(3, dtype=wp.mat33, device=device)
 
-        wp.launch(
-            _eval_separating_contact_damping_kernel,
-            dim=2,
-            inputs=[soft_pos, soft_pos_prev, tri_indices, body_q, body_q_prev, body_com],
-            outputs=[damping_forces, damping_hessians],
-            device=device,
-        )
-
-        forces = damping_forces.numpy()
-        hessians = damping_hessians.numpy()
-        # Default: one-sided damping ignores every separating contact.
-        np.testing.assert_allclose(forces[0], 0.0, rtol=0.0, atol=1.0e-6)
-        np.testing.assert_allclose(hessians[0], 0.0, rtol=0.0, atol=1.0e-6)
-        # Bidirectional: -kd * gap_rate * n with the matching (kd / dt) n n^T Hessian.
-        # Soft-soft: kd 50, gap rate 0.3 m/s; rigid-soft: kd 20, gap 0.01 m per dt; rigid-rigid: kd 20, 0.1 m/s.
-        n_outer = np.outer([0.0, 0.0, 1.0], [0.0, 0.0, 1.0])
-        expected_forces = np.array([[0.0, 0.0, -15.0], [0.0, 0.0, -2.0], [0.0, 0.0, -2.0]])
-        expected_hessians = np.stack([500.0 * n_outer, 200.0 * n_outer, 200.0 * n_outer])
-        np.testing.assert_allclose(forces[1], expected_forces, rtol=1.0e-5, atol=1.0e-6)
-        np.testing.assert_allclose(hessians[1], expected_hessians, rtol=1.0e-5, atol=1.0e-6)
-
-    if wp.get_device(device).is_cpu:
-        # The constructor checks need no GPU; one device is enough.
-        builder = newton.ModelBuilder()
-        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
-        builder.color()
-        model = builder.finalize(device=device)
-        solver = newton.solvers.SolverVBD(model)
-        test.assertTrue(solver.soft_contact_damping_bidirectional)
-        test.assertFalse(solver.rigid_contact_damping_bidirectional)
-        solver = newton.solvers.SolverVBD(
-            model, soft_contact_damping_bidirectional=False, rigid_contact_damping_bidirectional=True
-        )
-        test.assertFalse(solver.soft_contact_damping_bidirectional)
-        test.assertTrue(solver.rigid_contact_damping_bidirectional)
+        # Normal motion over 0.1 s: 3 cm for vertex-triangle, 1 cm for each rigid row.
+        normal = np.array([0.0, 0.0, 1.0])
+        magnitudes = np.array([15.0, 2.0, 2.0])[:, None] * normal
+        normal_hessians = np.array([500.0, 200.0, 200.0])[:, None, None] * np.outer(normal, normal)
+        for direction in (-1, 0, 1):
+            with test.subTest(direction=direction):
+                soft_pos_prev_np[3, 2] = 0.05 - direction * 0.03
+                # Rotate the previous triangle into the yz plane. Closure must still use the
+                # change in distance even though the previous and current normals are orthogonal.
+                soft_pos_prev.assign(soft_pos_prev_np[:, [2, 0, 1]])
+                body_q_prev.assign([wp.transform(wp.vec3(0.0, 0.0, 0.05 - direction * 0.01), wp.quat_identity())])
+                wp.launch(
+                    _eval_contact_damping_kernel,
+                    dim=1,
+                    inputs=[soft_pos, soft_pos_prev, tri_indices, body_q, body_q_prev, body_com],
+                    outputs=[damping_forces, damping_hessians],
+                    device=device,
+                )
+                forces = damping_forces.numpy()
+                hessians = damping_hessians.numpy()
+                np.testing.assert_allclose(forces, magnitudes if direction < 0 else 0.0, atol=1.0e-5)
+                np.testing.assert_allclose(hessians, normal_hessians if direction < 0 else 0.0, atol=1.0e-5)
 
 
 def _d6_fully_free_structural_slots_are_inactive(test, device):
@@ -5692,24 +5660,18 @@ def _collect_rigid_contact_forces_reports_solved_angular_reaction(test, device):
         atol=1.0e-6,
     )
 
-    # A separating damper can reverse the net force without releasing elastic support.
+    # A separating contact retains its elastic support and angular couple even at high damping.
     normal = contacts.rigid_contact_normal.numpy()[0]
     separating_prev = state_out.body_q.numpy().copy()
     separating_prev[body, :3] -= sign * 0.01 * normal
     separating_prev = wp.array(separating_prev, dtype=wp.transform, device=device)
     saved_kd = solver.body_body_contact_material_kd.numpy().copy()
     solver.body_body_contact_material_kd.fill_(1.0e4)
-    for bidirectional in (True, False):
-        solver.rigid_contact_damping_bidirectional = bidirectional
-        _, _, _, _, force, _ = solver.collect_rigid_contact_forces(state_out.body_q, separating_prev, contacts, dt)
-        normal_force = float(np.dot(force.numpy()[0], normal))
-        if bidirectional:
-            test.assertLess(normal_force, 0.0)
-        else:
-            test.assertGreater(normal_force, 0.0)
-        np.testing.assert_array_equal(
-            solver._rigid_contact_pure_torque_on_body1.numpy()[0], solver.body_body_contact_lambda_angular.numpy()[0]
-        )
+    _, _, _, _, force, _ = solver.collect_rigid_contact_forces(state_out.body_q, separating_prev, contacts, dt)
+    test.assertGreater(float(np.dot(force.numpy()[0], normal)), 0.0)
+    np.testing.assert_array_equal(
+        solver._rigid_contact_pure_torque_on_body1.numpy()[0], solver.body_body_contact_lambda_angular.numpy()[0]
+    )
     solver.body_body_contact_material_kd.assign(saved_kd)
 
     # Retained multipliers must not produce a couple after the primal row releases.
@@ -6670,22 +6632,17 @@ def _body_particle_attachment_to_cable_capsule(test, device):
     test.assertGreater(float(np.linalg.norm(particle_q[particle] - initial_particle_pos)), 1.0e-3)
 
 
-def _pin_tile_kernel_options(test, *kernels, fast_math=True):
-    """Compile memoized tile kernels with identical options for a bitwise comparison.
-
-    ``make_solve_elasticity_tile`` is cached per process, and each ``SolverVBD`` writes its
-    ``enable_fast_math`` into the cached kernel's module. Pin the option so the comparison
-    does not depend on which solvers earlier tests in the same worker created.
-    """
+def _pin_fast_math(test, *kernels):
+    """Compile ``kernels`` like the default ``SolverVBD``, whatever earlier solvers left on their modules."""
     for kernel in kernels:
-        saved_fast_math = kernel.module.options.get("fast_math", False)
-        test.addCleanup(wp.set_module_options, {"fast_math": saved_fast_math}, module=kernel.module)
-        wp.set_module_options({"fast_math": fast_math}, module=kernel.module)
+        if not wp.get_module_options(module=kernel.module)["fast_math"]:
+            wp.set_module_options({"fast_math": True}, module=kernel.module)
+            test.addCleanup(wp.set_module_options, {"fast_math": False}, module=kernel.module)
     return kernels
 
 
-def _two_particle_tile_solve_matches_legacy_bits(test, device):
-    """Pack odd-sized, high-valence cloth work without changing any result bit."""
+def _two_particle_tile_solve_matches_scalar(test, device):
+    """Solve odd-sized, high-valence cloth work in packed and 16-lane tiles like the scalar kernel."""
     ring_count = 20
     angles = np.arange(ring_count, dtype=np.float64) * (2.0 * np.pi / ring_count)
     vertices = [wp.vec3(0.0, 0.0, 0.0)]
@@ -6742,10 +6699,11 @@ def _two_particle_tile_solve_matches_legacy_bits(test, device):
     inertia_device = wp.array(inertia, dtype=wp.vec3, device=device)
     forces_device = wp.array(particle_forces, dtype=wp.vec3, device=device)
     hessians_device = wp.array(particle_hessians, dtype=wp.mat33, device=device)
+    scalar_displacements = wp.array(initial_displacements, dtype=wp.vec3, device=device)
     legacy_displacements = wp.array(initial_displacements, dtype=wp.vec3, device=device)
     packed_displacements = wp.array(initial_displacements, dtype=wp.vec3, device=device)
 
-    common_inputs = [
+    inputs = [
         0.01,
         ids_device,
         q_prev_device,
@@ -6761,24 +6719,32 @@ def _two_particle_tile_solve_matches_legacy_bits(test, device):
         model.edge_rest_angle,
         model.edge_rest_length,
         model.edge_bending_properties,
+        model.tet_indices,
+        model.tet_poses,
+        model.tet_materials,
+        model.soft_mesh_adjacency_device,
+        forces_device,
+        hessians_device,
+        None,  # particle_world
     ]
-    legacy_kernel, packed_kernel = _pin_tile_kernel_options(
-        test, make_solve_elasticity_tile(True, True, False), make_solve_elasticity_tile(True, False, True)
+    scalar_kernel, legacy_kernel, packed_kernel = _pin_fast_math(
+        test,
+        solve_elasticity,
+        make_solve_elasticity_tile(True, True, False),
+        make_solve_elasticity_tile(True, False, True),
+    )
+    wp.launch(
+        scalar_kernel,
+        dim=model.particle_count,
+        inputs=inputs,
+        outputs=[scalar_displacements, None],
+        device=device,
     )
     wp.launch(
         legacy_kernel,
         dim=model.particle_count * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
         block_dim=TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
-        inputs=[
-            *common_inputs,
-            model.tet_indices,
-            model.tet_poses,
-            model.tet_materials,
-            model.soft_mesh_adjacency_device,
-            forces_device,
-            hessians_device,
-            None,  # particle_world
-        ],
+        inputs=inputs,
         outputs=[legacy_displacements, None],
         device=device,
     )
@@ -6786,22 +6752,15 @@ def _two_particle_tile_solve_matches_legacy_bits(test, device):
         packed_kernel,
         dim=((model.particle_count + 1) // 2) * (2 * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE),
         block_dim=2 * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
-        inputs=[
-            *common_inputs,
-            model.tet_indices,
-            model.tet_poses,
-            model.tet_materials,
-            model.soft_mesh_adjacency_device,
-            forces_device,
-            hessians_device,
-            None,  # particle_world
-        ],
+        inputs=inputs,
         outputs=[packed_displacements, None],
         device=device,
     )
-    legacy_bits = legacy_displacements.numpy().view(np.uint32)
-    packed_bits = packed_displacements.numpy().view(np.uint32)
-    np.testing.assert_array_equal(packed_bits, legacy_bits)
+    # The tiles sum element contributions in a different order than the scalar kernel.
+    expected = scalar_displacements.numpy()
+    test.assertTrue(np.isfinite(expected).all())
+    np.testing.assert_allclose(legacy_displacements.numpy(), expected, rtol=1.0e-5, atol=1.0e-7)
+    np.testing.assert_allclose(packed_displacements.numpy(), expected, rtol=1.0e-5, atol=1.0e-7)
 
 
 def _tet_only_elasticity_eligibility_matches_active_materials(test, device):
@@ -6974,8 +6933,8 @@ def _scalar_tet_lookahead_matches_reference(test, device):
         np.testing.assert_allclose(scalar, reference, rtol=2e-6, atol=2e-6)
 
 
-def _tet_only_tile_solve_matches_legacy_bits(test, device):
-    """Match the general tile solve bit for bit on a high-valence tet mesh."""
+def _tet_only_tile_solve_matches_scalar(test, device):
+    """Solve a high-valence tet mesh in tet-only and general tiles like the scalar kernel."""
     # The central particle has 17 adjacent tets, exercising a second 16-lane batch.
     model = _make_tets_sharing_vertex(17, device)
     test.assertTrue(_is_tet_only_elasticity_model(model))
@@ -7007,40 +6966,52 @@ def _tet_only_tile_solve_matches_legacy_bits(test, device):
     inertia_device = wp.array(inertia, dtype=wp.vec3, device=device)
     forces_device = wp.array(particle_forces, dtype=wp.vec3, device=device)
     hessians_device = wp.array(particle_hessians, dtype=wp.mat33, device=device)
+    scalar_displacements = wp.array(initial_displacements, dtype=wp.vec3, device=device)
     legacy_displacements = wp.array(initial_displacements, dtype=wp.vec3, device=device)
     specialized_displacements = wp.array(initial_displacements, dtype=wp.vec3, device=device)
 
-    legacy_kernel, specialized_kernel = _pin_tile_kernel_options(
-        test, make_solve_elasticity_tile(True, True, False), make_solve_elasticity_tile(False, True, False)
+    inputs = [
+        0.01,
+        ids_device,
+        q_prev_device,
+        q_device,
+        model.particle_mass,
+        inertia_device,
+        model.particle_flags,
+        model.tri_indices,
+        model.tri_poses,
+        model.tri_materials,
+        model.tri_areas,
+        model.edge_indices,
+        model.edge_rest_angle,
+        model.edge_rest_length,
+        model.edge_bending_properties,
+        model.tet_indices,
+        model.tet_poses,
+        model.tet_materials,
+        model.soft_mesh_adjacency_device,
+        forces_device,
+        hessians_device,
+        None,  # particle_world
+    ]
+    scalar_kernel, legacy_kernel, specialized_kernel = _pin_fast_math(
+        test,
+        solve_elasticity,
+        make_solve_elasticity_tile(True, True, False),
+        make_solve_elasticity_tile(False, True, False),
+    )
+    wp.launch(
+        scalar_kernel,
+        dim=model.particle_count,
+        inputs=inputs,
+        outputs=[scalar_displacements, None],
+        device=device,
     )
     wp.launch(
         legacy_kernel,
         dim=model.particle_count * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
         block_dim=TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
-        inputs=[
-            0.01,
-            ids_device,
-            q_prev_device,
-            q_device,
-            model.particle_mass,
-            inertia_device,
-            model.particle_flags,
-            model.tri_indices,
-            model.tri_poses,
-            model.tri_materials,
-            model.tri_areas,
-            model.edge_indices,
-            model.edge_rest_angle,
-            model.edge_rest_length,
-            model.edge_bending_properties,
-            model.tet_indices,
-            model.tet_poses,
-            model.tet_materials,
-            model.soft_mesh_adjacency_device,
-            forces_device,
-            hessians_device,
-            None,  # particle_world
-        ],
+        inputs=inputs,
         outputs=[legacy_displacements, None],
         device=device,
     )
@@ -7048,38 +7019,15 @@ def _tet_only_tile_solve_matches_legacy_bits(test, device):
         specialized_kernel,
         dim=model.particle_count * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
         block_dim=TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
-        inputs=[
-            0.01,
-            ids_device,
-            q_prev_device,
-            q_device,
-            model.particle_mass,
-            inertia_device,
-            model.particle_flags,
-            model.tri_indices,
-            model.tri_poses,
-            model.tri_materials,
-            model.tri_areas,
-            model.edge_indices,
-            model.edge_rest_angle,
-            model.edge_rest_length,
-            model.edge_bending_properties,
-            model.tet_indices,
-            model.tet_poses,
-            model.tet_materials,
-            model.soft_mesh_adjacency_device,
-            forces_device,
-            hessians_device,
-            None,  # particle_world
-        ],
+        inputs=inputs,
         outputs=[specialized_displacements, None],
         device=device,
     )
 
-    np.testing.assert_array_equal(
-        specialized_displacements.numpy().view(np.uint32),
-        legacy_displacements.numpy().view(np.uint32),
-    )
+    expected = scalar_displacements.numpy()
+    test.assertTrue(np.isfinite(expected).all())
+    np.testing.assert_allclose(legacy_displacements.numpy(), expected, rtol=1.0e-5, atol=1.0e-7)
+    np.testing.assert_allclose(specialized_displacements.numpy(), expected, rtol=1.0e-5, atol=1.0e-7)
 
 
 def _rigid_constraint_adjacency(test, device):
@@ -7452,8 +7400,8 @@ def _rigid_hinge_multiturn_drive(test, device):
 
 
 def _rigid_hinge_multiturn_limits(test, device):
-    """Verify scalar hinge limits beyond pi hold torque in both directions."""
-    model, _, dof_indices = _build_rigid_hinge_winding_model(
+    """Verify scalar hinge limits beyond pi hold torque in both directions and across soft-stop resets."""
+    model, target_indices, dof_indices = _build_rigid_hinge_winding_model(
         device,
         limit_lower=-4.0,
         limit_upper=4.0,
@@ -7480,6 +7428,106 @@ def _rigid_hinge_multiturn_limits(test, device):
         expected = math.copysign(4.0, torque)
         np.testing.assert_allclose(angles, expected, rtol=0.0, atol=2.0e-3)
         test.assertLess(np.max(np.abs(state_in.body_qd.numpy()[:, 5])), 1.0e-2)
+
+    # A compliant one-sided stop at static equilibrium (-2 N*m / 10 N*m/rad = -0.2 rad)
+    # must stay supported across reset(flags=0) instead of re-anchoring to 2*pi - 0.2.
+    limit_lower = model.joint_limit_lower.numpy()
+    limit_upper = model.joint_limit_upper.numpy()
+    limit_ke = model.joint_limit_ke.numpy()
+    limit_lower[dof_indices] = 0.0
+    limit_upper[dof_indices] = MAXVAL
+    limit_ke[dof_indices] = 10.0
+    model.joint_limit_lower.assign(limit_lower)
+    model.joint_limit_upper.assign(limit_upper)
+    model.joint_limit_ke.assign(limit_ke)
+    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+
+    equilibrium = -0.2
+    joint_q = state_in.joint_q.numpy()
+    joint_q[target_indices] = equilibrium
+    state_in.joint_q.assign(joint_q)
+    newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+    solver.reset(state_in, flags=0)
+    joint_forces[dof_indices] = -2.0
+    control.joint_f.assign(joint_forces)
+
+    angles = np.full(model.body_count, equilibrium)
+    for _ in range(20):
+        solver.step(state_in, state_out, control, None, 0.02)
+        state_in, state_out = state_out, state_in
+        angles = _accumulate_body_z_angles(state_in, angles)
+
+    np.testing.assert_allclose(angles, equilibrium, rtol=0.0, atol=1.0e-3)
+
+
+def _rigid_hinge_bounded_reset_hold(test, device):
+    """Verify an in-range bounded hinge holds a satisfied target after construction and reset."""
+    model, target_indices, _ = _build_rigid_hinge_winding_model(
+        device,
+        limit_lower=0.0,
+        limit_upper=1.5 * math.pi,
+        limit_ke=1.0e4,
+        limit_kd=200.0,
+        target_ke=100.0,
+        target_kd=20.0,
+    )
+    # The pose is a full turn from its nearest-rest equivalent, -0.75 pi, which is out of range.
+    angle = 1.25 * math.pi
+
+    solver = newton.solvers.SolverVBD(model, iterations=10)
+    state_in, state_out = model.state(), model.state()
+    control = model.control()
+    target_values = control.joint_target_q.numpy()
+    target_values[target_indices] = angle
+    control.joint_target_q.assign(target_values)
+
+    for reset in (False, True):
+        if reset:
+            solver.reset(state_in)
+        # joint_target_q shares joint_q's layout.
+        joint_q = state_in.joint_q.numpy()
+        joint_q[target_indices] = angle
+        state_in.joint_q.assign(joint_q)
+        newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+
+        angles = np.full(model.body_count, angle)
+        for _ in range(20):
+            solver.step(state_in, state_out, control, None, 0.01)
+            state_in, state_out = state_out, state_in
+            angles = _accumulate_body_z_angles(state_in, angles)
+
+        np.testing.assert_allclose(angles, angle, rtol=0.0, atol=1.0e-3, err_msg=f"reset={reset}")
+
+
+def _rigid_hinge_anchor_angle_selection(test, device):
+    """Verify the reset winding anchor prefers limits narrower than a turn and keeps the nearest-rest turn otherwise."""
+    pi = math.pi
+    # angle, rest, lower, upper, limit_ke -> expected anchored angle
+    cases = [
+        # Nearest rest (0.75 pi) is above the range; the in-range turn wins.
+        ((0.75 * pi, 0.0, -1.5 * pi, 0.0, 1.0e4), -1.25 * pi),
+        # Without an active limit row, the documented nearest-rest turn is kept.
+        ((-0.75 * pi, 0.0, 0.0, 1.5 * pi, 0.0), -0.75 * pi),
+        # No turn is in range; the smaller violation wins over nearest rest (1.9 pi).
+        ((1.9 * pi, 1.4 * pi, 0.0, 1.5 * pi, 1.0e4), -0.1 * pi),
+        # A one-sided stop with an in-range turn a full turn up: a soft stop pressed 0.2 rad keeps its turn.
+        ((-0.2, 0.0, 0.0, MAXVAL, 10.0), -0.2),
+        # Full-turn ranges (including a reference-shifted one whose float32 span rounds 1 ULP below 2*pi):
+        # a soft stop pressed 0.2 rad past its lower bound keeps its turn beyond the 0.1 rad tolerance.
+        ((pi - 0.2, -1.5, -pi, pi, 10.0), -pi - 0.2),
+        ((pi - 0.3, -1.5, -pi - 0.1, pi - 0.1, 10.0), -pi - 0.3),
+        # Inverted or non-finite bounds are not a valid narrow interval and keep nearest rest.
+        ((0.0, -2.0 * pi, 1.0, -1.0, 1.0e4), -2.0 * pi),
+        ((0.0, -2.0 * pi, math.inf, math.inf, 1.0e4), -2.0 * pi),
+        # A range just under a full turn (URDF +-3.14): a hinge pressed 0.005 rad into its stop keeps its turn.
+        ((3.145, 0.5, -3.14, 3.14, 1.0e4), 3.145),
+        # The same range, in range but over half a turn from rest: the in-range turn wins over nearest rest.
+        ((-3.0, 0.5, -3.14, 3.14, 1.0e4), -3.0),
+    ]
+    inputs = wp.array([case for case, _ in cases], dtype=float, device=device)
+    result = wp.empty(len(cases), dtype=float, device=device)
+    wp.launch(_eval_anchor_hinge_angle_kernel, dim=len(cases), inputs=[inputs], outputs=[result], device=device)
+    np.testing.assert_allclose(result.numpy(), [expected for _, expected in cases], rtol=0.0, atol=1.0e-5)
 
 
 class TestSolverVBD(unittest.TestCase):
@@ -7564,6 +7612,12 @@ add_function_test(TestSolverVBD, "test_rigid_constraint_adjacency", _rigid_const
 
 add_function_test(TestSolverVBD, "test_rigid_hinge_multiturn_drive", _rigid_hinge_multiturn_drive, devices=devices)
 add_function_test(TestSolverVBD, "test_rigid_hinge_multiturn_limits", _rigid_hinge_multiturn_limits, devices=devices)
+add_function_test(
+    TestSolverVBD, "test_rigid_hinge_bounded_reset_hold", _rigid_hinge_bounded_reset_hold, devices=devices
+)
+add_function_test(
+    TestSolverVBD, "test_rigid_hinge_anchor_angle_selection", _rigid_hinge_anchor_angle_selection, devices=devices
+)
 add_function_test(
     TestSolverVBD,
     "test_body_particle_attachment_is_native_vbd",
@@ -7847,8 +7901,8 @@ add_function_test(
 )
 add_function_test(
     TestSolverVBD,
-    "test_two_particle_tile_solve_matches_legacy_bits",
-    _two_particle_tile_solve_matches_legacy_bits,
+    "test_two_particle_tile_solve_matches_scalar",
+    _two_particle_tile_solve_matches_scalar,
     devices=cuda_devices,
 )
 add_function_test(
@@ -7865,8 +7919,8 @@ add_function_test(
 )
 add_function_test(
     TestSolverVBD,
-    "test_tet_only_tile_solve_matches_legacy_bits",
-    _tet_only_tile_solve_matches_legacy_bits,
+    "test_tet_only_tile_solve_matches_scalar",
+    _tet_only_tile_solve_matches_scalar,
     devices=cuda_devices,
 )
 add_function_test(
@@ -7919,8 +7973,8 @@ add_function_test(
 )
 add_function_test(
     TestSolverVBD,
-    "test_contact_damping_bidirectional_damps_separation",
-    _contact_damping_bidirectional_damps_separation,
+    "test_contact_damping_direction",
+    _contact_damping_direction,
     devices=devices,
 )
 add_function_test(
@@ -8391,7 +8445,6 @@ def _run_face_section2(device, shape_margin):
             state.particle_q,
             1.0,  # friction_epsilon
             False,  # rigid_body_particle_contact_use_log_barrier
-            False,  # contact_damping_bidirectional
             model.particle_radius,
             contacts.soft_contact_indices,
             contact_head,
@@ -9913,7 +9966,7 @@ def _run_vt_dat_row(
                 device=device,
             ),
             wp.array([[1.0, 1.0, 1.0]], dtype=wp.vec3, device=device),
-            wp.array([rigid_mesh.id], dtype=wp.uint64, device=device),
+            wp.array([rigid_mesh.id], dtype=wp.handle, device=device),
             wp.array(
                 [[world_origin, world_origin, world_origin + particle_z]],
                 dtype=wp.vec3,
@@ -9970,7 +10023,7 @@ def test_bvh_dat_uses_geometric_separator_for_back_facing_ee(test, device):
                 wp.array([-1], dtype=wp.int32, device=device),
                 wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
                 wp.array([[1.0, 1.0, 1.0]], dtype=wp.vec3, device=device),
-                wp.array([rigid_mesh.id], dtype=wp.uint64, device=device),
+                wp.array([rigid_mesh.id], dtype=wp.handle, device=device),
                 wp.array([pair_delta, pair_delta + np.array([0.0, 0.002, 0.0])], dtype=wp.vec3, device=device),
                 wp.array([displacement, displacement], dtype=wp.vec3, device=device),
                 wp.empty(0, dtype=wp.transform, device=device),

@@ -17,13 +17,13 @@ import warp as wp
 
 from ...core.types import override
 from ...sim import Model, ModelBuilder
+from ...utils.deprecation import warn_deprecation
 
 ###
 # Module interface
 ###
 
 __all__ = [
-    "CollisionDetectorConfig",
     "ConfigBase",
     "ConstrainedDynamicsConfig",
     "ConstraintStabilizationConfig",
@@ -169,6 +169,21 @@ def _apply_scc_scene_settings(model: Model, values: dict[str, Any]) -> None:
 ###
 
 
+def _warn_cull_speculative_contacts_deprecated() -> None:
+    warn_deprecation(
+        "ConstrainedDynamicsConfig.cull_speculative_contacts is deprecated in Newton 1.9 and has no effect; "
+        "use cull_unreachable_contacts, or set the contact gap of the shapes to zero to ignore all "
+        "speculative contacts."
+    )
+
+
+def _warn_compl_tolerance_deprecated() -> None:
+    warn_deprecation(
+        "PADMMSolverConfig.compl_tolerance is deprecated in Newton 1.9 and has no effect; "
+        "PADMM converges on its primal and dual residuals only."
+    )
+
+
 @dataclass
 class ConfigBase:
     """
@@ -205,153 +220,6 @@ class ConfigBase:
             TypeError: If any parameter is of an incorrect type.
         """
         pass
-
-
-@dataclass
-class CollisionDetectorConfig(ConfigBase):
-    """
-    A container to hold configurations for the internal collision detector used for contact generation.
-    """
-
-    pipeline: Literal["primitive", "unified"] = "unified"
-    """
-    The type of collision-detection pipeline to use, either `primitive` or `unified`.\n
-    Defaults to `unified`.
-    """
-
-    broadphase: Literal["nxn", "sap", "explicit"] = "explicit"
-    """
-    The broad-phase collision-detection to use (`nxn`, `sap`, or `explicit`).\n
-    Defaults to `explicit`.
-    """
-
-    bvtype: Literal["aabb", "bs"] = "aabb"
-    """
-    The type of bounding volume to use in the broad-phase.\n
-    Defaults to `aabb`.
-    """
-
-    max_contacts: int | None = None
-    """
-    Model-wide cap on contact buffer capacity during collision-detector
-    initialization.\n
-    When ``max_contacts_per_world`` is None, the geometry-based estimate is
-    capped at this value; otherwise this field is ignored.\n
-    Defaults to ``None``, leaving the geometry-based estimate uncapped.
-    """
-
-    max_contacts_per_world: int | None = None
-    """
-    Per-world contact buffer capacity override.\n
-    When set, allocates ``max_contacts_per_world`` contacts for every world
-    (``num_worlds * max_contacts_per_world`` total), bypassing the
-    geometry-based estimate and ``max_contacts``.\n
-    Defaults to ``None``.
-    """
-
-    max_contacts_per_pair: int | None = None
-    """
-    The maximum number of contacts to generate per candidate geom-pair.\n
-    Used to compute the total maximum contacts allocated for the model,
-    in conjunction with the total number of candidate geom-pairs.\n
-    Defaults to `DEFAULT_GEOM_PAIR_MAX_CONTACTS` (`12`) if unspecified.
-    """
-
-    max_triangle_pairs: int | None = None
-    """
-    The maximum number of triangle-primitive shape pairs to consider in the narrow-phase.\n
-    Used only when the model contains triangle meshes or heightfields.\n
-    Defaults to `DEFAULT_TRIANGLE_MAX_PAIRS` (`1_000_000`) if unspecified.
-    """
-
-    default_gap: float | None = None
-    """
-    The default detection gap [m] applied as a floor to per-geometry gaps.\n
-    Defaults to `DEFAULT_GEOM_PAIR_CONTACT_GAP` (`0.0`) if unspecified.
-    """
-
-    @override
-    @staticmethod
-    def register_custom_attributes(builder: ModelBuilder) -> None:
-        """
-        Registers custom attributes for the CollisionDetector solver config with the given builder.
-
-        Note: Currently, this class does not have any custom attributes registered,
-        as only those supported by the Kamino USD scene API have been included. More
-        will be added in the future as latter is being developed.
-
-        Args:
-            builder: The model builder instance with which to register the custom attributes.
-        """
-        pass  # TODO: Add custom attributes for the CD when supported by the Kamino USD scene API
-
-    @override
-    @staticmethod
-    def from_model(model: Model, **kwargs: dict[str, Any]) -> CollisionDetectorConfig:
-        """
-        Creates a :class:`CollisionDetectorConfig` by attempting to
-        parse custom attributes from a :class:`Model` if available.
-
-        Args:
-            model: The Newton model from which to parse configurations.
-        """
-        cfg = CollisionDetectorConfig(**kwargs)
-
-        # TODO: Implement these
-
-        # Return the fully constructed config with configurations
-        # parsed from the model's custom attributes if available,
-        # otherwise using defaults or provided kwargs.
-        return cfg
-
-    @override
-    def validate(self) -> None:
-        """
-        Validates the current values held by the :class:`CollisionDetectorConfig` instance.
-        """
-        # Import here to avoid module-level imports and circular dependencies
-        from ._src.geometry import BoundingVolumeType, BroadPhaseType, CollisionPipelineType  # noqa: PLC0415
-        from ._src.geometry.contacts import (  # noqa: PLC0415
-            DEFAULT_GEOM_PAIR_CONTACT_GAP,
-            DEFAULT_GEOM_PAIR_MAX_CONTACTS,
-            DEFAULT_TRIANGLE_MAX_PAIRS,
-        )
-
-        # Check that the string literals provided correspond to supported enum types, and raise an error if not
-        pipelines_supported = [e.name.lower() for e in CollisionPipelineType]
-        if self.pipeline not in pipelines_supported:
-            raise ValueError(f"Invalid CD pipeline type: {self.pipeline}. Valid options are: {pipelines_supported}")
-        broadphases_supported = [e.name.lower() for e in BroadPhaseType]
-        if self.broadphase not in broadphases_supported:
-            raise ValueError(
-                f"Invalid CD broad-phase type: {self.broadphase}. Valid options are: {broadphases_supported}"
-            )
-        bvtypes_supported = [e.name.lower() for e in BoundingVolumeType]
-        if self.bvtype not in bvtypes_supported:
-            raise ValueError(f"Invalid CD bounding-volume type: {self.bvtype}. Valid options are: {bvtypes_supported}")
-
-        # Ensure that max_contacts, if specified, is non-negative
-        if self.max_contacts is not None and self.max_contacts < 0:
-            raise ValueError(f"Invalid max_contacts: {self.max_contacts}. Must be non-negative.")
-        if self.max_contacts_per_world is not None and self.max_contacts_per_world < 0:
-            raise ValueError(f"Invalid max_contacts_per_world: {self.max_contacts_per_world}. Must be non-negative.")
-        if self.max_contacts_per_pair is not None and self.max_contacts_per_pair < 0:
-            raise ValueError(f"Invalid max_contacts_per_pair: {self.max_contacts_per_pair}. Must be non-negative.")
-        if self.max_triangle_pairs is not None and self.max_triangle_pairs < 0:
-            raise ValueError(f"Invalid max_triangle_pairs: {self.max_triangle_pairs}. Must be non-negative.")
-
-        # Check if optional arguments are specified and override with defaults if not
-        if self.max_contacts_per_pair is None:
-            self.max_contacts_per_pair = DEFAULT_GEOM_PAIR_MAX_CONTACTS
-        if self.max_triangle_pairs is None:
-            self.max_triangle_pairs = DEFAULT_TRIANGLE_MAX_PAIRS
-        if self.default_gap is None:
-            self.default_gap = DEFAULT_GEOM_PAIR_CONTACT_GAP
-
-    @override
-    def __post_init__(self):
-        """Post-initialization to validate configurations."""
-        self.validate()
 
 
 _CONSTRAINT_RECOVERY_FIELDS = (
@@ -457,7 +325,7 @@ class ConstraintStabilizationConfig(ConfigBase):
     the two shape materials. Compliance is added only to the normal row as
     ``1 / (dt * (k * position_dt + c))``, where ``position_dt`` is ``dt`` for
     Euler and ``dt / 2`` for Moreau's remaining pose update. Moreau evaluates the
-    violation at the midpoint and requires the internal collision detector.
+    violation at the midpoint and requires a solver-owned collision pipeline.
     Non-positive or infinite stiffness retains hard contact.
     Compliant contacts obtain their bounce from the spring-damper and ignore
     material restitution. Tangential rows retain the existing Coulomb law.
@@ -629,16 +497,33 @@ class ConstrainedDynamicsConfig(ConfigBase):
     Defaults to an empty dictionary.
     """
 
-    cull_speculative_contacts: bool = True
+    cull_unreachable_contacts: bool = True
     """
-    Whether to cull speculative contacts, i.e. external contacts separated by more than
-    :attr:`ConstraintStabilizationConfig.delta`, in the dynamics solve.
-    These contacts have occasionally led to numerical instabilities, and
-    can yield inaccurate restitutive impacts.
+    Whether to cull the speculative contacts, i.e. the external contacts separated by more than
+    :attr:`ConstraintStabilizationConfig.delta`, that cannot close their gap within the step.
 
-    The LOX backend keeps speculative contacts independently of this setting:
-    its contact law lets a separated contact close its gap within the step.
+    A contact is kept if its gap beyond :attr:`ConstraintStabilizationConfig.delta` is at most
+    ``dt * (2 * v_a + 1 m/s)``, where ``v_a`` is the normal approach velocity of its points at the poses
+    where it was detected, i.e. the start poses, or the midpoint poses with the ``"moreau"`` integrator.
+    The others would carry no impulse, but their large gap-closing velocity can prevent
+    PADMM from converging. To ignore all speculative contacts instead, set the contact gap of the shapes
+    to zero.
+
+    The LOX backend keeps all speculative contacts independently of this setting.
+    Defaults to `True`.
     """
+
+    @property
+    def cull_speculative_contacts(self) -> bool:
+        """
+        Deprecated, has no effect; see :attr:`cull_unreachable_contacts`.
+        """
+        _warn_cull_speculative_contacts_deprecated()
+        return False
+
+    @cull_speculative_contacts.setter
+    def cull_speculative_contacts(self, value: bool) -> None:
+        _warn_cull_speculative_contacts_deprecated()
 
     @override
     @staticmethod
@@ -737,16 +622,11 @@ class PADMMSolverConfig:
 
     - `"standard"`: The ADMM residual `eta * (x - x_p) + rho * (y - y_p)`, with the penalty `rho` of each row.
     - `"delassus"`: The change `D @ (x - x_p)` of the constraint-space velocity, which ignores the drift of
-      the impulses along the null space of the Delassus matrix, e.g. due to redundant constraints.
+      the impulses along the null space of the Delassus matrix, e.g. due to redundant constraints. It is zero
+      on the joint rows dropped by `detect_redundant_kinematics`, whose velocity follows from the kept rows.
 
     Both are scaled by the inverse preconditioner. The setting of the first world applies to all worlds.
     The `"standard"` residual is always used with iterative linear solvers. Defaults to `"delassus"`.
-    """
-
-    compl_tolerance: float = 1e-6
-    """
-    The target tolerance on the complementarity residual `r_compl`.\n
-    Must be greater than zero. Defaults to `1e-6`.
     """
 
     restart_tolerance: float = 0.999
@@ -876,37 +756,57 @@ class PADMMSolverConfig:
     Defaults to `key_and_position`.
     """
 
+    contact_primal_relative_tolerance: float = field(default=3e-7, kw_only=True)
+    """
+    Relative primal tolerance of the contact constraints. The primal residual of each contact is tested
+    against ``primal_tolerance + contact_primal_relative_tolerance * |z|``, where ``|z|`` is the largest
+    component of its dual variable, i.e. of its augmented velocity in preconditioned units. To keep the
+    reported primal residual comparable to ``primal_tolerance``, the residual of each contact is scaled by
+    ``primal_tolerance / (primal_tolerance + contact_primal_relative_tolerance * |z|)``. The balanced
+    penalty update also uses this scaled residual.
+
+    The float32 rounding of the dual variable bounds the primal residual from below by a few ulps of ``|z|``,
+    e.g. on speculative contacts at small time steps. The default of about ``2.5`` float32 epsilons should not
+    need to be changed. Ignored with a zero `primal_tolerance`. The setting of the first world applies to all
+    worlds. Must be non-negative. Defaults to `3e-7`.
+    """
+
     detect_redundant_kinematics: bool = field(default=True, kw_only=True)
     """
     Whether to drop the numerically redundant kinematic joint constraints, e.g. of closed kinematic loops,
     which make the Delassus matrix singular and can prevent convergence.
 
-    The dropped rows carry no impulse, while the kept rows still enforce all joint constraints, so the motion
-    is unchanged. The detection only runs for models with closed kinematic loops, and is turned off with
-    iterative linear solvers. See :class:`RedundantRowShift` for details.
+    The kept rows still enforce all joint constraints, so the motion is unchanged, and the `"delassus"` dual
+    residual excludes the dropped rows. The dropped rows carry no impulse, up to the disagreement of their
+    velocity targets with those of the kept rows, e.g. from the position errors of nearly redundant rows. The
+    detection only runs for models with closed kinematic loops, and is turned off with iterative linear
+    solvers. See :class:`RedundantRowShift` for details.
 
-    The setting of the first world applies to all worlds. Defaults to `True`.
+    Must be the same in all worlds. Defaults to `True`.
     """
 
     redundant_kinematics_pivot_threshold: float = field(default=1e-5, kw_only=True)
     """
     The relative pivot below which `detect_redundant_kinematics` drops a kinematic joint constraint.
 
-    The relative pivot does not depend on the units or the scaling of the rows, and the default should not
-    need to be changed. The setting of the first world applies to all worlds. Must be in the range (0, 1).
-    Defaults to `1e-5`.
+    The relative pivot does not depend on the units or the scaling of the rows whose Delassus diagonal exceeds
+    float32 epsilon, about 1.2e-7, and the default should not need to be changed. Must be the same in all
+    worlds, and in the range (0, 1). Defaults to `1e-5`.
     """
 
-    reuse_redundant_kinematics_set: bool = field(default=True, kw_only=True)
+    redundant_kinematics_update: Literal["once", "checked", "always"] = field(default="checked", kw_only=True)
     """
-    Whether to keep the kinematic joint constraints dropped at the previous step while they remain valid.
+    When `detect_redundant_kinematics` updates the dropped kinematic joint constraints.
 
-    The dropped rows are checked at every step, and only the worlds that fail the check repeat the detection,
-    which avoids most of its cost. Disabling the reuse is mostly useful for debugging. With the `LLTB` and
-    `LLTBRCM` linear solvers, the check reads the Cholesky factor of the Delassus matrix, which can keep a row
-    dropped for a few steps after it became independent. See :class:`RedundantRowShift` for details.
+    - `"once"`: Detect them at the default state of the model when creating the solver, and keep them, also
+      across resets, or until the joints or the default pose change in the model. The default state must not
+      be singular, and the dropped rows are wrong at singular configurations, e.g. a straightened loop, where
+      the solver may not converge.
+    - `"checked"`: Check the dropped rows at every step, and repeat the detection in the worlds that fail,
+      which avoids most of its cost. See :class:`RedundantRowShift` for details.
+    - `"always"`: Repeat the detection at every step, mostly useful for debugging.
 
-    The setting of the first world applies to all worlds. Defaults to `True`.
+    Must be the same in all worlds. Defaults to `"checked"`.
     """
 
     unpenalized_bilateral_rows: bool = field(default=True, kw_only=True)
@@ -918,6 +818,21 @@ class PADMMSolverConfig:
     constraints, i.e. a system without redundant kinematic constraints, or `detect_redundant_kinematics`.
     Turned off with iterative linear solvers. Defaults to `True`.
     """
+
+    @property
+    def compl_tolerance(self) -> float:
+        """
+        Deprecated, has no effect.
+
+        The convergence test no longer checks the complementarity of the slack and dual variables, which the
+        projection makes exactly complementary, so that it only vanishes with the primal residual.
+        """
+        _warn_compl_tolerance_deprecated()
+        return float("inf")
+
+    @compl_tolerance.setter
+    def compl_tolerance(self, value: float) -> None:
+        _warn_compl_tolerance_deprecated()
 
     @override
     @staticmethod
@@ -972,6 +887,7 @@ class PADMMSolverConfig:
                 usd_attribute_name="newton:kamino:padmm:dualTolerance",
             )
         )
+        # Has no effect, since PADMM converges on its primal and dual residuals only
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="padmm_complementarity_tolerance",
@@ -1030,8 +946,6 @@ class PADMMSolverConfig:
                 cfg.primal_tolerance = float(kamino_attrs.padmm_primal_tolerance.numpy()[0])
             if hasattr(kamino_attrs, "padmm_dual_tolerance"):
                 cfg.dual_tolerance = float(kamino_attrs.padmm_dual_tolerance.numpy()[0])
-            if hasattr(kamino_attrs, "padmm_complementarity_tolerance"):
-                cfg.compl_tolerance = float(kamino_attrs.padmm_complementarity_tolerance.numpy()[0])
             if hasattr(kamino_attrs, "padmm_warmstarting"):
                 cfg.warmstart_mode = kamino_attrs.padmm_warmstarting[0]
             if hasattr(kamino_attrs, "padmm_use_acceleration"):
@@ -1056,8 +970,11 @@ class PADMMSolverConfig:
             raise ValueError(f"Invalid primal tolerance: {self.primal_tolerance}. Must be non-negative.")
         if self.dual_tolerance < 0.0:
             raise ValueError(f"Invalid dual tolerance: {self.dual_tolerance}. Must be non-negative.")
-        if self.compl_tolerance < 0.0:
-            raise ValueError(f"Invalid complementarity tolerance: {self.compl_tolerance}. Must be non-negative.")
+        if self.contact_primal_relative_tolerance < 0.0:
+            raise ValueError(
+                f"Invalid contact primal relative tolerance: {self.contact_primal_relative_tolerance}. "
+                "Must be non-negative."
+            )
         if not (0.0 <= self.restart_tolerance < 1.0):
             raise ValueError(f"Invalid restart tolerance: {self.restart_tolerance}. Must be in the range [0.0, 1.0).")
         if self.eta <= 0.0:
@@ -1088,6 +1005,11 @@ class PADMMSolverConfig:
             raise ValueError(
                 f"Invalid redundant kinematics pivot threshold: {self.redundant_kinematics_pivot_threshold}. "
                 "Must be in the range (0, 1)."
+            )
+        if self.redundant_kinematics_update not in ("once", "checked", "always"):
+            raise ValueError(
+                f"Invalid redundant kinematics update: {self.redundant_kinematics_update}. "
+                "Must be one of ['once', 'checked', 'always']."
             )
         if self.dual_residual_mode not in ("standard", "delassus"):
             raise ValueError(
@@ -1315,6 +1237,44 @@ class SCCSolverConfig:
     Defaults to an empty dictionary.
     """
 
+    detect_redundant_kinematics: bool = field(default=False, kw_only=True)
+    """
+    Whether to drop the numerically redundant kinematic joint constraints, e.g. of closed kinematic loops,
+    which make the bilateral block singular and give its direct solve large internal-stress impulses.
+
+    The kept rows still enforce all joint constraints, so the motion is unchanged. The dropped rows carry no
+    impulse, up to the disagreement of their velocity targets with those of the kept rows, e.g. from the
+    position errors of nearly redundant rows. The detection only runs for models with closed kinematic loops,
+    but the kinematic rows of all models then skip the small diagonal floor of the bilateral block, which
+    reduces the joint drift. Very complex mechanisms that pass through singular configurations can lose the
+    closure of their loops. See :class:`RedundantRowShift` for details. Must be the same in all worlds.
+    Defaults to `False`.
+    """
+
+    redundant_kinematics_pivot_threshold: float = field(default=1e-5, kw_only=True)
+    """
+    The relative pivot below which `detect_redundant_kinematics` drops a kinematic joint constraint.
+
+    The relative pivot does not depend on the units or the scaling of the rows whose Delassus diagonal exceeds
+    float32 epsilon, about 1.2e-7, and the default should not need to be changed. Must be the same in all
+    worlds, and in the range (0, 1). Defaults to `1e-5`.
+    """
+
+    redundant_kinematics_update: Literal["once", "checked", "always"] = field(default="once", kw_only=True)
+    """
+    When `detect_redundant_kinematics` updates the dropped kinematic joint constraints.
+
+    - `"once"`: Detect them at the default state of the model when creating the solver, and keep them, also
+      across resets, or until the joints or the default pose change in the model. This skips the detection
+      during steps, but the default state must not be singular, and the dropped rows are wrong at singular
+      configurations, e.g. a straightened loop, where the rows that become redundant carry large internal
+      stresses as without the detection.
+    - `"checked"`: Check the dropped rows at every step, and repeat the detection in the worlds that fail.
+    - `"always"`: Repeat the detection at every step, mostly useful for debugging.
+
+    Must be the same in all worlds. Defaults to `"once"`.
+    """
+
     warmstart_mode: Literal["none", "internal", "containers"] = "containers"
     """
     Warmstart mode to be used for the SCC solver.
@@ -1401,6 +1361,16 @@ class SCCSolverConfig:
             raise ValueError(
                 f"Invalid bilateral solver type: {self.bilateral_solver_type}. Must be one of ['LLTB', 'LLTBRCM', 'LDL']."
             )
+        if not 0.0 < self.redundant_kinematics_pivot_threshold < 1.0:
+            raise ValueError(
+                f"Invalid redundant kinematics pivot threshold: {self.redundant_kinematics_pivot_threshold}. "
+                "Must be in the range (0, 1)."
+            )
+        if self.redundant_kinematics_update not in ("once", "checked", "always"):
+            raise ValueError(
+                f"Invalid redundant kinematics update: {self.redundant_kinematics_update}. "
+                "Must be one of ['once', 'checked', 'always']."
+            )
         WarmStartMode.from_string(self.warmstart_mode)
         WarmstarterContacts.Method.from_string(self.contact_warmstart_method)
         implemented_contact_warmstart_methods = {
@@ -1435,7 +1405,7 @@ class LOXSolverConfig:
     Unlike the PADMM and SCC backends, LOX advances kinematic bodies, and massless bodies
     whose only joints are free joints to the world, with their velocity in ``state_in.body_qd``.
     Bodies welded to a kinematic body move rigidly with it. LOX keeps speculative contacts
-    regardless of :attr:`ConstrainedDynamicsConfig.cull_speculative_contacts`.
+    regardless of :attr:`ConstrainedDynamicsConfig.cull_unreachable_contacts`.
     It solves its own primal problem, so ``sparse_dynamics`` and the linear solver and
     preconditioning settings of :class:`ConstrainedDynamicsConfig` only affect the dual
     problem of the optional solution metrics, and it always warm-starts from its containers.
@@ -1614,9 +1584,8 @@ class LOXSolverConfig:
     [N/m] become implicit spring-dampers with the damping ``d`` [N s/m] of
     :attr:`~newton.Contacts.rigid_contact_damping`: they add ``1 / (dt (k dt + d))``
     to their normal contact operator, recover the fraction ``k dt / (k dt + d)`` of
-    their penetration per step, and ignore restitution. Other contacts, and contacts
-    detected by Kamino's own collision pipelines, remain hard. :class:`~newton.CollisionPipeline`
-    provides per-contact stiffness only for hydroelastic contacts.
+    their penetration per step, and ignore restitution. Other contacts remain hard.
+    :class:`~newton.CollisionPipeline` provides per-contact stiffness only for hydroelastic contacts.
     This option requires the LOX backend. For PADMM and SCC, use
     ``constraints.contact_compliance``, which also falls back to shape materials.
     """
@@ -1672,7 +1641,7 @@ class LOXSolverConfig:
         regardless of the shapes' friction modes.
 
     Uses shape ``mu_torsional`` and ``mu_rolling`` coefficients [m], mixed between the two
-    shapes like the sliding friction for Newton contacts, and averaged for Kamino's unified pipeline.
+    shapes like the sliding friction.
     All friction components share one elliptic friction budget. Zero angular coefficients
     retain the 3D path.
     """
@@ -1932,9 +1901,9 @@ class ForwardKinematicsSolverConfig:
 
     add_axis_joints: bool = True
     """
-    Whether to automatically add axis joints to take out superfluous DoFs at tie rods (i.e. bodies
-    between two passive spherical or gimbal joints, that may rotate freely about the connecting axis),
-    that otherwise render the FK problem ill-posed.
+    Whether to add axis joints that remove free rotation about the anchor line of a tie rod.
+    Both ends must have three rotational DoFs and be passive in FK. Free joints and D6 joints
+    with all six DoFs are excluded.
     Defaults to `True`.
     """
 
@@ -2069,7 +2038,7 @@ class ForwardKinematicsSolverConfig:
 @dataclass
 class MaterialManagerConfig(ConfigBase):
     """
-    A container to hold configurations for the internal material manager and material property mixing.
+    Configure contact material property mixing for Newton-generated contacts.
     """
 
     friction_mix_mode: Literal["average", "multiply", "max", "min", "geometric_average"] = "average"
@@ -2097,7 +2066,7 @@ class MaterialManagerConfig(ConfigBase):
         Args:
             builder: The model builder instance with which to register the custom attributes.
         """
-        pass  # TODO: Add custom attributes for the MaterialManager when supported by the Kamino USD scene API
+        pass
 
     @override
     @staticmethod

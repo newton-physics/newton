@@ -32,7 +32,7 @@ from ..geometry.contact_reduction_body_pairs import (
     build_group_reduction_config,
     build_reduction_groups,
 )
-from ..geometry.contact_reduction_global import CONTACT_ID_BITS, MAX_GROUP_ID
+from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.kernels import create_soft_contacts
@@ -58,14 +58,23 @@ from ..geometry.support_function import (
 )
 from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
+from ..geometry.utils import WARP_DETERMINISM_OFF, resolve_deterministic_mode
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
+from ..sim.enums import BodyFlags
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
+    _shape_contact_pair_broad_phase_topology,
     _shape_contact_pair_count_for_mask,
     _shape_contact_pair_counts,
     _shape_contact_pair_override,
+    _shape_contact_pair_sums_per_shape,
 )
 from ..sim.state import State
+from ..utils.deprecation import warn_deprecation
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 if TYPE_CHECKING:
     from ..solvers.coupled.model_view import ModelView
@@ -96,10 +105,8 @@ class _VariantOptions:
     """
 
     shape_count: int
-    row_shapes: np.ndarray
-    """Variant row of each option."""
-    variant_shapes: np.ndarray
-    """Variant shape of each option."""
+    set_options: list[tuple[np.ndarray, np.ndarray, np.ndarray]]
+    """Per variant set, its bodies' first rows and each option's row offset and variant shape."""
     variant_types: np.ndarray
     """Shape type of each variant shape."""
     variant_collides: np.ndarray
@@ -110,7 +117,8 @@ class _VariantOptions:
     def any(self, variant_mask: np.ndarray) -> np.ndarray:
         """Per shape, whether it is a variant row that can hold a variant shape in ``variant_mask``."""
         mask = np.zeros(self.shape_count, dtype=bool)
-        mask[self.row_shapes[variant_mask[self.variant_shapes]]] = True
+        for row_starts, offsets, options in self.set_options:
+            mask[row_starts[:, None] + np.unique(offsets[variant_mask[options]])] = True
         return mask
 
     def may_be(self, shape_types: np.ndarray, types: tuple[int, ...], colliding_only: bool = True) -> np.ndarray:
@@ -123,18 +131,23 @@ class _VariantOptions:
     def reachable(self, shape_mask: np.ndarray) -> np.ndarray:
         """Per variant shape, whether a variant row in ``shape_mask`` can hold it."""
         mask = np.zeros(len(self.variant_types), dtype=bool)
-        mask[self.variant_shapes[shape_mask[self.row_shapes]]] = True
+        for row_starts, offsets, options in self.set_options:
+            offset_values, option_offset = np.unique(offsets, return_inverse=True)
+            offset_in_mask = shape_mask[row_starts[:, None] + offset_values].any(axis=0)
+            mask[options[offset_in_mask[option_offset]]] = True
         return mask
 
     def type_bits(self) -> tuple[np.ndarray, np.ndarray]:
         """Variant rows and, for each, a bit per type of the colliding variant shapes it can hold."""
         bits = np.zeros(self.shape_count, dtype=np.int64)
-        option_bits = np.where(
-            self.variant_collides[self.variant_shapes],
-            np.left_shift(1, self.variant_types[self.variant_shapes].astype(np.int64)),
-            0,
-        )
-        np.bitwise_or.at(bits, self.row_shapes, option_bits)
+        for row_starts, offsets, options in self.set_options:
+            option_bits = np.where(
+                self.variant_collides[options], np.left_shift(1, self.variant_types[options].astype(np.int64)), 0
+            )
+            offset_values, option_offset = np.unique(offsets, return_inverse=True)
+            offset_bits = np.zeros(len(offset_values), dtype=np.int64)
+            np.bitwise_or.at(offset_bits, option_offset, option_bits)
+            bits[row_starts[:, None] + offset_values] |= offset_bits
         rows = np.flatnonzero(self.row_mask)
         return rows, bits[rows]
 
@@ -143,14 +156,14 @@ def _variant_options(model: Model) -> _VariantOptions | None:
     """The variant shapes the model's variant rows can hold, or ``None`` without variant rows."""
     if not model._has_variant_rows:
         return None
-    row_shapes, variant_shapes = model._variant_row_options()
+    set_options = model._variant_set_options()
     row_mask = np.zeros(model.shape_count, dtype=bool)
-    row_mask[row_shapes] = True
+    for row_starts, offsets, _options in set_options:
+        row_mask[row_starts[:, None] + np.unique(offsets)] = True
     geometry = model._variant_shape_geometry
     return _VariantOptions(
         shape_count=model.shape_count,
-        row_shapes=row_shapes,
-        variant_shapes=variant_shapes,
+        set_options=set_options,
         variant_types=geometry["shape_type"].numpy(),
         variant_collides=(geometry["shape_flags"].numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0,
         row_mask=row_mask,
@@ -369,7 +382,7 @@ def _mesh_surface_velocity(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
 ) -> wp.vec3:
     """Interpolate a mesh shape's local surface velocity at a world-space point."""
@@ -377,7 +390,7 @@ def _mesh_surface_velocity(
         return wp.vec3(0.0)
 
     mesh_id = shape_source_ptr[shape]
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return wp.vec3(0.0)
 
     scale = shape_scale[shape]
@@ -403,7 +416,7 @@ def eval_rigid_contact_surface_velocities(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
     contact_surface_velocity: wp.array[wp.vec3],
 ):
@@ -440,6 +453,13 @@ def _record_reduction_overflow(
         overflow[0] = 1
 
 
+@wp.kernel(enable_backward=False)
+def _record_body_pair_fallback(group_fallback: wp.array[wp.int32], fallback: wp.array[wp.int32]):
+    """Raise the contact stream's fallback flag if body-pair reduction fell back this pass."""
+    if group_fallback[0] != 0:
+        fallback[0] = 1
+
+
 _EMPTY_AABB_EXTENT = wp.constant(1.0e30)
 _TETRAHEDRON_AABB_MIN_SHAPE_COUNT = 128
 
@@ -448,7 +468,10 @@ _TETRAHEDRON_AABB_MIN_SHAPE_COUNT = 128
 def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
     """Specialize tetrahedral bounds without changing other pipelines' kernel body."""
 
-    @wp.kernel(enable_backward=False, module=f"compute_shape_aabbs_{tight_tetrahedra}")
+    kernel_module = f"compute_shape_aabbs_{tight_tetrahedra}"
+    wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+
+    @wp.kernel(enable_backward=False, module=kernel_module)
     def compute_shape_aabbs(
         body_q: wp.array[wp.transform],
         shape_transform: wp.array[wp.transform],
@@ -456,7 +479,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
         shape_collision_radius: wp.array[float],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_margin: wp.array[float],
         shape_gap: wp.array[float],
         shape_collision_aabb_lower: wp.array[wp.vec3],
@@ -673,7 +696,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             shape_data.auxiliary = wp.vec3(0.0, 0.0, 0.0)
             shape_data.center = wp.vec3(0.0, 0.0, 0.0)
 
-            # For CONVEX_MESH, pack the mesh pointer
+            # For CONVEX_MESH, pack the mesh ID.
             if geo_type == GeoType.CONVEX_MESH:
                 shape_data.auxiliary = pack_mesh_ptr(shape_source_ptr[shape_id])
 
@@ -1060,15 +1083,42 @@ def _estimate_rigid_contact_max_per_world(model: Model | ModelView, rigid_contac
     """
     if rigid_contact_max <= 0 or model.shape_contact_pair_count == 0:
         return 0
+    contacts = _estimate_rigid_contacts_per_pair_world(model)
+    return min(rigid_contact_max, int(contacts[0] + np.max(contacts[1:], initial=0)))
 
-    counts = _shape_contact_pair_counts(model)
+
+def _estimate_rigid_contacts_per_pair_world(
+    model: Model | ModelView, shape_mask: np.ndarray | None = None
+) -> np.ndarray:
+    """Estimate the contacts of the shape pairs of each world, global pairs (slot zero) first.
+
+    A pair belongs to the world of its local shape. ``shape_mask`` keeps only the pairs whose two shapes are selected.
+    """
     is_mesh = _shape_may_be_mesh(model, model.shape_type.numpy(), _variant_options(model))
-    primitive_counts = _shape_contact_pair_counts(model, shape_mask=~is_mesh) if is_mesh.any() else counts
-    contacts = (
+    counts = _shape_contact_pair_counts(model, shape_mask=shape_mask)
+    primitive = ~is_mesh if shape_mask is None else np.asarray(shape_mask, dtype=bool) & ~is_mesh
+    primitive_counts = _shape_contact_pair_counts(model, shape_mask=primitive) if is_mesh.any() else counts
+    return (
         primitive_counts * _RIGID_CONTACTS_PER_PRIMITIVE_PAIR
         + (counts - primitive_counts) * _RIGID_CONTACTS_PER_MESH_PAIR
     )
-    return min(rigid_contact_max, int(contacts[0] + np.max(contacts[1:], initial=0)))
+
+
+def _estimate_rigid_contacts_per_shape(
+    model: Model | ModelView, shapes: np.ndarray, partner_mask: np.ndarray | None = None, *, keys=None
+) -> np.ndarray:
+    """Estimate the contacts of each listed shape's pairs with the shapes ``partner_mask`` selects, of equal ``keys``."""
+    is_mesh = _shape_may_be_mesh(model, model.shape_type.numpy(), _variant_options(model))
+    weights = np.array(
+        [
+            [_RIGID_CONTACTS_PER_PRIMITIVE_PAIR, _RIGID_CONTACTS_PER_MESH_PAIR],
+            [_RIGID_CONTACTS_PER_MESH_PAIR, _RIGID_CONTACTS_PER_MESH_PAIR],
+        ],
+        dtype=np.int64,
+    )
+    return _shape_contact_pair_sums_per_shape(
+        model, shapes, partner_mask, keys=keys, categories=is_mesh.astype(np.int64), weights=weights
+    )
 
 
 # Mesh-like pairs (mesh, heightfield, planar SDF) feed the triangle-pair buffer and the
@@ -1280,12 +1330,12 @@ def _resolve_auto_triangle_pairs(
 ) -> int:
     """Apply route limits to an automatic estimate and warn about clipping or large allocations."""
     capacity = estimate.capacity
-    # Deterministic reduction packs reducer buffer indices into CONTACT_ID_BITS.
-    packing_limit = (1 << int(CONTACT_ID_BITS)) - 1
+    # Deterministic reduction packs reducer buffer indices into at most MAX_CONTACT_ID_BITS.
+    packing_limit = MAX_DETERMINISTIC_CONTACTS
     if has_reducer and deterministic and capacity > packing_limit:
         warnings.warn(
             f"CollisionPipeline estimated max_triangle_pairs={capacity:,} but deterministic contact reduction "
-            f"(deterministic=True or contact matching) supports at most {packing_limit:,}, so mesh contacts may "
+            f"(deterministic=RUN_TO_RUN or contact matching) supports at most {packing_limit:,}, so mesh contacts may "
             "be dropped. Split the worlds across pipelines, or disable determinism and contact matching if "
             "acceptable.",
             NewtonWarning,
@@ -1724,6 +1774,38 @@ def _warn_full_surface_fallbacks(model: Model, capable: np.ndarray) -> None:
     )
 
 
+def _immovable_shapes(model: Model) -> np.ndarray | None:
+    """Return the mask of static and kinematic shapes, or ``None`` when no shape is kinematic."""
+    shape_body = model.shape_body.numpy()
+    attached = shape_body >= 0
+    kinematic = np.zeros(len(shape_body), dtype=bool)
+    if model.body_count:
+        kinematic[attached] = (model.body_flags.numpy()[shape_body[attached]] & int(BodyFlags.KINEMATIC)) != 0
+    return kinematic | ~attached if kinematic.any() else None
+
+
+def _immovable_shape_pair_count(
+    model: Model,
+    immovable: np.ndarray,
+    shape_pairs: np.ndarray | None,
+    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | None,
+) -> int:
+    """Count the pairs of two ``immovable`` shapes in the host list ``shape_pairs``, or that NXN and SAP test."""
+    if shape_pairs is None:
+        # The broad phases read collision groups and flags as they are now, not as finalized.
+        shape_flags = model.shape_flags.numpy()
+        if broad_phase is not None:
+            # A supplied broad phase tests the shapes it was built with, whatever the model's flags are.
+            shape_flags = np.zeros_like(shape_flags)
+            shape_flags[broad_phase.world_index_map.numpy()] = int(ShapeFlags.COLLIDE_SHAPES)
+        topology = _shape_contact_pair_broad_phase_topology(model, shape_flags=shape_flags)
+        return int(topology.count_pairs(immovable).sum())
+    first, second = shape_pairs.T
+    shape_body = model.shape_body.numpy()
+    both_immovable = immovable[first] & immovable[second] & (shape_body[first] != shape_body[second])
+    return int(np.count_nonzero(both_immovable))
+
+
 class CollisionPipeline:
     """
     Full-featured collision pipeline with GJK/MPR narrow phase and pluggable broad phase.
@@ -1784,12 +1866,14 @@ class CollisionPipeline:
         """
         hashtable_size_factor: float = 1.0
         """Multiplier on the group-table capacity, which is derived from the model's contact-pair topology
-        rather than from ``max_triangle_pairs``.  If the table is too small, the affected frames keep every
-        primitive and convex contact, so ``rigid_contact_count`` stays near its unreduced value."""
+        rather than from ``max_triangle_pairs``.  If the table is too small, the affected frames write their
+        primitive and convex contacts unreduced, so ``rigid_contact_count`` stays near its unreduced value; such a
+        frame sets :attr:`newton.Contacts.body_pair_reduction_fallback` and prints a warning once."""
         material_attributes: tuple[str, ...] | None = None
         """Per-shape custom attributes, by full name such as ``"steel:min_torsional_patch_radius"``, that
         must also match for shapes on one body to share a group.  ``None`` uses every per-shape custom
-        attribute the model registers."""
+        array attribute the model registers; string attributes, such as shape names, only split
+        groups when named here."""
 
         def __post_init__(self):
             """Validate configuration before any device allocation."""
@@ -1822,7 +1906,7 @@ class CollisionPipeline:
         rigid_contact_max: int | None = None,
         max_triangle_pairs: int | None = None,
         shape_pairs_filtered: wp.array[wp.vec2i] | None = None,
-        include_static_kinematic_pairs: bool = True,
+        include_static_kinematic_pairs: bool | None = None,
         soft_contact_max: int | None = None,
         soft_contact_gap: float | None = None,
         enable_rigid_soft_full_surface_contact: bool = False,
@@ -1835,7 +1919,7 @@ class CollisionPipeline:
         narrow_phase: NarrowPhase | None = None,
         sdf_hydroelastic_config: HydroelasticSDF.Config | None = None,
         shape_pairs_max: int | None = None,
-        deterministic: bool = False,
+        deterministic: wp.DeterministicMode | None = None,
         contact_matching: Literal["disabled", "latest", "sticky"] = "disabled",
         contact_matching_pos_threshold: float = 0.0005,
         contact_matching_normal_dot_threshold: float = 0.995,
@@ -1884,11 +1968,12 @@ class CollisionPipeline:
                 even when ``model.shape_contact_pairs`` has already been built.
                 The estimate never falls below 1,000,000 and warns when its
                 buffers require at least 256 MiB. With deterministic contact
-                reduction (``deterministic=True`` or contact matching) it is
-                limited to ``2**20 - 1`` and warns when that drops part of the
-                estimate. It is a heuristic that assumes small contact patches,
-                so dense meshes under convex shapes may still need an explicit
-                value. Ignored when ``narrow_phase`` is provided.
+                reduction (``deterministic=RUN_TO_RUN`` or contact matching) it is
+                limited to ``2**24 - 1`` (16,777,215), the largest buffer that the
+                24-bit contact IDs of the deterministic packing can index, and warns
+                when that drops part of the estimate. It is a heuristic that assumes
+                small contact patches, so dense meshes under convex shapes may still
+                need an explicit value. Ignored when ``narrow_phase`` is provided.
             contact_reduction_hashtable_size_factor: Multiplier applied to
                 ``max_triangle_pairs`` when allocating the global contact
                 reduction hashtable. Increase this if hashtable fill/failure
@@ -1939,8 +2024,13 @@ class CollisionPipeline:
                 and specialize internal buffers at construction, so do not modify or resize the
                 array while the pipeline is in use. Rebuild the pipeline after changing the pairs.
             include_static_kinematic_pairs: Whether to generate contacts for static-kinematic and
-                kinematic-kinematic pairs. Set to ``False`` to filter those pairs. Static-static pairs are
-                always filtered. Defaults to ``True`` for backward compatibility.
+                kinematic-kinematic pairs, which contacts cannot move. Set to ``False`` to filter
+                those pairs. Static-static pairs are always filtered. ``None`` (default) generates them.
+
+                .. deprecated:: 1.9
+                    Omitting the argument is deprecated for a model that has such pairs when the
+                    pipeline is constructed: the default will change to ``False``. Pass ``True``
+                    to keep their contacts.
             sdf_hydroelastic_config: Configuration for hydroelastic collision
                 handling. Defaults to None.
             shape_pairs_max: Override for the broad-phase candidate-pair
@@ -1958,14 +2048,27 @@ class CollisionPipeline:
                 ``"explicit"`` mode (which uses the filtered pair list
                 length directly) and for expert paths that pass a
                 pre-built ``narrow_phase``.
-            deterministic: Sort contacts after the narrow phase so that results
-                are independent of GPU thread scheduling. This also enables
-                deterministic hydroelastic accumulation and contact allocation.
-                Adds a radix sort + gather pass. Limits the shape count; see
-                :ref:`Deterministic Contacts`.
+            deterministic: Run-to-run determinism of contact generation and
+                ordering. Pass a :class:`warp.DeterministicMode`, or ``None``
+                (default) to inherit ``wp.config.deterministic``, which defaults
+                to ``NOT_GUARANTEED``. With ``RUN_TO_RUN`` contacts are sorted
+                after the narrow phase so that results are independent of GPU
+                thread scheduling, and hydroelastic accumulation and contact
+                allocation become deterministic. Adds a radix sort + gather
+                pass. Limits the shape count; see :ref:`Deterministic Contacts`.
+                ``GPU_TO_GPU`` is not supported: passing it raises
+                :class:`ValueError`, and an inherited one emits a
+                :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
+                The ``deterministic`` attribute holds the mode that runs.
+
+                .. deprecated:: 1.9
+                    Passing a ``bool`` is deprecated; pass
+                    ``wp.DeterministicMode.RUN_TO_RUN`` for ``True`` and
+                    ``wp.DeterministicMode.NOT_GUARANTEED`` for ``False``.
             contact_matching: Frame-to-frame contact matching mode.  One of
                 ``"disabled"``, ``"latest"``, or ``"sticky"``.  Any
-                non-disabled mode implies ``deterministic=True``, including
+                non-disabled mode implies
+                ``deterministic=wp.DeterministicMode.RUN_TO_RUN``, including
                 its shape-count limit, and populates
                 :attr:`Contacts.rigid_contact_match_index`.
                 Defaults to ``"disabled"``.
@@ -2062,9 +2165,11 @@ class CollisionPipeline:
                 f"got {speculative_contact_gap_max!r}"
             )
 
+        deterministic_mode = resolve_deterministic_mode(deterministic, "CollisionPipeline")
         # Any non-disabled matching mode implies deterministic sorting.
         if matching_enabled:
-            deterministic = True
+            deterministic_mode = wp.DeterministicMode.RUN_TO_RUN
+        deterministic = deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED
 
         mode_from_broad_phase: str | None = None
         broad_phase_instance: BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseExplicit | None = None
@@ -2128,10 +2233,15 @@ class CollisionPipeline:
         self.reduce_contacts = reduce_contacts
         self._body_pair_reduction = body_pair_reduction
         self.requires_grad = requires_grad
-        self.include_static_kinematic_pairs = include_static_kinematic_pairs
+        self.include_static_kinematic_pairs = include_static_kinematic_pairs is None or include_static_kinematic_pairs
         self.speculative_contact_gap_max = speculative_contact_gap_max
         self._speculative_enabled = speculative_contact_gap_max is not None
         contact_writer = write_contact_speculative if self._speculative_enabled else write_contact
+
+        # Host copy of the explicit pair list, read at most once during setup.
+        explicit_pairs_host = None
+        # None unless include_static_kinematic_pairs is omitted and a shape is kinematic.
+        immovable_shapes = _immovable_shapes(model) if include_static_kinematic_pairs is None else None
 
         unit_scale_sdf_shapes = None
         if using_expert_components:
@@ -2162,7 +2272,13 @@ class CollisionPipeline:
                 self.shape_pairs_max = len(shape_pairs_filtered)
                 self.shape_pairs_excluded = None
                 self.shape_pairs_excluded_count = 0
-                self.broad_phase._warn_large_pair_count(shape_pairs_filtered, shape_world, model.world_count)
+                if immovable_shapes is not None:
+                    explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
+                self.broad_phase._warn_large_pair_count(
+                    shape_pairs_filtered if explicit_pairs_host is None else explicit_pairs_host,
+                    shape_world,
+                    model.world_count,
+                )
             else:
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _compute_per_world_shape_pairs_max(model)
@@ -2173,9 +2289,9 @@ class CollisionPipeline:
 
             if deterministic and not narrow_phase.deterministic:
                 raise ValueError(
-                    "CollisionPipeline(deterministic=True) requires a deterministic "
+                    "CollisionPipeline(deterministic=RUN_TO_RUN) requires a deterministic "
                     "NarrowPhase. Either omit narrow_phase or construct it with "
-                    "deterministic=True."
+                    "deterministic=wp.DeterministicMode.RUN_TO_RUN."
                 )
             if bool(getattr(narrow_phase, "speculative", False)) != self._speculative_enabled:
                 raise ValueError(
@@ -2191,8 +2307,6 @@ class CollisionPipeline:
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
         else:
             self.broad_phase_mode = mode_from_broad_phase if mode_from_broad_phase is not None else "explicit"
-            # Host copy of the explicit pair list, read at most once during setup.
-            explicit_pairs_host = None
 
             if self.broad_phase_mode == "explicit":
                 if shape_pairs_filtered is None:
@@ -2243,9 +2357,15 @@ class CollisionPipeline:
             if self._speculative_enabled:
                 shape_flags_np = model.shape_flags.numpy()
                 is_hydroelastic = (shape_flags_np & int(ShapeFlags.HYDROELASTIC)) != 0
-                if np.count_nonzero(is_hydroelastic) > 1 and _shape_contact_pair_count_for_mask(
-                    model, is_hydroelastic, shape_pairs=self.shape_pairs_filtered
-                ):
+                if self.shape_pairs_filtered is None:
+                    # NXN and SAP emit pairs from the model topology, not from model.shape_contact_pairs.
+                    topology = _shape_contact_pair_broad_phase_topology(model)
+                    hydroelastic_pair_count = int(topology.count_pairs(is_hydroelastic).sum())
+                else:
+                    hydroelastic_pair_count = _shape_contact_pair_count_for_mask(
+                        model, is_hydroelastic, shape_pairs=self.shape_pairs_filtered
+                    )
+                if np.count_nonzero(is_hydroelastic) > 1 and hydroelastic_pair_count:
                     raise NotImplementedError(
                         "Speculative contact generation does not yet support hydroelastic SDF contacts"
                     )
@@ -2255,7 +2375,7 @@ class CollisionPipeline:
                 model,
                 config=sdf_hydroelastic_config,
                 writer_func=contact_writer,
-                deterministic=deterministic,
+                deterministic=deterministic_mode,
                 shape_pairs_filtered=self.shape_pairs_filtered,
             )
 
@@ -2562,7 +2682,7 @@ class CollisionPipeline:
                 mesh_sdf_identity_scale_only=mesh_sdf_identity_scale_only,
                 mesh_sdf_texture_only=mesh_sdf_texture_only,
                 sdf_texture_paired_samples=model._sdf_texture_paired_samples,
-                deterministic=deterministic,
+                deterministic=deterministic_mode,
                 contact_max=rigid_contact_max,
                 verify_buffers=verify_buffers,
                 contact_reduction_hashtable_size_factor=contact_reduction_hashtable_size_factor,
@@ -2571,6 +2691,18 @@ class CollisionPipeline:
                 _group_reduction=group_reduction,
             )
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
+
+        if immovable_shapes is not None:
+            immovable_pair_count = _immovable_shape_pair_count(
+                model, immovable_shapes, explicit_pairs_host, broad_phase_instance
+            )
+            if immovable_pair_count:
+                warn_deprecation(
+                    "CollisionPipeline generates contacts for static-kinematic and kinematic-kinematic shape pairs "
+                    f"({immovable_pair_count} in this model) because include_static_kinematic_pairs was omitted, "
+                    "which is deprecated in Newton 1.9: the default will change to False. Pass "
+                    "include_static_kinematic_pairs=True to keep these contacts, or False to filter them."
+                )
 
         # Marks shapes whose texture SDF queries assume the unit scale they had at construction.
         shape_unit_scale_sdf = np.zeros(shape_count if unit_scale_sdf_shapes is not None else 0, dtype=np.int32)
@@ -2750,7 +2882,7 @@ class CollisionPipeline:
                 "Soft contacts with requires_grad=True or enable_rigid_soft_full_surface_contact=True "
                 "do not support body variants."
             )
-        self.deterministic = deterministic
+        self.deterministic = deterministic_mode
         per_contact_props = self.narrow_phase.hydroelastic_sdf is not None
         if deterministic:
             with wp.ScopedDevice(device):
@@ -2836,6 +2968,44 @@ class CollisionPipeline:
         .. experimental::
         """
         return self._body_pair_reduction
+
+    def body_pair_reduction_stats(self) -> dict | None:
+        """Whole-run body-pair reduction telemetry, or ``None`` when body-pair reduction is disabled.
+
+        Forces a device sync; call it outside CUDA graph capture. Counters accumulate over every collision
+        pass of this pipeline.
+
+        Returns:
+            A dict with the keys below. Every value is an int except ``hashtable_load``, a float.
+
+            - ``total_frames``: collision passes that ran body-pair reduction.
+            - ``fallback_frames``: passes that skipped reduction because the group table saturated. Such a
+              pass writes its staged contacts unreduced, still bounded by the staging and
+              ``rigid_contact_max`` capacities.
+            - ``probe_failures``: group-table insertions that ran out of probes; any one makes its pass a
+              fallback frame.
+            - ``max_hashtable_entries``: peak distinct (group pair, normal bin, cell) entries in one pass.
+            - ``hashtable_capacity``: group-table capacity.
+            - ``hashtable_load``: ``max_hashtable_entries / hashtable_capacity``, the peak load, not the
+              current one.
+            - ``max_contacts_in``, ``max_contacts_kept``: peak contacts staged for and kept by one pass.
+              ``max_contacts_in`` is bounded by the staging capacity, so after a staging overflow it
+              does not measure the capacity the scene needs.
+            - ``sum_contacts_in``, ``sum_contacts_kept``: whole-run totals;
+              ``sum_contacts_kept / sum_contacts_in`` is the achieved reduction ratio.
+            - ``input_overflow_frames``: passes whose contacts overflowed the staging buffer; the excess
+              contacts are dropped.
+            - ``coverage_fallback_contacts``: automatic-coverage contacts kept because their cell holds
+              materially different separations (includes slot winners).
+            - ``cell_clamp_events``: contacts whose spatial cell hit the packed +/-31 range.
+            - ``invariant_violations``: discarded contacts that out-rank a kept one; counted only in
+              verify mode, used by tests.
+
+        .. experimental::
+        """
+        if self._body_pair_reducer is None:
+            return None
+        return self._body_pair_reducer.stats()
 
     def refresh_body_pair_reduction_groups(self):
         """Rebuild body-pair material groups and fixed local coverage bounds.
@@ -3162,9 +3332,9 @@ class CollisionPipeline:
                 pair_max = min(pair_max, contacts.rigid_contact_max)
             capacity = 2 * pair_max
             storage = contacts._mesh_recovery_contacts
-            if storage is None or storage.keys.shape[0] < capacity or storage.deterministic != self.deterministic:
+            if storage is None or storage.keys.shape[0] < capacity or storage.deterministic != bool(self.deterministic):
                 contacts._mesh_recovery_contacts = allocate_mesh_recovery(
-                    capacity, self.device, deterministic=self.deterministic
+                    capacity, self.device, deterministic=bool(self.deterministic)
                 )
             return contacts._mesh_recovery_contacts
         return None
@@ -3506,6 +3676,14 @@ class CollisionPipeline:
                     device=self.device,
                     record_tape=False,
                 )
+        if self.narrow_phase.group_contact_reducer is not None:
+            wp.launch(
+                _record_body_pair_fallback,
+                dim=1,
+                inputs=[self.narrow_phase.group_contact_reducer.group_fallback, contacts._body_pair_reduction_fallback],
+                device=self.device,
+                record_tape=False,
+            )
 
         if self._contact_matcher is not None and contacts.rigid_contact_match_index is None:
             raise ValueError(

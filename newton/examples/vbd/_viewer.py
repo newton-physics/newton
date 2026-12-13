@@ -35,6 +35,26 @@ def com_from_node(node: np.ndarray, q: np.ndarray, segment_length: float) -> np.
     )
 
 
+def set_bag_view(viewer) -> None:
+    """Select X-ray unless the user has already chosen a toolbar mode."""
+    gui = getattr(viewer, "gui", None)
+    if getattr(gui, "workspace_enabled", False) and gui.is_available:
+        if gui.workspace is None:
+            # Direct construction skips the launcher's first UI frame. Prepare it without presenting it.
+            show_ui = gui.show_ui
+            try:
+                gui.show_ui = True
+                gui.prepare_frame(update_fps=False)
+            finally:
+                gui.show_ui = show_ui
+        controls = gui.workspace.viewport_controls
+        if not controls._mode_chosen:
+            controls.sync()
+            controls.set_mode("xray")
+    elif hasattr(viewer, "renderer"):
+        viewer.renderer.draw_wireframe = True
+
+
 def set_viewer_camera(
     viewer,
     *,
