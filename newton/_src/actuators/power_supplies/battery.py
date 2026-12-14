@@ -9,6 +9,7 @@ from enum import IntEnum
 from itertools import pairwise
 from typing import Any
 
+import numpy as np
 import warp as wp
 
 from ...core.types import Devicelike
@@ -168,7 +169,9 @@ class PowerSupplyBattery(PowerSupplyBase):
 
     The cell current is the total current of the loads, except that the pack
     accepts at most ``max_charge_current`` while charging, nothing once full,
-    and nothing while disconnected. The pack disconnects when its voltage falls
+    and nothing while disconnected. With ``max_discharge_current``, the
+    motors of the pack draw at most that current, one step late, as
+    described in :class:`PowerSupplyBase`. The pack disconnects when its voltage falls
     below ``min_voltage`` (``Cutoff.UNDERVOLTAGE``), rises above ``max_voltage``
     (``Cutoff.OVERVOLTAGE``) or runs empty while discharging (``Cutoff.EMPTY``,
     see :class:`~newton.actuators.PowerSupplyBattery.Cutoff`), and supplies 0 V
@@ -226,6 +229,7 @@ class PowerSupplyBattery(PowerSupplyBase):
                 * ``min_voltage`` [V], default 0, and ``max_voltage`` [V],
                   default infinity;
                 * ``max_charge_current`` [A], default infinity;
+                * ``max_discharge_current`` [A], positive, default infinity;
                 * ``initial_state_of_charge``, in [0, 1], default 1;
                 * ``series_cells``, default 1: the voltages, resistances and
                   ``polarization_capacitance`` above are those of one cell;
@@ -248,6 +252,7 @@ class PowerSupplyBattery(PowerSupplyBase):
                 "min_voltage",
                 "max_voltage",
                 "max_charge_current",
+                "max_discharge_current",
                 "initial_state_of_charge",
                 "series_cells",
             ),
@@ -302,6 +307,7 @@ class PowerSupplyBattery(PowerSupplyBase):
             "max_charge_current": cls._non_negative(
                 "max_charge_current", args.get("max_charge_current", math.inf), allow_inf=True
             ),
+            "max_discharge_current": cls._positive_current(args.get("max_discharge_current", math.inf)),
             "initial_state_of_charge": initial,
             "ocv_state_of_charge": breakpoints,
             "ocv_voltage": tuple(v * series for v in values),
@@ -331,6 +337,13 @@ class PowerSupplyBattery(PowerSupplyBase):
             arrays[key] = wp.array(rows, dtype=float, device=device, requires_grad=requires_grad)
         return arrays
 
+    @staticmethod
+    def _positive_current(value: Any) -> float:
+        number = float(value)
+        if not number > 0.0:
+            raise ValueError(f"max_discharge_current must be positive, got {value!r}")
+        return number
+
     def __init__(
         self,
         capacity: wp.array[float],
@@ -349,6 +362,7 @@ class PowerSupplyBattery(PowerSupplyBase):
         *,
         world: wp.array[wp.int32] | None = None,
         world_count: int = 0,
+        max_discharge_current: wp.array[float] | None = None,
     ):
         """Initialize the battery packs; the other arguments are those of :class:`PowerSupplyBase`.
 
@@ -365,6 +379,8 @@ class PowerSupplyBattery(PowerSupplyBase):
             polarization_resistance: Resistance :math:`R_k` of each pair [Ω],
                 0 for no pair. Shape ``(B, N)``.
             polarization_time_constant: Time constant :math:`\\tau_k` of each pair [s]. Shape ``(B, N)``.
+            max_discharge_current: Largest total current the pack delivers
+                to its motors [A], positive. Shape ``(B,)``. ``None`` sets no limit.
         """
         super().__init__(load_start, loads, world=world, world_count=world_count)
         self.capacity = capacity
@@ -389,6 +405,9 @@ class PowerSupplyBattery(PowerSupplyBase):
         """Resistance of each polarization pair [Ω], shape (B, N)."""
         self.polarization_time_constant = polarization_time_constant
         """Time constant of each polarization pair [s], shape (B, N)."""
+        if max_discharge_current is not None:
+            self.max_discharge_current = max_discharge_current
+            self._limits_current = bool(np.isfinite(max_discharge_current.numpy()).any())
         scalars = (
             "capacity",
             "resistance",
@@ -399,6 +418,8 @@ class PowerSupplyBattery(PowerSupplyBase):
             "initial_state_of_charge",
         )
         self._check_shapes(*scalars)
+        if max_discharge_current is not None:
+            self._check_shapes("max_discharge_current")
         self._check_shapes(*_TABLE_KEYS, width=ocv_state_of_charge.shape[-1])
         self._check_shapes(*_PAIR_KEYS, width=polarization_resistance.shape[-1])
         self.requires_grad = any(getattr(self, name).requires_grad for name in (*scalars, *_TABLE_KEYS, *_PAIR_KEYS))

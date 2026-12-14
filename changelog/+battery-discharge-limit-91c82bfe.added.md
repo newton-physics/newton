@@ -1,0 +1,1 @@
+Add `max_discharge_current` to `PowerSupplyBattery`: the battery publishes `Control.actuator_supply_current_scale` and `MotorDC` lowers its duty to keep the total current of the pack at the limit, one step late.

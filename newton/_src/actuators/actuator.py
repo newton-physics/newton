@@ -397,6 +397,7 @@ class Actuator:
         control_supply_voltage_attr: str = "actuator_supply_voltage",
         control_supply_current_attr: str = "actuator_supply_current",
         control_supply_conductance_attr: str = "actuator_supply_conductance",
+        control_supply_current_scale_attr: str = "actuator_supply_current_scale",
     ):
         """Initialize actuator.
 
@@ -481,6 +482,10 @@ class Actuator:
                 per-actuator current the motor draws from its power supply.
             control_supply_conductance_attr: Attribute on sim_control for the
                 per-actuator slope of that current over the supply voltage.
+            control_supply_current_scale_attr: Attribute on sim_control for the
+                per-actuator fraction of its requested current the motor may
+                draw from its power supply. The motor draws its full current
+                while it is absent.
         """
         if drive is not None:
             if control is not None:
@@ -583,6 +588,7 @@ class Actuator:
         self.control_supply_voltage_attr = control_supply_voltage_attr
         self.control_supply_current_attr = control_supply_current_attr
         self.control_supply_conductance_attr = control_supply_conductance_attr
+        self.control_supply_current_scale_attr = control_supply_current_scale_attr
         self._uses_power_supply = motor is not None and motor.uses_power_supply
         if self._uses_power_supply and actuator_indices is None:
             raise ValueError(f"{type(motor).__name__} draws from a power supply, which requires actuator_indices")
@@ -719,9 +725,11 @@ class Actuator:
         :class:`TransmissionDirect`, the target and feedforward attributes
         are registered as per-actuator arrays. When the motor draws from a power supply,
         :attr:`control_supply_voltage_attr`,
-        :attr:`control_supply_current_attr` and
-        :attr:`control_supply_conductance_attr` are registered as per-actuator
-        arrays (:attr:`~newton.Model.AttributeFrequency.ACTUATOR` frequency).
+        :attr:`control_supply_current_attr`,
+        :attr:`control_supply_conductance_attr` and
+        :attr:`control_supply_current_scale_attr` (default 1) are registered as
+        per-actuator arrays (:attr:`~newton.Model.AttributeFrequency.ACTUATOR`
+        frequency).
         Registration allocates the arrays but does not populate or clear them;
         the caller must update the declared inputs before each actuator
         evaluation.
@@ -736,6 +744,7 @@ class Actuator:
         from ..sim.model import Model  # noqa: PLC0415
 
         frequencies = dict.fromkeys(self.control.custom_inputs, Model.AttributeFrequency.JOINT_DOF)
+        defaults: dict[str, float] = {}
         if self._actuator_space_targets:
             for name in (self.control_target_pos_attr, self.control_target_vel_attr, self.control_feedforward_attr):
                 if name is not None:
@@ -744,6 +753,8 @@ class Actuator:
             frequencies[self.control_supply_voltage_attr] = Model.AttributeFrequency.ACTUATOR
             frequencies[self.control_supply_current_attr] = Model.AttributeFrequency.ACTUATOR
             frequencies[self.control_supply_conductance_attr] = Model.AttributeFrequency.ACTUATOR
+            frequencies[self.control_supply_current_scale_attr] = Model.AttributeFrequency.ACTUATOR
+            defaults[self.control_supply_current_scale_attr] = 1.0
         for name, frequency in frequencies.items():
             builder.add_custom_attribute(
                 builder.CustomAttribute(
@@ -751,7 +762,7 @@ class Actuator:
                     dtype=wp.float32,
                     frequency=frequency,
                     assignment=Model.AttributeAssignment.CONTROL,
-                    default=0.0,
+                    default=defaults.get(name, 0.0),
                 )
             )
 
@@ -1080,11 +1091,12 @@ class Actuator:
             target_pos_indices = target_vel_indices = self._sequential_indices
 
         # --- 2. Supply voltage from the motor ---
-        power_supply_voltage = supply_current = supply_conductance = None
+        power_supply_voltage = supply_current = supply_conductance = supply_current_scale = None
         if self._uses_power_supply:
             power_supply_voltage = _require_array(sim_control, self.control_supply_voltage_attr)
             supply_current = _require_array(sim_control, self.control_supply_current_attr)
             supply_conductance = _require_array(sim_control, self.control_supply_conductance_attr)
+            supply_current_scale = _get_attribute(sim_control, self.control_supply_current_scale_attr, None)
         if self.motor is not None:
             self.motor.compute_supply_voltage(
                 power_supply_voltage, self.actuator_indices, supply_voltage, device=self.device
@@ -1116,6 +1128,7 @@ class Actuator:
             motor_velocities,
             motor_vel_indices,
             supply_conductance=supply_conductance,
+            supply_current_scale=supply_current_scale,
         )
 
         # --- 6. Transmission: map effort onto the output DOFs ---

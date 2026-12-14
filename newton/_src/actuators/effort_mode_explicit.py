@@ -68,6 +68,7 @@ class _EffortModeExplicit:
         motor_velocities: wp.array[float] | None = None,
         motor_vel_indices: wp.array[wp.uint32] | None = None,
         supply_conductance: wp.array[float] | None = None,
+        supply_current_scale: wp.array[float] | None = None,
     ) -> wp.array[float]:
         """Compute raw effort into *computed_forces*, clamp into *applied_forces*.
 
@@ -76,7 +77,8 @@ class _EffortModeExplicit:
         bounded duty is converted to voltage using the actual supply. The
         motor writes its effort into *computed_forces*, its current into
         *supply_current* and the slope of that current over the supply
-        voltage into *supply_conductance*.
+        voltage into *supply_conductance*. It draws only the fraction
+        *supply_current_scale* of its requested current, if given.
 
         Clamps read the control's *positions* and the actuator velocity
         *motor_velocities* at *motor_vel_indices*, the velocity of the
@@ -143,6 +145,7 @@ class _EffortModeExplicit:
                 supply_current,
                 device=self._device,
                 supply_conductance=supply_conductance,
+                supply_current_scale=supply_current_scale,
             )
             forces = computed_forces
         return forces

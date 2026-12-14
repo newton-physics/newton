@@ -951,6 +951,7 @@ class _EffortModeImplicit:
         motor_velocities: wp.array[float] | None = None,
         motor_vel_indices: wp.array[wp.uint32] | None = None,
         supply_conductance: wp.array[float] | None = None,
+        supply_current_scale: wp.array[float] | None = None,
     ) -> wp.array[float]:
         """Solve implicit effort and return the applied-effort buffer.
 
@@ -969,8 +970,8 @@ class _EffortModeImplicit:
         of ``qd + A p``.
 
         *supply_voltage*, *supply_current*, *actuator_indices*,
-        *supply_conductance*, *motor_velocities* and *motor_vel_indices* are
-        ignored, since implicit actuation does not support motors or
+        *supply_conductance*, *supply_current_scale*, *motor_velocities* and
+        *motor_vel_indices* are ignored, since implicit actuation does not support motors or
         transmissions other than :class:`~newton.actuators.TransmissionDirect`.
         """
         if dt is None:

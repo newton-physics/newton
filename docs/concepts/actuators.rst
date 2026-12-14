@@ -1004,8 +1004,9 @@ Power Supplies
 --------------
 
 A power supply powers the motors of one or more actuators: it sums the
-current they draw and publishes one supply voltage to all of them.  It never
-limits a motor; a motor derates from the voltage it reads.  Power supply
+current they draw and publishes one supply voltage to all of them.  A motor
+derates from the voltage it reads.  A battery can also limit the total
+current of its motors (see below).  Power supply
 models subclass :class:`PowerSupplyBase`:
 
 * :class:`PowerSupplyDCSource` — a linear DC source: an ideal voltage source
@@ -1015,8 +1016,8 @@ models subclass :class:`PowerSupplyBase`:
 * :class:`PowerSupplyBattery` — an equivalent-circuit battery pack: an
   open-circuit voltage table over the state of charge, a series resistance
   and any number of polarization pairs.  It tracks its
-  state of charge and is recharged by regenerating motors up to a
-  charge-current limit.
+  state of charge, is recharged by regenerating motors up to a
+  charge-current limit, and can limit the current its motors draw.
 
 See the class documentation for the model equations.
 
@@ -1031,7 +1032,11 @@ one entry per actuator of the model
   grows with the supply voltage [S], also written by the motor;
 * output ``control.actuator_supply_voltage``: the supply voltage of each
   motor, read by the motor in the next :meth:`Actuator.step`.  With one
-  ``Control`` per step, pass the next step's as ``next_control``.
+  ``Control`` per step, pass the next step's as ``next_control``;
+* input and output ``control.actuator_supply_current_scale``: the fraction
+  of its requested current each motor may draw in the next
+  :meth:`Actuator.step`, 1 by default.  Only a battery with
+  ``max_discharge_current`` reads and writes it.
 
 A motor computes its current from the voltage of the previous step, and
 :meth:`PowerSupplyBase.step` turns the currents of this step into the voltage
@@ -1055,6 +1060,18 @@ supply, though its windings still brake a moving joint.  A cutoff
 trips on the first step that crosses its limit, without delay, so a transient
 of one step is enough.  A battery has by default no upper voltage limit and a
 lower limit of 0 V.  A DC source never disconnects.
+
+A battery with ``max_discharge_current`` limits the total current of its
+motors, as the battery management system of a robot does.  After each step it
+adds the current ``I_draw`` of the motors that drew current at the fraction
+``s_old``, and the current ``I_regen`` that regenerating motors returned, and
+publishes the fraction ``s = clamp(s_old (I_max + I_regen) / I_draw, 0, 1)``
+of their requested current the drawing motors may draw, or 1 if no motor drew
+current.  A :class:`MotorDC` with ``s < 1`` lowers its duty, at the voltage
+and speed of the step, until it draws ``s`` times the current it would draw
+at its commanded duty.  All drawing motors of the battery are scaled alike,
+and regenerating motors are not scaled.  The limit acts one step late, so the
+current can exceed it for a step when the demand changes.
 
 To set up and run power supplies:
 
@@ -1146,6 +1163,7 @@ DC source:
        polarization_time_constant=(30.0,),
        min_voltage=3.0,
        max_charge_current=10.0,
+       max_discharge_current=30.0,
    )
    builder.add_power_supply(PowerSupplyDCSource, actuators[2:], nominal_voltage=24.0, resistance=0.2, capacitance=1e-3)
    model = builder.finalize()
