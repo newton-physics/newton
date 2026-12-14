@@ -58,7 +58,10 @@ def _replay_controls(replay, timestep):
 
 
 def _roll_out(scene, menagerie, mjcf, replay_file, task_bodies):
-    """Return the MuJoCo states along the replay and their deepest task-contact penetration, -inf without one."""
+    """Return replay states, signed task-contact depths, and free-joint qpos addresses.
+
+    Positive depths indicate penetration. Gaps are negative and capped at twice the grazing tolerance.
+    """
     import mujoco  # noqa: PLC0415
 
     # MuJoCo Warp copies the Menagerie assets next to the scene in the same way.
@@ -75,18 +78,31 @@ def _roll_out(scene, menagerie, mjcf, replay_file, task_bodies):
     def body_name(geom):
         return mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, mj_model.geom_bodyid[geom])
 
-    first, second = task_bodies
+    left, right = ([g for g in range(mj_model.ngeom) if part in body_name(g)] for part in task_bodies)
+    task_pairs = {
+        (a, b)
+        for a in left
+        for b in right
+        if (mj_model.geom_contype[a] & mj_model.geom_conaffinity[b])
+        or (mj_model.geom_contype[b] & mj_model.geom_conaffinity[a])
+    }
+    if not task_pairs:
+        raise RuntimeError(f"No collidable geometry pairs for {task_bodies} in {mjcf}")
     states, depths = [], []
     for ctrl in _replay_controls(replay, mj_model.opt.timestep):
         mj_data.ctrl[:] = ctrl
         mujoco.mj_step(mj_model, mj_data)
         # mj_step detects contacts before it integrates, so detect them again at the new state.
         mujoco.mj_forward(mj_model, mj_data)
-        depth = -np.inf  # no task contact
+        depth = -np.inf
         for (geom_a, geom_b), distance in zip(mj_data.contact.geom, mj_data.contact.dist, strict=True):
-            a, b = body_name(geom_a), body_name(geom_b)
-            if (first in a and second in b) or (first in b and second in a):
+            if (geom_a, geom_b) in task_pairs or (geom_b, geom_a) in task_pairs:
                 depth = max(depth, -distance)
+        if depth == -np.inf:
+            # mj_geomDistance returns its cutoff for distant pairs. Keep it outside the grazing band.
+            depth = -min(
+                mujoco.mj_geomDistance(mj_model, mj_data, a, b, 2 * _GRAZING_DEPTH, None) for a, b in task_pairs
+            )
         states.append(mj_data.qpos.copy())
         depths.append(depth)
 
@@ -171,7 +187,7 @@ class MuJoCoWarpSceneCollision:
         if count <= 0 or count >= self.pipeline.rigid_contact_max:
             raise RuntimeError(f"Invalid rigid contact count {count} for capacity {self.pipeline.rigid_contact_max}")
 
-        # Newton must find the task contact where MuJoCo finds it, except for grazing contacts, and nowhere else.
+        # Require agreement outside the grazing band on either side of touching.
         first = self.contacts.rigid_contact_shape0.numpy()[:count]
         second = self.contacts.rigid_contact_shape1.numpy()[:count]
         shape_body = self.model.shape_body.numpy()
@@ -182,7 +198,9 @@ class MuJoCoWarpSceneCollision:
         newton_task = np.zeros(_WORLD_COUNT, dtype=bool)
         newton_task[np.maximum(shape_world[first[matches]], shape_world[second[matches]])] = True
         mujoco_depth = depths[steps]
-        if np.any(newton_task & np.isneginf(mujoco_depth)) or np.any(~newton_task & (mujoco_depth > _GRAZING_DEPTH)):
+        if np.any(newton_task & (mujoco_depth < -_GRAZING_DEPTH)) or np.any(
+            ~newton_task & (mujoco_depth > _GRAZING_DEPTH)
+        ):
             raise RuntimeError(f"Newton and MuJoCo disagree on {task_bodies} contacts in {name}")
 
     def teardown(self, *_args):
