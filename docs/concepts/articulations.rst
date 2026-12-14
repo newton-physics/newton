@@ -1581,8 +1581,8 @@ require MuJoCo solver registration. NewtonJointAPI spring authoring
 properties are tracked separately in `issue #4516 <https://github.com/newton-physics/newton/issues/4516>`_; no unregistered
 Newton USD attributes are introduced here.
 
-See :ref:`mujoco-joint-spring-migration` for reference-coordinate conversion,
-legacy attribute compatibility, and migration of runtime spring edits.
+See :ref:`mujoco-joint-spring-migration` for reference-coordinate conversion
+and runtime spring edits.
 
 After runtime spring edits, call ``solver.notify_model_changed`` with
 :attr:`newton.ModelFlags.JOINT_DOF_PROPERTIES`, or use

@@ -607,8 +607,8 @@ Torch checkpoints
 Torch checkpoints and ``allow_unsafe_torch_checkpoints`` are deprecated;
 export the network to ONNX instead. Torch checkpoints must be pt2 archives
 saved with ``torch.export.save``. Use the ``.pt2`` extension; ``.pt`` and
-``.pth`` are also accepted for these archives. The metadata is stored as a JSON extra file, with the same keys as
-for ONNX:
+``.pth`` are also accepted for these archives. The metadata is stored as a
+JSON extra file, with the same keys as for ONNX:
 
 .. code-block:: python
 
