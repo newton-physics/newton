@@ -983,6 +983,14 @@ add_example_test(
 )
 add_example_test(
     TestClothExamples,
+    name="cloth.example_cloth_piper",
+    devices=cuda_test_devices,
+    # Run through both cuff lifts. The full routine includes several regrasp attempts.
+    test_options={"requires": ("pxr.Usd", "trimesh", "scipy"), "num-frames": 300},
+    use_viewer=True,
+)
+add_example_test(
+    TestClothExamples,
     name="cloth.example_cloth_twist",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 100},
