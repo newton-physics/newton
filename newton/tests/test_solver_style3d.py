@@ -176,7 +176,7 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
         edge_aniso_ke=wp.vec3(0.0),
     )
     builder.particle_mass[:] = [1.0] * 4
-    builder.add_tetrahedron(0, 1, 2, 3, 100.0, 200.0, 0.0)
+    builder.add_tetrahedron(0, 1, 2, 3, k_mu=100.0, k_lambda=200.0, k_damp=0.0)
     model = builder.finalize(device=device)
     solver = newton.solvers.SolverStyle3D(
         model,
@@ -271,30 +271,38 @@ def test_tet_constraint_assembles_float_psd_matrix(test, device):
             test.assertEqual(solver._tet_volume_targets.ptr, target_ptr)
 
 
-def _check_tet_volume_projection(test, device, deformation, previous, feasible):
+def _check_tet_volume_projection(test, device, deformation, previous, feasible, *, iterations=1):
     """Evaluate the volume force on a unit rest tet with mu=0 and lambda=1."""
     positions = np.vstack((np.zeros(3), deformation.T))
     with wp.ScopedDevice(device):
         target = wp.array([previous], dtype=wp.mat33)
-        forces = wp.zeros(4, dtype=wp.vec3)
-        wp.launch(
-            eval_tet_constraint_kernel,
-            dim=1,
-            inputs=[
-                wp.array(positions, dtype=wp.vec3),
-                wp.array([[0, 1, 2, 3]], dtype=int),
-                wp.array([np.eye(3)], dtype=wp.mat33),
-                wp.array([[0, 1, 0]], dtype=float),
-                target,
-            ],
-            outputs=[forces],
-        )
+        forces = wp.empty(4, dtype=wp.vec3)
+        inputs = [
+            wp.array(positions, dtype=wp.vec3),
+            wp.array([[0, 1, 2, 3]], dtype=int),
+            wp.array([np.eye(3)], dtype=wp.mat33),
+            wp.array([[0, 1, 0]], dtype=float),
+            target,
+        ]
+        for _ in range(iterations):
+            forces.zero_()
+            wp.launch(eval_tet_constraint_kernel, dim=1, inputs=inputs, outputs=[forces])
     projected = target.numpy()[0]
     test.assertAlmostEqual(np.linalg.det(projected), 1.0, delta=2e-5)
-    torque = np.cross(positions, forces.numpy()).sum(axis=0)
+    force = forces.numpy()
+    torque = np.cross(positions, force).sum(axis=0)
     np.testing.assert_allclose(torque, 0.0, atol=1e-5)
     bound = np.sum((deformation - feasible) ** 2)
     test.assertLessEqual(np.sum((deformation - projected) ** 2), bound * 1.00001 + 1e-10)
+    return force
+
+
+def test_tet_volume_projection_compression(test, device):
+    """Preserve the restoring force when a compressed tet stays fixed over repeated projections."""
+    deformation = 0.999 * np.eye(3)
+    forces = _check_tet_volume_projection(test, device, deformation, np.eye(3), np.eye(3), iterations=64)
+    # For this isotropic deformation Q = I, and 3 * lambda * rest volume = 1/2.
+    np.testing.assert_allclose(forces[1:], 0.5 * (np.eye(3) - deformation), atol=1.0e-6)
 
 
 def test_tet_volume_projection_rotated_history(test, device):
@@ -1929,6 +1937,9 @@ def test_affine_body_state_conversion(test, device):
 
 devices = get_test_devices()
 
+add_function_test(
+    TestSolverStyle3D, "test_tet_volume_projection_compression", test_tet_volume_projection_compression, devices=devices
+)
 add_function_test(
     TestSolverStyle3D,
     "test_tet_volume_projection_rotated_history",

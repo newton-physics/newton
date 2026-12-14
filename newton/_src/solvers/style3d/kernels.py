@@ -160,14 +160,17 @@ def project_tet_volume(F: wp.mat33, previous: wp.mat33):
     Q = rotation
     residual = F - Q
     best = wp.ddot(residual, residual)
-    # Align the history stretches with F so the volume force has no net torque.
-    _, previous_s, _ = wp.svd3(previous)
-    candidate = U * wp.diag(previous_s) * wp.transpose(V)
-    residual = F - candidate
-    if wp.ddot(residual, residual) < best:
-        Q = candidate
-        best = wp.ddot(residual, residual)
     product = s[0] * s[1] * s[2]
+    if product > 1.0:
+        # Only expansion has competing roots. Restore unit volume before
+        # comparing history so SVD roundoff cannot accumulate between steps.
+        _, previous_s, _ = wp.svd3(previous)
+        previous_s[2] = 1.0 / (previous_s[0] * previous_s[1])
+        candidate = U * wp.diag(previous_s) * wp.transpose(V)
+        residual = F - candidate
+        if wp.ddot(residual, residual) < best:
+            Q = candidate
+            best = wp.ddot(residual, residual)
     if product > 0.0:
         candidate = F / wp.pow(product, 1.0 / 3.0)
         residual = F - candidate

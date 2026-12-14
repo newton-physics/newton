@@ -231,9 +231,10 @@ not supported by this integration. Disable surface stiffness when only volumetri
 The elastic energy per element is
 ``V * mu * ||F - R||^2 + 1.5 * V * lambda * ||F - Q||^2``, where ``R`` is
 a proper rotation and ``Q`` has determinant one. The volume projection uses
-an approximate local minimizer and retains its previous feasible target when
-that gives a smaller residual. This is a projective co-rotational model,
-not the full stable Neo-Hookean constitutive law.
+an approximate local minimizer. Under compression it depends only on the
+current deformation. During expansion the solver also considers the previous
+target's stretches, aligned with the current deformation and rescaled to unit
+volume, and selects the candidate with the smallest residual.
 
 The volume projection retains history in the solver, outside
 :class:`~newton.State`. After restoring particle positions and velocities,
