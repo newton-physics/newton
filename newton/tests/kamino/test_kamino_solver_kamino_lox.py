@@ -1183,6 +1183,8 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
         contacts = collision_pipeline.contacts()
         config = self.make_config()
         config.lox.gauss_seidel_max_colors = 4
+        # The explicit pair is static-static, absent from the model pairs that the estimate counts
+        config.max_contacts_per_world = 16
         solver = SolverKamino(model, config=config)
         state_previous = model.state()
         state_next = model.state()
@@ -1197,6 +1199,8 @@ class TestSolverKaminoLOXJoints(_LOXTestCase):
             solver.step(state_previous, state_next, control, contacts, dt=1.0 / 600.0)
             state_previous, state_next = state_next, state_previous
 
+        self.assertGreater(int(solver._contacts_kamino.model_active_contacts.numpy()[0]), 0)
+        solver.check_contact_capacity()
         np.testing.assert_array_equal(solver.status.numpy()["failed"], [0])
         self.assertGreater(float(state_previous.joint_qd.numpy()[0]), 0.0)
 

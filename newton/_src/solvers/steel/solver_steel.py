@@ -190,6 +190,7 @@ from .kernels import (
     mark_propagation_bodies,
     mask_passive_spring_stiffness,
     offset64,
+    place_propagation_ring_overflow,
     populate_connect_J_for_size,
     populate_joint_velocity_limit_J_for_size,
     populate_mimic_J_for_size,
@@ -3863,8 +3864,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         the model arrays are edited in place. A captured
         notification reads the arrays it was captured with; after replacing a model array,
         notify eagerly or recapture. Body notifications read ``body_flags`` on the host.
-        Sleeping, and the positive-restitution check of sparse mass factors (with restitution
-        enabled), also read model data on the host, so issue those
+        The positive-restitution check of sparse mass factors (with restitution
+        enabled) also reads model data on the host, so issue those
         notifications outside CUDA graph capture.
 
         With ``enable_joint_friction``, an eager joint DOF or DOF force notification also reads
@@ -3992,14 +3993,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _non_graphable_model_flags(self) -> int:
         # The kinematic-state refresh reads body flags on the host.
         flags = ModelFlags.BODY_PROPERTIES
-        if self._sleeping is not None:
-            # Sleeping compares the tracked model arrays on the host to find the islands to wake.
-            flags |= (
-                ModelFlags.JOINT_PROPERTIES
-                | ModelFlags.JOINT_DOF_PROPERTIES
-                | ModelFlags.BODY_INERTIAL_PROPERTIES
-                | ModelFlags.SHAPE_PROPERTIES
-            )
         mujoco = getattr(self.model, "mujoco", None)
         if int(getattr(mujoco, "equality_constraint_count", 0) or 0):
             # MuJoCo equality rows are validated on the host.
@@ -12276,7 +12269,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_world_unit_cursor = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._color_unit_meta = wp.zeros((units * PROPAGATION_UNIT_META,), dtype=wp.int32, device=device)
         self._color_ring_overflow = wp.zeros((units,), dtype=wp.int32, device=device)
-        self._color_ring_overflow_cursor = wp.zeros((worlds,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_count = wp.zeros((units,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_offset = wp.zeros((units,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_units = wp.full((1,), units, dtype=wp.int32, device=device)
+        self._color_ring_overflow_total = wp.zeros((1,), dtype=wp.int32, device=device)
+        self._color_ring_overflow_scratch = wp.zeros(_scan_scratch_size(units, device), dtype=wp.int64, device=device)
         self._color_unit_friction_setup = wp.zeros(
             (units * PROPAGATION_UNIT_FRICTION_SETUP,), dtype=wp.float32, device=device
         )
@@ -13481,7 +13478,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         device = self.model.device
         rows = self._propagation_max_constraints
         entries = PROPAGATION_COLOR_TAIL + 2
-        self._color_ring_overflow_cursor.zero_()
         wp.launch(
             gather_propagation_unit_meta,
             dim=self._world_count * rows,
@@ -13496,8 +13492,27 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_body_b,
                 self._propagation_body_local_slot,
                 self._propagation_constraint_count,
-                self._color_ring_overflow_cursor,
                 int(self._colored_straight_line),
+            ],
+            outputs=[self._color_unit_meta, self._color_ring_overflow_count],
+            device=device,
+        )
+        # Overflow offsets come from a scan in unit order, so every replay lays the lists out identically.
+        scan_with_total(
+            self._color_ring_overflow_count,
+            self._color_ring_overflow_offset,
+            self._color_ring_overflow_units,
+            self._color_ring_overflow_total,
+            self._color_ring_overflow_scratch,
+        )
+        wp.launch(
+            place_propagation_ring_overflow,
+            dim=self._world_count * rows,
+            inputs=[
+                rows,
+                self._propagation_row_parent,
+                self._color_ring_overflow_count,
+                self._color_ring_overflow_offset,
             ],
             outputs=[self._color_unit_meta, self._color_ring_overflow],
             device=device,
