@@ -160,7 +160,7 @@ def _box_box_depth(half_a: wp.vec3, half_b: wp.vec3, rotation: wp.quat, position
 @wp.func
 def _box_hull_frame(
     a: Any, b: Any, rotation: wp.quat, position: wp.vec3
-) -> tuple[wp.vec3, wp.uint64, wp.vec3, wp.quat, wp.mat33, wp.vec3, float]:
+) -> tuple[wp.vec3, wp.handle, wp.vec3, wp.quat, wp.mat33, wp.vec3, float]:
     """Return the hull scale and mesh, box half extents, and the box axes and offset in the hull frame."""
     mesh_scale = b.scale
     mesh_ptr = b.auxiliary

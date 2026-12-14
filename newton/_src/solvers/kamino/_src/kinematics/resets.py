@@ -10,11 +10,11 @@ from ..core.model import ModelKamino
 from ..core.state import StateKamino
 from ..kinematics.joints import (
     align_locked_gimbal_coords_to_velocity,
+    com_relative_twist,
     compute_joint_pose_and_relative_motion,
     correct_joint_coords_in_place,
     get_joint_coords_mapping_function,
     map_gimbal_angular_velocity_to_rates,
-    rod_joint_relative_twist,
     select_gimbal_coords,
     universal_intermediary_axes,
     write_d6_joint_motion,
@@ -353,8 +353,8 @@ def _reset_joints_state_from_bodies_state(
 
     # Compute the relative motion of the follower w.r.t. the base body, in joint frame
     p_j, r_j, q_j, u_j = compute_joint_pose_and_relative_motion(T_B, T_F, u_B, u_F, r_B, r_F, X_B, X_F)
-    if dof_type == JointDoFType.ROD:
-        u_j = rod_joint_relative_twist(T_B, T_F, u_B, u_F, wp.transform_get_rotation(p_j))
+    if dof_type == JointDoFType.FREE or dof_type == JointDoFType.ROD:
+        u_j = com_relative_twist(T_B, T_F, u_B, u_F, wp.transform_get_rotation(p_j))
 
     # Evaluate joint coordinates/velocity from relative motion
     reference_q = angular_q_ref if angular_q_ref else joint_q_0
@@ -514,19 +514,12 @@ def _eval_floating_base_relative_transform(
         return
     base_u_ = base_u[wid]
     if base_joint_id >= 0:  # If there is a base joint, base_u is the velocity in joint frame
-        # For a unary joint, the joint velocity is simply the follower velocity in base joint frame
-        # i.e. base_u = (base_v, base_omega) = X_B^T * (v_F + omega_F x R_F r_F), X_B^T * omega_F
+        # For a unary joint, the joint velocity is the follower's center-of-mass twist in the base
+        # joint frame, i.e. base_u = (base_v, base_omega) = (X_B^T * v_F, X_B^T * omega_F)
         if not base_q:  # Read joint data that was not read above in the base_q = None path
-            r_F = joint_F_r_Fj[base_joint_id]
             X_B = joint_X_Bj[base_joint_id]
-        base_v = base_u_[:3]
-        base_omega = base_u_[3:]
-        omega_F = X_B * base_omega
-        if relative_base_u:
-            q_F = wp.transform_get_rotation(base_body_curr_pose)
-        else:
-            q_F = wp.transform_get_rotation(base_body_pose)
-        v_F = X_B * base_v - wp.cross(omega_F, wp.quat_rotate(q_F, r_F))
+        v_F = X_B * base_u_[:3]
+        omega_F = X_B * base_u_[3:]
     else:  # Directly interpret base_u as the new base body velocity if no base joint
         v_F = base_u_[:3]
         omega_F = base_u_[3:]

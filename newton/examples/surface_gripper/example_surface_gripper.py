@@ -844,7 +844,7 @@ class Example:
             crate_prim = CRATE_PRIMS[i]
             env_body_to_shape_id[crate_body_local_ids[i]] = pick["path_shape_map"][crate_prim + "/collision"]
 
-        # shape_mesh_id_wp[shape_id] is the SDF mesh id for that collision shape (0 for non-pick shapes).
+        # shape_mesh_id_wp[shape_id] stores the Warp SDF mesh ID, or zero for non-pick shapes.
         # model.shape_transform[shape_id] gives T_bs (mesh-in-body transform).
         # For our axis-aligned boxes the mesh origin coincides with the body origin, so T_bs is identity
         # and model.shape_transform already holds the correct value from the builder.
@@ -854,7 +854,7 @@ class Example:
             for lb, mesh in self.sdf_meshes.items():
                 global_shape_id = world_shape_offset + w * env_shape_count + env_body_to_shape_id[lb]
                 shape_mesh_id[global_shape_id] = mesh.id
-        self.shape_mesh_id_wp = wp.array(shape_mesh_id, dtype=wp.uint64, device=self.model.device)
+        self.shape_mesh_id_wp = wp.array(shape_mesh_id, dtype=wp.handle, device=self.model.device)
 
         # Note: Newton's collision pipeline is used in this example so set use_mujoco_contacts=False
         self.solver = newton.solvers.SolverMuJoCo(

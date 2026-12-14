@@ -204,7 +204,8 @@ def _prepare(
     n = -normal[c]
     pa = _world_point(q, a, point0[c]) - margin0[c] * n
     pb = _world_point(q, b, point1[c]) + margin1[c] * n
-    gap = wp.dot(n, pa - pb)
+    # Float64 accumulation keeps the gap identical on every device, so grouping does not depend on FMA contraction.
+    gap = float(wp.dot(wp.vec3d(n), wp.vec3d(pa - pb)))
     support_gap_limit = float(0.0)
     if sa >= 0:
         support_gap_limit += shape_gap[sa]
@@ -275,13 +276,16 @@ def _prepare(
 def _compatible(frame: _PatchFrame, seed: int, c: int):
     d = frame.center[c] - frame.center[seed]
     r = frame.radius[seed]
+    # Float64 keeps the band test identical on every device; the products of float32 values are exact.
+    dn = wp.dot(wp.vec3d(d), wp.vec3d(frame.normal[seed]))
+    dg = wp.float64(0.5) * (wp.float64(frame.gap[c]) - wp.float64(frame.gap[seed]))
     return (
         wp.dot(frame.normal[seed], frame.normal[c]) >= 0.995
         and frame.mu[seed][0] == frame.mu[c][0]
         and frame.mu[seed][1] == frame.mu[c][1]
         and frame.angular[seed][0] == frame.angular[c][0]
         and frame.angular[seed][1] == frame.angular[c][1]
-        and wp.abs(wp.dot(d, frame.normal[seed])) <= 0.02 * r
+        and wp.min(wp.abs(dn + dg), wp.abs(dn - dg)) <= wp.float64(0.02 * r)
         and wp.length_sq(d) <= 4.0 * r * r
     )
 
@@ -417,6 +421,7 @@ _FLOOD_CUDA = """
         const wp::vec3 seed_normal = normal.data[seed];
         const wp::vec2 seed_mu = mu.data[seed];
         const wp::vec2 seed_angular = angular.data[seed];
+        const float seed_gap = gap.data[seed];
         const float r = radius.data[seed];
         int cursor = seed;
         int expanded_a = -2, expanded_b = -2;
@@ -441,10 +446,13 @@ _FLOOD_CUDA = """
                             const wp::vec3 d = wp::sub(position, seed_center);
                             const wp::vec2 cmu = mu.data[c];
                             const wp::vec2 cangular = angular.data[c];
+                            const double dn = double(d[0]) * double(seed_normal[0]) + double(d[1]) * double(seed_normal[1])
+                                + double(d[2]) * double(seed_normal[2]);
+                            const double dg = 0.5 * (double(gap.data[c]) - double(seed_gap));
                             const bool compatible = wp::dot(seed_normal, normal.data[c]) >= 0.995f
                                 && seed_mu[0] == cmu[0] && seed_mu[1] == cmu[1]
                                 && seed_angular[0] == cangular[0] && seed_angular[1] == cangular[1]
-                                && wp::abs(wp::dot(d, seed_normal)) <= 0.02f * r
+                                && fmin(fabs(dn + dg), fabs(dn - dg)) <= double(0.02f * r)
                                 && wp::length_sq(d) <= 4.0f * r * r;
                             if (compatible && shapes_adjacent(sa, shape_a.data[c]) && shapes_adjacent(sb, shape_b.data[c])) {
                                 accept = true;
@@ -1357,14 +1365,14 @@ def _mark_changed_geometry(
     shape_transform: wp.array[wp.transform],
     shape_scale: wp.array[wp.vec3],
     shape_type: wp.array[int],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_margin: wp.array[float],
     shape_is_solid: wp.array[wp.bool],
     seen_body: wp.array[int],
     seen_transform: wp.array[wp.transform],
     seen_scale: wp.array[wp.vec3],
     seen_type: wp.array[int],
-    seen_source_ptr: wp.array[wp.uint64],
+    seen_source_ptr: wp.array[wp.handle],
     seen_margin: wp.array[float],
     seen_is_solid: wp.array[wp.bool],
     changed_shapes: wp.array[int],
