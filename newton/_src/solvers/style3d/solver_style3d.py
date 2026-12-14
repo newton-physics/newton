@@ -234,9 +234,10 @@ class SolverStyle3D(SolverBase):
         """
 
         joint_stiffness_ratio: float = 1e2
-        """Dimensionless joint penalty ratio relative to the point pair's reference effective mass.
+        """Dimensionless joint penalty ratio relative to the constraint's reference mass or inertia.
 
-        Zero disables the user penalty; the augmented-Lagrangian term remains active when
+        Revolute axis alignment uses the reduced transverse inertia of the two bodies.
+        Zero disables the user penalty. The augmented-Lagrangian term remains active when
         ``augmented_lagrangian_rho_scale`` is positive.
         """
 

@@ -349,8 +349,8 @@ class AffineJointPrimitives:
 
     pair_count: int
     anchors_a: _mat43f
-    origins_b: _mat43f  # Parent point anchors or line/plane origins [m].
-    stiffness_coefficients: wp.vec4  # Effective masses at feasible reference anchors [kg].
+    origins_b: _mat43f  # Parent point anchors or line/plane origins [m], or unit directions.
+    stiffness_coefficients: wp.vec4  # Effective masses [kg] or revolute axis inertia [kg m^2].
     tangent_u: wp.vec3  # Shared parent-local sliding direction for prismatic pairs.
     segment_limits: wp.vec2  # Shared lower/upper coordinates along tangent_u [m].
 
@@ -429,6 +429,26 @@ def affine_point_pair_effective_mass(
     if inverse_mass > 0.0:
         return 1.0 / inverse_mass
     return 0.0
+
+
+@wp.func
+def inverse_transverse_inertia(
+    body: int,
+    axis: wp.vec3,
+    body_mass: wp.array[float],
+    body_inertia: wp.array[wp.mat33],
+    body_flags: wp.array[int],
+) -> float:
+    """Return the reciprocal mean COM inertia about the two axes perpendicular to the hinge."""
+    if body < 0:
+        return 0.0
+    if (body_flags[body] & BodyFlags.DYNAMIC) == 0 or body_mass[body] <= 0.0:
+        return 0.0
+    inertia = body_inertia[body]
+    transverse = 0.5 * (wp.trace(inertia) - wp.dot(axis, inertia * axis))
+    if transverse <= 0.0:
+        return wp.inf
+    return 1.0 / transverse
 
 
 @wp.func
@@ -825,7 +845,17 @@ def init_joint_primitives_kernel(
             elif index == 2:
                 local_anchor = wp.vec3(0.0, 1.0, 0.0)
         elif kind == JointType.REVOLUTE and index == 1:
-            local_anchor = axis
+            # Tilt resistance depends on transverse inertia, independent of the hinge location.
+            axis_a = wp.transform_vector(joint_X_c[joint], axis)
+            axis_b = wp.transform_vector(joint_X_p[joint], axis)
+            primitive.anchors_a[index] = axis_a
+            primitive.origins_b[index] = axis_b
+            tangent.direction_mask = tangent.direction_mask | (1 << index)
+            inverse_inertia = inverse_transverse_inertia(mass_body_a, axis_a, body_mass, body_inertia, body_flags)
+            inverse_inertia += inverse_transverse_inertia(mass_body_b, axis_b, body_mass, body_inertia, body_flags)
+            if inverse_inertia > 0.0:
+                primitive.stiffness_coefficients[index] = 1.0 / inverse_inertia
+            continue
 
         anchor_a = wp.transform_point(joint_X_c[joint], local_anchor) - body_com[child]
         anchor_b = wp.transform_point(joint_X_p[joint], local_anchor + reference_offset) - parent_com
@@ -918,8 +948,8 @@ def eval_affine_joints_kernel(
     step's input pose to this iterate, so kd/dt participates in the implicit solve.
     Drive gains retain their physical units; joint_stiffness_ratio scales limits
     and structural constraints only. With AL enabled, every constrained row also
-    receives rho equal to its effective-mass support, even when the user ratio is
-    zero. Effort and tangent are assembled independently.
+    receives rho based on its effective mass or inertia, even when the user ratio
+    is zero. Effort and tangent are assembled independently.
     Prismatic, revolute, and D6 armature contributes generalized inertia using
     the input joint velocity as its inertial predictor.
     """

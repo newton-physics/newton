@@ -235,7 +235,7 @@ def test_config_constructor_options(test, device):
     np.testing.assert_allclose(actual[1], previous[1], atol=1e-6)
 
     default_config = newton.solvers.SolverStyle3D.Config()
-    test.assertEqual(default_config.augmented_lagrangian_rho_scale, 1.0)
+    test.assertEqual(default_config.augmented_lagrangian_rho_scale, 10.0)
     with test.assertWarnsRegex(NewtonDeprecationWarning, "config=SolverStyle3D.Config"):
         partial_solver = newton.solvers.SolverStyle3D(model, config=None, iterations=2, drag_spring_stiff=0.0)
     test.assertEqual(partial_solver.config, replace(default_config, iterations=2, drag_spring_stiff=0.0))
@@ -1861,6 +1861,56 @@ def test_rigid_contact_sliding_box(test, device):
                 np.testing.assert_array_equal(norms, -1.0)
 
 
+def test_affine_revolute_axis_stiffness(test, device):
+    """Check the restoring torque for tilted hinge axes at coincident anchors."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    # Rotate joint Z to parent X and child Y. The mean transverse inertias
+    # are (3 + 4) / 2 and (1 + 2) / 2 in the respective body frames.
+    rotation = wp.quat(0.5, 0.5, 0.5, 0.5)
+    cases = []
+    for support in ("dynamic", "kinematic", "fixed", "world"):
+        parent = -1
+        joints = []
+        if support != "world":
+            parent = builder.add_link(
+                mass=2.0, inertia=wp.mat33(np.diag([2.0, 3.0, 4.0])), is_kinematic=support == "kinematic"
+            )
+            root = builder.add_joint_fixed(-1, parent) if support == "fixed" else builder.add_joint_free(parent)
+            joints.append(root)
+        child = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([1.0, 2.0, 2.0])))
+        hinge = builder.add_joint_revolute(
+            parent,
+            child,
+            axis=newton.Axis.Z,
+            parent_xform=wp.transform(wp.vec3(0.0), rotation),
+            child_xform=wp.transform(wp.vec3(0.0), wp.quat_inverse(rotation)),
+        )
+        builder.add_articulation([*joints, hinge])
+        cases.append((support, child))
+
+    model = builder.finalize(device=device)
+    affine = AffineBody(model)
+    # Identity body frames put the two axes at right angles with zero anchor error.
+    frames = np.tile(np.vstack((np.zeros(3), np.eye(3))), (model.body_count, 1))
+    x = wp.array(frames, dtype=wp.vec3, device=device)
+    rhs = wp.zeros_like(x)
+    diag = wp.zeros(len(x), dtype=wp.mat33, device=device)
+    dt = 0.5
+    for iteration in range(2):
+        rhs.zero_()
+        diag.zero_()
+        affine.eval_joints(x, x, rhs, diag, 2.0, dt, rho_scale=3.0)
+        forces = rhs.numpy().reshape(-1, 4, 3)
+        for support, child in cases:
+            with test.subTest(support=support, iteration=iteration):
+                inertia = 1.0 / (1.0 / 1.5 + 1.0 / 3.5) if support == "dynamic" else 1.5
+                stiffness = (2.0 + (iteration + 1) * 3.0) * inertia / dt**2
+                torque = np.cross(np.eye(3), forces[child, 1:]).sum(axis=0)
+                np.testing.assert_allclose(torque, (0.0, 0.0, -stiffness), rtol=1e-6, atol=1e-6)
+                np.testing.assert_allclose(forces[child, 0], 0.0, atol=1e-6)
+        affine.update_joint_multipliers(dt, rho_scale=3.0)
+
+
 def test_affine_joint_limits(test, device):
     """Check limit forces and PCG nullspaces in FK coordinates, including changing active sets."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2747,6 +2797,15 @@ add_function_test(
     TestSolverStyle3D,
     "test_affine_joint_drive_step",
     test_affine_joint_drive_step,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_revolute_axis_stiffness",
+    test_affine_revolute_axis_stiffness,
     devices=devices,
     check_output=False,
 )

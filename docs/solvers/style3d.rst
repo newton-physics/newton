@@ -231,14 +231,28 @@ updates by default. Set ``Config.augmented_lagrangian_rho_scale`` to zero to
 disable AL and use the penalty-only path.
 ``Config.affine_rigidity_ratio`` and ``Config.joint_stiffness_ratio`` remain the
 only user-facing penalty controls. The solver derives each row's AL metric
-``rho`` from its effective mass and timestep, then scales it by
-``Config.augmented_lagrangian_rho_scale``. The scale defaults to ``1`` and must
+``rho`` from its effective mass or inertia and timestep, then scales it by
+``Config.augmented_lagrangian_rho_scale``. The scale defaults to ``10`` and must
 be finite and nonnegative. A zero scale disables both augmented curvature and
 multiplier updates. A positive scale adds augmented curvature even when the
 corresponding stiffness ratio is zero. Each nonlinear iteration updates the
 multiplier with ``lambda <- lambda + rho * C``. The same formulation applies to
 structural point, line, and plane rows and active coordinate limits. Motor
 drives and armature remain independent.
+
+For a REVOLUTE joint, the anchor constraint uses the effective point mass.
+A separate direction constraint aligns the hinge axes while leaving twist
+free. For each dynamic body, the solver uses the mean COM inertia about
+the two directions perpendicular to the body-local unit hinge axis :math:`a`,
+
+.. math::
+
+   I_\perp = \tfrac{1}{2}(\mathrm{tr}(I) - a^\mathsf{T} I a),
+   \qquad I_\mathrm{eff} = \left(\sum_i 1/I_{\perp,i}\right)^{-1}.
+
+Fixed and kinematic bodies contribute zero inverse inertia. Both the
+penalty and the AL term for axis alignment use :math:`I_\mathrm{eff}/dt^2`
+as their stiffness scale, independent of the anchor offsets.
 
 The solver clears multipliers at the start of each timestep. The first
 nonlinear iteration therefore uses the penalty term with zero multipliers;
