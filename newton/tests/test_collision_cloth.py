@@ -1907,24 +1907,27 @@ class TestCollision(unittest.TestCase):
                 self.assertEqual(detector._edge_collision_block_size(), expected)
 
     def test_edge_filter_memory_for_high_degree_vertex(self):
-        """Build empty edge filters for a star without retaining a copy of its edges per leaf."""
-        degree = 256
-        edges = np.full((degree, 4), -1, dtype=np.int32)
-        edges[:, 2] = 0
-        edges[:, 3] = np.arange(1, degree + 1, dtype=np.int32)
-        adjacency = MeshAdjacency.compute_vertex_adjacency(degree + 1, edge_indices=edges)
-        tracemalloc.start()
-        try:
-            rows = build_edge_n_ring_edge_collision_filter(
-                2, edges, adjacency.v_adj_edges, adjacency.v_adj_edges_offsets
-            )
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
+        """Build empty edge filters for a star without retaining a copy of its edges or rings per leaf."""
+        # Ring 3 caches 2-rings, and every leaf's 2-ring is the whole star: an unbounded cache peaks
+        # near 40 MiB at degree 1024.
+        for ring, degree, peak_limit in ((2, 256, 1024**2), (3, 1024, 8 * 1024**2)):
+            with self.subTest(ring=ring):
+                edges = np.full((degree, 4), -1, dtype=np.int32)
+                edges[:, 2] = 0
+                edges[:, 3] = np.arange(1, degree + 1, dtype=np.int32)
+                adjacency = MeshAdjacency.compute_vertex_adjacency(degree + 1, edge_indices=edges)
+                v_adj_edges = _as_numpy(adjacency.v_adj_edges)
+                v_adj_edges_offsets = _as_numpy(adjacency.v_adj_edges_offsets)
+                tracemalloc.start()
+                try:
+                    rows = build_edge_n_ring_edge_collision_filter(ring, edges, v_adj_edges, v_adj_edges_offsets)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
 
-        self.assertEqual(rows, [set() for _ in range(degree)])
-        # Leave room for temporary sets and Python allocator differences.
-        self.assertLess(peak, 1024**2)
+                self.assertEqual(rows, [set() for _ in range(degree)])
+                # Leave room for temporary sets and Python allocator differences.
+                self.assertLess(peak, peak_limit)
 
     def test_edge_filter_memory_for_isolated_particles(self):
         """Build edge filters without allocating per-particle rows for particles that have no edges."""

@@ -210,9 +210,6 @@ def leq_n_ring_vertices(
     return np.fromiter(visited, dtype=np.int32)
 
 
-# Per-vertex endpoint edges and ``(n - 1)``-ring vertex sets shared by the n-ring filter builders.
-_VertexRingNeighborhood = tuple[list[Sequence[int]], list[AbstractSet[int]]]
-
 # Shared read-only rows for vertices without endpoint edges, so isolated particles allocate nothing.
 _EMPTY_EDGE_ROW: tuple[int, ...] = ()
 _EMPTY_VERTEX_SET: frozenset[int] = frozenset()
@@ -261,20 +258,42 @@ def _build_vertex_endpoint_adjacency(
     return v_inc_edges, v_1ring
 
 
-def _compute_vertex_n_ring_sets(n: int, v_1ring: list[AbstractSet[int]]) -> list[AbstractSet[int]]:
-    """Return vertices within ``n`` edge rings of each vertex (excluding the vertex itself)."""
-    if n <= 0:
-        return [_EMPTY_VERTEX_SET] * len(v_1ring)
-    if n == 1:
-        return v_1ring
-    ring_sets: list[AbstractSet[int]] = []
-    for vertex in range(len(v_1ring)):
+class _BoundedNRingSets:
+    """Per-vertex ``n``-ring vertex sets (excluding the vertex), computed on first use.
+
+    Rings are cached until their total size reaches ``budget`` memberships; later rings are
+    recomputed on every lookup. This keeps the shared cache linear in the mesh size when a
+    high-degree vertex gives many vertices the same large ring.
+    """
+
+    __slots__ = ("_budget", "_cache", "_n", "_v_1ring")
+
+    def __init__(self, n: int, v_1ring: list[AbstractSet[int]], budget: int):
+        self._n = n
+        self._v_1ring = v_1ring
+        self._cache: list[AbstractSet[int] | None] = [None] * len(v_1ring)
+        self._budget = budget
+
+    def __len__(self) -> int:
+        return len(self._v_1ring)
+
+    def __getitem__(self, vertex: int) -> AbstractSet[int]:
+        ring = self._cache[vertex]
+        if ring is not None:
+            return ring
+        ring = self._compute(vertex)
+        if len(ring) <= self._budget:
+            self._budget -= len(ring)
+            self._cache[vertex] = ring
+        return ring
+
+    def _compute(self, vertex: int) -> AbstractSet[int]:
+        v_1ring = self._v_1ring
         if not v_1ring[vertex]:
-            ring_sets.append(_EMPTY_VERTEX_SET)
-            continue
+            return _EMPTY_VERTEX_SET
         visited = {vertex}
         frontier = {vertex}
-        for _ in range(n):
+        for _ in range(self._n):
             next_frontier: set[int] = set()
             for current in frontier:
                 for neighbor in v_1ring[current]:
@@ -285,8 +304,29 @@ def _compute_vertex_n_ring_sets(n: int, v_1ring: list[AbstractSet[int]]) -> list
                 break
             frontier = next_frontier
         visited.discard(vertex)
-        ring_sets.append(visited)
-    return ring_sets
+        return visited
+
+
+# Ring-set memberships cached per 1-ring membership (plus one per vertex); regular cloth
+# needs about 3x at n = 2 and 6x at n = 3, so typical meshes stay fully cached.
+_N_RING_CACHE_BUDGET_FACTOR = 16
+
+# Per-vertex endpoint edges and ``(n - 1)``-ring vertex sets shared by the n-ring filter builders.
+_VertexRingNeighborhood = tuple[list[Sequence[int]], list[AbstractSet[int]] | _BoundedNRingSets]
+
+
+def _compute_vertex_n_ring_sets(n: int, v_1ring: list[AbstractSet[int]]) -> list[AbstractSet[int]] | _BoundedNRingSets:
+    """Return vertices within ``n`` edge rings of each vertex (excluding the vertex itself).
+
+    For ``n >= 2`` the sets are computed lazily with a cache bounded linearly in the
+    1-ring size (see :class:`_BoundedNRingSets`).
+    """
+    if n <= 0:
+        return [_EMPTY_VERTEX_SET] * len(v_1ring)
+    if n == 1:
+        return v_1ring
+    budget = _N_RING_CACHE_BUDGET_FACTOR * (len(v_1ring) + sum(len(ring) for ring in v_1ring))
+    return _BoundedNRingSets(n, v_1ring, budget)
 
 
 def _prepare_vertex_ring_neighborhood(
