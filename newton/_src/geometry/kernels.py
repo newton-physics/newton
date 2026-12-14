@@ -1535,7 +1535,25 @@ def triangle_triangle_collision_detection_kernel(
         u2 = pos[t2_v2]
         u3 = pos[t2_v3]
 
-        if wp.intersect_tri_tri(v1, v2, v3, u1, u2, u3):
+        # Warp compares unnormalized plane distances (units of length cubed)
+        # with a fixed 1e-6. Scale the pair together so this tolerance is
+        # below 4e-12 of the cubed span, even for millimeter-scale faces.
+        other_lower, other_upper = compute_tri_aabb(u1, u2, u3)
+        origin = wp.vec3d(wp.min(lower, other_lower))
+        extent = wp.vec3d(wp.max(upper, other_upper)) - origin
+        span = wp.max(extent[0], wp.max(extent[1], extent[2]))
+        if span == wp.float64(0.0):
+            continue
+        scale = wp.float64(64.0) / span
+        # Promote before subtracting to retain small offsets on tilted faces.
+        if wp.intersect_tri_tri(
+            (wp.vec3d(v1) - origin) * scale,
+            (wp.vec3d(v2) - origin) * scale,
+            (wp.vec3d(v3) - origin) * scale,
+            (wp.vec3d(u1) - origin) * scale,
+            (wp.vec3d(u2) - origin) * scale,
+            (wp.vec3d(u3) - origin) * scale,
+        ):
             if intersection_count < buffer_size:
                 triangle_intersecting_triangles[buffer_offset + intersection_count] = tri_index_2
             else:

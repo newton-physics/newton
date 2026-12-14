@@ -1128,6 +1128,27 @@ def test_triangle_triangle_intersection_world_filtering(test, device):
     )
 
 
+def test_triangle_triangle_intersection_nearly_coplanar(test, device):
+    """Reject separated near-coplanar pairs and retain crossings after scaling."""
+    # The bounding boxes overlap, but the triangles are disjoint even in XY.
+    # Their heights differ by only a few float32 ULPs, as on a resting garment.
+    low = 1.0 - 5.0 * np.finfo(np.float32).eps
+    vertices = np.array([(0, 0, low), (-3, 4, 1), (-5, 1, 1), (2, 3, low), (4, 7, low), (-1, 7, 1)], dtype=np.float32)
+    _, detector = init_model(vertices, [0, 1, 2, 3, 4, 5], device)
+    crossed = vertices.copy()
+    crossed[3:] = [(-2, 1, 0), (-2, 1, 2), (-2, 2, 1)]
+    # The two sloping faces have overlapping projections but a small
+    # constant separation. Their bounding boxes overlap on all axes.
+    parallel = np.array([(0, 0, 0), (1, 0, 1), (0, 1, 1)] * 2, dtype=np.float32)
+    parallel[3:] += (0.1, 0.1, 0.21)
+    for scale in (1.0, 0.001):
+        for points, expected in ((vertices, [0, 0]), (parallel, [0, 0]), (crossed, [1, 1])):
+            with test.subTest(scale=scale, expected=expected):
+                detector.refit(wp.array(scale * points, dtype=wp.vec3, device=device))
+                detector.triangle_triangle_intersection_detection()
+                test.assertEqual(detector.triangle_intersecting_triangles_count.numpy().tolist(), expected)
+
+
 def test_global_soft_primitives_filter_compatible_worlds(test, device):
     vertices = np.array(
         [
@@ -2220,6 +2241,12 @@ add_function_test(
     TestCollision,
     "test_triangle_triangle_intersection_world_filtering",
     test_triangle_triangle_intersection_world_filtering,
+    devices=devices,
+)
+add_function_test(
+    TestCollision,
+    "test_triangle_triangle_intersection_nearly_coplanar",
+    test_triangle_triangle_intersection_nearly_coplanar,
     devices=devices,
 )
 add_function_test(
