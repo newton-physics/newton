@@ -1,1 +1,0 @@
-Test-only change: the two SolverSteel capacity tests past the 16-bit parent index give their CollisionPipeline a pair capacity instead of the default of every pair, which cuts their GPU memory use.
