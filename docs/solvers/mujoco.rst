@@ -284,11 +284,13 @@ Geometry types
      -
    * - :attr:`~newton.GeoType.PLANE`
      - ``mjGEOM_PLANE``
-     - Must be attached to a static body (``body=-1``); attaching to a
-       non-static body raises ``ValueError`` at conversion time. Planes
-       are infinite for collision in MuJoCo regardless of size; the
-       configured :attr:`~newton.Model.shape_scale` only affects rendering, defaulting to
-       ``5 × 5 × 5`` when unset.
+     - Must be attached to the world (``body=-1``), a static zero-DOF body
+       chain, or a zero-DOF kinematic mocap root; attaching to a body that
+       retains MuJoCo DOFs (including massive kinematic roots under
+       ``kinematic_root_mode="weld"``) raises ``ValueError`` at conversion
+       time. Planes are infinite for collision in MuJoCo regardless of size;
+       the configured :attr:`~newton.Model.shape_scale` only affects rendering,
+       defaulting to ``5 × 5 × 5`` when unset.
    * - :attr:`~newton.GeoType.HFIELD`
      - ``mjGEOM_HFIELD``
      - Heightfield data is stored normalized to ``[0, 1]`` on the Newton

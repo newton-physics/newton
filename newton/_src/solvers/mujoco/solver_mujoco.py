@@ -137,6 +137,7 @@ from .kernels import (
     update_joint_limit_solref_mode_kernel,
     update_joint_mimic_eq_data_kernel,
     update_joint_transforms_kernel,
+    update_jointless_body_transforms_kernel,
     update_kinematic_weld_active_kernel,
     update_kinematic_weld_reference_kernel,
     update_mocap_geom_surfacevel_kernel,
@@ -5081,6 +5082,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Active welds per world that njmax has rows for, or None if unbounded.
         self._kinematic_weld_capacity: int | None = None
         self._jnt_mocap: wp.array[wp.int32] | None = None
+        self._jointless_body_ids: wp.array[wp.int32] | None = None
+        self._jointless_body_to_newton_jnt: wp.array2d[wp.int32] | None = None
         self._kinematic_mocap_root_bodies: np.ndarray | None = None
         # World twist of each mocap root at its origin [nworld, nmocap], when contact friction must see it.
         self._mocap_twist: wp.array2d[wp.spatial_vector] | None = None
@@ -9155,9 +9158,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         num_dofs = 0
         num_qpos = 0
         num_mjc_joints = 0
+        body_to_tree_joint: dict[int, int] = {}
 
         def add_body_from_joint(j: int, *, mocap: bool | None):
             parent, child = int(joint_parent[j]), int(joint_child[j])
+            body_to_tree_joint[child] = j
             child_is_kinematic = (int(body_flags[child]) & int(BodyFlags.KINEMATIC)) != 0
             if mocap is None:
                 mocap = child_is_kinematic
@@ -10423,6 +10428,28 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjc_mocap_to_newton_jnt = wp.array(mjc_mocap_to_newton_jnt_np, dtype=wp.int32)
             else:
                 self.mjc_mocap_to_newton_jnt = None
+
+            # Map non-mocap bodies without MuJoCo joints (nested fixed bodies and
+            # non-kinematic standalone fixed roots) to their creating Newton tree
+            # joint so per-world body_pos/body_quat stay synchronized.
+            jointless_body_ids = []
+            jointless_jnt_template = []
+            for mjc_body in range(1, nbody):
+                if self.mj_model.body_jntnum[mjc_body] == 0 and self.mj_model.body_mocapid[mjc_body] < 0:
+                    newton_body = int(mjc_body_to_newton_np[0, mjc_body])
+                    tree_jnt = body_to_tree_joint.get(newton_body, -1)
+                    if tree_jnt >= 0:
+                        jointless_body_ids.append(mjc_body)
+                        jointless_jnt_template.append(tree_jnt % joints_per_world if joints_per_world else tree_jnt)
+            if jointless_body_ids:
+                self._jointless_body_ids = wp.array(jointless_body_ids, dtype=wp.int32)
+                jointless_jnt_np = self._tile_world_mapping(
+                    np.array(jointless_jnt_template, dtype=np.int32), nworld, joints_per_world
+                )
+                self._jointless_body_to_newton_jnt = wp.array(jointless_jnt_np, dtype=wp.int32)
+            else:
+                self._jointless_body_ids = None
+                self._jointless_body_to_newton_jnt = None
 
             # Bodies that cannot be kinematic: all but fixed roots, mocap roots, and welded roots.
             self._root_bodies = np.zeros(model.body_count, dtype=bool)
@@ -11711,6 +11738,33 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if self.use_mujoco_cpu:
                 for name in ("jnt_pos", "jnt_axis", "body_pos", "body_quat"):
                     getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
+
+        if self._jointless_body_ids is not None and self._jointless_body_to_newton_jnt is not None:
+            nworld = self._jointless_body_to_newton_jnt.shape[0]
+            n_jointless = self._jointless_body_ids.shape[0]
+            wp.launch(
+                update_jointless_body_transforms_kernel,
+                dim=(nworld, n_jointless),
+                inputs=[
+                    self._jointless_body_ids,
+                    self._jointless_body_to_newton_jnt,
+                    self.model.joint_X_p,
+                    self.model.joint_X_c,
+                ],
+                outputs=[
+                    self.mjw_model.body_pos,
+                    self.mjw_model.body_quat,
+                ],
+                device=self.model.device,
+            )
+            if self.use_mujoco_cpu:
+                self.mj_model.body_pos[:] = self.mjw_model.body_pos.numpy()[0]
+                self.mj_model.body_quat[:] = self.mjw_model.body_quat.numpy()[0]
+                self._mujoco.mj_kinematics(self.mj_model, self.mj_data)
+            else:
+                self._mujoco_warp.kinematics(self.mjw_model, self.mjw_data)
+                self._sync_static_geom_xposes()
+                self._sync_site_xposes()
 
         # BALL spring rest is stored in the child joint frame.
         nworld = self.mjw_model.qpos_spring.shape[0]
