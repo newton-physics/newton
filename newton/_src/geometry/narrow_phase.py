@@ -79,6 +79,8 @@ from ..geometry.heightfield_recovery import (
 from ..geometry.mpr import create_solve_mpr, create_support_map_function
 from ..geometry.sdf_contact import (
     MESH_SDF_BLOCK_DIM,
+    MESH_SDF_CUDA_BLOCK_DIM,
+    MESH_SDF_CUDA_BLOCK_MAX_EDGES,
     compute_block_counts_from_weights,
     compute_mesh_mesh_block_offsets_scan,
     create_narrow_phase_process_mesh_mesh_contacts_kernel,
@@ -2340,6 +2342,7 @@ def compute_mesh_plane_block_offsets_scan(
             shape_pairs_mesh_plane_count,
             shape_pairs_mesh_plane.shape[0],
             target_blocks,
+            256,
             block_offsets,  # reuse as temp for block counts
             launch_threads,
         ],
@@ -2803,6 +2806,7 @@ class NarrowPhase:
         speculative: bool = False,
         contact_writer_supports_speculative: bool = False,
         _group_reduction: GroupReductionConfig | None = None,
+        _mesh_sdf_max_edges: int | None = None,
     ) -> None:
         """
         Initialize NarrowPhase with pre-allocated buffers.
@@ -2998,15 +3002,26 @@ class NarrowPhase:
         # Dense mesh queries benefit from wider cooperative result batches;
         # heightfields only use lane zero and retain the leaner launch.
         self.tile_size_mesh_convex = 1 if device_obj.is_cpu else (128 if has_heightfields else 256)
-        # Must match ``MESH_SDF_BLOCK_DIM`` in sdf_contact.py: the mesh-SDF
-        # kernels assume ``wp.block_dim()`` equals that constant so the
-        # tile-stack overflow margin (``STACK_CAPACITY = 2 *
-        # MESH_SDF_BLOCK_DIM``) is correctly sized. Re-use the constant
-        # rather than duplicating the value so the two can't drift.
-        self.tile_size_mesh_mesh = MESH_SDF_BLOCK_DIM
-        assert self.tile_size_mesh_mesh == MESH_SDF_BLOCK_DIM, (
-            "mesh-SDF tile launches must use block_dim == MESH_SDF_BLOCK_DIM"
+        # One-warp blocks on CUDA when every mesh-SDF shape has at most
+        # ``MESH_SDF_CUDA_BLOCK_MAX_EDGES`` edges (see
+        # ``MESH_SDF_CUDA_BLOCK_DIM``). ``_mesh_sdf_max_edges`` is the
+        # largest edge count of a routed shape; None (unknown) and
+        # heightfields keep 128-thread blocks. The tile-stack overflow
+        # margin (``STACK_CAPACITY = 2 * MESH_SDF_BLOCK_DIM``) holds for any
+        # block size up to ``MESH_SDF_BLOCK_DIM``. The mesh-mesh launches
+        # scale their block count by ``mesh_mesh_block_scale`` to keep the
+        # thread count.
+        use_warp_mesh_blocks = (
+            device_obj.is_cuda
+            and not has_heightfields
+            and _mesh_sdf_max_edges is not None
+            and _mesh_sdf_max_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES
         )
+        self.tile_size_mesh_mesh = MESH_SDF_CUDA_BLOCK_DIM if use_warp_mesh_blocks else MESH_SDF_BLOCK_DIM
+        assert self.tile_size_mesh_mesh <= MESH_SDF_BLOCK_DIM, (
+            "mesh-SDF tile launches must use block_dim <= MESH_SDF_BLOCK_DIM"
+        )
+        mesh_mesh_block_scale = MESH_SDF_BLOCK_DIM // self.tile_size_mesh_mesh
         self.tile_size_mesh_plane = 512
         # Generic block dim for non-tile-stack kernels (primitive /
         # GJK-MPR / export). Not used for the mesh-SDF tile launches,
@@ -3372,7 +3387,9 @@ class NarrowPhase:
         if self.reduce_contacts:
             target_blocks = device_obj.sm_count * 4 if device_obj.is_cuda else 64
             # Mesh-mesh
-            self.num_mesh_mesh_blocks = target_blocks * 4 if device_obj.is_cuda else target_blocks
+            self.num_mesh_mesh_blocks = (
+                target_blocks * 4 * mesh_mesh_block_scale if device_obj.is_cuda else target_blocks
+            )
             self._flat_mesh_blocks = wp.empty(
                 self.num_mesh_mesh_blocks if self._flat_mesh_kernels else 0, dtype=int, device=device
             )
@@ -3387,7 +3404,7 @@ class NarrowPhase:
             self.mesh_plane_block_offsets = wp.zeros(mesh_plane_scan_size, dtype=wp.int32, device=device)
             self.mesh_plane_block_counts = wp.zeros(mesh_plane_scan_size, dtype=wp.int32, device=device)
         else:
-            self.num_mesh_mesh_blocks = self.num_tile_blocks
+            self.num_mesh_mesh_blocks = self.num_tile_blocks * mesh_mesh_block_scale
             self.mesh_mesh_target_blocks = self.num_tile_blocks
             self.mesh_mesh_block_offsets = None
             self.mesh_mesh_block_counts = None
@@ -4220,6 +4237,7 @@ class NarrowPhase:
                         total_num_threads=self.total_num_threads,
                         device=device,
                         record_tape=False,
+                        min_edges_per_block=2 * self.tile_size_mesh_mesh,
                     )
 
                     inputs = [
@@ -4271,7 +4289,7 @@ class NarrowPhase:
                     # Non-reduce fallback: direct contact write, no dynamic allocation
                     wp.launch_tiled(
                         kernel=mesh_mesh_contacts_kernel,
-                        dim=(self.num_tile_blocks,),
+                        dim=(self.num_mesh_mesh_blocks,),
                         inputs=[
                             shape_data,
                             shape_transform,
@@ -4301,7 +4319,7 @@ class NarrowPhase:
                             mesh_edge_halves,
                             shape_edge_range,
                             writer_data,
-                            self.num_tile_blocks,
+                            self.num_mesh_mesh_blocks,
                         ],
                         device=device,
                         block_dim=self.tile_size_mesh_mesh,
