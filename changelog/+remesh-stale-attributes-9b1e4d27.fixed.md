@@ -1,0 +1,1 @@
+Fix `newton.utils.remesh_mesh()` and `ModelBuilder.approximate_meshes()` keeping the input normals and UVs on remeshed meshes, where they no longer match the vertices, and `remesh_mesh(..., inplace=True)` failing when remeshing reduces the vertex count.

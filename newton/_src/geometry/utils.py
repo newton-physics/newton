@@ -929,7 +929,7 @@ def remesh_convex_hull(vertices: np.ndarray, maxhullvert: int = 0, eps: float = 
     return verts, faces
 
 
-RemeshingMethod = Literal["ftetwild", "alphashape", "quadratic", "convex_hull", "poisson"]
+RemeshingMethod = Literal["ftetwild", "alphashape", "quadratic", "convex_hull", "poisson", "simplify"]
 
 
 def remesh(
@@ -946,7 +946,8 @@ def remesh(
         vertices: A numpy array of shape (N, 3) containing the vertex positions.
         faces: A numpy array of shape (M, 3) containing the vertex indices of the faces.
         method: The remeshing method to use. One of "ftetwild", "quadratic", "convex_hull",
-            "alphashape", or "poisson".
+            "alphashape", "poisson", or "simplify". "simplify" needs no optional dependencies and
+            takes ``max_distance`` and ``bound``; see :func:`newton.utils.remesh_mesh`.
         visualize: Whether to render the input and output meshes using matplotlib.
         **remeshing_kwargs: Additional keyword arguments passed to the remeshing function.
 
@@ -965,6 +966,10 @@ def remesh(
         from newton._src.geometry.remesh import remesh_poisson  # noqa: PLC0415
 
         new_vertices, new_faces = remesh_poisson(vertices, faces, **remeshing_kwargs)
+    elif method == "simplify":
+        from .mesh_simplify import remesh_simplify  # noqa: PLC0415
+
+        new_vertices, new_faces = remesh_simplify(vertices, faces, **remeshing_kwargs)
     else:
         raise ValueError(f"Unknown remeshing method: {method}")
 
@@ -993,8 +998,22 @@ def remesh_mesh(
     Args:
         mesh: The mesh to be remeshed.
         method: The remeshing method to use.
-            One of "ftetwild", "quadratic", "convex_hull", "alphashape", or "poisson".
+            One of "ftetwild", "quadratic", "convex_hull", "alphashape", "poisson", or "simplify".
             Defaults to "quadratic".
+
+            "simplify" reduces detailed meshes, such as robot visual meshes used for collision,
+            with a guaranteed error instead of a target triangle count, and needs no optional
+            dependencies. Its only required argument is ``max_distance``: edges are collapsed until
+            no further collapse keeps the surface within that distance of the input. The
+            two-sided (Hausdorff) distance is proved, not sampled: collapses that cannot be proved
+            within it are rejected. Watertight, self-intersection-free input stays watertight, of
+            the same genus, and free of self-intersections; boundary and non-manifold vertices are
+            kept. Pass ``bound="outer"`` (or ``"inner"``) for a result whose enclosed volume
+            contains (or is contained in) the input's, for example for conservative collision
+            geometry. Both require closed input with outward-facing triangles; zero-thickness parts
+            such as fins are only kept within ``max_distance``. Based on Gaschler et al., "The
+            Bounding Mesh Algorithm" (2015). Runtime is seconds for meshes of 100k triangles, so
+            apply it once when preparing assets.
         recompute_inertia: If True, recompute the mass, center of mass,
             and inertia tensor of the mesh after remeshing. Defaults to False.
         inplace: If True, modify the mesh in place. If False,
@@ -1003,17 +1022,37 @@ def remesh_mesh(
 
     Returns:
         Mesh: The remeshed mesh. If `inplace` is True, returns the modified input mesh.
+
+    Example:
+        Preprocess a collision mesh once and store it, here in mesh units of meters:
+
+        .. code-block:: python
+
+            mesh = newton.Mesh.create_from_file("link.stl")
+            collider = newton.utils.remesh_mesh(mesh, method="simplify", max_distance=1.0e-3, bound="outer")
+            trimesh.Trimesh(collider.vertices, collider.indices.reshape(-1, 3)).export("link_collision.ply")
+
+        Within a :class:`~newton.ModelBuilder`, use :meth:`~newton.ModelBuilder.approximate_meshes`
+        with ``method="simplify"`` instead, which applies ``max_distance`` in world units.
     """
     if method == "convex_hull":
         remeshing_kwargs["maxhullvert"] = mesh.maxhullvert
     vertices, indices = remesh(mesh.vertices, mesh.indices.reshape(-1, 3), method=method, **remeshing_kwargs)
-    if inplace:
-        mesh.vertices = vertices
-        mesh.indices = indices.flatten()
+    if not inplace:
+        mesh = mesh.copy(vertices=vertices, indices=indices, recompute_inertia=recompute_inertia)
+    else:
+        # the setters validate against each other: shrink the indices first, grow the vertices first
+        if len(vertices) < len(mesh.vertices):
+            mesh.indices = indices.flatten()
+            mesh.vertices = vertices
+        else:
+            mesh.vertices = vertices
+            mesh.indices = indices.flatten()
         if recompute_inertia:
             mesh.mass, mesh.com, mesh.inertia, _ = compute_inertia_mesh(1.0, vertices, indices, is_solid=mesh.is_solid)
-    else:
-        return mesh.copy(vertices=vertices, indices=indices, recompute_inertia=recompute_inertia)
+    # per-vertex attributes of the input do not map to the new vertices
+    mesh._normals = None
+    mesh._uvs = None
     return mesh
 
 
