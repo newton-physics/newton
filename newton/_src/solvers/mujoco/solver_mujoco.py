@@ -6795,6 +6795,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         target_q = control.joint_target_q if control is not None else None
         target_qd = control.joint_target_qd if control is not None else None
         jnt_mocap = self._jnt_mocap
+        joint_dof_dim = model.joint_dof_dim
+        if joint_dof_dim.ndim != 2:
+            # A model without joints has a 1D joint_dof_dim; the push still runs for its particles and bodies.
+            joint_dof_dim = None
         nparticle = self._particle_qpos_adr.shape[0]
         particle_f = state.particle_f if nparticle else None
         # Sleeping writes the pose into a staging buffer to wake the trees whose pose the push changed.
@@ -6818,7 +6822,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 model.joint_type,
                 model.joint_q_start,
                 model.joint_qd_start,
-                model.joint_dof_dim,
+                joint_dof_dim,
                 model.joint_child,
                 model.joint_X_p,
                 model.joint_X_c,
