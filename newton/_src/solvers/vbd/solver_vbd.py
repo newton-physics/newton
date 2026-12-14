@@ -5413,3 +5413,5 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.collision_pipeline.refit_soft_self_contact_bvh(state.particle_q, rebuild=True)
             else:
                 self.trimesh_collision_detector.rebuild(state.particle_q)
+            if self._relative_truncation is not None:
+                self._relative_truncation.rebuild(state.particle_q)

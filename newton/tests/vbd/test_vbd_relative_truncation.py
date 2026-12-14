@@ -58,6 +58,8 @@ def test_cofalling_layers(test, device):
     """Preserve common ballistic motion beyond the detection radius without allowing layers to swap."""
     model, solver = _sheets(device, (0.0, 0.03))
     state, other = model.state(), model.state()
+    bounds = solver._relative_truncation.upper
+    np.testing.assert_allclose(np.sort(bounds.numpy()[:, 2]), [0.0, 0.03])
     x = state.particle_q.numpy().copy()
     half = len(x) // 2
     v = state.particle_qd.numpy().copy()
@@ -70,6 +72,7 @@ def test_cofalling_layers(test, device):
                 v[:half, 2] = 2.0
             state.particle_qd.assign(v)
             solver.rebuild_bvh(state)
+            np.testing.assert_allclose(np.sort(bounds.numpy()[:, 2]), x[::half, 2])
             solver.step(state, other, None, None, _DT)
             z = other.particle_q.numpy()[:, 2]
             if approaching:

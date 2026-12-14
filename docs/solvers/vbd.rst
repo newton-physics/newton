@@ -286,6 +286,14 @@ for multiple components. It requires self-contact and is incompatible
 with rigid-soft DAT. Rigid-soft collision accuracy still depends on the
 rigid collision schedule and gap.
 
+Relative truncation runs once during initialization and once per particle
+iteration. In a CUDA graph on an NVIDIA L4 with 16,000 to 19,000 particles,
+it added about 0.08 ms per call for one sheet and 0.18 to 0.23 ms for 16
+or 64 separate sheets. Measure the cost with your own contact density and
+iteration count. After large rearrangements, call
+:meth:`~newton.solvers.SolverVBD.rebuild_bvh` to rebuild the component
+hierarchy along with the triangle and edge hierarchies.
+
 How to set the distances, and what they cost, is on the tuning page:
 :ref:`vbd-contact-handling` and :ref:`vbd-margin-gap-guide`. The contact
 methods are described in:

@@ -39,8 +39,11 @@ def _sweeps(
     i = wp.tid()
     # Each coordinate of a truncated step lies between zero and its proposed
     # value. Bound all such endpoints, including the untruncated step.
-    wp.atomic_min(lower, labels[i], wp.min(x[i], x[i] + d[i]))
-    wp.atomic_max(upper, labels[i], wp.max(x[i], x[i] + d[i]))
+    end = x[i]
+    if d:
+        end = end + d[i]
+    wp.atomic_min(lower, labels[i], wp.min(x[i], end))
+    wp.atomic_max(upper, labels[i], wp.max(x[i], end))
 
 
 # The union needs the old value of atomic_min, which deterministic lowering
@@ -269,16 +272,32 @@ class RelativeTruncation:
             groups[labels[worlds != groups[labels]]] = model.world_count
             groups[groups < 0] = model.world_count
             self.groups = wp.array(groups, dtype=int, device=device)
-            self.lower = wp.zeros_like(self.lo)
-            self.upper = wp.zeros_like(self.hi)
+            self.lower = wp.empty_like(self.lo)
+            self.upper = wp.empty_like(self.hi)
+            self._update_bounds(model.particle_q)
             self.bvh = wp.Bvh(self.lower, self.upper, groups=self.groups)
             self.group_roots = wp.empty(model.world_count + 1, dtype=int, device=device)
-            wp.launch(
-                compute_bvh_group_roots,
-                self.group_roots.size,
-                inputs=[self.bvh.id, self.group_roots],
-                device=device,
-            )
+            self._update_group_roots()
+
+    def _update_bounds(self, x, d=None):
+        self.lower.fill_(wp.vec3(wp.inf))
+        self.upper.fill_(wp.vec3(-wp.inf))
+        wp.launch(_sweeps, x.size, inputs=[self.labels, x, d, self.lower, self.upper], device=self.model.device)
+
+    def _update_group_roots(self):
+        wp.launch(
+            compute_bvh_group_roots,
+            self.group_roots.size,
+            inputs=[self.bvh.id, self.group_roots],
+            device=self.model.device,
+        )
+
+    def rebuild(self, x):
+        """Restore the component hierarchy after large changes in position."""
+        if self.roots.size > 1:
+            self._update_bounds(x)
+            self.bvh.rebuild()
+            self._update_group_roots()
 
     def subtract(self, x, d, contacts, info, radius, max_step):
         m = self.model
@@ -286,9 +305,7 @@ class RelativeTruncation:
         self.no_rotation.zero_()
         if n > 1:
             self.roots.assign(self.identity)
-            self.lower.fill_(wp.vec3(wp.inf))
-            self.upper.fill_(wp.vec3(-wp.inf))
-            wp.launch(_sweeps, d.size, inputs=[self.labels, x, d, self.lower, self.upper], device=m.device)
+            self._update_bounds(x, d)
             self.bvh.refit()
             wp.launch(
                 _join_neighbors,
