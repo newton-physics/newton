@@ -152,6 +152,14 @@ def project_tet_volume(F: wp.mat33, previous: wp.mat33):
     approximate local minimizer, not an exact global closest-point oracle.
     """
     U, s, V = wp.svd3(F)
+    # Incomplete Jacobi convergence makes Q F^T asymmetric and creates torque.
+    # Refine in the nearly diagonal basis above 1e-6 relative reconstruction error.
+    error = F - U * wp.diag(s) * wp.transpose(V)
+    if wp.ddot(error, error) > 1.0e-12 * wp.ddot(F, F):
+        du, ds, dv = wp.svd3(wp.transpose(U) * F * V)
+        U = U * du
+        s = ds
+        V = V * dv
     # Warp's signed SVD places orientation in the smallest singular value.
     correction = wp.identity(3, dtype=float)
     if wp.determinant(U * wp.transpose(V)) < 0.0:

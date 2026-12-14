@@ -305,6 +305,16 @@ def test_tet_volume_projection_compression(test, device):
     np.testing.assert_allclose(forces[1:], 0.5 * (np.eye(3) - deformation), atol=1.0e-6)
 
 
+def test_tet_volume_projection_shear(test, device):
+    """Keep internal torque zero for a sheared, expanding tet with identity history."""
+    deformation = np.array([[1.5, -0.5, -0.5], [0.5, 1.5, -0.5], [0.0, -0.5, 1.0]])
+    # Adjusting only the smallest stretch gives a tighter bound than uniform scaling.
+    u, stretches, vt = np.linalg.svd(deformation)
+    stretches[2] = 1.0 / (stretches[0] * stretches[1])
+    feasible = u @ np.diag(stretches) @ vt
+    _check_tet_volume_projection(test, device, deformation, np.eye(3), feasible)
+
+
 def test_tet_surface_bending_without_rest_data(test, device):
     """Reject nonzero surface bending when a soft mesh lacks Style3D bending data."""
     builder = newton.ModelBuilder()
@@ -1961,6 +1971,9 @@ devices = get_test_devices()
 
 add_function_test(
     TestSolverStyle3D, "test_tet_volume_projection_compression", test_tet_volume_projection_compression, devices=devices
+)
+add_function_test(
+    TestSolverStyle3D, "test_tet_volume_projection_shear", test_tet_volume_projection_shear, devices=devices
 )
 add_function_test(
     TestSolverStyle3D,
