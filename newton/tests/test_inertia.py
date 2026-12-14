@@ -509,11 +509,11 @@ class TestInertia(unittest.TestCase):
         np.testing.assert_allclose(np.array(mesh.com), np.array(expected.com), atol=1e-6)
         np.testing.assert_allclose(np.array(mesh.inertia), np.array(expected.inertia), rtol=1e-6)
 
-    def test_compute_mass_properties_rejects_incomplete_connectivity(self):
-        """An in-place edit leaving a partial triangle is rejected and keeps the cached values."""
+    def test_compute_mass_properties_rejects_invalid_connectivity(self):
+        """An in-place edit leaving an out-of-range index is rejected and keeps the cached values."""
         mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
         mass = mesh.mass
-        mesh._indices = mesh.indices[:-1]
+        mesh.indices[-1] = len(mesh.vertices)
         with self.assertRaises(ValueError):
             mesh.compute_mass_properties()
         self.assertEqual(mesh.mass, mass)
