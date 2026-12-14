@@ -112,12 +112,13 @@ class Example:
                 sparse_dynamics=False,
                 sparse_jacobian=True,
             )
-            solver_config.use_collision_detector = True
             solver_config.integrator = "moreau"
             configure_ldl(solver_config, args)
             solver_config.scc.max_alternating_iterations = 8
             solver_config.scc.use_schur_complement = True
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+            self.solver = newton.solvers.SolverKamino(
+                self.model, config=solver_config, collision_pipeline=newton.CollisionPipeline(self.model)
+            )
         else:
             self.update_step_interval = 1
             self.solver = newton.solvers.SolverXPBD(self.model)
@@ -126,8 +127,12 @@ class Example:
         self.state_1 = self.model.state()
         self.control = self.model.control()
 
-        self.collision_pipeline = newton.CollisionPipeline(self.model)
-        self.contacts = self.collision_pipeline.contacts()
+        if self.solver_type == "kamino":
+            self.collision_pipeline = None
+            self.contacts = self.solver.contacts
+        else:
+            self.collision_pipeline = newton.CollisionPipeline(self.model)
+            self.contacts = self.collision_pipeline.contacts()
         self.solver_observables = None
         self.contact_state = newton.State()
         self.contact_state.body_q = wp.clone(self.state_0.body_q)
@@ -173,7 +178,7 @@ class Example:
                 self.state_0,
                 self.state_1,
                 self.control,
-                self.contacts,
+                None if self.collision_pipeline is None else self.contacts,
                 self.sim_dt,
                 observables=self.solver_observables if last_substep else None,
             )

@@ -63,7 +63,7 @@ def load_heightfield_elevation(
 
 @wp.kernel
 def _rasterize_mesh_kernel(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     x_min: wp.float32,
     y_min: wp.float32,
     dx: wp.float32,

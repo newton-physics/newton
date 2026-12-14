@@ -905,4 +905,4 @@ Runnable examples using :class:`~newton.solvers.SolverVBD` on GitHub:
 - `VBD-specific examples <https://github.com/newton-physics/newton/tree/main/newton/examples/vbd>`_
   (rigid and soft contacts, grippers, stiff materials)
 - `Multiphysics examples <https://github.com/newton-physics/newton/tree/main/newton/examples/multiphysics>`_
-  (coupling with MuJoCo, XPBD, and MPM)
+  (coupling with MuJoCo, Kamino, XPBD, and MPM)
