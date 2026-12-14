@@ -3,8 +3,6 @@
 
 """A module defining several core types and aliases specific to Kamino."""
 
-from __future__ import annotations
-
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass

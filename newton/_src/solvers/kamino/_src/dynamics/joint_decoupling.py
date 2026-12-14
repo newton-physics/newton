@@ -27,8 +27,6 @@ Both ``s`` and ``c`` are computed directly, since ``1 + c`` cancels when ``c`` t
 and ``s - 1`` cancels when ``s`` tends to ``1``.
 """
 
-from __future__ import annotations
-
 import numpy as np
 import warp as wp
 
