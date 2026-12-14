@@ -10150,177 +10150,84 @@ def refine_same_articulation_propagation_rows(
 
 @wp.kernel
 def compute_propagation_tree_body_response_for_size(
-    propagation_body_count: wp.array[int],
-    propagation_body_list: wp.array2d[int],
-    body_to_articulation: wp.array[int],
+    body_seen: wp.array[int],
     body_to_joint: wp.array[int],
     group_to_art: wp.array[int],
     articulation_active: wp.array[int],
-    art_to_world: wp.array[int],
     articulation_start: wp.array[int],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
-    joint_dof_dim: wp.array2d[int],
-    propagation_joint_S_flat: wp.array2d[float],
-    max_propagation_bodies: int,
-    propagation_body_com_rel: wp.array2d[float],
-    propagation_tree_U: wp.array2d[float],
-    propagation_tree_D_inv: wp.array3d[float],
-    propagation_joint_split: wp.array[int],
-    # scratch
-    propagation_tree_pA: wp.array2d[float],
-    propagation_tree_u: wp.array[float],
-    propagation_tree_u_basis: wp.array2d[float],
-    propagation_tree_qdd: wp.array[float],
-    propagation_tree_body_delta: wp.array2d[float],
-    # outputs
-    propagation_body_response: wp.array3d[float],
-    propagation_body_response_split: wp.array3d[float],
+    joint_S: wp.array2d[float],
+    body_com_rel: wp.array2d[float],
+    tree_U: wp.array2d[float],
+    tree_D_inv: wp.array3d[float],
+    joint_split: wp.array[int],
+    response: wp.array3d[float],
+    response_split: wp.array3d[float],
 ):
-    """Compute the exact and split 6x6 center-of-mass responses of each contact-touched link by tree solves.
+    """Evaluate independent entries of each touched link's symmetric mobility matrix.
 
-    For any joint DOF count. A unit wrench at a link only couples to the joints on its
-    path to the root, so each of the six basis solves walks that path only. The walk is
-    capped at the articulation's joint count. The exact response is ``sum_j u_j^T D_j^-1 u_j``
-    over the path joints, with ``u_j`` the joint's backward-sweep projection of the six unit
-    wrenches; the split response weights each term by the joint's ``propagation_joint_split`` count.
+    A unit wrench couples only to ancestors. For two such loads, summing
+    u_r^T D^-1 u_c along their common path gives the response entry directly.
+    This avoids per-tree basis scratch, forward solves and scanning other trees.
     """
-    group_idx = wp.tid()
-    art = group_to_art[group_idx]
-    if articulation_active.shape[0] > 0:
-        if articulation_active[art] == 0:
-            return
-    world = art_to_world[art]
-    joint_start = articulation_start[art]
-    joint_end = articulation_start[art + 1]
-
-    for local_body in range(wp.min(propagation_body_count[world], max_propagation_bodies)):
-        target_body = propagation_body_list[world, local_body]
-        if target_body < 0 or body_to_articulation[target_body] != art:
-            continue
-
-        path_len = int(0)
-        walk = body_to_joint[target_body]
-        for _cap in range(joint_end - joint_start):
-            if walk < 0:
-                break
-            path_len += 1
-            walk_parent = joint_parent[walk]
-            if walk_parent >= 0:
-                walk = body_to_joint[walk_parent]
-            else:
-                walk = int(-1)
-
-        for basis in range(6):
-            walk = body_to_joint[target_body]
-            for _k in range(path_len):
-                joint = walk
-                walk_parent = joint_parent[joint]
-                if walk_parent >= 0:
-                    walk = body_to_joint[walk_parent]
-                else:
-                    walk = int(-1)
-                body = joint_child[joint]
-                for r in range(6):
-                    propagation_tree_pA[body, r] = 0.0
-                    propagation_tree_body_delta[body, r] = 0.0
-                for dof in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
-                    propagation_tree_u[dof] = 0.0
-                    propagation_tree_qdd[dof] = 0.0
-            for r in range(6):
-                propagation_tree_pA[target_body, r] = 0.0
-            propagation_tree_pA[target_body, basis] = -1.0
-
-            # Backward sweep, target to root along the path.
-            walk = body_to_joint[target_body]
-            for _k in range(path_len):
-                joint = walk
-                walk_parent = joint_parent[joint]
-                if walk_parent >= 0:
-                    walk = body_to_joint[walk_parent]
-                else:
-                    walk = int(-1)
-                child = joint_child[joint]
-                parent = joint_parent[joint]
-                dof_start = joint_qd_start[joint]
-                dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-                for a in range(dof_count):
-                    gdof = dof_start + a
-                    v = float(0.0)
-                    for r in range(6):
-                        v -= propagation_joint_S_flat[gdof, r] * propagation_tree_pA[child, r]
-                    propagation_tree_u[gdof] = v
-                    propagation_tree_u_basis[gdof, basis] = v
-                if parent >= 0:
-                    propagated_child = _spatial_row(propagation_tree_pA, child)
-                    for a in range(dof_count):
-                        coeff = float(0.0)
-                        for b in range(dof_count):
-                            coeff += propagation_tree_D_inv[joint, a, b] * propagation_tree_u[dof_start + b]
-                        propagated_child += _spatial_row(propagation_tree_U, dof_start + a) * coeff
-                    propagated_parent = translate_wrench_between_parallel_frames(
-                        propagated_child, _com_edge(propagation_body_com_rel, child, parent)
-                    )
-                    for r in range(6):
-                        propagation_tree_pA[parent, r] = propagation_tree_pA[parent, r] + propagated_parent[r]
-
-            # Forward sweep, root to target: level i visits the (path_len - 1 - i)-th ancestor.
-            for level in range(path_len):
-                joint = body_to_joint[target_body]
-                for _s in range(path_len - 1 - level):
-                    joint = body_to_joint[joint_parent[joint]]
-                child = joint_child[joint]
-                dof_start = joint_qd_start[joint]
-                dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-                value = _propagation_joint_qdd(
-                    joint,
-                    child,
-                    joint_parent[joint],
-                    dof_start,
-                    dof_count,
-                    propagation_body_com_rel,
-                    propagation_tree_U,
-                    propagation_tree_D_inv,
-                    propagation_tree_u,
-                    propagation_tree_body_delta,
-                    propagation_tree_qdd,
-                )
-                for a in range(dof_count):
-                    value += _spatial_row(propagation_joint_S_flat, dof_start + a) * propagation_tree_qdd[dof_start + a]
-                for r in range(6):
-                    propagation_tree_body_delta[child, r] = value[r]
-
-            for r in range(6):
-                propagation_body_response[target_body, r, basis] = propagation_tree_body_delta[target_body, r]
-
-        # Split response: add (n_j - 1) u_j^T D_j^-1 u_j for each path joint shared by n_j > 1 bodies.
-        extra_response = wp.spatial_matrix()
-        walk = body_to_joint[target_body]
-        for _k in range(path_len):
-            joint = walk
-            walk_parent = joint_parent[joint]
-            if walk_parent >= 0:
-                walk = body_to_joint[walk_parent]
-            else:
-                walk = int(-1)
-            extra = float(propagation_joint_split[joint] - 1)
-            if extra <= 0.0:
-                continue
-            dof_start = joint_qd_start[joint]
-            dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-            for a in range(dof_count):
-                weighted = wp.spatial_vector()
-                for b in range(dof_count):
-                    weighted += propagation_tree_D_inv[joint, a, b] * _spatial_row(
-                        propagation_tree_u_basis, dof_start + b
-                    )
-                extra_response += wp.outer(_spatial_row(propagation_tree_u_basis, dof_start + a), extra * weighted)
-        for r in range(6):
-            for c in range(6):
-                propagation_body_response_split[target_body, r, c] = (
-                    propagation_body_response[target_body, r, c] + extra_response[r, c]
-                )
+    index, link, entry = wp.tid()
+    art = group_to_art[index]
+    if articulation_active.shape[0] > 0 and articulation_active[art] == 0:
+        return
+    joint = articulation_start[art] + link
+    if joint >= articulation_start[art + 1]:
+        return
+    target = joint_child[joint]
+    if body_seen[target] == 0:
+        return
+    r = entry // 6
+    c = entry % 6
+    if c < r:
+        return
+    wr = wp.spatial_vector()
+    wc = wp.spatial_vector()
+    wr[r] = -1.0
+    wc[c] = -1.0
+    value = float(0.0)
+    extra = float(0.0)
+    while joint >= 0:
+        start = joint_qd_start[joint]
+        count = joint_qd_start[joint + 1] - start
+        parent = joint_parent[joint]
+        ur = wp.spatial_vector()
+        uc = wp.spatial_vector()
+        for a in range(count):
+            axis = _spatial_row(joint_S, start + a)
+            ur[a] = -wp.dot(axis, wr)
+            uc[a] = -wp.dot(axis, wc)
+        term = float(0.0)
+        for a in range(count):
+            qr = float(0.0)
+            qc = float(0.0)
+            for b in range(count):
+                d = tree_D_inv[joint, a, b]
+                qr += d * ur[b]
+                qc += d * uc[b]
+            term += ur[a] * qc
+            if parent >= 0:
+                axis_u = _spatial_row(tree_U, start + a)
+                wr += axis_u * qr
+                wc += axis_u * qc
+        value += term
+        extra += float(wp.max(0, joint_split[joint] - 1)) * term
+        if parent < 0:
+            break
+        edge = _com_edge(body_com_rel, joint_child[joint], parent)
+        wr = translate_wrench_between_parallel_frames(wr, edge)
+        wc = translate_wrench_between_parallel_frames(wc, edge)
+        joint = body_to_joint[parent]
+    response[target, r, c] = value
+    response_split[target, r, c] = value + extra
+    if r != c:
+        response[target, c, r] = value
+        response_split[target, c, r] = value + extra
 
 
 @wp.kernel
