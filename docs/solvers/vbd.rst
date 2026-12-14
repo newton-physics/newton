@@ -275,6 +275,17 @@ between detections, through the planar and the radius truncation of
 detection and found within the query radius; the rigid trajectory check is
 sampled unless ``rigid_soft_dat_use_interval_arithmetic`` is on.
 
+For fast-moving cloth, ``particle_self_contact_relative_truncation=True``
+applies the self-contact limits in a translating frame. Components with
+overlapping swept bounds share a frame. Each axis uses the displacement
+shared by all vertices, excluding axes along a rigid contact normal. The
+solver also accepts a small rigid turn of an isolated component if there
+are no contact candidates and every vertex stays within the residual
+motion budget. This option adds reductions per truncation and a BVH refit
+for multiple components. It requires self-contact and is incompatible
+with rigid-soft DAT. Rigid-soft collision accuracy still depends on the
+rigid collision schedule and gap.
+
 How to set the distances, and what they cost, is on the tuning page:
 :ref:`vbd-contact-handling` and :ref:`vbd-margin-gap-guide`. The contact
 methods are described in:

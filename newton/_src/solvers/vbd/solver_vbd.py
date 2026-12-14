@@ -73,6 +73,7 @@ from .particle_vbd_kernels import (
     update_velocity,
     vbd_apply_particle_kinematic_targets,
 )
+from .relative_truncation import RelativeTruncation
 from .rigid_vbd_kernels import (
     _NUM_CONTACT_THREADS_PER_BODY,
     CONTACT_HISTORY_NO_BUFFER,
@@ -467,6 +468,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         integrate_with_external_rigid_solver: bool = False,
         # Particle parameters
         particle_enable_self_contact: bool = False,
+        particle_self_contact_relative_truncation: bool = False,
         particle_self_contact_radius: float | None = None,
         particle_self_contact_margin: float | None = None,
         particle_self_contact_gap: float | None = None,
@@ -532,6 +534,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
                 trajectory reference is refreshed only when detection runs.
+            particle_self_contact_relative_truncation: Bound motion relative to the common translation of
+                potentially interacting particle components. Also permits small rigid turns of isolated
+                components without contact candidates. Adds component reductions and, for multiple
+                components, a swept BVH refit per truncation. Requires particle self-contact and is
+                incompatible with rigid-soft DAT, which uses world-space division planes.
             particle_self_contact_radius: Deprecated; use ``particle_self_contact_margin`` +
                 ``particle_self_contact_gap`` instead. When set, the legacy interpretation applies
                 exactly: radius = interaction distance and ``particle_self_contact_margin`` = detection
@@ -1063,6 +1070,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             particle_external_edge_contact_filtering_map,
             enable_fast_math,
         )
+
+        self._relative_truncation = None
+        if particle_self_contact_relative_truncation:
+            if not particle_enable_self_contact or rigid_soft_enable_dat:
+                raise ValueError("Relative truncation requires particle self-contact with rigid-soft DAT disabled")
+            if model.particle_count:
+                self._relative_truncation = RelativeTruncation(model)
 
         # Routed tendon geometry and material state are shared with XPBD; VBD
         # evaluates their force and Hessian contributions natively.
@@ -3474,6 +3488,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if rigid_dat_active:
             max_displacement = min(max_displacement, self._rigid_dat_particle_max_displacement)
 
+        if self._relative_truncation is not None:
+            self._relative_truncation.subtract(
+                self.pos_prev_collision_detection,
+                self.particle_displacements,
+                contacts,
+                self.trimesh_collision_info,
+                self._self_contact_query_radius,
+                max_displacement,
+            )
+
         self.truncation_ts.fill_(1.0)
 
         if self.particle_enable_self_contact:
@@ -3544,6 +3568,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             ],
             device=self.device,
         )
+
+        if self._relative_truncation is not None:
+            self._relative_truncation.restore(
+                self.pos_prev_collision_detection, self.particle_displacements, state.particle_q
+            )
 
         if rigid_dat_active and self.model.body_count > 0:
             wp.launch(
