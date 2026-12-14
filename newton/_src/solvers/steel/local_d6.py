@@ -103,6 +103,28 @@ def _factor(block: _Block):
     return block
 
 
+@wp.func
+def _nearest_turn(angle: float, reference: float):
+    period = 2.0 * wp.pi
+    return angle + period * wp.round((reference - angle) / period)
+
+
+@wp.kernel
+def _publish_turns(
+    joints: wp.array[int],
+    dims: wp.array2d[int],
+    starts: wp.array[int],
+    blocks: wp.array[_Block],
+    coords: wp.array[float],
+):
+    i = wp.tid()
+    j = joints[i]
+    if dims[j, 1] == 1 and blocks[i].child >= 0:
+        k = starts[j] + dims[j, 0]
+        # Locked rows precede translations, then the single hinge coordinate.
+        coords[k] = _nearest_turn(coords[k], blocks[i].coord[5])
+
+
 @wp.kernel
 def _prepare(
     joints: wp.array[int],
@@ -131,6 +153,7 @@ def _prepare(
     stiffness: wp.array[float],
     rest: wp.array[float],
     coords_start: wp.array[int],
+    previous_q: wp.array[float],
     armature: wp.array[float],
     twists: wp.array[wp.spatial_vector],
     reactions: wp.array[_AxisImpulses],
@@ -183,7 +206,8 @@ def _prepare(
         axis = ang[0]
         swing = wp.cross(axis, wp.quat_rotate(relative, axis))
         coords = ang * swing
-        coords[0] = 2.0 * wp.atan2(wp.dot(vector, axis), wp.abs(relative[3]))
+        twist = 2.0 * wp.atan2(wp.dot(vector, axis), wp.abs(relative[3]))
+        coords[0] = _nearest_turn(twist, previous_q[coords_start[j] + n])
     if m >= 2:
         coords, ang = eval_angular_coordinates(axes, first + n, m, rot, rot_b)
     count = 6 - n - m
@@ -556,6 +580,7 @@ class LocalD6:
                 m.joint_stiffness,
                 m.joint_rest_q,
                 m.joint_q_start,
+                state.joint_q,
                 m.joint_armature,
                 state.body_qd,
             ],
@@ -637,6 +662,14 @@ class LocalD6:
                 BodyFlags.ALL,
             ],
             outputs=[state.joint_q, state.joint_qd],
+            device=m.device,
+        )
+
+        wp.launch(
+            _publish_turns,
+            dim=len(self.joints),
+            inputs=[self.joints, m.joint_dof_dim, m.joint_q_start, self.blocks],
+            outputs=[state.joint_q],
             device=m.device,
         )
 

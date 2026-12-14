@@ -71,7 +71,9 @@ This option also routes unowned revolute joints through the local solve.
 Local constraints use the tree response at each endpoint and a factorization
 of at most six rows per joint. Tree joints keep their generalized coordinates.
 Use the same world for both links. World anchors use parent index -1.
-Angular coordinates follow the principal inverse-kinematics branch.
+For an enabled joint with one angular axis, initialize its coordinate in
+``state.joint_q`` to select the turn count. Keep motion below half a turn per
+step. Multi-axis rotations follow the principal inverse-kinematics branch.
 
 Template activation
 ~~~~~~~~~~~~~~~~~~~

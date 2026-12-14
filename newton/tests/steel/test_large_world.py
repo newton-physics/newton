@@ -118,6 +118,49 @@ class TestSteelLargeWorld(unittest.TestCase):
         s.step(a, z, ctrl, None, 0.01)
         np.testing.assert_allclose(z.body_qd.numpy(), 0.0, atol=1e-7)
 
+    def test_hinge_turns(self):
+        """A full revolution at the drive target should produce no restoring torque."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        parent, child = b.add_body(), b.add_body()
+        for body in (parent, child):
+            b.add_shape_sphere(body, radius=0.1)
+        b.add_joint_d6(parent, child, angular_axes=[b.JointDofConfig(axis=(0.0, 0.0, 1.0), target_ke=10.0)])
+        m = b.finalize(device="cpu")
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        for turns in (-2, 1):
+            state, out = m.state(), m.state()
+            control = m.control()
+            angle = turns * 2.0 * np.pi
+            for array in (state.joint_q, control.joint_target_q):
+                values = array.numpy().copy()
+                values[-1] = angle
+                array.assign(values)
+            solver.step(state, out, control, None, 0.01)
+            np.testing.assert_allclose(out.body_qd.numpy(), 0.0, atol=1e-5)
+            self.assertAlmostEqual(out.joint_q.numpy()[-1], angle, places=5)
+
+    def test_spinning_hinge(self):
+        """A freely rotating joint should track the same branch across successive steps."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        parent, child = b.add_body(), b.add_body()
+        for body in (parent, child):
+            b.add_shape_sphere(body, radius=0.1)
+        b.add_joint_revolute(parent, child, axis=(0.0, 0.0, 1.0))
+        m = b.finalize(device="cpu")
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        state, out = m.state(), m.state()
+        qd = state.joint_qd.numpy().copy()
+        qd[11] = 20.0
+        state.joint_qd.assign(qd)
+        previous = 0.0
+        for _ in range(70):
+            solver.step(state, out, None, None, 0.01)
+            angle = float(out.joint_q.numpy()[-1])
+            self.assertAlmostEqual(angle - previous, 0.2, delta=0.01)
+            previous = angle
+            state, out = out, state
+        self.assertGreater(previous, 4.0 * np.pi)
+
     def test_runtime_membership(self):
         b = newton.ModelBuilder()
         b.default_shape_cfg.gap = 0.005
