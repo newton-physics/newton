@@ -45,6 +45,7 @@ from .density_measurement import (
     point_density_offset,
 )
 from .implicit_mpm_model import ImplicitMPMModel
+from .particle_id_quadrature import ParticleIdQuadrature, ParticleWorkingSet
 from .particle_surface_colliders import extrapolate_surface_sdf_into_colliders
 from .rasterized_collisions import (
     Collider,
@@ -1068,6 +1069,19 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         counts elsewhere. Call :meth:`check_sparse_grid_rebuild_status` after
         graph replay to detect sparse-grid overflow.
         """
+        max_active_particle_count: int = dataclass_field(default=-1, kw_only=True)
+        """Maximum active particles across all worlds, or -1 for full evaluation.
+
+        .. experimental::
+
+            Compact active particles into fixed-size PIC quadrature buffers.
+            Requires a rebuildable sparse grid, grid-based strain and contacts,
+            and no gradients, proxy bodies or particle density measurements.
+            Set the initial active flags before constructing the solver. Full
+            particle state stays resident and mask scans still visit every particle.
+            A step over capacity leaves particle state unchanged. Discard the
+            rollout if :meth:`check_sparse_grid_rebuild_status` reports overflow.
+        """
         max_leaf_node_count: int = -1
         """Maximum NanoVDB leaf-node count across all worlds.
 
@@ -1988,6 +2002,32 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             # Allocated in either mode, since collider_velocity_mode may change after construction.
             self._backward_collider_body_qd = wp.zeros_like(self._proxy_body_impulse)
             self._backward_collider_body_q_prev = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
+        self._particle_working_set = None
+        capacity = _validate_sparse_grid_node_capacity("max_active_particle_count", config.max_active_particle_count)
+        if capacity != -1:
+            if (
+                not self._sparse_rebuildable
+                or self.gimp
+                or strain_basis.startswith("pic")
+                or collider_basis.startswith("pic")
+            ):
+                raise ValueError(
+                    "max_active_particle_count requires rebuildable sparse PIC with grid strain and contact bases."
+                )
+            if (
+                model.requires_grad
+                or "particle" in self._density_measurements()
+                or self._proxy_body_impulse is not None
+            ):
+                raise ValueError(
+                    "max_active_particle_count does not support gradients, particle density measurements or proxy bodies."
+                )
+            if capacity > model.particle_count or model.particle_count > np.iinfo(np.int32).max:
+                raise ValueError("max_active_particle_count must fit the model's signed 32-bit particle index range.")
+            self._particle_working_set = ParticleWorkingSet(
+                model.particle_count, capacity, self._separate_worlds, model.device
+            )
+
         with wp.ScopedDevice(model.device):
             self._scratchpad = ImplicitMPMScratchpad()
             pic = self._particles_to_cells(model.particle_q)
@@ -2154,6 +2194,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         check synchronizes the solver device. It is a no-op when the solver has
         no asynchronous sparse-grid status buffer.
 
+        Particle capacity is shared across worlds. An overflowing step bins
+        no particles. Later steps can advance, but only a full :meth:`reset`
+        clears the recorded particle overflow.
+
         Raises:
             RuntimeError: If rebuild status is inspected during graph capture,
                 or if a rebuild reported a capacity or topology failure.
@@ -2162,6 +2206,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             return
         if self.model.device.is_capturing:
             raise RuntimeError("Cannot inspect sparse grid rebuild status during graph capture")
+
+        if self._particle_working_set is not None:
+            required = int(self._particle_working_set.overflow.numpy()[0])
+            if required:
+                capacity = self._particle_working_set.ids.shape[0]
+                raise RuntimeError(
+                    f"Implicit MPM particle working set requires {required} slots (capacity {capacity})."
+                )
 
         status = int(self._grid_status.numpy()[0])
         if self._grid_accumulated_status is not None:
@@ -2185,6 +2237,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             self._grid_status.zero_()
         if self._grid_accumulated_status is not None:
             self._grid_accumulated_status.zero_()
+        if self._particle_working_set is not None:
+            self._particle_working_set.overflow.zero_()
 
     @staticmethod
     def _validate_reset_array(
@@ -3507,7 +3561,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         return scratch
 
-    def _particles_to_cells(self, positions: wp.array) -> fem.PicQuadrature:
+    def _particles_to_cells(self, positions: wp.array) -> fem.Quadrature:
         """Rebuild the grid and grid partition around particles, then assign particles to grid cells."""
 
         grid_positions, grid_flags, grid_environment, point_stride = self._grid_points(positions)
@@ -3598,15 +3652,22 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 # Particle-centered density measurements gather neighbors through one point per particle center
                 self._scratchpad.density_pic = center_pic
             else:
-                particle_locations = self._particle_cell_locations(domain, positions, self._particle_environment)
-                self._scratchpad.particle_cells = particle_locations[0].reshape((-1, 1))
+                working_set = self._particle_working_set
+                particle_locations = self._particle_cell_locations(
+                    domain, grid_positions, grid_environment, particle_flags=grid_flags
+                )
                 pic = fem.PicQuadrature(
                     domain=domain,
                     positions=particle_locations,
-                    measures=self._mpm_model.particle_volume,
+                    measures=self._mpm_model.particle_volume if working_set is None else working_set.volumes,
                     temporary_store=self.temporary_store,
                     use_domain_element_indices=use_domain_element_indices,
                 )
+                if working_set is None:
+                    self._scratchpad.particle_cells = particle_locations[0].reshape((-1, 1))
+                else:
+                    self._scratchpad.particle_cells = working_set.scatter_cells(particle_locations[0])
+                    pic = ParticleIdQuadrature(pic, working_set.ids, self.model.particle_count)
                 self._scratchpad.density_pic = pic
 
         return pic
@@ -3614,6 +3675,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     def _grid_points(self, positions: wp.array):
         """Points whose cells are activated: particle centers, or the corners of the GIMP particle domains."""
         flags = self._mpm_model.particle_flags
+        working_set = self._particle_working_set
+        if working_set is not None:
+            working_set.update(positions, flags, self._mpm_model.particle_volume, self._particle_environment)
+            return working_set.positions, working_set.flags, working_set.worlds, 1
         if not self.gimp:
             return positions, flags, self._particle_environment, 1
 
@@ -3647,6 +3712,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         domain: fem.GeometryDomain,
         positions: wp.array,
         particle_environment: wp.array | None,
+        *,
+        particle_flags: wp.array | None = None,
     ):
         """Bin active particle centers to the cells containing them."""
 
@@ -3694,7 +3761,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 domain.element_index_arg_value(device=device),
                 positions,
                 particle_environment,
-                self._mpm_model.particle_flags,
+                self._mpm_model.particle_flags if particle_flags is None else particle_flags,
             ],
             outputs=[cell_indices, cell_coords],
             device=device,

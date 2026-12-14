@@ -116,7 +116,7 @@ def test_rebuildable_sparse_refreshes_retained_topologies(test, device):
 def test_rebuildable_sparse_node_capacity_validation(test, device):
     """Verify rebuildable sparse-grid node capacities reject invalid values."""
     model = _make_particle_model(device, [(0.01, 0.01, 0.01)])
-    for name in ("max_leaf_node_count", "max_lower_node_count", "max_upper_node_count"):
+    for name in ("max_active_particle_count", "max_leaf_node_count", "max_lower_node_count", "max_upper_node_count"):
         for value in (0, -2, True, 1.5):
             with test.subTest(name=name, value=value), test.assertRaisesRegex(ValueError, name):
                 _make_sparse_solver(model, max_active_cell_count=64, **{name: value})
@@ -173,6 +173,76 @@ def test_rebuildable_sparse_rejects_inconsistent_hierarchy_capacity(test, device
             max_lower_node_count=16,
             max_upper_node_count=32,
         )
+
+
+def test_compact_particle_quadrature(test, device):
+    """Keep particle IDs and world membership across replay, rejecting partial steps on overflow."""
+    local = newton.ModelBuilder()
+    for i in range(4):
+        local.add_particle((0.02 * i, 0.01, 0.03), (0.1 * i, 0.0, 0.0), mass=0.01, radius=0.01)
+    builder = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(builder)
+    builder.add_world(local)
+    builder.add_world(local)
+    model = builder.finalize(device=device)
+    with test.assertRaisesRegex(RuntimeError, "requires 8 slots"):
+        _make_sparse_solver(model, 32, max_active_particle_count=3)
+
+    def activate(indices):
+        flags = np.zeros(model.particle_count, dtype=np.int32)
+        flags[list(indices)] = int(newton.ParticleFlags.ACTIVE)
+        model.particle_flags.assign(flags)
+
+    activate([1, 4, 7])
+    full = _make_sparse_solver(model, 32, separate_worlds=True)
+    compact = _make_sparse_solver(model, 32, separate_worlds=True, max_active_particle_count=3)
+    reference, state = model.state(), model.state()
+
+    def advance():
+        for solver, current in ((full, reference), (compact, state)):
+            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+            solver.step(current, current, None, None, 0.001)
+
+    def fields(current):
+        mpm = current.mpm
+        return (
+            current.particle_q,
+            current.particle_qd,
+            mpm.particle_qd_grad,
+            mpm.particle_elastic_strain,
+            mpm.particle_stress,
+            mpm.particle_Jp,
+        )
+
+    advance()
+    capture = None
+    if wp.get_device(device).is_cuda and wp.is_mempool_enabled(device) and wp.is_conditional_graph_supported():
+        with wp.ScopedCapture(device=device) as capture:
+            advance()
+
+    def replay(indices):
+        activate(indices)
+        if capture is None:
+            advance()
+        else:
+            wp.capture_launch(capture.graph)
+
+    for indices in ([0, 6], [], [1, 4, 7]):
+        replay(indices)
+        compact.check_sparse_grid_rebuild_status()
+        for actual, expected in zip(fields(state), fields(reference), strict=True):
+            np.testing.assert_allclose(actual.numpy(), expected.numpy(), rtol=1e-6, atol=1e-6, equal_nan=False)
+
+    before = [a.numpy().copy() for a in fields(state)]
+    replay([0, 1, 4, 7])
+    for actual, expected in zip(fields(state), before, strict=True):
+        np.testing.assert_array_equal(actual.numpy(), expected)
+    replay([0, 6])
+    compact.reset(state, world_mask=wp.array([False, True, False], dtype=wp.bool, device=device), flags=0)
+    with test.assertRaisesRegex(RuntimeError, "requires 4 slots"):
+        compact.check_sparse_grid_rebuild_status()
+    compact.reset(state, flags=0)
+    compact.check_sparse_grid_rebuild_status()
 
 
 def test_rebuildable_sparse_grid_excludes_inactive_particles(test, device):
@@ -797,6 +867,13 @@ class TestImplicitMPMRebuildableSparse(unittest.TestCase):
 devices = get_test_devices(mode="basic")
 cuda_devices = get_selected_cuda_test_devices(mode="basic")
 
+add_function_test(
+    TestImplicitMPMRebuildableSparse,
+    "test_compact_particle_quadrature",
+    test_compact_particle_quadrature,
+    devices=devices,
+    check_output=False,
+)
 add_function_test(
     TestImplicitMPMRebuildableSparse,
     "test_rebuildable_sparse_s2_is_enabled",
