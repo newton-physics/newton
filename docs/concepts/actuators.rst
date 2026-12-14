@@ -186,37 +186,6 @@ pluggable: implement the :class:`ActuatorControlBase`, :class:`ClampingBase`,
 :class:`CommandInterfaceBase`, :class:`ActuatorSensorBase` or
 :class:`TransmissionBase` class to add new models.
 
-.. deprecated:: 1.9
-
-   ``Delay`` is renamed :class:`CommandInterfaceDelay`.  The ``delay``
-   argument of :class:`Actuator`, the ``delay_steps`` argument of
-   :meth:`~newton.ModelBuilder.add_actuator`, :attr:`Actuator.delay`,
-   :attr:`Actuator.State.delay_state`, ``ModelBuilder.ActuatorEntry.delay_args``
-   and ``ComponentKind.DELAY`` are deprecated.  Pass the delay as
-   ``command_interface`` and read its state from
-   :attr:`Actuator.State.command_interface_state`.
-
-.. deprecated:: 1.9
-
-   The drive classes are renamed: ``DriveBase``, ``DrivePD``, ``DrivePID``,
-   ``DriveNeuralMLP``, ``DriveNeuralLSTM`` and ``DriveNeuralGRU`` are now
-   :class:`ActuatorControlBase`, :class:`ActuatorControlPD`,
-   :class:`ActuatorControlPID`, :class:`ActuatorControlNeuralMLP`,
-   :class:`ActuatorControlNeuralLSTM` and :class:`ActuatorControlNeuralGRU`.
-   The ``drive`` argument and attribute of :class:`Actuator`,
-   ``Actuator.State.drive_state``, the ``drive_class`` argument of
-   :meth:`~newton.ModelBuilder.add_actuator`, ``ActuatorParsed.drive_class``,
-   ``ActuatorParsed.drive_kwargs`` and ``ComponentKind.DRIVE`` are deprecated
-   in favor of ``control``, :attr:`Actuator.State.control_state`,
-   ``control_class``, :attr:`ActuatorParsed.control_class`,
-   :attr:`ActuatorParsed.control_kwargs` and ``ComponentKind.CONTROL``.
-
-.. deprecated:: 1.9
-
-   ``ClampingDCMotor`` is renamed :class:`ClampingEffortSpeed`, and the
-   ``const_effort`` argument and attribute of :class:`ActuatorControlPD` and
-   :class:`ActuatorControlPID` are renamed ``bias``.
-
 .. note::
 
    **Current limitations:** transmissions are constant gear ratios only (no
@@ -635,13 +604,10 @@ does not support.
 Torch checkpoints
 ^^^^^^^^^^^^^^^^^
 
-.. deprecated:: 1.8
-   Torch checkpoints and ``allow_unsafe_torch_checkpoints`` are deprecated and
-   will be removed in a future release. Export the network to ONNX instead.
-
-Torch checkpoints must be pt2 archives saved with ``torch.export.save``. Use
-the ``.pt2`` extension; ``.pt`` and ``.pth`` are also accepted for these
-archives. The metadata is stored as a JSON extra file, with the same keys as
+Torch checkpoints and ``allow_unsafe_torch_checkpoints`` are deprecated;
+export the network to ONNX instead. Torch checkpoints must be pt2 archives
+saved with ``torch.export.save``. Use the ``.pt2`` extension; ``.pt`` and
+``.pth`` are also accepted for these archives. The metadata is stored as a JSON extra file, with the same keys as
 for ONNX:
 
 .. code-block:: python
@@ -1232,11 +1198,8 @@ imported:
 
 The import checks each actuator against one modeling path: an ``"effort"``
 control with effort clamps and no motor, or a ``"duty"`` control with duty
-clamps such as ``NewtonCurrentDutyClampingAPI`` and a motor. It reads the
-deprecated ``NewtonDCMotorClampingAPI`` as ``NewtonEffortSpeedClampingAPI``,
-and the deprecated ``newton:constEffort`` as ``bias`` when ``newton:bias`` is
-not authored, and warns for both. Encoders have no USD schema yet; add them
-with :meth:`~newton.ModelBuilder.add_actuator`.
+clamps such as ``NewtonCurrentDutyClampingAPI`` and a motor. Encoders have no
+USD schema yet; add them with :meth:`~newton.ModelBuilder.add_actuator`.
 
 :func:`parse_actuator_prim` returns the parsed classes and arguments without
 building a model.  Register further schemas

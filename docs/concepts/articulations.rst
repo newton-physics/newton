@@ -167,6 +167,17 @@ structural rest. After editing rest rotations in
 :meth:`newton.solvers.SolverVBD.notify_model_changed` with
 :attr:`newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`.
 
+:func:`newton.eval_fk` reconstructs Rod body state from ``joint_q`` and
+``joint_qd`` like free joints. :class:`newton.solvers.SolverVBD` advances
+bodies in maximal coordinates without updating these arrays, so they are stale
+during a simulation. Before calling ``eval_fk``, update them with
+:func:`newton.eval_ik`, or exclude the affected articulations with
+``mask``/``indices``; :func:`newton.eval_fk` describes editing only some joints
+with ``joint_mask``. After moving bodies discontinuously, call
+:meth:`~newton.solvers.SolverVBD.reset` with ``flags=0`` before the next step.
+VBD then rebaselines its pose history from the edited state instead of reading
+the jump as velocity; the call also clears its rigid solver history.
+
 To showcase how an articulation state is initialized using reduced coordinates, let's consider an example where we create an articulation with a single revolute joint and initialize
 its joint angle to 0.5 and joint velocity to 10.0:
 
@@ -1533,11 +1544,8 @@ the scalar joint helpers::
 ``stiffness`` defaults to zero and has units N/m for linear axes and
 N·m/rad for angular axes. The effective scalar rest coordinate defaults to zero
 and is in meters or radians. ``JointDofConfig.rest_q=None`` leaves the coordinate
-unspecified; finalization resolves it to zero unless a legacy spring input
-supplies it. An explicitly configured zero takes precedence over a legacy
-default and conflicts with an explicitly authored, different legacy rest.
-``target_q`` and ``target_qd`` configure drives;
-``target_pos`` and ``target_vel`` are deprecated aliases since Newton 1.8.
+unspecified; finalization resolves it to zero. ``target_q`` and ``target_qd``
+configure drives.
 
 The stiffness array is DOF-sized. The rest array always has the same
 coordinate layout as :attr:`newton.Model.joint_q`, including identity
