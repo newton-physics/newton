@@ -41,7 +41,7 @@ method details. For symptom-driven diagnosis and parameter tuning, start with
 Choosing a Solver
 -----------------
 
-MuJoCo, Kamino, VBD, Style3D and Steel currently have dedicated backend guides:
+MuJoCo, Kamino, VBD, Style3D, and Steel currently have dedicated backend guides:
 
 - :doc:`MuJoCo <mujoco>` — generalized-coordinate rigid-body simulation and
   MuJoCo or MJCF workflows.
@@ -146,7 +146,7 @@ Supported Features
      - ❌
      - ✅
      - ✅
-     - ❌
+     - ✅ tetrahedral elasticity
      - ❌
      - ❌
    * - :class:`~newton.solvers.SolverVBD`

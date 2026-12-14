@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass
 from enum import IntFlag
@@ -12,7 +13,7 @@ import warp as wp
 
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
-from ...sim import Contacts, Control, Model, ModelBuilder, State
+from ...sim import Contacts, Control, Model, ModelBuilder, State, StateFlags
 from ..solver import SolverBase
 from .affine_body import AffineBody
 from .builder import PDMatrixBuilder, _compute_max_neighbors
@@ -25,11 +26,13 @@ from .kernels import (
     eval_bend_kernel,
     eval_drag_force_kernel,
     eval_stretch_kernel,
+    eval_tet_constraint_kernel,
     form_friction_correction_candidate,
     init_rhs_kernel,
     init_step_kernel,
     nonlinear_step_kernel,
     prepare_jacobi_preconditioner_kernel,
+    reset_tet_volume_targets_kernel,
     update_velocity_kernel,
 )
 from .linear_solver import PcgSolver, SparseMatrixELL
@@ -73,10 +76,10 @@ def _warn_legacy_internal_attribute(
 
 
 class SolverStyle3D(SolverBase):
-    r"""Implicit solver for cloth and free rigid bodies using affine body dynamics.
+    r"""Implicit solver for cloth, tetrahedral solids, and free rigid bodies using affine body dynamics.
 
     Select :attr:`Dynamics.DEFORMABLE` (the default), :attr:`Dynamics.AFFINE_BODY`,
-    or :attr:`Dynamics.ALL` to advance cloth, rigid bodies, or both together.
+    or :attr:`Dynamics.ALL` to advance deformable particles, rigid bodies, or both together.
     Joint constraints are not supported. See the :doc:`Style3D solver guide
     </solvers/style3d>` for setup, rigidity, and contact parameters.
 
@@ -211,7 +214,7 @@ class SolverStyle3D(SolverBase):
         affine_rigidity_ratio: float = 1e2
         """Dimensionless SO(3) stiffness ratio relative to mean directional inertia.
 
-        Zero disables the penalty. See :doc:`/solvers/style3d` for the stiffness
+        Must be finite and nonnegative. Zero disables the penalty. See :doc:`/solvers/style3d` for the stiffness
         formula and its distinction from contact stiffness.
         """
 
@@ -227,6 +230,11 @@ class SolverStyle3D(SolverBase):
     Edit fields or replace this object with a :class:`Config` between calls
     to :meth:`step`. Captured CUDA graphs must be recaptured after changes.
     """
+
+    @property
+    def dynamics(self) -> Dynamics:
+        """Read-only dynamics mode selected at construction."""
+        return self._dynamics
 
     @property
     def linear_iterations(self) -> int:
@@ -510,10 +518,20 @@ class SolverStyle3D(SolverBase):
 
         super().__init__(model)
         self._raise_if_kinematic_particles()
+        if enable_deformable and model.particle_count and not hasattr(model, "style3d"):
+            raise AttributeError(
+                "Style3D custom attributes are missing from the model. "
+                "Call SolverStyle3D.register_custom_attributes() before building the model."
+            )
         self._style3d_attr = getattr(model, "style3d", None)
-        self.dynamics = dynamics
+        self._dynamics = dynamics
         self.config = config
-
+        self._tet_volume_targets = wp.full(
+            model.tet_count if enable_deformable else 0,
+            wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            dtype=wp.mat33,
+            device=model.device,
+        )
         # Number of DOF blocks in the linear system, with three scalar DOFs per block.
         self._particle_count = model.particle_count if enable_deformable else 0
         self._affine_body_count = model.body_count if enable_affine_body else 0
@@ -562,6 +580,48 @@ class SolverStyle3D(SolverBase):
         self._drag_bary_coord = wp.zeros(1, dtype=wp.vec3, device=self.device)
 
     @override
+    def reset(
+        self,
+        state: State,
+        world_mask: wp.array[wp.bool] | None = None,
+        flags: StateFlags | int | None = None,
+    ) -> None:
+        """Reset tetrahedral projection history after restoring particle state.
+
+        Restore particle positions and velocities in ``state`` before calling
+        this method; it leaves those arrays unchanged. Selected volume targets
+        return to identity, matching a new solver rather than restoring the
+        history of an arbitrary saved frame. Other step buffers are refreshed
+        by the next :meth:`step`. Storage is updated in place for CUDA graphs.
+
+        Args:
+            state: Restored simulation state. Its arrays are not modified.
+            world_mask: Optional world selection as described in
+                :meth:`~newton.solvers.SolverBase.reset`. A tetrahedron's
+                history is reset if any of its vertices belongs to a selected world.
+            flags: Reset history when particle positions or velocities are
+                selected. ``None`` selects all state flags.
+        """
+        if state is None:
+            raise ValueError("'state' argument is required.")
+        world_mask = self._normalize_reset_world_mask(world_mask)
+        flags_value = int(StateFlags.ALL if flags is None else flags)
+        if len(self._tet_volume_targets) and flags_value & int(StateFlags.PARTICLE):
+            wp.launch(
+                reset_tet_volume_targets_kernel,
+                dim=len(self._tet_volume_targets),
+                inputs=[
+                    self.model.tet_indices,
+                    self.model.particle_world,
+                    world_mask,
+                    world_mask is None,
+                    self.model.world_count,
+                ],
+                outputs=[self._tet_volume_targets],
+                device=self.model.device,
+            )
+
+    @override
     def step(
         self,
         state_in: State,
@@ -601,7 +661,9 @@ class SolverStyle3D(SolverBase):
                 container is accepted.
 
         Raises:
-            ValueError: If :attr:`Config.iterations` is less than 1. Neither
+            ValueError: If :attr:`Config.iterations` is less than 1, or if affine
+                body dynamics are enabled and :attr:`Config.affine_rigidity_ratio`
+                is negative or nonfinite. Neither
                 input nor output state is modified in this case.
         """
         self.validate_observables(observables, contacts)
@@ -613,6 +675,14 @@ class SolverStyle3D(SolverBase):
             return
         if self._dof_block_count == 0:
             return
+
+        if self._particle_count and contacts is not None:
+            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
+
+        if self._affine_body is not None:
+            ratio = self.config.affine_rigidity_ratio
+            if not math.isfinite(ratio) or ratio < 0.0:
+                raise ValueError(f"Config.affine_rigidity_ratio must be finite and nonnegative, got {ratio}.")
 
         self._to_internal_state(state_in, dt)
         particle_q = self._x[: self._particle_count] if self._particle_count else None
@@ -716,6 +786,20 @@ class SolverStyle3D(SolverBase):
                         self._style3d_attr.edge_bending_cot,
                         self.model.edge_indices,
                         self.model.edge_bending_properties,
+                    ],
+                    outputs=[self._rhs],
+                    device=self.device,
+                )
+
+                wp.launch(
+                    eval_tet_constraint_kernel,
+                    dim=self.model.tet_count,
+                    inputs=[
+                        particle_q,
+                        self.model.tet_indices,
+                        self.model.tet_poses,
+                        self.model.tet_materials,
+                        self._tet_volume_targets,
                     ],
                     outputs=[self._rhs],
                     device=self.device,
@@ -961,6 +1045,9 @@ class SolverStyle3D(SolverBase):
                 tri_aniso_ke = model.style3d.tri_aniso_ke.numpy().tolist()
                 edge_rest_area = model.style3d.edge_rest_area.numpy().tolist()
                 edge_bending_cot = model.style3d.edge_bending_cot.numpy().tolist()
+                tet_indices = model.tet_indices.numpy() if model.tet_count > 0 else []
+                tet_poses = model.tet_poses.numpy() if model.tet_count > 0 else []
+                tet_materials = model.tet_materials.numpy() if model.tet_count > 0 else []
 
             def assemble(max_neighbors):
                 """Assemble from scratch so failed attempts never contribute partial entries."""
@@ -968,14 +1055,20 @@ class SolverStyle3D(SolverBase):
                 if self._particle_count > 0:
                     matrix.add_stretch_constraints(tri_indices, tri_poses, tri_aniso_ke, tri_areas)
                     matrix.add_bend_constraints(edge_indices, edge_bending_properties, edge_rest_area, edge_bending_cot)
+                    matrix.add_tet_constraints(tet_indices, tet_poses, tet_materials)
                 return matrix
 
             try:
                 pd_matrix_builder = assemble(32)
             except ValueError:
-                # Only overflowing meshes pay for counting stretch and bending connections.
+                # Only overflowing meshes pay for counting surface and tetrahedral connections.
                 if self._particle_count > 0:
-                    max_neighbors = _compute_max_neighbors(self._dof_block_count, tri_indices, edge_indices)
+                    max_neighbors = _compute_max_neighbors(
+                        self._dof_block_count,
+                        tri_indices,
+                        edge_indices,
+                        tet_indices,
+                    )
                     pd_matrix_builder = assemble(max_neighbors)
             self._pd_diag, self._pd_off_diag.num_nz, self._pd_off_diag.nz_ell = pd_matrix_builder.finalize(self.device)
 

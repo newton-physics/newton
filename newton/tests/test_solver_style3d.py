@@ -3,6 +3,7 @@
 
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -12,6 +13,7 @@ import newton
 from newton import NewtonDeprecationWarning
 from newton._src.solvers.style3d.affine_body import AffineBody
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
+from newton._src.solvers.style3d.kernels import eval_tet_constraint_kernel
 from newton._src.solvers.style3d.linear_solver import PcgSolver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -19,27 +21,41 @@ from newton.tests.unittest_utils import add_function_test, get_test_devices
 def _assert_pd_matrix(test, model, solver):
     """Compare the stored matrix with independently assembled dense element contributions."""
     expected = np.zeros((model.particle_count, model.particle_count), dtype=np.float64)
-    for face, pose, area, stiffness in zip(
-        model.tri_indices.numpy(),
-        model.tri_poses.numpy(),
-        model.tri_areas.numpy(),
-        model.style3d.tri_aniso_ke.numpy(),
-        strict=True,
-    ):
+    tri_data = ()
+    if model.tri_count > 0:
+        tri_data = zip(
+            model.tri_indices.numpy(),
+            model.tri_poses.numpy(),
+            model.tri_areas.numpy(),
+            model.style3d.tri_aniso_ke.numpy(),
+            strict=True,
+        )
+    for face, pose, area, stiffness in tri_data:
         gradients = np.vstack((-pose.sum(axis=0), pose)).astype(np.float64)
         weights = stiffness[:2] + stiffness[2]
         expected[np.ix_(face, face)] += area * (gradients * weights) @ gradients.T
-    for edge, prop, area, cot in zip(
-        model.edge_indices.numpy(),
-        model.edge_bending_properties.numpy(),
-        model.style3d.edge_rest_area.numpy(),
-        model.style3d.edge_bending_cot.numpy(),
-        strict=True,
-    ):
+    edge_data = ()
+    if model.edge_count > 0:
+        edge_data = zip(
+            model.edge_indices.numpy(),
+            model.edge_bending_properties.numpy(),
+            model.style3d.edge_rest_area.numpy(),
+            model.style3d.edge_bending_cot.numpy(),
+            strict=True,
+        )
+    for edge, prop, area, cot in edge_data:
         if edge[0] < 0 or edge[1] < 0:
             continue
         weights = np.array([-cot[0] - cot[2], -cot[1] - cot[3], cot[2] + cot[3], cot[0] + cot[1]])
         expected[np.ix_(edge, edge)] += prop[0] * (3.0 / area) * np.outer(weights, weights)
+    if model.tet_count > 0:
+        for tet, pose, material in zip(
+            model.tet_indices.numpy(), model.tet_poses.numpy(), model.tet_materials.numpy(), strict=True
+        ):
+            gradients = np.vstack((-pose.sum(axis=0), pose)).astype(np.float64)
+            volume = 1.0 / (6.0 * np.linalg.det(pose))
+            weight = 2.0 * material[0] + 3.0 * material[1]
+            expected[np.ix_(tet, tet)] += volume * weight * (gradients @ gradients.T)
     actual = np.diag(solver._pd_diag.numpy())
     counts = solver._pd_off_diag.num_nz.numpy()
     entries = solver._pd_off_diag.nz_ell.numpy()
@@ -103,6 +119,10 @@ def test_constructor_precomputes_fixed_pd_matrix(test, device):
         newton.solvers.SolverStyle3D(model, dynamics=mode) for mode in (dynamics.ALL, dynamics.AFFINE_BODY)
     ]
     for current_solver in solvers:
+        selected_dynamics = current_solver.dynamics
+        with test.assertRaises(AttributeError):
+            current_solver.dynamics = dynamics.NONE
+        test.assertEqual(current_solver.dynamics, selected_dynamics)
         particle_count = model.particle_count if current_solver.dynamics & dynamics.DEFORMABLE else 0
         for legacy_name, internal_name in aliases:
             with test.subTest(dynamics=current_solver.dynamics, attribute=legacy_name):
@@ -136,6 +156,334 @@ def test_constructor_precomputes_fixed_pd_matrix(test, device):
         actual = current_solver._dx.numpy()
         np.testing.assert_array_equal(actual[:particle_count], 0.0)
         np.testing.assert_array_equal(actual[particle_count:], 7.0)
+
+
+def test_tet_constraint_assembles_float_psd_matrix(test, device):
+    """Assemble a co-rotational tetrahedral constraint in the scalar PD matrix."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    newton.solvers.style3d.add_cloth_mesh(
+        builder,
+        pos=(0.0, 0.0, 0.0),
+        rot=wp.quat_identity(),
+        vel=(0.0, 0.0, 0.0),
+        vertices=((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+        indices=(0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3),
+        panel_verts=((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)) * 4,
+        panel_indices=tuple(range(12)),
+        density=1.0,
+        tri_aniso_ke=wp.vec3(0.0),
+        edge_aniso_ke=wp.vec3(0.0),
+    )
+    builder.particle_mass[:] = [1.0] * 4
+    builder.add_tetrahedron(0, 1, 2, 3, 100.0, 200.0, 0.0)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(
+        model,
+        config=newton.solvers.SolverStyle3D.Config(iterations=2, linear_iterations=8),
+    )
+
+    _assert_pd_matrix(test, model, solver)
+    matrix = np.diag(solver._pd_diag.numpy())
+    counts = solver._pd_off_diag.num_nz.numpy()
+    entries = solver._pd_off_diag.nz_ell.numpy()
+    for row, count in enumerate(counts):
+        matrix[row, entries["column_index"][:count, row]] += entries["value"][:count, row]
+    test.assertEqual(solver._pd_diag.dtype, wp.float32)
+    test.assertGreaterEqual(float(np.linalg.eigvalsh(matrix).min()), -2.0e-4)
+
+    state_in, state_out = model.state(), model.state()
+    contacts = newton.CollisionPipeline(model).contacts()
+    solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    np.testing.assert_allclose(state_out.particle_q.numpy(), state_in.particle_q.numpy(), atol=2.0e-6)
+
+    # A stretched element must respond elastically while preserving its center of mass.
+    rest = state_in.particle_q.numpy().copy()
+    stretched = rest.copy()
+    stretched[1, 0] = 1.2
+    state_in.particle_q.assign(stretched)
+    solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    result = state_out.particle_q.numpy().copy()
+    test.assertTrue(np.isfinite(result).all())
+    test.assertLess(np.linalg.norm(result[1] - result[0]), 1.2)
+    np.testing.assert_allclose(result.mean(axis=0), stretched.mean(axis=0), atol=2.0e-6)
+    test.assertGreater(np.linalg.norm(state_out.particle_qd.numpy()), 0.0)
+
+    # Reset projection history after restoring particle state, without replacing
+    # buffers that may already be referenced by a captured graph.
+    velocity = state_out.particle_qd.numpy().copy()
+    history = solver._tet_volume_targets.numpy().copy()
+    test.assertGreater(np.linalg.norm(history[0] - np.eye(3)), 1.0e-4)
+    target_ptr = solver._tet_volume_targets.ptr
+
+    unsupported_contacts = newton.CollisionPipeline(model, enable_rigid_soft_full_surface_contact=True).contacts()
+    with test.assertRaisesRegex(NotImplementedError, "does not support full-surface soft contacts"):
+        solver.step(state_in, state_out, model.control(), unsupported_contacts, 0.01)
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), history)
+    solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    result_after_rejection = state_out.particle_q.numpy().copy()
+    velocity_after_rejection = state_out.particle_qd.numpy().copy()
+    solver._tet_volume_targets.assign(history)
+    solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    np.testing.assert_allclose(state_out.particle_q.numpy(), result_after_rejection, atol=2.0e-6)
+    np.testing.assert_allclose(state_out.particle_qd.numpy(), velocity_after_rejection, atol=2.0e-6)
+
+    history = np.diag([1.5, 1.0, 2.0 / 3.0]).astype(np.float32)[None]
+    solver._tet_volume_targets.assign(history)
+    solver.reset(state_in, flags=newton.StateFlags.BODY_Q)
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), history)
+    mask = wp.zeros(model.world_count + 1, dtype=wp.bool, device=device)
+    solver.reset(state_in, world_mask=mask)
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), history)
+    # Select a world belonging to a vertex other than the first one.
+    original_worlds = model.particle_world.numpy()
+    model.particle_world.assign(np.array([-1, 0, 0, 0], dtype=np.int32))
+    mask.assign(np.array([True, False], dtype=np.bool_))
+    solver.reset(state_in, world_mask=mask)
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
+    model.particle_world.assign(original_worlds)
+    mask.fill_(True)
+    solver._tet_volume_targets.assign(history)
+    solver.reset(state_in, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
+    test.assertEqual(solver._tet_volume_targets.ptr, target_ptr)
+    np.testing.assert_array_equal(state_in.particle_q.numpy(), stretched)
+    solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    np.testing.assert_allclose(state_out.particle_q.numpy(), result, atol=2.0e-6)
+    np.testing.assert_allclose(state_out.particle_qd.numpy(), velocity, atol=2.0e-6)
+
+    solver.reset(state_in)
+    np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
+    fresh_solver = newton.solvers.SolverStyle3D(model, config=solver.config)
+    fresh_out = model.state()
+    fresh_solver.step(state_in, fresh_out, model.control(), contacts, 0.01)
+    solver.step(state_in, state_out, model.control(), contacts, 0.01)
+    np.testing.assert_allclose(state_out.particle_q.numpy(), fresh_out.particle_q.numpy(), atol=2.0e-6)
+    np.testing.assert_allclose(state_out.particle_qd.numpy(), fresh_out.particle_qd.numpy(), atol=2.0e-6)
+
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            solver.reset(state_in)
+        for _ in range(2):
+            solver._tet_volume_targets.assign(history)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(solver._tet_volume_targets.numpy(), np.eye(3)[None])
+            test.assertEqual(solver._tet_volume_targets.ptr, target_ptr)
+
+
+def _check_tet_volume_projection(test, device, deformation, previous, feasible):
+    """Evaluate the volume force on a unit rest tet with mu=0 and lambda=1."""
+    positions = np.vstack((np.zeros(3), deformation.T))
+    with wp.ScopedDevice(device):
+        target = wp.array([previous], dtype=wp.mat33)
+        forces = wp.zeros(4, dtype=wp.vec3)
+        wp.launch(
+            eval_tet_constraint_kernel,
+            dim=1,
+            inputs=[
+                wp.array(positions, dtype=wp.vec3),
+                wp.array([[0, 1, 2, 3]], dtype=int),
+                wp.array([np.eye(3)], dtype=wp.mat33),
+                wp.array([[0, 1, 0]], dtype=float),
+                target,
+            ],
+            outputs=[forces],
+        )
+    projected = target.numpy()[0]
+    test.assertAlmostEqual(np.linalg.det(projected), 1.0, delta=2e-5)
+    torque = np.cross(positions, forces.numpy()).sum(axis=0)
+    np.testing.assert_allclose(torque, 0.0, atol=1e-5)
+    bound = np.sum((deformation - feasible) ** 2)
+    test.assertLessEqual(np.sum((deformation - projected) ** 2), bound * 1.00001 + 1e-10)
+
+
+def test_tet_volume_projection_rotated_history(test, device):
+    """Keep the previous stretches competitive without introducing internal torque."""
+    c, s = np.cos(0.05), np.sin(0.05)
+    rotation = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    stretches = np.diag([1.5, 1.5, 4 / 9])
+    _check_tet_volume_projection(test, device, 1.95 * np.eye(3), rotation @ stretches, stretches)
+
+
+def test_tet_volume_projection_anisotropic(test, device):
+    """Match the residual of restoring unit volume along the shortest axis."""
+    _check_tet_volume_projection(test, device, np.diag([30, 30, 0.001]), np.eye(3), np.diag([30, 30, 1 / 900]))
+
+
+def test_mesh_contact_off_diagonal_hessian(test, device):
+    """Check diagonal and coupled mesh-contact products against analytical VF, EE, and EF geometries."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    newton.solvers.style3d.add_cloth_grid(
+        builder,
+        pos=wp.vec3(0.0, 0.0, 1.0),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(0.0, 0.0, 0.0),
+        dim_x=2,
+        dim_y=2,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.1,
+        tri_aniso_ke=wp.vec3(1.0e2, 1.0e2, 1.0e1),
+        edge_aniso_ke=wp.vec3(2.0e-4, 1.0e-4, 5.0e-5),
+    )
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(model)
+    collision = solver.collision
+    particle_count = model.particle_count
+    test.assertFalse(collision.enable_contact_off_diagonal)
+
+    face = model.tri_indices.numpy()[0]
+    edges = model.edge_indices.numpy()
+    # A boundary edge with one incident triangle gives EF a known untangling direction.
+    edge_id = next(i for i, edge in enumerate(edges) if min(edge[:2]) < 0 and set(edge[edge >= 0]).isdisjoint(face))
+    a, b = edges[edge_id, 2:]
+    opposite = max(edges[edge_id, :2])
+    face_edge_id = next(i for i, edge in enumerate(edges) if set(edge[2:]) == set(face[:2]))
+    positions = model.particle_q.numpy().copy()
+    positions[face] = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    collision.radius = 0.02
+    collision.stiff_vf = collision.stiff_ee = collision.stiff_ef = 1.0
+    stiffness = wp.full(particle_count, 2.0, dtype=float, device=device)
+    forces = wp.zeros(particle_count, dtype=wp.vec3, device=device)
+    probe = np.random.default_rng(42).normal(size=(particle_count, 3)).astype(np.float32)
+    x = wp.array(probe, dtype=wp.vec3, device=device)
+    product = wp.empty_like(x)
+    state = model.state()
+
+    # Seed one broad-phase pair per case to isolate each narrow-phase writer.
+    # The unit right triangle gives barycentric coordinates (1-x-y, x, y).
+    for candidates in (collision.broad_phase_vf, collision.broad_phase_ee, collision.broad_phase_ef):
+        candidates.zero_()
+    for kind, candidates, owner, target in (
+        ("VF", collision.broad_phase_vf, a, 0),
+        ("EE", collision.broad_phase_ee, edge_id, face_edge_id),
+        ("EF", collision.broad_phase_ef, edge_id, 0),
+    ):
+        with test.subTest(contact=kind):
+            pairs = np.zeros(candidates.shape, dtype=np.int32)
+            pairs[:2, owner] = (1, target)
+            candidates.assign(pairs)
+            weights = np.zeros(particle_count)
+            normal = np.array([0.0, 0.0, 1.0])
+            if kind == "VF":
+                positions[a] = (0.25, 0.125, 0.01)
+                weights[a] = 1.0
+                weights[face] = (-0.625, -0.25, -0.125)
+            elif kind == "EE":
+                # Closest points lie 1/4 along ab and 3/8 along the face edge.
+                positions[[a, b]] = [(0.375, -0.25, 0.01), (0.375, 0.75, 0.01)]
+                weights[[a, b, *face[:2]]] = (0.75, 0.25, -0.625, -0.375)
+            else:
+                # The vertical edge pierces the face 1/4 along ab. Its incident
+                # triangle lies in the xz plane, so the intersection runs along x.
+                positions[[a, b, opposite]] = [(0.25, 0.125, -1), (0.25, 0.125, 3), (1.25, 0.125, 0)]
+                weights[[a, b, *face]] = (0.75, 0.25, -0.625, -0.25, -0.125)
+                normal = np.array([1.0, 0.0, 0.0])
+
+            q = wp.array(positions, dtype=wp.vec3, device=device)
+            # Equal stiffness 2 on each side gives effective contact stiffness 1.
+            gradient = weights[:, None] * normal
+            expected_diag = gradient[:, :, None] * gradient[:, None, :]
+            for enabled in (False, True):
+                collision.enable_contact_off_diagonal = enabled
+                forces.zero_()
+                collision.accumulate_contact_force(
+                    1.0 / 60.0,
+                    0,
+                    None,
+                    state.body_q,
+                    state.body_q,
+                    q,
+                    forces,
+                    q,
+                    stiffness,
+                    include_body_contacts=False,
+                )
+                collision.hessian_multiply(x, product)
+                if enabled:
+                    expected = gradient * np.sum(gradient * probe)
+                else:
+                    expected = np.einsum("nij,nj->ni", expected_diag, probe)
+                np.testing.assert_allclose(collision.contact_hessian_diags.numpy(), expected_diag, atol=2e-6)
+                np.testing.assert_allclose(product.numpy(), expected, atol=2e-6)
+            candidates.zero_()
+
+    # Translating every vertex equally preserves the gaps of all detected VF contacts.
+    collision.stiff_ee = collision.stiff_ef = 0.0
+    collision.enable_contact_off_diagonal = True
+    positions = model.particle_q.numpy().copy()
+    positions[a] = positions[face].mean(axis=0)
+    positions[a, 2] += 0.005
+    q = wp.array(positions, dtype=wp.vec3, device=device)
+    dt = 1.0 / 60.0
+    collision.frame_begin(q, wp.zeros_like(q), dt)
+    candidates = collision.broad_phase_vf.numpy()[:, a]
+    test.assertIn(0, candidates[1 : 1 + candidates[0]])
+    forces.zero_()
+    collision.accumulate_contact_force(
+        dt, 0, None, state.body_q, state.body_q, q, forces, q, stiffness, include_body_contacts=False
+    )
+    test.assertGreater(collision.contact_hessian_diags.numpy()[a, 2, 2], 0.0)
+    x.fill_(wp.vec3(0.0, 0.0, 1.0))
+    collision.hessian_multiply(x, product)
+    np.testing.assert_allclose(product.numpy(), 0.0, atol=2e-6)
+
+
+def test_usd_tet_matches_builder(test, device):
+    """A USD volume and its builder equivalent produce the same Style3D step."""
+    try:
+        from pxr import Usd
+    except ImportError:
+        test.skipTest("USD is not installed")
+
+    usd_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+    direct_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+    for builder in (usd_builder, direct_builder):
+        newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+
+    stage = Usd.Stage.Open(str(Path(__file__).parent / "assets" / "tetmesh_with_material.usda"))
+    usd_builder.add_usd(stage)
+    direct_builder.add_soft_mesh(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0),
+        vertices=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
+        indices=[0, 1, 2, 3],
+        density=40.0,
+        k_mu=300000.0 / (2.0 * 1.3),
+        k_lambda=300000.0 * 0.3 / (1.3 * 0.4),
+    )
+    models = [builder.finalize(device=device) for builder in (usd_builder, direct_builder)]
+    for name in ("tet_indices", "tet_poses", "tet_materials", "tri_indices", "edge_indices"):
+        np.testing.assert_allclose(getattr(models[0], name).numpy(), getattr(models[1], name).numpy(), rtol=1.0e-6)
+    for name in ("tri_aniso_ke", "edge_rest_area", "edge_bending_cot"):
+        np.testing.assert_allclose(
+            getattr(models[0].style3d, name).numpy(), getattr(models[1].style3d, name).numpy(), rtol=1.0e-6
+        )
+
+    outputs = []
+    for model in models:
+        solver = newton.solvers.SolverStyle3D(model)
+        state_in, state_out = model.state(), model.state()
+        positions = state_in.particle_q.numpy()
+        positions[1, 0] *= 1.1
+        state_in.particle_q.assign(positions)
+        solver.step(state_in, state_out, model.control(), None, 0.01)
+        outputs.append((state_out.particle_q.numpy(), state_out.particle_qd.numpy()))
+    for actual, expected in zip(outputs[0], outputs[1], strict=True):
+        np.testing.assert_allclose(actual, expected, atol=1.0e-4, rtol=1.0e-5)
+
+    negative_builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0), up_axis=newton.Axis.Y)
+    newton.solvers.SolverStyle3D.register_custom_attributes(negative_builder)
+    stage.SetEditTarget(stage.GetSessionLayer())
+    stage.GetAttributeAtPath("/World/PhysicsMaterial.physics:poissonsRatio").Set(-0.2)
+    negative_builder.add_usd(stage)
+    negative_model = negative_builder.finalize(device=device)
+    test.assertLess(float(negative_model.tet_materials.numpy()[0, 1]), 0.0)
+    with test.assertRaisesRegex(ValueError, "material coefficients must be finite and nonnegative"):
+        newton.solvers.SolverStyle3D(negative_model)
 
 
 def test_config_constructor_options(test, device):
@@ -358,6 +706,31 @@ class TestSolverStyle3D(unittest.TestCase):
                         builder.add_bend_constraints([[0, 1, 2, 3]], [[1.0, 0.0]], [1.0], [[1.0, 1.0, 1.0, 1.0]])
                 with self.assertRaisesRegex(ValueError, "PD matrix capacity"):
                     builder.finalize("cpu")
+
+    def test_tet_overflow_does_not_modify_existing_diagonal(self):
+        """A rejected tetrahedron leaves previously assembled matrix data intact."""
+        builder = PDMatrixBuilder(7, max_neighbor=3)
+        builder.add_tet_constraints(
+            [[0, 1, 2, 3]],
+            [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
+            [[1.0, 1.0, 0.0]],
+        )
+        before_diags = builder.diags.numpy().copy()
+        before_counts = builder.counts.numpy().copy()
+        before_neighbors = builder.neighbors.numpy().copy()
+        before_values = builder.values.numpy().copy()
+
+        with self.assertRaisesRegex(ValueError, "PD matrix capacity 3 exceeded at vertex"):
+            builder.add_tet_constraints(
+                [[0, 4, 5, 6]],
+                [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
+                [[2.0, 3.0, 0.0]],
+            )
+
+        np.testing.assert_array_equal(builder.diags.numpy(), before_diags)
+        np.testing.assert_array_equal(builder.counts.numpy(), before_counts)
+        np.testing.assert_array_equal(builder.neighbors.numpy(), before_neighbors)
+        np.testing.assert_array_equal(builder.values.numpy(), before_values)
 
 
 def test_invalid_topology_is_rejected_before_precompute(test, device):
@@ -719,6 +1092,14 @@ def test_affine_body_linear_system(test, device):
             solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=dynamics)
             state_in, state_out, state_ref = model.state(), model.state(), model.state()
             state_in.body_f.assign(forces)
+            for ratio in (-1.0, float("nan"), float("inf"), -float("inf")):
+                with test.subTest(invalid_rigidity_ratio=ratio):
+                    config.affine_rigidity_ratio = ratio
+                    with test.assertRaisesRegex(
+                        ValueError, "Config.affine_rigidity_ratio must be finite and nonnegative"
+                    ):
+                        solver.step(state_in, state_out, control, contacts, 0.02)
+            config.affine_rigidity_ratio = 0.0
             offset = solver._particle_count
             test.assertEqual(len(solver._matrix_free_Ax), solver._dof_block_count)
             if offset:
@@ -1132,12 +1513,14 @@ def test_rigid_contact_linear_system(test, device):
     contacts.rigid_contact_count.fill_(2)
     solver.step(state_in, state_out, None, contacts, dt)
     test.assertGreater(np.linalg.norm(solver._matrix_free_multiply(probe_wp).numpy()), 1.0)
-    solver.step(state_in, state_out, None, None, dt)
-    np.testing.assert_array_equal(solver._matrix_free_multiply(probe_wp).numpy(), 0.0)
     contacts.rigid_contact_point1.assign(points[1] + np.array([0.0, 0.0, 2.0], dtype=np.float32))
     solver.step(state_in, state_out, None, contacts, dt)
     np.testing.assert_array_equal(solver._matrix_free_multiply(probe_wp).numpy(), 0.0)
     contacts.rigid_contact_point1.assign(points[1])
+    solver.step(state_in, state_out, None, contacts, dt)
+    test.assertGreater(np.linalg.norm(solver._matrix_free_multiply(probe_wp).numpy()), 1.0)
+    solver.step(state_in, state_out, None, None, dt)
+    np.testing.assert_array_equal(solver._matrix_free_multiply(probe_wp).numpy(), 0.0)
     solver.step(state_in, state_out, None, contacts, dt)
     # A smaller buffer must also clear tangents outside the new capacity.
     solver.step(state_in, state_out, None, newton.Contacts(1, 0, device=device), dt)
@@ -1666,6 +2049,23 @@ def test_affine_body_state_conversion(test, device):
 
 devices = get_test_devices()
 
+add_function_test(
+    TestSolverStyle3D,
+    "test_tet_volume_projection_rotated_history",
+    test_tet_volume_projection_rotated_history,
+    devices=devices,
+)
+add_function_test(
+    TestSolverStyle3D, "test_tet_volume_projection_anisotropic", test_tet_volume_projection_anisotropic, devices=devices
+)
+add_function_test(
+    TestSolverStyle3D,
+    "test_mesh_contact_off_diagonal_hessian",
+    test_mesh_contact_off_diagonal_hessian,
+    devices=devices,
+    check_output=False,
+)
+
 
 add_function_test(
     TestSolverStyle3D,
@@ -1787,6 +2187,22 @@ add_function_test(
     TestSolverStyle3D,
     "test_global_particles_use_global_gravity",
     test_global_particles_use_global_gravity,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_tet_constraint_assembles_float_psd_matrix",
+    test_tet_constraint_assembles_float_psd_matrix,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_usd_tet_matches_builder",
+    test_usd_tet_matches_builder,
     devices=devices,
     check_output=False,
 )
