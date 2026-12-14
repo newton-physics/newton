@@ -86,6 +86,42 @@ def _warp_support_kernel(
         serial_result[query] = _support_map_convex_mesh_exhaustive(shape, directions[query])
 
 
+_warp_accelerated_support = create_warp_cooperative_support(support_map_accelerated)
+
+
+@wp.kernel
+def _warp_accelerated_support_kernel(
+    mesh_id: wp.handle,
+    directions: wp.array[wp.vec3],
+    shape_support_data: wp.array[wp.vec4i],
+    support_lut: wp.array[int],
+    support_vertex_offsets: wp.array[int],
+    support_neighbors: wp.array[int],
+    warp_result: wp.array[wp.vec3],
+    serial_result: wp.array[wp.vec3],
+):
+    tid = wp.tid()
+    # One direction per block, which is one warp on CUDA.
+    query = tid / wp.block_dim()
+    shape = GenericShapeData()
+    shape.shape_type = newton.GeoType.CONVEX_MESH
+    shape.scale = wp.vec3(1.0, 2.0, 0.5)
+    shape.auxiliary = pack_mesh_ptr(mesh_id)
+    shape.center = wp.vec3(0.0)
+    shape.shape_index = 0
+    provider = AcceleratedSupportMapDataProvider()
+    provider.shape_support_data = shape_support_data
+    provider.support_lut = support_lut
+    provider.support_vertex_offsets = support_vertex_offsets
+    provider.support_neighbors = support_neighbors
+    provider.scan_lanes = wp.block_dim()
+    point = _warp_accelerated_support(shape, directions[query], provider)
+    if tid % wp.block_dim() == 0:
+        warp_result[query] = point
+        provider.scan_lanes = 1
+        serial_result[query] = support_map_accelerated(shape, directions[query], provider)
+
+
 @wp.kernel
 def _hull_validity_kernel(metadata: wp.array[wp.vec4i], result: wp.array[int]):
     shape = GenericShapeData()
@@ -225,6 +261,47 @@ class TestConvexSupportAcceleration(unittest.TestCase):
             _warp_support_kernel,
             dim=len(directions) * block_dim,
             inputs=[mesh_id, wp.array(directions, dtype=wp.vec3, device=device)],
+            outputs=[warp_result, serial_result],
+            block_dim=block_dim,
+            device=device,
+        )
+        np.testing.assert_array_equal(warp_result.numpy(), serial_result.numpy())
+
+    def test_warp_cooperative_walk_matches_serial_walk(self):
+        """Return the serial accelerated walk's vertex from a warp-wide walk."""
+        # The poles have 48 neighbors, more than one per lane.
+        mesh = _deduplicate_convex_collision_mesh(
+            newton.Mesh.create_sphere(
+                0.5,
+                num_latitudes=24,
+                num_longitudes=48,
+                compute_normals=False,
+                compute_uvs=False,
+                compute_inertia=False,
+            )
+        )
+        acceleration = _build_convex_support_acceleration(mesh)
+        self.assertIsNotNone(acceleration)
+        lut, offsets, neighbors = acceleration
+        rng = np.random.default_rng(11)
+        directions = rng.normal(size=(1024, 3)).astype(np.float32)
+        directions[:6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+        device = wp.get_device()
+        mesh_id = mesh.finalize(device=device)
+        warp_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
+        serial_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
+        block_dim = 32 if device.is_cuda else 1
+        wp.launch(
+            _warp_accelerated_support_kernel,
+            dim=len(directions) * block_dim,
+            inputs=[
+                mesh_id,
+                wp.array(directions, dtype=wp.vec3, device=device),
+                wp.array([(0, 0, 0, 32)], dtype=wp.vec4i, device=device),
+                wp.array(lut, dtype=int, device=device),
+                wp.array(offsets, dtype=int, device=device),
+                wp.array(neighbors, dtype=int, device=device),
+            ],
             outputs=[warp_result, serial_result],
             block_dim=block_dim,
             device=device,

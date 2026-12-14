@@ -354,6 +354,50 @@ def _support_map_convex_mesh_exhaustive_warp(geom: GenericShapeData, direction: 
 
 
 @wp.func
+def _support_map_convex_mesh_warp(
+    geom: GenericShapeData, direction: wp.vec3, data_provider: AcceleratedSupportMapDataProvider
+) -> wp.vec3:
+    """Return :func:`_support_map_convex_mesh`'s vertex, computed by a whole warp.
+
+    Every lane of the warp must call this with the same arguments. With
+    acceleration data, the warp walks the hull as one lane would, but each
+    lane checks every 32nd neighbor of the current vertex, and the warp
+    keeps the first maximum. Otherwise it is
+    :func:`_support_map_convex_mesh_exhaustive_warp`. Either way the result
+    is the serial query's.
+    """
+    mesh = wp.mesh_get(unpack_mesh_ptr(geom.auxiliary))
+    scaled_dir = wp.cw_mul(direction, geom.scale)
+    accelerated = geom.shape_index >= 0 and data_provider.shape_support_data.shape[0] > geom.shape_index
+    if accelerated:
+        support_data = data_provider.shape_support_data[geom.shape_index]
+        packed = support_data[3]
+        resolution = packed & _CONVEX_SUPPORT_RESOLUTION_MASK
+        accelerated = packed > 0 and resolution > 0
+        if accelerated:
+            best_idx = _octahedral_support_seed(scaled_dir, resolution, support_data[0], data_provider.support_lut)
+            improved = int(1)
+            iteration = int(0)
+            while improved != 0 and iteration < mesh.points.shape[0]:
+                candidate_idx = best_idx
+                candidate_dot = wp.dot(mesh.points[best_idx], scaled_dir)
+                begin = data_provider.support_vertex_offsets[support_data[1] + best_idx]
+                end = data_provider.support_vertex_offsets[support_data[1] + best_idx + 1]
+                for slot in range(begin + _warp_lane(), end, _warp_lane_count()):
+                    vertex = data_provider.support_neighbors[support_data[2] + slot]
+                    value = wp.dot(mesh.points[vertex], scaled_dir)
+                    if value > candidate_dot or (value == candidate_dot and vertex < candidate_idx):
+                        candidate_dot = value
+                        candidate_idx = vertex
+                candidate_idx = _warp_first_argmax(candidate_dot, candidate_idx)
+                improved = int(candidate_idx != best_idx)
+                best_idx = candidate_idx
+                iteration += 1
+            return wp.cw_mul(mesh.points[best_idx], geom.scale)
+    return _support_map_convex_mesh_exhaustive_warp(geom, direction)
+
+
+@wp.func
 def _support_map_box(geom: GenericShapeData, direction: wp.vec3) -> wp.vec3:
     """Return the support point of a box in its local frame."""
     direction_scale = wp.max(wp.abs(direction[0]), wp.max(wp.abs(direction[1]), wp.abs(direction[2])))
@@ -620,21 +664,28 @@ _BUILTIN_SUPPORT_FUNCTIONS = (support_map, support_map_accelerated, support_map_
 def create_warp_cooperative_support(support_func: Any):
     """Create a variant of a support function whose hull scans can be shared by a whole warp.
 
-    With ``data_provider.scan_lanes`` of 32, convex meshes are scanned by all
-    lanes of the warp, each taking every 32nd vertex, so every lane must call
-    it together with the same arguments, as a kernel that solves one query
-    per warp does. The scan returns the first maximizing vertex, as the
-    serial exhaustive scan does. It replaces the hill-climb walk of
-    accelerated hulls too: a warp scans a few thousand vertices about as fast
-    as one lane walks them. Otherwise, and for other shapes, it is
-    ``support_func``.
+    With ``data_provider.scan_lanes`` of 32, convex meshes are queried by all
+    lanes of the warp together (see :func:`_support_map_convex_mesh_warp`), so
+    every lane must call it with the same arguments, as a kernel that solves
+    one query per warp does. It returns the serial query's vertex. Otherwise,
+    and for other shapes, it is ``support_func``.
     """
 
-    @wp.func
-    def warp_cooperative_support(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
-        if geom.shape_type == GeoType.CONVEX_MESH and data_provider.scan_lanes > 1:
-            return _support_map_convex_mesh_exhaustive_warp(geom, direction)
-        return support_func(geom, direction, data_provider)
+    if support_func in (support_map_accelerated, support_map_lean_accelerated):
+
+        @wp.func
+        def warp_cooperative_support(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
+            if geom.shape_type == GeoType.CONVEX_MESH and data_provider.scan_lanes > 1:
+                return _support_map_convex_mesh_warp(geom, direction, data_provider)
+            return support_func(geom, direction, data_provider)
+
+    else:
+
+        @wp.func
+        def warp_cooperative_support(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) -> wp.vec3:
+            if geom.shape_type == GeoType.CONVEX_MESH and data_provider.scan_lanes > 1:
+                return _support_map_convex_mesh_exhaustive_warp(geom, direction)
+            return support_func(geom, direction, data_provider)
 
     warp_cooperative_support.fuses_builtin_box_support = support_func in _BUILTIN_SUPPORT_FUNCTIONS
     return warp_cooperative_support

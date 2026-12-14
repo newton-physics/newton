@@ -2386,6 +2386,7 @@ class CollisionPipeline:
             has_heightfields = model.heightfield_count > 0
             use_lean_gjk_mpr = False
             tetrahedron_separation = False
+            warp_shared_pairs = True
             mesh_sdf_texture_only = False
             mesh_sdf_identity_scale_only = False
             max_mesh_mesh_pairs = self.shape_pairs_max
@@ -2583,6 +2584,16 @@ class CollisionPipeline:
                 }
                 route_type_set = set(route_shape_types.tolist())
                 use_lean_gjk_mpr = not bool(lean_unsupported & route_type_set)
+                # Only pairs with a hull of at least 32 vertices, one per warp
+                # lane, use the warp-per-pair kernel. A variant row may hold
+                # any hull at runtime.
+                warp_shared_pairs = int(GeoType.CONVEX_MESH) in route_type_set
+                if warp_shared_pairs and variant_options is None:
+                    warp_shared_pairs = any(
+                        len(model.shape_source[shape].vertices) >= 32
+                        for shape in np.flatnonzero(route_mask & (shape_types == int(GeoType.CONVEX_MESH)))
+                        if model.shape_source[shape] is not None
+                    )
                 tetrahedron_separation = tetrahedron_separation and route_type_set <= {
                     int(GeoType.BOX),
                     int(GeoType.PLANE),
@@ -2675,6 +2686,7 @@ class CollisionPipeline:
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
+                warp_shared_pairs=warp_shared_pairs,
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
                 has_generic_convex_pairs=has_generic_convex_pairs,
                 split_gjk_mpr=split_gjk_mpr,

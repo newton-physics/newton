@@ -242,19 +242,42 @@ _WARP_PAIR_BLOCK_DIM = 32
 
 
 @wp.func
-def _warp_shared_pair(type_a: int, type_b: int) -> bool:
-    """Return whether a whole warp solves a pair, sharing its hull scans.
+def _warp_sized_hull(shape: int, shape_types: wp.array[int], shape_source: wp.array[wp.handle]) -> bool:
+    """Return whether a shape is a convex mesh with at least one vertex per warp lane.
 
-    A pair with a convex mesh can take hundreds of support queries. A plane
-    pair needs few, so it stays with one thread, like a pair without a hull.
+    Only such hulls gain from sharing their support queries across a warp.
     """
-    hull = type_a == GeoType.CONVEX_MESH or type_b == GeoType.CONVEX_MESH
-    return hull and type_a != GeoType.PLANE and type_b != GeoType.PLANE
+    if shape_types[shape] != GeoType.CONVEX_MESH:
+        return False
+    source = shape_source[shape]
+    if not source:
+        return False
+    return wp.mesh_get(source).points.shape[0] >= wp.static(_WARP_PAIR_BLOCK_DIM)
+
+
+@wp.func
+def _warp_shared_pair(
+    shape_a: int, shape_b: int, shape_types: wp.array[int], shape_source: wp.array[wp.handle]
+) -> bool:
+    """Return whether the warp-per-pair kernel solves a pair, sharing its hull queries.
+
+    A pair with a warp-sized hull (see :func:`_warp_sized_hull`) can take
+    hundreds of support queries. A plane pair needs few, so it stays with one
+    thread, like a pair without such a hull.
+    """
+    if shape_types[shape_a] == GeoType.PLANE or shape_types[shape_b] == GeoType.PLANE:
+        return False
+    return _warp_sized_hull(shape_a, shape_types, shape_source) or _warp_sized_hull(shape_b, shape_types, shape_source)
 
 
 # Overlap-refinement warps launched per SM: as many as fit at the 255
 # registers per thread of the refinement kernel.
 _REFINE_WARPS_PER_SM = 8
+
+# Queued refinements per refine warp up to which a whole warp solves each
+# hull pair. Measured: 1 loses the gain on robots in many worlds, 8 or more
+# slows long queues of mildly penetrating pairs.
+_REFINE_SHARED_PAIRS_PER_WARP = 4
 
 
 def create_prepare_convex_pair(external_aabb: bool, speculative: bool = False):
@@ -1204,6 +1227,7 @@ def create_narrow_phase_kernel_gjk_mpr(
     post_process_contact: Any = None,
     speculative: bool = False,
     _dense_query_packing: bool = False,
+    _skip_warp_shared_pairs: bool = False,
 ):
     """
     Create a GJK/MPR narrow phase kernel for complex convex shape collisions.
@@ -1222,6 +1246,8 @@ def create_narrow_phase_kernel_gjk_mpr(
     _module = f"narrow_phase_gjk_mpr_{external_aabb}_{speculative}_{writer_func.__name__}_{_sf}_{_ppc}"
     if _dense_query_packing:
         _module += "_dense"
+    if _skip_warp_shared_pairs:
+        _module += "_unshared"
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
@@ -1247,14 +1273,13 @@ def create_narrow_phase_kernel_gjk_mpr(
         shape_collision_aabb_upper: wp.array[wp.vec3],
         writer_data: Any,
         total_num_threads: int,
-        skip_warp_shared_pairs: bool,
     ):
         """
         GJK/MPR collision detection for complex convex pairs.
 
         Pairs are pre-filtered (no meshes, no hydroelastic, no simple
         primitives) and pre-sorted by shape type. With
-        ``skip_warp_shared_pairs``, the warp-per-pair kernel solves the pairs
+        ``_skip_warp_shared_pairs``, the warp-per-pair kernel solves the pairs
         selected by :func:`_warp_shared_pair` instead.
         """
         tid = wp.tid()
@@ -1298,8 +1323,9 @@ def create_narrow_phase_kernel_gjk_mpr(
 
             type_a = shape_types[shape_a]
             type_b = shape_types[shape_b]
-            if skip_warp_shared_pairs and _warp_shared_pair(type_a, type_b):
-                continue
+            if wp.static(_skip_warp_shared_pairs):
+                if _warp_shared_pair(shape_a, shape_b, shape_types, shape_source):
+                    continue
 
             # Extract shape data
             pos_a, quat_a, shape_data_a, scale_a, margin_offset_a = extract_shape_data(
@@ -1446,8 +1472,13 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     support_func: Any = None,
     post_process_contact: Any = None,
     speculative: bool = False,
+    warp_shared: bool = True,
 ):
-    """Create graph-capturable MPR, GJK/refinement, and manifold work-queue kernels."""
+    """Create graph-capturable MPR, GJK/refinement, and manifold work-queue kernels.
+
+    Without ``warp_shared`` no pair is solved by a whole warp, and the
+    refine kernel compiles only the per-lane refinement.
+    """
     if support_func is None:
         support_func = support_map
     if post_process_contact is None:
@@ -1460,12 +1491,15 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     solve_gjk = create_solve_closest_distance(support_func, _support_funcs=support_funcs)
     # Warp-cooperative solvers handle one pair per warp: the many support
     # queries of a pair scan its hull vertices across all lanes.
-    warp_support = create_warp_cooperative_support(support_func)
-    warp_support_funcs = create_support_map_function(warp_support, use_precomputed_center=True)
-    warp_solve_mpr = create_solve_mpr(
-        warp_support, _support_funcs=warp_support_funcs, depth_certificate=create_solve_box_penetration
-    )
-    warp_solve_gjk = create_solve_closest_distance(warp_support, _support_funcs=warp_support_funcs)
+    if warp_shared:
+        warp_support = create_warp_cooperative_support(support_func)
+        warp_support_funcs = create_support_map_function(warp_support, use_precomputed_center=True)
+        warp_solve_mpr = create_solve_mpr(
+            warp_support, _support_funcs=warp_support_funcs, depth_certificate=create_solve_box_penetration
+        )
+        warp_solve_gjk = create_solve_closest_distance(warp_support, _support_funcs=warp_support_funcs)
+    else:
+        warp_support, warp_solve_mpr, warp_solve_gjk = support_func, solve_mpr, solve_gjk
     prepare_pair = create_prepare_convex_pair(external_aabb, speculative)
     write_result = create_write_convex_query_result(
         support_func, writer_func, post_process_contact, use_precomputed_center=True
@@ -1480,9 +1514,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     warp_write_result = create_write_convex_query_result(
         warp_support, lane_zero_writer, post_process_contact, use_precomputed_center=True
     )
-    suffix = (
-        f"{external_aabb}_{writer_func.__name__}_{support_func.__name__}_{post_process_contact.__name__}_{speculative}"
-    )
+    suffix = f"{external_aabb}_{writer_func.__name__}_{support_func.__name__}_{post_process_contact.__name__}_{speculative}_{warp_shared}"
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
@@ -1533,7 +1565,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         certificate_normal = wp.vec3(0.0)
         certificate_depth = float(0.0)
         # The box-hull certificate scans hull edges with the whole warp.
-        if provider.scan_lanes > 1 and not separated_pair:
+        if wp.static(warp_shared) and provider.scan_lanes > 1 and not separated_pair:
             certificate_ready, certificate_normal, certificate_depth = wp.static(
                 warp_solve_mpr.cooperative_certificate
             )(
@@ -1765,7 +1797,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         for pair_index in range(tid / lanes, num_work_items, total_num_threads / lanes):
             pair = candidate_pair[pair_index]
             # The fused kernel solves the other pairs, one per thread.
-            if pair[0] < 0 or pair[1] < 0 or not _warp_shared_pair(shape_types[pair[0]], shape_types[pair[1]]):
+            if pair[0] < 0 or pair[1] < 0 or not _warp_shared_pair(pair[0], pair[1], shape_types, shape_source):
                 continue
             valid, query = wp.static(prepare_pair)(
                 pair,
@@ -1780,7 +1812,10 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                 shape_collision_aabb_lower,
                 shape_collision_aabb_upper,
             )
-            if valid:
+            # As in the fused kernel, a full contact buffer skips the query.
+            # Lane zero's view decides, so the whole warp takes one branch.
+            full = _warp_shuffle(int(writer_data.contact_count[0] >= writer_data.contact_max), 0)
+            if valid and full == 0:
                 provider = provider_type()
                 provider.shape_support_data = shape_support_data
                 provider.support_neighbors = support_neighbors
@@ -2048,17 +2083,25 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                     )
             else:
                 # A refinement is a long serial chain of support queries, and
-                # refinements diverge from each other. Each warp (a one-warp
-                # block) takes a group of queued refinements, sized to spread
-                # the queue over all warps with at most one per lane. The
-                # whole warp solves the group's pairs with a convex mesh one
-                # by one, sharing every hull scan (see _warp_shared_pair); then
-                # each lane solves its own other pair. One call serves both, so the refinement code
-                # is compiled once.
+                # refinements diverge from each other. A short queue leaves
+                # most lanes idle, so each warp (a one-warp block) takes a
+                # group of queued refinements, sized to spread the queue over
+                # all warps with at most one per lane. The whole warp solves
+                # the group's pairs with a warp-sized hull (see
+                # _warp_sized_hull) one by one, sharing every hull query; then each lane solves its own other pair.
+                # Sharing repeats all other work on every lane, so a long
+                # queue, more than _REFINE_SHARED_PAIRS_PER_WARP per warp,
+                # takes 32 pairs per warp, one per lane. One call serves all
+                # cases, so the refinement code is compiled once.
                 num_work_items = wp.min(gjk_work_items.shape[0] - num_distance, gjk_work_count[1])
                 lane = tid % _WARP_PAIR_BLOCK_DIM
                 num_warps = total_num_threads / _WARP_PAIR_BLOCK_DIM
-                group_size = wp.clamp((num_work_items + num_warps - 1) / num_warps, 1, _WARP_PAIR_BLOCK_DIM)
+                shared = wp.static(warp_shared) and (
+                    num_work_items <= wp.static(_REFINE_SHARED_PAIRS_PER_WARP) * num_warps
+                )
+                group_size = _WARP_PAIR_BLOCK_DIM
+                if shared:
+                    group_size = wp.clamp((num_work_items + num_warps - 1) / num_warps, 1, _WARP_PAIR_BLOCK_DIM)
                 group_start = (tid / _WARP_PAIR_BLOCK_DIM) * group_size
                 for group in range(group_start, num_work_items, num_warps * group_size):
                     own_pair = int(-1)
@@ -2071,12 +2114,17 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                             own_pair = -1 - own_pair
                             own_witnesses = 1
                         pair = candidate_pair[own_pair]
-                        if _warp_shared_pair(shape_types[pair[0]], shape_types[pair[1]]):
+                        # A queued plane pair needs a full refinement too.
+                        hull = _warp_sized_hull(pair[0], shape_types, shape_source) or _warp_sized_hull(
+                            pair[1], shape_types, shape_source
+                        )
+                        if wp.static(warp_shared) and shared and hull:
                             own_hull = 1
                     hull_lanes = _warp_ballot(own_hull)
                     # Steps 0-31 solve the hull pair of that lane with the
                     # whole warp; the last step solves each lane's own pair.
-                    for step in range(_WARP_PAIR_BLOCK_DIM + 1):
+                    # Without warp sharing only the last step remains.
+                    for step in range(wp.static(0 if warp_shared else _WARP_PAIR_BLOCK_DIM), _WARP_PAIR_BLOCK_DIM + 1):
                         pair_index = int(-1)
                         witnesses_valid = False
                         scan_lane = int(0)
@@ -3035,6 +3083,8 @@ class NarrowPhase:
     """
 
     _tetrahedron_separation = False
+    # Whether a pair for the warp-per-pair kernel can occur (see _warp_shared_pair).
+    _warp_shared_pairs = True
 
     def __init__(
         self,
@@ -3295,7 +3345,9 @@ class NarrowPhase:
         # warp's slowest pair, and overlap refinement can take hundreds of
         # serial support queries. A warp shares every hull scan instead. The
         # fused kernel solves the remaining pairs, one per thread.
-        self._warp_convex_pairs = device_obj.is_cuda and has_generic_convex_pairs and not split_gjk_mpr
+        self._warp_convex_pairs = (
+            device_obj.is_cuda and has_generic_convex_pairs and not split_gjk_mpr and self._warp_shared_pairs
+        )
         # Create the appropriate kernel variants
         # Primitive kernel handles lightweight primitives and routes remaining pairs
         self.primitive_kernel = create_narrow_phase_primitive_kernel(
@@ -3317,6 +3369,7 @@ class NarrowPhase:
                 support_func=support_map_lean_accelerated if convex_support_acceleration else support_map_lean,
                 post_process_contact=post_process_minkowski_only,
                 speculative=speculative,
+                _skip_warp_shared_pairs=self._warp_convex_pairs,
                 _dense_query_packing=(
                     device_obj.is_cuda
                     and has_generic_convex_pairs
@@ -3333,6 +3386,7 @@ class NarrowPhase:
                 contact_func,
                 support_func=support_map_accelerated if convex_support_acceleration else support_map,
                 speculative=speculative,
+                _skip_warp_shared_pairs=self._warp_convex_pairs,
             )
 
         if self.split_gjk_mpr or self._warp_convex_pairs:
@@ -3353,6 +3407,7 @@ class NarrowPhase:
                 support_func=split_support,
                 post_process_contact=split_post_process,
                 speculative=speculative,
+                warp_shared=self._warp_shared_pairs,
             )
         else:
             self.narrow_phase_mpr_kernel = None
@@ -3841,7 +3896,6 @@ class NarrowPhase:
                         shape_collision_aabb_upper,
                         writer_data,
                         self.total_num_threads,
-                        self._warp_convex_pairs,
                     ],
                     device=device,
                     block_dim=self.block_dim,
@@ -5030,6 +5084,7 @@ class NarrowPhase:
 class _PipelineNarrowPhase(NarrowPhase):
     """Build kernel variants selected from the pipeline's collision topology."""
 
-    def __init__(self, *, tetrahedron_separation: bool, **kwargs):
+    def __init__(self, *, tetrahedron_separation: bool, warp_shared_pairs: bool, **kwargs):
         self._tetrahedron_separation = tetrahedron_separation
+        self._warp_shared_pairs = warp_shared_pairs
         super().__init__(**kwargs)

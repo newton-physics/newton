@@ -184,11 +184,12 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 ("mixed_plane", 64),
                 ("penetrating_hulls", 8),
                 ("penetrating_large_hulls", 8),
+                ("large_hulls", 8),
             ),
         )
         self.assertEqual(
-            bench_contacts.PENETRATING_HULL_VERTEX_COUNTS,
-            {"penetrating_hulls": 64, "penetrating_large_hulls": 512},
+            tuple(bench_contacts.SplitConvexCollision.params[0]),
+            (("hulls_split", 4096), ("penetrating_split", 4096)),
         )
         self.assertEqual(
             {shape for pair in bench_contacts.MIXED_CONVEX_PAIR_TYPES for shape in pair},
@@ -204,6 +205,29 @@ class TestSimulationBenchmarks(unittest.TestCase):
         duplicate_mesh = bench_contacts._make_irregular_rock(10, seed=100, triangle_local_vertices=True)
         self.assertEqual(len(duplicate_mesh.vertices), len(duplicate_mesh.indices))
         self.assertEqual(len(np.unique(duplicate_mesh.vertices, axis=0)), 10)
+
+    def test_convex_benchmark_scenes_overlap_as_described(self):
+        """Build hulls of the stated sizes, overlapping deeply or slightly as each case describes."""
+        hull_type = int(bench_contacts.newton.GeoType.CONVEX_MESH)
+        box_type = int(bench_contacts.newton.GeoType.BOX)
+        for scene, vertex_count in (("penetrating_hulls", 64), ("penetrating_large_hulls", 512)):
+            with self.subTest(scene=scene):
+                model = bench_contacts._build_fast_convex_scene(scene, 1)
+                self.assertTrue(np.all(model.shape_type.numpy() == hull_type))
+                self.assertEqual({len(mesh.vertices) for mesh in model.shape_source}, {vertex_count})
+                # Pair centers 0.3 m apart are well inside the 0.8 m rock diameter.
+                positions = model.body_q.numpy()[:, :3]
+                self.assertTrue(np.allclose(np.linalg.norm(positions[1::2] - positions[0::2], axis=1), 0.3, atol=0.05))
+
+        model = bench_contacts._build_fast_convex_scene("large_hulls", 1)
+        self.assertEqual(model.shape_type.numpy().tolist(), [box_type, hull_type])
+        sphere = model.shape_source[1]
+        self.assertEqual(len(sphere.vertices), bench_contacts.LARGE_HULL_RINGS * bench_contacts.LARGE_HULL_SEGMENTS + 2)
+        # The hull overlaps the box face by a few millimeters.
+        radius = float(np.max(np.linalg.norm(sphere.vertices, axis=1)))
+        gap = float(model.body_q.numpy()[1, 0] - model.body_q.numpy()[0, 0]) - 0.48 - radius
+        self.assertLess(gap, 0.0)
+        self.assertGreater(gap, -0.01)
 
     def test_nightly_collision_benchmarks_cover_distinct_pipeline_paths(self):
         """Keep broad-phase and complex-contact coverage in separate nightly results."""
