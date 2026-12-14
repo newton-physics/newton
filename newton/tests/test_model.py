@@ -2705,6 +2705,17 @@ class TestModelMesh(unittest.TestCase):
                     ):
                         builder.finalize(device="cpu")
 
+        for wrong_length_ids in ([0, -1], []):
+            with self.subTest(wrong_length_ids=wrong_length_ids):
+                builder = ModelBuilder()
+                builder.add_material("material_0")
+                builder.add_shape_sphere(body=-1, radius=0.1)
+                builder.shape_material_id = wrong_length_ids
+                with self.assertRaisesRegex(
+                    ValueError, rf"shape_material_id length: expected 1 entries, got {len(wrong_length_ids)}"
+                ):
+                    builder.finalize(device="cpu")
+
         for valid_ids in ([0, -1], [np.int32(0), -1]):
             with self.subTest(valid_ids=valid_ids):
                 builder = ModelBuilder()

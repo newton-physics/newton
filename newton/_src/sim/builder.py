@@ -15135,6 +15135,12 @@ class ModelBuilder:
 
         # Validate shape_material_id references: must be -1 or an ID returned by add_material()
         if self._shape_material_id is not None:
+            shape_count = self.shape_count
+            if len(self._shape_material_id) != shape_count:
+                raise ValueError(
+                    f"Invalid shape_material_id length: expected {shape_count} entries, "
+                    f"got {len(self._shape_material_id)}."
+                )
             material_count = len(self._material_names)
             for idx, material_id in enumerate(self._shape_material_id):
                 if not self._is_integer_scalar(material_id) or not -1 <= material_id < material_count:
