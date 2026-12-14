@@ -604,7 +604,7 @@ def compute_camera_basis(direction: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 @wp.kernel
 def raycast_orthographic_kernel(
     # Mesh
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     # Camera parameters
     cam_origin: wp.vec3,
     cam_dir: wp.vec3,
@@ -736,7 +736,7 @@ def raycast_orthographic_kernel(
 @wp.kernel
 def raycast_hemisphere_kernel(
     # Mesh
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     # Camera parameters
     cam_origin: wp.vec3,
     cam_right: wp.vec3,

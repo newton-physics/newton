@@ -1,1 +1,0 @@
-Add an optional `requires_grad` argument to `ActuatorControlBase.finalize()`. `Actuator` passes it to controls whose override accepts it, so custom controls can allocate differentiable state only when the actuator needs it; overrides with the previous signature keep working.

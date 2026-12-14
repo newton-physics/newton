@@ -19,19 +19,13 @@ import os
 import threading
 
 # Thirdparty
-import numpy as np
 import warp as wp
 
 # Kamino
 import newton
 from newton._src.solvers.kamino._src.core.bodies import convert_body_com_to_origin
-from newton._src.solvers.kamino._src.core.control import ControlKamino
 from newton._src.solvers.kamino._src.core.model import ModelKamino
-from newton._src.solvers.kamino._src.core.state import StateKamino
-from newton._src.solvers.kamino._src.geometry import CollisionDetector
 from newton._src.solvers.kamino._src.geometry.aggregation import ContactAggregation
-from newton._src.solvers.kamino._src.geometry.contacts import ContactsKamino, convert_contacts_newton_to_kamino
-from newton._src.solvers.kamino._src.solver_kamino_impl import SolverKaminoImpl
 from newton._src.solvers.kamino._src.utils.sim import Simulator
 from newton._src.solvers.kamino._src.utils.viewer import Color3, ViewerConfig
 from newton._src.solvers.kamino.solver_kamino import SolverKamino
@@ -49,168 +43,6 @@ def _require_torch():
             "The Torch tensor interface requires PyTorch. Install Newton with a `torch-cu12` or `torch-cu13` extra."
         ) from exc
     return torch
-
-
-class SimulatorFromNewton:
-    """Kamino :class:`Simulator`-like wrapper initialized from a Newton :class:`~newton.Model`.
-
-    Mirrors the core API of the Kamino ``Simulator`` class but accepts an
-    already-finalized :class:`newton.Model` instead of a ``ModelBuilderKamino``.
-    Internally uses :meth:`ModelKamino.from_newton` to obtain Kamino-native
-    model, state, control, and solver objects.
-
-    When *use_newton_collisions* is ``True`` (required for heightfield /
-    mesh terrain), Newton's :class:`~newton.CollisionPipeline` runs each
-    step via :meth:`~newton.CollisionPipeline.collide`, and the resulting
-    contacts are converted to Kamino format via
-    :func:`convert_contacts_newton_to_kamino`.
-    """
-
-    def __init__(
-        self,
-        newton_model: newton.Model,
-        config: Simulator.Config | None = None,
-        use_newton_collisions: bool = False,
-    ):
-        self._device = newton_model.device
-
-        if config is None:
-            config = Simulator.Config()
-        self._config = config
-
-        # Create Kamino model from Newton model
-        self._model: ModelKamino = ModelKamino.from_newton(newton_model)
-        if isinstance(config.dt, float):
-            self._model.time.set_uniform_timestep(config.dt)
-        else:
-            self._model.time.set_timesteps(np.asarray(config.dt, dtype=np.float32))
-
-        # Allocate state and control
-        self._state_p: StateKamino = self._model.state(device=self._device)
-        self._state_n: StateKamino = self._model.state(device=self._device)
-        self._control: ControlKamino = self._model.control(device=self._device)
-
-        # Collision detection
-        self._use_newton_collisions = use_newton_collisions
-        self._collision_detector: CollisionDetector | None = None
-
-        if use_newton_collisions:
-            self._newton_model = newton_model
-            self._newton_state = newton_model.state()
-            self._newton_collision_pipeline = newton.CollisionPipeline(newton_model)
-            self._newton_contacts = self._newton_collision_pipeline.contacts()
-            per_world = max(1024, (newton_model.rigid_contact_max or 0) // max(newton_model.world_count, 1))
-            if config.collision_detector.max_contacts_per_world is not None:
-                per_world = min(per_world, config.collision_detector.max_contacts_per_world)
-            world_max = [per_world] * newton_model.world_count
-            self._contacts = ContactsKamino(capacity=world_max, device=self._device)
-        else:
-            self._newton_model = None
-            self._newton_state = None
-            self._newton_collision_pipeline = None
-            self._newton_contacts = None
-            self._collision_detector = CollisionDetector(
-                model=self._model,
-                config=config.collision_detector,
-            )
-            self._contacts = self._collision_detector.contacts
-
-        # Solver
-        self._solver = SolverKaminoImpl(
-            model=self._model,
-            contacts=self._contacts,
-            config=config.solver,
-        )
-
-        # Initialize state
-        self._solver.reset(state=self._state_n)
-        self._state_p.copy_from(self._state_n)
-
-    @property
-    def model(self) -> ModelKamino:
-        return self._model
-
-    @property
-    def state(self) -> StateKamino:
-        """Current (next-step) state."""
-        return self._state_n
-
-    @property
-    def state_previous(self) -> StateKamino:
-        """Previous-step state."""
-        return self._state_p
-
-    @property
-    def control(self) -> ControlKamino:
-        return self._control
-
-    @property
-    def contacts(self):
-        return self._contacts
-
-    @property
-    def collision_detector(self) -> CollisionDetector | None:
-        return self._collision_detector
-
-    @property
-    def solver(self) -> SolverKaminoImpl:
-        return self._solver
-
-    def _run_newton_collision(self, state_kamino: StateKamino):
-        """Convert COM poses to body-origin frame, run Newton collision, convert contacts."""
-        convert_body_com_to_origin(
-            body_com=self._model.bodies.i_r_com_i,
-            body_q_com=state_kamino.q_i,
-            body_q=self._newton_state.body_q,
-        )
-        # Both use world-frame twists about the center of mass
-        wp.copy(self._newton_state.body_qd, state_kamino.u_i)
-        self._newton_collision_pipeline.collide(self._newton_state, self._newton_contacts)
-        convert_contacts_newton_to_kamino(
-            self._newton_model,
-            self._newton_state,
-            self._newton_contacts,
-            self._contacts,
-            contact_dead_zone=self._config.solver.constraints.delta,
-            cull_unreachable_contacts=self._solver.cull_unreachable_contacts,
-            dt=self._model.time.dt,
-        )
-
-    def step(self):
-        """Advance the simulation by one timestep.
-
-        ``q_i`` is kept in COM-frame throughout (matching ``q_i_0`` and
-        the internal solver).  The COM→body-frame conversion is done
-        only for rendering via :meth:`RigidBodySim.render`.
-        """
-        self._state_p.copy_from(self._state_n)
-
-        if self._use_newton_collisions:
-            self._run_newton_collision(self._state_p)
-            self._solver.step(
-                state_in=self._state_p,
-                state_out=self._state_n,
-                control=self._control,
-                contacts=self._contacts,
-                detector=None,
-            )
-        else:
-            self._solver.step(
-                state_in=self._state_p,
-                state_out=self._state_n,
-                control=self._control,
-                contacts=self._contacts,
-                detector=self._collision_detector,
-            )
-
-    def reset(self, **kwargs):
-        """Reset the simulation state.
-
-        Keyword arguments are forwarded to :meth:`SolverKaminoImpl.reset`
-        (e.g. ``world_mask``, ``config``).
-        """
-        self._solver.reset(state=self._state_n, **kwargs)
-        self._state_p.copy_from(self._state_n)
 
 
 class RigidBodySim:
@@ -266,7 +98,6 @@ class RigidBodySim:
         record_video: bool = False,
         video_folder: str | None = None,
         async_save: bool = True,
-        max_contacts_per_pair: int | None = None,
         max_contacts_per_world: int | None = None,
         render_config: ViewerConfig | None = None,
         collapse_fixed_joints: bool = False,
@@ -335,19 +166,10 @@ class RigidBodySim:
         logger.info("Building Kamino simulator ...")
 
         # Cap contact counts to limit Delassus matrix size
-        if max_contacts_per_pair is not None:
-            settings.collision_detector.max_contacts_per_pair = max_contacts_per_pair
         if max_contacts_per_world is not None:
-            settings.collision_detector.max_contacts_per_world = max_contacts_per_world
+            self._newton_model.rigid_contact_max = max_contacts_per_world * num_worlds
 
-        # Use Newton's collision pipeline when terrain_fn adds non-primitive
-        # shapes (heightfields, meshes) that Kamino's detector cannot handle.
-        use_newton_cd = terrain_fn is not None
-        self.sim = SimulatorFromNewton(
-            newton_model=self._newton_model,
-            config=settings,
-            use_newton_collisions=use_newton_cd,
-        )
+        self.sim = Simulator(model=self._newton_model, config=settings)
         self.model: ModelKamino = self.sim.model
         logger.debug("Model size: %s", self.sim.model.size)
         logger.debug("Contacts capacity: %s", self.sim.contacts.model_max_contacts_host)
@@ -1137,9 +959,6 @@ class RigidBodySim:
         settings.dt = sim_dt
         settings.solver.sparse_jacobian = True
         settings.solver.use_fk_solver = False
-        settings.solver.use_collision_detector = True
-        settings.collision_detector.pipeline = "unified"
-        settings.collision_detector.max_contacts_per_pair = 8
         settings.solver.integrator = "moreau"
         settings.solver.constraints.alpha = 0.1
         settings.solver.padmm.primal_tolerance = 1e-4
