@@ -3552,7 +3552,8 @@ def test_free_and_distance_roots_use_com_twists(test, device, **solver_kwargs):
             model = builder.finalize(device=device)
             joint_qd = np.array((*V_COM, 0.4, -0.6, 1.1))
             state = _fk_state(model, model.joint_q.numpy(), joint_qd)
-            origin, v_s, a_s, motion = _stage1_motion(SolverSteel(model, **solver_kwargs), model, state)
+            solver = SolverSteel(model, enable_joint_limits=False, **solver_kwargs)
+            origin, v_s, a_s, motion = _stage1_motion(solver, model, state)
 
             com_world = wp.transform_point(wp.transform(*state.body_q.numpy()[0]), wp.vec3(*COM_LOCAL))
             np.testing.assert_allclose(origin, com_world, rtol=0.0, atol=1e-5)
