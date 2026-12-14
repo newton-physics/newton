@@ -39,8 +39,10 @@ A world with at least 64 free bodies can keep their velocities outside the
 dense response when rigid-body velocity limits are absent. Wide colors use
 multiple CUDA blocks in large worlds. A serial tail handles excess colors.
 For very large single worlds, deterministic parallel matching distributes
-coloring across the GPU. This can change the order of constraint updates
-and therefore the numerical trajectory.
+coloring across the GPU. In dense scenes with fixed-normal friction and
+no torsion, a thread can solve all contacts of an ordered body pair in
+contact index order. The scheduler prioritizes longer groups. All rows
+are retained. Changing the order of updates can change the trajectory.
 The schedule can be reused when the same contact IDs, endpoints and uniform
 row widths recur. Contact geometry and response are rebuilt every step.
 

@@ -2933,6 +2933,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact, so ``"longest_first"`` puts long contacts together, which shortens the
                 sweep where one body carries many contacts with different row counts; on some
                 stacked scenes it converges more slowly at a fixed iteration count.
+                Very large single worlds elect batches in parallel with deterministic
+                tie breaking. When grouping repeated body pairs, longer groups
+                take priority and contacts within each group run in index order.
                 ``solve_mode="serial"`` ignores it.
             deterministic: Run-to-run determinism of the solve. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit ``wp.config.deterministic``, which defaults to
@@ -12555,14 +12558,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # wide middle colors off the one-block tail as well.
                 head = 4
                 if self._world_count == 1 and rows >= 131072 and self._max_contacts_alloc >= 32768:
+                    # Dense manifolds can share one work item and one register load per
+                    # ordered body pair. Coupled friction and torsion retain their own units.
+                    grouped = (
+                        self._friction_mode == "fixed_normal"
+                        and not self._propagation_torsion_rows
+                        and bodies * 4 <= self._max_contacts_alloc <= rows
+                        and (model.body_count + 1) ** 2 * self._max_contacts_alloc < 2**63
+                    )
                     self._grid_coloring = GridColoring(
                         min(self._max_contacts_alloc, rows),
                         model.body_count,
                         entries - 2,
                         model.device,
                         longest_first=self._propagation_color_order == "longest_first",
+                        group_pairs=grouped,
                     )
-                    head = min(entries - 2, max(8, 4 * rows // bodies))
+                    head = min(entries - 2, 24 if grouped else max(8, 4 * rows // bodies))
                 passes = wide_color_blocks(bodies, block_size=32, parallel_colors=head)
                 self._wide_color_passes = tuple(
                     (
@@ -12576,6 +12588,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             friction_mode=self._friction_mode,
                             contact_torsion=self._propagation_torsion_rows,
                             blocks_per_world=width,
+                            grouped=self._grid_coloring is not None and self._grid_coloring.group_pairs,
                         ),
                         width * self._world_count,
                     )
@@ -19695,6 +19708,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     friction_mode: str = "fixed_normal",
     contact_torsion: bool = False,
     blocks_per_world: int = 1,
+    grouped: bool = False,
 ) -> "wp.Kernel":
     """Build the block-per-world colored sweep, one thread per contact unit.
 
@@ -19730,9 +19744,9 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                         float sibling_residual = propagation_rhs.data[sib_off];
                         float cross = 0.0f;
                         for (int k = 0; k < 6; ++k) {
-                            if (ba >= 0) sibling_residual += propagation_J_a.data[sib_off * 6 + k] * propagation_body_qd.data[ba * 6 + k];
+                            if (ba >= 0) sibling_residual += propagation_J_a.data[sib_off * 6 + k] * va[k];
                             if (ba >= 0) cross += propagation_J_a.data[off * 6 + k] * propagation_MiJt_a.data[sib_off * 6 + k];
-                            if (bb >= 0) sibling_residual += propagation_J_b.data[sib_off * 6 + k] * propagation_body_qd.data[bb * 6 + k];
+                            if (bb >= 0) sibling_residual += propagation_J_b.data[sib_off * 6 + k] * vb[k];
                             if (bb >= 0) cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
                         }
                         const float inv_sib = propagation_eff_mass_inv.data[sib_off];
@@ -19746,18 +19760,16 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                         const float sib_new = trial_sib * scale;
                         const float sib_delta = sib_new - other;
                         propagation_impulses.data[sib_off] = sib_new;
-                        const int sib_ba = propagation_body_a.data[sib_off];
-                        const int sib_bb = propagation_body_b.data[sib_off];
-                        if (sib_ba >= 0) {
+                        if (ba >= 0) {
                             for (int k = 0; k < 6; ++k) {
-                                propagation_body_qd.data[sib_ba * 6 + k] += propagation_MiJt_a.data[sib_off * 6 + k] * sib_delta;
-                                propagation_body_impulses.data[sib_ba * 6 + k] += propagation_J_a.data[sib_off * 6 + k] * sib_delta;
+                                va[k] += propagation_MiJt_a.data[sib_off * 6 + k] * sib_delta;
+                                pa[k] += propagation_J_a.data[sib_off * 6 + k] * sib_delta;
                             }
                         }
-                        if (sib_bb >= 0) {
+                        if (bb >= 0) {
                             for (int k = 0; k < 6; ++k) {
-                                propagation_body_qd.data[sib_bb * 6 + k] += propagation_MiJt_b.data[sib_off * 6 + k] * sib_delta;
-                                propagation_body_impulses.data[sib_bb * 6 + k] += propagation_J_b.data[sib_off * 6 + k] * sib_delta;
+                                vb[k] += propagation_MiJt_b.data[sib_off * 6 + k] * sib_delta;
+                                pb[k] += propagation_J_b.data[sib_off * 6 + k] * sib_delta;
                             }
                         }
 """
@@ -19817,26 +19829,66 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 
     # The first tangent already updates its sibling. Skip the redundant sibling
     # evaluation for the wide fixed-normal sweep, keeping the torsion cursor intact.
-    skip_sibling = "++rr;" if blocks_per_world > 1 and friction_mode == "fixed_normal" else ""
+    skip_sibling = "++rr;" if (blocks_per_world > 1 or grouped) and friction_mode == "fixed_normal" else ""
+    # Normal and tangent rows share their endpoints. Grouped work extends this
+    # invariant across the whole run and keeps all four vectors in registers.
+    pair_load = pair_store = row_load = ""
+    row_end = "m"
+    stop_unit = f"if (rr > 0 && row_type != {friction_type}) break;"
+    if grouped:
+        row_end = "pair_end"
+        stop_unit = ""
+        pair_load = """
+            if (start_slot >= m) continue;
+            const int pair_end = w + 1 < n_units ? min(m, world_row_order.data[world_base + w + 1]) : m;
+        """
+    for side in ("a", "b"):
+        if grouped:
+            pair_load += f"""
+            const int b{side} = propagation_body_{side}.data[world_base + start_slot];
+            alignas(8) float v{side}[6], p{side}[6];
+            if (b{side} >= 0) {{
+                #pragma unroll
+                for (int k = 0; k < 6; ++k) {{
+                    v{side}[k] = propagation_body_qd.data[b{side} * 6 + k];
+                    p{side}[k] = propagation_body_impulses.data[b{side} * 6 + k];
+                }}
+            }}
+            """
+            pair_store += f"""
+            if (b{side} >= 0) {{
+                #pragma unroll
+                for (int k = 0; k < 6; ++k) {{
+                    propagation_body_qd.data[b{side} * 6 + k] = v{side}[k];
+                    propagation_body_impulses.data[b{side} * 6 + k] = p{side}[k];
+                }}
+            }}
+            """
+        else:
+            row_load += f"""
+                const int b{side} = __ldg(&propagation_body_{side}.data[off]);
+                float* v{side} = propagation_body_qd.data + (size_t)max(0, b{side}) * 6;
+                float* p{side} = propagation_body_impulses.data + (size_t)max(0, b{side}) * 6;
+            """
     unit_solve_body = f"""
+            {pair_load}
             {row_loop} {{
                 const int slot = start_slot + rr;
-                if (slot >= m) break;
+                if (slot >= {row_end}) break;
                 const int off = world_base + slot;
                 const int row_type = propagation_row_type.data[off];
-                if (rr > 0 && row_type != {friction_type}) break;
+                {stop_unit}
                 if (row_type == {friction_type} && global_iter < friction_start_iteration) {{
                     propagation_impulses.data[off] = 0.0f;
                     continue;
                 }}
                 const float eff_inv = __ldg(&propagation_eff_mass_inv.data[off]);
                 if (eff_inv <= 0.0f && row_type != 2) continue;
-                const int ba = __ldg(&propagation_body_a.data[off]);
-                const int bb = __ldg(&propagation_body_b.data[off]);
+                {row_load}
                 float jv = 0.0f;
                 if (ba >= 0) {{
                     const float2* J2 = (const float2*)(propagation_J_a.data + (size_t)off * 6);
-                    const float2* v2 = (const float2*)(propagation_body_qd.data + (size_t)ba * 6);
+                    const float2* v2 = (const float2*)(va);
                     #pragma unroll
                     for (int k = 0; k < 3; ++k) {{
                         const float2 j = __ldg(&J2[k]);
@@ -19846,7 +19898,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 }}
                 if (bb >= 0) {{
                     const float2* J2 = (const float2*)(propagation_J_b.data + (size_t)off * 6);
-                    const float2* v2 = (const float2*)(propagation_body_qd.data + (size_t)bb * 6);
+                    const float2* v2 = (const float2*)(vb);
                     #pragma unroll
                     for (int k = 0; k < 3; ++k) {{
                         const float2 j = __ldg(&J2[k]);
@@ -19878,8 +19930,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     if (ba >= 0) {{
                         const float2* M2 = (const float2*)(propagation_MiJt_a.data + (size_t)off * 6);
                         const float2* J2 = (const float2*)(propagation_J_a.data + (size_t)off * 6);
-                        float2* qd2 = (float2*)(propagation_body_qd.data + (size_t)ba * 6);
-                        float2* pi2 = (float2*)(propagation_body_impulses.data + (size_t)ba * 6);
+                        float2* qd2 = (float2*)(va);
+                        float2* pi2 = (float2*)(pa);
                         #pragma unroll
                         for (int k = 0; k < 3; ++k) {{
                             const float2 mi = __ldg(&M2[k]);
@@ -19895,8 +19947,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     if (bb >= 0) {{
                         const float2* M2 = (const float2*)(propagation_MiJt_b.data + (size_t)off * 6);
                         const float2* J2 = (const float2*)(propagation_J_b.data + (size_t)off * 6);
-                        float2* qd2 = (float2*)(propagation_body_qd.data + (size_t)bb * 6);
-                        float2* pi2 = (float2*)(propagation_body_impulses.data + (size_t)bb * 6);
+                        float2* qd2 = (float2*)(vb);
+                        float2* pi2 = (float2*)(pb);
                         #pragma unroll
                         for (int k = 0; k < 3; ++k) {{
                             const float2 mi = __ldg(&M2[k]);
@@ -19911,6 +19963,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     }}
                 }}
             }}{rest}
+            {pair_store}
 """
 
     unit_solve_body_staged = f"""
@@ -20175,6 +20228,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     )
     if blocks_per_world > 1:
         name += f"_b{blocks_per_world}"
+    if grouped:
+        name += "_pairs"
     pgs_solve_propagation_colored_block_template.__name__ = name
     pgs_solve_propagation_colored_block_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(

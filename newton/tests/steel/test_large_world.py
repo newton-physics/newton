@@ -385,6 +385,82 @@ class TestSteelLargeWorld(unittest.TestCase):
                 self.assertEqual(len(np.unique(writable)), len(writable))
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_grouped_schedule(self):
+        """Check variable widths, reversed pairs, read-only endpoints, replay and serial overflow."""
+        device = wp.get_device("cuda:0")
+        cap = 2
+        pairs = [(0, 1), (-1, 0), (1, 0), (2, 0), (1, 2), (-1, 0), (0, 1), (0, 1)]
+        ids = np.arange(len(pairs), dtype=np.int32)
+        left, right = np.array(pairs, dtype=np.int32).T
+        widths = np.array([1, 3, 1, 1, 3, 1, 3, 1], dtype=np.int32)
+        g = GridColoring(len(ids), 3, cap, device, group_pairs=True)
+        n = wp.zeros(1, dtype=int, device=device)
+        inputs = [wp.zeros(len(ids), dtype=int, device=device) for _ in range(4)]
+        outputs = [wp.zeros(k, dtype=int, device=device) for k in (8, 8, 8, cap + 2, 8)]
+        g.build(n, *inputs, *outputs)
+        with wp.ScopedCapture(device=device) as capture:
+            g.build(n, *inputs, *outputs)
+        for perm in (ids, ids[:0], ids[::2], ids[::-1]):
+            n.fill_(len(perm))
+            for buf, arr in zip(inputs, (ids, left, right, widths), strict=True):
+                buf.assign(np.resize(arr[perm], len(ids)))
+            wp.capture_launch(capture.graph)
+            _, slots, starts, offsets, order = [a.numpy() for a in outputs]
+            members = g.members.numpy()
+            unique = sorted({pairs[i] for i in perm})
+            self.assertEqual(offsets[-1], len(unique))
+            if len(perm) == len(ids):
+                self.assertGreater(offsets[-1], offsets[-2])
+            row = 0
+            seen = set()
+            for k in range(len(unique)):
+                self.assertEqual(starts[k], row)
+                pair = pairs[members[order[k]]]
+                self.assertNotIn(pair, seen)
+                seen.add(pair)
+                for item in sorted(i for i in perm if pairs[i] == pair):
+                    self.assertEqual(slots[item], row)
+                    row += widths[item]
+            self.assertEqual(seen, set(unique))
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_grouped_manifolds(self):
+        """Independent sliding boxes must give the same impulses when their contacts share a lane."""
+        b = newton.ModelBuilder()
+        for i in range(1024):
+            pose = wp.transform(wp.vec3(0.5 * (i % 32), 0.5 * (i // 32), 0.099), wp.quat_identity())
+            b.add_shape_box(b.add_body(xform=pose), hx=0.1, hy=0.1, hz=0.1)
+        b.add_ground_plane()
+        m = b.finalize(device="cuda:0")
+        m.rigid_contact_max = 32768
+        pipeline = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=m.rigid_contact_max)
+        a = m.state()
+        qd = a.joint_qd.numpy().reshape(-1, 6)
+        qd[:, 0] = 1.0
+        a.joint_qd.assign(qd.ravel())
+        newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+        contacts = pipeline.contacts()
+        pipeline.collide(a, contacts)
+        self.assertGreater(contacts.rigid_contact_count.numpy()[0], 2 * m.body_count)
+        results = []
+        for rows in (32768, 131072):
+            solver = SolverSteel(
+                m,
+                articulated_contact_response="propagation",
+                solve_mode="colored",
+                propagation_constraint_max=rows,
+                articulation_constraint_max=32,
+                iterations=4,
+            )
+            out = m.state()
+            solver.step(a, out, None, contacts, 1.0 / 240)
+            solver.check_constraint_capacity()
+            results.append(out.body_qd.numpy())
+        self.assertLess(results[0][:, 0].max(), 1.0)
+        np.testing.assert_allclose(results[0], results[1], atol=2e-5, rtol=1e-5)
+        self.assertEqual(solver._color_world_offsets.numpy()[-1], m.body_count)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_sparse_grid_replay(self):
         # Reserve room for bursts, then change contact membership at fixed graph size.
         b = newton.ModelBuilder()

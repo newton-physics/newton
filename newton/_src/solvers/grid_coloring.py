@@ -20,8 +20,8 @@ def _ticket(item: int, width: int, longest: bool, remaining: int):
     priority = (priority ^ (priority >> wp.uint32(16))) * wp.uint32(0x7FEB352D)
     priority = (priority ^ (priority >> wp.uint32(15))) * wp.uint32(0x846CA68B)
     priority = priority ^ (priority >> wp.uint32(16))
-    rank = wp.where(longest, 15 - wp.min(15, width), 0)
-    return (wp.int64(remaining) << wp.int64(36)) | (wp.int64(rank) << wp.int64(32)) | wp.int64(priority)
+    rank = wp.where(longest, 2047 - wp.min(2047, width), 0)
+    return (wp.int64(remaining) << wp.int64(43)) | (wp.int64(rank) << wp.int64(32)) | wp.int64(priority)
 
 
 @wp.kernel
@@ -59,6 +59,7 @@ def _begin(
 
 @wp.kernel
 def _match(
+    grouped: bool,
     c: int,
     cap: int,
     ids: wp.array[int],
@@ -78,15 +79,16 @@ def _match(
     if i >= counts[c]:
         return
     u = current[i]
-    ticket = tickets[u] - (wp.int64(c) << wp.int64(36))
+    ticket = tickets[u] - (wp.int64(c) << wp.int64(43))
     a = left[u]
     b = right[u]
     win = (a < 0 or best[a] == ticket) and (b < 0 or best[b] == ticket)
     if win or c == cap - 1:
         color = wp.where(win, c, cap)
         colors[u] = color
-        rank = wp.where(longest, 15 - wp.min(15, widths[u]), 0)
-        keys[u] = (wp.int64(color) << wp.int64(35)) | (wp.int64(rank) << wp.int64(31)) | wp.int64(ids[u])
+        # Within a parallel color, put similar amounts of work in the same warp.
+        rank = wp.where(longest or (grouped and win), 2047 - wp.min(2047, widths[u]), 0)
+        keys[u] = (wp.int64(color) << wp.int64(42)) | (wp.int64(rank) << wp.int64(31)) | wp.int64(ids[u])
         if not win:
             wp.atomic_add(counts, cap, 1)
     else:
@@ -108,7 +110,7 @@ def _bid(
     if i >= counts[c]:
         return
     u = pending[i]
-    ticket = tickets[u] - (wp.int64(c) << wp.int64(36))
+    ticket = tickets[u] - (wp.int64(c) << wp.int64(43))
     if left[u] >= 0:
         wp.atomic_min(best, left[u], ticket)
     if right[u] >= 0:
@@ -139,10 +141,88 @@ def _widths(
 
 
 @wp.kernel
-def _scatter(counts: wp.array[int], ids: wp.array[int], starts: wp.array[int], slots: wp.array[int]):
+def _encode_pairs(
+    n: wp.array[int],
+    ids: wp.array[int],
+    left: wp.array[int],
+    right: wp.array[int],
+    widths: wp.array[int],
+    stride: int,
+    keys: wp.array[wp.int64],
+    values: wp.array[int],
+    slots: wp.array[int],
+):
     i = wp.tid()
-    if i < counts[0]:
-        slots[ids[i]] = starts[i]
+    cap = keys.shape[0] // 2
+    keys[i] = wp.int64(9223372036854775807)
+    values[i] = 0
+    if i < n[0]:
+        # Preserve orientation so the solver can load the two endpoints just once.
+        pair = wp.int64(left[i] + 1) * wp.int64(stride) + wp.int64(right[i] + 1)
+        keys[i] = pair * wp.int64(cap) + wp.int64(ids[i])
+        values[i] = ids[i]
+        slots[ids[i]] = widths[i]
+
+
+@wp.kernel
+def _collect_pairs(
+    n: wp.array[int],
+    ids: wp.array[int],
+    left: wp.array[int],
+    right: wp.array[int],
+    widths: wp.array[int],
+    stride: int,
+    keys: wp.array[wp.int64],
+    values: wp.array[int],
+    slots: wp.array[int],
+    groups: wp.array[int],
+    members: wp.array[int],
+):
+    i = wp.tid()
+    if i >= n[0]:
+        return
+    members[i] = values[i]
+    cap = members.shape[0]
+    pair = keys[i] // wp.int64(cap)
+    if i > 0 and keys[i - 1] // wp.int64(cap) == pair:
+        return
+    width = int(0)
+    for k in range(i, wp.min(n[0], cap)):
+        if keys[k] // wp.int64(cap) != pair:
+            break
+        width += slots[values[k]]
+    j = wp.atomic_add(groups, 0, 1)
+    ids[j] = i
+    left[j] = int(pair // wp.int64(stride)) - 1
+    right[j] = int(pair % wp.int64(stride)) - 1
+    widths[j] = width
+
+
+@wp.kernel
+def _scatter(
+    counts: wp.array[int],
+    ids: wp.array[int],
+    starts: wp.array[int],
+    slots: wp.array[int],
+    members: wp.array[int],
+    widths: wp.array[int],
+):
+    i = wp.tid()
+    if i >= counts[0]:
+        return
+    k = ids[i]
+    start = starts[i]
+    if members.shape[0] == 0:
+        slots[k] = start
+        return
+    # Each group owns a disjoint run. Replace the temporary widths by row offsets.
+    stop = start + widths[i]
+    while start < stop:
+        item = members[k]
+        width = slots[item]
+        slots[item] = start
+        start += width
+        k += 1
 
 
 class GridColoring:
@@ -154,7 +234,13 @@ class GridColoring:
     stale bids need no per-round clearing. Queue order has no effect on winners.
     """
 
-    def __init__(self, capacity, nodes, colors, device, *, longest_first=False):
+    def __init__(self, capacity, nodes, colors, device, *, longest_first=False, group_pairs=False):
+        self.group_pairs = group_pairs
+        self.stride = nodes + 1
+        if group_pairs and self.stride**2 * capacity >= 2**63:
+            raise ValueError("Endpoint pair and ID exceed the sort key range")
+        self.members = wp.empty(capacity if group_pairs else 0, dtype=int, device=device)
+        self.groups = wp.empty(1 if group_pairs else 0, dtype=int, device=device)
         self.capacity = capacity
         self.colors = colors
         self.longest = longest_first
@@ -169,6 +255,19 @@ class GridColoring:
         self.scratch = wp.zeros(_scan_scratch_size(capacity, device), dtype=wp.int64, device=device)
 
     def build(self, n, ids, left, right, widths, colors, slots, starts, offsets, ordered_ids):
+        """Pack work and return the row offset for each original item in slots.
+
+        Pair grouping consumes the input arrays. It requires IDs below capacity,
+        positive widths and -1 for read-only endpoints. The packed schedule then
+        indexes pairs, with members ordered by their original ID within a pair.
+        """
+        if self.group_pairs:
+            self.groups.zero_()
+            args = [n, ids, left, right, widths, self.stride, self.keys, self.values, slots]
+            wp.launch(_encode_pairs, dim=self.capacity, inputs=args, device=self.device)
+            wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity)
+            wp.launch(_collect_pairs, dim=self.capacity, inputs=[*args, self.groups, self.members], device=self.device)
+            n = self.groups
         a, b = self.queues
         self.counts.zero_()
         self.best.fill_(9223372036854775807)
@@ -179,7 +278,7 @@ class GridColoring:
                 n,
                 ids,
                 widths,
-                self.longest,
+                self.longest or self.group_pairs,
                 left,
                 right,
                 self.colors,
@@ -204,6 +303,7 @@ class GridColoring:
                 _match,
                 dim=self.capacity,
                 inputs=[
+                    self.group_pairs,
                     c,
                     self.colors,
                     ids,
@@ -231,4 +331,9 @@ class GridColoring:
             device=self.device,
         )
         scan_with_total(a, starts, self.counts, self.total, self.scratch)
-        wp.launch(_scatter, dim=self.capacity, inputs=[self.counts, ordered_ids, starts, slots], device=self.device)
+        wp.launch(
+            _scatter,
+            dim=self.capacity,
+            inputs=[self.counts, ordered_ids, starts, slots, self.members, a],
+            device=self.device,
+        )
