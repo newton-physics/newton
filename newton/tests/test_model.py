@@ -3063,11 +3063,13 @@ class TestModelJoints(unittest.TestCase):
             np.array(expected_joint_q),
             tol=1.0e-6,
         )
+        assert_np_equal(np.array(builder.joint_target_q), np.array(builder.joint_q), tol=1.0e-6)
 
         model = builder.finalize()
         state = model.state()
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
         assert_np_equal(state.body_q.numpy()[child], np.array(child_body_xform), tol=1.0e-5)
+        assert_np_equal(model.control().joint_target_q.numpy(), model.joint_q.numpy(), tol=1.0e-6)
 
     def test_joint_target_q_qd_shape_with_free_and_ball_joints(self):
         """Match position targets to coordinates and velocity targets to DOFs.
