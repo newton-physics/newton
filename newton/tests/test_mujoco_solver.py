@@ -179,41 +179,130 @@ class TestMuJoCoSolver(unittest.TestCase):
         self.assertGreater(abs(joint_q[1][0]), 0.05)
         np.testing.assert_allclose(joint_q[0], joint_q[1], rtol=1e-5)
 
-    def test_step_state_out_flags(self):
-        """Skip the body state of a step without changing the motion or the joint state it writes."""
-        builder = newton.ModelBuilder()
-        link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
-        joint = builder.add_joint_revolute(-1, link, axis=wp.vec3(0.0, 1.0, 0.0))
-        builder.add_articulation([joint])
-        body = builder.add_body(xform=wp.transform((2.0, 0.0, 1.0), wp.quat_identity()), mass=1.0)
-        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-        builder.body_qd[body] = wp.spatial_vector(0.5, 0.0, 0.0, 0.0, 1.0, 2.0)
+    def _step_frames(
+        self,
+        model,
+        in_flags,
+        out_flags,
+        *,
+        frames=3,
+        substeps=4,
+        use_mujoco_cpu=False,
+        newton_contacts=False,
+        graph=False,
+    ):
+        """Step frames whose inner substeps read ``in_flags`` and write ``out_flags``, and return the final state."""
+        solver = SolverMuJoCo(
+            model, use_mujoco_cpu=use_mujoco_cpu, use_mujoco_contacts=not newton_contacts, njmax=100, nconmax=20
+        )
+        pipeline = newton.CollisionPipeline(model) if newton_contacts else None
+        contacts = pipeline.contacts() if newton_contacts else None
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        control.joint_f.fill_(0.3)
+
+        def frame():
+            if pipeline is not None:
+                pipeline.collide(state_0, contacts)
+            a, b = state_0, state_1
+            for substep in range(substeps):
+                step_in = newton.StateFlags.ALL if substep == 0 else in_flags
+                step_out = newton.StateFlags.ALL if substep == substeps - 1 else out_flags
+                solver.step(a, b, control, contacts, 0.005, state_in_flags=step_in, state_out_flags=step_out)
+                a, b = b, a
+
+        if graph:
+            with wp.ScopedCapture() as capture:
+                frame()
+        for _ in range(frames):
+            if graph:
+                wp.capture_launch(capture.graph)
+            else:
+                frame()
+        return state_0
+
+    def _assert_states_close(self, state, reference, atol=1.0e-5):
+        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+            np.testing.assert_allclose(
+                getattr(state, name).numpy(), getattr(reference, name).numpy(), atol=atol, err_msg=name
+            )
+
+    def test_step_state_flags(self):
+        """Substeps that skip reading and writing the state keep the motion of substeps that don't."""
+
+        def build(with_ball):
+            builder = newton.ModelBuilder()
+            link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+            builder.add_articulation([builder.add_joint_revolute(-1, link, axis=wp.vec3(0.0, 1.0, 0.0))])
+            body = builder.add_body(xform=wp.transform((2.0, 0.0, 1.0), wp.quat_identity()), mass=1.0)
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+            builder.body_qd[body] = wp.spatial_vector(0.5, 0.0, 0.0, 0.0, 1.0, 2.0)
+            kinematic = builder.add_body(xform=wp.transform((0.0, 3.0, 1.0), wp.quat_identity()), is_kinematic=True)
+            builder.add_shape_box(kinematic, hx=0.1, hy=0.1, hz=0.1)
+            if with_ball:
+                ball = builder.add_link(mass=1.0, com=wp.vec3(0.0, 0.0, -0.5), inertia=wp.mat33(0.1 * np.eye(3)))
+                builder.add_articulation([builder.add_joint_ball(-1, ball)])
+            return builder
+
+        joint = newton.StateFlags.JOINT_Q | newton.StateFlags.JOINT_QD
+        flag_sets = {
+            "none": (newton.StateFlags.NONE, newton.StateFlags.NONE),
+            "joint": (joint, joint),
+            "body": (newton.StateFlags.BODY, newton.StateFlags.BODY),
+        }
         backends = [False, True] if wp.get_cuda_device_count() else [True]
-        for use_mujoco_cpu in backends:
-            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
-                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
-                states = []
-                for flags in (newton.StateFlags.ALL, newton.StateFlags.NONE, newton.StateFlags.BODY_Q):
-                    solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
-                    state_0, state_1, control = model.state(), model.state(), model.control()
-                    for state in (state_0, state_1):
-                        state.body_q.fill_(wp.transform((9.0, 9.0, 9.0), wp.quat_identity()))
-                        state.body_qd.fill_(wp.spatial_vector(9.0, 9.0, 9.0, 9.0, 9.0, 9.0))
-                    for _ in range(20):
-                        solver.step(state_0, state_1, control, None, 0.005, state_out_flags=flags)
-                        state_0, state_1 = state_1, state_0
-                    states.append(state_0)
-                full, skipped, body = states
-                self.assertGreater(abs(full.joint_q.numpy()[0]), 0.05)
-                # The joint state is always written.
-                np.testing.assert_array_equal(skipped.joint_q.numpy(), full.joint_q.numpy())
-                np.testing.assert_array_equal(skipped.joint_qd.numpy(), full.joint_qd.numpy())
-                np.testing.assert_array_equal(skipped.body_q.numpy()[:, :3], 9.0)
-                np.testing.assert_array_equal(skipped.body_qd.numpy(), 9.0)
-                np.testing.assert_array_equal(body.body_q.numpy(), full.body_q.numpy())
-                newton.eval_fk(model, skipped.joint_q, skipped.joint_qd, skipped)
-                np.testing.assert_allclose(skipped.body_q.numpy(), full.body_q.numpy(), atol=1e-6)
-                np.testing.assert_allclose(skipped.body_qd.numpy(), full.body_qd.numpy(), atol=1e-5)
+        for use_mujoco_cpu, with_ball in itertools.product(backends, (False, True)):
+            model = build(with_ball).finalize(device="cpu" if use_mujoco_cpu else None)
+            all_flags = (newton.StateFlags.ALL, newton.StateFlags.ALL)
+            reference = self._step_frames(model, *all_flags, use_mujoco_cpu=use_mujoco_cpu)
+            self.assertGreater(abs(reference.joint_q.numpy()[0]), 0.01)
+            for name, flags in flag_sets.items():
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, with_ball=with_ball, flags=name):
+                    state = self._step_frames(model, *flags, use_mujoco_cpu=use_mujoco_cpu)
+                    self._assert_states_close(state, reference)
+            if not use_mujoco_cpu:
+                with self.subTest(with_ball=with_ball, graph=True):
+                    state = self._step_frames(model, *flag_sets["none"], graph=True)
+                    self._assert_states_close(state, reference)
+
+        if not wp.get_cuda_device_count():
+            return
+        # The skipped work is skipped: a step without outputs leaves state_out as it was.
+        model = build(with_ball=False).finalize()
+        solver = SolverMuJoCo(model, disable_contacts=True)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        for array in (state_1.joint_q, state_1.joint_qd, state_1.body_q, state_1.body_qd):
+            array.fill_(9.0)
+        solver.step(state_0, state_1, control, None, 0.005, state_out_flags=newton.StateFlags.NONE)
+        np.testing.assert_array_equal(state_1.joint_q.numpy()[:8], 9.0)
+        np.testing.assert_array_equal(state_1.body_qd.numpy(), 9.0)
+        # Kinematic joints keep following the input state.
+        np.testing.assert_array_equal(state_1.joint_q.numpy()[8:], state_0.joint_q.numpy()[8:])
+        # QACC_SMOOTH converts with the input joint state.
+        solver = SolverMuJoCo(model, disable_contacts=True, run_qacc_smooth=True)
+        observables = solver.observables({SolverMuJoCo.ObservableKind.QACC_SMOOTH})
+        with self.assertRaisesRegex(ValueError, "QACC_SMOOTH"):
+            solver.step(
+                state_0, state_1, control, None, 0.005, observables=observables, state_in_flags=newton.StateFlags.NONE
+            )
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "MuJoCo Warp requires CUDA")
+    def test_step_state_flags_newton_contacts(self):
+        """Newton contacts without the input body state are placed at MuJoCo's body poses."""
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        for i in range(3):
+            rot = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.3 * i)
+            body = builder.add_body(xform=wp.transform((0.5 * i, 0.0, 0.12), rot))
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize()
+        all_flags = (newton.StateFlags.ALL, newton.StateFlags.ALL)
+        reference = self._step_frames(model, *all_flags, frames=10, newton_contacts=True)
+        self.assertTrue((reference.body_q.numpy()[:, 2] > 0.08).all())
+        joint = newton.StateFlags.JOINT_Q | newton.StateFlags.JOINT_QD
+        for flags in ((newton.StateFlags.NONE, newton.StateFlags.NONE), (joint, joint)):
+            with self.subTest(flags=flags):
+                state = self._step_frames(model, *flags, frames=10, newton_contacts=True)
+                self._assert_states_close(state, reference, atol=1.0e-4)
 
 
 class _MuJoCoSolverPropertiesFixture:

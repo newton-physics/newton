@@ -630,6 +630,9 @@ def convert_newton_contacts_to_mjwarp_kernel(
     shape_body: wp.array[int],
     shape_types: wp.array[int],
     body_flags: wp.array[int],
+    # MuJoCo body poses; if given, used instead of body_q
+    mj_xpos: wp.array2d[wp.vec3],
+    mj_xquat: wp.array2d[wp.quat],
     # Model:
     geom_bodyid: wp.array[int],
     body_weldid: wp.array[int],
@@ -781,9 +784,17 @@ def convert_newton_contacts_to_mjwarp_kernel(
         X_wb_a = wp.transform_identity()
         X_wb_b = wp.transform_identity()
         if body_a >= 0:
-            X_wb_a = body_q[body_a]
+            if mj_xpos:
+                w = body_a // bodies_per_world
+                X_wb_a = wp.transform(mj_xpos[w, mj_body_a], quat_wxyz_to_xyzw(mj_xquat[w, mj_body_a]))
+            else:
+                X_wb_a = body_q[body_a]
         if body_b >= 0:
-            X_wb_b = body_q[body_b]
+            if mj_xpos:
+                w = body_b // bodies_per_world
+                X_wb_b = wp.transform(mj_xpos[w, mj_body_b], quat_wxyz_to_xyzw(mj_xquat[w, mj_body_b]))
+            else:
+                X_wb_b = body_q[body_b]
 
         recovery_slot = active_recovery_contact(
             recovery,
@@ -1083,9 +1094,19 @@ def convert_newton_contacts_to_mjwarp_kernel(
         X_wb_a = wp.transform_identity()
         X_wb_b = wp.transform_identity()
         if body_a >= 0:
-            X_wb_a = body_q[body_a]
+            if mj_xpos:
+                mj_body = geom_bodyid[newton_shape_to_mjc_geom[shape_a]]
+                w = body_a // bodies_per_world
+                X_wb_a = wp.transform(mj_xpos[w, mj_body], quat_wxyz_to_xyzw(mj_xquat[w, mj_body]))
+            else:
+                X_wb_a = body_q[body_a]
         if body_b >= 0:
-            X_wb_b = body_q[body_b]
+            if mj_xpos:
+                mj_body = geom_bodyid[newton_shape_to_mjc_geom[shape_b]]
+                w = body_b // bodies_per_world
+                X_wb_b = wp.transform(mj_xpos[w, mj_body], quat_wxyz_to_xyzw(mj_xquat[w, mj_body]))
+            else:
+                X_wb_b = body_q[body_b]
 
         offset_scale_a = safe_div(rigid_contact_margin0[tid] - shape_margin[shape_a], rigid_contact_margin0[tid])
         offset_scale_b = safe_div(rigid_contact_margin1[tid] - shape_margin[shape_b], rigid_contact_margin1[tid])
@@ -1216,6 +1237,7 @@ def convert_mj_coords_to_warp_kernel(
     joint_qd_in: wp.array[wp.float32],
     mj_q_start: wp.array[wp.int32],
     mj_qd_start: wp.array[wp.int32],
+    kinematic_only: bool,
     # outputs
     joint_q: wp.array[wp.float32],
     joint_qd: wp.array[wp.float32],
@@ -1237,6 +1259,8 @@ def convert_mj_coords_to_warp_kernel(
         wqd_end = joint_qd_start[joint_id + 1]
         for i in range(wqd_i, wqd_end):
             joint_qd[i] = joint_qd_in[i]
+        return
+    if kinematic_only:
         return
 
     # Skip loop joints — they have no MuJoCo qpos/qvel entries
@@ -4544,14 +4568,20 @@ def push_inputs_to_mjwarp_kernel(
     dt: float,
     opt_timestep: wp.array[float],
     overflow: wp.array[int],
+    push_state: bool,
 ):
-    """Push the joint state, control and applied forces to MuJoCo Warp, set the timestep and clear the overflow bits."""
+    """Push the joint state, control and applied forces to MuJoCo Warp, set the timestep and clear the overflow bits.
+
+    Without ``push_state`` MuJoCo keeps its joint state; only kinematic joints, which follow the input state, are pushed.
+    """
     worldid, tid = wp.tid()
     if tid == 0:
         if worldid < opt_timestep.shape[0]:
             opt_timestep[worldid] = dt
         overflow[worldid] = 0
-    if tid < joints_per_world:
+    if tid < joints_per_world and (
+        push_state or (body_flags[joint_child[joints_per_world * worldid + tid]] & BodyFlags.KINEMATIC) != 0
+    ):
         convert_warp_coords_to_mj_func(
             joint_q,
             joint_qd,
@@ -4580,23 +4610,23 @@ def push_inputs_to_mjwarp_kernel(
             worldid,
             tid,
         )
-        if apply_control:
-            apply_mjc_qfrc_func(
-                joint_f,
-                joint_q,
-                joint_type,
-                joint_child,
-                body_flags,
-                joint_q_start,
-                joint_qd_start,
-                joint_dof_dim,
-                joint_X_c,
-                joints_per_world,
-                mj_qd_start,
-                qfrc_applied,
-                worldid,
-                tid,
-            )
+    if apply_control and tid < joints_per_world:
+        apply_mjc_qfrc_func(
+            joint_f,
+            joint_q,
+            joint_type,
+            joint_child,
+            body_flags,
+            joint_q_start,
+            joint_qd_start,
+            joint_dof_dim,
+            joint_X_c,
+            joints_per_world,
+            mj_qd_start,
+            qfrc_applied,
+            worldid,
+            tid,
+        )
     if tid < nbody:
         apply_mjc_body_f_func(mjc_body_to_newton, body_flags, body_f, xfrc_applied, worldid, tid)
         if has_joint_f:
