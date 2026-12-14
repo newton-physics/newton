@@ -679,6 +679,37 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
             for setting in ("upper_bound", 5):
                 SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=setting))
 
+    def test_capacity_increase_warning_with_global_mesh(self):
+        """Do not warn for the automatic pipeline capacity when a global mesh counts toward every world."""
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_shape_mesh(-1, mesh=newton.Mesh.create_box(2.0, 2.0, 0.1))
+        for _ in range(4):
+            builder.begin_world()
+            for i in range(20):
+                body = builder.add_body(xform=wp.transform((0.3 * i, 0.0, 0.3), wp.quat_identity()))
+                builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+            builder.end_world()
+        model = builder.finalize(device=self.default_device)
+
+        # The estimates exceed the split of the automatic capacity in every broad phase
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            for broad_phase in ("nxn", "sap", "explicit"):
+                with self.subTest(broad_phase=broad_phase):
+                    pipeline = newton.CollisionPipeline(model, broad_phase=broad_phase)
+                    solver = SolverKamino(model, collision_pipeline=pipeline)
+                    self.assertGreater(sum(solver.world_contact_capacity), pipeline.rigid_contact_max)
+
+        # The same capacity published to the model does not warn either, unlike a lowered one
+        model.rigid_contact_max = pipeline.rigid_contact_max
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            SolverKamino(model)
+        model.rigid_contact_max -= 1
+        with self.assertWarnsRegex(newton.NewtonWarning, r"lowered from"):
+            SolverKamino(model)
+
     def test_capacity_follows_pipeline_pairs(self):
         """Size each world from the pairs that the collision pipeline emits."""
         estimate = [50, 5 + 2 * 40]

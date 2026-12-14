@@ -117,11 +117,11 @@ def _world_contact_capacity(
     return [min(int(c), rigid_contact_max) for c in capacity]
 
 
-def _warn_contact_capacity_increase(world_max_contacts: list[int], rigid_contact_max: int) -> None:
-    """Warn if the estimated capacities exceed the even split of ``rigid_contact_max`` used until Newton 1.9.
+def _warn_contact_capacity_increase(model: Model, world_max_contacts: list[int], rigid_contact_max: int) -> None:
+    """Warn if the estimates exceed the even split of a lowered ``rigid_contact_max`` used until Newton 1.9.
 
-    With the pipeline's automatic capacity, the per-world estimates sum to at most this split,
-    so a larger total means that the user lowered the model or pipeline capacity.
+    Only a capacity below the pipeline's automatic one warns: global shapes such as a mesh terrain count
+    toward every world, so the estimates may exceed the split of the automatic capacity.
     """
     # TODO: Remove in Newton 1.11.
     world_count = len(world_max_contacts)
@@ -129,11 +129,14 @@ def _warn_contact_capacity_increase(world_max_contacts: list[int], rigid_contact
     total = sum(world_max_contacts)
     if total <= split_total:
         return
+    automatic = _estimate_rigid_contact_max(model)
+    if rigid_contact_max >= automatic:
+        return
     warnings.warn(
         f"SolverKamino reserves {total} contacts in {world_count} worlds, more than the collision pipeline's "
-        f"rigid_contact_max ({rigid_contact_max}), which Newton 1.9 split evenly across worlds. Each world's "
-        "capacity now follows SolverKamino.Config.max_contacts_per_world; set explicit capacities to choose it, "
-        "e.g. rigid_contact_max // world_count for the former split.",
+        f"rigid_contact_max ({rigid_contact_max}, lowered from {automatic}), which Newton 1.9 split evenly across "
+        "worlds. Each world's capacity now follows SolverKamino.Config.max_contacts_per_world; set explicit "
+        "capacities to choose it, e.g. rigid_contact_max // world_count for the former split.",
         NewtonWarning,
         stacklevel=3,
     )
@@ -1082,7 +1085,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             model, collision_pipeline, config.max_contacts_per_world, rigid_contact_max
         )
         if config.max_contacts_per_world == "estimate":
-            _warn_contact_capacity_increase(world_max_contacts, rigid_contact_max)
+            _warn_contact_capacity_increase(model, world_max_contacts, rigid_contact_max)
         self._contacts_converted = self._kamino.ContactsKamino(
             capacity=world_max_contacts,
             device=self.model.device,
