@@ -22,9 +22,9 @@ def test_sleeping(test, device):
     cfg = SolverImplicitMPM.Config(voxel_size=0.05, max_active_cell_count=32, collider_basis="Q1", max_iterations=2)
     state, reference = model.state(), model.state()
     solver = SolverImplicitMPM(model, cfg)
-    sleeping = ParticleSleeping(model, cfg)
-    wake = wp.ones(3, dtype=wp.bool, device=device)
     dt = 0.001
+    sleeping = ParticleSleeping(model, cfg, sleep_time=2 * dt)
+    wake = wp.ones(3, dtype=wp.bool, device=device)
 
     def step():
         sleeping.pre_step(state, dt, wake=wake)
@@ -76,6 +76,22 @@ def test_sleeping(test, device):
     replay()
     np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
     solver.check_sparse_grid_rebuild_status()
+
+    # A direct request keeps the other occupants awake even after the requester leaves.
+    sleeping.reset()
+    state.particle_qd.zero_()
+    positions = model.particle_q.numpy().copy()
+    positions[1, 0] = 0.04
+    state.particle_q.assign(positions)
+    wake.assign(np.array([True, False, False]))
+    sleeping.pre_step(state, dt, wake=wake)
+    sleeping.post_step(state)
+    positions[0, 0] = 0.42
+    state.particle_q.assign(positions)
+    for expected in (1, 1, 0):
+        sleeping.pre_step(state, dt, wake=wake)
+        sleeping.post_step(state)
+        test.assertEqual(model.particle_flags.numpy()[1], expected)
     sleeping.restore()
 
 
