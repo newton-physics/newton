@@ -1141,9 +1141,25 @@ def test_triangle_triangle_intersection_nearly_coplanar(test, device):
     # constant separation. Their bounding boxes overlap on all axes.
     parallel = np.array([(0, 0, 0), (1, 0, 1), (0, 1, 1)] * 2, dtype=np.float32)
     parallel[3:] += (0.1, 0.1, 0.21)
-    for scale in (1.0, 0.001):
-        for points, expected in ((vertices, [0, 0]), (parallel, [0, 0]), (crossed, [1, 1])):
-            with test.subTest(scale=scale, expected=expected):
+    coplanar = parallel.copy()
+    coplanar[:, 2] = 1.0
+    # The same disjoint XY projections on a tilted plane. Rounding the
+    # transformed positions to FP32 alone can turn this into a crossing.
+    tilted = vertices.copy()
+    tilted[:, 2] = 2.0 * tilted[:, 0] - 2.75 * tilted[:, 1]
+    # Shrinking this long, thin pair makes Warp snap both planes together.
+    slender = np.array([(0, 0, 0), (128, 0, 0), (0, 0.01, 0.001)] * 2, dtype=np.float32)
+    slender[3:, 2] += 2.0e-6
+    for name, points, expected, scales in (
+        ("disjoint", vertices, [0, 0], (1.0, 0.001)),
+        ("parallel", parallel, [0, 0], (1.0, 0.001)),
+        ("coplanar", coplanar, [1, 1], (1.0,)),
+        ("crossing", crossed, [1, 1], (1.0, 0.001, 128.0)),
+        ("tilted", tilted, [0, 0], (1.0,)),
+        ("slender", slender, [0, 0], (1.0,)),
+    ):
+        for scale in scales:
+            with test.subTest(pair=name, scale=scale):
                 detector.refit(wp.array(scale * points, dtype=wp.vec3, device=device))
                 detector.triangle_triangle_intersection_detection()
                 test.assertEqual(detector.triangle_intersecting_triangles_count.numpy().tolist(), expected)

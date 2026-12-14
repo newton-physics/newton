@@ -1482,6 +1482,12 @@ def edge_colliding_edges_detection_kernel(
     edge_colliding_edges_min_dist[e_index] = min_dis_to_edges
 
 
+@wp.func
+def _min_abs_plane_eval(a: wp.vec3, b: wp.vec3, c: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3):
+    n = wp.cross(b - a, c - a)
+    return wp.min(wp.abs(wp.dot(n, p - a)), wp.min(wp.abs(wp.dot(n, q - a)), wp.abs(wp.dot(n, r - a))))
+
+
 @wp.kernel
 def triangle_triangle_collision_detection_kernel(
     bvh_id: wp.handle,
@@ -1535,25 +1541,51 @@ def triangle_triangle_collision_detection_kernel(
         u2 = pos[t2_v2]
         u3 = pos[t2_v3]
 
-        # Warp compares unnormalized plane distances (units of length cubed)
-        # with a fixed 1e-6. Scale the pair together so this tolerance is
-        # below 4e-12 of the cubed span, even for millimeter-scale faces.
+        # Warp zeros unnormalized plane evaluations below 1e-6. Growing
+        # the span to 64 puts this below 4e-12 of the cubed span. Never
+        # shrink a large pair, which would loosen the tolerance.
         other_lower, other_upper = compute_tri_aabb(u1, u2, u3)
-        origin = wp.vec3d(wp.min(lower, other_lower))
-        extent = wp.vec3d(wp.max(upper, other_upper)) - origin
+        origin = wp.min(lower, other_lower)
+        extent = wp.max(upper, other_upper) - origin
         span = wp.max(extent[0], wp.max(extent[1], extent[2]))
-        if span == wp.float64(0.0):
+        if span == 0.0:
             continue
-        scale = wp.float64(64.0) / span
-        # Promote before subtracting to retain small offsets on tilted faces.
-        if wp.intersect_tri_tri(
-            (wp.vec3d(v1) - origin) * scale,
-            (wp.vec3d(v2) - origin) * scale,
-            (wp.vec3d(v3) - origin) * scale,
-            (wp.vec3d(u1) - origin) * scale,
-            (wp.vec3d(u2) - origin) * scale,
-            (wp.vec3d(u3) - origin) * scale,
-        ):
+
+        # Allow for FP32 roundoff in the six triple products of a plane
+        # evaluation. This guard selects precision only. On an axis-aligned
+        # plane one coordinate is identically zero and Warp uses its 2D test.
+        float32_eps = 1.1920929e-7
+        guard = 32.0 * float32_eps * span * span * span
+        flat = extent[0] == 0.0 or extent[1] == 0.0 or extent[2] == 0.0
+        min_plane_eval = wp.min(
+            _min_abs_plane_eval(v1, v2, v3, u1, u2, u3),
+            _min_abs_plane_eval(u1, u2, u3, v1, v2, v3),
+        )
+        if span > 64.0 or (not flat and min_plane_eval <= guard):
+            # Promote before subtraction to retain small offsets on tilted
+            # faces and give the interval products more range on large pairs.
+            origin64 = wp.vec3d(origin)
+            scale64 = wp.max(wp.float64(1.0), wp.float64(64.0) / wp.float64(span))
+            hit = wp.intersect_tri_tri(
+                (wp.vec3d(v1) - origin64) * scale64,
+                (wp.vec3d(v2) - origin64) * scale64,
+                (wp.vec3d(v3) - origin64) * scale64,
+                (wp.vec3d(u1) - origin64) * scale64,
+                (wp.vec3d(u2) - origin64) * scale64,
+                (wp.vec3d(u3) - origin64) * scale64,
+            )
+        else:
+            scale32 = 64.0 / span
+            hit = wp.intersect_tri_tri(
+                (v1 - origin) * scale32,
+                (v2 - origin) * scale32,
+                (v3 - origin) * scale32,
+                (u1 - origin) * scale32,
+                (u2 - origin) * scale32,
+                (u3 - origin) * scale32,
+            )
+
+        if hit:
             if intersection_count < buffer_size:
                 triangle_intersecting_triangles[buffer_offset + intersection_count] = tri_index_2
             else:

@@ -1,1 +1,1 @@
-Fix false cloth triangle intersections from nearly coplanar faces and small meshes with overlapping bounds.
+Fix false cloth triangle intersections at small scales and near coplanarity. The query uses double precision for numerically sensitive pairs and spans above 64 m, which can cost more on GPUs with limited FP64 throughput.
