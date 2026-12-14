@@ -3134,7 +3134,7 @@ class CollisionPipeline:
         rest_shape_exclusion_radius: float = 0.0,
         vertex_buffer_pre_alloc: int = 32,
         edge_buffer_pre_alloc: int = 64,
-        edge_edge_parallel_epsilon: float = 1e-5,
+        edge_edge_parallel_epsilon: float = 0.0,
         record_triangle_contacting_vertices: bool = False,
         topological_filter_threshold: int = 2,
         external_vertex_filter_map: dict | None = None,
@@ -3165,7 +3165,8 @@ class CollisionPipeline:
                 pairs beyond it are silently dropped during detection.
             edge_buffer_pre_alloc: Per-edge collision buffer capacity;
                 pairs beyond it are silently dropped during detection.
-            edge_edge_parallel_epsilon: Near-parallel edge-pair threshold.
+            edge_edge_parallel_epsilon: Squared length threshold [m²] for treating an edge as a point.
+                The default collapses only zero-length edges. Warp handles parallel edges separately.
             record_triangle_contacting_vertices: Also record per-triangle
                 contacting vertices.
             topological_filter_threshold: Ring distance under which candidate
