@@ -287,10 +287,11 @@ with rigid-soft DAT. Rigid-soft collision accuracy still depends on the
 rigid collision schedule and gap.
 
 Relative truncation runs once during initialization and once per particle
-iteration. In a CUDA graph on an NVIDIA L4 with 16,000 to 19,000 particles,
-it added about 0.08 ms per call for one sheet and 0.18 to 0.23 ms for 16
-or 64 separate sheets. Measure the cost with your own contact density and
-iteration count. After large rearrangements, call
+colour in each iteration. With four colours and ten iterations, that makes
+41 calls per step. In a CUDA graph on an NVIDIA L4 with 16,000 to 19,000
+particles, it added about 0.08 ms per call for one sheet and 0.18 to 0.23 ms
+for 16 or 64 separate sheets. Measure the cost with your own contact density,
+colour count and iteration count. After large rearrangements, call
 :meth:`~newton.solvers.SolverVBD.rebuild_bvh` to rebuild the component
 hierarchy along with the triangle and edge hierarchies.
 
