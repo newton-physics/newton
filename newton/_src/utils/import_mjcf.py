@@ -1796,13 +1796,15 @@ def parse_mjcf(
             if "condim" in geom_attrib:
                 shape_cfg.friction_mode = friction_mode_from_condim(int(geom_attrib["condim"]))
 
-            # MJCF solref also fills shape_material_ke/kd via the lossy
-            # conversion for back-compat with the legacy
-            # convert_solref(ke, kd, 1, 1) round-trip; raw solref is
-            # preserved in mujoco.solref by the registered
-            # mjcf_attribute_name="solref". See docs/solvers/mujoco.rst
-            # > "Shape-material contact stiffness and damping".
-            if "solref" in geom_attrib:
+            # A shape with an authored solref is in SOLREF_MODE_RAW when the
+            # MuJoCo attributes are registered: SolverMuJoCo then uses the raw
+            # mujoco.solref, and shape_material_ke/kd keep their force-space
+            # values. Only without solref_mode does solref still fill ke/kd
+            # via the lossy per-unit-mass conversion, because SolverMuJoCo
+            # then rebuilds solref through convert_solref(ke, kd, 1, 1). See
+            # docs/solvers/mujoco.rst > "Shape-material contact stiffness
+            # and damping".
+            if "solref" in geom_attrib and not (has_solref_mode and shape_builder is builder):
                 solref = parse_vec(geom_attrib, "solref", (0.02, 1.0))
                 geom_ke, geom_kd = solref_to_stiffness_damping(solref)
                 if geom_ke is not None:

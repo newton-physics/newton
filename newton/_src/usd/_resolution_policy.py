@@ -495,16 +495,16 @@ def _resolve_shape_contact(
     defaults: ModelBuilder.ShapeConfig,
     *,
     verbose: bool,
-    solref_keys: set[str] | None = None,
+    raw_solref: bool = False,
 ) -> dict[str, float | None]:
     """Select contact response values from shape, material, and builder settings.
 
-    If ``solref_keys`` is given, it receives the keys (``"ke"``, ``"kd"``) whose value was
-    taken from the shape's own ``mjc:solref``. Those values are per-unit-mass gains
-    [1/s^2, 1/s], not force-space gains.
+    With ``raw_solref``, a shape that authors ``mjc:solref`` is in ``SOLREF_MODE_RAW``:
+    :class:`~newton.solvers.SolverMuJoCo` uses the raw solref, so the per-unit-mass
+    ke/kd derived from it are not stored in the force-space fields.
     """
     # Contact response precedence:
-    #   per-shape mjc:solref (non-legacy) > material > legacy per-shape > default
+    #   per-shape mjc:solref (non-legacy, not raw_solref) > material > legacy per-shape > default
     mjc_has_priority = False
     for _r in resolver.resolvers:
         if _r.name == "mjc":
@@ -528,26 +528,28 @@ def _resolve_shape_contact(
         per_shape_val, per_shape_resolver = resolver.get_value_with_resolver(
             prim, prim_type=PrimType.SHAPE, key=_ck, verbose=verbose
         )
+        if raw_solref and _ck in ("ke", "kd") and per_shape_resolver is not None and per_shape_resolver.name == "mjc":
+            # The Mjc resolver's only per-shape source for ke/kd is mjc:solref; use the next resolver's value.
+            per_shape_val = next(
+                (
+                    value
+                    for value in (r.get_value(prim, PrimType.SHAPE, _ck) for r in resolver.resolvers if r.name != "mjc")
+                    if value is not None
+                ),
+                None,
+            )
         has_shape = per_shape_val is not None and math.isfinite(float(per_shape_val))
         mat_val = getattr(material, _ck)
         has_mat = mat_val is not None and math.isfinite(mat_val)
 
-        from_shape = False
-        if has_solref and _ck in ("ke", "kd") and has_shape:
+        if has_solref and not raw_solref and _ck in ("ke", "kd") and has_shape:
             shape_contact[_ck] = float(per_shape_val)
-            from_shape = True
         elif has_mat:
             shape_contact[_ck] = mat_val
         elif has_shape:
             shape_contact[_ck] = float(per_shape_val)
-            from_shape = True
         else:
             shape_contact[_ck] = getattr(defaults, _ck)
-
-        # The Mjc resolver's only per-shape source for ke/kd is mjc:solref.
-        if solref_keys is not None and from_shape and _ck in ("ke", "kd") and per_shape_resolver is not None:
-            if per_shape_resolver.name == "mjc":
-                solref_keys.add(_ck)
 
     return shape_contact
 

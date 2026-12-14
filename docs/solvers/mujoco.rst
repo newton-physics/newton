@@ -528,15 +528,17 @@ the shape. Selecting raw mode (``1``) requires a per-collider ``mjc:solref``
 value. With the selector omitted, an authored ``mjc:solref`` selects raw mode
 and other colliders use mode ``2``.
 
-On USD import, a shape that takes ``shape_material_ke`` /
-``shape_material_kd`` from its own ``mjc:solref`` and is in
-``SOLREF_MODE_RAW`` stores them multiplied by the mass of its body (the
-surviving body when fixed joints are collapsed).
-``mjc:solref`` gives per-unit-mass gains (``1/s^2`` and ``1/s``); the body mass
-is a resting-contact estimate of the effective mass that turns them into the
-force-space gains other solvers expect. :class:`~newton.solvers.SolverMuJoCo`
-uses the raw ``mujoco.solref`` for these shapes, so it is unaffected. Static
-shapes and shapes in the other two modes keep the unscaled values.
+MJCF and USD import do not derive ``shape_material_ke`` /
+``shape_material_kd`` from the ``solref`` of a ``SOLREF_MODE_RAW`` shape.
+``solref`` gives per-unit-mass gains with no single force-space equivalent, so
+these shapes keep the material or builder values. Author force-space gains
+explicitly (for example ``newton:contactStiffness`` and
+``newton:contactDamping`` on the bound material) for solvers that read them,
+such as :class:`~newton.solvers.SolverVBD`. A shape that is not in raw mode
+(``mujoco.solref_mode`` is not registered, or a USD collider selects another
+mode explicitly) still gets ke/kd from an authored ``solref`` through the
+legacy conversion, because :class:`~newton.solvers.SolverMuJoCo` then reads
+them.
 
 .. _mujoco-hydroelastic-patch-response:
 
