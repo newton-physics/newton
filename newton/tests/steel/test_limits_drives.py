@@ -747,13 +747,20 @@ def test_dedicated_rows_hold_limit_through_impact(test, device):
 
 
 def test_fraction_zero_allocates_every_joint_row(test, device):
-    """Allocate both rows of every limited DOF regardless of its velocity when the fraction is zero."""
+    """Allocate both rows only for finitely limited DOFs when the activation fraction is zero."""
     for qd in (0.0, 0.5, -2.0):
         with test.subTest(qd=qd):
             slots, signs, count = _allocated_joint_velocity_slots(device, qd, fraction=0.0)
             test.assertEqual(slots, [0, 1])
             test.assertEqual(signs, [1.0, -1.0])
             test.assertEqual(count, 2)
+
+    for limit in (np.inf, np.nan):
+        with test.subTest(limit=limit):
+            slots, signs, count = _allocated_joint_velocity_slots(device, 0.5, fraction=0.0, qdot_max=limit)
+            test.assertEqual(slots, [-1, -1])
+            test.assertEqual(signs, [0.0, 0.0])
+            test.assertEqual(count, 0)
 
 
 def test_fraction_gates_static_joint_dof_to_zero_rows(test, device):
