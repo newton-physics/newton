@@ -2031,6 +2031,8 @@ def test_mesh_complete_bvh_query_coverage(test, device):
         soft_contact_max=512,
     )
     test.assertEqual(len(pipeline._soft_mesh_contact_data.rigid_features[2]), 36)
+    # The angle used for reference normals is independent of the edge length cutoff.
+    test.assertEqual(pipeline._soft_mesh_contact_data.edge_edge_parallel_epsilon, 1.0e-5)
     contacts = pipeline.contacts()
     pipeline.collide(model.state(), contacts)
     count = int(contacts.soft_contact_count.numpy()[0])

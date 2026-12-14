@@ -1648,10 +1648,9 @@ def _soft_contact_force_enabled(contact_index: int, data: _SoftContactFilterData
 class MeshContactData:
     """Fixed mesh topology and acceleration structures; no candidate-contact buffer."""
 
-    @property
-    def edge_edge_parallel_epsilon(self) -> float:
-        """Angular tolerance for choosing an edge cross product as a reference normal."""
-        return self.detector.edge_edge_parallel_epsilon if self.detector is not None else 1.0e-5
+    # Dimensionless sine threshold for choosing a stable reference normal.
+    # The detector's similarly named cutoff is a squared length.
+    edge_edge_parallel_epsilon = 1.0e-5
 
     def __init__(
         self,
