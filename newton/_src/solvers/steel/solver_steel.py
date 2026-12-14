@@ -85,6 +85,7 @@ from .kernels import (
     ROW_WATERMARK_CONTACT_SLOT,
     ROW_WATERMARK_FAMILY_STRIDE,
     WARP_DETERMINISM_OFF,
+    SweepField,
     _get_tree_augmented_drives_kernel,
     _get_tree_composite_inertia_kernel,
     _get_tree_fk_kernel,
@@ -236,6 +237,7 @@ from .kernels import (
     trisolve_loop,
     update_body_qd_from_featherstone,
     update_qdd_from_velocity,
+    warp_momentum,
     zero_unattached_parent_wrenches,
 )
 from .sleeping import _publish_body_awake, _SleepState
@@ -1733,7 +1735,8 @@ class SolverSteel(SolverBase, CouplingInterface):
     - Joint drives: :attr:`~newton.Model.joint_target_ke` and
       :attr:`~newton.Model.joint_target_kd` on PRISMATIC, REVOLUTE and D6 DOFs. By
       default (``drive_mode="augmented"``) they are integrated implicitly by folding
-      ``dt * kd + dt^2 * ke`` into the mass matrix; only the explicit drive force is
+      ``dt * kd + dt^2 * ke`` into the mass matrix (``drive_stiffness_theta`` scales the
+      ``dt^2 * ke`` term down to a symplectic stiffness); only the explicit drive force is
       clamped to :attr:`~newton.Model.joint_effort_limit`, and the implicit stiffness and
       damping response is unbounded, so under a large external load the drive reaction
       can exceed the limit. ``drive_mode="rows"`` instead solves one PGS row per driven DOF with the PhysX articulation force-drive
@@ -2112,6 +2115,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     propagation_color_order = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
+    drive_stiffness_theta = _ConstructionOption()
 
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
@@ -2322,6 +2326,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_color_order: Literal["contact", "longest_first"] = "contact",
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
+        drive_stiffness_theta: float = 1.0,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -2486,7 +2491,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 follows the PhysX articulation force-drive update in every iteration, so
                 drives are solved together with contacts and limits instead of before them.
                 Without contacts or limits and below the effort limit, the converged row
-                reproduces the implicit drive of ``"augmented"``. Under effort saturation
+                reproduces the implicit drive of ``"augmented"`` at the default ``drive_stiffness_theta``. Under effort saturation
                 the two differ: ``"augmented"`` clamps the explicit drive force before the
                 implicit solve, while the row clamps its accumulated impulse at
                 ``joint_effort_limit * dt``. Drive rows are allocated first in each world, count against
@@ -2898,9 +2903,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Steel's kernel modules always opt out of Warp's ``deterministic`` module option, so a
                 process-wide ``wp.config.deterministic`` only selects this mode.
             nesterov_momentum: Accelerate the matrix-free Gauss-Seidel sweep with Nesterov momentum and
-                O'Donoghue-Candes gradient restart, as in MuJoCo's PGS solver. Each sweep starts from the
-                impulses extrapolated along the previous sweep's change, applied to the velocity through each
-                row's response; momentum restarts when a sweep's correction opposes the extrapolation.
+                O'Donoghue-Candes gradient restart, as in MuJoCo's PGS solver. Each sweep extrapolates the
+                impulses and their velocity response together; momentum restarts when a sweep's projected
+                correction opposes the extrapolation or the velocity stops changing. The squared cosine between
+                the correction and the preceding extrapolation scales the step. A friction patch carrying
+                traction into the solve contributes its initial tangential impulse to both directions, and
+                contact torsion limits angular extrapolation to the projected angular correction.
                 Can converge in fewer iterations on stacks, mass ratios and long chains; gains appear above a
                 few iterations. The ``velocity_iterations`` post-pass runs the same sweep. Every world then
                 runs the general sweep, bypassing the specialized sparse, local and paired-factor solves,
@@ -2909,6 +2917,26 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``articulated_contact_response="immediate"`` and ``row_schedule="interleaved"``; other
                 combinations raise :class:`ValueError`. CUDA only: on CPU it raises
                 :class:`NotImplementedError`. Construction-only.
+            drive_stiffness_theta: Weight ``theta`` in ``[0, 1]`` of the end-of-step position in the
+                spring force of ``drive_mode="augmented"`` drives,
+                ``-ke * (q + theta * dt * qd_next - target)``; damping stays implicit. For an
+                undamped drive-loaded mode of angular frequency ``w`` [rad/s] whose drive force stays
+                below ``joint_effort_limit``, let ``c = 1 + theta * (w * dt)^2``. ``1`` (the default)
+                is backward Euler: every step removes exactly the fraction ``1 - 1 / c`` of the mode's
+                energy, so a mechanism that flexes on impact and springs back loses rebound energy in
+                proportion to ``dt``. For other values the loss in a single step depends on the state;
+                while ``w * dt < 2 / (1 - theta)`` the step's eigenvalues are complex and the
+                amplitude envelope decays by ``c^(-1/2)`` per step; above that two real eigenvalues set
+                the response, which decays more slowly inside the stability bound below and grows outside
+                it. ``0`` is symplectic Euler, as MuJoCo integrates
+                position actuators, and conserves a modified energy in its stable range. Values of at
+                least ``0.5`` are unconditionally stable; below ``0.5`` the step needs
+                ``w * dt < 2 / sqrt(1 - 2 * theta)``, which is ``w * dt < 2`` at ``0``. A drive whose
+                diagonal ``theta * ke * dt^2 + kd * dt`` plus its passive damping term is zero (``theta = 0``
+                with no damping) or negative (a negative ``kd``) adds nothing to the mass matrix, and its
+                force acts explicitly.
+                Values other than ``1`` require ``drive_mode="augmented"``; other values raise
+                :class:`ValueError`. Construction-only.
 
         Raises:
             ValueError: If the world count and the row capacities would pass the ``2**31 - 1`` elements of a
@@ -3029,6 +3057,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         if drive_mode not in ("augmented", "rows"):
             raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
         self._drive_mode = drive_mode
+        drive_stiffness_theta = float(drive_stiffness_theta)
+        if not 0.0 <= drive_stiffness_theta <= 1.0:
+            raise ValueError(f"drive_stiffness_theta must be in [0, 1], got {drive_stiffness_theta}")
+        if drive_stiffness_theta != 1.0 and drive_mode != "augmented":
+            raise ValueError("drive_stiffness_theta other than 1 requires drive_mode='augmented'")
+        self._drive_stiffness_theta = drive_stiffness_theta
         self._has_drive_rows = drive_mode == "rows" and model.joint_dof_count > 0
         # The fused clamp replaces the velocity-limit rows of driven DOFs, so it only
         # engages where both exist; an inf activation fraction disables velocity limits.
@@ -3066,6 +3100,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         self._row_schedule = row_schedule
         self._contact_warmstart = bool(contact_warmstart)
+        # A subsequent solve in the same step can start from the first solve's
+        # patch tractions, even when the step itself starts cold.
+        self._momentum_patch_anchors = self._friction_anchors_enabled and (
+            self._contact_warmstart or self._velocity_iterations > 0 or self._row_schedule == "contact_then_internal"
+        )
         self.contact_warmstart_decay = contact_warmstart_decay
         self._enable_restitution = bool(enable_restitution)
         self.restitution_velocity_threshold = restitution_velocity_threshold
@@ -7290,6 +7329,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stream_mf_lambda=self._mfgs_stream_mf_lambda,
                 torsion_links=self._mfgs_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
+                patch_anchors=self._momentum_patch_anchors,
             )
             self._mf_gs_row_phases = row_phases
             # Per-world sweep history of nesterov_momentum; a (1, 1) stand-in when it is off.
@@ -9612,6 +9652,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             model.joint_effort_limit,
                             self._articulation_max_dofs,
                             dt,
+                            self._drive_stiffness_theta,
                             self._dynamics_art_active,
                         ],
                         outputs=[self._aug_row_counts, self._aug_row_dof_index, self._aug_row_K, state_aug._joint_tau],
@@ -9636,6 +9677,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     model.joint_effort_limit,
                     self._articulation_max_dofs,
                     dt,
+                    self._drive_stiffness_theta,
                     self._dynamics_art_active,
                 ],
                 outputs=[
@@ -16404,6 +16446,7 @@ def _get_pgs_solve_mf_gs_kernel(
     stream_mf_lambda: bool = False,
     torsion_links: bool = False,
     nesterov_momentum: bool = False,
+    patch_anchors: bool = False,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -16462,8 +16505,11 @@ def _get_pgs_solve_mf_gs_kernel(
             are the same.
         torsion_links: Find the contact torsion rows and their members through shared row lists built once
             per launch (``contact_torsion.torque_links_source``); the results are the same.
-        nesterov_momentum: Extrapolate the impulses with Nesterov momentum at the start of every sweep
-            after the first, keeping the history in ``momentum_scratch`` (``SolverSteel.nesterov_momentum``).
+        nesterov_momentum: Extrapolate the impulses and the velocity with Nesterov momentum at the start of
+            every sweep after the first, keeping the impulse history in ``momentum_scratch``
+            (``SolverSteel.nesterov_momentum``).
+        patch_anchors: With ``nesterov_momentum``, add the tangential traction that friction patches carry into
+            the solve to both momentum directions.
         factor_coordinates: Skip the worlds without free-body rows, which the paired
             factor-coordinate solve owns (:func:`_get_pgs_solve_paired_factor_kernel`).
         skip_local_internal_worlds: Solve only the worlds that the articulation-local solves
@@ -16546,6 +16592,28 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     dense_v_update = lanes("                if ({d} < " + str(D) + ") s_v[{d}] += cur_dY_{k} * delta_impulse;")
 
+    # Velocity limits are stateless. Exclude their applied change from the next
+    # velocity difference, so extrapolating it follows only the stored impulses.
+    clamp_snapshot = clamp_adjustment = clamp_marker = ""
+    if nesterov_momentum:
+        has_limits = "true" if fuse_vel_limits else "m_mf > mf_contact_end"
+        if has_dense_velocity_limit_rows:
+            has_limits += " || vlim_lo < vlim_hi"
+        clamp_snapshot = f"""
+        bool clamped = false;
+        float before_limits[{ELEMS_PER_LANE}];
+        if ({has_limits}) {{
+            for (int d = lane; d < {D}; d += 32) before_limits[d / 32] = s_v[d];
+            __syncwarp();
+        }}"""
+        clamp_marker = "clamped = true;"
+        clamp_adjustment = f"""
+        if (clamped) {{
+            for (int d = lane; d < {D}; d += 32) {{
+                previous_velocity[d / 32] += s_v[d] - before_limits[d / 32];
+                projected_limit = true;
+            }}
+        }}"""
     dense_velocity_limit_pass = (
         f"""
         for (int i = vlim_lo; i < vlim_hi; i++) {{
@@ -16563,6 +16631,7 @@ def _get_pgs_solve_mf_gs_kernel(
             if (lane == 0) s_lam_dense[i] = delta_impulse;
             if (delta_impulse != 0.0f) {{
                 iteration_changed = 1;
+                {clamp_marker}
                 for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[row_base + d] * delta_impulse;
             }}
             __syncwarp();
@@ -16590,6 +16659,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 float delta_impulse = (fminf(fmaxf(jv, -qdot_max), qdot_max) - jv) / denom;
                 if (delta_impulse != 0.0f) {{
                     iteration_changed = 1;
+                    {clamp_marker}
                     for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[row_base + d] * delta_impulse;
                 }}
             }}
@@ -16896,74 +16966,104 @@ def _get_pgs_solve_mf_gs_kernel(
         if skip_local_internal_worlds
         else ""
     )
-    # Nesterov momentum with O'Donoghue-Candes restart; per-world scratch holds
-    # [lam_prev dense][lam_prev mf][e dense][e mf].
-    momentum_init = (
-        f"""
+    momentum_init = momentum_sweep = ""
+    if nesterov_momentum:
+        # Dense and free row capacities can exceed the available registers. Keep
+        # their impulse histories in per-world scratch; velocity history is per lane.
+        momentum_init = f"""
+    float previous_velocity[{ELEMS_PER_LANE}];
+    bool projected_limit = false;
     float* mom_prev_d = &momentum_scratch.data[{offset64("world", 2 * (M_D + M_MF))}];
     float* mom_prev_m = mom_prev_d + {M_D};
     float* mom_e_d = mom_prev_m + {M_MF};
     float* mom_e_m = mom_e_d + {M_D};
-    int mom_k = 0;
-    for (int i = lane; i < m_dense; i += 32) {{ mom_prev_d[i] = s_lam_dense[i]; mom_e_d[i] = 0.0f; }}
-    for (int i = lane; i < m_mf; i += 32) {{ mom_prev_m[i] = s_lam_mf[i]; mom_e_m[i] = 0.0f; }}
-    __syncwarp();
 """
-        if nesterov_momentum
-        else ""
-    )
-    momentum_sweep = (
-        f"""
-        if (iter > 0) {{
-            // Restart when the last sweep's correction opposes its extrapolation, and when friction switches on.
-            float mom_dot = 0.0f;
-            for (int i = lane; i < m_dense; i += 32)
-                mom_dot += (s_lam_dense[i] - mom_prev_d[i] - mom_e_d[i]) * mom_e_d[i];
-            for (int i = lane; i < m_mf; i += 32)
-                mom_dot += (s_lam_mf[i] - mom_prev_m[i] - mom_e_m[i]) * mom_e_m[i];
-            bool restart = warp_sum(mom_dot) < 0.0f || global_iter == friction_start_iteration;
-            mom_k = restart ? 0 : mom_k + 1;
-            float beta = mom_k > 1 ? (float)(mom_k - 1) / (float)(mom_k + 2) : 0.0f;
-            // Extrapolate the impulses; stateless velocity-limit rows keep their last clamp. e holds the
-            // change the stored impulse actually took, so v below follows it exactly as a sweep update would.
-            for (int i = lane; i < m_dense; i += 32) {{
-                float lam = s_lam_dense[i];
-                float y = (s_meta_dense[i] & {type_mask}) == {int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)} ? lam : lam + beta * (lam - mom_prev_d[i]);
-                mom_prev_d[i] = lam;
-                mom_e_d[i] = y - lam;
-                s_lam_dense[i] = y;
-            }}
-            for (int i = lane; i < m_mf; i += 32) {{
-                float lam = s_lam_mf[i];
-                float y = (mf_meta.data[off_meta + i * 4 + 3] & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)} ? lam : lam + beta * (lam - mom_prev_m[i]);
-                mom_prev_m[i] = lam;
-                mom_e_m[i] = y - lam;
-                s_lam_mf[i] = y;
+        vlim_type = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
+        declarations, update = warp_momentum(
+            True,
+            [
+                SweepField(
+                    "s_lam_dense[i]",
+                    "m_dense",
+                    M_D,
+                    True,
+                    ("mom_prev_d[i]", "mom_e_d[i]"),
+                    f"(s_meta_dense[i] & {type_mask}) != {vlim_type}",
+                    patch_rows=(f"s_meta_dense[i] & {type_mask}", f"((s_meta_dense[{{row}}] >> {type_bits}) - 1)"),
+                    torque=f"(s_meta_dense[i] & {type_mask}) == {int(PGS_CONSTRAINT_TYPE_TORSION)}"
+                    if contact_torsion
+                    else "",
+                ),
+                SweepField(
+                    "s_lam_mf[i]",
+                    "m_mf",
+                    M_MF,
+                    True,
+                    ("mom_prev_m[i]", "mom_e_m[i]"),
+                    f"(mf_meta.data[off_meta + i * 4 + 3] & {MF_META_ROW_TYPE_MASK}) != {vlim_type}",
+                    patch_rows=(
+                        f"mf_meta.data[off_meta + i * 4 + 3] & {MF_META_ROW_TYPE_MASK}",
+                        f"mf_meta.data[off_meta + {{row}} * 4 + 3] >> {MF_META_ROW_TYPE_BITS}",
+                    ),
+                ),
+                SweepField("s_v[i]", str(D), D, history=("previous_velocity[j]", "")),
+            ],
+            check_response_roundoff=True,
+            patch_anchors=patch_anchors,
+            iteration="iter",
+            restart="global_iter == friction_start_iteration",
+        )
+        momentum_init += declarations
+        momentum_sweep = f"""
+        {update}
+        // The retained dense matrix and entry impulses determine the whole velocity
+        // while no stateless clamp has acted. Round once, including on fast-spinning bodies.
+        const bool dense_affine = m_mf == 0 && !__any_sync(MASK, projected_limit);
+        if (beta != 0.0f && dense_affine) {{
+            for (int d = lane; d < {D}; d += 32) {{
+                const int dof = world_dof_indices.data[dof_map_base + d];
+                if (dof < 0) continue;
+                double v = v_out.data[dof];
+                for (int i = 0; i < m_dense; ++i) {{
+                    if ((s_meta_dense[i] & {type_mask}) == {vlim_type}) continue;
+                    const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
+                    v += Y_world.data[jy_world_base + i * {D} + d] * e;
+                }}
+                s_v[d] = (float)v;
             }}
             __syncwarp();
-            // Apply each row's impulse change through its own response, as the sweep does.
-            for (int i = 0; i < m_dense; i++) {{
-                float e = mom_e_d[i];
-                if (e == 0.0f) continue;
-                long long row_base = jy_world_base + i * {D};
-                for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[row_base + d] * e;
+        }} else if (beta != 0.0f && __any_sync(MASK, reapply_impulses)) {{
+            // Advance the mixed velocity from its stored row increments when rounding
+            // erased an increment or exceeded the last projected correction.
+            for (int d = lane; d < {D}; d += 32) {{
+                float v = previous_velocity[d / 32];
+                for (int i = 0; i < m_dense; ++i) {{
+                    const float e = mom_e_d[i];
+                    if (e != 0.0f) v += Y_world.data[jy_world_base + i * {D} + d] * e;
+                }}
+                s_v[d] = v;
             }}
             __syncwarp();
-            for (int i = 0; i < m_mf; i++) {{
-                float e = mom_e_m[i];
-                if (e == 0.0f) continue;
-                int packed_dofs = mf_meta.data[off_meta + i * 4];
-                int dof_a = packed_dofs >> 16;
-                int dof_b = (packed_dofs << 16) >> 16;
-                if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += mf_MiJt_a.data[mf6_base + i * 6 + lane] * e;
-                if (lane >= 6 && lane < 12 && dof_b >= 0) s_v[dof_b + lane - 6] += mf_MiJt_b.data[mf6_base + i * 6 + lane - 6] * e;
-                __syncwarp();
+            // Load a warp of free rows and visit its nonzero increments in row order.
+            // The same lane writes each twist component, including on coincident endpoints.
+            for (int base = 0; base < mf_contact_end; base += 32) {{
+                const int i = base + lane;
+                const float e = i < mf_contact_end ? mom_e_m[i] : 0.0f;
+                const int pair = i < mf_contact_end ? mf_meta.data[off_meta + 4 * i] : -1;
+                unsigned active = __ballot_sync(MASK, e != 0.0f);
+                while (active) {{
+                    const int source = __ffs(active) - 1;
+                    const float change = __shfl_sync(MASK, e, source);
+                    const int endpoints = __shfl_sync(MASK, pair, source);
+                    const int a = endpoints >> 16, b = static_cast<short>(endpoints);
+                    const int k = mf6_base + 6 * (base + source) + lane;
+                    if (lane < 6 && a >= 0) s_v[a + lane] += mf_MiJt_a.data[k] * change;
+                    if (lane < 6 && b >= 0) s_v[b + lane] += mf_MiJt_b.data[k] * change;
+                    active &= active - 1;
+                }}
             }}
-        }}
-"""
-        if nesterov_momentum
-        else ""
-    )
+            __syncwarp();
+        }}"""
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     const unsigned MASK = 0xFFFFFFFF;
@@ -17169,6 +17269,7 @@ def _get_pgs_solve_mf_gs_kernel(
         // Velocity limits last: dense joint velocity limits, the fused clamp of driven DOFs,
         // then free-body velocity limits.
         if (velocity_limit_pass) {{
+{clamp_snapshot}
 {dense_velocity_limit_pass}
 {fused_velocity_clamp_pass}
         for (int i = mf_contact_end; i < m_mf; i++) {{
@@ -17187,12 +17288,14 @@ def _get_pgs_solve_mf_gs_kernel(
             if (lane == 0) s_lam_mf[i] = delta_impulse;
             if (delta_impulse != 0.0f) {{
                 iteration_changed = 1;
+                {clamp_marker}
                 if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += mf_MiJt_a.data[row_mf6 + lane] * delta_impulse;
                 if (lane >= 6 && lane < 12 && dof_b >= 0)
                     s_v[dof_b + lane - 6] += mf_MiJt_b.data[row_mf6 + lane - 6] * delta_impulse;
             }}
             __syncwarp();
         }}
+{clamp_adjustment}
         }}
 
         // An exactly stationary sweep is a fixed point once friction rows are active; later
@@ -17319,6 +17422,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 pair_cache,
                 torsion_links,
                 nesterov_momentum,
+                patch_anchors,
             )
             + "_local",
         )
@@ -17471,6 +17575,7 @@ def _get_pgs_solve_mf_gs_kernel(
         pair_cache,
         torsion_links,
         nesterov_momentum,
+        patch_anchors,
     ) + ("_stream" if stream_mf_lambda else "")
     pgs_solve_mf_gs.__name__ = name
     pgs_solve_mf_gs.__qualname__ = name
@@ -17496,6 +17601,7 @@ def _mf_gs_kernel_name(
     pair_cache: bool = False,
     torsion_links: bool = False,
     nesterov_momentum: bool = False,
+    patch_anchors: bool = False,
 ) -> str:
     """Return the unique name of one matrix-free Gauss-Seidel kernel shape."""
     return (
@@ -17512,6 +17618,7 @@ def _mf_gs_kernel_name(
         f"{'_compliance' if contact_compliance else ''}"
         f"{'_free_rigid_angular' if free_rigid_angular_friction else ''}"
         f"{'_momentum' if nesterov_momentum else ''}"
+        f"{'_anchors' if nesterov_momentum and patch_anchors else ''}"
     )
 
 
