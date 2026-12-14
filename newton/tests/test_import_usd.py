@@ -1318,7 +1318,16 @@ def Xform "World" {{
         self.assertTrue(stage)
 
         bodies = {}
-        for name, is_root in [("A", True), ("B", False), ("C", False), ("D", False)]:
+        for name, is_root in [
+            ("A", True),
+            ("B", False),
+            ("C", False),
+            ("D", False),
+            ("E", False),
+            ("F", False),
+            ("G", False),
+            ("H", False),
+        ]:
             path = f"/{name}"
             body = UsdGeom.Xform.Define(stage, path)
             UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
@@ -1354,6 +1363,22 @@ def Xform "World" {{
                 "drive_type": "transX",
                 "max_force": 30.0,
             },
+            # An unauthored maxForce or a missing drive means no limit.
+            "/joint_AE": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "E"], "drive_type": "angular"},
+            "/joint_AF": {
+                "type": UsdPhysics.Joint,
+                "bodies": ["A", "F"],
+                "limits": {"transX": {"low": -1.0, "high": 1.0}},
+                "drive_type": "transX",
+            },
+            "/joint_AG": {
+                "type": UsdPhysics.Joint,
+                "bodies": ["A", "G"],
+                "limits": {"transX": {"low": -1.0, "high": 1.0}},
+            },
+            # Two joints between the same bodies merge into one D6 joint.
+            "/joint_AH1": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "H"], "axis": "X"},
+            "/joint_AH2": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "H"], "axis": "Y"},
         }
 
         joints = {}
@@ -1373,11 +1398,12 @@ def Xform "World" {{
             joint.CreateBody0Rel().SetTargets([bodies[config["bodies"][0]].GetPrim().GetPath()])
             joint.CreateBody1Rel().SetTargets([bodies[config["bodies"][1]].GetPrim().GetPath()])
 
-            # Apply drive with default stiffness/damping
-            drive_api = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), config["drive_type"])
-            drive_api.CreateStiffnessAttr().Set(default_stiffness)
-            drive_api.CreateDampingAttr().Set(default_damping)
-            drive_api.CreateMaxForceAttr().Set(config["max_force"])
+            if "drive_type" in config:
+                drive_api = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), config["drive_type"])
+                drive_api.CreateStiffnessAttr().Set(default_stiffness)
+                drive_api.CreateDampingAttr().Set(default_damping)
+                if "max_force" in config:
+                    drive_api.CreateMaxForceAttr().Set(config["max_force"])
 
             joints[path] = joint
 
@@ -1403,6 +1429,15 @@ def Xform "World" {{
         self.assertEqual(model.joint_type.numpy()[joint_idx_AD], newton.JointType.D6)
         joint_dof_idx_AD = model.joint_qd_start.numpy()[joint_idx_AD]
         self.assertEqual(model.joint_effort_limit.numpy()[joint_dof_idx_AD], 30.0)
+
+        qd_start = model.joint_qd_start.numpy()
+        for path in ("/joint_AE", "/joint_AF", "/joint_AG", "/joint_AH1"):
+            with self.subTest(joint=path):
+                j = model.joint_label.index(path)
+                np.testing.assert_array_equal(
+                    model.joint_effort_limit.numpy()[qd_start[j] : qd_start[j + 1]],
+                    builder.default_joint_cfg.effort_limit,
+                )
 
     @requires("pxr.Usd")
     def test_solimplimit_parsing(self):

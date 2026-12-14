@@ -391,7 +391,7 @@ def parse_joint(
                 target_vel = 0.0
                 target_ke = 0.0
                 target_kd = 0.0
-                effort_limit = np.inf
+                effort_limit = builder.default_joint_cfg.effort_limit
                 has_drive = False
                 for drive in joint_desc.jointDrives:
                     if drive.first != dof:
@@ -402,7 +402,9 @@ def parse_joint(
                         target_pos = drive.second.targetPosition
                         target_ke = drive.second.stiffness
                         target_kd = drive.second.damping
-                        effort_limit = drive.second.forceLimit
+                        # UsdPhysics uses +inf maxForce for "unlimited"; keep the builder default.
+                        if drive.second.forceLimit != float("inf"):
+                            effort_limit = drive.second.forceLimit
                 actuator_mode = JointTargetMode.from_gains(
                     target_ke, target_kd, force_position_velocity_actuation, has_drive=has_drive
                 )
@@ -867,7 +869,7 @@ def parse_merged_joints(
             rest_q=rest_q,
             armature=dof.armature,
             friction=dof.friction,
-            effort_limit=dof.effort_limit if dof.effort_limit is not None else np.inf,
+            effort_limit=dof.effort_limit if dof.effort_limit is not None else builder.default_joint_cfg.effort_limit,
             velocity_limit=dof.velocity_limit if dof.velocity_limit is not None else default_joint_velocity_limit,
             actuator_mode=dof.actuator_mode,
         )

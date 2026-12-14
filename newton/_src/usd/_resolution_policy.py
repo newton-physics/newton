@@ -268,6 +268,9 @@ class _UsdJointProperties:
         target_ke = jd.drive.stiffness if has_drive else 0.0
         target_kd = jd.drive.damping if has_drive else 0.0
         effort_limit = jd.drive.forceLimit if has_drive else None
+        # UsdPhysics uses +inf maxForce for "unlimited"; treat it as the builder default.
+        if effort_limit == float("inf"):
+            effort_limit = None
         # A joint-level limit such as MuJoCo's actuatorfrcrange bounds the same
         # effort as the drive force limit, so keep the tighter one.
         joint_effort_limit = self.resolver.get_value(jp_prim, PrimType.JOINT, "effort_limit")
