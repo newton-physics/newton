@@ -771,9 +771,7 @@ forces are not frame-averaged forces; averaging or integration requires sampling
 the relevant substeps. Contact rows may change between collision updates.
 
 Selection controls observable writes and optional diagnostic work, not calculations
-needed by the dynamics or other requested fields. MuJoCo Warp runs its post-constraint
-RNE stage only on the steps that request ``BODY_QDD`` or ``BODY_PARENT_F``, unless its
-``run_rne_postconstraint`` option was enabled outside the solver.
+needed by the dynamics or other requested fields.
 
 Adding solver observables
 -------------------------
