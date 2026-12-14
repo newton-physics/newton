@@ -366,7 +366,7 @@ back to ``SPHERE``. MuJoCo ignores the third size component of a cylinder
 site, so the MJCF importer sets ``scale[2]`` (Newton's barrel radius) of
 cylinder sites to ``0.0``.
 
-.. deprecated:: 1.8
+.. deprecated:: 1.9
 
     The ``mujoco:site_size_is_display`` shape attribute is no longer populated
     by the MJCF importer. Passing it to :meth:`~newton.ModelBuilder.add_site`
