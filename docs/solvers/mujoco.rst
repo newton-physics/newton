@@ -1324,11 +1324,13 @@ continues from its own. Newton contacts are placed at ``state_in.body_q``, so
 thus the body state from the previous step. ``JOINT_Q`` and ``JOINT_QD`` are read and written
 together, as are ``PARTICLE_Q`` and ``PARTICLE_QD``, and writing the body state
 writes the joint state. Leave an input out only if nothing changed it since the
-previous step of this solver. The caller is responsible for consistency: run
-:func:`newton.eval_fk` before reading a skipped body state, for example for
-collision detection, and before editing or resetting the state or the model,
-write the state in the step before and read it in the step after. Kinematic
-joints and pinned particles always follow the input state.
+previous step of this solver. The caller is responsible for consistency:
+before reading a skipped body state, for example for collision detection, run
+:func:`newton.eval_fk`, which needs the joint state written, or request the
+body state; and before editing or resetting the state or the model, write the
+state in the step before and read it in the step after. Kinematic joints,
+pinned particles, applied forces (``body_f``, ``particle_f``) and the control
+are always read.
 
 .. code-block:: python
 

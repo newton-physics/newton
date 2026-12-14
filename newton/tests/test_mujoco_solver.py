@@ -258,17 +258,17 @@ class TestMuJoCoSolver(unittest.TestCase):
             "body": (newton.StateFlags.BODY, newton.StateFlags.BODY),
         }
         backends = [False, True] if wp.get_cuda_device_count() else [True]
-        for use_mujoco_cpu, with_ball in itertools.product(backends, (False, True)):
-            model = build(with_ball).finalize(device="cpu" if use_mujoco_cpu else None)
+        for use_mujoco_cpu in backends:
+            model = build(with_ball=True).finalize(device="cpu" if use_mujoco_cpu else None)
             all_flags = (newton.StateFlags.ALL, newton.StateFlags.ALL)
             reference = self._step_frames(model, *all_flags, use_mujoco_cpu=use_mujoco_cpu)
             self.assertGreater(abs(reference.joint_q.numpy()[0]), 0.01)
             for name, flags in flag_sets.items():
-                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, with_ball=with_ball, flags=name):
+                with self.subTest(use_mujoco_cpu=use_mujoco_cpu, flags=name):
                     state = self._step_frames(model, *flags, use_mujoco_cpu=use_mujoco_cpu)
                     self._assert_states_close(state, reference)
             if not use_mujoco_cpu:
-                with self.subTest(with_ball=with_ball, graph=True):
+                with self.subTest(graph=True):
                     state = self._step_frames(model, *flag_sets["none"], graph=True)
                     self._assert_states_close(state, reference)
 

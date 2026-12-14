@@ -5615,14 +5615,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 it since this solver's previous step wrote it or skipped writing
                 it. Without the joint or particle state, MuJoCo continues from
                 its own. ``use_mujoco_contacts=False`` requires ``BODY_Q``.
+                Kinematic joints, pinned particles, ``body_f``, ``particle_f``
+                and ``control`` are always read.
             state_out_flags: :class:`~newton.StateFlags` of the ``state_out``
                 attributes that the caller or the next step reads. The others
-                may keep their previous contents; run :func:`newton.eval_fk`
-                before reading a skipped body state, and write the state before
-                editing or resetting it or the model. ``JOINT_Q`` and
-                ``JOINT_QD``, and ``PARTICLE_Q`` and ``PARTICLE_QD``, are read
-                and written together; the body state also writes the joint
-                state.
+                may keep their previous contents. :func:`newton.eval_fk`
+                recovers a skipped body state only if the joint state was
+                written. Write the state before editing or resetting it or the
+                model. ``JOINT_Q`` and ``JOINT_QD``, and ``PARTICLE_Q`` and
+                ``PARTICLE_QD``, are read and written together; the body state
+                also writes the joint state.
         """
         self.validate_observables(observables, contacts)
         in_flags, out_flags = int(state_in_flags), int(state_out_flags)
