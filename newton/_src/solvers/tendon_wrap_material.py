@@ -81,6 +81,12 @@ def _rolling_boundary_material(
     outgoing_density: wp.float64,
 ):
     """Material coordinate of a new cell boundary in the old roller frame, before slip."""
+    if entry_travel == wp.float64(0.0) and exit_travel == wp.float64(0.0) and old_arc > wp.float64(0.0):
+        return prefix[first + boundary] - prefix[first]
+    if boundary == 0:
+        return _material_at(prefix, first, count, old_arc, entry_travel, incoming_density, outgoing_density)
+    if boundary == count:
+        return _material_at(prefix, first, count, old_arc, old_arc + exit_travel, incoming_density, outgoing_density)
     u = wp.float64(boundary) / wp.float64(count)
     # Both displacements point from entry to exit; equal displacements are pure rolling.
     position = u * old_arc + (wp.float64(1.0) - u) * entry_travel + u * exit_travel
@@ -170,6 +176,54 @@ def _preserves_wrap_tensions(prefix: wp.array[wp.float64], h: int, old: int, new
     return True
 
 
+@wp.func
+def _index_wrap_chain(mesh: _Mesh, t: int, ga: int, gb: int, kinds: wp.array[int], roots: wp.array[int]):
+    cursor = mesh.start[t]
+    for g in range(ga, gb):
+        n = mesh.cells[g]
+        mesh.edge[g] = cursor
+        kind = int(TendonGuideType.PINHOLE) if kinds[g] == int(TendonGuideType.ROLLER) else kinds[g]
+        for j in range(n + 1):
+            mesh.kinds[cursor + j] = kind
+            if g < gb - 1:
+                c = cursor + j - t
+                mesh.body_segment[c] = j == n
+                mesh.law.segment_tendon[c] = t
+                if j < n:
+                    mesh.rate[c] = 0.0
+        if g < gb - 1:
+            mesh.free[g - t] = cursor + n - t
+        cursor += n + 1
+    mesh.end[t] = cursor
+    if roots:
+        p = ga - t
+        for c in range(mesh.start[t] - t, cursor - t - 1):
+            while p < gb - t - 2 and c > (mesh.free[p] + mesh.free[p + 1]) // 2:
+                p += 1
+            roots[c] = mesh.free[p]
+
+
+@wp.kernel
+def _pack_wrap_chains(
+    mesh: _Mesh,
+    starts: wp.array[int],
+    kinds: wp.array[int],
+    packed: wp.array[int],
+    sizes: wp.array[int],
+    roots: wp.array[int],
+    valid: wp.array[int],
+):
+    t = wp.tid()
+    a = packed[t]
+    b = a + sizes[t]
+    if valid and (a != mesh.start[t] or b != mesh.end[t]):
+        # A direct-solver warm start in these slots may belong to another tendon.
+        for c in range(a - t, b - t - 1):
+            valid[c] = 0
+    mesh.start[t] = a
+    _index_wrap_chain(mesh, t, starts[t], starts[t + 1], kinds, roots)
+
+
 @wp.kernel
 def _load_resized_wraps(
     mesh: _Mesh,
@@ -186,13 +240,16 @@ def _load_resized_wraps(
     friction: wp.array[float],
     log_split_ratio: wp.array[wp.float64],
     roots: wp.array[int],
+    sizes: wp.array[int],
 ):
     t = wp.tid()
     ga = starts[t]
     gb = starts[t + 1]
     if mesh.law.compliance[t] == 0.0:
+        if sizes:
+            sizes[t] = gb - ga
         return
-    cursor = mesh.start[t]
+    size = gb - ga
     for g in range(ga, gb):
         old = initial[g]
         source = baseline
@@ -228,29 +285,18 @@ def _load_resized_wraps(
                 ):
                     n = coarse
         mesh.cells[g] = n
-        mesh.edge[g] = cursor
-        for j in range(n + 1):
-            if n > 0:
+        size += n
+        if n > 0:
+            for j in range(n + 1):
                 v = source[h + j]
                 if n != old:
                     v = _resample(source, h, old, n, j)
                 mesh.previous[h + j] = v
                 mesh.prefix[h + j] = v
-            mesh.kinds[cursor + j] = (
-                int(TendonGuideType.PINHOLE) if kinds[g] == int(TendonGuideType.ROLLER) else kinds[g]
-            )
-            if g < gb - 1:
-                mesh.body_segment[cursor + j - t] = j == n
-        if g < gb - 1:
-            mesh.free[g - t] = cursor + n - t
-        cursor += n + 1
-    mesh.end[t] = cursor
-    if roots:
-        p = ga - t
-        for c in range(mesh.start[t] - t, cursor - t - 1):
-            while p < gb - t - 2 and c > (mesh.free[p] + mesh.free[p + 1]) // 2:
-                p += 1
-            roots[c] = mesh.free[p]
+    if sizes:
+        sizes[t] = size
+    else:
+        _index_wrap_chain(mesh, t, ga, gb, kinds, roots)
 
 
 @wp.kernel
@@ -369,482 +415,505 @@ def _accept_parallel(
     return valid
 
 
-@wp.kernel(enable_backward=False)
-def _elastic_wrap_material(
-    mesh: _Mesh,
-    workspace: _TendonMaterialWorkspace,
-    q: wp.array[wp.transform],
-    qd: wp.array[wp.spatial_vector],
-    q_prev: wp.array[wp.transform],
-    com: wp.array[wp.vec3],
-    start: wp.array[int],
-    body: wp.array[int],
-    kind: wp.array[int],
-    radius: wp.array[float],
-    mu: wp.array[float],
-    angle: wp.array[float],
-    start_angle: wp.array[float],
-    off: wp.array[wp.vec3],
-    axis: wp.array[wp.vec3],
-    previous: wp.array[float],
-    current: wp.array[float],
-    stretch: wp.array[float],
-    damping: wp.array[float],
-    active_damping: wp.array[float],
-    initial_strain: wp.array[float],
-    others: wp.array[wp.vec2],
-    free_active: wp.array[int],
-    gl: wp.array[int],
-    gr: wp.array[int],
-    on: wp.array[bool],
-    was_on: wp.array[bool],
-    xl: wp.array[wp.vec3],
-    xr: wp.array[wp.vec3],
-    length: wp.array[float],
-    local_l: wp.array[wp.vec3],
-    local_r: wp.array[wp.vec3],
-    roll_l: wp.array[float],
-    roll_r: wp.array[float],
-    left: wp.array[int],
-    right: wp.array[int],
-    ratio: wp.array[float],
-    count: wp.array[int],
-    failure: wp.array[wp.vec2i],
-    dt: float,
-    pose_delta: int,
-    accepted: int,
-    direct: int,
-    max_sweeps: int,
-    rtol: float,
-    atol: float,
-    floor: float,
-    tendon_ids: wp.array[int],
-    phase: int,
-    lane_count: int,
-):
-    index = wp.tid()
-    lane = int(0)
-    if lane_count == 32:
-        lane = index % 32
-        index = index // 32
-    stride = int(lane_count)
-    t = tendon_ids[index] if tendon_ids else index
-    ga = start[t]
-    gb = start[t + 1]
-    a = mesh.start[t]
-    b = mesh.end[t]
-    first = a - t
-    end = b - t - 1
-    eta = mesh.law.damping[t]
-    ea = float(0.0)
-    if mesh.law.compliance[t] > 0.0:
-        ea = 1.0 / mesh.law.compliance[t]
-    if phase != 2:
-        invalid_split = int(-1)
-        for e in range(a + lane, b, stride):
-            mesh.left[e] = -1
-            mesh.right[e] = -1
-            mesh.ratio[e] = 1.0
-            mesh.transfer[e] = 0.0
-        for c in range(first + lane, end, stride):
-            mesh.active[c] = 0
-            mesh.length[c] = 0.0
-            mesh.stretch[c] = 0.0
-            mesh.rest[c] = 0.0
-            mesh.rate[c] = 0.0
-            mesh.previous_strain[c] = 0.0
-        if stride == 32:
-            _sync_lanes()
-        for s in range(ga - t + lane, gb - t - 1, stride):
-            c = mesh.free[s]
-            mesh.active[c] = free_active[s]
-            mesh.rest[c] = previous[s]
-            mesh.damping[c] = active_damping[s] if free_active[s] != 0 else 0.0
-            mesh.length[c] = length[s]
-            mesh.stretch[c] = length[s] - previous[s]
-            if free_active[s] != 0:
-                mesh.previous_strain[c] = wp.max(mesh.initial_free_length[s] / wp.max(previous[s], 1.0e-6) - 1.0, 0.0)
-                if eta > 0.0:
-                    rate = float(0.0)
-                    if pose_delta != 0:
-                        rate = tendon_segment_length_rate_from_poses(
-                            dt,
-                            q,
-                            q_prev,
-                            com,
-                            body,
-                            kind,
-                            off,
-                            axis,
-                            gl[s],
-                            gr[s],
-                            local_l[s],
-                            local_r[s],
-                            xl[s],
-                            xr[s],
+def _make_wrap_material_kernel(scalar_sweeps: bool):
+    # Keep the direct solver and cooperative retry out of scalar sweep kernels.
+    @wp.kernel(enable_backward=False, module="unique")
+    def _elastic_wrap_material(
+        mesh: _Mesh,
+        workspace: _TendonMaterialWorkspace,
+        q: wp.array[wp.transform],
+        qd: wp.array[wp.spatial_vector],
+        q_prev: wp.array[wp.transform],
+        com: wp.array[wp.vec3],
+        start: wp.array[int],
+        body: wp.array[int],
+        kind: wp.array[int],
+        radius: wp.array[float],
+        mu: wp.array[float],
+        angle: wp.array[float],
+        start_angle: wp.array[float],
+        off: wp.array[wp.vec3],
+        axis: wp.array[wp.vec3],
+        previous: wp.array[float],
+        current: wp.array[float],
+        stretch: wp.array[float],
+        damping: wp.array[float],
+        active_damping: wp.array[float],
+        initial_strain: wp.array[float],
+        others: wp.array[wp.vec2],
+        free_active: wp.array[int],
+        gl: wp.array[int],
+        gr: wp.array[int],
+        on: wp.array[bool],
+        was_on: wp.array[bool],
+        xl: wp.array[wp.vec3],
+        xr: wp.array[wp.vec3],
+        length: wp.array[float],
+        local_l: wp.array[wp.vec3],
+        local_r: wp.array[wp.vec3],
+        roll_l: wp.array[float],
+        roll_r: wp.array[float],
+        left: wp.array[int],
+        right: wp.array[int],
+        ratio: wp.array[float],
+        count: wp.array[int],
+        failure: wp.array[wp.vec2i],
+        dt: float,
+        pose_delta: int,
+        accepted: int,
+        direct: int,
+        max_sweeps: int,
+        rtol: float,
+        atol: float,
+        floor: float,
+        tendon_ids: wp.array[int],
+        phase: int,
+        lane_count: int,
+    ):
+        if wp.static(scalar_sweeps):
+            direct = 0
+            phase = 0
+            lane_count = 1
+        index = wp.tid()
+        lane = int(0)
+        if lane_count == 32:
+            lane = index % 32
+            index = index // 32
+        stride = int(lane_count)
+        t = tendon_ids[index] if tendon_ids else index
+        ga = start[t]
+        gb = start[t + 1]
+        a = mesh.start[t]
+        b = mesh.end[t]
+        first = a - t
+        end = b - t - 1
+        eta = mesh.law.damping[t]
+        ea = float(0.0)
+        if mesh.law.compliance[t] > 0.0:
+            ea = 1.0 / mesh.law.compliance[t]
+        if phase != 2:
+            invalid_split = int(-1)
+            for e in range(a + lane, b, stride):
+                mesh.transfer[e] = 0.0
+            for s in range(ga - t + lane, gb - t - 1, stride):
+                c = mesh.free[s]
+                mesh.active[c] = free_active[s]
+                mesh.rest[c] = previous[s]
+                mesh.damping[c] = active_damping[s] if free_active[s] != 0 else 0.0
+                mesh.length[c] = length[s]
+                mesh.stretch[c] = length[s] - previous[s]
+                start_strain = float(0.0)
+                rate = float(0.0)
+                if free_active[s] != 0:
+                    start_strain = wp.max(mesh.initial_free_length[s] / wp.max(previous[s], 1.0e-6) - 1.0, 0.0)
+                    if eta > 0.0:
+                        if pose_delta != 0:
+                            rate = tendon_segment_length_rate_from_poses(
+                                dt,
+                                q,
+                                q_prev,
+                                com,
+                                body,
+                                kind,
+                                off,
+                                axis,
+                                gl[s],
+                                gr[s],
+                                local_l[s],
+                                local_r[s],
+                                xl[s],
+                                xr[s],
+                            )
+                        else:
+                            rate = tendon_segment_length_rate(
+                                q, qd, com, body, kind, off, axis, gl[s], gr[s], xl[s], xr[s]
+                            )
+                mesh.rate[c] = rate
+                mesh.previous_strain[c] = start_strain
+            anchor = int(ga)
+            for stop in range(ga + 1, gb):
+                if stop == gb - 1 or kind[stop] == int(TendonGuideType.ANCHOR):
+                    if lane == 0:
+                        neutral = _unstrained_component(
+                            mesh, t, anchor, stop, previous, length, free_active, kind, radius, angle, on, was_on
                         )
+                        for g in range(anchor + 1, stop):
+                            mesh.unstrained[g] = neutral
+                    anchor = stop
+            for g in range(ga + 1, gb - 1):
+                # Adjacent rollers can both change the material of the same free segment.
+                if stride == 32:
+                    _sync_lanes()
+                e = mesh.edge[g]
+                sl = left[g]
+                sr = right[g]
+                n = mesh.cells[g]
+                h = mesh.boundary[g]
+                old_arc = wp.float64(wp.max(start_angle[g], 0.0)) * wp.float64(radius[g])
+                bypassed = kind[g] == int(TendonGuideType.ROLLER) and not on[g]
+                arc = wp.float64(wp.max(angle[g], 0.0)) * wp.float64(radius[g])
+                width = arc / wp.float64(wp.max(n, 1))
+                if bypassed or sl < 0 or sr < 0 or width <= wp.float64(1.0e-6):
+                    # An unresolved arc leaves unused rows; a touching roller still connects the two free legs.
+                    for j in range(lane, n + 1, stride):
+                        mesh.left[e + j] = -1
+                        mesh.right[e + j] = -1
+                        mesh.ratio[e + j] = 1.0
+                        if j < n:
+                            c = e - t + j
+                            mesh.active[c] = 0
+                            mesh.length[c] = 0.0
+                            mesh.rest[c] = 0.0
+                            mesh.stretch[c] = 0.0
+                            mesh.previous_strain[c] = 0.0
+                if bypassed:
+                    if was_on[g] and lane == 0:
+                        s = g - t - 1
+                        c = mesh.free[s]
+                        released = wp.float64(start_angle[g]) * wp.float64(radius[g])
+                        if n:
+                            released = mesh.previous[h + n] - mesh.previous[h]
+                        mesh.rest[c] += previous[s + 1] + float(released)
+                        mesh.stretch[c] = length[s] - mesh.rest[c]
+                        mesh.previous_strain[c] = wp.max(
+                            mesh.initial_free_length[s] / wp.max(mesh.rest[c], 1.0e-6) - 1.0, 0.0
+                        )
+                    continue
+                if sl < 0 or sr < 0:
+                    continue
+                l = mesh.free[sl]
+                r = mesh.free[sr]
+                if lane == 0 and (n == 0 or width <= wp.float64(1.0e-6)):
+                    mesh.left[e] = l
+                    mesh.right[e] = r
+                    mesh.ratio[e] = ratio[g]
+                if kind[g] != int(TendonGuideType.ROLLER):
+                    continue
+                if n == 0:
+                    if lane != 0:
+                        continue
+                    if was_on[g]:
+                        mesh.stretch[l] -= roll_r[sl]
+                        mesh.stretch[r] -= roll_l[sr]
+                        mesh.rest[l] += roll_r[sl]
+                        mesh.rest[r] += roll_l[sr]
                     else:
-                        rate = tendon_segment_length_rate(q, qd, com, body, kind, off, axis, gl[s], gr[s], xl[s], xr[s])
-                    mesh.rate[c] = rate
-        anchor = int(ga)
-        for stop in range(ga + 1, gb):
-            if stop == gb - 1 or kind[stop] == int(TendonGuideType.ANCHOR):
-                if lane == 0:
-                    neutral = _unstrained_component(
-                        mesh, t, anchor, stop, previous, length, free_active, kind, radius, angle, on, was_on
+                        ml, mr, deficit = _split_rigid_wrap(
+                            previous[sl], angle[g], radius[g], length[sl], length[sr], 1.0e-6
+                        )
+                        if deficit > 0.0:
+                            invalid_split = sl
+                        mesh.stretch[l] -= ml - previous[sl]
+                        mesh.stretch[r] -= mr - previous[sr]
+                        mesh.rest[l] += ml - previous[sl]
+                        mesh.rest[r] += mr - previous[sr]
+                    continue
+                first_cell = e - t
+                dl = wp.float64(1.0 / (1.0 + mesh.previous_strain[l]))
+                dr = wp.float64(1.0 / (1.0 + mesh.previous_strain[r]))
+                density = wp.float64(previous[sl]) / wp.max(
+                    wp.float64(length[sl] + length[sr]) + arc, wp.float64(1.0e-12)
+                )
+                x = wp.float64(roll_r[sl])
+                y = -wp.float64(roll_l[sr])
+                # The separation of the two tangents in the old surface frame is the new arc length.
+                drift = (x + y) * wp.float64(0.5)
+                half_change = (arc - old_arc) * wp.float64(0.5)
+                x = drift - half_change
+                y = drift + half_change
+                m_before = wp.float64(0.0)
+                if mesh.unstrained[g]:
+                    x = wp.float64(0.0)
+                    y = wp.float64(0.0)
+                if was_on[g]:
+                    m_before = _rolling_boundary_material(mesh.previous, h, n, 0, old_arc, x, y, dl, dr)
+                    if lane == 0:
+                        mesh.rest[l] += float(m_before)
+                        mesh.stretch[l] -= float(m_before)
+                        last = _rolling_boundary_material(mesh.previous, h, n, n, old_arc, x, y, dl, dr)
+                        mr = float(mesh.previous[h + n] - mesh.previous[h] - last)
+                        mesh.rest[r] += mr
+                        mesh.stretch[r] -= mr
+                elif lane == 0:
+                    mesh.stretch[l] -= float(density * wp.float64(length[sl])) - previous[sl]
+                    mesh.stretch[r] -= float(density * wp.float64(length[sr])) - previous[sr]
+                    mesh.rest[l] += float(density * wp.float64(length[sl])) - previous[sl]
+                    mesh.rest[r] += float(density * wp.float64(length[sr])) - previous[sr]
+                    mesh.previous_strain[l] = float(
+                        wp.max(wp.float64(1.0) / density - wp.float64(1.0), wp.float64(0.0))
                     )
-                    for g in range(anchor + 1, stop):
-                        mesh.unstrained[g] = neutral
-                anchor = stop
-        for g in range(ga + 1, gb - 1):
-            # Adjacent rollers can both change the material of the same free segment.
+                    mesh.previous_strain[r] = mesh.previous_strain[l]
+                if width <= wp.float64(1.0e-6):
+                    if lane != 0:
+                        continue
+                    # A touching roller has no resolvable interior length; its tangents still transmit tension.
+                    if was_on[g]:
+                        last = _rolling_boundary_material(mesh.previous, h, n, n, old_arc, x, y, dl, dr)
+                        remainder = float(last - m_before)
+                    else:
+                        remainder = float(density * arc)
+                    mesh.length[l] += 0.5 * float(arc)
+                    mesh.length[r] += 0.5 * float(arc)
+                    mesh.stretch[l] += 0.5 * (float(arc) - remainder)
+                    mesh.stretch[r] += 0.5 * (float(arc) - remainder)
+                    mesh.rest[l] += 0.5 * remainder
+                    mesh.rest[r] += 0.5 * remainder
+                    continue
+                log_ratio = wp.float64(mu[g]) * wp.float64(wp.max(angle[g], 0.0)) / wp.float64(n)
+                edge_ratio = float(wp.exp(wp.min(log_ratio * wp.float64(0.5), wp.float64(20.0))))
+                inner_ratio = float(wp.exp(wp.min(log_ratio, wp.float64(20.0))))
+                for j in range(lane, n, stride):
+                    c = first_cell + j
+                    mesh.length[c] = float(width)
+                    if was_on[g]:
+                        if stride == 32:
+                            m_before = _rolling_boundary_material(mesh.previous, h, n, j, old_arc, x, y, dl, dr)
+                        m_after = _rolling_boundary_material(mesh.previous, h, n, j + 1, old_arc, x, y, dl, dr)
+                        material = m_after - m_before
+                        m_before = m_after
+                    else:
+                        material = width * density
+                    # Rolling advects the strain into each cell with its material.
+                    mesh.previous_strain[c] = float(
+                        wp.max(width / wp.max(material, wp.float64(1.0e-12)) - wp.float64(1.0), wp.float64(0.0))
+                    )
+                    mesh.rest[c] = float(material)
+                    mesh.stretch[c] = 0.0 if mesh.unstrained[g] else float(width - material)
+                    mesh.active[c] = 1
+                    mesh.left[e + j] = l if j == 0 else c - 1
+                    mesh.right[e + j] = c
+                    mesh.ratio[e + j] = edge_ratio if j == 0 else inner_ratio
+                if lane == 0:
+                    mesh.left[e + n] = first_cell + n - 1
+                    mesh.right[e + n] = r
+                    mesh.ratio[e + n] = edge_ratio
             if stride == 32:
                 _sync_lanes()
-            e = mesh.edge[g]
-            sl = left[g]
-            sr = right[g]
-            n = mesh.cells[g]
-            h = mesh.boundary[g]
-            old_arc = wp.float64(wp.max(start_angle[g], 0.0)) * wp.float64(radius[g])
-            if kind[g] == int(TendonGuideType.ROLLER) and not on[g]:
-                if was_on[g] and lane == 0:
-                    s = g - t - 1
-                    c = mesh.free[s]
-                    released = wp.float64(start_angle[g]) * wp.float64(radius[g])
-                    if n:
-                        released = mesh.previous[h + n] - mesh.previous[h]
-                    mesh.rest[c] += previous[s + 1] + float(released)
-                    mesh.stretch[c] = length[s] - mesh.rest[c]
-                    mesh.previous_strain[c] = wp.max(
-                        mesh.initial_free_length[s] / wp.max(mesh.rest[c], 1.0e-6) - 1.0, 0.0
-                    )
-                continue
-            if sl < 0 or sr < 0:
-                continue
-            l = mesh.free[sl]
-            r = mesh.free[sr]
+            start_c = int(first)
+            rates = wp.vec2()
+            for c in range(first + lane, end, stride):
+                if not mesh.body_segment[c]:
+                    mesh.damping[c] = eta / wp.max(mesh.rest[c], 1.0e-6) if mesh.active[c] != 0 else 0.0
+                mesh.damping_force[c] = mesh.damping[c] * mesh.rate[c]
+            below_floor = bool(False)
+            for c in range(first, end):
+                rates += _signed_parts(mesh.rate[c])
+                below_floor = below_floor or (mesh.active[c] != 0 and mesh.rest[c] < 1.0e-6)
+                if c + 1 == end or mesh.kinds[c + t + 1] == int(TendonGuideType.ANCHOR):
+                    if below_floor and invalid_split < 0 and lane == 0:
+                        # Each active piece needs a material floor; geometric length cannot pay for it.
+                        available = wp.float64(0.0)
+                        required = wp.float64(0.0)
+                        for j in range(start_c, c + 1):
+                            if mesh.active[j] != 0:
+                                available += wp.float64(mesh.rest[j])
+                                required += wp.float64(1.0e-6)
+                        if available < required * wp.float64(1.0 - 1.1920928955078125e-7):
+                            invalid_split = ga - t
+                            for s in range(ga - t, gb - t - 1):
+                                if mesh.free[s] <= start_c:
+                                    invalid_split = s
+                    for j in range(start_c + lane, c + 1, stride):
+                        mesh.others[j] = rates - _signed_parts(mesh.rate[j])
+                    below_floor = False
+                    start_c = c + 1
+                    rates = wp.vec2()
             if lane == 0:
-                mesh.left[e] = l
-                mesh.right[e] = r
-                mesh.ratio[e] = ratio[g]
-            if kind[g] != int(TendonGuideType.ROLLER):
-                continue
-            if n == 0:
-                if lane != 0:
-                    continue
-                if was_on[g]:
-                    mesh.stretch[l] -= roll_r[sl]
-                    mesh.stretch[r] -= roll_l[sr]
-                    mesh.rest[l] += roll_r[sl]
-                    mesh.rest[r] += roll_l[sr]
-                else:
-                    ml, mr, deficit = _split_rigid_wrap(
-                        previous[sl], angle[g], radius[g], length[sl], length[sr], 1.0e-6
-                    )
-                    if deficit > 0.0:
-                        invalid_split = sl
-                    mesh.stretch[l] -= ml - previous[sl]
-                    mesh.stretch[r] -= mr - previous[sr]
-                    mesh.rest[l] += ml - previous[sl]
-                    mesh.rest[r] += mr - previous[sr]
-                continue
-            arc = wp.float64(wp.max(angle[g], 0.0)) * wp.float64(radius[g])
-            first_cell = e - t
-            dl = wp.float64(1.0 / (1.0 + mesh.previous_strain[l]))
-            dr = wp.float64(1.0 / (1.0 + mesh.previous_strain[r]))
-            density = wp.float64(previous[sl]) / wp.max(wp.float64(length[sl] + length[sr]) + arc, wp.float64(1.0e-12))
-            x = wp.float64(roll_r[sl])
-            y = -wp.float64(roll_l[sr])
-            # The separation of the two tangents in the old surface frame is the new arc length.
-            drift = (x + y) * wp.float64(0.5)
-            half_change = (arc - old_arc) * wp.float64(0.5)
-            x = drift - half_change
-            y = drift + half_change
-            m_before = wp.float64(0.0)
-            if mesh.unstrained[g]:
-                x = wp.float64(0.0)
-                y = wp.float64(0.0)
-            if was_on[g]:
-                m_before = _rolling_boundary_material(mesh.previous, h, n, 0, old_arc, x, y, dl, dr)
+                count[t] = 0
+                mesh.invalid_split[t] = invalid_split
+            if stride == 32:
+                _sync_lanes()
+        if phase == 1:
+            return
+        if mesh.invalid_split[t] >= 0:
+            if lane == 0 and accepted != 0 and failure[t][0] == 0:
+                failure[t] = wp.vec2i(int(TendonMaterialStatus.BOUND_INCOMPATIBLE), mesh.invalid_split[t])
+            for s in range(ga - t + lane, gb - t - 1, stride):
+                current[s] = previous[s]
+                stretch[s] = length[s] - previous[s] if free_active[s] != 0 else 0.0
+                damping[s] = 0.0
+            return
+        fast = False
+        if phase == 2 and mesh.ok[t] > 0:
+            fast = True
+            if direct != 0:
+                fast = _accept_parallel(mesh, workspace.output, t, dt, floor, rtol, atol, lane, stride)
                 if lane == 0:
-                    mesh.rest[l] += float(m_before)
-                    mesh.stretch[l] -= float(m_before)
-                    last = _rolling_boundary_material(mesh.previous, h, n, n, old_arc, x, y, dl, dr)
-                    mr = float(mesh.previous[h + n] - mesh.previous[h] - last)
-                    mesh.rest[r] += mr
-                    mesh.stretch[r] -= mr
-            elif lane == 0:
-                mesh.stretch[l] -= float(density * wp.float64(length[sl])) - previous[sl]
-                mesh.stretch[r] -= float(density * wp.float64(length[sr])) - previous[sr]
-                mesh.rest[l] += float(density * wp.float64(length[sl])) - previous[sl]
-                mesh.rest[r] += float(density * wp.float64(length[sr])) - previous[sr]
-                mesh.previous_strain[l] = float(wp.max(wp.float64(1.0) / density - wp.float64(1.0), wp.float64(0.0)))
-                mesh.previous_strain[r] = mesh.previous_strain[l]
-            width = arc / wp.float64(n)
-            if width <= wp.float64(1.0e-6):
+                    mesh.ok[t] = 1 if fast else -3
+        if stride == 32:
+            _sync_lanes()
+            if not fast:
+                # The retry uses the original scalar solver on the prepared material.
                 if lane != 0:
-                    continue
-                # A touching roller has no resolvable interior length; its tangents still transmit tension.
-                if was_on[g]:
-                    last = _rolling_boundary_material(mesh.previous, h, n, n, old_arc, x, y, dl, dr)
-                    remainder = float(last - m_before)
-                else:
-                    remainder = float(density * arc)
-                mesh.length[l] += 0.5 * float(arc)
-                mesh.length[r] += 0.5 * float(arc)
-                mesh.stretch[l] += 0.5 * (float(arc) - remainder)
-                mesh.stretch[r] += 0.5 * (float(arc) - remainder)
-                mesh.rest[l] += 0.5 * remainder
-                mesh.rest[r] += 0.5 * remainder
-                continue
-            log_ratio = wp.float64(mu[g]) * wp.float64(wp.max(angle[g], 0.0)) / wp.float64(n)
-            edge_ratio = float(wp.exp(wp.min(log_ratio * wp.float64(0.5), wp.float64(20.0))))
-            inner_ratio = float(wp.exp(wp.min(log_ratio, wp.float64(20.0))))
-            for j in range(lane, n, stride):
-                c = first_cell + j
-                mesh.length[c] = float(width)
-                if was_on[g]:
-                    if stride == 32:
-                        m_before = _rolling_boundary_material(mesh.previous, h, n, j, old_arc, x, y, dl, dr)
-                    m_after = _rolling_boundary_material(mesh.previous, h, n, j + 1, old_arc, x, y, dl, dr)
-                    material = m_after - m_before
-                    m_before = m_after
-                else:
-                    material = width * density
-                # Rolling advects the strain into each cell with its material.
-                mesh.previous_strain[c] = float(
-                    wp.max(width / wp.max(material, wp.float64(1.0e-12)) - wp.float64(1.0), wp.float64(0.0))
-                )
-                mesh.rest[c] = float(material)
-                mesh.stretch[c] = 0.0 if mesh.unstrained[g] else float(width - material)
-                mesh.active[c] = 1
-                mesh.left[e + j] = l if j == 0 else c - 1
-                mesh.right[e + j] = c
-                mesh.ratio[e + j] = edge_ratio if j == 0 else inner_ratio
-            if lane == 0:
-                mesh.left[e + n] = first_cell + n - 1
-                mesh.right[e + n] = r
-                mesh.ratio[e + n] = edge_ratio
-        if stride == 32:
-            _sync_lanes()
-        start_c = int(first)
-        rates = wp.vec2()
-        for c in range(first + lane, end, stride):
-            if not mesh.body_segment[c]:
-                mesh.damping[c] = eta / wp.max(mesh.rest[c], 1.0e-6) if mesh.active[c] != 0 else 0.0
-            mesh.damping_force[c] = mesh.damping[c] * mesh.rate[c]
-        below_floor = bool(False)
-        for c in range(first, end):
-            rates += _signed_parts(mesh.rate[c])
-            below_floor = below_floor or (mesh.active[c] != 0 and mesh.rest[c] < 1.0e-6)
-            if c + 1 == end or mesh.kinds[c + t + 1] == int(TendonGuideType.ANCHOR):
-                if below_floor and invalid_split < 0 and lane == 0:
-                    # Each active piece needs a material floor; geometric length cannot pay for it.
-                    available = wp.float64(0.0)
-                    required = wp.float64(0.0)
-                    for j in range(start_c, c + 1):
-                        if mesh.active[j] != 0:
-                            available += wp.float64(mesh.rest[j])
-                            required += wp.float64(1.0e-6)
-                    if available < required * wp.float64(1.0 - 1.1920928955078125e-7):
-                        invalid_split = ga - t
-                        for s in range(ga - t, gb - t - 1):
-                            if mesh.free[s] <= start_c:
-                                invalid_split = s
-                for j in range(start_c + lane, c + 1, stride):
-                    mesh.others[j] = rates - _signed_parts(mesh.rate[j])
-                below_floor = False
-                start_c = c + 1
-                rates = wp.vec2()
-        if lane == 0:
-            count[t] = 0
-            mesh.invalid_split[t] = invalid_split
-        if stride == 32:
-            _sync_lanes()
-    if phase == 1:
-        return
-    if mesh.invalid_split[t] >= 0:
-        if lane == 0 and accepted != 0 and failure[t][0] == 0:
-            failure[t] = wp.vec2i(int(TendonMaterialStatus.BOUND_INCOMPATIBLE), mesh.invalid_split[t])
-        for s in range(ga - t + lane, gb - t - 1, stride):
-            current[s] = previous[s]
-            stretch[s] = length[s] - previous[s] if free_active[s] != 0 else 0.0
-            damping[s] = 0.0
-        return
-    fast = False
-    if phase == 2 and mesh.ok[t] > 0:
-        fast = True
-        if direct != 0:
-            fast = _accept_parallel(mesh, workspace.output, t, dt, floor, rtol, atol, lane, stride)
-            if lane == 0:
-                mesh.ok[t] = 1 if fast else -3
-    if stride == 32:
-        _sync_lanes()
-        if not fast:
-            # The retry uses the original scalar solver on the prepared material.
-            if lane != 0:
-                return
-            stride = 1
-    publish = bool(True)
-    if direct != 0 and not fast:
-        law = RigidityLaw()
-        law.ea = ea
-        law.body_segment = mesh.body_segment
-        law.floor = wp.max(floor, _MIN_POSITIVE_COMPLIANCE) if ea > 0.0 else floor
-        law.length = mesh.length
-        law.damping = workspace.rigidity_damping
-        for c in range(first, end):
-            workspace.previous_rest[c] = mesh.rest[c]
-        solved = _project_prepared_material(
-            t,
-            a,
-            b,
-            first,
-            end,
-            0.0,
-            law,
-            eta,
-            eta > 0.0,
-            mesh.kinds,
-            mesh.rest,
-            mesh.stretch,
-            mesh.previous_strain,
-            mesh.others,
-            mesh.damping_force,
-            mesh.active,
-            mesh.damping,
-            mesh.on,
-            mesh.on,
-            mesh.length,
-            mesh.zero,
-            mesh.zero,
-            mesh.left,
-            mesh.right,
-            mesh.ratio,
-            count,
-            dt,
-            0,
-            1,
-            mesh.transfer,
-            workspace,
-            max_sweeps,
-            rtol,
-            atol,
-            mesh.law,
-            floor,
-        )
-        publish = solved
-        if not solved and accepted and failure[t][0] == 0:
-            row = workspace.failed_component[t]
-            authored = ga - t
+                    return
+                stride = 1
+        publish = bool(True)
+        if direct != 0 and not fast:
+            law = RigidityLaw()
+            law.ea = ea
+            law.body_segment = mesh.body_segment
+            law.floor = wp.max(floor, _MIN_POSITIVE_COMPLIANCE) if ea > 0.0 else floor
+            law.length = mesh.length
+            law.damping = workspace.rigidity_damping
+            for c in range(first, end):
+                workspace.previous_rest[c] = mesh.rest[c]
+            solved = _project_prepared_material(
+                t,
+                a,
+                b,
+                first,
+                end,
+                0.0,
+                law,
+                eta,
+                eta > 0.0,
+                mesh.kinds,
+                mesh.rest,
+                mesh.stretch,
+                mesh.previous_strain,
+                mesh.others,
+                mesh.damping_force,
+                mesh.active,
+                mesh.damping,
+                mesh.on,
+                mesh.on,
+                mesh.length,
+                mesh.zero,
+                mesh.zero,
+                mesh.left,
+                mesh.right,
+                mesh.ratio,
+                count,
+                dt,
+                0,
+                1,
+                mesh.transfer,
+                workspace,
+                max_sweeps,
+                rtol,
+                atol,
+                mesh.law,
+                floor,
+            )
+            publish = solved
+            if not solved and accepted and failure[t][0] == 0:
+                row = workspace.failed_component[t]
+                authored = ga - t
+                for s in range(ga - t, gb - t - 1):
+                    if mesh.free[s] <= row:
+                        authored = s
+                _record_material_failure(failure, t, authored, workspace.status[row])
+        elif direct == 0 and not fast:
+            added = _sweep_tendon_material(
+                t,
+                a,
+                b - a,
+                first,
+                mesh.rest,
+                mesh.stretch,
+                mesh.previous_strain,
+                mesh.others,
+                mesh.damping_force,
+                mesh.active,
+                mesh.damping,
+                dt,
+                mesh.kinds,
+                mesh.on,
+                mesh.on,
+                mesh.length,
+                mesh.zero,
+                mesh.zero,
+                mesh.left,
+                mesh.right,
+                mesh.ratio,
+                count,
+                0,
+                1,
+                1,
+                max_sweeps,
+                rtol,
+                atol,
+                1,
+                0.0,
+                mesh.transfer,
+                ea,
+                floor,
+                eta,
+                mesh.body_segment,
+            )
+            if added > 0.0:
+                publish = False
+                if accepted != 0 and failure[t][0] == 0:
+                    failure[t] = wp.vec2i(int(TendonMaterialStatus.BOUND_INCOMPATIBLE), -1)
+                    wp.printf("ERROR: tendon %d wrapped-material solve needed %g m of additional material.\n", t, added)
+        if not publish:
             for s in range(ga - t, gb - t - 1):
-                if mesh.free[s] <= row:
-                    authored = s
-            _record_material_failure(failure, t, authored, workspace.status[row])
-    elif direct == 0 and not fast:
-        added = _sweep_tendon_material(
-            t,
-            a,
-            b - a,
-            first,
-            mesh.rest,
-            mesh.stretch,
-            mesh.previous_strain,
-            mesh.others,
-            mesh.damping_force,
-            mesh.active,
-            mesh.damping,
-            dt,
-            mesh.kinds,
-            mesh.on,
-            mesh.on,
-            mesh.length,
-            mesh.zero,
-            mesh.zero,
-            mesh.left,
-            mesh.right,
-            mesh.ratio,
-            count,
-            0,
-            1,
-            1,
-            max_sweeps,
-            rtol,
-            atol,
-            1,
-            0.0,
-            mesh.transfer,
-            ea,
-            floor,
-            eta,
-            mesh.body_segment,
-        )
-        if added > 0.0:
-            publish = False
-            if accepted != 0 and failure[t][0] == 0:
-                failure[t] = wp.vec2i(int(TendonMaterialStatus.BOUND_INCOMPATIBLE), -1)
-                wp.printf("ERROR: tendon %d wrapped-material solve needed %g m of additional material.\n", t, added)
-    if not publish:
-        for s in range(ga - t, gb - t - 1):
-            current[s] = previous[s]
-            stretch[s] = length[s] - previous[s] if free_active[s] != 0 else 0.0
-            damping[s] = 0.0
-        return
-    for s in range(ga - t + lane, gb - t - 1, stride):
-        c = mesh.free[s]
-        if free_active[s] != 0:
-            if mesh.length[c] == length[s]:
-                current[s] = mesh.rest[c]
-                stretch[s] = mesh.stretch[c]
+                current[s] = previous[s]
+                stretch[s] = length[s] - previous[s] if free_active[s] != 0 else 0.0
+                damping[s] = 0.0
+            return
+        for s in range(ga - t + lane, gb - t - 1, stride):
+            c = mesh.free[s]
+            if free_active[s] != 0:
+                if mesh.length[c] == length[s]:
+                    current[s] = mesh.rest[c]
+                    stretch[s] = mesh.stretch[c]
+                else:
+                    # A sub-micrometre arc shares the adjacent segment's strain.
+                    fraction = length[s] / mesh.length[c]
+                    current[s] = fraction * mesh.rest[c]
+                    stretch[s] = fraction * mesh.stretch[c]
+                initial_strain[s] = mesh.previous_strain[c] if eta > 0.0 else initial_strain[s]
+                others[s] = mesh.others[c]
+                damping[s] = mesh.damping_force[c]
             else:
-                # A sub-micrometre arc shares the adjacent segment's strain.
-                fraction = length[s] / mesh.length[c]
-                current[s] = fraction * mesh.rest[c]
-                stretch[s] = fraction * mesh.stretch[c]
-            initial_strain[s] = mesh.previous_strain[c] if eta > 0.0 else initial_strain[s]
-            others[s] = mesh.others[c]
-            damping[s] = mesh.damping_force[c]
-        else:
-            current[s] = 1.0e-6  # Match the inactive segment slot in prepare_tendon_route.
-            stretch[s] = 0.0
-            damping[s] = 0.0
+                current[s] = 1.0e-6  # Match the inactive segment slot in prepare_tendon_route.
+                stretch[s] = 0.0
+                damping[s] = 0.0
 
-    if accepted:
-        for g in range(ga + 1 + lane, gb - 1, stride):
-            n = mesh.cells[g]
-            if n == 0:
-                continue
-            h = mesh.boundary[g]
-            if not on[g] or left[g] < 0 or right[g] < 0:
-                for j in range(n + 1):
-                    mesh.prefix[h + j] = wp.float64(0.0)
-                continue
-            if mesh.unstrained[g]:
-                for j in range(n + 1):
-                    mesh.prefix[h + j] = mesh.previous[h + j]
-                continue
-            mesh.prefix[h] = wp.float64(0.0)
-            c = mesh.edge[g] - t
-            total = wp.float64(0.0)
-            if mesh.active[c]:
-                width = wp.float64(wp.max(angle[g], 0.0)) * wp.float64(radius[g]) / wp.float64(n)
-                for j in range(n):
-                    total += width - wp.float64(mesh.stretch[c + j])
-                    mesh.prefix[h + j + 1] = total
-            else:
-                # Keep the tiny arc's share when its cells were lumped into the end segments.
-                l = mesh.free[left[g]]
-                r = mesh.free[right[g]]
-                arc = wp.float64(wp.max(angle[g], 0.0)) * wp.float64(radius[g])
-                total = (
-                    wp.float64(0.5)
-                    * arc
-                    * wp.float64(
-                        mesh.rest[l] / wp.max(mesh.length[l], 1.0e-12) + mesh.rest[r] / wp.max(mesh.length[r], 1.0e-12)
+        if accepted:
+            for g in range(ga + 1 + lane, gb - 1, stride):
+                n = mesh.cells[g]
+                if n == 0:
+                    continue
+                h = mesh.boundary[g]
+                if not on[g] or left[g] < 0 or right[g] < 0:
+                    for j in range(n + 1):
+                        mesh.prefix[h + j] = wp.float64(0.0)
+                    continue
+                if mesh.unstrained[g]:
+                    for j in range(n + 1):
+                        mesh.prefix[h + j] = mesh.previous[h + j]
+                    continue
+                mesh.prefix[h] = wp.float64(0.0)
+                c = mesh.edge[g] - t
+                total = wp.float64(0.0)
+                if mesh.active[c]:
+                    width = wp.float64(wp.max(angle[g], 0.0)) * wp.float64(radius[g]) / wp.float64(n)
+                    for j in range(n):
+                        total += width - wp.float64(mesh.stretch[c + j])
+                        mesh.prefix[h + j + 1] = total
+                else:
+                    # Keep the tiny arc's share when its cells were lumped into the end segments.
+                    l = mesh.free[left[g]]
+                    r = mesh.free[right[g]]
+                    arc = wp.float64(wp.max(angle[g], 0.0)) * wp.float64(radius[g])
+                    total = (
+                        wp.float64(0.5)
+                        * arc
+                        * wp.float64(
+                            mesh.rest[l] / wp.max(mesh.length[l], 1.0e-12)
+                            + mesh.rest[r] / wp.max(mesh.length[r], 1.0e-12)
+                        )
                     )
-                )
-                for j in range(n):
-                    mesh.prefix[h + j + 1] = total * wp.float64(j + 1) / wp.float64(n)
+                    for j in range(n):
+                        mesh.prefix[h + j + 1] = total * wp.float64(j + 1) / wp.float64(n)
+
+    return _elastic_wrap_material
+
+
+_elastic_wrap_material = _make_wrap_material_kernel(False)
+_elastic_wrap_sweeps = _make_wrap_material_kernel(True)
 
 
 class WrapMaterial:
@@ -938,9 +1007,9 @@ class WrapMaterial:
         mesh.prefix = self.current
         mesh.on = wp.ones(len(expanded), dtype=bool, device=model.device)
         for name in ("left", "right"):
-            setattr(mesh, name, wp.empty(len(expanded), dtype=int, device=model.device))
-        for name in ("ratio", "transfer"):
-            setattr(mesh, name, wp.empty(len(expanded), dtype=float, device=model.device))
+            setattr(mesh, name, wp.full(len(expanded), -1, dtype=int, device=model.device))
+        mesh.ratio = wp.ones(len(expanded), dtype=float, device=model.device)
+        mesh.transfer = wp.empty(len(expanded), dtype=float, device=model.device)
         ids = np.repeat(np.arange(model.tendon_count), np.diff(starts) - 1)
         for name in (
             "length",
@@ -978,6 +1047,8 @@ class WrapMaterial:
             array(parallel_ids, int) if self.parallel and self.parallel_count < self.count else self.tendon_ids
         )
         self.scalar_count = self.count - self.parallel_count
+        # One thread handles a whole scalar tendon. Small blocks spread short grids over more SMs.
+        self.scalar_block_dim = 32 if model.device.is_cuda and self.scalar_count < 256 * model.device.sm_count else 256
         self.scalar_ids = None
         if self.direct_parallel and self.parallel and self.scalar_count:
             scalar = resolved.copy()
@@ -1013,6 +1084,15 @@ class WrapMaterial:
             if solver.tendon_material_direct
             else _TendonMaterialWorkspace()
         )
+        # Saved prefixes have fixed addresses; only the per-iteration scratch is repacked.
+        self.packed_sizes = None
+        if self.auto is not None and self.count > 1:
+            self.packed_sizes = wp.empty(model.tendon_count, dtype=int, device=model.device)
+            self.packed_starts = wp.empty_like(self.packed_sizes)
+            self._scan_kwargs = {}
+            if model.device.is_cuda and hasattr(wp.utils, "array_scan_temp_storage_size"):
+                size = wp.utils.array_scan_temp_storage_size(model.tendon_count, wp.int32, model.device)
+                self._scan_kwargs["temp_storage"] = wp.empty(size, dtype=wp.uint8, device=model.device)
 
     def load(self, state, solver):
         if self.parallel and self.direct_parallel:
@@ -1037,9 +1117,26 @@ class WrapMaterial:
                     m.tendon_guide_mu,
                     m._tendon_wrap_log_split_ratio,
                     self.roots,
+                    self.packed_sizes,
                 ],
                 device=m.device,
             )
+            if self.packed_sizes is not None:
+                wp.utils.array_scan(self.packed_sizes, self.packed_starts, inclusive=False, **self._scan_kwargs)
+                wp.launch(
+                    _pack_wrap_chains,
+                    dim=m.tendon_count,
+                    inputs=[
+                        self.mesh,
+                        m.tendon_start,
+                        m.tendon_guide_type,
+                        self.packed_starts,
+                        self.packed_sizes,
+                        self.roots,
+                        self.workspace.valid,
+                    ],
+                    device=m.device,
+                )
             return
         wp.launch(
             _load_wrap_material,
@@ -1101,7 +1198,13 @@ class WrapMaterial:
             s._tendon_compliance_floor,
         ]
         if not self.parallel:
-            wp.launch(_elastic_wrap_material, dim=self.count, inputs=[*args, self.tendon_ids, 0, 1], device=m.device)
+            wp.launch(
+                _elastic_wrap_material if self.direct_parallel else _elastic_wrap_sweeps,
+                dim=self.count,
+                inputs=[*args, self.tendon_ids, 0, 1],
+                device=m.device,
+                block_dim=self.scalar_block_dim,
+            )
             return
         width = 32 if self.direct_parallel else 1
         group = self.parallel_ids if self.direct_parallel else self.tendon_ids
@@ -1115,6 +1218,7 @@ class WrapMaterial:
                     dim=self.scalar_count,
                     inputs=[*args, self.scalar_ids, 0, 1],
                     device=m.device,
+                    block_dim=self.scalar_block_dim,
                 )
         wp.launch(_elastic_wrap_material, inputs=[*args, group, 1, width], **launch)
         if not self.direct_parallel:

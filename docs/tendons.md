@@ -151,6 +151,14 @@ wraps. Initially, material density on the arc
 interpolates between the two adjoining straight segments' densities, capped at
 one so that slack in a straight segment does not preload the roller in compression.
 
+Elastic wraps add work to the material solve. On an NVIDIA A40, simulating
+4,096 copies of two weights over one roller took 13.9 ms per frame with
+adaptive wraps and 9.5 ms with rigid wraps (XPBD sweeps, 16 substeps,
+8 iterations, CUDA graph replay). The adaptive solver used three pieces per
+roller; fixing the count at three took 12.9 ms. If stretch on the roller is
+negligible for your model, set `wrap_split_count=0` on each roller to use
+the cheaper rigid-wrap path; the straight segments still stretch.
+
 ## Dynamic routing
 
 Setting `dynamic=True` on an internal roller guide lets the solver activate or

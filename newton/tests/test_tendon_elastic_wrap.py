@@ -1301,20 +1301,36 @@ def test_resized_wrap_history(test, device):
         angles = dst.tendon_guide_wrap_angle.numpy()
         angles[rollers] = np.deg2rad([265, 265, 30])
         dst.tendon_guide_wrap_angle.assign(angles)
-        solver._load_tendon_history(dst)
+        if wp.get_device(device).is_cuda:
+            with wp.ScopedCapture(device=device) as capture:
+                solver._load_tendon_history(dst)
+            wp.capture_launch(capture.graph)
+        else:
+            solver._load_tendon_history(dst)
         n = wrap.mesh.cells.numpy()[rollers]
         # At 265 degrees the 1.2 ratio targets 22 pieces; split each of the original eight in three.
         test.assertEqual(n[0], 24)
         test.assertEqual(n[1], 5)
         test.assertLess(n[2], initial[2])
+        # The first roller grew, so the following two chains moved in scratch.
+        sizes = 3 + n
+        np.testing.assert_array_equal(wrap.mesh.start.numpy()[:3], np.cumsum(sizes) - sizes)
+        owners = wrap.mesh.law.segment_tendon.numpy()[: sum(sizes - 1)]
+        np.testing.assert_array_equal(owners, np.repeat(np.arange(3), sizes - 1))
         np.testing.assert_array_equal(wrap.start.numpy()[first + n], old[first + initial])
         solver._save_tendon_history(state)
         mask = wp.array([True, False, False, False], dtype=bool, device=device)
         solver.reset(state, flags=0, world_mask=mask)
         np.testing.assert_array_equal(state._tendon_wrap_split_count.numpy()[rollers], [initial[0], 5, n[2]])
         np.testing.assert_array_equal(wrap.mesh.cells.numpy(), state._tendon_wrap_split_count.numpy())
-        solver._load_tendon_history(saved)
+        dst.assign(saved)
+        if wp.get_device(device).is_cuda:
+            wp.capture_launch(capture.graph)
+        else:
+            solver._load_tendon_history(dst)
         np.testing.assert_array_equal(wrap.mesh.cells.numpy()[rollers], initial)
+        sizes = 3 + initial
+        np.testing.assert_array_equal(wrap.mesh.end.numpy(), np.cumsum(sizes))
         np.testing.assert_array_equal(wrap.start.numpy()[first + initial], old[first + initial])
 
 
