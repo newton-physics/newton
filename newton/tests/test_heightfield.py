@@ -1057,7 +1057,8 @@ class TestHeightfield(unittest.TestCase):
             solver.step(state, model.state(), None, contacts, 1.0 / 240.0)
             count = int(solver.mjw_data.nacon.numpy()[0])
             self.assertGreater(count, 0)
-            return solver.mjw_data.contact.solref.numpy()[:count]
+            # Copy: on CPU, numpy() aliases the buffer that the next step overwrites.
+            return solver.mjw_data.contact.solref.numpy()[:count].copy()
 
         deep = model.state()
         pipeline.collide(deep, contacts)
