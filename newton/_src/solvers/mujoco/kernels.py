@@ -1197,6 +1197,30 @@ def _sync_nacon_count(
     ncollision[0] = 0
 
 
+@wp.kernel(enable_backward=False)
+def copy_kinematic_joint_state_kernel(
+    joints_per_world: int,
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    body_flags: wp.array[wp.int32],
+    joint_q_in: wp.array[wp.float32],
+    joint_qd_in: wp.array[wp.float32],
+    # outputs
+    joint_q: wp.array[wp.float32],
+    joint_qd: wp.array[wp.float32],
+):
+    """Pass the joint state of kinematic bodies through, as :func:`convert_mj_coords_to_warp_kernel` does."""
+    worldid, jntid = wp.tid()
+    joint_id = joints_per_world * worldid + jntid
+    if (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) == 0:
+        return
+    for i in range(joint_q_start[joint_id], joint_q_start[joint_id + 1]):
+        joint_q[i] = joint_q_in[i]
+    for i in range(joint_qd_start[joint_id], joint_qd_start[joint_id + 1]):
+        joint_qd[i] = joint_qd_in[i]
+
+
 @wp.kernel
 def convert_mj_coords_to_warp_kernel(
     qpos: wp.array2d[wp.float32],
@@ -1216,7 +1240,6 @@ def convert_mj_coords_to_warp_kernel(
     joint_qd_in: wp.array[wp.float32],
     mj_q_start: wp.array[wp.int32],
     mj_qd_start: wp.array[wp.int32],
-    kinematic_only: bool,
     # outputs
     joint_q: wp.array[wp.float32],
     joint_qd: wp.array[wp.float32],
@@ -1238,8 +1261,6 @@ def convert_mj_coords_to_warp_kernel(
         wqd_end = joint_qd_start[joint_id + 1]
         for i in range(wqd_i, wqd_end):
             joint_qd[i] = joint_qd_in[i]
-        return
-    if kinematic_only:
         return
 
     # Skip loop joints — they have no MuJoCo qpos/qvel entries

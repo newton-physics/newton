@@ -98,6 +98,7 @@ from .kernels import (
     convert_warp_coords_to_mj_kernel,
     convert_warp_particles_to_mj_kernel,
     copy_actuator_moment_kernel,
+    copy_kinematic_joint_state_kernel,
     copy_qpos_and_detect_tree_change_kernel,
     create_convert_mjw_contacts_to_newton_kernel,
     create_inverse_shape_mapping_kernel,
@@ -7380,34 +7381,51 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 outputs=[observables.qacc_smooth],
                 device=model.device,
             )
-        mujoco_attrs = getattr(model, "mujoco", None)
-        dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
-        wp.launch(
-            convert_mj_coords_to_warp_kernel,
-            dim=(nworld, joints_per_world),
-            inputs=[
-                qpos,
-                qvel,
-                joints_per_world,
-                model.joint_type,
-                model.joint_q_start,
-                model.joint_qd_start,
-                model.joint_dof_dim,
-                model.joint_child,
-                model.joint_X_p,
-                model.joint_X_c,
-                model.body_com,
-                dof_ref,
-                model.body_flags,
-                state_prev.joint_q,
-                state_prev.joint_qd,
-                self.mj_q_start,
-                self.mj_qd_start,
-                not write_joints,
-            ],
-            outputs=[state.joint_q, state.joint_qd],
-            device=model.device,
-        )
+        if write_joints:
+            mujoco_attrs = getattr(model, "mujoco", None)
+            dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
+            wp.launch(
+                convert_mj_coords_to_warp_kernel,
+                dim=(nworld, joints_per_world),
+                inputs=[
+                    qpos,
+                    qvel,
+                    joints_per_world,
+                    model.joint_type,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    model.joint_child,
+                    model.joint_X_p,
+                    model.joint_X_c,
+                    model.body_com,
+                    dof_ref,
+                    model.body_flags,
+                    state_prev.joint_q,
+                    state_prev.joint_qd,
+                    self.mj_q_start,
+                    self.mj_qd_start,
+                ],
+                outputs=[state.joint_q, state.joint_qd],
+                device=model.device,
+            )
+        else:
+            # Only kinematic joints, which the next push reads, are written.
+            wp.launch(
+                copy_kinematic_joint_state_kernel,
+                dim=(nworld, joints_per_world),
+                inputs=[
+                    joints_per_world,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_child,
+                    model.body_flags,
+                    state_prev.joint_q,
+                    state_prev.joint_qd,
+                ],
+                outputs=[state.joint_q, state.joint_qd],
+                device=model.device,
+            )
         if self._particle_qpos_adr.shape[0]:
             wp.launch(
                 convert_mj_particles_to_warp_kernel,
