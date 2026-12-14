@@ -152,6 +152,46 @@ The authored workflow is demonstrated by
 ``python -m newton.examples mpm_granular --from-usd`` and
 ``newton/examples/assets/mpm_sand.usda``.
 
+.. _mpm-collider-materials:
+
+MPM collider materials
+----------------------
+
+Per-shape MPM contact properties use Newton's existing :ref:`custom_attributes`
+USD framework. Call :meth:`newton.solvers.SolverImplicitMPM.register_custom_attributes`
+before :meth:`newton.ModelBuilder.add_usd`, then author these float properties
+directly on a collider prim carrying ``PhysicsCollisionAPI``:
+
+* ``newton:mpm:collider_margin``: surface offset [m]; negative values (default
+  ``-1``) inherit the rigid shape margin.
+* ``newton:mpm:collider_friction``: Coulomb coefficient; negative values (default
+  ``-1``) inherit rigid friction, including its friction mode. An explicit
+  nonnegative value overrides even a frictionless rigid shape.
+* ``newton:mpm:collider_adhesion``: adhesion [Pa], default ``0``.
+* ``newton:mpm:collider_projection_threshold``: allowed penetration before
+  projection [m]; negative values (default ``-1``) use the solver's voxel-scaled
+  default.
+
+For example, this collider retains its rigid contact settings while giving MPM
+a 3 cm margin and a friction coefficient of 0.4:
+
+.. code-block:: usda
+
+    def Cube "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    ) {
+        custom float newton:mpm:collider_margin = 0.03
+        custom float newton:mpm:collider_friction = 0.4
+    }
+
+These solver-specific properties need no additional schema package. They are
+scalar shape overrides, not bound-material or face-subset properties. Values
+use SI units, independently of prim scale; the rigid collider importer supports
+meter/kilogram stages. Zero is an explicit value, not a request for the default.
+Builder composition and replication preserve the attributes. Explicit
+:meth:`~newton.solvers.SolverImplicitMPM.setup_collider` arguments take precedence;
+call that method again to apply later changes to model attributes.
+
 Mapping loaded vertices to authored points
 ------------------------------------------
 

@@ -294,16 +294,19 @@ class _MassApiResolver:
         if values is None or len(values) == 0:
             return None
         problem = None
+        # Same tolerance as newton-usd-schemas' InertiaValidator: 1e-9 relative to the largest
+        # element, so rounding noise on a rank-deficient tensor is not rejected as negative.
+        tolerance = 1e-9 * max((abs(float(v)) for v in values), default=0.0)
         if len(values) != 6:
             problem = f"has {len(values)} elements, expected 6"
         elif not all(math.isfinite(v) for v in values):
             problem = "contains non-finite values"
-        elif any(v < 0.0 for v in values[:3]):
+        elif any(v < -tolerance for v in values[:3]):
             problem = "has negative diagonal elements"
         else:
             ixx, iyy, izz, ixy, ixz, iyz = (float(v) for v in values)
             tensor = np.array([[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=np.float64)
-            if np.any(np.linalg.eigvalsh(tensor) < 0.0):
+            if np.any(np.linalg.eigvalsh(tensor) < -tolerance):
                 problem = "is not positive semidefinite"
             else:
                 return tensor
