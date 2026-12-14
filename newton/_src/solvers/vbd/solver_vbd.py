@@ -44,8 +44,7 @@ from ..solver import SolverBase
 from ..tendon_state import TendonStateMixin
 from ..xpbd import kernels as xpbd_kernels
 from ..xpbd.kernels import apply_joint_forces
-from . import particle_vbd_kernels, rigid_vbd_kernels, vbd_coupling_kernels
-from .contact_predictor import ContactPredictor
+from . import contact_predictor, particle_vbd_kernels, rigid_vbd_kernels, vbd_coupling_kernels
 from .joint_mimic_kernels import (
     JointMimicData,
     accumulate_joint_mimics,
@@ -969,8 +968,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # deterministic modes use the per-particle gather, which needs no atomics.
         self._particle_contact_use_gather = effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
         particle_deterministic_max_records = 0
+        self._predictor_max_records = 0
         coupling_deterministic_max_records = 0
         if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED:
+            # Warp assigns stable rows to the predictor's atomic counter and
+            # reduces up to four particle updates per projected contact.
+            self._predictor_max_records = 4
             if model.attachment_particle_body_count > 0:
                 attachment_particles = model.attachment_particle_body_particle.numpy()
                 attachment_records = int(np.bincount(attachment_particles, minlength=model.particle_count).max())
@@ -979,6 +982,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     attachment_records,
                 )
             if particle_enable_self_contact:
+                self._predictor_max_records = max(
+                    4, particle_vertex_contact_buffer_size, particle_edge_contact_buffer_size
+                )
                 edge_iterations = (
                     particle_edge_contact_buffer_size + NUM_THREADS_PER_COLLISION_PRIMITIVE - 1
                 ) // NUM_THREADS_PER_COLLISION_PRIMITIVE
@@ -1003,6 +1009,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     "fast_math": enable_fast_math,
                 },
                 module=particle_vbd_kernels,
+            )
+            self._set_module_options(
+                {"deterministic": effective_deterministic, "deterministic_max_records": self._predictor_max_records},
+                module=contact_predictor,
             )
         self._set_module_options(
             {
@@ -1094,7 +1104,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_adaptive_initialization = particle_adaptive_initialization
         self._contact_predictor = None
         if particle_adaptive_initialization and model.particle_count:
-            self._contact_predictor = ContactPredictor(self)
+            self._contact_predictor = contact_predictor.ContactPredictor(self)
 
         self._solve_rigid_body_kernel = create_solve_rigid_body(
             model.tendon_count > 0,
@@ -3629,7 +3639,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         ):
             if self._contact_predictor is None:
                 self._raise_if_capturing_resize("particle contact prediction", 0, model.particle_count)
-                self._contact_predictor = ContactPredictor(self)
+                self._contact_predictor = contact_predictor.ContactPredictor(self)
             self._contact_predictor.predict(self, state_in, state_out, contacts, dt)
 
         self._penetration_free_truncation(state_in, contacts)

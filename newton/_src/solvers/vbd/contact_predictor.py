@@ -295,7 +295,7 @@ def _project_contacts(
 @wp.kernel
 def _apply_displacement(displacement: wp.array[wp.vec3], delta: wp.array[wp.vec3]):
     i = wp.tid()
-    displacement[i] += delta[i]
+    displacement[i] = displacement[i] + delta[i]
     delta[i] = wp.vec3()
 
 
@@ -406,6 +406,11 @@ class ContactPredictor:
                 device=device,
             )
         workers = min(model.particle_count * 4, self.capacity)
+        if solver._predictor_max_records:
+            # Bound the per-thread scatter even when rigid contacts grow
+            # beyond the original allocation. Each row has four corners.
+            rows_per_worker = solver._predictor_max_records // 4
+            workers = (self.capacity + rows_per_worker - 1) // rows_per_worker
         self.delta.zero_()
         # A single row converges in one sweep. Self-contact rows share many
         # more corners, so degree relaxation needs more sweeps for a stack.

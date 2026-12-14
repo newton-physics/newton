@@ -35,10 +35,10 @@ def _sheet(builder, height, cells=4, tri_ke=1.0e3, springs=False):
     )
 
 
-def _resting_sheet(device, iterations):
+def _resting_sheet(device, iterations, cells=4):
     """Return a sheet that rests on a ground plane, with its solver and contacts, after 200 steps."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
-    _sheet(builder, 0.0031)
+    _sheet(builder, 0.0031, cells=cells)
     builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, ke=1.0e4, kd=0.0))
     builder.color()
     model = builder.finalize(device=device)
@@ -137,6 +137,7 @@ def test_adaptive_initialization_preserves_self_contact_momentum(test, device):
     solver = newton.solvers.SolverVBD(
         model,
         iterations=1,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
         particle_adaptive_initialization=True,
         particle_enable_self_contact=True,
         particle_self_contact_margin=0.003,
@@ -149,6 +150,10 @@ def test_adaptive_initialization_preserves_self_contact_momentum(test, device):
     state_in.particle_q.assign(x)
     solver._collision_detection_penetration_free(state_in)
     solver._initialize_particles(state_in, state_out, None, _DT)
+    expected = solver.particle_displacements.numpy().copy()
+    state_in.particle_q.assign(x)
+    solver._initialize_particles(state_in, state_out, None, _DT)
+    np.testing.assert_array_equal(solver.particle_displacements.numpy(), expected)
     dz = state_in.particle_q.numpy()[:, 2] - x[:, 2]
     free = -_GRAVITY * _DT * _DT
     test.assertAlmostEqual(float(dz.mean()), free, delta=1.0e-9)
@@ -158,9 +163,16 @@ def test_adaptive_initialization_preserves_self_contact_momentum(test, device):
 
 def test_adaptive_initialization_replays_release_in_graph(test, device):
     """Replay the same graph with the plane present, then with an empty contact list."""
-    _model, solver, pipeline, contacts, state_in, state_out = _resting_sheet(device, iterations=1)
+    _model, solver, pipeline, contacts, state_in, state_out = _resting_sheet(device, iterations=5, cells=16)
     q, qd = wp.clone(state_in.particle_q), wp.clone(state_in.particle_qd)
     pipeline.collide(state_in, contacts)
+    # Compare the 17x17 sheet's resting speed from the same settled state.
+    solver.particle_adaptive_initialization = False
+    solver.step(state_in, state_out, None, contacts, _DT)
+    reference_speed = np.linalg.norm(state_out.particle_qd.numpy()[:, 2])
+    state_in.particle_q.assign(q)
+    state_in.particle_qd.assign(qd)
+    solver.particle_adaptive_initialization = True
     with wp.ScopedCapture(device=device) as capture:
         solver.step(state_in, state_out, None, contacts, _DT)
     for supported in (True, False):
@@ -174,6 +186,8 @@ def test_adaptive_initialization_replays_release_in_graph(test, device):
         state_in.particle_qd.assign(qd)
         wp.capture_launch(capture.graph)
         np.testing.assert_array_equal(state_out.particle_q.numpy(), expected)
+        if supported:
+            test.assertLessEqual(np.linalg.norm(state_out.particle_qd.numpy()[:, 2]), reference_speed)
         expected_vz = 0.0 if supported else -_GRAVITY * _DT
         np.testing.assert_allclose(state_out.particle_qd.numpy()[:, 2], expected_vz, atol=1.0e-5)
 
