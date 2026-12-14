@@ -538,8 +538,10 @@ class HydroelasticSDF:
         generate_damping: bool = False
         """Whether to generate hydroelastic contact damping from shape ``kd / ke``.
 
-        False preserves each solver's damping fallback. Set this when constructing
-        the pipeline; explicit penalty solvers may need smaller timesteps when enabled.
+        False exports zero damping. The :ref:`MuJoCo hydroelastic patch response
+        <mujoco-hydroelastic-patch-response>` honors this as zero material damping.
+        Set this when constructing the pipeline; explicit penalty solvers may need
+        smaller timesteps when enabled.
         See :ref:`hydroelastic damping <hydroelastic-contact-damping>`.
         """
 
@@ -683,9 +685,10 @@ class HydroelasticSDF:
             self.max_num_face_contacts = max(int(face_contact_budget), 64)
             if deterministic:
                 max_det_contacts = (1 << int(CONTACT_ID_BITS)) - 1
-                # Contact IDs cannot represent a larger deterministic buffer.
-                # Bound the conservative estimate; runtime overflow reporting
-                # still catches a scene that genuinely reaches this limit.
+                # Keep the conservative estimate within the 20-bit contact IDs of the
+                # default deterministic packing, which a larger buffer would widen;
+                # runtime overflow reporting still catches a scene that genuinely
+                # reaches this limit.
                 self.max_num_face_contacts = min(self.max_num_face_contacts, max_det_contacts)
             self.grid_size = min(self.config.grid_size, self.max_num_face_contacts)
 
@@ -1036,6 +1039,10 @@ class HydroelasticSDF:
 
         # Poll infrequently to avoid per-step host sync overhead while still surfacing
         # dropped-contact conditions outside stdout-captured environments.
+        # The poll reads device memory, which a CUDA graph capture does not allow.
+        # Captured passes are not counted; the next eager poll reads their counters.
+        if wp.get_device(self.device).is_capturing:
+            return
         self._launch_counter += 1
         if self._launch_counter % self._host_warning_poll_interval == 0:
             hashtable_failures = int(self.contact_reduction.reducer.ht_insert_failures.numpy()[0])

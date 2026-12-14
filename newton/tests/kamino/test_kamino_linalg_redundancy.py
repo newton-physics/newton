@@ -322,6 +322,87 @@ class TestRedundantRowCheck(NewtonTestCase):
         problem.detect(shift, reuse=True)
         self.assertEqual(int(shift.pivot_rows.numpy()[0]), 0)
 
+    def test_09_scratch_of_the_caller(self):
+        """Check that the checks give the same result in wider scratch arrays of the caller, whatever their content."""
+        problem = self.problem
+        size = (problem.max_rows + 7) ** 2
+        factor = wp.full((3, size), np.nan, dtype=wp.float32, device=self.device)
+        block = wp.full((3, size), np.nan, dtype=wp.float32, device=self.device)
+        shift = RedundantRowShift(
+            3,
+            problem.max_rows,
+            threshold=1e-5,
+            check=True,
+            factor_scratch=factor,
+            block_scratch=block,
+            device=self.device,
+        )
+        self.assertIs(shift._factor, factor)
+        self.assertIs(shift._ordered_block, block)
+        problem.detect(shift)
+        np.testing.assert_array_equal(shift.shifted.numpy(), self.reference)
+        np.testing.assert_array_equal(shift._reference.numpy(), self.shift._reference.numpy())
+
+        # Check that keeping a redundant row still fails the check, and that the valid rows pass it again
+        flags = self.reference.copy()
+        flags[1, np.flatnonzero(flags[1])[0]] = 0
+        shift.shifted.assign(flags)
+        problem.detect(shift, reuse=True)
+        np.testing.assert_array_equal(shift.pivot_rows.numpy() > 0, [False, True, False])
+        np.testing.assert_array_equal(shift.shifted.numpy(), self.reference)
+        problem.detect(shift, reuse=True)
+        np.testing.assert_array_equal(shift.pivot_rows.numpy(), [0, 0, 0])
+
+        # Check that loading matrices overlapping the scratch is rejected, but not empty ones
+        with self.assertRaises(ValueError):
+            shift.load(problem.dim, problem.row_offset, problem.rows, factor)
+        empty = wp.array(ptr=factor.ptr + 4, shape=(3, 0), dtype=wp.float32, device=self.device)
+        no_rows = wp.zeros(3, dtype=wp.int32, device=self.device)
+        shift.load(problem.dim, problem.row_offset, no_rows, empty)
+
+        # Check the overlap of strided matrices from their strides, rejecting a transposed matrix overlapping the
+        # scratch but not an adjacent one
+        pool = wp.zeros(16, dtype=wp.float32, device=self.device)
+        rows = wp.full(2, 2, dtype=wp.int32, device=self.device)
+        offsets = wp.zeros(2, dtype=wp.int32, device=self.device)
+        transposed = pool[:8].reshape((4, 2)).transpose()
+        for start, overlaps in ((4, True), (8, False)):
+            with self.subTest(scratch_start=start):
+                scratch = pool[start : start + 8].reshape((2, 4))
+                strided = RedundantRowShift(
+                    2, 2, threshold=1e-5, check=True, factor_scratch=scratch, device=self.device
+                )
+                if overlaps:
+                    with self.assertRaises(ValueError):
+                        strided.load(rows, offsets, rows, transposed, shift_matrix=False)
+                else:
+                    strided.load(rows, offsets, rows, transposed, shift_matrix=False)
+
+        # Check that scratch arrays without checks are rejected
+        with self.assertRaises(ValueError):
+            RedundantRowShift(3, problem.max_rows, threshold=1e-5, factor_scratch=factor, device=self.device)
+
+        # Check that scratch arrays empty, too small, of another batch size, or overlapping are rejected
+        rows = problem.max_rows
+        alias = wp.array(ptr=factor.ptr + 4, shape=(3, size - 1), dtype=wp.float32, device=self.device)
+        for name, factor_scratch, block_scratch in (
+            ("empty", wp.zeros((3, 0), dtype=wp.float32, device=self.device), block),
+            ("small", wp.zeros((3, rows * rows - 1), dtype=wp.float32, device=self.device), None),
+            ("batch", wp.zeros((2, rows * rows), dtype=wp.float32, device=self.device), None),
+            ("shared", factor, factor),
+            ("overlapping", factor, alias),
+        ):
+            with self.subTest(scratch=name), self.assertRaises(ValueError):
+                RedundantRowShift(
+                    3,
+                    rows,
+                    threshold=1e-5,
+                    check=True,
+                    factor_scratch=factor_scratch,
+                    block_scratch=block_scratch,
+                    device=self.device,
+                )
+
 
 if __name__ == "__main__":
     newton.utils.setup_console_logging()

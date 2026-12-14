@@ -28,7 +28,6 @@ from .joints import (
     JointsData,
     JointsModel,
 )
-from .materials import MaterialManager, MaterialPairsModel, MaterialsModel
 from .size import SizeKamino
 from .state import StateKamino
 from .time import TimeData, TimeModel
@@ -539,18 +538,6 @@ class ModelKamino:
     geoms: GeometriesModel | None = None
     """The geometries model container holding all geometry entities in the model."""
 
-    materials: MaterialsModel | None = None
-    """
-    The materials model container holding all material entities in the model.
-    The materials data is currently defined globally to be shared by all worlds.
-    """
-
-    material_pairs: MaterialPairsModel | None = None
-    """
-    The material pairs model container holding all material pairs in the model.
-    The material-pairs data is currently defined globally to be shared by all worlds.
-    """
-
     ###
     # Properties
     ###
@@ -571,7 +558,6 @@ class ModelKamino:
 
     def data(
         self,
-        joint_wrenches: bool = False,
         requires_grad: bool = False,
         device: wp.DeviceLike = None,
     ) -> DataKamino:
@@ -579,7 +565,6 @@ class ModelKamino:
         Creates a model data container with the initial state of the model entities.
 
         Args:
-            joint_wrenches: Whether to include joint wrenches in the model data. Defaults to ``False``.
             requires_grad: Whether the model data should require gradients. Defaults to ``False``.
             device: The device to create the model data on. If not specified, the model's device is used.
         """
@@ -662,21 +647,6 @@ class ModelKamino:
                 q_j_ref=wp.clone(self.joints.q_j_0, requires_grad=requires_grad),
                 dq_j_ref=wp.clone(self.joints.dq_j_0, requires_grad=requires_grad),
                 tau_j_ref=wp.zeros(shape=njdofs, dtype=wp.float32, requires_grad=requires_grad),
-                j_w_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
-                j_w_c_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
-                j_w_f_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
-                j_w_a_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
-                j_w_l_j=wp.zeros(shape=nj, dtype=wp.spatial_vectorf, requires_grad=requires_grad)
-                if joint_wrenches
-                else None,
             )
 
             # Construct the geometries data from the model's initial state
@@ -763,7 +733,6 @@ class ModelKamino:
     def from_newton(
         model: Model | ModelView,
         *,
-        include_shape_contact_pairs: bool = True,
         kinematic_only_immovable: bool = False,
     ) -> ModelKamino:
         """
@@ -771,8 +740,6 @@ class ModelKamino:
 
         Args:
             model: The source :class:`newton.Model` instance to be converted.
-            include_shape_contact_pairs: Include explicit collision-pair identities.
-                Required for primitive or explicit collision detection. Defaults to `True`.
             kinematic_only_immovable: Whether only KINEMATIC bodies are immovable, see
                 :func:`convert_rigid_bodies`. Defaults to `False`.
 
@@ -823,9 +790,6 @@ class ModelKamino:
                         wp.array(arr_start_np, dtype=wp.int32, device=model.device),
                     )
 
-        # Initialize materials manager
-        materials_manager = MaterialManager()
-
         ###
         # Model Attributes
         ###
@@ -862,13 +826,7 @@ class ModelKamino:
                 model=conversion_model,
                 model_size=model_size,
                 model_bodies=model_bodies,
-                materials_manager=materials_manager,
-                include_shape_contact_pairs=include_shape_contact_pairs,
             )
-
-            # Materials
-            model_materials = materials_manager.make_materials_model()
-            model_material_pairs = materials_manager.make_material_pairs_model()
 
         # Construct and return the new ModelKamino instance
         return ModelKamino(
@@ -882,6 +840,4 @@ class ModelKamino:
             bodies=model_bodies,
             joints=model_joints,
             geoms=model_geoms,
-            materials=model_materials,
-            material_pairs=model_material_pairs,
         )

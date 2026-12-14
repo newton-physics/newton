@@ -812,9 +812,19 @@ class LDLBlockSparseSolver(DirectSolver):
             device=self.device,
         )
 
-    def _solve_impl(self, b: wp.array[wp.float32], x: wp.array[wp.float32]) -> None:
+    def _solve_impl(
+        self, b: wp.array[wp.float32], x: wp.array[wp.float32], active_dim: wp.array[wp.int32] | None = None
+    ) -> None:
         """Solve one packed vector per world using the current L D L transpose factors."""
-        self.solve_matrix(b, x, offsets=self.operator.info.vio, strides=self._ones, columns=self._ones, max_columns=1)
+        self.solve_matrix(
+            b,
+            x,
+            offsets=self.operator.info.vio,
+            strides=self._ones,
+            columns=self._ones,
+            max_columns=1,
+            active_dim=active_dim,
+        )
 
     def _solve_inplace_impl(self, x: wp.array[wp.float32]) -> None:
         """Replace each packed vector with its solution using the current factorization."""

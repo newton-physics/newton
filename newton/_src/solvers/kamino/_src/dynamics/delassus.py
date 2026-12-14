@@ -60,8 +60,6 @@ Typical usage example:
     delassus.solve(b=rhs, x=solution)
 """
 
-from __future__ import annotations
-
 import copy
 import functools
 from typing import Any
@@ -693,8 +691,7 @@ def _make_merge_preconditioner_kernel(block_type: BlockDType):
 
         global_block_idx = nzb_start[mat_id] + block_idx
         block_coord = nzb_coords[global_block_idx]
-        # Referenced in the body so Warp can resolve the deferred annotation.
-        block = block_warp_type(nzb_values[global_block_idx])
+        block = nzb_values[global_block_idx]
 
         if wp.static(n_block_rows == 1):
             vec_coord = block_coord[0] + row_start[mat_id]
@@ -1665,13 +1662,15 @@ class DelassusOperator:
         # Perform the Cholesky factorization
         self._solver.compute(A=self._operator.mat)
 
-    def solve(self, v: wp.array[wp.float32], x: wp.array[wp.float32]):
+    def solve(self, v: wp.array[wp.float32], x: wp.array[wp.float32], active_dim: wp.array[wp.int32] | None = None):
         """
         Solves the linear system D * x = v using the Cholesky factorization.
 
         Args:
             v: The right-hand side vector of the linear system.
             x: The array to hold the solution.
+            active_dim: Optional per-world dimensions, for direct solvers. A world with a zero entry
+                is skipped and keeps its ``x``; otherwise the entry must equal the world's ``info.dim``.
 
         Raises:
             ValueError: If the Delassus matrix is not allocated or the factorizer is not available.
@@ -1686,6 +1685,8 @@ class DelassusOperator:
             raise ValueError("A linear system solver is not available. Allocate with solver=LINEAR_SOLVER_TYPE.")
 
         # Solve the linear system using the factorized matrix
+        if active_dim is not None:
+            return self._solver.solve(b=v, x=x, active_dim=active_dim)
         return self._solver.solve(b=v, x=x)
 
     def solve_inplace(self, x: wp.array[wp.float32]):

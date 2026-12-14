@@ -9,8 +9,6 @@ the original bounds and projection law before replacing the original solve.
 Rejected worlds retain their original inputs for ordinary PGS.
 """
 
-from __future__ import annotations
-
 import numpy as np
 import warp as wp
 

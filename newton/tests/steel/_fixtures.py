@@ -249,7 +249,7 @@ def run_fixture(
             flags = model.body_flags.numpy()
             flags[body] |= int(newton.BodyFlags.KINEMATIC)
             model.body_flags.assign(flags)
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=32)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=32, include_static_kinematic_pairs=True)
         model.rigid_contact_max = 32
         contacts = pipeline.contacts()
         for name in ("rigid_contact_stiffness", "rigid_contact_damping", "rigid_contact_friction"):
@@ -585,7 +585,7 @@ def _patch_fixture(
         shape_transform=wp.array([wp.transform_identity()] * len(shape_bodies), dtype=wp.transform, device=device),
         shape_scale=wp.ones(len(shape_bodies), dtype=wp.vec3, device=device),
         shape_type=wp.zeros(len(shape_bodies), dtype=int, device=device),
-        shape_source_ptr=wp.zeros(len(shape_bodies), dtype=wp.uint64, device=device),
+        shape_source_ptr=wp.zeros(len(shape_bodies), dtype=wp.handle, device=device),
         shape_margin=wp.zeros(len(shape_bodies), dtype=float, device=device),
         shape_gap=wp.zeros(len(shape_bodies), dtype=float, device=device),
         shape_is_solid=wp.ones(len(shape_bodies), dtype=bool, device=device),
