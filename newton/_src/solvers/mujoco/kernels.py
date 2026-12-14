@@ -2241,6 +2241,11 @@ def apply_mjc_body_f_kernel(
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_flags: wp.array[wp.int32],
     body_f: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    gravity_enabled: int,
     # outputs
     xfrc_applied: wp.array2d[wp.spatial_vector],
 ):
@@ -2249,6 +2254,11 @@ def apply_mjc_body_f_kernel(
         mjc_body_to_newton,
         body_flags,
         body_f,
+        body_mass,
+        body_gravity_scale,
+        gravity,
+        option_world,
+        gravity_enabled,
         xfrc_applied,
         world,
         mjc_body,
@@ -4559,6 +4569,11 @@ def push_inputs_to_mjwarp_kernel(
     qfrc_applied: wp.array2d[wp.float32],
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_f: wp.array[wp.spatial_vector],
+    body_mass: wp.array[float],
+    body_gravity_scale: wp.array[wp.float32],
+    gravity: wp.array[wp.vec3],
+    option_world: int,
+    gravity_enabled: int,
     xfrc_applied: wp.array2d[wp.spatial_vector],
     body_free_qd_start: wp.array[wp.int32],
     mjc_actuator_ctrl_source: wp.array[wp.int32],
@@ -4635,7 +4650,19 @@ def push_inputs_to_mjwarp_kernel(
                 tid,
             )
     if tid < nbody:
-        apply_mjc_body_f_func(mjc_body_to_newton, body_flags, body_f, xfrc_applied, worldid, tid)
+        apply_mjc_body_f_func(
+            mjc_body_to_newton,
+            body_flags,
+            body_f,
+            body_mass,
+            body_gravity_scale,
+            gravity,
+            option_world,
+            gravity_enabled,
+            xfrc_applied,
+            worldid,
+            tid,
+        )
         if has_joint_f:
             apply_mjc_free_joint_f_to_body_f_func(
                 mjc_body_to_newton, body_flags, body_free_qd_start, joint_f, xfrc_applied, worldid, tid
