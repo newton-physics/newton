@@ -986,6 +986,20 @@ def parse_mjcf(
             attrib["ctrllimited"] = "true"
         return attrib
 
+    def shortcut_default_resets(element: ET.Element) -> dict[str, str]:
+        # Native shortcuts in a default class overwrite shared limits that later siblings inherit.
+        resets = {}
+        saturation = element.get("saturation", "").split() if element.tag == "dcmotor" else []
+        if saturation:
+            torque = abs(float(saturation[0]))
+            limited = torque > 0.0
+            resets["forcerange"] = f"{-torque} {torque}" if limited else "0 0"
+            resets["forcelimited"] = "true" if limited else "auto"
+        inheritrange = element.get("inheritrange", "").split() if element.tag in {"position", "pid"} else []
+        if inheritrange and float(inheritrange[0]) > 0.0:
+            resets["ctrlrange"] = "0 0"
+        return resets
+
     def parse_default(node, parent):
         nonlocal class_parent
         nonlocal class_children
@@ -1008,6 +1022,7 @@ def parse_mjcf(
                 defaults = class_defaults[class_name]
                 attrib = actuator_attrib(child)
                 shared = {key: value for key, value in attrib.items() if key in _SHARED_ACTUATOR_DEFAULTS}
+                shared |= shortcut_default_resets(child)
                 defaults["actuator"] = merge_attrib(defaults.get("actuator", {}), shared, tag="actuator")
                 defaults[child.tag] = {
                     key: value for key, value in attrib.items() if key not in _SHARED_ACTUATOR_DEFAULTS
