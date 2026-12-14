@@ -512,11 +512,8 @@ class DRLegsBenchmarkWorkload:
         # Pin the deployed RL settings without importing its PyTorch-dependent module.
         config = newton.solvers.SolverKamino.Config(
             sparse_jacobian=True,
-            use_collision_detector=True,
             integrator="moreau",
         )
-        config.collision_detector.pipeline = "unified"
-        config.collision_detector.max_contacts_per_pair = 8
         config.constraints.alpha = 0.1
         config.padmm.primal_tolerance = 1e-4
         config.padmm.dual_tolerance = 1e-4
@@ -528,7 +525,7 @@ class DRLegsBenchmarkWorkload:
         config.padmm.contact_warmstart_method = "geom_pair_net_force"
         config.padmm.use_graph_conditionals = False
         config.dynamics.linear_solver_type = "LLTBRCM"
-        return newton.solvers.SolverKamino(model, config=config)
+        return newton.solvers.SolverKamino(model, config=config, collision_pipeline=newton.CollisionPipeline(model))
 
 
 if __name__ == "__main__":

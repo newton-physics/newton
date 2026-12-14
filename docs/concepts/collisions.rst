@@ -1145,7 +1145,8 @@ recovery contact. VBD can support an external load while limiting the outward
 correction per step using a temporary hard normal constraint. Steel bounds
 the penetration used for its corrective velocity and skips restitution on
 recovery contacts. The semi-implicit and Featherstone solvers use a bounded
-penetration depth for the elastic contact force.
+penetration depth for the elastic contact force. Kamino and Style3D have no
+recovery-specific handling and resolve these contacts like any other.
 MuJoCo Warp with Newton contacts temporarily
 uses recovery stiffness and damping to limit its separation speed, then resumes
 the ordinary contact material response. Hydroelastic pairs follow the
@@ -2249,219 +2250,18 @@ storage is allocated explicitly.
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
 
-.. _Hydroelastic Contacts:
+.. _hydroelastic-contacts-overview:
 
 Hydroelastic Contacts
 ---------------------
 
-Hydroelastic contacts are an **opt-in** feature that generates contact areas (not just points) using SDF-based collision detection. This provides more realistic and continuous force distribution, particularly useful for robotic manipulation scenarios.
-
-**Default behavior (hydroelastic disabled):**
-
-When ``is_hydroelastic=False`` (default), shapes use **hard SDF contacts** - point contacts computed from SDF distance queries. This is efficient and suitable for most rigid body simulations.
-
-**Opt-in hydroelastic behavior:**
-
-When ``is_hydroelastic=True`` on **both** shapes in a pair, the system generates distributed contact areas instead of point contacts. This is useful for:
-
-- More stable and continuous contact forces for non-convex shape interactions
-- Better force distribution across large contact patches
-- Realistic friction behavior for flat-on-flat contacts
-
-**Requirements:**
-
-- Both shapes in a pair must have ``is_hydroelastic=True``
-- Shapes must have SDF data available:
-  - mesh shapes: call ``mesh.build_sdf(...)``
-  - primitive shapes: use ``sdf_max_resolution`` or ``sdf_target_voxel_size`` in ``ShapeConfig``
-- For non-unit shape scale, the attached SDF must be scale-baked
-- Only volumetric shapes supported (not planes, heightfields, or non-watertight meshes)
-
-.. testcode:: hydroelastic
-
-    builder = newton.ModelBuilder()
-    body = builder.add_body()
-    cfg = builder.ShapeConfig(
-        is_hydroelastic=True,   # Opt-in to hydroelastic contacts
-        sdf_max_resolution=64,  # Required for hydroelastic
-        kh=1.0e11,              # Contact stiffness
-    )
-    builder.add_shape_box(body, hx=0.5, hy=0.5, hz=0.5, cfg=cfg)
-
-**How it works:**
-
-1. Newton subtracts each shape's margin from its world-space SDF value so the
-   contact calculation uses the margin-inflated surfaces.
-2. Newton defines the pair separation as
-   ``d = (sdf_a - margin_a) + (sdf_b - margin_b)``.
-3. Marching cubes extracts the pressure-balanced contact surface.
-4. Contact points are distributed across the surface area.
-5. Optional contact reduction selects representative points without changing
-   their contact band.
-
-Hydroelastic contacts use the same three margin-and-gap bands described in
-:ref:`margin-and-gap semantics <margin-gap-semantics>`:
-
-.. list-table::
-   :header-rows: 1
-
-   * - Pair separation
-     - Result
-   * - ``d < 0``
-     - Active hydroelastic contact with pressure force.
-   * - ``0 <= d <= gap_a + gap_b``
-     - Speculative contact with no current pressure force.
-   * - ``d > gap_a + gap_b``
-     - No contact.
-
-Contacts in the gap region are speculative. Their separation is nonnegative,
-so they do not produce force in the current state. Newton assigns them a contact
-stiffness from the two materials' hydroelastic stiffness and a fixed
-activation area of 0.01 m\ :sup:`2`.
-
-To recover the closest equivalent of the earlier geometric-surface behavior,
-set both ``margin=0.0`` and ``gap=0.0`` on the participating shapes. This is a
-behavioral compatibility setting, not a guarantee of identical contact count
-or ordering. Set ``gap`` explicitly: ``gap=None`` inherits
-``builder.rigid_gap``, which is nonzero by default.
-
-The inherited default is ``builder.rigid_gap=0.1``. A nonzero gap asks Newton
-to generate force-free speculative contacts, which still use contact-buffer
-memory and collision-processing time. Set ``gap=0.0`` explicitly when a solver
-does not use speculative contacts or when that extra detection band is not
-needed.
-
-**Hydroelastic stiffness (kh):**
-
-The ``kh`` parameter on each shape controls area-dependent contact stiffness.
-For a pair, the material slope is the series combination
-``k_eff = k_a * k_b / (k_a + k_b)``. Tune this for desired penetration behavior.
-
-.. _hydroelastic-contact-damping:
-
-**Hydroelastic damping:**
-
-Hydroelastic contacts generate zero damping by default. MuJoCo normally
-selects damping automatically; its opted-in :ref:`mujoco-hydroelastic-patch-response`
-preserves zero damping. SemiImplicit and Featherstone use the shape damping.
-Opt in when constructing the pipeline:
-
-.. code-block:: python
-
-    from newton.geometry import HydroelasticSDF
-
-    pipeline = newton.CollisionPipeline(
-        model,
-        sdf_hydroelastic_config=HydroelasticSDF.Config(generate_damping=True),
-    )
-
-This experimental option applies to all hydroelastic pairs in the pipeline.
-It is a runtime pipeline setting; shape gains can still be authored in USD.
-Rebuild the pipeline to change the option.
-
-When enabled, the pipeline writes damping to :attr:`Contacts.rigid_contact_damping`
-for penetrating hydroelastic contacts. Each shape contributes
-``tau = max(kd, 0) / ke`` when ``ke > 0``, or zero otherwise. The two times add,
-and each contact receives its stiffness times that sum. Separated speculative
-contacts receive zero damping. Ordinary contacts are unaffected.
-
-The default ``ke=2500`` and ``kd=100`` give a pair time of 0.08 s. Tune ``kh``
-for stiffness and ``kd / ke`` for damping. Custom pressure laws and reduced
-contacts use their exported stiffness; this does not establish their solver
-convergence or preserve all damping moments after reduction.
-
-Outside the :ref:`mujoco-hydroelastic-patch-response`, MuJoCo's Euler, RK4,
-implicit, and implicitfast paths cap excessive damping when ``refsafe`` is
-enabled, preserving stiffness when the timestep can resolve it. Contacts that
-are too stiff for the timestep can still soften. See
-:ref:`mujoco-contact-solref-conversion` for details.
-
-SemiImplicit and Featherstone apply the generated damping explicitly. Large
-coefficients can cause excessive rebound unless the timestep is reduced.
-Leaving ``generate_damping=False`` preserves their previous shape-damping
-fallback without changing ``kd``. Solver-specific overrides still apply.
-
-**Custom pressure laws:**
-
-The contact patch is the iso-pressure surface ``p_a == p_b``. ``signed_depth``
-is the shape-margin-adjusted SDF value and follows the SDF sign convention:
-negative inside the inflated surface, positive outside.
-The default linear law ``p = -kh * signed_depth`` is positive when penetrating
-and continues with negative pressure values just outside the surface. Supply
-``pressure_func`` and ``pressure_data`` on :class:`~geometry.HydroelasticSDF.Config`
-to use a different law, for example a stiffer-with-depth response.
-
-The callback is evaluated on both sides of the contact boundary during
-iso-voxel pruning and marching-cubes interpolation, so it must be finite and
-monotone non-increasing for every ``signed_depth`` value that can be sampled.
-Do not clip the non-contact side to zero with ``wp.max(-signed_depth, 0.0)``.
-When two shapes have different stiffnesses, the pressure-balance surface can
-pass through a thin outside region; a flat zero-pressure segment can move or
-remove that crossing. Extend the law into the non-contact side instead:
-
-.. code-block:: python
-
-    @wp.struct
-    class PowerPressureData:
-        shape_kh: wp.array[wp.float32]
-        depth_ref_m: wp.float32
-        exponent: wp.float32
-
-    @wp.func
-    def power_pressure(signed_depth: wp.float32, shape_idx: wp.int32, data: PowerPressureData) -> wp.float32:
-        kh = data.shape_kh[shape_idx]
-        if signed_depth >= 0.0:
-            return -kh * signed_depth
-        depth = -signed_depth
-        return kh * data.depth_ref_m * wp.pow(depth / data.depth_ref_m, data.exponent)
-
-    model = builder.finalize()
-    data = PowerPressureData()
-    data.shape_kh = model.shape_material_kh
-    data.depth_ref_m = 0.001
-    data.exponent = 2.0
-    config = HydroelasticSDF.Config(pressure_func=power_pressure, pressure_data=data)
-
-If ``pressure_data`` stores finalized model arrays such as
-``model.shape_material_kh``, build the config after ``builder.finalize()``.
-The ``shape_idx`` argument passed to the callback indexes those finalized model
-shape arrays directly. For simple power laws, avoid fitting both ``kh`` and an
-additional gain unless you intentionally want a redundant parameterization: only
-their product affects the resulting pressure.
-When contact reduction is enabled, Newton reduces contacts after evaluating the
-same pressure law on the hydroelastic faces; no separate linear stiffness law is
-applied to reduced penetrating contacts. The evaluated pressure is stored once
-per buffered face because the pair separation does not contain either shape's
-individual SDF depth. Speculative contacts do not use this stored pressure;
-their activation stiffness uses the declared ``kh`` values and a fixed
-activation area of 0.01 m\ :sup:`2`.
-
-See :github:`newton/examples/contacts/example_nut_bolt_hydro.py` for a worked
-example.
-
-Contact reduction options for hydroelastic contacts are configured via :class:`~geometry.HydroelasticSDF.Config` (see :ref:`Contact Reduction`).
-
-Hydroelastic memory can be tuned with ``buffer_fraction`` on
-:class:`~geometry.HydroelasticSDF.Config`. This scales broadphase, iso-refinement,
-and hydroelastic face-contact buffer allocations from their default estimated
-capacities. Lower values reduce memory usage but also reduce overflow headroom.
-
-.. testcode:: hydro-buffer
-
-    from newton.geometry import HydroelasticSDF
-
-    config = HydroelasticSDF.Config(
-        reduce_contacts=True,
-        buffer_fraction=0.2,  # 20% of default estimates (default: 1.0)
-    )
-
-The default ``buffer_fraction`` is ``1.0``, which uses the default capacity
-estimates. Lowering it reduces GPU memory usage but may cause overflow in dense contact scenes.
-If runtime overflow warnings appear, increase ``buffer_fraction`` (or stage-specific
-``buffer_mult_*`` values) until warnings disappear in your target scenes.
-In deterministic mode, the final iso-voxel buffer has a hard fingerprint-safe
-capacity limit that these settings cannot raise. If that limit overflows, reduce
-the SDF resolution or disable deterministic mode.
+Hydroelastic contacts are an opt-in contact model for shapes with SDFs. Instead
+of a few contact points, they generate a contact surface where the pressure
+fields of both shapes balance and distribute the force over it, which gives
+smoother forces for manipulation, flat-on-flat contacts, and intricate
+non-convex geometry. Enable them with ``is_hydroelastic=True`` on both shapes of
+a pair. See :doc:`hydroelastic` for how they work, how to enable them, and how
+to tune them.
 
 .. _Contact Material Properties:
 
@@ -2557,10 +2357,11 @@ explicit contact pair decides instead) and then combines the coefficients of
 both shapes by the solver's usual rule, so torsional and rolling coefficients
 take effect only in contacts where a shape's mode enables them. A
 ``SLIDING_ROLLING`` ball on a ``SLIDING`` ground, for example, gets rolling
-resistance but no torsional friction, whatever the ground's ``mu_torsional``
-(for :class:`~newton.solvers.SolverMuJoCo`, see :ref:`mujoco-friction-modes`).
-A rigid contact is only frictionless
-when both shapes are ``NONE``. Particles have no mode and count as ``NONE``,
+resistance but no torsional friction, whatever the ground's ``mu_torsional``.
+A contact can also be frictionless when the solver resolves every enabled
+coefficient to zero. See
+:ref:`mujoco-friction-modes` for how MuJoCo handles zero coefficients.
+Particles have no mode and count as ``NONE``,
 so particle contacts follow the shape's mode, and torsional and rolling
 friction do not act on them because particles do not rotate
 (:class:`~newton.solvers.SolverMuJoCo` flexes keep sliding friction, see
@@ -2858,6 +2659,29 @@ The overhead is small: fingerprint storage per contact, modified packing in
 the reduction, and one radix sort + gather pass per frame.  The sort is
 fully CUDA-graph-capturable.
 
+The reduction packs a 22-bit score, the 22-bit fingerprint and a 20-bit contact
+buffer index into one 64-bit value.  A contact buffer of more than 1,048,575
+contacts (``max_triangle_pairs``, for example 1024 worlds at 2000 contacts
+each) widens the index by one bit per doubling and drops as many low bits of
+the score. Such a buffer also keeps a 23-bit fingerprint, which costs the score
+one more bit. The relative quantization step for depth and voxel scores grows
+from about ``2**-11`` with 21-bit indices to ``2**-8`` with 24-bit indices.
+Prioritized spatial scores reserve one more bit for inner/outer priority, so
+their step grows from about ``2**-10`` to ``2**-7`` over the same range.
+The fingerprint breaks ties when scores quantize to the same value.
+Buffers of up to 1,048,575 contacts use the original packing. The largest
+deterministic buffer is 16,777,215 contacts.
+
+Contact paths build fingerprints of up to 23 bits, the width of the sort
+sub-key below. A mesh triangle contact from the convex contact generators
+stores ``((tri_idx << 1) | 1) << 3`` plus a contact index of up to 3 bits, so
+its fingerprint is unique for meshes of up to 524,288 triangles. The 22-bit
+fingerprint of the original packing is unique for up to 262,144 triangles.
+Within these limits the contacts are repeatable from run to run. Beyond them,
+two contacts can share a fingerprint. If they also quantize to the same score,
+the buffer index picks the reduction winner, and if they share a shape pair and
+sub-key, the sort keeps them in buffer order. Both can vary between runs.
+
 The key keeps bit 63 clear, so the two shape indices and the sub-key share 63
 bits.  Models with only primitive and convex shapes use a 3-bit sub-key, which
 leaves room for ``2**30`` shapes.  Models with meshes, heightfields,
@@ -3121,11 +2945,14 @@ This loop assumes an even ``sim_substeps``. For odd counts, see
 Solver Integration
 ------------------
 
-Newton's collision pipeline works with all built-in solvers
-(:class:`~solvers.SolverXPBD`, :class:`~solvers.SolverVBD`,
+Newton's collision pipeline works with the built-in solvers that consume
+contacts (:class:`~solvers.SolverXPBD`, :class:`~solvers.SolverVBD`,
 :class:`~solvers.SolverSemiImplicit`, :class:`~solvers.SolverFeatherstone`,
-:class:`~solvers.SolverMuJoCo`). Pass the :class:`~Contacts`
-object to :meth:`~solvers.SolverBase.step`:
+:class:`~solvers.SolverMuJoCo`, :class:`~solvers.SolverSteel`,
+:class:`~solvers.SolverKamino`, and :class:`~solvers.SolverStyle3D`);
+:class:`~solvers.SolverImplicitMPM` handles collisions internally and does not
+use them. Pass the :class:`~Contacts` object to
+:meth:`~solvers.SolverBase.step`:
 
 .. code-block:: python
 

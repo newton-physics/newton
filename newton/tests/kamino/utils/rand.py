@@ -3,8 +3,6 @@
 
 """Unit-test utilities for generating random linear system and factorization problems."""
 
-from __future__ import annotations
-
 import numpy as np
 import warp as wp
 
@@ -180,14 +178,7 @@ class RandomProblemLDLT:
         device: wp.DeviceLike = None,
         lower: bool = True,
     ):
-        # Attempt to import scipy.linalg, which is required
-        # for the LDLT decomposition and reference solutions
-        try:
-            import scipy.linalg
-        except ImportError as e:
-            raise ImportError(
-                "scipy is required for RandomProblemLDLT but is not installed. install with: pip install scipy"
-            ) from e
+        import scipy.linalg
 
         # Check input data to ensure they are indeed lists of numpy arrays
         if A is not None:
@@ -410,18 +401,10 @@ def _solve_ldlt_lower_numpy(
     Returns:
         np.ndarray: The solution vector x.
     """
-    # Attempt to import scipy.linalg, which is required
-    # for the LDLT decomposition and reference solutions
-    try:
-        import scipy.linalg
-    except ImportError as e:
-        raise ImportError(
-            "scipy is required for RandomProblemLDLT but is not installed. install with: pip install scipy"
-        ) from e
     PL = L[P, :]
-    z = scipy.linalg.solve_triangular(PL, b[P], lower=True)
+    z = np.linalg.solve(PL, b[P])
     y = z / np.diag(D)
-    x = scipy.linalg.solve_triangular(PL.T, y, lower=False)
+    x = np.linalg.solve(PL.T, y)
     x = x[np.argsort(P)]
     return z, y, x
 
@@ -441,17 +424,9 @@ def _solve_ldlt_upper_numpy(
     Returns:
         np.ndarray: The solution vector x.
     """
-    # Attempt to import scipy.linalg, which is required
-    # for the LDLT decomposition and reference solutions
-    try:
-        import scipy.linalg
-    except ImportError as e:
-        raise ImportError(
-            "scipy is required for RandomProblemLDLT but is not installed. install with: pip install scipy"
-        ) from e
     PU = U[P, :]
-    z = scipy.linalg.solve_triangular(PU.T, b[P], lower=True)
+    z = np.linalg.solve(PU.T, b[P])
     y = z / np.diag(D)
-    x = scipy.linalg.solve_triangular(PU, y, lower=False)
+    x = np.linalg.solve(PU, y)
     x = x[np.argsort(P)]
     return z, y, x

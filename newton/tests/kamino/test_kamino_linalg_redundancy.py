@@ -360,6 +360,24 @@ class TestRedundantRowCheck(NewtonTestCase):
         no_rows = wp.zeros(3, dtype=wp.int32, device=self.device)
         shift.load(problem.dim, problem.row_offset, no_rows, empty)
 
+        # Check the overlap of strided matrices from their strides, rejecting a transposed matrix overlapping the
+        # scratch but not an adjacent one
+        pool = wp.zeros(16, dtype=wp.float32, device=self.device)
+        rows = wp.full(2, 2, dtype=wp.int32, device=self.device)
+        offsets = wp.zeros(2, dtype=wp.int32, device=self.device)
+        transposed = pool[:8].reshape((4, 2)).transpose()
+        for start, overlaps in ((4, True), (8, False)):
+            with self.subTest(scratch_start=start):
+                scratch = pool[start : start + 8].reshape((2, 4))
+                strided = RedundantRowShift(
+                    2, 2, threshold=1e-5, check=True, factor_scratch=scratch, device=self.device
+                )
+                if overlaps:
+                    with self.assertRaises(ValueError):
+                        strided.load(rows, offsets, rows, transposed, shift_matrix=False)
+                else:
+                    strided.load(rows, offsets, rows, transposed, shift_matrix=False)
+
         # Check that scratch arrays without checks are rejected
         with self.assertRaises(ValueError):
             RedundantRowShift(3, problem.max_rows, threshold=1e-5, factor_scratch=factor, device=self.device)
