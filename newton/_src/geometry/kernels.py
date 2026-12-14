@@ -1483,9 +1483,28 @@ def edge_colliding_edges_detection_kernel(
 
 
 @wp.func
-def _min_abs_plane_eval(a: wp.vec3, b: wp.vec3, c: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3):
-    n = wp.cross(b - a, c - a)
-    return wp.min(wp.abs(wp.dot(n, p - a)), wp.min(wp.abs(wp.dot(n, q - a)), wp.abs(wp.dot(n, r - a))))
+def _edge_separates(a: wp.vec3, b: wp.vec3, normal: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3, guard: float):
+    axis = wp.cross(b - a, normal)
+    return wp.min(wp.dot(axis, p - a), wp.min(wp.dot(axis, q - a), wp.dot(axis, r - a))) > guard
+
+
+@wp.func
+def _triangle_separates(a: wp.vec3, b: wp.vec3, c: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3, span: float):
+    # Reject only clear separation along the face normal or across an
+    # edge. Account for FP32 roundoff in the cubic and quartic products.
+    normal = wp.cross(b - a, c - a)
+    guard = 32.0 * 1.1920929e-7 * span * span * span
+    x = wp.dot(normal, p - a)
+    y = wp.dot(normal, q - a)
+    z = wp.dot(normal, r - a)
+    if wp.min(x, wp.min(y, z)) > guard or wp.max(x, wp.max(y, z)) < -guard:
+        return True
+    edge_guard = 2.0 * guard * span
+    return (
+        _edge_separates(a, b, normal, p, q, r, edge_guard)
+        or _edge_separates(b, c, normal, p, q, r, edge_guard)
+        or _edge_separates(c, a, normal, p, q, r, edge_guard)
+    )
 
 
 @wp.kernel
@@ -1551,41 +1570,22 @@ def triangle_triangle_collision_detection_kernel(
         if span == 0.0:
             continue
 
-        # Allow for FP32 roundoff in the six triple products of a plane
-        # evaluation. This guard selects precision only. On an axis-aligned
-        # plane one coordinate is identically zero and Warp uses its 2D test.
-        float32_eps = 1.1920929e-7
-        guard = 32.0 * float32_eps * span * span * span
-        flat = extent[0] == 0.0 or extent[1] == 0.0 or extent[2] == 0.0
-        min_plane_eval = wp.min(
-            _min_abs_plane_eval(v1, v2, v3, u1, u2, u3),
-            _min_abs_plane_eval(u1, u2, u3, v1, v2, v3),
-        )
-        if span > 64.0 or (not flat and min_plane_eval <= guard):
-            # Promote before subtraction to retain small offsets on tilted
-            # faces and give the interval products more range on large pairs.
-            origin64 = wp.vec3d(origin)
-            scale64 = wp.max(wp.float64(1.0), wp.float64(64.0) / wp.float64(span))
-            hit = wp.intersect_tri_tri(
-                (wp.vec3d(v1) - origin64) * scale64,
-                (wp.vec3d(v2) - origin64) * scale64,
-                (wp.vec3d(v3) - origin64) * scale64,
-                (wp.vec3d(u1) - origin64) * scale64,
-                (wp.vec3d(u2) - origin64) * scale64,
-                (wp.vec3d(u3) - origin64) * scale64,
-            )
-        else:
-            scale32 = 64.0 / span
-            hit = wp.intersect_tri_tri(
-                (v1 - origin) * scale32,
-                (v2 - origin) * scale32,
-                (v3 - origin) * scale32,
-                (u1 - origin) * scale32,
-                (u2 - origin) * scale32,
-                (u3 - origin) * scale32,
-            )
+        # Plane tests alone cannot rule out small gaps at edge crossings.
+        # Use FP32 only to reject clear misses, including coplanar ones.
+        if _triangle_separates(v1, v2, v3, u1, u2, u3, span) or _triangle_separates(u1, u2, u3, v1, v2, v3, span):
+            continue
 
-        if hit:
+        # Promote before translation so a sub-ULP gap survives the shift.
+        origin64 = wp.vec3d(origin)
+        scale = wp.max(wp.float64(1.0), wp.float64(64.0) / wp.float64(span))
+        if wp.intersect_tri_tri(
+            (wp.vec3d(v1) - origin64) * scale,
+            (wp.vec3d(v2) - origin64) * scale,
+            (wp.vec3d(v3) - origin64) * scale,
+            (wp.vec3d(u1) - origin64) * scale,
+            (wp.vec3d(u2) - origin64) * scale,
+            (wp.vec3d(u3) - origin64) * scale,
+        ):
             if intersection_count < buffer_size:
                 triangle_intersecting_triangles[buffer_offset + intersection_count] = tri_index_2
             else:

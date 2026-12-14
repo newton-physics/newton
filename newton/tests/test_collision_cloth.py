@@ -1150,6 +1150,13 @@ def test_triangle_triangle_intersection_nearly_coplanar(test, device):
     # Shrinking this long, thin pair makes Warp snap both planes together.
     slender = np.array([(0, 0, 0), (128, 0, 0), (0, 0.01, 0.001)] * 2, dtype=np.float32)
     slender[3:, 2] += 2.0e-6
+    # Translation in FP32 can round either of these gaps to zero even
+    # when the plane tests are well separated in the second case.
+    flat = np.array([(-1, 1, 0), (1, -1, 0), (-1, -1, 0), (0, 0, 0), (1, 1, 0), (1, 0, 0)], dtype=np.float32)
+    edge = np.array([(-1, -1, 0), (1, -1, 0), (-1, 1, 0), (0, 0, -1), (0, 0, 1), (1, 0, 1)], dtype=np.float32)
+    touching = flat.copy()
+    flat[3, :2] = 2.0**-24
+    edge[3:5, 0] = 2.0**-25
     for name, points, expected, scales in (
         ("disjoint", vertices, [0, 0], (1.0, 0.001)),
         ("parallel", parallel, [0, 0], (1.0, 0.001)),
@@ -1157,6 +1164,9 @@ def test_triangle_triangle_intersection_nearly_coplanar(test, device):
         ("crossing", crossed, [1, 1], (1.0, 0.001, 128.0)),
         ("tilted", tilted, [0, 0], (1.0,)),
         ("slender", slender, [0, 0], (1.0,)),
+        ("touching", touching, [1, 1], (1.0,)),
+        ("flat gap", flat, [0, 0], (1.0,)),
+        ("edge gap", edge, [0, 0], (1.0,)),
     ):
         for scale in scales:
             with test.subTest(pair=name, scale=scale):
