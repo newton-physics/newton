@@ -172,10 +172,11 @@ structural rest. After editing rest rotations in
 bodies in maximal coordinates without updating these arrays, so they are stale
 during a simulation. Before calling ``eval_fk``, update them with
 :func:`newton.eval_ik`, or exclude the affected articulations with
-``mask``/``indices``. To edit some joints and keep the rest of the simulated
-state, refresh the coordinates with ``eval_ik``, apply the edit, and pass a
-``joint_mask`` that selects the edited joints and their descendants;
-unselected bodies keep their state.
+``mask``/``indices``; :func:`newton.eval_fk` describes editing only some joints
+with ``joint_mask``. After moving bodies discontinuously, call
+:meth:`~newton.solvers.SolverVBD.reset` with ``flags=0`` before the next step.
+VBD then rebaselines its pose history from the edited state instead of reading
+the jump as velocity; the call also clears its rigid solver history.
 
 To showcase how an articulation state is initialized using reduced coordinates, let's consider an example where we create an articulation with a single revolute joint and initialize
 its joint angle to 0.5 and joint velocity to 10.0:
