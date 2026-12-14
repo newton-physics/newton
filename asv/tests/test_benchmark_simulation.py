@@ -218,10 +218,14 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 # Pair centers 0.3 m apart are well inside the 0.8 m rock diameter.
                 positions = model.body_q.numpy()[:, :3]
                 self.assertTrue(np.allclose(np.linalg.norm(positions[1::2] - positions[0::2], axis=1), 0.3, atol=0.05))
+                # The jagged rocks are not convex, so they keep exhaustive support.
+                self.assertEqual(model._convex_support_lut.shape[0], 1)  # placeholder only
 
         model = bench_contacts._build_fast_convex_scene("large_hulls", 1)
         self.assertEqual(model.shape_type.numpy().tolist(), [box_type, hull_type])
         sphere = model.shape_source[1]
+        # The sphere hull is cooked for accelerated support.
+        self.assertGreater(model._convex_support_lut.shape[0], 1)
         self.assertEqual(len(sphere.vertices), bench_contacts.LARGE_HULL_RINGS * bench_contacts.LARGE_HULL_SEGMENTS + 2)
         # The hull overlaps the box face by a few millimeters.
         radius = float(np.max(np.linalg.norm(sphere.vertices, axis=1)))

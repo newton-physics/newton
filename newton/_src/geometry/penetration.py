@@ -429,10 +429,12 @@ def create_solve_box_penetration(support: Any):
     ) -> tuple[bool, wp.vec3, float]:
         """Compute a box-hull minimum depth cooperatively across a thread block.
 
-        Every thread of the block must call this with the same pair. All lanes
-        try the partner-point certificate; only pairs it cannot pin down scan
-        the hull with all lanes. Returns False for pairs other than a box
-        and a verified hull.
+        Every thread of the block must call this with the same pair. For a
+        hull cooked for accelerated support (nonzero support-LUT resolution),
+        all lanes first try the partner-point certificate, which calls the
+        support function; pairs it cannot pin down, and all other verified
+        hulls, scan the hull edges with all lanes. Returns False for pairs
+        other than a box and a verified hull.
         """
         hull = b
         if a.shape_type == int(GeoType.CONVEX_MESH):
