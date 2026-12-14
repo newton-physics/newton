@@ -5553,7 +5553,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         dt: float,
         *,
         observables: SolverBase.Observables | None = None,
-        update_body_state: bool = True,
+        state_out_flags: StateFlags | int = StateFlags.ALL,
     ) -> None:
         """Advance the simulation by one timestep.
 
@@ -5606,13 +5606,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             dt: Timestep in seconds.
             observables: Optional solver observable arrays allocated by
                 :meth:`observables`.
-            update_body_state: If ``False``, skip the forward kinematics that
-                write ``state_out.body_q`` and ``state_out.body_qd``, which keep
-                their previous contents. Call :func:`newton.eval_fk` before
-                anything reads them, including collision detection and a step
-                with ``use_mujoco_contacts=False``.
+            state_out_flags: :class:`~newton.StateFlags` of the ``state_out``
+                attributes the caller reads. The joint and particle state is
+                always written. Without ``BODY_Q`` or ``BODY_QD``, the step
+                skips the forward kinematics, and ``state_out.body_q`` and
+                ``state_out.body_qd`` keep their previous contents; run
+                :func:`newton.eval_fk` before anything reads them, including
+                collision detection and a step with ``use_mujoco_contacts=False``.
         """
         self.validate_observables(observables, contacts)
+        update_body_state = bool(int(state_out_flags) & StateFlags.BODY)
         self._require_unreduced_contacts(contacts)
         if (
             self._update_data_interval != 1

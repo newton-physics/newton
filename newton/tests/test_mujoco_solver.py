@@ -179,7 +179,7 @@ class TestMuJoCoSolver(unittest.TestCase):
         self.assertGreater(abs(joint_q[1][0]), 0.05)
         np.testing.assert_allclose(joint_q[0], joint_q[1], rtol=1e-5)
 
-    def test_step_without_body_state(self):
+    def test_step_state_out_flags(self):
         """Skip the body state of a step without changing the motion or the joint state it writes."""
         builder = newton.ModelBuilder()
         link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
@@ -193,23 +193,25 @@ class TestMuJoCoSolver(unittest.TestCase):
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
                 model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
                 states = []
-                for update_body_state in (True, False):
+                for flags in (newton.StateFlags.ALL, newton.StateFlags.NONE, newton.StateFlags.BODY_Q):
                     solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
                     state_0, state_1, control = model.state(), model.state(), model.control()
                     for state in (state_0, state_1):
                         state.body_q.fill_(wp.transform((9.0, 9.0, 9.0), wp.quat_identity()))
                         state.body_qd.fill_(wp.spatial_vector(9.0, 9.0, 9.0, 9.0, 9.0, 9.0))
                     for _ in range(20):
-                        solver.step(state_0, state_1, control, None, 0.005, update_body_state=update_body_state)
+                        solver.step(state_0, state_1, control, None, 0.005, state_out_flags=flags)
                         state_0, state_1 = state_1, state_0
                     states.append(state_0)
-                full, skipped = states
+                full, skipped, body = states
+                self.assertGreater(abs(full.joint_q.numpy()[0]), 0.05)
+                # The joint state is always written.
                 np.testing.assert_array_equal(skipped.joint_q.numpy(), full.joint_q.numpy())
                 np.testing.assert_array_equal(skipped.joint_qd.numpy(), full.joint_qd.numpy())
                 np.testing.assert_array_equal(skipped.body_q.numpy()[:, :3], 9.0)
                 np.testing.assert_array_equal(skipped.body_qd.numpy(), 9.0)
+                np.testing.assert_array_equal(body.body_q.numpy(), full.body_q.numpy())
                 newton.eval_fk(model, skipped.joint_q, skipped.joint_qd, skipped)
-                self.assertGreater(abs(full.joint_q.numpy()[0]), 0.05)
                 np.testing.assert_allclose(skipped.body_q.numpy(), full.body_q.numpy(), atol=1e-6)
                 np.testing.assert_allclose(skipped.body_qd.numpy(), full.body_qd.numpy(), atol=1e-5)
 

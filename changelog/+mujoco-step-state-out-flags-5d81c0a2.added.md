@@ -1,0 +1,1 @@
+Add `state_out_flags` to `SolverMuJoCo.step()`. Without `StateFlags.BODY_Q` or `StateFlags.BODY_QD`, the step skips the forward kinematics that write `state_out.body_q` and `state_out.body_qd`, for substeps whose body state nothing reads. Run `newton.eval_fk()` before anything reads it.
