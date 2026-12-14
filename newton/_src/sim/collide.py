@@ -35,6 +35,7 @@ from ..geometry.contact_reduction_body_pairs import (
 from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
+from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
 from ..geometry.narrow_phase import NarrowPhase, _PipelineNarrowPhase
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
@@ -382,7 +383,7 @@ def _mesh_surface_velocity(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
 ) -> wp.vec3:
     """Interpolate a mesh shape's local surface velocity at a world-space point."""
@@ -390,7 +391,7 @@ def _mesh_surface_velocity(
         return wp.vec3(0.0)
 
     mesh_id = shape_source_ptr[shape]
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return wp.vec3(0.0)
 
     scale = shape_scale[shape]
@@ -416,7 +417,7 @@ def eval_rigid_contact_surface_velocities(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
     contact_surface_velocity: wp.array[wp.vec3],
 ):
@@ -479,7 +480,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
         shape_collision_radius: wp.array[float],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_margin: wp.array[float],
         shape_gap: wp.array[float],
         shape_collision_aabb_lower: wp.array[wp.vec3],
@@ -662,6 +663,8 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             # so we only need to handle the rotation here.
             local_lo = shape_collision_aabb_lower[shape_id]
             local_hi = shape_collision_aabb_upper[shape_id]
+            if geo_type == GeoType.HFIELD:
+                local_lo[2] -= HEIGHTFIELD_RECOVERY_DEPTH
             # Pad rounded gap and margin sums before adding them to the bounds.
             rounding = (wp.abs(shape_gap[shape_id]) + wp.abs(margin)) * (2.0 * 1.1920928955078125e-7)
             margin_vec = wp.vec3(effective_gap + rounding)
@@ -696,7 +699,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             shape_data.auxiliary = wp.vec3(0.0, 0.0, 0.0)
             shape_data.center = wp.vec3(0.0, 0.0, 0.0)
 
-            # For CONVEX_MESH, pack the mesh pointer
+            # For CONVEX_MESH, pack the mesh ID.
             if geo_type == GeoType.CONVEX_MESH:
                 shape_data.auxiliary = pack_mesh_ptr(shape_source_ptr[shape_id])
 

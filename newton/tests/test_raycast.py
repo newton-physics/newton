@@ -32,7 +32,7 @@ def kernel_test_geom(
     geomtype: int,
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
 ):
     """Dispatch to the ray-shape or ray-mesh routine and write hit distance + normal."""
     tid = wp.tid()
@@ -57,7 +57,7 @@ def kernel_test_mesh(
     ray_origin: wp.vec3,
     ray_direction: wp.vec3,
     size: wp.vec3,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
 ):
     tid = wp.tid()
     ray_origin_local, ray_direction_local = map_ray_to_local(geom_to_world, ray_origin, ray_direction, size)

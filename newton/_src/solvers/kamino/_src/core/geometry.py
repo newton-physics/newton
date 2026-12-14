@@ -102,11 +102,10 @@ class GeometriesModel:
     Shape of ``(num_geoms,)``.
     """
 
-    ptr: wp.array[wp.uint64] | None = None
+    ptr: wp.array[wp.handle] | None = None
     """
-    Pointer to the source data of the shape.
-    For primitive shapes this is `0` indicating NULL, otherwise it points to
-    the shape data, which can correspond to a mesh, heightfield, or SDF.
+    Source IDs for each geometry entity. Mesh-backed shapes, including heightfields,
+    store Warp mesh IDs. Shapes without a geometry source store zero.
     Shape of ``(num_geoms,)``.
     """
 
