@@ -621,6 +621,7 @@ class TestViewerGLInitialization(unittest.TestCase):
         class _FakeRenderer:
             def __init__(self, *args: Any, **kwargs: Any):
                 self.window = _FakeWindow()
+                self._screen_width, self._screen_height = self.window.get_framebuffer_size()
                 self.closed = False
 
             def set_title(self, title):

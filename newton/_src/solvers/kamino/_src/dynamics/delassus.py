@@ -60,8 +60,6 @@ Typical usage example:
     delassus.solve(b=rhs, x=solution)
 """
 
-from __future__ import annotations
-
 import copy
 import functools
 from typing import Any
@@ -693,8 +691,7 @@ def _make_merge_preconditioner_kernel(block_type: BlockDType):
 
         global_block_idx = nzb_start[mat_id] + block_idx
         block_coord = nzb_coords[global_block_idx]
-        # Referenced in the body so Warp can resolve the deferred annotation.
-        block = block_warp_type(nzb_values[global_block_idx])
+        block = nzb_values[global_block_idx]
 
         if wp.static(n_block_rows == 1):
             vec_coord = block_coord[0] + row_start[mat_id]
