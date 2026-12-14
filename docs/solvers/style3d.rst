@@ -216,7 +216,7 @@ substeps per frame:
    uv run -m newton.examples balls_dropped_into_bag
 
 Tetrahedral elasticity
----------------------
+----------------------
 
 Style3D supports co-rotational tetrahedral elasticity with a
 volume-preserving projection. Build tetrahedra with
