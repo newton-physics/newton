@@ -43,7 +43,8 @@ def __dir__() -> list[str]:
 class _LazySolverModule(ModuleType):
     def _load(self) -> ModuleType:
         name = self.__name__.rsplit(".", 1)[1]
-        module = importlib.import_module(f"._src.solvers.{name}", __package__)
+        path = "implicit_mpm.mpm_activity" if name == "mpm_activity" else name
+        module = importlib.import_module(f"._src.solvers.{path}", __package__)
         setattr(experimental, name, module)
         sys.modules[self.__name__] = module
         return module

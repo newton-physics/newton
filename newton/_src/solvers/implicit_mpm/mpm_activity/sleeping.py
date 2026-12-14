@@ -12,7 +12,7 @@ import warp as wp
 
 import newton
 
-from ...core.reset import normalize_reset_world_mask, reset_world_selected
+from ....core.reset import normalize_reset_world_mask, reset_world_selected
 
 
 @wp.struct
@@ -101,8 +101,8 @@ def _request_patches(
 
     moving = wp.length(velocity[i]) > speed or (force and wp.length_sq(force[i]) > 0.0)
     if moving or mass[i] == 0.0 or (wake and wake[i]):
-        quiet[i] = 0.0
-        wp.atomic_max(table.requested, slot, 1)
+        # Only a fresh request restarts the delay for every particle in the patch.
+        wp.atomic_max(table.requested, slot, 2)
     elif quiet[i] < delay:
         quiet[i] += dt
         wp.atomic_max(table.requested, slot, 1)
@@ -141,9 +141,12 @@ def _apply_activity(
     saved_qd: wp.array[wp.vec3],
     saved_grad: wp.array[wp.mat33],
     pinned: wp.array[wp.bool],
+    quiet_time: wp.array[float],
 ):
     i = wp.tid()
     slot = table.particle_slot[i]
+    if slot >= 0 and table.requested[slot] == 2:
+        quiet_time[i] = 0.0
     quiet = slot >= 0 and table.requested[slot] == 0
     pin = quiet and support[slot] != 0
     pinned[i] = pin
@@ -193,8 +196,11 @@ class ParticleSleeping:
         mask covering swept colliders, contact margins and unsettled material.
         A narrow mask can change contact forces and sleeping can suppress creep.
 
-    To establish an initial mask before solver construction, call
-    :meth:`pre_step` and :meth:`post_step` once with the initial state.
+    For a fixed grid, construct the solver with all particles that may wake
+    active before calling :meth:`pre_step`. The initial grid bounds never grow.
+    For a rebuildable sparse grid, call :meth:`pre_step` and :meth:`post_step`
+    once before construction if the initial active set must fit a capacity.
+
     Before each step call :meth:`pre_step`, notify the solver
     with ``ModelFlags.PARTICLE_PROPERTIES``, then call :meth:`post_step` after
     stepping. Keep these operations together during graph capture.
@@ -303,6 +309,7 @@ class ParticleSleeping:
                 self._qd,
                 self._grad,
                 self._pinned,
+                self._quiet,
             ],
             device=m.device,
         )

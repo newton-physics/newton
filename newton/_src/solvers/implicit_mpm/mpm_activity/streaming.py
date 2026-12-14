@@ -13,7 +13,7 @@ import warp as wp
 
 import newton
 
-from ...core.reset import normalize_reset_world_mask
+from ....core.reset import normalize_reset_world_mask
 from .sleeping import ParticleSleeping
 
 
