@@ -194,8 +194,10 @@ def test_compact_particle_quadrature(test, device):
         model.particle_flags.assign(flags)
 
     activate([1, 4, 7])
-    full = _make_sparse_solver(model, 32, separate_worlds=True)
-    compact = _make_sparse_solver(model, 32, separate_worlds=True, max_active_particle_count=3)
+    # Warp 1.19 only supports multi-environment NanoVDB on CUDA.
+    separate = wp.get_device(device).is_cuda or not wp.config.version.startswith("1.19.")
+    full = _make_sparse_solver(model, 32, separate_worlds=separate)
+    compact = _make_sparse_solver(model, 32, separate_worlds=separate, max_active_particle_count=3)
     reference, state = model.state(), model.state()
 
     def advance():
@@ -238,7 +240,8 @@ def test_compact_particle_quadrature(test, device):
     for actual, expected in zip(fields(state), before, strict=True):
         np.testing.assert_array_equal(actual.numpy(), expected)
     replay([0, 6])
-    compact.reset(state, world_mask=wp.array([False, True, False], dtype=wp.bool, device=device), flags=0)
+    if separate:
+        compact.reset(state, world_mask=wp.array([False, True, False], dtype=wp.bool, device=device), flags=0)
     with test.assertRaisesRegex(RuntimeError, "requires 4 slots"):
         compact.check_sparse_grid_rebuild_status()
     compact.reset(state, flags=0)

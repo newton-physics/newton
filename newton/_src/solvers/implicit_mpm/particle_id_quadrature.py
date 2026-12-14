@@ -157,8 +157,11 @@ class ParticleWorkingSet:
     def __init__(self, particle_count: int, capacity: int, separate_worlds: bool, device):
         self.mask = wp.empty(particle_count, dtype=int, device=device)
         self.offsets = wp.empty_like(self.mask)
-        scan_bytes = wp.utils.array_scan_temp_storage_size(particle_count, wp.int32, device)
-        self.scan_temp = wp.empty(scan_bytes, dtype=wp.uint8, device=device) if scan_bytes else None
+        # Warp 1.19 allocates scan storage internally.
+        self._scan_kwargs = {}
+        if hasattr(wp.utils, "array_scan_temp_storage_size"):
+            scan_bytes = wp.utils.array_scan_temp_storage_size(particle_count, self.mask.dtype, device)
+            self._scan_kwargs["temp_storage"] = wp.empty(scan_bytes, dtype=wp.uint8, device=device)
         self.count = wp.zeros(1, dtype=int, device=device)
         self.overflow = wp.zeros(1, dtype=int, device=device)
         self.worlds = wp.zeros(capacity, dtype=int, device=device) if separate_worlds else None
@@ -170,7 +173,7 @@ class ParticleWorkingSet:
 
     def update(self, positions, flags, volumes, worlds):
         wp.launch(build_active_particle_mask, self.mask.shape[0], inputs=[positions, flags, self.mask])
-        wp.utils.array_scan(self.mask, self.offsets, inclusive=False, temp_storage=self.scan_temp)
+        wp.utils.array_scan(self.mask, self.offsets, inclusive=False, **self._scan_kwargs)
         self.flags.zero_()
         wp.launch(_count_particles, 1, inputs=[self.mask, self.offsets, self.ids.shape[0], self.count, self.overflow])
         wp.launch(
