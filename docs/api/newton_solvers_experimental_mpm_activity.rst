@@ -14,3 +14,5 @@ Experimental MPM particle activity helpers.
 .. rubric:: Classes
 
 .. autoclass:: ParticleSleeping
+
+.. autoclass:: ParticleStreaming

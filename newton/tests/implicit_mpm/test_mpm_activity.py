@@ -8,7 +8,7 @@ import warp as wp
 
 import newton
 from newton.solvers import SolverImplicitMPM
-from newton.solvers.experimental.mpm_activity import ParticleSleeping
+from newton.solvers.experimental.mpm_activity import ParticleSleeping, ParticleStreaming
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -79,10 +79,94 @@ def test_sleeping(test, device):
     sleeping.restore()
 
 
+def test_streaming_recycles_only_leaving_sites(test, device):
+    """Keep overlapping sand and recycle the leaving strip across an anchor move."""
+    builder = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(builder)
+    body = builder.add_body(is_kinematic=True)
+    for i, x in enumerate((-0.225, -0.125, -0.025, 0.075, 0.175, 0.275)):
+        corner = 0.05 * (i % 2)
+        builder.add_particle(pos=(x, corner, 0.025 + corner), vel=(0.0, 0.0, 0.0), mass=1.0, radius=0.025)
+    builder.add_ground_plane()
+    model = builder.finalize(device=device)
+    cfg = SolverImplicitMPM.Config(voxel_size=0.05, max_active_cell_count=64, collider_basis="Q1", max_iterations=2)
+    solver = SolverImplicitMPM(model, cfg)
+    state = model.state()
+    surface = wp.Mesh(
+        points=wp.array(
+            [(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0)], dtype=wp.vec3, device=device
+        ),
+        indices=wp.array([0, 1, 2, 0, 2, 3], dtype=int, device=device),
+    )
+    pool_args = {
+        "body_indices": [body],
+        "size": (0.4, 0.4),
+        "margin": 0.1,
+        "tile_size": 0.1,
+        "surface_mesh": surface,
+        "world_origins": [(0.0, 0.0, 0.0)],
+        "spawn_heights": [0.0],
+    }
+    pool = ParticleStreaming(model, cfg, **pool_args)
+    pool.pre_step(state)
+    np.testing.assert_array_equal(model.particle_mass.numpy(), [0, 1, 1, 1, 1, 0])
+    state.mpm.particle_Jp.fill_(0.7)
+    state.body_q.assign(np.array([[0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
+    pool.pre_step(state)
+    np.testing.assert_allclose(state.particle_q.numpy()[:, 0], [0.375, -0.125, -0.025, 0.075, 0.175, 0.275])
+    np.testing.assert_array_equal(model.particle_mass.numpy(), [0, 0, 1, 1, 1, 1])
+    np.testing.assert_allclose(state.mpm.particle_Jp.numpy(), [1, 1, 0.7, 0.7, 0.7, 1])
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+    solver.step(state, state, None, None, 0.001)
+    pool.post_step(state)
+    pool.check_status()
+    pool.restore()
+
+    sleeping = ParticleSleeping(model, cfg)
+    pool = ParticleStreaming(model, cfg, sleeping=sleeping, **pool_args)
+
+    def step():
+        pool.pre_step(state)
+        sleeping.pre_step(state, 0.001)
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        solver.step(state, state, None, None, 0.001)
+        sleeping.post_step(state)
+        pool.post_step(state)
+
+    step()
+    capture = None
+    if wp.get_device(device).is_cuda and wp.is_mempool_enabled(device) and wp.is_conditional_graph_supported():
+        with wp.ScopedCapture(device=device) as capture:
+            step()
+    state.body_q.assign(np.array([[0.7, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
+    if capture is None:
+        step()
+    else:
+        wp.capture_launch(capture.graph)
+    pool.check_status()
+    solver.check_sparse_grid_rebuild_status()
+    x = state.particle_q.numpy()[:, 0]
+    test.assertTrue(np.all((x > 0.4) & (x < 1.0)))
+    np.testing.assert_array_equal(model.particle_mass.numpy(), [0, 0, 1, 1, 1, 1])
+    pool.reset(wp.array([True, False], dtype=wp.bool, device=device))
+    pool.pre_step(state)
+    np.testing.assert_array_equal(state.mpm.particle_Jp.numpy(), np.ones(6))
+    pool.restore()
+    np.testing.assert_array_equal(model.particle_mass.numpy(), np.ones(6))
+    np.testing.assert_array_equal(model.particle_inv_mass.numpy(), np.ones(6))
+
+
 class TestMPMActivity(unittest.TestCase):
     """Exercise standalone activity helpers with real implicit MPM steps."""
 
 
 add_function_test(
     TestMPMActivity, "test_sleeping", test_sleeping, devices=get_test_devices(mode="basic"), check_output=False
+)
+add_function_test(
+    TestMPMActivity,
+    "test_streaming_recycles_only_leaving_sites",
+    test_streaming_recycles_only_leaving_sites,
+    devices=get_test_devices(mode="basic"),
+    check_output=False,
 )
