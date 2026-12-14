@@ -1896,6 +1896,38 @@ def test_joint_parent_outside_the_articulation_selects_the_publication(test, dev
                 _assert_histories_close(test, reference, carried)
 
 
+def test_joint_listed_before_its_parent_selects_the_publication(test, device):
+    """Publish through eval_fk when a joint precedes its parent body's joint; eval_fk places the parent first."""
+    inertia = wp.mat33(0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3)
+    anchor = wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity())
+    hinge = wp.transform(wp.vec3(0.5, 0.0, 0.0), wp.quat_identity())
+    # (method, args, kwargs) of the child's joint, then the parent's; body 0 is the parent, body 1 the child.
+    joint_specs = {
+        "free": (("add_joint_free", (1,), {"parent": 0}), ("add_joint_fixed", (-1, 0), {"parent_xform": anchor})),
+        "revolute": (
+            ("add_joint_revolute", (0, 1), {"parent_xform": hinge, "axis": (0.0, 0.0, 1.0)}),
+            ("add_joint_revolute", (-1, 0), {"parent_xform": anchor, "axis": (0.0, 1.0, 0.0)}),
+        ),
+    }
+    for kind, specs in joint_specs.items():
+        for child_first in (False, True):
+            with test.subTest(kind=kind, child_first=child_first):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                # The parent link starts at the origin, away from where its joint places it.
+                builder.add_link(mass=1.0, inertia=inertia)
+                builder.add_link(
+                    xform=wp.transform(wp.vec3(0.5, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                )
+                ordered = specs if child_first else specs[::-1]
+                builder.add_articulation([getattr(builder, name)(*args, **kwargs) for name, args, kwargs in ordered])
+                model = builder.finalize(device=device)
+                model.joint_qd.assign(np.linspace(0.1, 0.6, model.joint_dof_count, dtype=np.float32))
+                _, reference = _carry_trajectory(model, 8, reuse=False)
+                carried_solver, carried = _carry_trajectory(model, 8, reuse=True)
+                test.assertEqual(carried_solver.reuse_kinematics, not child_first)
+                _assert_histories_close(test, reference, carried)
+
+
 def test_state_notice_validates_its_world_mask(test, device):
     """Reject a short, host or non-boolean world mask as reset does, whether or not the carry runs."""
     model = _build_contact_scene(device)
@@ -1990,6 +2022,7 @@ for _fn in (
     test_captured_step_replays_the_same_result_from_an_unchanged_input,
     test_extra_free_joints_carry_the_published_kinematics,
     test_joint_parent_outside_the_articulation_selects_the_publication,
+    test_joint_listed_before_its_parent_selects_the_publication,
     test_state_notice_validates_its_world_mask,
     test_torsion_rollback_drops_the_carried_kinematics,
     test_captured_chain_with_a_refresh_interval_matches_the_recomputing_solver,
