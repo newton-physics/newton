@@ -1158,8 +1158,9 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
     </link>
 </robot>
 """
+        xform = wp.transform(wp.vec3(1.0, -2.0, 3.0), wp.quat_rpy(0.2, -0.3, 0.4))
         builder = newton.ModelBuilder()
-        parse_urdf(urdf_content, builder, floating=True, up_axis="Z")
+        parse_urdf(urdf_content, builder, floating=True, xform=xform, up_axis="Z")
         model = builder.finalize()
 
         # Verify the model has a free joint
@@ -1167,6 +1168,9 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
         joint_type = model.joint_type.numpy()[0]
         self.assertEqual(joint_type, newton.JointType.FREE)
         self.assertEqual(builder.joint_label[0], "test_floating/floating_base")
+
+        assert_np_equal(model.joint_q.numpy(), np.array(xform), tol=1.0e-6)
+        assert_np_equal(model.control().joint_target_q.numpy(), np.array(xform), tol=1.0e-6)
 
     def test_floating_false_creates_fixed_joint(self):
         """Test that floating=False creates a fixed joint for the root body."""

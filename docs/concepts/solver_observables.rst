@@ -485,9 +485,7 @@ accelerations are expressed in the joint's parent frame.
 ``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
 ``qacc_smooth``. RK4 evaluates it at an intermediate stage, and sleeping
 zeroes it for sleeping trees, so it is not supported with RK4 or
-``enable_sleeping=True`` either. Stepping with the deprecated
-``update_data_interval`` set to a value other than 1 raises
-:class:`ValueError` when it is requested.
+``enable_sleeping=True`` either.
 
 The constants are strings, so literal names work too:
 

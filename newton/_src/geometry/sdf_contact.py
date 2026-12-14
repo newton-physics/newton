@@ -53,15 +53,25 @@ _MESH_QUERY_MAX_DIST = 1.0e11
 # into the no-hit sentinel branch.
 _SDF_QUERY_RADIUS_SLACK = 1.01
 
-# Launch-side block size for the mesh-SDF narrow-phase kernels. Must match
-# the ``block_dim`` used in ``wp.launch_tiled`` for
-# ``mesh_sdf_collision_kernel`` and ``mesh_sdf_collision_global_reduce_kernel``.
-# Both kernels assume ``wp.block_dim() == MESH_SDF_BLOCK_DIM`` so that the
-# tile-stack capacity below correctly sizes the cooperative push overflow
-# margin. 128 threads (four resident blocks per SM at the 128-register cap)
-# measured about 8% faster than 256 threads with two blocks: the culling loop
-# barriers wait on four warps instead of eight at the same occupancy.
+# Largest block size for the mesh-SDF narrow-phase kernels. It sets the
+# launch bounds of ``mesh_sdf_collision_global_reduce_kernel`` (four blocks
+# of 128 threads per SM at the 128-register cap) and sizes the tile stack
+# below. Launches may use a smaller ``block_dim``: the stack margin only
+# needs ``wp.block_dim() <= MESH_SDF_BLOCK_DIM``.
 MESH_SDF_BLOCK_DIM = 128
+
+# Block size of the mesh-SDF launches on CUDA. One warp per block keeps the
+# same 16 resident warps per SM as four 128-thread blocks, but each warp
+# works on its own pair chunk. Small meshes (a box mesh has 18 edges per
+# side) then fill one warp instead of one warp in four, and the culling
+# loop barriers synchronize one warp instead of four. The launches use
+# ``MESH_SDF_BLOCK_DIM // MESH_SDF_CUDA_BLOCK_DIM`` times more blocks, so
+# the thread count per launch is unchanged. Meshes of a few thousand edges
+# measured up to 24 % slower with one-warp blocks at 256 worlds, so they are
+# used only when no mesh-SDF shape has more than
+# ``MESH_SDF_CUDA_BLOCK_MAX_EDGES`` edges.
+MESH_SDF_CUDA_BLOCK_DIM = 32
+MESH_SDF_CUDA_BLOCK_MAX_EDGES = 1024
 
 # Capacity of the cooperative edge-selection tile stack. Sized to
 # ``2 * MESH_SDF_BLOCK_DIM`` so that the inner push loop can never
@@ -1212,6 +1222,7 @@ def compute_block_counts_from_weights(
     pair_count_arr: wp.array[int],
     max_pairs: int,
     target_blocks: int,
+    min_weight_per_block: int,
     block_counts: wp.array[wp.int32],
     total_num_threads: int,
 ):
@@ -1219,14 +1230,15 @@ def compute_block_counts_from_weights(
 
     Reads the scalar total weight to compute the adaptive
     ``weight_per_block`` threshold, then assigns each active pair a block
-    count proportional to its weight.
+    count proportional to its weight. ``min_weight_per_block`` is the
+    smallest chunk a block receives.
     """
     pair_count = wp.min(pair_count_arr[0], max_pairs)
     for i in range(wp.tid(), pair_count, total_num_threads):
         total_weight = total_weight_arr[0]
         weight_per_block = int(total_weight)
         if target_blocks > 0 and total_weight > 0:
-            weight_per_block = wp.max(256, total_weight // target_blocks)
+            weight_per_block = wp.max(min_weight_per_block, total_weight // target_blocks)
 
         w = int(weights[i])
         if weight_per_block > 0:
@@ -1249,12 +1261,14 @@ def compute_mesh_mesh_block_offsets_scan(
     total_num_threads: int,
     device: str | None = None,
     record_tape: bool = True,
+    min_edges_per_block: int = 2 * MESH_SDF_BLOCK_DIM,
 ) -> None:
     """Compute mesh-mesh block offsets using parallel kernels and array_scan.
 
     Runs a three-stage parallel pipeline: per-pair edge counts and scalar
     accumulation, adaptive block counts, then an exclusive scan into
-    ``block_offsets``.
+    ``block_offsets``. A pair with more edges than ``min_edges_per_block``
+    can be split over several blocks.
     """
     n = block_counts.shape[0]
     launch_threads = min(n, total_num_threads)
@@ -1285,6 +1299,7 @@ def compute_mesh_mesh_block_offsets_scan(
             shape_pairs_mesh_mesh_count,
             shape_pairs_mesh_mesh.shape[0],
             target_blocks,
+            min_edges_per_block,
             block_offsets,  # reuse as temp for block counts
             launch_threads,
         ],
