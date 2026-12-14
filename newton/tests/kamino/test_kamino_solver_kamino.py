@@ -405,6 +405,14 @@ class TestSolverKaminoConfig(NewtonTestCase):
             with self.assertRaises(ValueError):
                 kamino_config.PADMMSolverConfig(warmstart_scale=scale)
 
+    def test_02_validate_angular_velocity_damping(self):
+        """Accept any finite non-negative angular velocity damping rate and reject the rest."""
+        for damping in (0.0, 1.1, 1000.0):
+            self.assertEqual(SolverKamino.Config(angular_velocity_damping=damping).angular_velocity_damping, damping)
+        for damping in (-0.1, float("nan"), float("inf")):
+            with self.subTest(damping=damping), self.assertRaisesRegex(ValueError, "angular velocity damping"):
+                SolverKamino.Config(angular_velocity_damping=damping)
+
     def test_02_reject_dense_adaptive_padmm_penalty(self):
         """Reject adaptive PADMM penalties with dense dynamics."""
         with self.assertRaisesRegex(ValueError, "Adaptive PADMM penalty updates require `sparse_dynamics=True`"):
@@ -2534,6 +2542,43 @@ class TestSolverKaminoImpl(NewtonTestCase):
         np.testing.assert_allclose(multi_state_n.u_i.numpy(), multi_final_u_i, rtol=rtol, atol=atol)
         np.testing.assert_allclose(multi_state_n.q_j.numpy(), multi_final_q_j, rtol=rtol, atol=atol)
         np.testing.assert_allclose(multi_state_n.dq_j.numpy(), multi_final_dq_j, rtol=rtol, atol=atol)
+
+
+class TestSolverKaminoAngularVelocityDamping(NewtonTestCase):
+    """Angular velocity damping scales body spin in every integrator."""
+
+    def setUp(self):
+        if not test_context.setup_done:
+            setup_tests(clear_cache=False)
+        self.default_device = wp.get_device(test_context.device)
+        setup_test_output(self)
+
+    def test_angular_velocity_damping_scales_spin_each_step(self):
+        """Verify torque-free spin of an isotropic body decays by ``max(1 - damping * dt, 0)`` per step."""
+        # At damping 0.5 each step changes the spin by 0.5%, far above the tolerance; a second step checks that
+        # damping repeats. At damping 150, ``damping * dt = 1.5``, so an unclamped factor would reverse the spin.
+        omega0, dt, num_steps = 5.0, 0.01, 2
+        for integrator, damping in (("euler", 0.5), ("moreau", 0.5), ("euler", 150.0)):
+            with self.subTest(integrator=integrator, damping=damping):
+                builder = newton.ModelBuilder(up_axis=newton.Axis.Z, gravity=(0.0, 0.0, 0.0))
+                SolverKamino.register_custom_attributes(builder)
+                body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 10.0)), mass=1.0)
+                builder.add_shape_sphere(body, radius=0.1)
+                builder.add_ground_plane()
+                model = builder.finalize(device=self.default_device)
+                config = SolverKamino.Config(integrator=integrator, angular_velocity_damping=damping)
+                # Moreau-Jean requires a solver-owned pipeline to detect contacts at the mid-point.
+                pipeline = newton.CollisionPipeline(model) if integrator == "moreau" else None
+                solver = SolverKamino(model, config=config, collision_pipeline=pipeline)
+
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                state_0.body_qd.assign(np.array([[0.0, 0.0, 0.0, 0.0, 0.0, omega0]], dtype=np.float32))
+                for _ in range(num_steps):
+                    solver.step(state_0, state_1, control, None, dt)
+                    state_0, state_1 = state_1, state_0
+
+                expected = omega0 * max(1.0 - damping * dt, 0.0) ** num_steps
+                np.testing.assert_allclose(state_0.body_qd.numpy()[0, 3:], [0.0, 0.0, expected], rtol=1e-4, atol=1e-6)
 
 
 class TestSolverKaminoMasslessBodies(NewtonTestCase):

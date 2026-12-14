@@ -335,9 +335,13 @@ class SolverKamino(SolverBase, CouplingInterface):
 
         angular_velocity_damping: float = 0.0
         """
-        A damping factor applied to the angular velocity of bodies during state integration.\n
-        This can help stabilize simulations with large time steps or high angular velocities.\n
-        Defaults to `0.0` (i.e. no damping).
+        The angular velocity damping rate [1/s] applied during state integration. Each step scales
+        the angular velocity of every dynamic body by ``max(1 - angular_velocity_damping * dt, 0)``,
+        so a rate above ``1 / dt`` stops the spin within one step instead of reversing it.
+        This can help stabilize simulations with large time steps or high angular velocities.
+        Damping is applied after the constraint solve, and bodies with joints may pick up a small
+        velocity error that constraint stabilization corrects in later steps.
+        Must be finite and non-negative. Defaults to `0.0` (no damping).
         """
 
         collect_solver_info: bool = False
@@ -550,11 +554,11 @@ class SolverKamino(SolverBase, CouplingInterface):
             if self.integrator not in supported_integrators:
                 raise ValueError(f"Invalid integrator: {self.integrator}. Must be one of {supported_integrators}.")
 
-            # Ensure the angular velocity damping factor is non-negative
-            if self.angular_velocity_damping < 0.0 or self.angular_velocity_damping > 1.0:
+            # Ensure the angular velocity damping rate is finite and non-negative
+            if not (np.isfinite(self.angular_velocity_damping) and self.angular_velocity_damping >= 0.0):
                 raise ValueError(
-                    f"Invalid angular velocity damping factor: {self.angular_velocity_damping}. "
-                    "Must be in the range [0.0, 1.0]."
+                    f"Invalid angular velocity damping rate: {self.angular_velocity_damping}. "
+                    "Must be finite and non-negative."
                 )
 
         @override
@@ -720,8 +724,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         class FromBaseU:
             """
             Reset option, to set a new velocity for the base body, and compose with body velocities accordingly.
-            If a base joint is set, the prescribed velocity is interpreted in the frame of the base joint;
-            else it is directly interpreted as the new velocity of the base body.
+            If a base joint is set, the prescribed velocity is interpreted as the joint velocity of the base
+            joint, i.e. the center-of-mass twist of the base body in the base joint frame, like
+            :attr:`newton.State.joint_qd`; else it is directly interpreted as the new velocity of the base body.
             """
 
             base_u: wp.array[wp.spatial_vectorf]

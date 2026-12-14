@@ -10,6 +10,7 @@ from typing import Any
 import warp as wp
 
 from ...core.types import vec5
+from ...geometry.heightfield_recovery import heightfield_recovery_speed
 from ...geometry.inertia import _eig_inertia
 from ...geometry.sdf_planar_recovery import (
     MeshRecoveryData,
@@ -137,7 +138,8 @@ def contact_params(
     geom_priority: wp.array[int],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
-    geom_friction: wp.array2d[wp.vec3],
+    friction_a: wp.vec3,
+    friction_b: wp.vec3,
     geom_margin: wp.array2d[float],
     geom_gap: wp.array2d[float],
     geoms: wp.vec2i,
@@ -157,24 +159,16 @@ def contact_params(
     if p1 > p2:
         mix = 1.0
         condim = condim1
-        resolved_friction = geom_friction[worldid, g1]
+        resolved_friction = friction_a
     elif p2 > p1:
         mix = 0.0
         condim = condim2
-        resolved_friction = geom_friction[worldid, g2]
+        resolved_friction = friction_b
     else:
         # MuJoCo 4.1 averages equal-priority parameters (option solmix="average").
         mix = 0.5
         condim = wp.max(condim1, condim2)
-        resolved_friction = wp.max(geom_friction[worldid, g1], geom_friction[worldid, g2])
-
-    friction = vec5(
-        wp.max(MJ_MINMU, resolved_friction[0]),
-        wp.max(MJ_MINMU, resolved_friction[0]),
-        wp.max(MJ_MINMU, resolved_friction[1]),
-        wp.max(MJ_MINMU, resolved_friction[2]),
-        wp.max(MJ_MINMU, resolved_friction[2]),
-    )
+        resolved_friction = wp.max(friction_a, friction_b)
 
     # Sum margins for consistency with thickness summing
     margin = geom_margin[worldid, g1] + geom_margin[worldid, g2]
@@ -197,7 +191,7 @@ def contact_params(
 
     solimp = mix * geom_solimp[worldid, g1] + (1.0 - mix) * geom_solimp[worldid, g2]
 
-    return margin, gap, condim, friction, solref, solreffriction, solimp, mix
+    return margin, gap, condim, resolved_friction, solref, solreffriction, solimp, mix
 
 
 @wp.func
@@ -563,6 +557,32 @@ def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) ->
 
 
 @wp.func
+def _limit_heightfield_solref(
+    solref: wp.vec2, solimp: vec5, depth: float, speed: float, dt: float, refsafe: bool
+) -> wp.vec2:
+    """Cap penetration recovery by reducing stiffness while retaining contact damping."""
+    if depth <= 0.0 or not wp.isfinite(speed):
+        return solref
+    stiffness = -solref[0]
+    damping = -solref[1]
+    if solref[0] > 0.0:
+        timeconst = solref[0]
+        if refsafe:
+            timeconst = wp.max(timeconst, 2.0 * dt)
+        stiffness = 1.0 / (timeconst * timeconst * solref[1] * solref[1])
+        damping = 2.0 / timeconst
+    imp_max = wp.clamp(solimp[1], 0.0001, 0.9999)
+    # MuJoCo scales stiffness by 1/dmax^2 and damping by 1/dmax.
+    # Bound their ratio times depth, the spring-damper's separating speed.
+    bound = damping * speed * imp_max / depth
+    if stiffness <= bound:
+        return solref
+    if damping <= 0.0:
+        damping = imp_max / dt
+    return wp.vec2(-wp.min(stiffness, damping * speed * imp_max / depth), -damping)
+
+
+@wp.func
 def kinematic_point_velocity(
     body_rootid: wp.array[int],
     body_mocapid: wp.array[int],
@@ -608,6 +628,7 @@ def kinematic_surface_velocity(
 def convert_newton_contacts_to_mjwarp_kernel(
     body_q: wp.array[wp.transform],
     shape_body: wp.array[int],
+    shape_types: wp.array[int],
     body_flags: wp.array[int],
     # Model:
     geom_bodyid: wp.array[int],
@@ -674,6 +695,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
     tid_to_cid: wp.array[wp.int32],
+    unlimited_solref: wp.array[wp.vec2],
     contact_buffer_id: wp.int64,
     converted_set: wp.array[ConvertedContactSet],
     hydroelastic_shape_enabled: wp.array[bool],
@@ -807,12 +829,27 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if body_a < 0:
             worldid = body_b // bodies_per_world
 
-        margin, _gap, condim, friction, solref, solreffriction, solimp, mix = contact_params(
+        friction_a = geom_friction[worldid, geom_a]
+        friction_b = geom_friction[worldid, geom_b]
+        friction_mode_a = int(ShapeFrictionMode.NONE)
+        friction_mode_b = int(ShapeFrictionMode.NONE)
+        if shape_material_friction_mode:
+            friction_mode_a = shape_material_friction_mode[shape_a]
+            friction_mode_b = shape_material_friction_mode[shape_b]
+            # Rolling-only geoms store the floor for their disabled torsional row. Restore
+            # zero before mixing so the placeholder is distinct from positive friction.
+            if friction_mode_a == int(ShapeFrictionMode.SLIDING_ROLLING):
+                friction_a[1] = 0.0
+            if friction_mode_b == int(ShapeFrictionMode.SLIDING_ROLLING):
+                friction_b[1] = 0.0
+
+        margin, _gap, condim, resolved_friction, solref, solreffriction, solimp, mix = contact_params(
             geom_condim,
             geom_priority,
             geom_solref,
             geom_solimp,
-            geom_friction,
+            friction_a,
+            friction_b,
             geom_margin,
             geom_gap,
             geoms,
@@ -829,25 +866,27 @@ def convert_newton_contacts_to_mjwarp_kernel(
 
         # Only SLIDING_ROLLING shapes give condim 6 to a contact in which no shape enables torsional friction.
         if shape_material_friction_mode and condim == 6:
-            friction_mode = shape_material_friction_mode[shape_a] | shape_material_friction_mode[shape_b]
-            if (friction_mode & FRICTION_TORSIONAL_BIT) == 0:
-                friction[2] = MJ_MINMU
+            if ((friction_mode_a | friction_mode_b) & FRICTION_TORSIONAL_BIT) == 0:
+                resolved_friction[1] = 0.0
 
+        friction_scale = 1.0
         if rigid_contact_stiffness:
-            friction_scale = rigid_contact_friction[tid]
-            if friction_scale > 0.0:
-                friction = vec5(
-                    friction[0] * friction_scale,
-                    friction[1] * friction_scale,
-                    friction[2],
-                    friction[3],
-                    friction[4],
-                )
-                if not is_elliptic and condim > 1:
-                    friction[0] = wp.max(MJ_MINMU, friction[0])
-                    friction[1] = wp.max(MJ_MINMU, friction[1])
+            scale_override = rigid_contact_friction[tid]
+            if scale_override > 0.0:
+                friction_scale = scale_override
+        sliding = wp.max(MJ_MINMU, resolved_friction[0]) * friction_scale
+        if not is_elliptic and condim > 1:
+            sliding = wp.max(MJ_MINMU, sliding)
+        torsional = wp.max(MJ_MINMU, resolved_friction[1])
+        rolling = wp.max(MJ_MINMU, resolved_friction[2])
+        friction = vec5(sliding, sliding, torsional, rolling, rolling)
 
-        # Resolve frictionless rows before selecting the normal-gain factor.
+        # Use the unclamped coefficients to distinguish zero from small positive friction.
+        # A pyramid built from zero friction would reduce the normal gain by mu^2 and leave
+        # the contact sinking at a near-constant speed.
+        if condim > 1 and resolved_friction[0] * friction_scale <= 0.0:
+            if (condim < 4 or resolved_friction[1] <= 0.0) and (condim < 6 or resolved_friction[2] <= 0.0):
+                condim = 1
         if shape_material_kf and is_elliptic:
             kf1 = shape_material_kf[shape_a]
             kf2 = shape_material_kf[shape_b]
@@ -951,6 +990,18 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if recovery_slot >= 0 and dist < margin:
             dt = world_timestep[worldid % world_timestep.shape[0]]
             solref = _recovery_solref(recovery.contacts[recovery_slot].thickness, margin - dist, dt, solimp)
+
+        # Reused contacts limit this value again at their new depth; limiting
+        # their own limited output could only ever lower the stiffness.
+        unlimited_solref[tid] = solref
+        solref = _limit_heightfield_solref(
+            solref,
+            solimp,
+            margin - dist,
+            heightfield_recovery_speed(shape_types, shape_a, shape_b),
+            world_timestep[worldid % world_timestep.shape[0]],
+            refsafe and not is_discrete,
+        )
 
         cid = wp.atomic_add(nacon_out, 0, 1)
         if cid >= naconmax:
@@ -1073,6 +1124,14 @@ def convert_newton_contacts_to_mjwarp_kernel(
             frame = contact_frame_out[cid]
             contact_surfacevel_out[cid] = wp.vec3(
                 wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
+            )
+        speed = heightfield_recovery_speed(shape_types, shape_a, shape_b)
+        depth = contact_includemargin_out[cid] - dist
+        if wp.isfinite(speed):
+            world = contact_worldid_out[cid]
+            dt = world_timestep[world % world_timestep.shape[0]]
+            contact_solref_out[cid] = _limit_heightfield_solref(
+                unlimited_solref[tid], contact_solimp_out[cid], depth, speed, dt, refsafe and not is_discrete
             )
         if recovery.keys.shape[0]:
             slot = active_recovery_contact(recovery, gen, shape_a, shape_b, X_wb_a, X_wb_b, n)
@@ -2345,10 +2404,13 @@ def update_axis_properties_kernel(
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     joint_target_mode: wp.array[wp.int32],
+    mjc_actuator_effort_limited: wp.array2d[wp.int32],
+    joint_effort_limit: wp.array[float],
     dofs_per_world: wp.int32,
     # outputs
     actuator_bias: wp.array2d[vec10],
     actuator_gain: wp.array2d[vec10],
+    actuator_forcerange: wp.array2d[wp.vec2],
 ):
     """Update MuJoCo actuator gains from Newton per-DOF arrays.
 
@@ -2371,6 +2433,13 @@ def update_axis_properties_kernel(
         joint_target_ke: Per-DOF position gains (kp)
         joint_target_kd: Per-DOF velocity/damping gains (kd)
         joint_target_mode: Per-DOF target mode from Model.joint_target_mode
+        mjc_actuator_effort_limited: Per-world flags, 1 for ball-joint actuators whose force range
+            follows ``joint_effort_limit``, 0 otherwise. Actuators with a force range authored in
+            that world and actuators MuJoCo compiled without a force limit (MJCF
+            ``forcelimited="false"``) are 0.
+        joint_effort_limit: Per-DOF effort limits; a ball actuator's force range is
+            ``(-limit, limit)`` for its DOF. A runtime zero limit writes a [0, 0] range, which
+            clamps the force to zero on an actuator that is already force-limited.
         dofs_per_world: Number of DOFs per world
     """
     world, actuator = wp.tid()
@@ -2404,6 +2473,10 @@ def update_axis_properties_kernel(
         kd = joint_target_kd[world_dof]
         actuator_bias[world, actuator][2] = -kd
         actuator_gain[world, actuator][0] = kd
+
+    if mjc_actuator_effort_limited[world, actuator] != 0:
+        effort_limit = joint_effort_limit[world_dof]
+        actuator_forcerange[world, actuator] = wp.vec2(-effort_limit, effort_limit)
 
 
 @wp.kernel
@@ -3731,6 +3804,101 @@ def convert_qfrc_from_mj_kernel(
         axis_count = joint_dof_dim[joint_id, 0] + joint_dof_dim[joint_id, 1]
         for i in range(axis_count):
             qfrc[wqd_i + i] = mjw_qfrc[worldid, qd_i + i]
+
+
+@wp.func
+def free_qacc_mj_to_newton(
+    a_origin_world: wp.vec3,
+    alpha_body: wp.vec3,
+    world_rot: wp.quat,
+    q_p: wp.quat,
+    w_world: wp.vec3,
+    com_body: wp.vec3,
+):
+    """Convert a MuJoCo FREE-joint acceleration to the time derivative of Newton's ``joint_qd``.
+
+    Differentiates the velocity map of :func:`convert_mj_coords_to_warp_kernel`.
+    The angular term is a pure rotation because the frame rotates with the
+    angular velocity it maps. The linear term moves the reference point from the
+    body origin to the COM, which adds the centripetal acceleration.
+    """
+    alpha_world = quat_rotate_normalized(world_rot, alpha_body)
+    com_world = quat_rotate_normalized(world_rot, com_body)
+    a_com_world = a_origin_world + wp.cross(alpha_world, com_world) + wp.cross(w_world, wp.cross(w_world, com_world))
+    return quat_rotate_inv_normalized(q_p, a_com_world), quat_rotate_inv_normalized(q_p, alpha_world)
+
+
+@wp.kernel
+def convert_qacc_from_mj_kernel(
+    mjw_qacc: wp.array2d[wp.float32],
+    joints_per_world: int,
+    joint_type: wp.array[wp.int32],
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_dof_dim: wp.array2d[wp.int32],
+    joint_child: wp.array[wp.int32],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_com: wp.array[wp.vec3],
+    body_flags: wp.array[wp.int32],
+    joint_q: wp.array[wp.float32],
+    joint_qd: wp.array[wp.float32],
+    mj_q_start: wp.array[wp.int32],
+    mj_qd_start: wp.array[wp.int32],
+    # output
+    qacc: wp.array[wp.float32],
+):
+    """Convert a MuJoCo generalized acceleration [nworld, nv] to the time derivative of Newton's ``joint_qd``.
+
+    FREE and BALL frames come from the Newton state ``joint_q``/``joint_qd`` at
+    which MuJoCo evaluated the acceleration, since MuJoCo's ``qpos``/``qvel``
+    have advanced by the time the step returns. Other joints are copied
+    directly. Loop joints, which have no MuJoCo DOFs, and kinematic bodies,
+    whose motion the user prescribes, report zero.
+    """
+    worldid, jntid = wp.tid()
+    joint_id = joints_per_world * worldid + jntid
+    wq_i = joint_q_start[joint_id]
+    wqd_i = joint_qd_start[joint_id]
+
+    if mj_q_start[jntid] < 0 or (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) != 0:
+        for i in range(wqd_i, joint_qd_start[joint_id + 1]):
+            qacc[i] = 0.0
+        return
+
+    qd_i = mj_qd_start[jntid]
+    jtype = joint_type[joint_id]
+
+    if jtype == JointType.FREE:
+        q_p = wp.transform_get_rotation(joint_X_p[joint_id])
+        joint_rot = wp.quat(joint_q[wq_i + 3], joint_q[wq_i + 4], joint_q[wq_i + 5], joint_q[wq_i + 6])
+        # Inverse of joint_rot = inv(q_p) * world_rot * q_c in convert_mj_coords_to_warp_kernel.
+        world_rot = q_p * joint_rot * wp.quat_inverse(wp.transform_get_rotation(joint_X_c[joint_id]))
+        w_world = quat_rotate_normalized(q_p, wp.vec3(joint_qd[wqd_i + 3], joint_qd[wqd_i + 4], joint_qd[wqd_i + 5]))
+        a_com, alpha = free_qacc_mj_to_newton(
+            wp.vec3(mjw_qacc[worldid, qd_i + 0], mjw_qacc[worldid, qd_i + 1], mjw_qacc[worldid, qd_i + 2]),
+            wp.vec3(mjw_qacc[worldid, qd_i + 3], mjw_qacc[worldid, qd_i + 4], mjw_qacc[worldid, qd_i + 5]),
+            world_rot,
+            q_p,
+            w_world,
+            body_com[joint_child[joint_id]],
+        )
+        for i in range(3):
+            qacc[wqd_i + i] = a_com[i]
+            qacc[wqd_i + 3 + i] = alpha[i]
+    elif jtype == JointType.BALL:
+        # Newton's ball rotation is mj_to_anchor * q_cj; see convert_mj_coords_to_warp_kernel.
+        r = wp.quat(joint_q[wq_i + 0], joint_q[wq_i + 1], joint_q[wq_i + 2], joint_q[wq_i + 3])
+        mj_to_anchor = r * wp.quat_inverse(joint_X_c[joint_id].q)
+        alpha = quat_rotate_normalized(
+            mj_to_anchor, wp.vec3(mjw_qacc[worldid, qd_i + 0], mjw_qacc[worldid, qd_i + 1], mjw_qacc[worldid, qd_i + 2])
+        )
+        for i in range(3):
+            qacc[wqd_i + i] = alpha[i]
+    else:
+        axis_count = joint_dof_dim[joint_id, 0] + joint_dof_dim[joint_id, 1]
+        for i in range(axis_count):
+            qacc[wqd_i + i] = mjw_qacc[worldid, qd_i + i]
 
 
 @wp.kernel
