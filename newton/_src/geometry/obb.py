@@ -16,15 +16,67 @@ from .inertia import compute_inertia_mesh
 from .utils import remesh_convex_hull
 
 
+@wp.kernel(enable_backward=False)
+def _project_outlines(
+    vertices: wp.array[wp.vec3d],
+    triangles: wp.array[wp.vec3i],
+    normals: wp.array[wp.vec3d],
+    frames: wp.array[wp.mat33d],
+    sides: wp.array2d[wp.uint8],
+    points: wp.array2d[wp.vec2d],
+    counts: wp.array[int],
+    thickness: wp.array[wp.float64],
+):
+    axis = wp.tid()
+    frame = frames[axis]
+    direction = frame[2]
+    # On a convex hull, an outline vertex is incident to both front- and back-facing faces.
+    # Tiny hulls are cheaper to sort in full than to traverse face by face.
+    filter_outline = vertices.shape[0] > 64
+    if filter_outline:
+        for i in range(triangles.shape[0]):
+            cosine = wp.dot(normals[i], direction)
+            # A tangent or zero-area face belongs to both sides.
+            mask = wp.uint8(0)
+            if cosine >= wp.float64(-1e-9):
+                mask = mask | wp.uint8(1)
+            if cosine <= wp.float64(1e-9):
+                mask = mask | wp.uint8(2)
+            face = triangles[i]
+            for j in range(3):
+                sides[axis, face[j]] = sides[axis, face[j]] | mask
+
+    low = wp.float64(wp.inf)
+    high = wp.float64(-wp.inf)
+    count = int(0)
+    for i in range(vertices.shape[0]):
+        vertex = vertices[i]
+        # Depth extrema can project strictly inside the outline.
+        z = wp.dot(vertex, direction)
+        low = wp.min(low, z)
+        high = wp.max(high, z)
+        if not filter_outline or sides[axis, i] == wp.uint8(3):
+            points[axis, count] = wp.vec2d(wp.dot(vertex, frame[0]), wp.dot(vertex, frame[1]))
+            count += 1
+
+    if count < 3:
+        # Recover the full projection if rounding collapses the hull's silhouette.
+        for i in range(vertices.shape[0]):
+            points[axis, i] = wp.vec2d(wp.dot(vertices[i], frame[0]), wp.dot(vertices[i], frame[1]))
+        count = vertices.shape[0]
+    counts[axis] = count
+    thickness[axis] = high - low
+
+
 @wp.func
-def _turn(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d):
+def _turn(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d):
     """Use consecutive edges to retain a short BC when B and C nearly coincide in projection."""
     return (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
 
 
 @wp.func
 def _advance_support(
-    points: wp.array2d[wp.vec3d],
+    points: wp.array2d[wp.vec2d],
     hull: wp.array2d[int],
     axis: int,
     size: int,
@@ -44,21 +96,22 @@ def _advance_support(
 
 @wp.kernel(enable_backward=False)
 def _fit_projected_boxes(
-    points: wp.array2d[wp.vec3d], order: wp.array2d[int], hull: wp.array2d[int], candidates: wp.array[wp.vec3d]
+    points: wp.array2d[wp.vec2d],
+    order: wp.array2d[int],
+    counts: wp.array[int],
+    thickness: wp.array[wp.float64],
+    hull: wp.array2d[int],
+    candidates: wp.array[wp.vec3d],
 ):
-    # Each row is a frame for one candidate box axis. The first two coordinates span its plane.
+    # Each row contains one projected outline, sorted indirectly by (x, y).
     axis = wp.tid()
-    count = points.shape[1]
+    count = counts[axis]
     size = int(0)
-    z_min = points[axis, 0][2]
-    z_max = z_min
 
     # Build the two monotone chains from the vertices sorted by (x, y).
     for i in range(count):
         idx = order[axis, i]
         p = points[axis, idx]
-        z_min = wp.min(z_min, p[2])
-        z_max = wp.max(z_max, p[2])
         while size >= 2:
             if _turn(points[axis, hull[axis, size - 2]], points[axis, hull[axis, size - 1]], p) > wp.float64(0.0):
                 break
@@ -123,17 +176,15 @@ def _fit_projected_boxes(
             if area < best_area:
                 best_area = area
                 best_edge = wp.normalize(wp.vec2d(dx, dy))
-    candidates[axis] = wp.vec3d(best_area * (z_max - z_min), best_edge[0], best_edge[1])
+    candidates[axis] = wp.vec3d(best_area * thickness[axis], best_edge[0], best_edge[1])
 
 
-def _select_face_normals(points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
-    """Select up to eight normals, largest triangle first, counting opposite directions as one."""
+def _hull_normals(points: np.ndarray, triangles: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return unit face normals and up to eight distinct directions, largest triangle first."""
     a, b, c = points[triangles.T]
     normals = np.cross(b - a, c - a)
     areas = np.linalg.norm(normals, axis=1)
-    valid = areas > 0.0
-    normals = normals[valid] / areas[valid, None]
-    areas = areas[valid]
+    np.divide(normals, areas[:, None], out=normals, where=areas[:, None] > 0.0)
 
     selected = []
     cos_threshold = np.cos(np.deg2rad(5.0))
@@ -144,15 +195,59 @@ def _select_face_normals(points: np.ndarray, triangles: np.ndarray) -> np.ndarra
         normal = normals[i]
         selected.append(normal)
         areas[np.abs(normals @ normal) >= cos_threshold] = 0.0
-    return np.asarray(selected)
+    return normals, np.asarray(selected)
+
+
+def _fit_hull_frame(
+    centered: np.ndarray, triangles: np.ndarray, normals: np.ndarray, directions: np.ndarray
+) -> np.ndarray:
+    """Find the smallest box among the minimum-area rectangles perpendicular to the candidate axes."""
+    u = np.cross(np.eye(3)[np.argmin(np.abs(directions), axis=1)], directions)
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    v = np.cross(directions, u)
+    count = len(directions)
+    with wp.ScopedDevice("cpu"):
+        frames = wp.array(np.stack((u, v, directions), axis=1), dtype=wp.mat33d, copy=False)
+        vertices = wp.array(centered, dtype=wp.vec3d, copy=False)
+        faces = wp.array(triangles, dtype=wp.vec3i, copy=False)
+        face_normals = wp.array(normals, dtype=wp.vec3d, copy=False)
+        sides = wp.zeros((count, len(centered)), dtype=wp.uint8)
+        points = wp.empty((count, len(centered)), dtype=wp.vec2d)
+        counts = wp.empty(count, dtype=int)
+        thickness = wp.empty(count, dtype=wp.float64)
+        wp.launch(
+            _project_outlines,
+            dim=count,
+            inputs=[vertices, faces, face_normals, frames, sides, points, counts, thickness],
+        )
+
+        sizes = counts.numpy()
+        width = int(sizes.max())
+        projected = points.numpy()
+        order = np.empty((count, width), dtype=np.int32)
+        for axis, size in enumerate(sizes):
+            row = projected[axis, :size]
+            order[axis, :size] = np.lexsort((row[:, 1], row[:, 0]))
+        indices = wp.array(order, dtype=int, copy=False)
+        boundary = wp.empty((count, 2 * width), dtype=int)
+        candidates = wp.empty(count, dtype=wp.vec3d)
+        wp.launch(_fit_projected_boxes, dim=count, inputs=[points, indices, counts, thickness, boundary, candidates])
+        boxes = candidates.numpy()
+
+    winner = np.argmin(boxes[:, 0])
+    _, dx, dy = boxes[winner]
+    x = dx * u[winner] + dy * v[winner]
+    y = dx * v[winner] - dy * u[winner]
+    return np.column_stack((x, y, directions[winner]))
 
 
 def _box_in_frame(vertices: np.ndarray, origin: np.ndarray, frame: np.ndarray) -> tuple[wp.transform, wp.vec3]:
     # Refit all input vertices, including any omitted by the hull's degeneracy tolerance.
     rotation = wp.normalize(wp.quat_from_matrix(wp.mat33(frame.flatten())))
     frame = np.asarray(wp.quat_to_matrix(rotation), dtype=np.float64).reshape(3, 3)
-    local = (vertices - origin) @ frame
-    lower, upper = local.min(axis=0), local.max(axis=0)
+    # Store each coordinate contiguously for the full-vertex reductions.
+    local = frame.T @ (vertices - origin).T
+    lower, upper = local.min(axis=1), local.max(axis=1)
     center = wp.vec3(origin + frame @ ((lower + upper) * 0.5))
     # Use the returned float32 center and round the half-extents outwards.
     center_local = (np.asarray(center, dtype=np.float64) - origin) @ frame
@@ -169,7 +264,9 @@ def compute_mesh_obb(
 
     Fit the minimum-area enclosing rectangle perpendicular to each of the hull's
     principal inertia axes and up to eight face normals. Choose the box with the
-    smallest volume among these directions. The search runs on the CPU.
+    smallest volume among these directions. The CPU search sorts only the
+    projected outline candidates for large hulls and refits all input vertices.
+    The first fit with an empty Warp kernel cache also compiles the CPU kernels.
 
     Args:
         vertices: Vertex positions [m] in mesh coordinates, shape (N, 3).
@@ -201,7 +298,7 @@ def compute_mesh_obb(
     hull = hull.astype(np.float64)
     origin = hull.mean(axis=0)
     centered = hull - origin
-    directions = _select_face_normals(centered, triangles)
+    normals, directions = _hull_normals(centered, triangles)
     if len(directions) == 0:
         # A point or line has no face normal. Align one edge with its longest direction.
         x = centered[np.argmax(np.einsum("ij,ij->i", centered, centered))]
@@ -221,24 +318,5 @@ def compute_mesh_obb(
         _, principal_axes = np.linalg.eigh(np.asarray(inertia, dtype=np.float64).reshape(3, 3))
         directions = np.vstack((directions, principal_axes.T))
 
-    u = np.cross(np.eye(3)[np.argmin(np.abs(directions), axis=1)], directions)
-    u /= np.linalg.norm(u, axis=1, keepdims=True)
-    v = np.cross(directions, u)
-    count = len(directions)
-    bases = np.stack((u, v, directions), axis=1)
-    # Project the hull into all frames in one matrix multiply, then sort each plane independently.
-    projected = (centered @ bases.reshape(-1, 3).T).reshape(-1, count, 3)
-    projected = np.ascontiguousarray(projected.transpose(1, 0, 2))
-    order = np.lexsort((projected[:, :, 1], projected[:, :, 0]), axis=1).astype(np.int32)
-
-    points = wp.array(projected, dtype=wp.vec3d, device="cpu", copy=False)
-    indices = wp.array(order, dtype=int, device="cpu", copy=False)
-    boundary = wp.empty((count, 2 * len(hull)), dtype=int, device="cpu")
-    candidates = wp.empty(count, dtype=wp.vec3d, device="cpu")
-    wp.launch(_fit_projected_boxes, dim=count, inputs=[points, indices, boundary, candidates], device="cpu")
-    boxes = candidates.numpy()
-    winner = np.argmin(boxes[:, 0])
-    _, dx, dy = boxes[winner]
-    x = dx * u[winner] + dy * v[winner]
-    y = dx * v[winner] - dy * u[winner]
-    return _box_in_frame(vertices, origin, np.column_stack((x, y, directions[winner])))
+    frame = _fit_hull_frame(centered, triangles, normals, directions)
+    return _box_in_frame(vertices, origin, frame)

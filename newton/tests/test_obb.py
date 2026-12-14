@@ -129,6 +129,20 @@ class TestOBB(unittest.TestCase):
                 self.assertTrue(np.all(np.abs(local / scale) <= half_extents + 1e-6))
 
     @requires("scipy")
+    def test_depth_extrema_inside_projected_outline(self):
+        """Measure the full hull depth when both tips project inside a bipyramid's outline."""
+        angles = np.arange(96) * (2.0 * np.pi / 96)
+        ring = np.column_stack((np.cos(angles), np.sin(angles), np.zeros_like(angles)))
+        vertices = np.vstack((ring, [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]))
+        transform, extents = compute_mesh_obb(vertices)
+
+        # An equatorial axis gives width <= 2 and a diamond inside a square of area 2.
+        # Looking down the polar axis hides both tips and gives a box of volume almost 8.
+        self.assertLessEqual(8.0 * np.prod(extents), 4.0 + 1e-5)
+        axes = np.asarray(wp.quat_to_matrix(transform.q), dtype=np.float64).reshape(3, 3)
+        self.assertTrue(np.all(np.abs((vertices - np.asarray(transform.p)) @ axes) <= np.asarray(extents) + 1e-6))
+
+    @requires("scipy")
     def test_concave_mesh(self):
         """Test OBB computation on a concave shape (L-shaped)."""
         # Create an L-shaped point cloud
