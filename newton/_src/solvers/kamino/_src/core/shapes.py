@@ -3,8 +3,6 @@
 
 """KAMINO: Shape Utilities"""
 
-from __future__ import annotations
-
 import warp as wp
 
 from .....geometry.types import GeoType

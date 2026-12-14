@@ -1467,10 +1467,9 @@ class SolverBase:
     def update_contacts(self, contacts: Contacts, state: State | None = None) -> None:
         """Write contact geometry detected by the solver's own collision backend into ``contacts``.
 
-        Only solvers with native contact detection, such as :class:`~newton.solvers.SolverMuJoCo`
-        and :class:`~newton.solvers.SolverKamino`, implement this method. Request
-        :attr:`ObservableKind.CONTACT_F` using :meth:`observables` and pass the resulting
-        container to :meth:`step` to obtain contact forces.
+        Only solvers with native contact detection, such as :class:`~newton.solvers.SolverMuJoCo`,
+        implement this method. Request :attr:`ObservableKind.CONTACT_F` using :meth:`observables`
+        and pass the resulting container to :meth:`step` to obtain contact forces.
 
         Args:
             contacts: The object to update from the solver state.
