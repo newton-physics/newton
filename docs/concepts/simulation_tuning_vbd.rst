@@ -528,9 +528,10 @@ directions equally, so even a freely falling sheet can slow down.
 With :ref:`relative truncation <vbd-relative-truncation>`, both tests act
 on the displacement remaining after subtracting the group's shared
 translation. Restoring that translation can carry a vertex farther than
-the radius cap in world space. An isolated sheet can also turn beyond
-the cap if it has no fixed vertices or contact candidates and every
-vertex stays within budget relative to the proposed rigid motion.
+the radius cap in world space. For an isolated sheet with no fixed
+vertices or contact candidates, the solver can also accept a rigid turn
+of up to 90 degrees if every vertex stays within budget relative to the
+proposed rigid motion.
 
 *Rigid-soft DAT* (``rigid_soft_enable_dat``, off by default) applies both
 parts to contacts between soft geometry and shapes. Both sides of a contact are
@@ -1128,7 +1129,8 @@ Planar truncation can also stop individual vertices at a division plane.
 
 **Fix.** If the vertices move together, try
 ``particle_self_contact_relative_truncation=True`` to reserve the budget
-for relative motion. Check the :ref:`limits on shared translation
+for relative motion. This requires ``particle_enable_self_contact=True``
+and ``rigid_soft_enable_dat=False``. Check the :ref:`limits on shared translation
 <vbd-relative-truncation>` when sliding along an inclined surface.
 
 If the relative motion itself exceeds the budget, raise
