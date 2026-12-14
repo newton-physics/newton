@@ -1072,40 +1072,6 @@ def mesh_vs_convex_midphase(
 
 
 @wp.func
-def _aabb_part_below(lower: wp.vec3, upper: wp.vec3, normal: wp.vec3, level: float) -> tuple[bool, wp.vec3, wp.vec3]:
-    """Return the bounds of the part of an axis-aligned box with ``dot(normal, p) <= level``.
-
-    Returns:
-        Whether the part is non-empty, and its lower and upper bounds.
-    """
-    part_lower = wp.vec3(1.0e30)
-    part_upper = wp.vec3(-1.0e30)
-    found = False
-    for corner in range(8):
-        p = wp.vec3(
-            wp.where((corner & 1) != 0, upper[0], lower[0]),
-            wp.where((corner & 2) != 0, upper[1], lower[1]),
-            wp.where((corner & 4) != 0, upper[2], lower[2]),
-        )
-        height = wp.dot(normal, p) - level
-        if height <= 0.0:
-            found = True
-            part_lower = wp.min(part_lower, p)
-            part_upper = wp.max(part_upper, p)
-        for axis in range(3):
-            if (corner & (1 << axis)) == 0:
-                # The edge from this corner along the axis, where it crosses the plane.
-                q = p
-                q[axis] = upper[axis]
-                other = wp.dot(normal, q) - level
-                if (height <= 0.0) != (other <= 0.0):
-                    crossing = p + (height / (height - other)) * (q - p)
-                    part_lower = wp.min(part_lower, crossing)
-                    part_upper = wp.max(part_upper, crossing)
-    return found, part_lower, part_upper
-
-
-@wp.func
 def _mesh_reaches_below(
     mesh_id: wp.handle,
     mesh_scale: wp.vec3,
@@ -1116,28 +1082,51 @@ def _mesh_reaches_below(
 ) -> bool:
     """Check whether a mesh has a vertex with ``dot(normal, p) <= level`` in its scaled local frame.
 
-    The answer does not depend on the frame the mesh was authored in: the
-    mesh's bounds only limit the search, to the part of them below the level.
-    For a mesh that stays above the level together with its bounds, no
-    triangle is visited.
+    The answer does not depend on the frame the mesh was authored in. A mesh
+    whose bounds stay above the level is answered from the bounds. Otherwise
+    the mesh's BVH is asked for a point farther than the level from a point
+    256 bounding radii above it: every vertex below the level is that far,
+    and the BVH skips each subtree that is nearer, so the cost does not grow
+    with the number of triangles above the level. From that distance the
+    level is curved by less than 1/500 of the bounding radius across the
+    mesh; a vertex that close above the level, or within the float32 spacing
+    of the distances, counts as reaching it.
     """
-    found, lower, upper = _aabb_part_below(mesh_aabb_lower, mesh_aabb_upper, normal, level)
-    if not found:
+    lowest = float(1.0e30)
+    for corner in range(8):
+        lowest = wp.min(
+            lowest,
+            wp.dot(
+                normal,
+                wp.vec3(
+                    wp.where((corner & 1) != 0, mesh_aabb_upper[0], mesh_aabb_lower[0]),
+                    wp.where((corner & 2) != 0, mesh_aabb_upper[1], mesh_aabb_lower[1]),
+                    wp.where((corner & 4) != 0, mesh_aabb_upper[2], mesh_aabb_lower[2]),
+                ),
+            ),
+        )
+    if lowest > level:
         return False
     if mesh_scale[0] == 0.0 or mesh_scale[1] == 0.0 or mesh_scale[2] == 0.0:
         return True
-    pad = wp.vec3(1.0e-5 * wp.length(upper - lower) + 1.0e-6 * wp.max(wp.max(wp.abs(lower)), wp.max(wp.abs(upper))))
-    first = wp.cw_div(lower - pad, mesh_scale)
-    second = wp.cw_div(upper + pad, mesh_scale)
-    unscaled_normal = wp.cw_mul(normal, mesh_scale)
-    mesh = wp.mesh_get(mesh_id)
-    query = wp.mesh_query_aabb(mesh_id, wp.min(first, second), wp.max(first, second))
-    tri_idx = int(0)
-    while wp.mesh_query_aabb_next(query, tri_idx):
-        for vertex in range(3):
-            if wp.dot(unscaled_normal, mesh.points[mesh.indices[tri_idx * 3 + vertex]]) <= level:
-                return True
-    return False
+    # The same plane for unscaled vertices: dot(axis, v) <= height.
+    unscaled = wp.cw_mul(normal, mesh_scale)
+    length = wp.length(unscaled)
+    if length == 0.0:
+        return True
+    axis = unscaled / length
+    first = wp.cw_div(mesh_aabb_lower, mesh_scale)
+    second = wp.cw_div(mesh_aabb_upper, mesh_scale)
+    center = 0.5 * (first + second)
+    radius = 0.5 * wp.length(second - first)
+    height = level / length - wp.dot(axis, center)
+    if height >= radius:
+        return True
+    distance = 256.0 * radius
+    origin = center + distance * axis
+    tolerance = 1.0e-5 * distance + 2.0e-6 * (wp.length(origin) + wp.length(center))
+    query = wp.mesh_query_furthest_point_no_sign(mesh_id, origin, wp.max(distance - height - tolerance, 0.0))
+    return query.result
 
 
 @wp.func
