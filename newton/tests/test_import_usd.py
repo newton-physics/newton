@@ -8968,8 +8968,16 @@ def Xform "Articulation" (
         sphere_mass = builder.default_shape_cfg.density * 4.0 / 3.0 * np.pi * 0.1**3
         dense_idx = result["path_body_map"]["/World/Dense"]
         self.assertAlmostEqual(builder.body_mass[dense_idx], 3.0, places=6)
+        dense_com = 0.3 * sphere_mass / (cube_mass + sphere_mass)
+        np.testing.assert_allclose(np.array(builder.body_com[dense_idx]), [dense_com, 0.0, 0.0], atol=1e-6)
+        # Cube and sphere inertia about the weighted center of mass, rescaled to the authored 3 [kg].
+        cube_offset, sphere_offset = dense_com, 0.3 - dense_com
+        collider_inertia = np.diag([cube_mass * 0.2**2 / 6.0] * 3) + np.diag([0.4 * sphere_mass * 0.1**2] * 3)
+        collider_inertia += np.diag([0.0, 1.0, 1.0]) * (cube_mass * cube_offset**2 + sphere_mass * sphere_offset**2)
         np.testing.assert_allclose(
-            np.array(builder.body_com[dense_idx]), [0.3 * sphere_mass / (cube_mass + sphere_mass), 0.0, 0.0], atol=1e-6
+            np.array(builder.body_inertia[dense_idx]).reshape(3, 3),
+            collider_inertia * 3.0 / (cube_mass + sphere_mass),
+            rtol=1e-5,
         )
 
     @requires("pxr.Usd")

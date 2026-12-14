@@ -148,6 +148,21 @@ class TestUsdBodyMass(unittest.TestCase):
                 mass_api=MassAPIValues(mass=1.0, diagonal_inertia=(5.0, 5.0, 5.0), inertia=(0.1, 0.2, 0.3, 0, 0, 0)),
             )
         )
+        # A zero-thickness shell with an authored mass alone keeps that mass, with its solid geometry.
+        shell_mass = builder.add_body()
+        colliders.append(
+            MassInputCollider(
+                body=shell_mass,
+                label="/shell_mass",
+                type=newton.GeoType.SPHERE,
+                xform=wp.transform_identity(),
+                scale=(0.2, 0.0, 0.0),
+                density=1000.0,
+                is_solid=False,
+                thickness=0.0,
+                mass_api=MassAPIValues(mass=1.0, center_of_mass=(0.25,)),
+            )
+        )
         # A hollow cone with authored mass and inertia keeps the center of mass of its shell.
         shell_cone = builder.add_body()
         cone_shell = MassInputCollider(
@@ -187,6 +202,7 @@ class TestUsdBodyMass(unittest.TestCase):
             MassInputBody(body=density_inertia, label="/density_inertia"),
             MassInputBody(body=collider_tensor, label="/collider_tensor"),
             MassInputBody(body=shell_cone, label="/shell_cone"),
+            MassInputBody(body=shell_mass, label="/shell_mass"),
             *(
                 MassInputBody(
                     body=body,
@@ -201,7 +217,14 @@ class TestUsdBodyMass(unittest.TestCase):
                 body=offset_com, label="/offset_com", mass_api=MassAPIValues(mass=4.0, center_of_mass=(0.0, 0.5, 0.0))
             ),
         ]
-        resolve_mass_properties(builder, bodies, colliders, default_density=1000.0)
+        with self.assertWarnsRegex(UserWarning, "centerOfMass must have 3 components, got 1"):
+            resolve_mass_properties(builder, bodies, colliders, default_density=1000.0)
+
+        # The malformed center of mass is unspecified, so the shell's solid center applies.
+        mass, com, inertia = _body_arrays(builder, shell_mass)
+        self.assertAlmostEqual(mass, 1.0, places=6)
+        np.testing.assert_allclose(com, [0.0, 0.0, 0.0], atol=1e-7)
+        np.testing.assert_allclose(inertia, np.eye(3) * 0.4 * 0.2**2, rtol=1e-5)
 
         # The first cube's 1/3 geometric inertia moves to its authored center of mass at x = 1.25.
         expected = np.diag([4.0 / 3.0, 13.0 / 3.0, 16.0 / 3.0])
@@ -256,6 +279,14 @@ class TestUsdBodyMass(unittest.TestCase):
         ]
         with self.assertRaisesRegex(ValueError, "default_density must be finite and positive"):
             resolve_mass_properties(builder, bodies, [collider], default_density=0.0)
+        self.assertEqual(builder.body_mass[first], 0.0)
+
+        with self.assertRaisesRegex(ValueError, "appears more than once"):
+            resolve_mass_properties(builder, [*bodies, bodies[0]], [collider], default_density=1000.0)
+        with self.assertRaisesRegex(ValueError, "out of range"):
+            resolve_mass_properties(builder, [MassInputBody(body=-1, label="/world")], [], default_density=1000.0)
+        with self.assertRaisesRegex(ValueError, "out of range"):
+            MassInputCollider.from_shape(builder, -1, label="/missing", density=1000.0)
         self.assertEqual(builder.body_mass[first], 0.0)
 
         nan_collider = MassInputCollider.from_shape(builder, cube, label="/nan", density=float("nan"))

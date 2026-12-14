@@ -154,7 +154,12 @@ class MassInputCollider:
 
         Returns:
             The collider's mass inputs.
+
+        Raises:
+            ValueError: If ``shape`` is not a shape index of ``builder``.
         """
+        if not 0 <= shape < builder.shape_count:
+            raise ValueError(f"Collider {label}: shape index {shape} is out of range.")
         return cls(
             body=builder.shape_body[shape],
             label=label,
@@ -237,6 +242,18 @@ class _MassApiResolver:
             self._warned.add((label, kind))
             warnings.warn(message, NewtonWarning, stacklevel=_external_warning_stacklevel())
 
+    def _sized(self, values: Sequence[float] | None, size: int, label: str, name: str) -> Sequence[float] | None:
+        """Return ``values`` if it has ``size`` components; otherwise warn and treat it as unspecified."""
+        if values is None or len(values) == size:
+            return values
+        self.warn_once(
+            label,
+            name,
+            f"{label}: authored MassAPI {name} must have {size} components, got {len(values)}; "
+            "treating it as unspecified.",
+        )
+        return None
+
     def resolve(self, values: MassAPIValues | None, label: str) -> _Effective:
         if values is None:
             return _NOT_APPLIED
@@ -255,7 +272,7 @@ class _MassApiResolver:
                 f"{label}: authored MassAPI density must be positive and finite; treating it as unspecified.",
             )
 
-        diag = values.diagonal_inertia
+        diag = self._sized(values.diagonal_inertia, 3, label, "diagonalInertia")
         effective_diag = None
         if diag is not None and any(v != 0.0 for v in diag):
             if all(math.isfinite(v) and v >= 0.0 for v in diag):
@@ -268,12 +285,12 @@ class _MassApiResolver:
                     "treating it as unspecified.",
                 )
 
-        com = values.center_of_mass
+        com = self._sized(values.center_of_mass, 3, label, "centerOfMass")
         effective_com = (
             np.array(com, dtype=np.float64) if com is not None and all(math.isfinite(v) for v in com) else None
         )
 
-        axes = values.principal_axes
+        axes = self._sized(values.principal_axes, 4, label, "principalAxes")
         rotation = None
         if axes is not None and any(v != 0.0 for v in axes):
             if all(math.isfinite(v) for v in axes):
@@ -408,7 +425,12 @@ def _resolve_colliders(
                         )
                     continue
         else:
-            geometry_volume, geometry_com, geometry_inertia = geometry.get(collider)
+            zero_thickness_shell = not collider.is_solid and collider.thickness <= 0.0
+            if values.mass is None or not zero_thickness_shell:
+                geometry_volume, geometry_com, geometry_inertia = geometry.get(collider)
+            if geometry_volume <= 0.0 and values.mass is not None:
+                # An authored mass still contributes; a shell without volume uses its solid geometry.
+                geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, solid=True)
             if geometry_volume <= 0.0:
                 if strict:
                     warnings.warn(
@@ -534,15 +556,21 @@ def resolve_mass_properties(
             authored mass and no collider mass.
 
     Raises:
-        ValueError: If a collider density is negative or not finite, ``meters_per_unit`` is
-            not positive, or a body needs ``default_density`` and it is not positive. The
-            builder is not modified.
+        ValueError: If a body index is out of range or repeated, a collider density is
+            negative or not finite, ``meters_per_unit`` is not positive, or a body needs
+            ``default_density`` and it is not positive. The builder is not modified.
     """
     if not bodies:
         return
     if not (math.isfinite(meters_per_unit) and meters_per_unit > 0.0):
         raise ValueError(f"meters_per_unit must be finite and positive (got {meters_per_unit}).")
-    row_of_body = {body.body: row for row, body in enumerate(bodies)}
+    row_of_body: dict[int, int] = {}
+    for row, body in enumerate(bodies):
+        if not 0 <= body.body < builder.body_count:
+            raise ValueError(f"Body {body.label}: body index {body.body} is out of range.")
+        if body.body in row_of_body:
+            raise ValueError(f"Body {body.label}: body index {body.body} appears more than once.")
+        row_of_body[body.body] = row
     for collider in colliders:
         if collider.body in row_of_body and not (math.isfinite(collider.density) and collider.density >= 0.0):
             raise ValueError(f"Collider {collider.label}: density must be finite and >= 0 (got {collider.density}).")
