@@ -2140,7 +2140,7 @@ def apply_mjc_qfrc_kernel(
     for i in range(dof_count):
         qfrc_applied[worldid, qd_i + i] = 0.0
 
-    if (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) != 0:
+    if not joint_f or (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) != 0:
         return
 
     # Free/DISTANCE joint forces are routed via xfrc_applied in a separate kernel

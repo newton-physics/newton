@@ -17408,7 +17408,7 @@ class TestMuJoCoPerWorldMeshContacts(unittest.TestCase):
 
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoWithoutBodyForces(unittest.TestCase):
-    """Steps with ``State.body_f = None``."""
+    """Steps without optional force or control arrays."""
 
     DT = 0.01
 
@@ -17429,6 +17429,37 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                     solver.step(states[0], states[1], control, None, self.DT)
                     states.reverse()
                 np.testing.assert_allclose(states[0].body_qd.numpy()[0], np.zeros(6), atol=1.0e-5)
+
+    def test_control_without_arrays(self):
+        """Treat a ``Control`` without ``joint_f`` like one with zero joint forces."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+        link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+        joint = builder.add_joint_revolute(
+            -1,
+            link,
+            axis=newton.Axis.Y,
+            target_ke=10.0,
+            target_kd=2.0,
+            actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
+        )
+        builder.add_articulation([joint])
+        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                results = []
+                for case in ("zero joint_f", "no joint_f"):
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                    states = [model.state(), model.state()]
+                    control = model.control()
+                    if case == "no joint_f":
+                        control.joint_f = None
+                    for _ in range(3):
+                        solver.step(states[0], states[1], control, None, self.DT)
+                        states.reverse()
+                    results.append(states[0].joint_q.numpy())
+                self.assertGreater(abs(results[0][0]), 1.0e-4)
+                np.testing.assert_array_equal(results[1], results[0])
 
 
 if __name__ == "__main__":
