@@ -35,6 +35,7 @@ from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ..constraint_schedule import get_constraint_coloring_kernel, wide_color_blocks
 from ..coupled.interface import CouplingInterface
+from ..grid_coloring import GridColoring
 from ..solver import SolverBase
 from . import contact_compliance as _contact_compliance
 from ._testing import current_kernel_overrides
@@ -186,6 +187,7 @@ from .kernels import (
     hinv_jt_par_row_contact_fallback,
     integrate_generalized_joints,
     invert_lower_factor_grouped,
+    link_same_tree_rows,
     local_solve_launch_gate,
     mark_propagation_bodies,
     mask_passive_spring_stiffness,
@@ -12291,6 +12293,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         bodies = max(model.body_count, 1)
         joints = max(model.joint_count, 1)
         dofs = max(model.joint_dof_count, 1)
+        # A dense robot scene would otherwise walk every contact for every tree.
+        indexed = self._propagation_same_articulation_rows and rows >= 16384 and model.articulation_count >= 64
+        self._same_tree_head = wp.zeros(model.articulation_count if indexed else 0, dtype=int, device=device)
+        self._same_tree_next = wp.empty((worlds, rows) if indexed else (0, 0), dtype=int, device=device)
         self._propagation_body_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._propagation_body_list = wp.full((worlds, self._max_propagation_bodies), -1, dtype=wp.int32, device=device)
         self._propagation_body_a = wp.zeros((worlds, rows), dtype=wp.int32, device=device)
@@ -12430,6 +12436,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._pgs_solve_propagation_kernel = None
         self._propagation_cached_kernels: dict[int, wp.Kernel] = {}
         self._propagation_cached_gemv_kernel = None
+        self._grid_coloring = None
         self._wide_color_passes = ()
         self._pgs_solve_propagation_colored_warp_kernel = None
         self._pgs_solve_propagation_colored_block_kernel = None
@@ -12539,7 +12546,16 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # order the wide prefix. A single block finishes all later colors and overflow.
                 # A packed scene has many more contacts per dynamic body. Keep its
                 # wide middle colors off the one-block tail as well.
-                head = min(entries - 2, max(4, 2 * rows // bodies)) if rows >= 131072 else 4
+                head = 4
+                if self._world_count == 1 and rows >= 131072 and self._max_contacts_alloc >= 32768:
+                    self._grid_coloring = GridColoring(
+                        min(self._max_contacts_alloc, rows),
+                        model.body_count,
+                        entries - 2,
+                        model.device,
+                        longest_first=self._propagation_color_order == "longest_first",
+                    )
+                    head = min(entries - 2, max(8, 4 * rows // bodies))
                 passes = wide_color_blocks(bodies, block_size=32, parallel_colors=head)
                 self._wide_color_passes = tuple(
                     (
@@ -12568,7 +12584,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             span = max(per_world, int(starts[-1] - starts[-2] + starts[0]))
         # One header and one (endpoint A, endpoint B, color, slot) record per unit.
         self._color_previous = wp.zeros(
-            self._world_count * (rows + 1) if self._wide_color_passes else 0, dtype=wp.vec4i, device=model.device
+            self._world_count * (rows + 1) if self._wide_color_passes and self._grid_coloring is None else 0,
+            dtype=wp.vec4i,
+            device=model.device,
         )
         self._color_prebuild_kernel = get_constraint_coloring_kernel(
             rows,
@@ -12644,28 +12662,42 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ],
                 device=model.device,
             )
-            wp.launch_tiled(
-                self._color_prebuild_kernel,
-                dim=[self._world_count],
-                inputs=[
-                    self._world_count,
+            if self._grid_coloring is not None:
+                self._grid_coloring.build(
                     self._color_world_unit_cursor,
                     self._color_unit_contact,
                     self._color_unit_body_a,
                     self._color_unit_body_b,
                     self._color_unit_len,
-                    self._color_body_used_mask,
-                    self._color_unit_order,
                     self._color_unit_color,
                     self._contact_slot,
                     self._color_world_row_order,
                     self._color_world_offsets,
                     self._color_unit_sorted,
-                    self._color_previous,
-                ],
-                block_dim=_COLOR_PREBUILD_BLOCK_DIM,
-                device=model.device,
-            )
+                )
+            else:
+                wp.launch_tiled(
+                    self._color_prebuild_kernel,
+                    dim=[self._world_count],
+                    inputs=[
+                        self._world_count,
+                        self._color_world_unit_cursor,
+                        self._color_unit_contact,
+                        self._color_unit_body_a,
+                        self._color_unit_body_b,
+                        self._color_unit_len,
+                        self._color_body_used_mask,
+                        self._color_unit_order,
+                        self._color_unit_color,
+                        self._contact_slot,
+                        self._color_world_row_order,
+                        self._color_world_offsets,
+                        self._color_unit_sorted,
+                        self._color_previous,
+                    ],
+                    block_dim=_COLOR_PREBUILD_BLOCK_DIM,
+                    device=model.device,
+                )
             self._color_unit_meta_stale = True
         wp.launch(
             build_propagation_contact_rows,
@@ -13055,6 +13087,21 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
         if self._propagation_same_articulation_rows:
+            if self._same_tree_head.size:
+                self._same_tree_head.zero_()
+                wp.launch(
+                    link_same_tree_rows,
+                    dim=(self._world_count, self._propagation_max_constraints),
+                    inputs=[
+                        self._propagation_constraint_count,
+                        self._propagation_body_a,
+                        self._propagation_body_b,
+                        self._body_to_articulation,
+                        self._same_tree_head,
+                        self._same_tree_next,
+                    ],
+                    device=model.device,
+                )
             wp.launch(
                 refine_same_articulation_propagation_rows,
                 dim=model.articulation_count,
@@ -13071,6 +13118,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._propagation_body_com_rel,
                     self._propagation_tree_U,
                     self._propagation_tree_D_inv,
+                    self._same_tree_head,
+                    self._same_tree_next,
                     self._propagation_constraint_count,
                     self._propagation_body_a,
                     self._propagation_body_b,

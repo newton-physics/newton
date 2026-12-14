@@ -177,6 +177,8 @@ def get_constraint_coloring_kernel(
     // Independent units already form a single color. When equal-length units occupy a
     // contiguous range of item indices the stable permutation is a direct scatter.
     // Use the otherwise idle sort scratch for atomic ownership of responding bodies.
+    bool remember = false;
+    int first_id = 0;
     if (n_units >= 512) {{
         int* owners = s_raw;
         const int width = unit_len.data[world_base];
@@ -202,6 +204,8 @@ def get_constraint_coloring_kernel(
         // by stable ID before reusing a schedule. Row data itself is always rebuilt.
         if (cache) {{
             const bool contiguous = !mixed_width && s_body_hi - s_body_lo == n_units - 1;
+            remember = contiguous;
+            first_id = s_body_lo;
             const auto old = previous.data[header];
             bool changed = !contiguous || old[0] != n_units || old[1] != s_body_lo || old[2] != width;
             if (!changed) {{
@@ -508,6 +512,23 @@ def get_constraint_coloring_kernel(
             item_slot.data[s_x[i]] = s_z[i];
         }}
         __syncthreads();
+    }}
+    // Large endpoint spans and long dependency chains use the general first-fit
+    // pass. They can still reuse its result while all inputs match.
+    if (remember) {{
+        for (int u = t; u < n_units; u += {B}) {{
+            int id = unit_id.data[world_base+u];
+            auto& rec = previous.data[header + 1 + id - first_id];
+            rec[0] = unit_body_a.data[world_base+u];
+            rec[1] = unit_body_b.data[world_base+u];
+            rec[2] = unit_color.data[world_base+u];
+            rec[3] = item_slot.data[id];
+        }}
+        if (!t) {{
+            previous.data[header][0] = n_units;
+            previous.data[header][1] = first_id;
+            previous.data[header][2] = unit_len.data[world_base];
+        }}
     }}
 #endif
 """

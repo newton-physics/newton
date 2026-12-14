@@ -10020,6 +10020,26 @@ def propagate_link_pair(
 
 
 @wp.kernel
+def link_same_tree_rows(
+    count: wp.array[int],
+    left: wp.array2d[int],
+    right: wp.array2d[int],
+    owner: wp.array[int],
+    heads: wp.array[int],
+    following: wp.array2d[int],
+):
+    """Each row is independent. Only the scratch for its tree must be reused serially."""
+    w, i = wp.tid()
+    if i < count[w]:
+        a = left[w, i]
+        b = right[w, i]
+        if a >= 0 and b >= 0:
+            art = owner[a]
+            if art >= 0 and art == owner[b]:
+                following[w, i] = wp.atomic_exch(heads, art, i + 1)
+
+
+@wp.kernel
 def refine_same_articulation_propagation_rows(
     is_free_rigid: wp.array[int],
     art_to_world: wp.array[int],
@@ -10033,6 +10053,8 @@ def refine_same_articulation_propagation_rows(
     propagation_body_com_rel: wp.array2d[float],
     propagation_tree_U: wp.array2d[float],
     propagation_tree_D_inv: wp.array3d[float],
+    heads: wp.array[int],
+    following: wp.array2d[int],
     propagation_constraint_count: wp.array[int],
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
@@ -10068,7 +10090,15 @@ def refine_same_articulation_propagation_rows(
     joint_start = articulation_start[art]
     joint_end = articulation_start[art + 1]
 
-    for i in range(m_count):
+    indexed = heads.shape[0] > 0
+    cursor = int(0)
+    if indexed:
+        cursor = heads[art] - 1
+    while cursor >= 0 and cursor < m_count:
+        i = cursor
+        cursor += 1
+        if indexed:
+            cursor = following[world, i] - 1
         ba = propagation_body_a[world, i]
         bb = propagation_body_b[world, i]
         if ba < 0 or bb < 0:

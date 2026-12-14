@@ -3,6 +3,7 @@
 
 """Exercise large-world Steel contact and standalone joint paths."""
 
+import itertools
 import unittest
 
 import numpy as np
@@ -10,6 +11,7 @@ import warp as wp
 
 import newton
 from newton._src.solvers.constraint_schedule import color_constraints, get_constraint_coloring_kernel
+from newton._src.solvers.grid_coloring import GridColoring
 from newton.solvers import SolverSteel
 from newton.solvers.experimental import slots
 
@@ -225,7 +227,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         previous = wp.zeros(stride + 1, dtype=wp.vec4i, device=device)
         masks = ints(16 * stride)
         rng = np.random.default_rng(42)
-        for shift in (0, 0, 1, 1, 2):
+        for shift in (0, 0, 1, 1, 2, 2):
             ids = np.arange(n, dtype=np.int32)
             a = ids % 512
             b = 512 + (ids + shift * (ids // 512)) % 512
@@ -297,3 +299,92 @@ class TestSteelLargeWorld(unittest.TestCase):
                 solver.step(first, second, None, None, 0.01)
                 expected = 0.01 / m.body_inertia.numpy()[:, 2, 2].sum()
                 np.testing.assert_allclose(second.body_qd.numpy()[:, 5], expected, rtol=1e-4)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_grid_schedule(self):
+        device = wp.get_device("cuda:0")
+        capacity = 4096
+        cap = 32
+        rng = np.random.default_rng(713)
+        ids = np.arange(capacity, dtype=np.int32)
+        a = rng.integers(0, 512, capacity, dtype=np.int32)
+        b = rng.integers(512, 1024, capacity, dtype=np.int32)
+        b[::3] = -1
+        a[:100] = 42
+        widths = rng.integers(1, 7, capacity, dtype=np.int32)
+        g = GridColoring(capacity, 1024, cap, device, longest_first=True)
+        arrays = [wp.array(arr, dtype=int, device=device) for arr in ([capacity], ids, a, b, widths)]
+        outputs = [wp.zeros(n, dtype=int, device=device) for n in [capacity, capacity, capacity, cap + 2, capacity]]
+        g.build(*arrays, *outputs)
+        original = outputs[-1].numpy().copy()
+        with wp.ScopedCapture(device=device) as capture:
+            g.build(*arrays, *outputs)
+        for n in (capacity, 0, 119, capacity):
+            perm = rng.permutation(capacity)
+            arrays[0].fill_(n)
+            for buf, arr in zip(arrays[1:], (ids, a, b, widths), strict=True):
+                buf.assign(arr[perm])
+            wp.capture_launch(capture.graph)
+            colors, slots, starts, offsets, order = [buf.numpy() for buf in outputs]
+            self.assertEqual(offsets[0], 0)
+            self.assertEqual(offsets[-1], n)
+            if n == capacity:
+                np.testing.assert_array_equal(order, original)
+                self.assertGreater(n - offsets[-2], 0)
+            indices = perm[:n]
+            np.testing.assert_array_equal(order[:n], indices[np.lexsort((indices, -widths[indices], colors[:n]))])
+            np.testing.assert_array_equal(starts[:n], np.cumsum(widths[order[:n]]) - widths[order[:n]])
+            np.testing.assert_array_equal(slots[order[:n]], starts[:n])
+            for start, end in itertools.pairwise(offsets[: cap + 1]):
+                group = order[start:end]
+                nodes = np.concatenate((a[group], b[group]))
+                writable = nodes[nodes >= 0]
+                self.assertEqual(len(np.unique(writable)), len(writable))
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_sparse_grid_replay(self):
+        # Reserve room for bursts, then change contact membership at fixed graph size.
+        b = newton.ModelBuilder()
+        b.default_shape_cfg.gap = 0.002
+        for i in range(1024):
+            pose = wp.transform(wp.vec3(0.5 * (i % 32), 0.5 * (i // 32), 0.1), wp.quat_identity())
+            b.add_shape_sphere(b.add_body(xform=pose), radius=0.1)
+        b.add_ground_plane()
+        m = b.finalize(device="cuda:0")
+        pipeline = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768)
+        m.rigid_contact_max = 32768
+        s = SolverSteel(
+            m,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            propagation_constraint_max=131072,
+            articulation_constraint_max=32,
+            iterations=2,
+            contact_hertz=20.0,
+        )
+        a, z = m.state(), m.state()
+        ctrl = m.control()
+        contacts = pipeline.contacts()
+
+        def step():
+            pipeline.collide(a, contacts)
+            s.step(a, z, ctrl, contacts, 1.0 / 240)
+
+        step()
+        with wp.ScopedCapture(device=m.device) as capture:
+            step()
+        for height in (0.1, 1.0, 0.1):
+            xyz = a.body_q.numpy()
+            xyz[::2, 2] = height
+            a.body_q.assign(xyz)
+            q = a.joint_q.numpy().reshape(-1, 7)
+            q[::2, 2] = height
+            a.joint_q.assign(q.ravel())
+            wp.capture_launch(capture.graph)
+            s.check_constraint_capacity()
+            vz = z.body_qd.numpy()[:, 2]
+            np.testing.assert_allclose(vz[1::2], -9.81 / 240 / (1 + 2 * np.pi * 20 / 240) ** 2, atol=2e-6)
+            if height > 0.1:
+                np.testing.assert_allclose(vz[::2], -9.81 / 240, atol=2e-6)
+            else:
+                np.testing.assert_array_equal(vz[::2], vz[1::2])

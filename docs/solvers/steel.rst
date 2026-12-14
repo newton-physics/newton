@@ -38,6 +38,9 @@ run. A full contact buffer can also indicate truncation in collision detection.
 A world with at least 64 free bodies can keep their velocities outside the
 dense response when rigid-body velocity limits are absent. Wide colors use
 multiple CUDA blocks in large worlds. A serial tail handles excess colors.
+For very large single worlds, deterministic parallel matching distributes
+coloring across the GPU. This can change the order of constraint updates
+and therefore the numerical trajectory.
 The schedule can be reused when the same contact IDs, endpoints and uniform
 row widths recur. Contact geometry and response are rebuilt every step.
 
@@ -57,7 +60,7 @@ Temporary joints
 ~~~~~~~~~~~~~~~~
 
 Author a D6 joint after the owning trees. Leave it out of
-``add_articulation`` and pass ``local_d6=True`` with propagation and sleeping
+``add_articulation`` and pass ``local_d6=True`` with propagation enabled and sleeping
 disabled. Empty axis lists lock both frames. Add an angular axis for a hinge
 or a linear axis for a slider. Set the joint's entry in ``model.joint_enabled``
 on the device before stepping to attach or release it during graph replay.
