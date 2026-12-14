@@ -1143,6 +1143,13 @@ def test_triangle_triangle_intersection_nearly_coplanar(test, device):
     parallel[3:] += (0.1, 0.1, 0.21)
     coplanar = parallel.copy()
     coplanar[:, 2] = 1.0
+    # Dyadic coordinates keep the tilted faces exactly coplanar in FP32.
+    # Rounding decimal coordinates independently can introduce a real gap.
+    overlap = np.array([(0, 0, 0), (1, 0, 0), (0, 1, 0)] * 2, dtype=np.float32)
+    overlap[3:, :2] += 0.125
+    overlap[:, 2] = 2.0 * overlap[:, 0] - 2.75 * overlap[:, 1] + 1.0
+    separated = overlap.copy()
+    separated[3:, 2] += 2.0**-20
     # The same disjoint XY projections on a tilted plane. Rounding the
     # transformed positions to FP32 alone can turn this into a crossing.
     tilted = vertices.copy()
@@ -1161,6 +1168,8 @@ def test_triangle_triangle_intersection_nearly_coplanar(test, device):
         ("disjoint", vertices, [0, 0], (1.0, 0.001)),
         ("parallel", parallel, [0, 0], (1.0, 0.001)),
         ("coplanar", coplanar, [1, 1], (1.0,)),
+        ("tilted overlap", overlap, [1, 1], (1.0, 2.0**-10)),
+        ("tilted gap", separated, [0, 0], (1.0, 2.0**-10)),
         ("crossing", crossed, [1, 1], (1.0, 0.001, 128.0)),
         ("tilted", tilted, [0, 0], (1.0,)),
         ("slender", slender, [0, 0], (1.0,)),
