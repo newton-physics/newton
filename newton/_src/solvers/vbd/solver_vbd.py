@@ -556,6 +556,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 iterations.
             particle_edge_parallel_epsilon: Squared length threshold [m²] for treating an edge as a point.
                 The default collapses only zero-length edges. Warp handles parallel edges separately.
+                With an owned collision pipeline, positive values also set the sine threshold for
+                rigid-soft mesh edge reference normals. Zero keeps the angular threshold at ``1e-5``.
             particle_enable_tile_solve: Whether to accelerate the particle solver using tile API.
                 The tiled kernel is specialized once at construction from the model's element
                 materials (e.g. a tetrahedra-only model compiles without triangle/edge code paths);

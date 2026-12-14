@@ -3167,6 +3167,8 @@ class CollisionPipeline:
                 pairs beyond it are silently dropped during detection.
             edge_edge_parallel_epsilon: Squared length threshold [m²] for treating an edge as a point.
                 The default collapses only zero-length edges. Warp handles parallel edges separately.
+                For compatibility, a positive value also sets the sine threshold for choosing
+                rigid-soft mesh edge reference normals. A value of zero uses ``1e-5`` for that threshold.
             record_triangle_contacting_vertices: Also record per-triangle
                 contacting vertices.
             topological_filter_threshold: Ring distance under which candidate

@@ -1648,9 +1648,13 @@ def _soft_contact_force_enabled(contact_index: int, data: _SoftContactFilterData
 class MeshContactData:
     """Fixed mesh topology and acceleration structures; no candidate-contact buffer."""
 
-    # Dimensionless sine threshold for choosing a stable reference normal.
-    # The detector's similarly named cutoff is a squared length.
-    edge_edge_parallel_epsilon = 1.0e-5
+    @property
+    def edge_edge_parallel_epsilon(self) -> float:
+        """Keep the legacy sine threshold for a shared detector with an explicit positive cutoff."""
+        if self.detector is not None and self.detector.edge_edge_parallel_epsilon > 0.0:
+            return self.detector.edge_edge_parallel_epsilon
+        # A zero squared-length cutoff must not disable the angular guard.
+        return 1.0e-5
 
     def __init__(
         self,

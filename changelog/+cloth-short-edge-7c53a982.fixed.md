@@ -1,1 +1,1 @@
-Preserve millimeter-scale edge segments in VBD cloth self-contact and collision detection so crossings between their interiors are detected.
+Preserve millimeter-scale edges in cloth self-contact by changing the squared length cutoff [m²] from `1e-5` to `0.0` for `SolverVBD(particle_edge_parallel_epsilon=...)`, `CollisionPipeline.init_soft_self_contact(edge_edge_parallel_epsilon=...)` and `TriMeshCollisionDetector(edge_edge_parallel_epsilon=...)`. Pass `1e-5` to restore the previous behavior. A zero cutoff keeps the rigid-soft reference normal's angular threshold at `1e-5`.

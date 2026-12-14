@@ -2031,8 +2031,6 @@ def test_mesh_complete_bvh_query_coverage(test, device):
         soft_contact_max=512,
     )
     test.assertEqual(len(pipeline._soft_mesh_contact_data.rigid_features[2]), 36)
-    # The angle used for reference normals is independent of the edge length cutoff.
-    test.assertEqual(pipeline._soft_mesh_contact_data.edge_edge_parallel_epsilon, 1.0e-5)
     contacts = pipeline.contacts()
     pipeline.collide(model.state(), contacts)
     count = int(contacts.soft_contact_count.numpy()[0])
@@ -2060,20 +2058,39 @@ def test_mesh_complete_bvh_query_coverage(test, device):
         soft_contact_gap=0.0002,
         soft_contact_max=512,
     )
+    state = model.state()
     contacts = pipeline.contacts()
-    pipeline.collide(model.state(), contacts)
-    count = int(contacts.soft_contact_count.numpy()[0])
-    soft = contacts.soft_contact_indices.numpy()[:count]
-    rigid = contacts.soft_contact_rigid_indices.numpy()[:count]
-    matching = [
-        i
-        for i, (s, r) in enumerate(zip(soft, rigid, strict=True))
-        if set(s[s >= 0]) == {0, 1} and set(r[r >= 0]) == {0, 1}
-    ]
+
+    def matching_edges():
+        pipeline.collide(state, contacts)
+        count = int(contacts.soft_contact_count.numpy()[0])
+        soft = contacts.soft_contact_indices.numpy()[:count]
+        rigid = contacts.soft_contact_rigid_indices.numpy()[:count]
+        return [
+            i
+            for i, (s, r) in enumerate(zip(soft, rigid, strict=True))
+            if set(s[s >= 0]) == {0, 1} and set(r[r >= 0]) == {0, 1}
+        ]
+
+    matching = matching_edges()
     test.assertTrue(matching, "the perpendicular 1 mm edges are only 0.1 mm apart")
     for i in matching:
         np.testing.assert_allclose(contacts.soft_contact_barycentric.numpy()[i], (0.5, 0.5, 0.0), atol=1.0e-6)
         np.testing.assert_allclose(contacts.soft_contact_body_pos.numpy()[i], (0.0, 0.0, 0.0), atol=1.0e-7)
+
+    # Touch the rigid edge at a small angle in the XZ plane. Its outward
+    # normal is -Z, while the nearly parallel edge cross product points along Y.
+    positions = state.particle_q.numpy().copy()
+    positions[:2] = [(-0.0005, 0.0, 0.0), (0.0005, 0.0, 0.0)]
+    for cutoff, slope in ((0.0, 5.0e-6), (1.0e-4, 5.0e-5)):
+        pipeline.init_soft_self_contact(edge_edge_parallel_epsilon=cutoff)
+        contacts = pipeline.contacts()
+        positions[1, 2] = slope * 0.001
+        state.particle_q.assign(positions)
+        matching = matching_edges()
+        test.assertTrue(matching)
+        for i in matching:
+            np.testing.assert_allclose(contacts.soft_contact_normal.numpy()[i], (0.0, 0.0, -1.0), atol=1.0e-6)
 
     builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
     mesh = newton.Mesh([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0e-7, 0.0)], [0, 1, 2], compute_inertia=False)
