@@ -2008,6 +2008,8 @@ def apply_mjc_control_kernel(
             else:
                 # Ball-joint position target
                 # Position targets store a quaternion at the joint's coordinate base.
+                if not joint_target_q:
+                    return
                 last_elem = world_target_q + 3
                 assert last_elem < joint_target_q.shape[0]
                 if not last_elem < joint_target_q.shape[0]:

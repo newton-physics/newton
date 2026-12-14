@@ -17443,6 +17443,11 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
             actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
         )
         builder.add_articulation([joint])
+        ball_link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+        ball = builder.add_joint_ball(-1, ball_link, actuator_mode=newton.JointTargetMode.POSITION_VELOCITY)
+        builder.joint_target_ke[-3:] = [10.0] * 3
+        builder.joint_target_kd[-3:] = [2.0] * 3
+        builder.add_articulation([ball])
         builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
         for use_mujoco_cpu in (False, True):
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
