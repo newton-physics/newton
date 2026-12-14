@@ -5420,6 +5420,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._initial_model_sync = False
         self._update_data_interval = 1 if update_data_interval is None else update_data_interval
         self._step = 0
+        # Whether the RNE pass is on only for the current step's observables.
+        self._rne_for_observables = False
 
         if self.mjw_model is not None:
             self.mjw_model.opt.run_collision_detection = use_mujoco_contacts
@@ -5990,19 +5992,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
     def _enable_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
-        """Request computation of RNE forces for solver observables."""
+        """Run the RNE pass on the steps whose observables need it, unless the model always runs it."""
         m = self.mjw_model
-        if m.opt.run_rne_postconstraint:
-            return
-        if observables is not None and (
+        needed = observables is not None and (
             observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
             or observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
-        ):
+        )
+        if needed and not m.opt.run_rne_postconstraint:
             # Required for cacc and cfrc_int. Unlike sensor_rne_postconstraint,
             # this option also runs when sensors are disabled.
             if wp.config.log_level <= wp.LOG_DEBUG:
                 logger.info("Setting model.opt.run_rne_postconstraint True")
             m.opt.run_rne_postconstraint = True
+            self._rne_for_observables = True
+        elif not needed and self._rne_for_observables:
+            m.opt.run_rne_postconstraint = False
+            self._rne_for_observables = False
 
     def _init_hydroelastic_patch_response(self, map_size: int):
         """Allocate the contact row state of the hydroelastic patch response if the model selects it.

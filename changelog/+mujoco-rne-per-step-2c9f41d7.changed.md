@@ -1,0 +1,1 @@
+Speed up `SolverMuJoCo` steps on MuJoCo Warp that do not request `BODY_QDD` or `BODY_PARENT_F` observables after a step that did, such as the substeps before an IMU reading. MuJoCo Warp no longer runs its post-constraint RNE pass on them. No migration is required.
