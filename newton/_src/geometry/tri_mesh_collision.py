@@ -564,7 +564,7 @@ class TriMeshCollisionDetector:
         external_edge_edge_filtering_map: dict | None = None,
         triangle_triangle_collision_buffer_pre_alloc=8,
         triangle_triangle_collision_buffer_max_alloc=256,
-        edge_edge_parallel_epsilon=1e-5,
+        edge_edge_parallel_epsilon=0.0,
         collision_detection_block_size: int | None = None,
         collision_info: TriMeshCollisionInfo | None = None,
         init_collision_info: bool = False,
@@ -1358,6 +1358,12 @@ class TriMeshCollisionDetector:
         return int(min(32, max(8, 2 ** round(math.log2(blocks_per_sm)))))
 
     def triangle_triangle_intersection_detection(self):
+        """Find intersecting nonadjacent triangles using the stored vertex coordinates.
+
+        Coplanar overlaps count as intersections. Rounding positions to float32 can
+        separate faces that were coplanar before a rotation or change of scale.
+        The query does not snap such faces back together using a proximity margin.
+        """
         if self.triangle_intersecting_triangles is None:
             self.triangle_intersecting_triangles = wp.zeros(
                 shape=(self.model.tri_count * self.triangle_triangle_collision_buffer_pre_alloc,),

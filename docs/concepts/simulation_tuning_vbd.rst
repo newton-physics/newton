@@ -113,6 +113,14 @@ can inherit ``model.vbd`` settings.
        go, and the radius cap of 0.5 x this x query radius.
      - Rarely; DAT damping with a query radius you cannot raise.
      - Values near 1 leave no safety for detection error.
+   * - ``particle_adaptive_initialization`` (False)
+     - Predict the initial displacement from current contact gaps, masses,
+       stiffnesses and friction.
+     - Try this when resting cloth jitters or sliding cloth creeps too slowly
+       at low iteration counts. See :ref:`vbd-jitter-pipeline`.
+     - Adds contact sweeps and scratch space proportional to the candidate
+       capacities. The predictor includes externally prescribed body motion.
+       Two-way rigid contacts participate in the regular solve only.
    * - ``particle_enable_self_contact`` (False)
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
@@ -881,7 +889,12 @@ Work through these steps in order and stop at the first one that fixes it.
 3. If it is still not fixed, or there is no contact, increase the elasticity
    damping: bending damping :attr:`edge_kd <newton.Model.edge_bending_properties>` for cloth, tet damping :attr:`k_damp <newton.Model.tet_materials>` for
    soft bodies.
-4. Increasing the iterations or the collision detection frequency also helps,
+4. If the jitter decreases when you disable friction, try
+   ``particle_adaptive_initialization=True``. A contact prediction can reduce
+   the initial penetration and the frictional slip that the iterations must
+   correct. Check the result at your chosen time step and iteration count.
+   Raising ``friction_epsilon`` changes the friction law and may weaken a grasp.
+5. Increasing the iterations or the collision detection frequency also helps,
    but both increase the computational cost. Only use them as the last resort.
    Iterations: ``iterations``. Detection frequency: set the self-contact slot
    to the ``ITERATIONS`` schedule and give it a frequency,

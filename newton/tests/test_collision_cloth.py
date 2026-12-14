@@ -742,7 +742,7 @@ def test_edge_edge_collision(test, device):
     model, collision_detector = init_model(vertices, faces, device)
 
     rs = [1e-2, 2e-2, 5e-2, 1e-1]
-    edge_edge_parallel_epsilon = 1e-5
+    edge_edge_parallel_epsilon = collision_detector.edge_edge_parallel_epsilon
 
     for query_radius in rs:
         collision_detector.edge_edge_collision_detection(query_radius)
@@ -1018,6 +1018,7 @@ def test_vertex_triangle_collision_cross_world_rejected(test, device):
 
 
 def test_edge_edge_collision_same_world_detected(test, device):
+    """Detect the same crossing pairs at meter and millimeter scales."""
     vertices = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -1037,6 +1038,13 @@ def test_edge_edge_collision_same_world_detected(test, device):
     # both edges of each colliding pair).
     test.assertEqual(np.sum(collision_detector.edge_colliding_edges_count.numpy()), 6)
     test.assertEqual(model.world_count, 1)
+
+    # A millimeter-scale replica has the same crossing pairs. Both interior
+    # segments must participate, even when their endpoints lie outside the gap.
+    collision_detector.vertex_positions.assign((vertices * 0.01).astype(np.float32))
+    collision_detector.refit_edges()
+    collision_detector.edge_edge_collision_detection(0.0005)
+    test.assertEqual(np.sum(collision_detector.edge_colliding_edges_count.numpy()), 6)
 
 
 def test_edge_edge_collision_same_world_in_multiworld_detected(test, device):
@@ -1126,6 +1134,62 @@ def test_triangle_triangle_intersection_world_filtering(test, device):
         ],
         [[1, 3], [0, 2], [1], [0]],
     )
+
+
+def test_triangle_triangle_intersection_nearly_coplanar(test, device):
+    """Reject separated near-coplanar pairs and retain crossings after scaling."""
+    # The bounding boxes overlap, but the triangles are disjoint even in XY.
+    # Their heights differ by only a few float32 ULPs, as on a resting garment.
+    low = 1.0 - 5.0 * np.finfo(np.float32).eps
+    vertices = np.array([(0, 0, low), (-3, 4, 1), (-5, 1, 1), (2, 3, low), (4, 7, low), (-1, 7, 1)], dtype=np.float32)
+    _, detector = init_model(vertices, [0, 1, 2, 3, 4, 5], device)
+    crossed = vertices.copy()
+    crossed[3:] = [(-2, 1, 0), (-2, 1, 2), (-2, 2, 1)]
+    # The two sloping faces have overlapping projections but a small
+    # constant separation. Their bounding boxes overlap on all axes.
+    parallel = np.array([(0, 0, 0), (1, 0, 1), (0, 1, 1)] * 2, dtype=np.float32)
+    parallel[3:] += (0.1, 0.1, 0.21)
+    coplanar = parallel.copy()
+    coplanar[:, 2] = 1.0
+    # Dyadic coordinates keep the tilted faces exactly coplanar in FP32.
+    # Rounding decimal coordinates independently can introduce a real gap.
+    overlap = np.array([(0, 0, 0), (1, 0, 0), (0, 1, 0)] * 2, dtype=np.float32)
+    overlap[3:, :2] += 0.125
+    overlap[:, 2] = 2.0 * overlap[:, 0] - 2.75 * overlap[:, 1] + 1.0
+    separated = overlap.copy()
+    separated[3:, 2] += 2.0**-20
+    # The same disjoint XY projections on a tilted plane. Rounding the
+    # transformed positions to FP32 alone can turn this into a crossing.
+    tilted = vertices.copy()
+    tilted[:, 2] = 2.0 * tilted[:, 0] - 2.75 * tilted[:, 1]
+    # Shrinking this long, thin pair makes Warp snap both planes together.
+    slender = np.array([(0, 0, 0), (128, 0, 0), (0, 0.01, 0.001)] * 2, dtype=np.float32)
+    slender[3:, 2] += 2.0e-6
+    # Translation in FP32 can round either of these gaps to zero even
+    # when the plane tests are well separated in the second case.
+    flat = np.array([(-1, 1, 0), (1, -1, 0), (-1, -1, 0), (0, 0, 0), (1, 1, 0), (1, 0, 0)], dtype=np.float32)
+    edge = np.array([(-1, -1, 0), (1, -1, 0), (-1, 1, 0), (0, 0, -1), (0, 0, 1), (1, 0, 1)], dtype=np.float32)
+    touching = flat.copy()
+    flat[3, :2] = 2.0**-24
+    edge[3:5, 0] = 2.0**-25
+    for name, points, expected, scales in (
+        ("disjoint", vertices, [0, 0], (1.0, 0.001)),
+        ("parallel", parallel, [0, 0], (1.0, 0.001)),
+        ("coplanar", coplanar, [1, 1], (1.0,)),
+        ("tilted overlap", overlap, [1, 1], (1.0, 2.0**-10)),
+        ("tilted gap", separated, [0, 0], (1.0, 2.0**-10)),
+        ("crossing", crossed, [1, 1], (1.0, 0.001, 128.0)),
+        ("tilted", tilted, [0, 0], (1.0,)),
+        ("slender", slender, [0, 0], (1.0,)),
+        ("touching", touching, [1, 1], (1.0,)),
+        ("flat gap", flat, [0, 0], (1.0,)),
+        ("edge gap", edge, [0, 0], (1.0,)),
+    ):
+        for scale in scales:
+            with test.subTest(pair=name, scale=scale):
+                detector.refit(wp.array(scale * points, dtype=wp.vec3, device=device))
+                detector.triangle_triangle_intersection_detection()
+                test.assertEqual(detector.triangle_intersecting_triangles_count.numpy().tolist(), expected)
 
 
 def test_global_soft_primitives_filter_compatible_worlds(test, device):
@@ -1613,7 +1677,7 @@ def test_edge_topology_reciprocity(test, device):
                         0.1,
                         1.5,
                         0.001,
-                        1.0e-5,
+                        detector.edge_edge_parallel_epsilon,
                     ],
                     outputs=[forces, hessians],
                     device=device,
@@ -2220,6 +2284,12 @@ add_function_test(
     TestCollision,
     "test_triangle_triangle_intersection_world_filtering",
     test_triangle_triangle_intersection_world_filtering,
+    devices=devices,
+)
+add_function_test(
+    TestCollision,
+    "test_triangle_triangle_intersection_nearly_coplanar",
+    test_triangle_triangle_intersection_nearly_coplanar,
     devices=devices,
 )
 add_function_test(

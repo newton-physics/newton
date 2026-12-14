@@ -180,6 +180,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``rigid_joint_linear_ke``, ``rigid_joint_angular_ke``,
        ``rigid_joint_linear_kd``, ``rigid_joint_angular_kd``,
        ``integrate_with_external_rigid_solver``,
+       ``particle_adaptive_initialization``,
        ``particle_enable_self_contact``, ``particle_self_contact_margin``,
        ``particle_self_contact_gap``,
        ``particle_vertex_contact_buffer_size``,

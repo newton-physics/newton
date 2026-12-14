@@ -1,0 +1,1 @@
+Add `particle_adaptive_initialization` to `SolverVBD` (default `False`). It uses current contact gaps, masses and friction to improve the initial guess for resting and sliding particles at low iteration counts.

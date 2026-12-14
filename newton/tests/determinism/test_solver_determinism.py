@@ -17,7 +17,7 @@ import newton
 import newton.tests.unittest_utils
 from newton._src.solvers.semi_implicit import kernels_particle as semi_implicit_particle_kernels
 from newton._src.solvers.solver import _set_module_options_if_changed
-from newton._src.solvers.vbd import particle_vbd_kernels, vbd_coupling_kernels
+from newton._src.solvers.vbd import contact_predictor, particle_vbd_kernels, vbd_coupling_kernels
 from newton._src.solvers.xpbd import kernels as xpbd_kernels
 from newton._src.solvers.xpbd import tendon_kernels as xpbd_tendon_kernels
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
@@ -604,6 +604,7 @@ class TestSolverDeterminismOptions(unittest.TestCase):
         self._modules = (
             xpbd_kernels,
             xpbd_tendon_kernels,
+            contact_predictor,
             particle_vbd_kernels,
             semi_implicit_particle_kernels,
             vbd_coupling_kernels,
@@ -706,6 +707,7 @@ class TestSolverDeterminismOptions(unittest.TestCase):
                 model,
                 particle_enable_self_contact=True,
                 particle_enable_tile_solve=False,
+                particle_adaptive_initialization=True,
                 particle_vertex_contact_buffer_size=64,
                 particle_edge_contact_buffer_size=64,
                 deterministic=DETERMINISTIC_MODE,
@@ -716,14 +718,21 @@ class TestSolverDeterminismOptions(unittest.TestCase):
                 particle_vbd_kernels.NUM_THREADS_PER_COLLISION_PRIMITIVE
             )
             self.assertEqual(options["deterministic_max_records"], 8 * records_per_buffer)
+            options = wp.get_module_options(module=contact_predictor)
+            self.assertEqual(options["deterministic"], DETERMINISTIC_MODE)
+            self.assertEqual(options["deterministic_max_records"], 64)
 
             wp.config.deterministic = wp.DeterministicMode.NOT_GUARANTEED
             newton.solvers.SolverVBD(
                 model,
                 particle_enable_self_contact=False,
                 particle_enable_tile_solve=False,
+                particle_adaptive_initialization=True,
             )
             options = wp.get_module_options(module=particle_vbd_kernels)
+            self.assertEqual(options["deterministic"], wp.DeterministicMode.NOT_GUARANTEED)
+            self.assertEqual(options["deterministic_max_records"], 0)
+            options = wp.get_module_options(module=contact_predictor)
             self.assertEqual(options["deterministic"], wp.DeterministicMode.NOT_GUARANTEED)
             self.assertEqual(options["deterministic_max_records"], 0)
 

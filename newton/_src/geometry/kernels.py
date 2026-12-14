@@ -1369,7 +1369,7 @@ def edge_colliding_edges_detection_kernel(
     edge_indices: vertex index buffer for each edge
     edge_colliding_edges_offsets: where each edge's collision buffer starts
     edge_colliding_edges_buffer_sizes: size of each edge's collision buffer, will be modified if resizing is needed
-    edge_edge_parallel_epsilon: threshold for treating edge directions as parallel
+    edge_edge_parallel_epsilon: squared length threshold [m²] for treating an edge as a point
     edge_filtering_list: edge indices to exclude from collision checks
     edge_filtering_list_offsets: offsets into the edge filtering list
     min_distance_filtering_ref_pos: reference positions used for minimum-distance filtering
@@ -1482,6 +1482,31 @@ def edge_colliding_edges_detection_kernel(
     edge_colliding_edges_min_dist[e_index] = min_dis_to_edges
 
 
+@wp.func
+def _edge_separates(a: wp.vec3, b: wp.vec3, normal: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3, guard: float):
+    axis = wp.cross(b - a, normal)
+    return wp.min(wp.dot(axis, p - a), wp.min(wp.dot(axis, q - a), wp.dot(axis, r - a))) > guard
+
+
+@wp.func
+def _triangle_separates(a: wp.vec3, b: wp.vec3, c: wp.vec3, p: wp.vec3, q: wp.vec3, r: wp.vec3, span: float):
+    # Reject only clear separation along the face normal or across an
+    # edge. Account for FP32 roundoff in the cubic and quartic products.
+    normal = wp.cross(b - a, c - a)
+    guard = 32.0 * 1.1920929e-7 * span * span * span
+    x = wp.dot(normal, p - a)
+    y = wp.dot(normal, q - a)
+    z = wp.dot(normal, r - a)
+    if wp.min(x, wp.min(y, z)) > guard or wp.max(x, wp.max(y, z)) < -guard:
+        return True
+    edge_guard = 2.0 * guard * span
+    return (
+        _edge_separates(a, b, normal, p, q, r, edge_guard)
+        or _edge_separates(b, c, normal, p, q, r, edge_guard)
+        or _edge_separates(c, a, normal, p, q, r, edge_guard)
+    )
+
+
 @wp.kernel
 def triangle_triangle_collision_detection_kernel(
     bvh_id: wp.handle,
@@ -1535,7 +1560,32 @@ def triangle_triangle_collision_detection_kernel(
         u2 = pos[t2_v2]
         u3 = pos[t2_v3]
 
-        if wp.intersect_tri_tri(v1, v2, v3, u1, u2, u3):
+        # Warp zeros unnormalized plane evaluations below 1e-6. Growing
+        # the span to 64 puts this below 4e-12 of the cubed span. Never
+        # shrink a large pair, which would loosen the tolerance.
+        other_lower, other_upper = compute_tri_aabb(u1, u2, u3)
+        origin = wp.min(lower, other_lower)
+        extent = wp.max(upper, other_upper) - origin
+        span = wp.max(extent[0], wp.max(extent[1], extent[2]))
+        if span == 0.0:
+            continue
+
+        # Plane tests alone cannot rule out small gaps at edge crossings.
+        # Use FP32 only to reject clear misses, including coplanar ones.
+        if _triangle_separates(v1, v2, v3, u1, u2, u3, span) or _triangle_separates(u1, u2, u3, v1, v2, v3, span):
+            continue
+
+        # Promote before translation so a sub-ULP gap survives the shift.
+        origin64 = wp.vec3d(origin)
+        scale = wp.max(wp.float64(1.0), wp.float64(64.0) / wp.float64(span))
+        if wp.intersect_tri_tri(
+            (wp.vec3d(v1) - origin64) * scale,
+            (wp.vec3d(v2) - origin64) * scale,
+            (wp.vec3d(v3) - origin64) * scale,
+            (wp.vec3d(u1) - origin64) * scale,
+            (wp.vec3d(u2) - origin64) * scale,
+            (wp.vec3d(u3) - origin64) * scale,
+        ):
             if intersection_count < buffer_size:
                 triangle_intersecting_triangles[buffer_offset + intersection_count] = tri_index_2
             else:
