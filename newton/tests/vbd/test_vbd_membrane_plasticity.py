@@ -276,33 +276,43 @@ def test_vbd_membrane_plasticity_multiworld(test, device):
 
 
 def test_vbd_membrane_plasticity_coupled_history(test, device):
-    """Transfer owned triangle history and preserve other triangles through stepping and masked reset."""
+    """Update VBD history and preserve XPBD-owned and unowned history through stepping and masked reset."""
     template, _, _ = _triangle_builder(0.0, 1.0, 1.0, yield_strain=0.02)
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-    builder.replicate(template, 2)
+    builder.replicate(template, 3)
     builder.color()
     model = builder.finalize(device=device)
     coupled = SolverCoupled(
         model,
-        entries=[SolverCoupled.Entry(name="cloth", solver=newton.solvers.SolverVBD, particles=[0, 1, 2])],
+        entries=[
+            SolverCoupled.Entry(name="plastic", solver=newton.solvers.SolverVBD, particles=[0, 1, 2]),
+            SolverCoupled.Entry(name="xpbd", solver=newton.solvers.SolverXPBD, particles=[6, 7, 8]),
+        ],
     )
+    xpbd = coupled._entries["xpbd"]
+    xpbd_metrics = [entry_state.vbd.tri_membrane_plastic_metric for entry_state in (xpbd.state_0, xpbd.state_1)]
+    initial_xpbd_metrics = [metric.numpy().copy() for metric in xpbd_metrics]
     state, other = model.state(), model.state()
     positions = state.particle_q.numpy()
     positions[1, 0] = math.exp(0.035)
     state.particle_q.assign(positions)
-    old_metric = np.array(((math.exp(0.04), 0.0, 1.0), (0.9, 0.0, 1.0)), dtype=np.float32)
+    old_metric = np.array(((math.exp(0.04), 0.0, 1.0), (0.9, 0.0, 1.0), (1.21, 0.0, 1.0)), dtype=np.float32)
     state.vbd.tri_membrane_plastic_metric.assign(old_metric)
     coupled.step(state, other, None, None, 0.1)
     np.testing.assert_allclose(other.vbd.tri_membrane_plastic_metric.numpy(), old_metric, atol=2.0e-6, rtol=0)
     state, other = other, state
     positions[1, 0] = math.exp(0.06)
     state.particle_q.assign(positions)
+    state.vbd.tri_membrane_plastic_metric[2:3].fill_(wp.vec3(1.44, 0.0, 1.0))
     coupled.step(state, other, None, None, 0.1)
     expected = old_metric.copy()
     expected[0, 0] = math.exp(0.08)
+    expected[2, 0] = 1.44
     np.testing.assert_allclose(other.vbd.tri_membrane_plastic_metric.numpy(), expected, atol=2.0e-6, rtol=0)
+    for metric, initial in zip(xpbd_metrics, initial_xpbd_metrics, strict=True):
+        np.testing.assert_array_equal(metric.numpy(), initial)
 
-    mask = wp.array([True, False, False], dtype=wp.bool, device=device)
+    mask = wp.array([True, False, False, False], dtype=wp.bool, device=device)
     coupled.reset(other, world_mask=mask, flags=newton.StateFlags.PARTICLE_QD)
     np.testing.assert_allclose(other.vbd.tri_membrane_plastic_metric.numpy(), expected, atol=2.0e-6, rtol=0)
     coupled.reset(other, world_mask=mask, flags=newton.StateFlags.PARTICLE_Q)

@@ -2566,6 +2566,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._membrane_plasticity_status = wp.empty(model.tri_count, dtype=int, device=self.device)
 
     @property
+    def _coupling_triangle_state_attributes(self) -> tuple[str, ...]:
+        """Identify triangle history read and written by the enabled membrane update."""
+        return ("vbd:tri_membrane_plastic_metric",) if self._effective_tri_poses is not None else ()
+
+    @property
     def _particle_tri_poses(self) -> wp.array:
         return self.model.tri_poses if self._effective_tri_poses is None else self._effective_tri_poses
 

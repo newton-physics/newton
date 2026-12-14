@@ -422,6 +422,7 @@ class SolverEntry:
     attribute_local_to_global: dict[Model.AttributeFrequency | str, wp.array]
     attribute_owned_rows: dict[Model.AttributeFrequency | str, tuple[wp.array[int], wp.array[int]]]
     in_place: bool
+    triangle_state_attributes: tuple[str, ...] = ()
     state_0: State | None = None
     state_1: State | None = None
     state_tmp: State | None = None
@@ -631,6 +632,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._shape_owner = self._build_owner_map(model.shape_count, [e.shapes for e in self._entry_configs])
 
         self._build_entries()
+        self._coupling_triangle_state_attributes = tuple(
+            dict.fromkeys(name for entry in self._entries.values() for name in entry.triangle_state_attributes)
+        )
 
     # ------------------------------------------------------------------
     # Construction helpers
@@ -959,6 +963,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 attribute_local_to_global=attribute_local_to_global,
                 attribute_owned_rows=attribute_owned_rows,
                 in_place=bool(cfg.in_place),
+                triangle_state_attributes=getattr(solver, "_coupling_triangle_state_attributes", ()),
                 free_root_joints=None if index_lists is None else index_lists.free_root_joints,
             )
 
@@ -3287,7 +3292,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             flags = self._input_state_copy_flags(state_in, entry.state_0)
             flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
-            for name in self._triangle_state_attributes:
+            for name in entry.triangle_state_attributes:
                 src = _nested_attribute_value(state_in, name)
                 dst = _nested_attribute_value(entry.state_0, name)
                 if isinstance(src, wp.array) and isinstance(dst, wp.array):
@@ -3307,7 +3312,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             if entry.state_1 is None:
                 continue
-            for name in self._triangle_state_attributes:
+            for name in entry.triangle_state_attributes:
                 src = _nested_attribute_value(entry.state_1, name)
                 dst = _nested_attribute_value(state_out, name)
                 if isinstance(src, wp.array) and isinstance(dst, wp.array):
