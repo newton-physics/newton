@@ -9261,7 +9261,7 @@ def Xform "Articulation" (
 
     @requires("pxr.Usd")
     def test_contact_response_solref_over_material(self):
-        """Test MuJoCo per-geom solref wins over material when MuJoCo resolver has priority."""
+        """Test per-geom mjc:solref fills ke/kd only when SolverMuJoCo would rebuild solref from them."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
         from newton._src.usd.schemas import SchemaResolverMjc, SchemaResolverNewton  # noqa: PLC0415
@@ -9288,20 +9288,51 @@ def Xform "Articulation" (
         UsdShade.MaterialBindingAPI.Apply(col_prim).Bind(mat, "physics")
         col_prim.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set([0.01, 0.5])
 
-        # MuJoCo resolver first -> solref wins over material ke/kd
+        bare = UsdGeom.Cube.Define(stage, "/Articulation/Body/Bare")
+        UsdPhysics.CollisionAPI.Apply(bare.GetPrim())
+        bare.GetPrim().CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set([0.01, 0.5])
+
+        # An explicit selector takes this collider out of raw mode despite its mjc:solref.
+        explicit = UsdGeom.Cube.Define(stage, "/Articulation/Body/ExplicitDefault").GetPrim()
+        UsdPhysics.CollisionAPI.Apply(explicit)
+        explicit.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set([0.01, 0.5])
+        explicit.CreateAttribute("newton:mujoco:solref_mode", Sdf.ValueTypeNames.Int).Set(SOLREF_MODE_MJCF_DEFAULT)
+
+        # With the MuJoCo attributes registered the shapes are in SOLREF_MODE_RAW: SolverMuJoCo
+        # uses the raw solref, and its per-unit-mass gains (40000 / 200) are not stored in the
+        # force-space fields. The material applies, or the builder defaults without one.
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
         result = builder.add_usd(stage, schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()])
         model = builder.finalize()
         idx = result["path_shape_map"]["/Articulation/Body/Col"]
+        bare_idx = result["path_shape_map"]["/Articulation/Body/Bare"]
 
-        expected_ke = 1.0 / (0.01**2 * 0.5**2)
-        expected_kd = 2.0 / 0.01
-        self.assertAlmostEqual(model.shape_material_ke.numpy()[idx], expected_ke, places=1)
-        self.assertAlmostEqual(model.shape_material_kd.numpy()[idx], expected_kd, places=1)
-        # kf/ka fall through to material (no MuJoCo per-shape kf/ka)
+        self.assertAlmostEqual(model.shape_material_ke.numpy()[idx], 4000.0, places=1)
+        self.assertAlmostEqual(model.shape_material_kd.numpy()[idx], 100.0, places=1)
+        self.assertAlmostEqual(model.shape_material_ke.numpy()[bare_idx], builder.default_shape_cfg.ke, places=1)
+        self.assertAlmostEqual(model.shape_material_kd.numpy()[bare_idx], builder.default_shape_cfg.kd, places=1)
+        for shape in (idx, bare_idx):
+            self.assertEqual(model.mujoco.solref_mode.numpy()[shape], SOLREF_MODE_RAW)
+            assert_np_equal(model.mujoco.solref.numpy()[shape], np.array([0.01, 0.5]), tol=1e-6)
         self.assertAlmostEqual(model.shape_material_kf.numpy()[idx], builder.default_shape_cfg.kf, places=1)
         self.assertAlmostEqual(model.shape_material_ka.numpy()[idx], builder.default_shape_cfg.ka, places=4)
+
+        # Outside raw mode SolverMuJoCo rebuilds solref from ke/kd, so they keep the solref-derived values.
+        explicit_idx = result["path_shape_map"]["/Articulation/Body/ExplicitDefault"]
+        self.assertEqual(model.mujoco.solref_mode.numpy()[explicit_idx], SOLREF_MODE_MJCF_DEFAULT)
+        self.assertAlmostEqual(model.shape_material_ke.numpy()[explicit_idx], 1.0 / (0.01**2 * 0.5**2), places=1)
+        self.assertAlmostEqual(model.shape_material_kd.numpy()[explicit_idx], 2.0 / 0.01, places=1)
+
+        # Without solref_mode, SolverMuJoCo rebuilds solref from ke/kd, so the solref-derived
+        # values of the MuJoCo resolver still win over the material.
+        builder_legacy = newton.ModelBuilder()
+        result_legacy = builder_legacy.add_usd(stage, schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()])
+        self.assertNotIn("mujoco:solref_mode", builder_legacy.custom_attributes)
+        for path in ("/Articulation/Body/Col", "/Articulation/Body/Bare"):
+            legacy_idx = result_legacy["path_shape_map"][path]
+            self.assertAlmostEqual(builder_legacy.shape_material_ke[legacy_idx], 1.0 / (0.01**2 * 0.5**2), places=1)
+            self.assertAlmostEqual(builder_legacy.shape_material_kd[legacy_idx], 2.0 / 0.01, places=1)
 
         # Newton resolver first -> material wins over solref
         builder2 = newton.ModelBuilder()

@@ -1239,16 +1239,13 @@ class TestImportMjcfBasic(unittest.TestCase):
         # Filter out sites when checking shape material properties (sites don't have these attributes)
         non_site_indices = [i for i, flags in enumerate(builder.shape_flags) if not (flags & ShapeFlags.SITE)]
 
-        # Check ke/kd from nv_humanoid.xml: solref=".015 1"
-        # ke = 1/(0.015^2 * 1^2) ≈ 4444.4, kd = 2/0.015 ≈ 133.3
-        # MJCF-specified solref overrides user defaults (like friction does).
-        # The same authored ``solref`` is also stored verbatim in the
+        # nv_humanoid.xml authors solref=".015 1". It is stored verbatim in the
         # ``mujoco.solref`` custom attribute (with ``solref_mode`` =
-        # ``SOLREF_MODE_RAW``); the MuJoCo solver consults that raw value
-        # for ``SOLREF_MODE_RAW`` shapes so the ``shape_material_ke`` value
-        # here remains the legacy back-compat fallback.
-        self.assertTrue(np.allclose(np.array(builder.shape_material_ke)[non_site_indices], 4444.4, rtol=0.01))
-        self.assertTrue(np.allclose(np.array(builder.shape_material_kd)[non_site_indices], 133.3, rtol=0.01))
+        # ``SOLREF_MODE_RAW``) and the MuJoCo solver uses that raw value. Its
+        # per-unit-mass gains are not force-space ke/kd, so
+        # ``shape_material_ke`` / ``shape_material_kd`` keep the user defaults.
+        self.assertTrue(np.allclose(np.array(builder.shape_material_ke)[non_site_indices], 123.0))
+        self.assertTrue(np.allclose(np.array(builder.shape_material_kd)[non_site_indices], 456.0))
 
         # Check friction values from nv_humanoid.xml: friction="1.0 0.05 0.05"
         # mu = 1.0, torsional = 0.05, rolling = 0.05
@@ -6134,12 +6131,11 @@ class TestImportMjcfSolverParams(unittest.TestCase):
         # No solref specified -> Newton defaults: ke=2500 (ShapeConfig.ke), kd=100 (ShapeConfig.kd)
         self.assertAlmostEqual(builder.shape_material_ke[0], 2500.0, places=1)
         self.assertAlmostEqual(builder.shape_material_kd[0], 100.0, places=1)
-        # Custom solref [0.04, 1.0]: ke = 1/(0.04^2 * 1^2) = 625, kd = 2/0.04 = 50
-        self.assertAlmostEqual(builder.shape_material_ke[1], 625.0, places=1)
-        self.assertAlmostEqual(builder.shape_material_kd[1], 50.0, places=1)
-        # Direct mode solref [-1000, -50]: ke = 1000, kd = 50
-        self.assertAlmostEqual(builder.shape_material_ke[2], 1000.0, places=1)
-        self.assertAlmostEqual(builder.shape_material_kd[2], 50.0, places=1)
+        # Authored solref (standard [0.04, 1.0] and direct [-1000, -50]) is not converted:
+        # its per-unit-mass gains (625 / 50 and 1000 / 50) would not be force-space values.
+        for shape in (1, 2):
+            self.assertAlmostEqual(builder.shape_material_ke[shape], 2500.0, places=1)
+            self.assertAlmostEqual(builder.shape_material_kd[shape], 100.0, places=1)
 
         # ``mjc:solref`` is *also* preserved verbatim in the per-shape
         # ``mujoco.solref`` custom attribute. ``mujoco.solref_mode``
