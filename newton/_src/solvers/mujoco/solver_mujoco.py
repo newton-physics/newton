@@ -5420,8 +5420,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._initial_model_sync = False
         self._update_data_interval = 1 if update_data_interval is None else update_data_interval
         self._step = 0
-        # Whether the RNE pass is on only for the current step's observables.
-        self._rne_for_observables = False
 
         if self.mjw_model is not None:
             self.mjw_model.opt.run_collision_detection = use_mujoco_contacts
@@ -5648,8 +5646,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     )
             self._update_newton_state(self.model, state_out, self.mj_data, state_prev=state_in, observables=observables)
         else:
-            with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
-                self._enable_rne_postconstraint(observables)
+            with (
+                wp.ScopedDevice(self.model.device),
+                self._scoped_mujoco_warp_execution(),
+                self._scoped_rne_postconstraint(observables),
+            ):
                 # Clearing d.overflow before the step makes observables.overflow reflect only
                 # the current step (d.overflow uses |= accumulation).
                 if not self._push_inputs_to_mjwarp(state_in, control, dt):
@@ -5991,23 +5992,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _enable_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
-        """Run the RNE pass on the steps whose observables need it, unless the model always runs it."""
+    @contextmanager
+    def _scoped_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
+        """Run MuJoCo Warp's post-constraint RNE pass during a step whose observables need it."""
         m = self.mjw_model
-        needed = observables is not None and (
+        previous = m.opt.run_rne_postconstraint
+        if observables is not None and (
             observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
             or observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
-        )
-        if needed and not m.opt.run_rne_postconstraint:
+        ):
             # Required for cacc and cfrc_int. Unlike sensor_rne_postconstraint,
             # this option also runs when sensors are disabled.
-            if wp.config.log_level <= wp.LOG_DEBUG:
-                logger.info("Setting model.opt.run_rne_postconstraint True")
             m.opt.run_rne_postconstraint = True
-            self._rne_for_observables = True
-        elif not needed and self._rne_for_observables:
-            m.opt.run_rne_postconstraint = False
-            self._rne_for_observables = False
+        try:
+            yield
+        finally:
+            m.opt.run_rne_postconstraint = previous
 
     def _init_hydroelastic_patch_response(self, map_size: int):
         """Allocate the contact row state of the hydroelastic patch response if the model selects it.
