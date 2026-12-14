@@ -1148,6 +1148,9 @@ class WrapMaterial:
 
     def solve(self, s, q, qd, q_prev, dt, pose_delta, accepted):
         m = s.model
+        max_sweeps = s.tendon_max_sweeps
+        if not accepted and not s.tendon_material_direct and s._tendon_sweep_limit is None and s.tendon_settle_tol > 0:
+            max_sweeps = 8
         args = [
             self.mesh,
             self.workspace,
@@ -1192,7 +1195,7 @@ class WrapMaterial:
             int(pose_delta),
             int(accepted),
             int(s.tendon_material_direct),
-            s.tendon_max_sweeps,
+            max_sweeps,
             s.tendon_settle_tol,
             s.tendon_settle_atol,
             s._tendon_compliance_floor,
@@ -1232,7 +1235,7 @@ class WrapMaterial:
                     s.tendon_cone_sweep_count,
                     dt,
                     s._tendon_compliance_floor,
-                    s.tendon_max_sweeps,
+                    max_sweeps,
                     s.tendon_settle_tol,
                     s.tendon_settle_atol,
                 ],

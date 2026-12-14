@@ -210,6 +210,24 @@ _TENDON_FIXED_MODEL_FIELDS = (
 class TendonStateMixin:
     """Shared routing workspace; persistent material history belongs to State."""
 
+    _tendon_sweep_limit: int | None = None
+
+    @property
+    def tendon_max_sweeps(self) -> int:
+        """Sweep limit at the accepted pose; assign None to restore automatic budgets."""
+        return 256 if self._tendon_sweep_limit is None else self._tendon_sweep_limit
+
+    @tendon_max_sweeps.setter
+    def tendon_max_sweeps(self, value: int | None) -> None:
+        if value is not None:
+            try:
+                value = operator.index(value)
+            except TypeError as error:
+                raise ValueError("tendon_max_sweeps must be a positive 32-bit integer") from error
+            if not 1 <= value <= 2147483647:
+                raise ValueError("tendon_max_sweeps must be a positive 32-bit integer")
+        self._tendon_sweep_limit = value
+
     def _solve_tendon_material(
         self,
         body_q: wp.array[wp.transform],
@@ -515,7 +533,7 @@ class TendonStateMixin:
         # existing buffers so captured step graphs retain valid array addresses.
         initial = TendonStateMixin()
         initial.model = model
-        initial.tendon_max_sweeps = self.tendon_max_sweeps
+        initial.tendon_max_sweeps = self._tendon_sweep_limit
         initial.tendon_settle_tol = self.tendon_settle_tol
         initial.tendon_settle_atol = self.tendon_settle_atol
         initial.tendon_activation_tol = self.tendon_activation_tol
@@ -592,20 +610,12 @@ class TendonStateMixin:
         if self.tendon_material_direct:
             self._tendon_material_workspace = _create_tendon_material_workspace(model)
         # Solver-level cable cone parameters (a solver may override before calling this).
-        if not hasattr(self, "tendon_max_sweeps"):
-            self.tendon_max_sweeps = 256
         if not hasattr(self, "tendon_settle_tol"):
             self.tendon_settle_tol = 1.0e-3
         if not hasattr(self, "tendon_settle_atol"):
             self.tendon_settle_atol = 1.0e-6
         if not hasattr(self, "tendon_activation_tol"):
             self.tendon_activation_tol = 2.0e-3
-        try:
-            self.tendon_max_sweeps = operator.index(self.tendon_max_sweeps)
-        except TypeError as error:
-            raise ValueError("tendon_max_sweeps must be a positive 32-bit integer") from error
-        if not 1 <= self.tendon_max_sweeps <= 2147483647:
-            raise ValueError("tendon_max_sweeps must be a positive 32-bit integer")
         for name in ("tendon_settle_tol", "tendon_settle_atol"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0.0:

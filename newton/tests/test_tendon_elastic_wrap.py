@@ -171,6 +171,64 @@ def test_wrap_state_layout(test, device):
         fixed.assign(adaptive)
 
 
+def _loaded_wrap_model(device, pieces, mu, damping=0.0):
+    b = newton.ModelBuilder(gravity=(0, 0, 0))
+    end = b.add_body(xform=wp.transform(p=(0.1, 0.0, -0.4)), is_kinematic=True)
+    b.add_tendon(
+        [
+            newton.TendonGuide(body=-1, offset=(-0.4, 0.0, 0.1)),
+            newton.TendonGuide(
+                body=-1,
+                guide_type=newton.TendonGuideType.ROLLER,
+                axis=(0, 1, 0),
+                radius=0.1,
+                mu=mu,
+                wrap_split_count=pieces,
+                material_length=0.4 / 1.1,
+            ),
+            newton.TendonGuide(body=end, material_length=0.4 / 1.1),
+        ],
+        compliance=0.01,
+        damping=damping,
+    )
+    b.color()
+    return b.finalize(device=device)
+
+
+def test_wrap_provisional_sweep_budget(test, device):
+    model = _loaded_wrap_model(device, 16, 0.1)
+    for cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        for limit, tolerance in ((None, 1e-7), (19, 1e-7), (256, 1e-7), (None, 0.0)):
+            with test.subTest(solver=cls.__name__, limit=limit, tolerance=tolerance):
+                options = {} if limit is None else {"tendon_max_sweeps": limit}
+                s = cls(model, iterations=1, tendon_settle_tol=tolerance, tendon_settle_atol=0.0, **options)
+                counts = []
+                solve = s._wrap_material.solve
+
+                def record(solver, q, qd, q_prev, dt, pose_delta, accepted, *, solve=solve, counts=counts):
+                    solve(solver, q, qd, q_prev, dt, pose_delta, accepted)
+                    counts.append((accepted, int(solver.tendon_cone_sweep_count.numpy()[0])))
+
+                s._wrap_material.solve = record
+                state = model.state()
+                pose = state.body_q.numpy()
+                pose[0, 2] -= 0.12  # The resulting tension imbalance needs more than eight sweeps.
+                state.body_q.assign(pose)
+                s.step(state, model.state(), None, None, 1 / 120)
+                provisional = [n for accepted, n in counts if not accepted]
+                final = [n for accepted, n in counts if accepted]
+                test.assertTrue(provisional)
+                test.assertEqual(len(final), 1)
+                if limit is None and tolerance > 0:
+                    test.assertEqual(max(provisional), 8)
+                    test.assertGreater(final[0], 8)
+                elif tolerance == 0:
+                    test.assertEqual(set(provisional + final), {256})
+                else:
+                    test.assertGreater(max(provisional), 8)
+                    test.assertLessEqual(max(provisional + final), limit)
+
+
 def test_wrap_material_budget(test, device):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     builder.add_tendon(
@@ -1443,6 +1501,7 @@ for function in (
     test_packed_wrap_state,
     test_wrap_state_layout,
     test_wrap_material_budget,
+    test_wrap_provisional_sweep_budget,
     test_wrap_extension_in_series,
     test_stiff_wrap_refinement,
     test_spin_then_slow_loading,

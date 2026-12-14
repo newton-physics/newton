@@ -496,7 +496,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         rigid_joint_linear_kd: float | None = None,  # Absolute damping for non-rod linear joint constraints
         rigid_joint_angular_kd: float | None = None,  # Absolute damping for non-rod angular joint constraints
         # Tendons
-        tendon_max_sweeps: int = 256,
+        tendon_max_sweeps: int | None = None,
         tendon_settle_tol: float = 1.0e-3,
         tendon_settle_atol: float = 1.0e-6,
         tendon_activation_tol: float = 2.0e-3,
@@ -711,7 +711,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 solve, and the joint dual update with Warp's ``fast_math``
                 (approximate division and square root). Results change at the
                 floating-point rounding level. Ignored on CPU.
-            tendon_max_sweeps: Maximum capstan material-relaxation sweeps per VBD iteration.
+            tendon_max_sweeps: Maximum capstan material sweeps per solve. By default, up to 256,
+                or eight for provisional elastic-wrap solves with early-out. An explicit limit applies at every pose.
             tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
                 Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.

@@ -186,9 +186,10 @@ are not supported.
 
 Both tendon-capable solvers expose these controls:
 
-- `tendon_max_sweeps`: maximum capstan material-relaxation sweeps per solver
-  iteration (default `256`). It accepts positive 32-bit integers; long routes
-  may require a larger budget.
+- `tendon_max_sweeps`: an explicit positive 32-bit limit applies to every material solve.
+  The automatic setting (`None`) allows up to 256 sweeps. For elastic wraps with
+  early-out enabled, intermediate body iterations use at most eight sweeps; the
+  accepted pose and any direct-solver retry keep the full budget.
 - `tendon_settle_tol`: relative projected capstan-force residual tolerance for
   stopping sweeps early. Zero disables early-out, including the absolute tolerance.
 - `tendon_settle_atol`: absolute projected capstan-force residual tolerance in
