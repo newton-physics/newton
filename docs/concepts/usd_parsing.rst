@@ -284,8 +284,8 @@ The first release deliberately supports a narrow, predictable set of inputs:
   curves accept ``constant``, ``curve``, ``segment``, and ``point``. Newton averages adjacent
   samples when it needs thickness at another element type. When no valid thickness source is
   available, it uses the proposal's 1 mm physical default (``0.001 / metersPerUnit`` in stage
-  units) with a warning, and completely bare cloth receives the matching 0.5 mm radius. Thickness
-  controls density volume, collision radius, and any stiffness derived from the isotropic material.
+  units), and completely bare cloth receives the matching 0.5 mm radius. Thickness controls
+  density volume, collision radius, and any stiffness derived from the isotropic material.
 
   Poisson's ratios in ``(-1, 0.5)`` retain their authored value. Newton approximates ``0.5`` and
   legacy values in ``(0.5, 1)`` as ``0.499`` with a warning; values in the latter interval are a
