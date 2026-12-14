@@ -1529,6 +1529,15 @@ def test_deformable_contact_observables(test, device):
             )
             np.testing.assert_allclose(observables.contact_f.numpy()[3], expected, rtol=2e-5, atol=1e-5)
 
+    # Rejected contacts must not change the layout of the last successful export.
+    full_surface = newton.CollisionPipeline(
+        model, rigid_contact_max=1, soft_contact_max=1, enable_rigid_soft_full_surface_contact=True
+    ).contacts()
+    with test.assertRaisesRegex(NotImplementedError, "full-surface soft contacts"):
+        solver.step(state_in, state_out, None, full_surface, dt, observables=observables)
+    test.assertIs(observables.contacts, contacts)
+    np.testing.assert_allclose(observables.contact_f.numpy()[3], expected, rtol=2e-5, atol=1e-5)
+
     # Capture also covers changing live counts; export never allocates contact scratch.
     graph = None
     if wp.get_device(device).is_cuda:

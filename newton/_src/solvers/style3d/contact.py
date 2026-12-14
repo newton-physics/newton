@@ -537,7 +537,6 @@ class Contact:
 
         # Assembly still clears cached tangents when the new buffer has no soft rows.
         if self.particle_count and (not export or contacts.soft_contact_max > 0):
-            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
             if not export and contacts.soft_contact_max > len(self._soft_tangents):
                 self._soft_tangents = wp.zeros(
                     contacts.soft_contact_max, dtype=SoftContactTangent, device=self.model.device

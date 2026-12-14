@@ -150,8 +150,6 @@ class Collision:
             include_body_contacts: Include the legacy particle-only response when
                 rigid contacts are not assembled by the shared solver.
         """
-        if contacts is not None:
-            contacts._assert_particle_only_soft_contacts("SolverStyle3D")
         thickness = 2.0 * self.radius
         self.contact_hessian_diags.zero_()
 
