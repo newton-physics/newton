@@ -5001,7 +5001,7 @@ def _two_ladders_with_a_weld(device):
     template.add_joint_fixed(
         tips[0][1],
         tips[1][1],
-        parent_xform=wp.transform(wp.vec3(0.2, 0.0, 0.3), wp.quat_identity()),
+        parent_xform=wp.transform(wp.vec3(0.2, 0.0, -0.3), wp.quat_identity()),
         child_xform=wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity()),
     )
     builder = newton.ModelBuilder()
