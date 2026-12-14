@@ -829,6 +829,7 @@ def _eval_contact_damping_kernel(
     body_q: wp.array[wp.transform],
     body_q_prev: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
+    rigid_depth: float,
     damping_forces: wp.array[wp.vec3],
     damping_hessians: wp.array[wp.mat33],
 ):
@@ -869,10 +870,10 @@ def _eval_contact_damping_kernel(
     # Rigid-soft: use the same relative motion as the body-body row.
     relative_translation = wp.transform_get_translation(body_q[0]) - wp.transform_get_translation(body_q_prev[0])
     body_particle_force_damped, body_particle_hessian_damped = _compute_body_particle_contact_force(
-        0.05, 0.1, normal, relative_translation, 100.0, 20.0, 0.0, 0.01, dt, False
+        0.0, rigid_depth, normal, relative_translation, 100.0, 20.0, 0.0, 0.01, dt, False
     )
     body_particle_force_undamped, body_particle_hessian_undamped = _compute_body_particle_contact_force(
-        0.05, 0.1, normal, relative_translation, 100.0, 0.0, 0.0, 0.01, dt, False
+        0.0, rigid_depth, normal, relative_translation, 100.0, 0.0, 0.0, 0.01, dt, False
     )
     damping_forces[1] = body_particle_force_damped - body_particle_force_undamped
     damping_hessians[1] = body_particle_hessian_damped - body_particle_hessian_undamped
@@ -901,8 +902,8 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         normal,
-        0.06,
-        0.06,
+        rigid_depth,
+        rigid_depth,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -935,8 +936,8 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         normal,
-        0.06,
-        0.06,
+        rigid_depth,
+        rigid_depth,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -3994,27 +3995,34 @@ def _contact_damping_direction(test, device):
         damping_forces = wp.zeros(3, dtype=wp.vec3, device=device)
         damping_hessians = wp.zeros(3, dtype=wp.mat33, device=device)
 
-        # Normal motion over 0.1 s: 3 cm for vertex-triangle, 1 cm for each rigid row.
+        # The vertex moves 3 cm over 0.1 s. Both rigid rows use kd / dt = 200 N/m.
         normal = np.array([0.0, 0.0, 1.0])
-        magnitudes = np.array([15.0, 2.0, 2.0])[:, None] * normal
         normal_hessians = np.array([500.0, 200.0, 200.0])[:, None, None] * np.outer(normal, normal)
-        for direction in (-1, 0, 1):
-            with test.subTest(direction=direction):
+        # Above the rigid row's 1 nm cutoff but below half a float32 ULP at 4 cm of travel.
+        tiny_depth = 1.5e-9
+        for direction, travel, depth, expected in (
+            (-1, 0.01, 0.05, 2.0),
+            (0, 0.01, 0.05, 0.0),
+            (1, 0.01, 0.05, 0.0),
+            (-1, 0.04, tiny_depth, 200.0 * tiny_depth),
+        ):
+            with test.subTest(direction=direction, depth=depth):
                 soft_pos_prev_np[3, 2] = 0.05 - direction * 0.03
                 # Rotate the previous triangle into the yz plane. Closure must still use the
                 # change in distance even though the previous and current normals are orthogonal.
                 soft_pos_prev.assign(soft_pos_prev_np[:, [2, 0, 1]])
-                body_q_prev.assign([wp.transform(wp.vec3(0.0, 0.0, 0.05 - direction * 0.01), wp.quat_identity())])
+                body_q_prev.assign([wp.transform(wp.vec3(0.0, 0.0, 0.05 - direction * travel), wp.quat_identity())])
                 wp.launch(
                     _eval_contact_damping_kernel,
                     dim=1,
-                    inputs=[soft_pos, soft_pos_prev, tri_indices, body_q, body_q_prev, body_com],
+                    inputs=[soft_pos, soft_pos_prev, tri_indices, body_q, body_q_prev, body_com, depth],
                     outputs=[damping_forces, damping_hessians],
                     device=device,
                 )
                 forces = damping_forces.numpy()
                 hessians = damping_hessians.numpy()
-                np.testing.assert_allclose(forces, magnitudes if direction < 0 else 0.0, atol=1.0e-5)
+                np.testing.assert_allclose(forces[0], 15.0 * normal if direction < 0 else 0.0, atol=1.0e-5)
+                np.testing.assert_allclose(forces[1:], np.array([expected, expected])[:, None] * normal, rtol=1.0e-5)
                 np.testing.assert_allclose(hessians, normal_hessians if direction < 0 else 0.0, atol=1.0e-5)
 
 
