@@ -4,7 +4,7 @@
 newton.solvers.experimental.mpm_activity
 ========================================
 
-Experimental MPM particle activity helpers.
+Experimental policies for implicit MPM particle activity.
 
 .. experimental::
 
@@ -16,3 +16,4 @@ Experimental MPM particle activity helpers.
 .. autoclass:: ParticleSleeping
 
 .. autoclass:: ParticleStreaming
+
