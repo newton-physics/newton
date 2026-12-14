@@ -8,7 +8,12 @@ import warp as wp
 
 import newton
 from newton.solvers import SolverImplicitMPM
-from newton.solvers.experimental.mpm_activity import ParticleSleeping, ParticleStreaming
+from newton.solvers.experimental.mpm_activity import (
+    CachedParticleStreaming,
+    ParticleSleeping,
+    ParticleStreaming,
+    surface_meshes_from_shapes,
+)
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -208,6 +213,248 @@ def test_streaming_recycles_only_leaving_sites(test, device):
         pool.restore()
 
 
+def test_cached_streaming_restores_left_sand(test, device):
+    """Sand that a cached pool leaves comes back with its history; newly reached ground is generated."""
+    tile, depth, radius = 0.2, 0.1, 0.025
+    lattice = np.arange(radius, tile, 2.0 * radius)
+    template = np.array([(x, y, z) for x in lattice for y in lattice for z in (-0.075, -0.025)], dtype=np.float32)
+    tiles_per_pool, spare = 16, 1.5
+
+    def sort_rows(positions):
+        """Order whole positions, so that a particle is compared with itself whatever slot it returns to."""
+        return positions[np.lexsort(np.round(positions, 4).T[::-1])]
+
+    def make_pool(properties=None, **settings):
+        builder = newton.ModelBuilder()
+        SolverImplicitMPM.register_custom_attributes(builder)
+        body = builder.add_body(is_kinematic=True)
+        for i in range(int(spare * tiles_per_pool * len(template))):
+            position = tuple(template[i % len(template)] + (0.0, 0.0, depth))
+            builder.add_particle(pos=position, vel=(0.0, 0.0, 0.0), mass=1.0, radius=radius)
+        builder.add_ground_plane()
+        model = builder.finalize(device=device)
+        config = SolverImplicitMPM.Config(grid_type="sparse", voxel_size=0.05)
+        state = model.state()
+        corners = [(-2.0, -2.0, depth), (2.0, -2.0, depth), (2.0, 2.0, depth), (-2.0, 2.0, depth)]
+        surface = wp.Mesh(
+            points=wp.array(corners, dtype=wp.vec3, device=device),
+            indices=wp.array([0, 1, 2, 0, 2, 3], dtype=int, device=device),
+        )
+        arguments = {
+            "body_indices": [[body]],
+            "patch_size": (0.4, 0.4),
+            "patch_margin": 0.2,
+            "tile_size": tile,
+            "depth": depth,
+            "surface_mesh": surface,
+            "world_origins": [(0.0, 0.0, 0.0)],
+            "tile_template": template,
+            "tile_radius": radius,
+            "max_cached_particles_per_world": 4 * tiles_per_pool * len(template),
+            "max_visited_tiles_per_world": 64,
+            "settle_time_s": 0.05,
+            "settle_speed": 1.0,
+            "settle_dt": 0.005,
+            "cache_property": properties,
+        }
+        arguments.update(settings)
+        return model, state, CachedParticleStreaming(model, config, **arguments)
+
+    with test.subTest("rejected settings"):
+        # a pool of 0.9 m is four and a half tiles wide
+        with test.assertRaisesRegex(ValueError, "whole number of tiles"):
+            make_pool(patch_margin=0.25)
+        # a row of anchors is padded at its end only
+        with test.assertRaisesRegex(ValueError, "at the end only"):
+            make_pool(body_indices=[[0, -1, 0]])
+
+    model, state, pool = make_pool()
+    # no pool is placed before the first update
+    test.assertEqual(pool.sand_tiles(0).shape, (0, 2))
+
+    def loaded():
+        return (model.particle_flags.numpy() & int(newton.ParticleFlags.ACTIVE)) != 0
+
+    def move(x):
+        state.body_q.assign(np.array([[x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
+        pool.pre_step(state)
+        pool.post_step(state)
+        pool.check_status()
+
+    move(0.0)
+    test.assertEqual(int(loaded().sum()), tiles_per_pool * len(template))
+    # only the window carries mass; the ring is kinematic
+    test.assertEqual(int((model.particle_mass.numpy() > 0.0).sum()), 4 * len(template))
+
+    def window():
+        return model.particle_mass.numpy() > 0.0
+
+    # mark the window's sand, move so that half of it leaves the pool, and come back
+    state.mpm.particle_Jp.assign(np.where(window(), 0.7, 1.0).astype(np.float32))
+    revision = pool.resting_revision
+    move(2.0 * tile)
+    marked = np.isclose(state.mpm.particle_Jp.numpy(), 0.7)
+    test.assertEqual(int((marked & loaded()).sum()), 2 * len(template))
+    with test.subTest("sand that is not simulated"):
+        # the eight tiles the pool left are saved, and twelve tiles form the ring around the window
+        test.assertGreater(pool.resting_revision, revision)
+        positions, radii = pool.resting_particles(0)
+        test.assertEqual(positions.shape[0], (8 + 12) * len(template))
+        test.assertEqual(radii.shape[0], positions.shape[0])
+        x = positions.numpy()[:, 0]
+        test.assertTrue(np.all((x > -2.0 * tile) & (x < 4.0 * tile)))
+        # none of it lies in the dynamic window, which is now centered two tiles along x
+        y = positions.numpy()[:, 1]
+        test.assertFalse(np.any((np.abs(x - 2.0 * tile) < tile) & (np.abs(y) < tile)))
+        # the sixteen tiles under the pool and the eight it left hold sand
+        tiles = pool.sand_tiles(0)
+        test.assertEqual(tiles.shape, (24, 2))
+        test.assertEqual((int(tiles[:, 0].min()), int(tiles[:, 0].max())), (-2, 3))
+        test.assertEqual((int(tiles[:, 1].min()), int(tiles[:, 1].max())), (-2, 1))
+        # the template's top layer is 0.025 m below the surface, and a particle is 0.025 m in radius
+        test.assertAlmostEqual(pool.untouched_sand_height, 0.0, delta=0.01)
+    test.assertFalse((marked & window()).any())
+    move(0.0)
+    marked = np.isclose(state.mpm.particle_Jp.numpy(), 0.7)
+    np.testing.assert_array_equal(marked & loaded(), window())
+    test.assertEqual(int(loaded().sum()), tiles_per_pool * len(template))
+
+    # a reset forgets the history
+    pool.reset()
+    move(0.0)
+    test.assertFalse(np.isclose(state.mpm.particle_Jp.numpy()[loaded()], 0.7).any())
+    test.assertEqual(int(window().sum()), 4 * len(template))
+
+    with test.subTest("jump farther than the pool"):
+        # every tile of the pool leaves at once and a whole new pool is generated; jumping back restores it
+        model, state, pool = make_pool()
+        move(0.0)
+        state.mpm.particle_Jp.assign(np.where(window(), 0.7, 1.0).astype(np.float32))
+        before = sort_rows(state.particle_q.numpy()[window()])
+        move(6.0 * tile)
+        test.assertEqual(int(loaded().sum()), tiles_per_pool * len(template))
+        test.assertEqual(int(window().sum()), 4 * len(template))
+        test.assertFalse(np.isclose(state.mpm.particle_Jp.numpy()[loaded()], 0.7).any())
+        test.assertEqual(pool.particle_cache.cached_particle_counts, (tiles_per_pool * len(template),))
+        np.testing.assert_allclose(state.particle_q.numpy()[loaded()][:, 0].mean(), 6.0 * tile, atol=1.0e-3)
+        move(0.0)
+        np.testing.assert_array_equal(np.isclose(state.mpm.particle_Jp.numpy(), 0.7) & loaded(), window())
+        np.testing.assert_allclose(sort_rows(state.particle_q.numpy()[window()]), before, atol=1.0e-6)
+        test.assertEqual(pool.particle_cache.cached_particle_counts, (tiles_per_pool * len(template),))
+
+    with test.subTest("selected properties"):
+        # only the stress is kept in the store: sand that left the pool returns with its stress and position,
+        # and with the default plastic volume ratio
+        model, state, pool = make_pool(["particle_stress"])
+        test.assertEqual(pool.particle_cache.saved.plastic.shape[0], 0)
+        test.assertGreater(pool.particle_cache.saved.stress.shape[0], 0)
+        move(0.0)
+        stress = np.where(window()[:, None, None], 3.0 * np.eye(3), 0.0).astype(np.float32)
+        state.mpm.particle_stress.assign(stress)
+        state.mpm.particle_Jp.assign(np.where(window(), 0.7, 1.0).astype(np.float32))
+        move(2.0 * tile)
+        move(0.0)
+        np.testing.assert_allclose(state.mpm.particle_stress.numpy()[window()][:, 0, 0], 3.0)
+        # half of the window stayed in the pool's ring, the other half came back from the store
+        plastic = state.mpm.particle_Jp.numpy()[window()]
+        test.assertEqual(int(np.isclose(plastic, 0.7).sum()), 2 * len(template))
+        test.assertEqual(int(np.isclose(plastic, 1.0).sum()), 2 * len(template))
+        with test.assertRaisesRegex(ValueError, "Unknown cached particle properties"):
+            make_pool(["velocity"])
+
+    with test.subTest("solver steps"):
+        # the solver follows the paged masses, radii and flags through the notification, also in a captured graph
+        model, state, pool = make_pool()
+        pool.pre_step(state)
+        solver = SolverImplicitMPM(
+            model, SolverImplicitMPM.Config(grid_type="sparse", voxel_size=0.05, max_active_cell_count=4096)
+        )
+
+        def step():
+            pool.pre_step(state)
+            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+            solver.step(state, state, None, None, 0.005)
+            pool.post_step(state)
+
+        step()
+        graph = None
+        if wp.get_device(device).is_cuda:
+            with wp.ScopedCapture(device) as capture:
+                step()
+            graph = capture.graph
+        state.mpm.particle_Jp.assign(np.where(window(), 0.7, 1.0).astype(np.float32))
+        for x in (2.0 * tile, 0.0):
+            state.body_q.assign(np.array([[x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
+            for _ in range(5):
+                if graph is None:
+                    step()
+                else:
+                    wp.capture_launch(graph)
+        pool.check_status()
+        test.assertTrue(np.isfinite(state.particle_q.numpy()[loaded()]).all())
+        marked = np.isclose(state.mpm.particle_Jp.numpy(), 0.7, atol=0.05)
+        np.testing.assert_array_equal(marked & loaded(), window())
+
+
+def test_streaming_places_sand_on_each_worlds_shapes(test, device):
+    """With surface shapes, each world's pool rests on the test bed of its own world."""
+    tile, radius = 0.2, 0.025
+    lattice = np.arange(radius, tile, 2.0 * radius)
+    template = np.array([(x, y, z) for x in lattice for y in lattice for z in (0.025, 0.075)], dtype=np.float32)
+    origins, tops = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0)], [0.3, 0.6]
+    builder = newton.ModelBuilder()
+    SolverImplicitMPM.register_custom_attributes(builder)
+    anchors, beds = [], []
+    for origin, top in zip(origins, tops, strict=True):
+        world = newton.ModelBuilder()
+        SolverImplicitMPM.register_custom_attributes(world)
+        world.add_body(xform=wp.transform(origin, wp.quat_identity()), is_kinematic=True)
+        world.add_shape_box(
+            -1, xform=wp.transform((origin[0], origin[1], top - 0.1), wp.quat_identity()), hx=1.0, hy=1.0, hz=0.1
+        )
+        for i in range(24 * len(template)):
+            world.add_particle(pos=tuple(template[i % len(template)]), vel=(0.0, 0.0, 0.0), mass=1.0, radius=radius)
+        anchors.append(builder.body_count)
+        beds.append(builder.shape_count)
+        builder.add_world(world)
+    model = builder.finalize(device=device)
+    state = model.state()
+    pool = CachedParticleStreaming(
+        model,
+        SolverImplicitMPM.Config(grid_type="sparse", voxel_size=0.05),
+        body_indices=[[anchor] for anchor in anchors],
+        patch_size=(0.4, 0.4),
+        patch_margin=0.2,
+        tile_size=tile,
+        depth=0.1,
+        surface_mesh=surface_meshes_from_shapes(model, beds),
+        world_origins=origins,
+        tile_template=template,
+        tile_radius=radius,
+        max_cached_particles_per_world=64 * len(template),
+        max_visited_tiles_per_world=64,
+        settle_time_s=0.05,
+        settle_speed=1.0,
+        settle_dt=0.005,
+    )
+    pool.pre_step(state)
+    pool.check_status()
+    test.assertEqual(len({mesh.id for mesh in pool.surface_meshes}), 2)
+    loaded = (model.particle_flags.numpy() & int(newton.ParticleFlags.ACTIVE)) != 0
+    worlds, q = model.particle_world.numpy(), state.particle_q.numpy()
+    highest = []
+    for world, (origin, top) in enumerate(zip(origins, tops, strict=True)):
+        sand = q[loaded & (worlds == world)]
+        test.assertEqual(len(sand), 16 * len(template))
+        # the sand lies in the layer on its own bed's top
+        test.assertTrue(np.all((sand[:, 2] > top) & (sand[:, 2] < top + 0.1)))
+        np.testing.assert_allclose(sand[:, 0].mean(), origin[0], atol=1.0e-3)
+        highest.append(sand[:, 2].max())
+    np.testing.assert_allclose(highest[1] - highest[0], tops[1] - tops[0], atol=1.0e-5)
+    with test.assertRaisesRegex(ValueError, "at least one valid shape index"):
+        surface_meshes_from_shapes(model, [])
+
+
 class TestMPMActivity(unittest.TestCase):
     """Exercise standalone activity helpers with real implicit MPM steps."""
 
@@ -219,6 +466,20 @@ add_function_test(
     TestMPMActivity,
     "test_streaming_recycles_only_leaving_sites",
     test_streaming_recycles_only_leaving_sites,
+    devices=get_test_devices(mode="basic"),
+    check_output=False,
+)
+add_function_test(
+    TestMPMActivity,
+    "test_cached_streaming_restores_left_sand",
+    test_cached_streaming_restores_left_sand,
+    devices=get_test_devices(mode="basic"),
+    check_output=False,
+)
+add_function_test(
+    TestMPMActivity,
+    "test_streaming_places_sand_on_each_worlds_shapes",
+    test_streaming_places_sand_on_each_worlds_shapes,
     devices=get_test_devices(mode="basic"),
     check_output=False,
 )
