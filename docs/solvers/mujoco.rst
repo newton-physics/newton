@@ -534,9 +534,9 @@ MJCF and USD import do not derive ``shape_material_ke`` /
 these shapes keep the material or builder values. Author force-space gains
 explicitly (for example ``newton:contactStiffness`` and
 ``newton:contactDamping`` on the bound material) for solvers that read them,
-such as :class:`~newton.solvers.SolverVBD`. A shape that is not in raw mode
-(``mujoco.solref_mode`` is not registered, or a USD collider selects another
-mode explicitly) still gets ke/kd from an authored ``solref`` through the
+such as :class:`~newton.solvers.SolverVBD`. A USD collider that is not in raw
+mode (``mujoco.solref_mode`` is not registered, or the collider selects another
+mode explicitly) still gets ke/kd from an authored ``mjc:solref`` through the
 legacy conversion, because :class:`~newton.solvers.SolverMuJoCo` then reads
 them.
 

@@ -39,7 +39,6 @@ from ..solvers.mujoco.utils import (
     mjc_parse_polycoef,
     solref_invalid_mask,
 )
-from ..usd.schemas import solref_to_stiffness_damping
 from .deprecation import warn_deprecation
 from .heightfield import load_heightfield_elevation
 from .import_utils import (
@@ -1795,22 +1794,6 @@ def parse_mjcf(
 
             if "condim" in geom_attrib:
                 shape_cfg.friction_mode = friction_mode_from_condim(int(geom_attrib["condim"]))
-
-            # A shape with an authored solref is in SOLREF_MODE_RAW when the
-            # MuJoCo attributes are registered: SolverMuJoCo then uses the raw
-            # mujoco.solref, and shape_material_ke/kd keep their force-space
-            # values. Only without solref_mode does solref still fill ke/kd
-            # via the lossy per-unit-mass conversion, because SolverMuJoCo
-            # then rebuilds solref through convert_solref(ke, kd, 1, 1). See
-            # docs/solvers/mujoco.rst > "Shape-material contact stiffness
-            # and damping".
-            if "solref" in geom_attrib and not (has_solref_mode and shape_builder is builder):
-                solref = parse_vec(geom_attrib, "solref", (0.02, 1.0))
-                geom_ke, geom_kd = solref_to_stiffness_damping(solref)
-                if geom_ke is not None:
-                    shape_cfg.ke = geom_ke
-                if geom_kd is not None:
-                    shape_cfg.kd = geom_kd
 
             # MuJoCo 3.9 margin/gap match shape_margin/shape_gap (identity import).
             # legacy_margin_gap=True restores the pre-3.9 mj_margin - mj_gap form.
