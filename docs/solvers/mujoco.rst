@@ -1356,6 +1356,11 @@ same three-phase cycle:
    populates the output ``State`` from the integrated MuJoCo data.
    Kinematic roots pass through unchanged from ``state_in`` (see
    `Kinematic links and fixed roots`_).
+   ``step(..., update_body_state=False)`` skips the forward kinematics
+   that write ``state_out.body_q`` and ``state_out.body_qd``, for substeps
+   whose body state nothing reads. Run :func:`newton.eval_fk` before
+   anything reads it, including collision detection and a step with
+   ``use_mujoco_contacts=False``.
 
 Request ``CONTACT_F`` with ``solver.observables(..., contacts=contacts)`` and pass
 the container to ``solver.step(..., observables=observables)``. Forces are written

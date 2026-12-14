@@ -179,6 +179,40 @@ class TestMuJoCoSolver(unittest.TestCase):
         self.assertGreater(abs(joint_q[1][0]), 0.05)
         np.testing.assert_allclose(joint_q[0], joint_q[1], rtol=1e-5)
 
+    def test_step_without_body_state(self):
+        """Skip the body state of a step without changing the motion or the joint state it writes."""
+        builder = newton.ModelBuilder()
+        link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+        joint = builder.add_joint_revolute(-1, link, axis=wp.vec3(0.0, 1.0, 0.0))
+        builder.add_articulation([joint])
+        body = builder.add_body(xform=wp.transform((2.0, 0.0, 1.0), wp.quat_identity()), mass=1.0)
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        builder.body_qd[body] = wp.spatial_vector(0.5, 0.0, 0.0, 0.0, 1.0, 2.0)
+        backends = [False, True] if wp.get_cuda_device_count() else [True]
+        for use_mujoco_cpu in backends:
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                states = []
+                for update_body_state in (True, False):
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+                    state_0, state_1, control = model.state(), model.state(), model.control()
+                    for state in (state_0, state_1):
+                        state.body_q.fill_(wp.transform((9.0, 9.0, 9.0), wp.quat_identity()))
+                        state.body_qd.fill_(wp.spatial_vector(9.0, 9.0, 9.0, 9.0, 9.0, 9.0))
+                    for _ in range(20):
+                        solver.step(state_0, state_1, control, None, 0.005, update_body_state=update_body_state)
+                        state_0, state_1 = state_1, state_0
+                    states.append(state_0)
+                full, skipped = states
+                np.testing.assert_array_equal(skipped.joint_q.numpy(), full.joint_q.numpy())
+                np.testing.assert_array_equal(skipped.joint_qd.numpy(), full.joint_qd.numpy())
+                np.testing.assert_array_equal(skipped.body_q.numpy()[:, :3], 9.0)
+                np.testing.assert_array_equal(skipped.body_qd.numpy(), 9.0)
+                newton.eval_fk(model, skipped.joint_q, skipped.joint_qd, skipped)
+                self.assertGreater(abs(full.joint_q.numpy()[0]), 0.05)
+                np.testing.assert_allclose(skipped.body_q.numpy(), full.body_q.numpy(), atol=1e-6)
+                np.testing.assert_allclose(skipped.body_qd.numpy(), full.body_qd.numpy(), atol=1e-5)
+
 
 class _MuJoCoSolverPropertiesFixture:
     """Multi-world scene shared by the MuJoCo solver property tests."""

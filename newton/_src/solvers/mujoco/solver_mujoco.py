@@ -5552,6 +5552,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         dt: float,
         *,
         observables: SolverBase.Observables | None = None,
+        update_body_state: bool = True,
     ) -> None:
         """Advance the simulation by one timestep.
 
@@ -5604,6 +5605,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             dt: Timestep in seconds.
             observables: Optional solver observable arrays allocated by
                 :meth:`observables`.
+            update_body_state: If ``False``, skip the forward kinematics that
+                write ``state_out.body_q`` and ``state_out.body_qd``, which keep
+                their previous contents. Call :func:`newton.eval_fk` before
+                anything reads them, including collision detection and a step
+                with ``use_mujoco_contacts=False``.
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
@@ -5643,7 +5649,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self._populate_contact_observables(
                         observables.contacts, observables.contact_f, warning_stacklevel=5
                     )
-            self._update_newton_state(self.model, state_out, self.mj_data, state_prev=state_in, observables=observables)
+            self._update_newton_state(
+                self.model,
+                state_out,
+                self.mj_data,
+                state_prev=state_in,
+                observables=observables,
+                update_body_state=update_body_state,
+            )
         else:
             with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
                 self._enable_rne_postconstraint(observables)
@@ -5706,7 +5719,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         preserve_geometry=not self.mjw_model.opt.run_collision_detection,
                     )
                 self._update_newton_state(
-                    self.model, state_out, self.mjw_data, state_prev=state_in, observables=observables
+                    self.model,
+                    state_out,
+                    self.mjw_data,
+                    state_prev=state_in,
+                    observables=observables,
+                    update_body_state=update_body_state,
                 )
         self._step += 1
 
@@ -7088,6 +7106,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         mj_data: MjWarpData | MjData,
         state_prev: State,
         observables: SolverBase.Observables | None = None,
+        update_body_state: bool = True,
     ):
         """Update a Newton state from MuJoCo coordinates and kinematics.
 
@@ -7099,6 +7118,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 velocities are copied from this state because MuJoCo does not
                 independently integrate those DOFs.
             observables: Optional solver observable arrays to populate.
+            update_body_state: Whether to evaluate forward kinematics into
+                ``state.body_q`` and ``state.body_qd``.
         """
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
         single_world_template = False
@@ -7189,7 +7210,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 device=model.device,
             )
 
-        eval_fk(model, state.joint_q, state.joint_qd, state)
+        if update_body_state:
+            eval_fk(model, state.joint_q, state.joint_qd, state)
 
         if is_mjwarp:
             self._update_body_observables(model, state, mj_data, observables)
