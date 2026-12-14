@@ -221,13 +221,16 @@ class TestMuJoCoSolver(unittest.TestCase):
         return state_0
 
     def _assert_states_close(self, state, reference, atol=1.0e-5):
-        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        for name in ("joint_q", "joint_qd", "body_q", "body_qd", "particle_q", "particle_qd"):
+            if getattr(reference, name) is None:
+                continue
             np.testing.assert_allclose(
                 getattr(state, name).numpy(), getattr(reference, name).numpy(), atol=atol, err_msg=name
             )
 
     def test_step_state_flags(self):
         """Substeps that skip reading and writing the state keep the motion of substeps that don't."""
+        # Ball joints convert forces with their orientation; joint_f below drives them.
 
         def build(with_ball):
             builder = newton.ModelBuilder()
@@ -241,6 +244,11 @@ class TestMuJoCoSolver(unittest.TestCase):
             if with_ball:
                 ball = builder.add_link(mass=1.0, com=wp.vec3(0.0, 0.0, -0.5), inertia=wp.mat33(0.1 * np.eye(3)))
                 builder.add_articulation([builder.add_joint_ball(-1, ball)])
+            # A rope of particles whose first one is pinned.
+            rope = [builder.add_particle((5.0 + 0.1 * i, 0.0, 1.0), (0.0, 0.0, 0.0), 0.01) for i in range(3)]
+            builder.particle_mass[rope[0]] = 0.0
+            builder.add_spring(rope[0], rope[1], 50.0, 0.5, 0.0)
+            builder.add_spring(rope[1], rope[2], 50.0, 0.5, 0.0)
             return builder
 
         joint = newton.StateFlags.JOINT_Q | newton.StateFlags.JOINT_QD
@@ -270,11 +278,14 @@ class TestMuJoCoSolver(unittest.TestCase):
         model = build(with_ball=False).finalize()
         solver = SolverMuJoCo(model, disable_contacts=True)
         state_0, state_1, control = model.state(), model.state(), model.control()
-        for array in (state_1.joint_q, state_1.joint_qd, state_1.body_q, state_1.body_qd):
+        for array in (state_1.joint_q, state_1.joint_qd, state_1.body_q, state_1.body_qd, state_1.particle_q):
             array.fill_(9.0)
         solver.step(state_0, state_1, control, None, 0.005, state_out_flags=newton.StateFlags.NONE)
         np.testing.assert_array_equal(state_1.joint_q.numpy()[:8], 9.0)
         np.testing.assert_array_equal(state_1.body_qd.numpy(), 9.0)
+        np.testing.assert_array_equal(state_1.particle_q.numpy()[1:], 9.0)
+        # Pinned particles keep following the input state, like kinematic joints.
+        np.testing.assert_array_equal(state_1.particle_q.numpy()[0], state_0.particle_q.numpy()[0])
         # Kinematic joints keep following the input state.
         np.testing.assert_array_equal(state_1.joint_q.numpy()[8:], state_0.joint_q.numpy()[8:])
         # QACC_SMOOTH converts with the input joint state.

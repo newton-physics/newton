@@ -1304,9 +1304,7 @@ same three-phase cycle:
 1. **Push Newton → MuJoCo.** ``SolverMuJoCo._apply_mjc_control`` and
    ``SolverMuJoCo._update_mjc_data`` transfer the Newton ``State``
    and ``Control`` inputs to MuJoCo's working data. On MuJoCo Warp,
-   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch unless
-   sleeping, particles, mocap geoms, or ``update_data_interval`` need the
-   separate launches. When
+   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch. When
    ``use_mujoco_contacts=False``, Newton-side contacts are also
    converted before the integrator runs.
 2. **Integrate.** ``mujoco_warp`` steps the MuJoCo model forward by ``dt``.
@@ -1318,19 +1316,18 @@ same three-phase cycle:
 ``step(..., state_in_flags=..., state_out_flags=...)`` skips the parts of this
 cycle that substeps don't need. ``state_out_flags`` names the attributes of
 ``state_out`` that the caller or the next step reads; without ``BODY_Q`` or
-``BODY_QD`` the forward kinematics are skipped, and without ``JOINT_Q`` and
-``JOINT_QD`` the joint state is not pulled. ``state_in_flags`` names the
-attributes of ``state_in`` the step reads; without the joint state, MuJoCo
+``BODY_QD`` the forward kinematics are skipped, and without the joint or
+particle state it is not pulled. ``state_in_flags`` names the attributes of
+``state_in`` the step reads; without the joint or particle state, MuJoCo
 continues from its own, and without ``BODY_Q``, Newton contacts are placed at
-MuJoCo's body poses. Leave an input out only if nothing changed it since the
+MuJoCo's body poses. ``JOINT_Q`` and ``JOINT_QD`` are read and written
+together, as are ``PARTICLE_Q`` and ``PARTICLE_QD``, and writing the body state
+writes the joint state. Leave an input out only if nothing changed it since the
 previous step of this solver. The caller is responsible for consistency: run
 :func:`newton.eval_fk` before reading a skipped body state, for example for
 collision detection, and before editing or resetting the state or the model,
-write the joint state in the step before and read it in the step after.
-Kinematic joints always follow the input state. Where MuJoCo cannot
-continue from its own data (native MuJoCo, and models with ball joints,
-particles, sleeping, or ``kinematic_root_mode="mocap"`` roots with MuJoCo
-contacts), the joint state is always pushed and pulled.
+write the state in the step before and read it in the step after. Kinematic
+joints and pinned particles always follow the input state.
 
 .. code-block:: python
 
