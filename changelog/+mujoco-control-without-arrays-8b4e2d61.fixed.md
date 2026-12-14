@@ -1,1 +1,1 @@
-Fix `SolverMuJoCo` raising an illegal memory access when a step gets a `Control` whose `joint_f` is `None`. Missing joint forces now count as zero.
+Fix `SolverMuJoCo` raising an illegal memory access when a step gets a `Control` whose `joint_f` or `joint_target_qd` is `None`, for example a default-constructed `newton.Control()`. Missing joint forces now count as zero, and missing targets leave the actuator controls unchanged.

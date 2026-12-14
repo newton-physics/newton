@@ -17431,7 +17431,7 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                 np.testing.assert_allclose(states[0].body_qd.numpy()[0], np.zeros(6), atol=1.0e-5)
 
     def test_control_without_arrays(self):
-        """Treat a ``Control`` without ``joint_f`` like one with zero joint forces."""
+        """Treat a ``Control`` without ``joint_f`` or targets like one with zero forces and default targets."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
         link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
         joint = builder.add_joint_revolute(
@@ -17448,10 +17448,10 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
             with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
                 model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
                 results = []
-                for case in ("zero joint_f", "no joint_f"):
+                for case in ("zero joint_f", "no joint_f", "empty"):
                     solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
                     states = [model.state(), model.state()]
-                    control = model.control()
+                    control = newton.Control() if case == "empty" else model.control()
                     if case == "no joint_f":
                         control.joint_f = None
                     for _ in range(3):
@@ -17460,6 +17460,7 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                     results.append(states[0].joint_q.numpy())
                 self.assertGreater(abs(results[0][0]), 1.0e-4)
                 np.testing.assert_array_equal(results[1], results[0])
+                np.testing.assert_array_equal(results[2], results[0])
 
 
 if __name__ == "__main__":

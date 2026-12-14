@@ -2036,11 +2036,14 @@ def apply_mjc_control_kernel(
             axis_idx = mjc_actuator_to_target_q_axis_idx[actuator]
             if axis_idx < 0:
                 world_dof = world * dofs_per_world + newton_axis
-                mj_ctrl[world, actuator] = joint_target_qd[world_dof]
+                if world_dof < joint_target_qd.shape[0]:
+                    mj_ctrl[world, actuator] = joint_target_qd[world_dof]
             else:
                 # Ball-joint velocity target: rotate into MuJoCo's current child body frame.
                 qd_start = newton_axis - axis_idx
                 qd_base = world * dofs_per_world + qd_start
+                if not qd_base + 2 < joint_target_qd.shape[0]:
+                    return
                 # target_q_idx for ball-velocity points at the coord-indexed q_start of the ball
                 # quat in joint_q (which is always coord-indexed regardless of layout).
                 target_q_idx = mjc_actuator_to_newton_target_q_idx[actuator]
