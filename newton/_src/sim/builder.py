@@ -8093,7 +8093,6 @@ class ModelBuilder:
             custom_attributes=custom_attributes,
         )
         self._init_joint_q_from_body_poses(joint_id, parent, child)
-        # Start the position target at the authored pose, so a default Control targets it.
         q_start = self.joint_q_start[joint_id]
         self.joint_target_q[q_start : q_start + 7] = self.joint_q[q_start : q_start + 7]
         return joint_id
