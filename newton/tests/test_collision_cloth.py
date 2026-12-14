@@ -95,7 +95,7 @@ def eval_triangles_contact(
 @wp.kernel
 def vertex_triangle_collision_detection_brute_force(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     vertex_colliding_triangles: wp.array[wp.int32],
@@ -144,7 +144,7 @@ def vertex_triangle_collision_detection_brute_force(
 @wp.kernel
 def vertex_triangle_collision_detection_brute_force_no_triangle_buffers(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     vertex_colliding_triangles: wp.array[wp.int32],
@@ -188,7 +188,7 @@ def vertex_triangle_collision_detection_brute_force_no_triangle_buffers(
 @wp.kernel
 def validate_vertex_collisions(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     vertex_colliding_triangles: wp.array[wp.int32],
@@ -233,7 +233,7 @@ def validate_vertex_collisions(
 @wp.kernel
 def validate_triangle_collisions(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     triangle_colliding_vertices: wp.array[wp.int32],
@@ -273,7 +273,7 @@ def validate_triangle_collisions(
 @wp.kernel
 def edge_edge_collision_detection_brute_force(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[wp.int32],
     edge_colliding_edges_offsets: wp.array[wp.int32],
@@ -328,7 +328,7 @@ def edge_edge_collision_detection_brute_force(
 @wp.kernel
 def validate_edge_collisions(
     query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[wp.int32],
     edge_colliding_edges_offsets: wp.array[wp.int32],

@@ -494,7 +494,10 @@ force-space contract. For pyramidal contacts with ``condim > 1``, the factor
 also includes ``mu**2 * (1 + mu**2) / (impratio * (condim - 1))`` to account
 for the summed pyramid-edge normal response. Here ``mu`` is the final sliding
 friction after contact overrides. Elliptic and frictionless contacts retain
-the inverse-weight factor alone. The same mapping applies to positive
+the inverse-weight factor alone. Because the pyramid factor scales the normal
+gain by ``mu**2``, pyramidal contacts with small nonzero ``mu`` settle much more
+slowly than ``ke`` suggests; use ``cone="elliptic"`` when low friction and an
+accurate normal response are both needed. The same mapping applies to positive
 per-contact stiffness and damping overrides, except for the hydroelastic patch
 response below; zero per-contact damping otherwise retains the critical-damping
 fallback.
@@ -515,6 +518,15 @@ internal constants; use the documented integer mode to select the
 * ``SOLREF_MODE_MJCF_DEFAULT`` (``2``) — registered default; preserves MuJoCo's
   compile-time contact dynamics and the legacy unit-mass numerical
   ``convert_solref(ke, kd, 1, 1)`` round-trip in ``geom_solref``.
+
+For USD input, call ``SolverMuJoCo.register_custom_attributes(builder)`` before
+``builder.add_usd()``. A collider can select any of these three modes with the
+custom integer attribute ``newton:mujoco:solref_mode``. An explicit selector
+takes precedence over mode inference from ``mjc:solref``. The
+:ref:`schema_resolvers` still determine the stiffness and damping imported for
+the shape. Selecting raw mode (``1``) requires a per-collider ``mjc:solref``
+value. With the selector omitted, an authored ``mjc:solref`` selects raw mode
+and other colliders use mode ``2``.
 
 .. _mujoco-hydroelastic-patch-response:
 
@@ -544,8 +556,11 @@ Set the mode when adding each hydroelastic shape, before constructing the solver
         custom_attributes={"mujoco:solref_mode": 0},
     )
 
-USD assets cannot select this mode directly. For imported shapes, set
-``mujoco:solref_mode`` in the builder after import and before finalization.
+The equivalent USD property belongs on each hydroelastic collider.
+
+.. code-block:: usda
+
+    custom int newton:mujoco:solref_mode = 0
 
 Use MuJoCo-Warp with Newton contacts (``use_mujoco_contacts=False``),
 ``cone="elliptic"``, and Euler, implicit, implicitfast, or discrete integration::
@@ -649,8 +664,8 @@ If you change the timestep, call :meth:`~newton.CollisionPipeline.collide` again
 to refresh the contact parameters.
 
 These ``SOLREF_MODE_*`` names describe internal mode values; they are not
-public Newton symbols. MJCF/USD import selects the appropriate authored/default
-mode automatically. Do not import the constants from ``newton._src`` to change
+public Newton symbols. By default, MJCF and USD import infer the mode from the
+asset. Do not import the constants from ``newton._src`` to change
 the mode from user code. For the hydroelastic opt-in, follow
 :ref:`mujoco-hydroelastic-patch-response`.
 
@@ -1659,6 +1674,13 @@ that shape's mode does not enable torsional friction. To avoid this, set
 ``mujoco:geom_priority`` so that its own parameters apply, or use
 ``use_mujoco_contacts=False``, where a contact has torsional friction only if
 one of its shapes enables it.
+
+With ``use_mujoco_contacts=False``, a contact whose sliding friction is zero,
+and whose enabled torsional and rolling friction are zero too, gets ``condim``
+1 for either cone and every ``solref_mode``. The solver checks the resolved
+coefficients before MuJoCo's minimum of 1e-5 is applied. Any positive
+per-contact friction scale leaves zero sliding friction at zero, and positive
+coefficients retain their friction rows even at or below the minimum.
 
 
 Unsupported MuJoCo features

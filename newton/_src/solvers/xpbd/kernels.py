@@ -251,7 +251,7 @@ def solve_particle_shape_contacts(
 
 @wp.kernel
 def solve_particle_particle_contacts(
-    grid: wp.uint64,
+    grid: wp.handle,
     particle_x: wp.array[wp.vec3],
     particle_v: wp.array[wp.vec3],
     particle_invmass: wp.array[float],

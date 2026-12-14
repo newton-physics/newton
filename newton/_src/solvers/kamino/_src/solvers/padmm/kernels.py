@@ -3,8 +3,6 @@
 
 """Defines the Warp kernels used by the Proximal-ADMM solver."""
 
-from __future__ import annotations
-
 import functools
 from typing import Any
 
