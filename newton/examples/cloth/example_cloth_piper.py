@@ -601,8 +601,9 @@ class Example:
             # are clear, a second side grip would move the displaced sleeve
             # farther from its backing. Check the released material first.
             particles = self.state_0.particle_q.numpy()
-            self.verified_grasps[:2] &= [self._cuff_still_paired(arm, particles) for arm in range(2)]
-            displaced = np.flatnonzero(~self.verified_grasps[:2])
+            paired = np.array([self._cuff_still_paired(arm, particles) for arm in range(2)])
+            self.verified_grasps[:2] &= paired
+            displaced = np.flatnonzero(~paired)
             if displaced.size:
                 failed_fold = int(displaced[0]) + 1
         if failed_fold is not None:
@@ -798,11 +799,17 @@ class Example:
                 ]
             self.cuff_duration = self.frame * self.frame_dt - 0.6
             self.total_duration = self.cuff_duration + 5 * self.fold_duration
-            if not np.all(self.verified_grasps[:2]):
-                self.failed_fold = int(np.flatnonzero(~self.verified_grasps[:2])[0]) + 1
-                self.retreat_frame = self.frame
-                self.total_duration = self.sim_time
-                return
+            for arm, hand in enumerate(self.sleeves.hands):
+                # A slightly misaligned sleeve can already lie completely
+                # on the torso. Keep its failed score, but avoid picking up
+                # the backing in a second pinch through the stack.
+                if self.verified_grasps[arm]:
+                    continue
+                if not hand.supported(particles) or self._clear_cuff_pose(arm, particles) is None:
+                    self.failed_fold = arm + 1
+                    self.retreat_frame = self.frame
+                    self.total_duration = self.sim_time
+                    return
         # Count integer frames at crease boundaries so a retry returns to the
         # same stage even when its start time has no exact binary representation.
         elapsed_frames = self.frame + self.skipped_frames - round((0.6 + self.cuff_duration) * self.fps)

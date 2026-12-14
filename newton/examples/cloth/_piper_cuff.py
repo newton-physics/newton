@@ -56,6 +56,18 @@ class _Sleeve:
         distance = np.linalg.norm(x[self.rim] - x[self.partners], axis=1)
         return all(np.mean(distance[ply] <= tolerance) >= 0.75 for ply in (self.upper_rim, ~self.upper_rim))
 
+    def supported(self, x):
+        """Avoid pinching through a turned cuff into the torso beneath it."""
+        if not self.carried_cuff or not self.plies_still_paired(x):
+            return False
+        # Require backing under every point of the released rim within
+        # one local mesh spacing. This is a planning decision only. The
+        # placement check still uses each point's original partner.
+        delta = x[self.rim, None] - x[self.torso]
+        near = np.linalg.norm(delta[:, :, :2], axis=2) < 0.006
+        above = (delta[:, :, 2] > 0.0) & (delta[:, :, 2] < 0.030)
+        return np.all(np.any(near & above, axis=1))
+
     def _rim_advanced(self, x):
         """Measure progress of each missed ply against its original backing."""
         for ids, support, _ in self.reseat_patches:
@@ -481,7 +493,7 @@ class _Sleeve:
                 self.placed = (self.reached or corrected or reseated) and self._both_plies_placed(x)
                 if self.correction_start is not None:
                     self.placed &= self.plies_still_paired(x)
-                self.finished = self.placed or self.attempt >= 3
+                self.finished = self.placed or self.supported(x) or self.attempt >= 3
                 if self.finished:
                     self.phase = "park"
                 else:
@@ -745,16 +757,16 @@ class SleeveFolds:
     def sample(self, elapsed, frame, x, pinched, widths, clear_pose, seating_finger, tool_pose):
         for hand in self.hands:
             hand.sample(elapsed, frame, x, pinched, widths[hand.arm], clear_pose, seating_finger, tool_pose)
-        if all(self.placed):
+        if all(self.finished):
             # One arm can finish earlier. Recheck both original cuffs on the
             # same frame after the other gripper has released the garment.
             for hand in self.hands:
                 if clear_pose(hand.arm, x) is None:
                     hand.placed = False
                     hand.finished = True
-                elif not hand._both_plies_placed(x) or not hand.plies_still_paired(x):
+                elif not hand.placed or not hand._both_plies_placed(x) or not hand.plies_still_paired(x):
                     hand.placed = False
-                    hand.finished = hand.attempt >= 3
+                    hand.finished = hand.supported(x) or hand.attempt >= 3
                     if not hand.finished:
                         hand._locate(elapsed, x)
         return (
