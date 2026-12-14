@@ -56,7 +56,6 @@ from .particle_vbd_kernels import (
     TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
     # Topological filtering helper functions
     accumulate_body_particle_attachment_force_and_hessian,
-    accumulate_self_contact_force_and_hessian,
     accumulate_spring_force_and_hessian,
     # Planar DAT (Divide and Truncate) kernels
     apply_planar_truncation_parallel_by_collision,
@@ -65,6 +64,7 @@ from .particle_vbd_kernels import (
     # Solver kernels (particle VBD)
     forward_step,
     gather_particle_body_contact_force_and_hessian,
+    make_accumulate_self_contact_force_and_hessian,
     make_solve_elasticity_tile,
     reset_particle_state,
     scatter_particle_body_contact_force_and_hessian,
@@ -467,6 +467,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         integrate_with_external_rigid_solver: bool = False,
         # Particle parameters
         particle_enable_self_contact: bool = False,
+        particle_self_contact_hessian_scaling: bool = False,
         particle_self_contact_radius: float | None = None,
         particle_self_contact_margin: float | None = None,
         particle_self_contact_gap: float | None = None,
@@ -532,6 +533,18 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
                 trajectory reference is refreshed only when detection runs.
+            particle_self_contact_hessian_scaling: Whether to enlarge the soft self-contact Hessian
+                blocks of vertices that share a contact and a color. VBD solves all vertices of one
+                color at the same time, each with its own contact block, and neglects the contact
+                coupling between them. When one contact has several vertices in the same color, they
+                can overshoot together; resting stacks then drift sideways and show large contact
+                force spikes. With ``True`` each such vertex uses a block that bounds the coupled
+                contact curvature of the simultaneous step. Contact forces are unchanged. The larger
+                blocks make each iteration more conservative, so a scene can need more ``iterations``
+                to reach the same contact force balance, and the scaling also enlarges the contact
+                damping term, which can increase jitter when ``Model.soft_contact_kd / dt`` is larger
+                than ``Model.soft_contact_ke``. Rigid-soft contacts are not affected. Only used when
+                ``particle_enable_self_contact`` is ``True``.
             particle_self_contact_radius: Deprecated; use ``particle_self_contact_margin`` +
                 ``particle_self_contact_gap`` instead. When set, the legacy interpretation applies
                 exactly: radius = interaction distance and ``particle_self_contact_margin`` = detection
@@ -1026,6 +1039,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Common parameters
         self.iterations = iterations
         self.friction_epsilon = friction_epsilon
+        self.particle_self_contact_hessian_scaling = bool(particle_self_contact_hessian_scaling)
+        if particle_enable_self_contact:
+            # Register the kernel variant before the first launch or graph capture loads the module.
+            make_accumulate_self_contact_force_and_hessian(self.particle_self_contact_hessian_scaling)
         self.rigid_soft_contact_use_log_barrier = bool(rigid_soft_contact_use_log_barrier)
 
         self.tendon_max_sweeps = tendon_max_sweeps
@@ -4323,7 +4340,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
             if self.particle_enable_self_contact:
                 wp.launch(
-                    kernel=accumulate_self_contact_force_and_hessian,
+                    kernel=make_accumulate_self_contact_force_and_hessian(self.particle_self_contact_hessian_scaling),
                     dim=self.particle_self_contact_evaluation_kernel_launch_size,
                     inputs=[
                         dt,
@@ -4341,6 +4358,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.model.soft_contact_mu,
                         self.friction_epsilon,
                         self._self_contact_edge_edge_parallel_epsilon,
+                        self.model.particle_flags,
+                        self.model.particle_mass,
                     ],
                     outputs=[self.particle_forces, self.particle_hessians],
                     device=self.device,

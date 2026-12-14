@@ -117,6 +117,16 @@ can inherit ``model.vbd`` settings.
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
      - Detection cost; requires a non-``NONE`` self-contact schedule.
+   * - ``particle_self_contact_hessian_scaling`` (False)
+     - Enlarges the self-contact Hessian blocks of vertices that share a
+       contact and a color, so that vertices solved at the same time do not
+       overshoot together. Forces are unchanged.
+     - Resting stacks of cloth or soft bodies drift sideways, or show contact
+       force spikes, and more iterations do not calm them.
+     - Each iteration moves contact vertices less, so the same force balance
+       can need more ``iterations``. Also enlarges the contact damping term:
+       check for jitter when ``soft_contact_kd / dt`` exceeds
+       ``soft_contact_ke``.
    * - ``particle_self_contact_margin`` (0.2)
      - Interaction distance: the surface offset at which self-contact forces
        start. Always pass it together with the gap.
