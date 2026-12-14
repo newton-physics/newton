@@ -13,22 +13,30 @@ _DT = 1.0 / 600.0
 _GAP = 0.0008
 
 
+def _add_sheet(builder, height):
+    builder.add_cloth_grid(
+        pos=wp.vec3(-0.08, -0.08, height),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(),
+        dim_x=2,
+        dim_y=2,
+        cell_x=0.08,
+        cell_y=0.08,
+        mass=0.025 / 9,
+        particle_radius=0.003,
+    )
+
+
 def _sheets(device, heights, ground=False):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     for height in heights:
-        builder.add_cloth_grid(
-            pos=wp.vec3(-0.08, -0.08, height),
-            rot=wp.quat_identity(),
-            vel=wp.vec3(),
-            dim_x=2,
-            dim_y=2,
-            cell_x=0.08,
-            cell_y=0.08,
-            mass=0.025 / 9,
-            particle_radius=0.003,
-        )
+        _add_sheet(builder, height)
     if ground:
         builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.0))
+    return _make_solver(builder, device)
+
+
+def _make_solver(builder, device):
     builder.color()
     model = builder.finalize(device=device)
     model.soft_contact_mu = 0.0
@@ -68,6 +76,30 @@ def test_cofalling_layers(test, device):
                 test.assertGreater(np.min(z[half:] - z[:half]), 0.0)
             else:
                 np.testing.assert_allclose(z - x[:, 2], (-2.0 - 9.81 * _DT) * _DT, atol=2e-7)
+
+
+def test_mixed_world_component(test, device):
+    """A global sheet connected to a local one must still collide with other worlds."""
+    builder = newton.ModelBuilder()
+    for height in (0.03, 0.004):
+        builder.begin_world()
+        _add_sheet(builder, height)
+        builder.end_world()
+    start = builder.particle_count
+    _add_sheet(builder, 0.0)
+    builder.add_spring(0, start, 1.0e3, 0.0, 0.0)
+    model, solver = _make_solver(builder, device)
+    state = model.state()
+    solver._collision_detection_penetration_free(state)
+    # Move both connected sheets up and the second world's sheet down.
+    d = np.zeros((model.particle_count, 3), dtype=np.float32)
+    d[:, 2] = 0.003
+    other_world = model.particle_world.numpy() == 1
+    d[other_world, 2] = -0.003
+    solver.particle_displacements.assign(d)
+    solver._penetration_free_truncation(state, None)
+    z = state.particle_q.numpy()[:, 2]
+    test.assertGreater(np.min(z[other_world]), np.max(z[start:]))
 
 
 def test_independent_motion(test, device):
@@ -126,5 +158,5 @@ class TestVBDRelativeTruncation(NewtonTestCase):
         self.allowOutputRegex(MODULE_LOAD_OUTPUT_RE, stream="stdout")
 
 
-for test_fn in (test_cofalling_layers, test_independent_motion, test_free_rotation):
+for test_fn in (test_cofalling_layers, test_mixed_world_component, test_independent_motion, test_free_rotation):
     add_function_test(TestVBDRelativeTruncation, test_fn.__name__, test_fn, devices=get_test_devices())

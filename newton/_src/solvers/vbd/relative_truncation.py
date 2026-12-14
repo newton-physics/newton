@@ -6,6 +6,7 @@
 import numpy as np
 import warp as wp
 
+from ...geometry.bvh import compute_bvh_group_roots
 from .particle_vbd_kernels import vbd_particle_is_fixed
 
 
@@ -42,21 +43,31 @@ def _sweeps(
     wp.atomic_max(upper, labels[i], wp.max(x[i], x[i] + d[i]))
 
 
-@wp.kernel
+# The union needs the old value of atomic_min, which deterministic lowering
+# cannot provide. Each component still ends up at its smallest index.
+@wp.kernel(module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED})
 def _join_neighbors(
     bvh: wp.uint64,
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
-    worlds: wp.array[int],
+    groups: wp.array[int],
+    group_roots: wp.array[int],
     margin: float,
     roots: wp.array[int],
     no_rotation: wp.array[int],
 ):
     a = wp.tid()
-    query = wp.bvh_query_aabb(bvh, lower[a] - wp.vec3(margin), upper[a] + wp.vec3(margin))
+    # A local component visits only its own world. Global components
+    # handle every cross-group pair, regardless of component order.
+    group = groups[a]
+    global_group = group_roots.shape[0] - 1
+    root = int(-1)
+    if group != global_group:
+        root = group_roots[group]
+    query = wp.bvh_query_aabb(bvh, lower[a] - wp.vec3(margin), upper[a] + wp.vec3(margin), root)
     b = int(0)
     while wp.bvh_query_next(query, b):
-        if b > a and (worlds[a] == worlds[b] or worlds[a] < 0 or worlds[b] < 0):
+        if (b > a and group == groups[b]) or (group == global_group and groups[b] != global_group):
             _join(roots, a, b)
             wp.atomic_max(no_rotation, a, 1)
             wp.atomic_max(no_rotation, b, 1)
@@ -195,13 +206,13 @@ def _subtract(
     if count and count[0] > capacity:
         common = wp.vec3()
     removed[i] = common
-    d[i] -= common
+    d[i] = d[i] - common
 
 
 @wp.kernel
 def _restore(removed: wp.array[wp.vec3], ref: wp.array[wp.vec3], d: wp.array[wp.vec3], x: wp.array[wp.vec3]):
     i = wp.tid()
-    d[i] += removed[i]
+    d[i] = d[i] + removed[i]
     x[i] = ref[i] + d[i]
 
 
@@ -251,10 +262,23 @@ class RelativeTruncation:
         self.identity = wp.array(np.arange(count, dtype=np.int32), device=device)
         self.roots = wp.clone(self.identity)
         if count > 1:
-            self.worlds = wp.array(model.particle_world.numpy()[roots], dtype=int, device=device)
+            # A spring can connect different worlds. Treat the whole
+            # component as global if any member differs from its root.
+            worlds = model.particle_world.numpy()
+            groups = worlds[roots]
+            groups[labels[worlds != groups[labels]]] = model.world_count
+            groups[groups < 0] = model.world_count
+            self.groups = wp.array(groups, dtype=int, device=device)
             self.lower = wp.zeros_like(self.lo)
             self.upper = wp.zeros_like(self.hi)
-            self.bvh = wp.Bvh(self.lower, self.upper)
+            self.bvh = wp.Bvh(self.lower, self.upper, groups=self.groups)
+            self.group_roots = wp.empty(model.world_count + 1, dtype=int, device=device)
+            wp.launch(
+                compute_bvh_group_roots,
+                self.group_roots.size,
+                inputs=[self.bvh.id, self.group_roots],
+                device=device,
+            )
 
     def subtract(self, x, d, contacts, info, radius, max_step):
         m = self.model
@@ -269,7 +293,16 @@ class RelativeTruncation:
             wp.launch(
                 _join_neighbors,
                 n,
-                inputs=[self.bvh.id, self.lower, self.upper, self.worlds, radius, self.roots, self.no_rotation],
+                inputs=[
+                    self.bvh.id,
+                    self.lower,
+                    self.upper,
+                    self.groups,
+                    self.group_roots,
+                    radius,
+                    self.roots,
+                    self.no_rotation,
+                ],
                 device=m.device,
             )
 
