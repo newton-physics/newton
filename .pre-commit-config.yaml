@@ -48,7 +48,9 @@ repos:
     rev: v1.51.1
     hooks:
       - id: typos
-        args: []
+        # Keep --force-exclude so files.extend-exclude in pyproject.toml applies to
+        # the files pre-commit passes in; leave out the default --write-changes.
+        args: [--force-exclude]
         exclude: \.(js|css)$
   - repo: local
     hooks:

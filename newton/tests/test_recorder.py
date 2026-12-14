@@ -414,6 +414,11 @@ def _test_model_and_state_recorder_with_format(test: TestRecorder, device, file_
         test.assertEqual(restored_model.body_count, model.body_count)
         test.assertEqual(restored_model.joint_count, model.joint_count)
         test.assertEqual(restored_model.shape_count, model.shape_count)
+        test.assertIs(restored_model.shape_source_ptr.dtype, wp.handle)
+        new_recorder.deserialized_model["shape_source_ptr"] = restored_model.shape_source_ptr.view(wp.uint64)
+        new_recorder.playback_model(restored_model)
+        test.assertIs(restored_model.shape_source_ptr.dtype, wp.handle)
+        np.testing.assert_array_equal(restored_model.shape_source_ptr.numpy(), model.shape_source_ptr.numpy())
 
         test.assertEqual(restored_model.get_material_pair_index(surface, surface), 0)
         test.assertEqual(restored_model.get_material_pair_index(surface, surface + (1 << 32)), -1)
@@ -524,7 +529,8 @@ def test_warp_dtype_roundtrip(test: TestRecorder, device):
         (wp.int32, (8,), "int32 scalar array"),
         (wp.int64, (4,), "int64 scalar array"),
         (wp.uint32, (6,), "uint32 scalar array"),
-        (wp.uint64, (3,), "uint64 scalar array"),  # Used by shape_source_ptr
+        (wp.uint64, (3,), "uint64 scalar array"),
+        (wp.handle, (3,), "handle scalar array"),
         # Boolean type (used by shape_is_solid, joint_enabled, jnt_actgravcomp)
         (wp.bool, (7,), "bool array"),
         # Smaller integer types (for completeness)

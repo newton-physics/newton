@@ -263,7 +263,7 @@ Contact forces
 exerted by the second, with its torque about that body's center of mass. Request
 it with ``contacts=`` so the array is sized for that buffer, as in the example
 above. If the solver owns a collision pipeline, ``contacts`` defaults to
-``solver.contacts``.
+``solver.contacts``, and ``step()`` takes ``contacts=None``.
 
 A step may use any buffer accepted by
 :meth:`~newton.solvers.SolverBase.validate_observables`, so allocate from the
@@ -323,9 +323,8 @@ the pipeline for the backend's export capacity:
    solver.step(state_in, state_out, control, contacts, dt, observables=observables)
 
 There is no ``pipeline.collide()`` call in this mode: the solver fills contact
-geometry and forces. Native Kamino similarly seeds the model's rigid capacity
-when constructed before the pipeline. Both MuJoCo backends and Kamino reject
-observable storage smaller than their configured export capacity.
+geometry and forces. Both MuJoCo backends reject observable storage smaller
+than their configured export capacity.
 With ``use_mujoco_cpu=True``, ``nconmax`` bounds contact export, not simulation;
 excess contacts are omitted with a warning.
 
@@ -341,8 +340,8 @@ report zero until their island wakes. See :ref:`steel_sleep_observable`.
 
 Kamino exports contact points in the step's input body frames and world-frame
 wrenches about the input centers of mass.
-Use the input state when consuming those contacts, including for native contact
-detection. In-place callers must preserve the input poses separately if a
+Use the input state when consuming those contacts, including ``solver.contacts``
+of an owned collision pipeline. In-place callers must preserve the input poses separately if a
 consumer needs to transform the contact points back to world coordinates.
 
 .. _vbd_contact_forces:
@@ -470,6 +469,25 @@ it. All three come from MuJoCo's last force evaluation of the step: the start of
 the step, or the last stage with RK4. The solver writes observables only during :meth:`~newton.solvers.SolverBase.step`
 and :meth:`~newton.solvers.SolverMuJoCo.reset` leaves them unchanged, so zero
 them for reset worlds if a consumer reads them before the next step.
+
+MuJoCo Warp also exports ``QACC_SMOOTH``, MuJoCo's pre-constraint joint
+acceleration ``qacc_smooth`` [m/s² or rad/s²]: the acceleration from all
+forces except constraints such as contacts, joint limits, and equalities. It is
+expressed as the time derivative of :attr:`~newton.State.joint_qd` and
+evaluated at the input state of the step. For hinge and slide DOFs this is
+MuJoCo's value in Newton DOF order. DOFs of loop joints, which have no MuJoCo
+DOF, and of kinematic bodies, whose motion the user prescribes, report zero.
+Free and ball joints follow Newton's velocity convention rather than MuJoCo's:
+the linear acceleration is that of the child's center of mass, and angular
+accelerations are expressed in the joint's parent frame.
+
+``QACC_SMOOTH`` is supported only when the solver is constructed with
+``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
+``qacc_smooth``. RK4 evaluates it at an intermediate stage, and sleeping
+zeroes it for sleeping trees, so it is not supported with RK4 or
+``enable_sleeping=True`` either. Stepping with the deprecated
+``update_data_interval`` set to a value other than 1 raises
+:class:`ValueError` when it is requested.
 
 The constants are strings, so literal names work too:
 

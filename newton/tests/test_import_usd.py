@@ -4663,6 +4663,144 @@ def Xform "NotPSD" (
         self.assertTrue(any("not positive semidefinite" in m and "NotPSD" in m for m in warning_messages))
 
     @requires("pxr.Usd")
+    def test_newton_inertia_tolerance_matches_schema_validator(self):
+        """newton:inertia accepts rounding noise within 1e-9 of its largest element, like newton-usd-schemas."""
+        from pxr import Usd
+
+        usd_content = """#usda 1.0
+(
+    upAxis = "Z"
+)
+
+def PhysicsScene "physicsScene"
+{
+}
+
+def Xform "RoundingDiag" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (0, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, -1e-12, 0.0, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "RoundingEigenvalue" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (2, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, 1.0, 1.000000000001, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "NegativeDiagBeyondTolerance" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (4, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, -1e-6, 0.0, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "NegativeEigenvalueBeyondTolerance" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (6, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, 1.0, 1.000001, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "TinyScaleNegativeDiag" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (8, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1e-6, 1e-6, -1e-12, 0.0, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+"""
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(usd_content)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            builder = newton.ModelBuilder()
+            builder.add_usd(stage)
+
+        warning_messages = [str(w.message) for w in caught]
+
+        def inertia_of(name):
+            return np.array(builder.body_inertia[builder.body_label.index(name)]).reshape(3, 3)
+
+        # Within tolerance: the authored tensor is used and nothing is warned about.
+        np.testing.assert_allclose(inertia_of("/RoundingDiag"), np.diag([1.0, 1.0, -1e-12]), rtol=0.0, atol=1e-14)
+        np.testing.assert_allclose(
+            inertia_of("/RoundingEigenvalue"),
+            np.array([[1.0, 1.000000000001, 0.0], [1.000000000001, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            rtol=0.0,
+            atol=1e-6,
+        )
+        for name in ("RoundingDiag", "RoundingEigenvalue"):
+            self.assertFalse(any(f"/{name}:" in m for m in warning_messages), name)
+
+        # Beyond tolerance, including a small tensor where an absolute 1e-9 would wrongly accept: warned and ignored.
+        for name, text in (
+            ("NegativeDiagBeyondTolerance", "negative diagonal"),
+            ("NegativeEigenvalueBeyondTolerance", "not positive semidefinite"),
+            ("TinyScaleNegativeDiag", "negative diagonal"),
+        ):
+            self.assertTrue(any(text in m and f"/{name}:" in m for m in warning_messages), name)
+            self.assertGreater(builder.body_mass[builder.body_label.index(f"/{name}")], 0.0)
+            self.assertGreaterEqual(np.linalg.eigvalsh(inertia_of(f"/{name}")).min(), 0.0, name)
+
+    @requires("pxr.Usd")
     def test_newton_inertia_empty_is_no_opinion(self):
         """An authored empty newton:inertia defers to physics:diagonalInertia without a warning."""
         from pxr import Usd
@@ -5266,6 +5404,61 @@ def Xform "Articulation" (
         # Find the values - one should be 1, one should be 0
         self.assertTrue(np.any(geom_priority == 1))
         self.assertTrue(np.any(geom_priority == 0))
+
+    @requires("pxr.Usd")
+    def test_shape_solref_mode_from_usd(self):
+        """Explicit USD contact modes override inference without discarding the raw pair."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        cases = (
+            ("/ImplicitDefault", None, False, SOLREF_MODE_MJCF_DEFAULT),
+            ("/ImplicitRaw", None, True, SOLREF_MODE_RAW),
+            ("/ForceSpace", SOLREF_MODE_FORCE_SPACE, False, SOLREF_MODE_FORCE_SPACE),
+            ("/ForceOverRaw", SOLREF_MODE_FORCE_SPACE, True, SOLREF_MODE_FORCE_SPACE),
+            ("/ExplicitRaw", SOLREF_MODE_RAW, True, SOLREF_MODE_RAW),
+            ("/DefaultOverRaw", SOLREF_MODE_MJCF_DEFAULT, True, SOLREF_MODE_MJCF_DEFAULT),
+        )
+        raw_solref = [0.01, 0.5]
+        for path, mode, has_raw, _ in cases:
+            prim = UsdGeom.Cube.Define(stage, path).GetPrim()
+            UsdPhysics.CollisionAPI.Apply(prim)
+            if mode is not None:
+                prim.CreateAttribute("newton:mujoco:solref_mode", Sdf.ValueTypeNames.Int).Set(mode)
+            if has_raw:
+                prim.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set(raw_solref)
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        shapes = builder.add_usd(stage, load_visual_shapes=False)["path_shape_map"]
+        model = builder.finalize(device="cpu")
+        modes = model.mujoco.solref_mode.numpy()
+        solrefs = model.mujoco.solref.numpy()
+        for path, _, has_raw, expected in cases:
+            with self.subTest(path=path):
+                self.assertEqual(modes[shapes[path]], expected)
+                if has_raw:
+                    np.testing.assert_array_equal(solrefs[shapes[path]], np.float32(raw_solref))
+
+    @requires("pxr.Usd")
+    def test_invalid_shape_solref_mode_from_usd(self):
+        """Reject unsupported contact modes and raw mode without a per-shape solref."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        for usd_type, value in (
+            (Sdf.ValueTypeNames.Int, 3),
+            (Sdf.ValueTypeNames.Float, 0.0),
+            (Sdf.ValueTypeNames.Int, SOLREF_MODE_RAW),
+        ):
+            with self.subTest(value=value, usd_type=usd_type):
+                stage = Usd.Stage.CreateInMemory()
+                prim = UsdGeom.Cube.Define(stage, "/Box").GetPrim()
+                UsdPhysics.CollisionAPI.Apply(prim)
+                prim.CreateAttribute("newton:mujoco:solref_mode", usd_type).Set(value)
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                with self.assertRaisesRegex(ValueError, r"/Box\.newton:mujoco:solref_mode"):
+                    builder.add_usd(stage, load_visual_shapes=False)
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_geom_group_parsing_and_conversion(self):

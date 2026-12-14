@@ -1,1 +1,0 @@
-Deprecate `ModelBuilder.ActuatorEntry` and `ModelBuilder.actuator_entries`, which are internal bookkeeping of the builder; add actuators with `ModelBuilder.add_actuator()` and read them from `Model.actuators` instead.

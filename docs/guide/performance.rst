@@ -411,6 +411,19 @@ Some components have their own capture requirements. See
 :ref:`solver_observables`, :ref:`actuators <stateful-actuators>`,
 :ref:`deformable-selection`, and :doc:`/solvers/mujoco`.
 
+.. note::
+
+   Warp API Capture records resource IDs passed as plain integers as
+   numeric data. Replay of a saved ``.wrp`` graph that depends on those IDs
+   is unsupported, even in the process that captured it.
+
+   Warp currently serializes only Mesh resources. ``wp.capture_save()``
+   rejects nonzero HashGrid, Volume, and BVH IDs passed as ``wp.handle``
+   scalars or fields of a struct passed by value. A save can succeed with
+   these IDs in handle arrays, and Warp leaves those IDs unremapped.
+   See the `Warp API Capture limitations
+   <https://nvidia.github.io/warp/stable/user_guide/runtime.html#apic-save-load>`__.
+
 .. warning::
 
    Capture mistakes rarely raise errors. A graph that reads a stale buffer, as

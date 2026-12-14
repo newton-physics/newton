@@ -48,14 +48,11 @@ from .contact_reduction_global import (
     VALUES_PER_KEY,
     GlobalContactReducer,
     GlobalContactReducerData,
-    _make_contact_value_det,
-    _make_contact_value_fast,
-    _unpack_contact_id_det,
-    _unpack_contact_id_fast,
     decode_oct,
     export_contact_to_buffer,
     is_contact_already_exported,
     make_contact_key,
+    make_contact_value,
     reduction_update_slot,
     unpack_contact_id,
 )
@@ -249,16 +246,6 @@ def _read_fixed_vec(
         _from_fixed_scaled(accum[(slot + 1) * ht_capacity + entry_idx], shift),
         _from_fixed_scaled(accum[(slot + 2) * ht_capacity + entry_idx], shift),
     )
-
-
-def _unpack_contact_id_variant(deterministic: bool):
-    """Select the contact-id unpacking function matching the active packing."""
-    return _unpack_contact_id_det if deterministic else _unpack_contact_id_fast
-
-
-def _make_contact_value_variant(deterministic: bool):
-    """Select the contact-value packing function matching the reducer variant."""
-    return _make_contact_value_det if deterministic else _make_contact_value_fast
 
 
 @wp.func
@@ -615,16 +602,19 @@ def _create_finalize_fixed_kernel(mantissa_bits: int):
 # =============================================================================
 
 
-def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
+def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False, contact_id_bits: int = 0):
     """Create a hydroelastic contact reduction kernel.
 
     Args:
         deterministic: Whether normal bins were pre-registered for deterministic
             fixed-point accumulation.
+        contact_id_bits: Contact-id width of the reducer's deterministic packing
+            (:attr:`GlobalContactReducer.deterministic_packing`); ``0`` selects 20 bits.
 
     Returns:
         A Warp kernel that registers buffered contacts in the hashtable.
     """
+    packing = max(int(contact_id_bits), 1) if deterministic else 0
 
     @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
     def reduce_hydroelastic_contacts_kernel(
@@ -676,10 +666,11 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
                     shape_b,
                     wp.static(SPECULATIVE_BIN_OFFSET),
                     voxel_idx,
-                    wp.static(_make_contact_value_variant(deterministic))(
+                    make_contact_value(
                         -depth,
                         reducer_data.contact_fingerprints[contact_id],
                         contact_id,
+                        wp.static(packing),
                     ),
                     reducer_data,
                 )
@@ -718,17 +709,19 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
                     for dir_i in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
                         dir_2d = get_spatial_direction_2d(dir_i)
                         score = wp.dot(pos_2d_centered, dir_2d) * pen_weight
-                        value = wp.static(_make_contact_value_variant(deterministic))(
+                        value = make_contact_value(
                             score,
                             reducer_data.contact_fingerprints[contact_id],
                             contact_id,
+                            wp.static(packing),
                         )
                         reduction_update_slot(entry_idx, dir_i, value, reducer_data.ht_values, ht_capacity)
 
-                max_depth_value = wp.static(_make_contact_value_variant(deterministic))(
+                max_depth_value = make_contact_value(
                     -depth,
                     reducer_data.contact_fingerprints[contact_id],
                     contact_id,
+                    wp.static(packing),
                 )
                 reduction_update_slot(
                     entry_idx,
@@ -759,10 +752,11 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
                 shape_b,
                 wp.static(NUM_NORMAL_BINS),
                 voxel_idx,
-                wp.static(_make_contact_value_variant(deterministic))(
+                make_contact_value(
                     -depth,
                     reducer_data.contact_fingerprints[contact_id],
                     contact_id,
+                    wp.static(packing),
                 ),
                 reducer_data,
             )
@@ -775,18 +769,22 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
 # =============================================================================
 
 
-def _create_accumulate_reduced_depth_kernel(deterministic: bool = False, mantissa_bits: int = 48):
+def _create_accumulate_reduced_depth_kernel(
+    deterministic: bool = False, mantissa_bits: int = 48, contact_id_bits: int = 0
+):
     """Create a kernel that accumulates winning contact depths and normals per normal bin.
 
     Args:
         deterministic: If True, unpack the deterministic contact-id encoding and
             accumulate in int64 fixed point instead of floating point.
         mantissa_bits: Fixed-point mantissa width from :func:`_fixed_mantissa_bits`.
+        contact_id_bits: Contact-id width of the reducer's deterministic packing; ``0`` selects 20 bits.
 
     Returns:
         A Warp kernel that accumulates ``total_depth_reduced`` and
         ``total_normal_reduced``.
     """
+    packing = max(int(contact_id_bits), 1) if deterministic else 0
     exported_ids_vec = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.int32)
 
     @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
@@ -831,7 +829,7 @@ def _create_accumulate_reduced_depth_kernel(deterministic: bool = False, mantiss
                 value = ht_values[slot * ht_capacity + entry_idx]
                 if value == wp.uint64(0):
                     continue
-                contact_id = wp.static(_unpack_contact_id_variant(deterministic))(value)
+                contact_id = unpack_contact_id(value, wp.static(packing))
                 if is_contact_already_exported(contact_id, p1_ids, p1_count):
                     continue
                 p1_ids[p1_count] = contact_id
@@ -872,7 +870,7 @@ def _create_accumulate_reduced_depth_kernel(deterministic: bool = False, mantiss
 
 
 def _create_accumulate_moments_kernel(
-    normal_matching: bool = True, deterministic: bool = False, mantissa_bits: int = 48
+    normal_matching: bool = True, deterministic: bool = False, mantissa_bits: int = 48, contact_id_bits: int = 0
 ):
     """Create a kernel that accumulates unreduced and reduced friction moments per normal bin.
 
@@ -882,11 +880,13 @@ def _create_accumulate_moments_kernel(
         deterministic: If True, unpack the deterministic contact-id encoding and
             accumulate in int64 fixed point instead of floating point.
         mantissa_bits: Fixed-point mantissa width from :func:`_fixed_mantissa_bits`.
+        contact_id_bits: Contact-id width of the reducer's deterministic packing; ``0`` selects 20 bits.
 
     Returns:
         A Warp kernel that populates ``agg_moment_unreduced``,
         ``agg_moment_reduced``, and ``agg_moment2_reduced``.
     """
+    packing = max(int(contact_id_bits), 1) if deterministic else 0
     exported_ids_vec = wp.types.vector(length=VALUES_PER_KEY, dtype=wp.int32)
 
     @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
@@ -931,7 +931,7 @@ def _create_accumulate_moments_kernel(
                 value = ht_values[slot * ht_capacity + entry_idx]
                 if value == wp.uint64(0):
                     continue
-                contact_id = wp.static(_unpack_contact_id_variant(deterministic))(value)
+                contact_id = unpack_contact_id(value, wp.static(packing))
                 if is_contact_already_exported(contact_id, p2_ids, p2_count):
                     continue
                 p2_ids[p2_count] = contact_id
@@ -1627,9 +1627,12 @@ class HydroelasticContactReduction:
             self._fixed_scale = wp.zeros(0, dtype=wp.int32, device=device)
 
         # Create reduction kernel
-        self._reduce_kernel = get_reduce_hydroelastic_contacts_kernel(deterministic=deterministic)
+        contact_id_bits = self.reducer.deterministic_packing
+        self._reduce_kernel = get_reduce_hydroelastic_contacts_kernel(
+            deterministic=deterministic, contact_id_bits=contact_id_bits
+        )
         self._accumulate_depth_kernel = _create_accumulate_reduced_depth_kernel(
-            deterministic=deterministic, mantissa_bits=self._mantissa_bits
+            deterministic=deterministic, mantissa_bits=self._mantissa_bits, contact_id_bits=contact_id_bits
         )
 
         # In deterministic mode the generate kernel skips the unreduced aggregate
@@ -1650,6 +1653,7 @@ class HydroelasticContactReduction:
                 normal_matching=config.normal_matching,
                 deterministic=deterministic,
                 mantissa_bits=self._mantissa_bits,
+                contact_id_bits=contact_id_bits,
             )
 
         # Create the export kernel with the configured options
@@ -1911,7 +1915,7 @@ class HydroelasticContactReduction:
                 shape_gap,
                 shape_transform,
                 writer_data,
-                int(self.deterministic),
+                self.reducer.deterministic_packing,
                 grid_size,
             ],
             device=self.device,
