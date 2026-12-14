@@ -532,8 +532,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             particle_adaptive_initialization: Start the particle iterations with a contact-only
                 prediction from the current gaps, masses, stiffnesses and friction. Supports particle
                 self-contact and contacts with static, kinematic or externally integrated shapes.
+                At rigid supports the predictor can stop approach and leaves rebound to the full solve.
+                With few iterations a load transmitted through cloth can still cause excess slip.
                 Adds four Jacobi sweeps (32 with self-contact) and scratch space proportional
                 to the candidate capacities.
+                After enabling this option at runtime or increasing contact capacity, run an
+                uncaptured step with the intended contact buffers before capturing a CUDA graph.
                 The inertial target is unchanged. Zero iterations always use the inertial start.
             particle_enable_self_contact: Whether to enable self-contact detection for particles.
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``
@@ -2762,8 +2766,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         Raises:
             ValueError: If direct tendon material solving is enabled with fewer than one iteration or external
                 rigid-body integration.
-            RuntimeError: If required rigid contact-matching data is unavailable, or contact-history storage would
-                need to be allocated or grown during graph capture.
+            RuntimeError: If required rigid contact-matching data is unavailable, or contact history
+                or particle prediction buffers need to be allocated or grown during graph capture.
             ValueError: If ``solver_residual_history`` was allocated for a different ``iterations`` count.
         """
         if self.tendon_material_direct and (self.iterations < 1 or self.integrate_with_external_rigid_solver):
@@ -2785,6 +2789,18 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
         self._require_unreduced_contacts(contacts)
         self._validate_tendon_material_states(state_in, state_out)
+        # Check persistent storage before any captured work can resize contact
+        # buffers. A graph allocation is unavailable to an eager step before replay.
+        if self.particle_adaptive_initialization and self.iterations > 0 and self.model.particle_count:
+            if self._contact_predictor is None:
+                if self.device.is_capturing:
+                    raise RuntimeError(
+                        "Enable particle_adaptive_initialization in the SolverVBD constructor "
+                        "or run one uncaptured step before graph capture."
+                    )
+                self._contact_predictor = contact_predictor.ContactPredictor(self)
+            if contacts is not None:
+                self._contact_predictor.ensure_capacity(self, contacts.soft_contact_max)
         self._apply_module_options()
         update_rigid = self._update_rigid_history
         self._update_rigid_history = True
@@ -3638,9 +3654,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             and self.iterations > 0
             and (self.particle_enable_self_contact or (contacts is not None and contacts.soft_contact_max))
         ):
-            if self._contact_predictor is None:
-                self._raise_if_capturing_resize("particle contact prediction", 0, model.particle_count)
-                self._contact_predictor = contact_predictor.ContactPredictor(self)
             self._contact_predictor.predict(self, state_in, state_out, contacts, dt)
 
         self._penetration_free_truncation(state_in, contacts)

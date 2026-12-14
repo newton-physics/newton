@@ -400,10 +400,20 @@ input and output poses. Each row uses its signed gap, contact normal,
 inverse masses, local stiffness and the regularized Coulomb friction law.
 For example, a single particle of mass :math:`m` with predicted normal
 displacement :math:`u` toward a stationary plane (negative for approach)
-and gap :math:`g` receives a correction
+and signed gap :math:`g` has an implicit normal correction of
 :math:`\max(0, -(g+u)/(1 + m/(k h^2)))` for quadratic stiffness :math:`k`.
 For a barrier, the predictor uses the local gradient and curvature.
 Self-contact rows distribute opposite impulses to the two features.
+
+At a rigid support, tension in a draped sheet can balance an existing
+compression. The predictor cannot see that tension. To avoid unloading
+the contact prematurely, it limits the normal correction to
+:math:`\max(0, -u)` in the surface frame. This can stop approach while
+preserving separating motion. The friction limit uses the normal load
+at the resulting gap. The full VBD solve determines how much compression
+is released. With few iterations, load transmitted through the cloth can
+still cause excess slip, especially at an edge. Compare the slip with a
+higher iteration count when tuning a drape or grasp.
 
 The predictor performs four relaxed Jacobi sweeps, or 32 with self-contact
 to propagate support between layers. Its scratch space scales with the
@@ -412,6 +422,11 @@ springs, attachments, damping and two-way rigid dynamics. The inertial
 target and objective are unchanged. No support estimate carries over
 between steps. Without a contact or with zero iterations, particles start
 at the inertial target. The usual DAT limits still apply.
+
+For CUDA graphs, enable the option in the constructor or run an uncaptured
+step after enabling it. If the contact buffers grow, run an uncaptured step
+with the new capacity before capture. The solver raises ``RuntimeError`` if
+it would need to allocate predictor storage during capture.
 
 The extra sweeps can be costly for small scenes without graph capture.
 In a five-iteration cloth benchmark on a shared NVIDIA L40, enabling the

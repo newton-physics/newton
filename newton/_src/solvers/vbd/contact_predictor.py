@@ -281,8 +281,20 @@ def _project_contacts(
             free = relative - weight * old
             normal_step = wp.dot(row.normal, free)
             normal_impulse = wp.max(0.0, -(row.gap + normal_step) / (weight + 1.0 / (row.stiffness * dt * dt)))
+            normal_load = normal_impulse
+            if row.particles[3] < 0:
+                # Rigid contacts use at most three corners. Cloth tension can
+                # balance an existing compression that this local solve would
+                # release. Cancel approach at most and let VBD resolve rebound.
+                stopping_impulse = wp.max(0.0, -normal_step / weight)
+                if normal_impulse > stopping_impulse:
+                    normal_impulse = stopping_impulse
+                    # Friction uses the full penalty load at the predicted gap
+                    # (force times dt²), including the balanced part.
+                    gap = row.gap + wp.max(0.0, normal_step)
+                    normal_load = wp.max(0.0, -gap * row.stiffness * dt * dt)
             tangent = _solve_tangential_impulse(
-                free - normal_step * row.normal, weight, row.friction * normal_impulse, epsilon
+                free - normal_step * row.normal, weight, row.friction * normal_load, epsilon
             )
             # Relax by the maximum number of contacting constraints at any
             # moving corner to bound the simultaneous Jacobi update.
@@ -329,7 +341,11 @@ class ContactPredictor:
     def ensure_capacity(self, solver, rigid_capacity):
         required = self.self_capacity + rigid_capacity
         if required > self.capacity:
-            solver._raise_if_capturing_resize("particle contact prediction", self.capacity, required)
+            if solver.device.is_capturing:
+                raise RuntimeError(
+                    "Run one uncaptured step with the larger contact buffer before graph capture "
+                    "to allocate particle contact prediction storage."
+                )
             self.buffer.rows = wp.empty(required, dtype=_Contact, device=solver.device)
             self.buffer.impulses = wp.empty(required, dtype=wp.vec3, device=solver.device)
             self.capacity = required
@@ -357,7 +373,6 @@ class ContactPredictor:
     def predict(self, solver, state_in, state_out, contacts, dt):
         model = solver.model
         device = model.device
-        self.ensure_capacity(solver, contacts.soft_contact_max if contacts is not None else 0)
         if not self.capacity:
             return
         displacement = solver.particle_displacements

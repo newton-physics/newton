@@ -15,7 +15,7 @@ _DT = 1.0 / 600.0
 _GRAVITY = 9.81
 
 
-def _sheet(builder, height, cells=4, tri_ke=1.0e3, springs=False):
+def _sheet(builder, height, cells=4):
     """Add a square cloth sheet of 16 cm and 25 g with ``cells`` x ``cells`` cells."""
     builder.add_cloth_grid(
         pos=wp.vec3(-0.08, -0.08, height),
@@ -26,31 +26,32 @@ def _sheet(builder, height, cells=4, tri_ke=1.0e3, springs=False):
         cell_x=0.16 / cells,
         cell_y=0.16 / cells,
         mass=0.025 / (cells + 1) ** 2,
-        tri_ke=tri_ke,
-        tri_ka=tri_ke,
+        tri_ke=1.0e3,
+        tri_ka=1.0e3,
         tri_kd=1.0e-3,
         particle_radius=0.003,
-        add_springs=springs,
-        spring_ke=1.0e3,
     )
 
 
-def _resting_sheet(device, iterations, cells=4):
-    """Return a sheet that rests on a ground plane, with its solver and contacts, after 200 steps."""
+def _sheet_on_plane(device, cells=4):
+    """Return the sheet and contacts used to test rest and release."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
     _sheet(builder, 0.0031, cells=cells)
     builder.add_ground_plane(cfg=newton.ModelBuilder.ShapeConfig(mu=0.5, ke=1.0e4, kd=0.0))
     builder.color()
     model = builder.finalize(device=device)
-    solver = newton.solvers.SolverVBD(model, iterations=iterations, particle_adaptive_initialization=True)
     pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.002)
     contacts = pipeline.contacts()
-    state_in, state_out = model.state(), model.state()
-    for _ in range(200):
+    return model, pipeline, contacts, model.state(), model.state()
+
+
+def _advance(solver, pipeline, contacts, state_in, state_out, steps):
+    """Advance the sheet, refreshing contacts on each step."""
+    for _ in range(steps):
         pipeline.collide(state_in, contacts)
         solver.step(state_in, state_out, None, contacts, _DT)
         state_in, state_out = state_out, state_in
-    return model, solver, pipeline, contacts, state_in, state_out
+    return state_in, state_out
 
 
 def test_adaptive_initialization_keeps_free_fall_exact(test, device):
@@ -95,7 +96,9 @@ def test_adaptive_initialization_keeps_free_fall_exact(test, device):
 
 def test_adaptive_initialization_releases_resting_sheet(test, device):
     """A lightly iterated sheet settles, then gets the full gravity kick immediately on release."""
-    model, solver, pipeline, contacts, state_in, state_out = _resting_sheet(device, iterations=1)
+    model, pipeline, contacts, state_in, state_out = _sheet_on_plane(device)
+    solver = newton.solvers.SolverVBD(model, iterations=1, particle_adaptive_initialization=True)
+    state_in, state_out = _advance(solver, pipeline, contacts, state_in, state_out, steps=200)
     for _ in range(12):
         pipeline.collide(state_in, contacts)
         solver.step(state_in, state_out, None, contacts, _DT)
@@ -121,34 +124,48 @@ def test_adaptive_initialization_releases_resting_sheet(test, device):
     np.testing.assert_allclose(state_out.particle_qd.numpy()[:, 2], -_DT * _GRAVITY, atol=1.0e-5)
 
 
-def test_adaptive_initialization_matches_inertial_start_without_support(test, device):
-    """A spring-loaded sheet must start at the inertial target as soon as its pins release."""
+def test_adaptive_initialization_supports_overhang(test, device):
+    """Friction must carry tension from the unsupported half of a sheet over a table edge."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
-    _sheet(builder, 0.0, springs=True)
-    builder.add_ground_plane(height=-1.0)
+    nx, ny, cell = 32, 8, 0.01
+    builder.add_cloth_grid(
+        pos=wp.vec3(-0.5 * nx * cell, -0.5 * ny * cell, 0.0031),
+        rot=wp.quat_identity(),
+        vel=wp.vec3(),
+        dim_x=nx,
+        dim_y=ny,
+        cell_x=cell,
+        cell_y=cell,
+        mass=0.05 / ((nx + 1) * (ny + 1)),
+        tri_ke=1.0e4,
+        tri_ka=1.0e4,
+        tri_kd=1.0e-3,
+        edge_ke=1.0e-3,
+        particle_radius=0.003,
+    )
+    builder.add_shape_box(
+        -1,
+        xform=wp.transform(wp.vec3(-0.5, 0.0, -0.05), wp.quat_identity()),
+        hx=0.5,
+        hy=0.5,
+        hz=0.05,
+        cfg=newton.ModelBuilder.ShapeConfig(mu=0.8, ke=1.0e4, kd=0.0),
+    )
     builder.color()
     model = builder.finalize(device=device)
-    mass, inv_mass = model.particle_mass.numpy().copy(), model.particle_inv_mass.numpy().copy()
-    pinned_mass, pinned_inv_mass = mass.copy(), inv_mass.copy()
-    pinned_mass[:5], pinned_inv_mass[:5] = 0.0, 0.0
-    model.particle_mass.assign(pinned_mass)
-    model.particle_inv_mass.assign(pinned_inv_mass)
+    model.soft_contact_mu = 0.8
     solver = newton.solvers.SolverVBD(model, iterations=5, particle_adaptive_initialization=True)
-    state_in, state_out = model.state(), model.state()
-    for _ in range(60):
-        solver.step(state_in, state_out, None, None, _DT)
-        state_in, state_out = state_out, state_in
-    model.particle_mass.assign(mass)
-    model.particle_inv_mass.assign(inv_mass)
-    # Inspect the initial iterate directly. Comparing long spring trajectories
-    # would also measure differences in the order of force accumulation.
-    pipeline = newton.CollisionPipeline(model)
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.002)
     contacts = pipeline.contacts()
-    pipeline.collide(state_in, contacts)
-    test.assertGreater(contacts.soft_contact_max, 0)
-    test.assertEqual(contacts.soft_contact_count.numpy()[0], 0)
-    solver._initialize_particles(state_in, state_out, contacts, _DT)
-    np.testing.assert_array_equal(state_in.particle_q.numpy(), solver.inertia.numpy())
+    state_in, state_out = model.state(), model.state()
+    x = state_in.particle_q.numpy()[:, 0].copy()
+    supported_end = x == x.min()
+    state_in, _ = _advance(solver, pipeline, contacts, state_in, state_out, steps=180)
+
+    # The free end must fall, while the end on the table moves less than one cell.
+    q = state_in.particle_q.numpy()
+    test.assertLess(q[x == x.max(), 2].mean(), -0.1)
+    test.assertLess(abs((q[supported_end, 0] - x[supported_end]).mean()), cell)
 
 
 def test_adaptive_initialization_preserves_self_contact_momentum(test, device):
@@ -187,7 +204,25 @@ def test_adaptive_initialization_preserves_self_contact_momentum(test, device):
 
 def test_adaptive_initialization_replays_release_in_graph(test, device):
     """Replay the same graph with the plane present, then with an empty contact list."""
-    _model, solver, pipeline, contacts, state_in, state_out = _resting_sheet(device, iterations=5, cells=16)
+    model, pipeline, contacts, state_in, state_out = _sheet_on_plane(device, cells=16)
+    solver = newton.solvers.SolverVBD(model, iterations=5)
+    pipeline.collide(state_in, contacts)
+    solver.step(state_in, state_out, None, contacts, _DT)
+    solver.particle_adaptive_initialization = True
+    # An allocation recorded in the graph is invalid for an eager step
+    # before replay, even with Warp's stream-ordered memory pool.
+    with test.assertRaisesRegex(RuntimeError, "before graph capture"):
+        with wp.ScopedCapture(device=device):
+            solver.step(state_out, state_in, None, contacts, _DT)
+
+    # Eager steps allocate the predictor and settle the sheet before capture.
+    state_in, state_out = _advance(solver, pipeline, contacts, state_out, state_in, steps=200)
+    # An existing predictor must also grow its buffers outside capture.
+    larger = newton.Contacts(0, contacts.soft_contact_max + 1, device=device)
+    with test.assertRaisesRegex(RuntimeError, "before graph capture"):
+        with wp.ScopedCapture(device=device):
+            solver.step(state_in, state_out, None, larger, _DT)
+
     q, qd = wp.clone(state_in.particle_q), wp.clone(state_in.particle_qd)
     pipeline.collide(state_in, contacts)
     # Compare the 17x17 sheet's resting speed from the same settled state.
@@ -267,7 +302,7 @@ class TestVBDAdaptiveInitialization(NewtonTestCase):
 for fn in (
     test_adaptive_initialization_keeps_free_fall_exact,
     test_adaptive_initialization_releases_resting_sheet,
-    test_adaptive_initialization_matches_inertial_start_without_support,
+    test_adaptive_initialization_supports_overhang,
     test_adaptive_initialization_preserves_self_contact_momentum,
     test_adaptive_initialization_resolves_friction_creep,
 ):
