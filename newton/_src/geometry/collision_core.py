@@ -899,6 +899,7 @@ def _compute_mesh_vs_convex_query_aabb(
 @wp.func
 def _mesh_triangle_is_front_facing_local(
     mesh_id: wp.handle,
+    mesh_scale: wp.vec3,
     center_in_bvh: wp.vec3,
     tri_idx: int,
 ) -> bool:
@@ -906,7 +907,8 @@ def _mesh_triangle_is_front_facing_local(
 
     A triangle without area has no winding and faces every point: the narrow
     phase treats it as two-sided, and the sign of its rounding-noise normal
-    must not decide here whether it gets there.
+    must not decide here whether it gets there. Whether it has area is
+    decided on the scaled triangle, the one the narrow phase sees.
     """
     mesh = wp.mesh_get(mesh_id)
     idx0 = mesh.indices[tri_idx * 3 + 0]
@@ -916,9 +918,11 @@ def _mesh_triangle_is_front_facing_local(
     v0 = mesh.points[idx0]
     v1 = mesh.points[idx1]
     v2 = mesh.points[idx2]
-    face_normal = wp.cross(v1 - v0, v2 - v0)
-    if not _triangle_has_area(v1 - v0, v2 - v0, face_normal):
+    edge = wp.cw_mul(v1 - v0, mesh_scale)
+    other = wp.cw_mul(v2 - v0, mesh_scale)
+    if not _triangle_has_area(edge, other, wp.cross(edge, other)):
         return True
+    face_normal = wp.cross(v1 - v0, v2 - v0)
     center_dist = wp.dot(face_normal, center_in_bvh - v0)
     return not (center_dist < 0.0)
 
@@ -1051,11 +1055,13 @@ def mesh_vs_convex_midphase(
 
     # Query mesh BVH for overlapping triangles in mesh local space using tiled version
     query = wp.tile_mesh_query_aabb(mesh_id, aabb_lower, aabb_upper)
+    mesh_data = shape_data[mesh_shape]
+    mesh_scale = wp.vec3(mesh_data[0], mesh_data[1], mesh_data[2])
 
     while wp.tile_query_valid(query):
         result_tile = wp.tile_mesh_query_aabb_next(query)
         tri_index = wp.untile(result_tile)
-        if tri_index >= 0 and not _mesh_triangle_is_front_facing_local(mesh_id, center_in_bvh, tri_index):
+        if tri_index >= 0 and not _mesh_triangle_is_front_facing_local(mesh_id, mesh_scale, center_in_bvh, tri_index):
             tri_index = -1
 
         # Pair order is unconstrained; append without a block-wide scan and broadcast.
@@ -1171,17 +1177,24 @@ def mesh_triangle_leaves_box_with_mesh(
     slightly tilted triangle far to its side although the box reaches much
     further behind that triangle than in front of it.
 
-    When the whole mesh lies closer to that face than the triangle's exit is
-    long, moving the mesh out through the face separates the pair with less
-    travel, and the triangle's own contact is deeper than the pair's
-    penetration. The caller then resolves the triangle from its other side,
-    along the way its mesh leaves. A mesh that reaches as deep below the face
-    as the exit is long keeps its one-sided triangles: a ground under a thin
-    box does, and so does a closed mesh that the box has sunk into by less
-    than the mesh is thick. So does a mesh that lies behind the box's center
-    along the triangle's normal: there the box is in front of the mesh
-    itself, not only of the triangle's plane, like a thin box sunk into a
-    ground patch that ends under it.
+    When the mesh is a part pressed into that face, the caller resolves the
+    triangle from its other side, along the way its mesh leaves. That takes
+    all of the following:
+
+    - The whole mesh lies closer to the face than the triangle's exit is
+      long. Moving the mesh out through the face then separates the pair
+      with less travel, and the triangle's own contact is deeper than the
+      pair's penetration. A ground under a thin box reaches deeper, and so
+      does a closed mesh that the box has sunk into by less than the mesh is
+      thick.
+    - No part of the mesh reaches past the box's other faces. A mesh that
+      does is something the box lies on or across, like a ground patch
+      under one end of a thin box, not a part pressed into this face.
+    - The mesh does not lie behind the box's center along the triangle's
+      normal. There the box is in front of the mesh itself, not only of the
+      triangle's plane.
+
+    Every other mesh keeps its one-sided triangles.
 
     The triangle's exit is the one the box-triangle depth certificate reports,
     from the same relative frame, so a triangle that can slide out of the
@@ -1205,9 +1218,9 @@ def mesh_triangle_leaves_box_with_mesh(
     Returns:
         ``True`` if the triangle reaches into the box, looks at the face it
         is nearest to leaving through, no vertex of its mesh lies as deep
-        below that face as the triangle's one-sided penetration depth, and
-        the mesh does not lie behind the box's center along the triangle's
-        normal.
+        below that face as the triangle's one-sided penetration depth or
+        past another face of the box, and the mesh does not lie behind the
+        box's center along the triangle's normal.
     """
     # The triangle in the box frame, as the depth certificate computes it.
     rotation = wp.quat_inverse(orientation_a) * orientation_b
@@ -1259,9 +1272,25 @@ def mesh_triangle_leaves_box_with_mesh(
     level = wp.dot(wp.abs(outward), half) - (depth - slack) - wp.dot(outward, wp.transform_get_translation(X_box_mesh))
     if _mesh_reaches_below(mesh_id, mesh_scale, mesh_aabb_lower, mesh_aabb_upper, normal, level):
         return False
-    # The box's center is in front of the triangle's plane. Is it in front of the mesh?
+    # Does the mesh reach past one of the box's other faces?
     rotation_box_mesh = wp.transform_get_rotation(X_box_mesh)
-    center = wp.quat_rotate_inv(rotation_box_mesh, -wp.transform_get_translation(X_box_mesh))
+    translation_box_mesh = wp.transform_get_translation(X_box_mesh)
+    for i in range(3):
+        if outward[i] == 0.0:
+            for side in range(2):
+                inward = wp.vec3(0.0)
+                inward[i] = 2.0 * float(side) - 1.0
+                if _mesh_reaches_below(
+                    mesh_id,
+                    mesh_scale,
+                    mesh_aabb_lower,
+                    mesh_aabb_upper,
+                    wp.quat_rotate_inv(rotation_box_mesh, inward),
+                    -(half[i] + slack) - wp.dot(inward, translation_box_mesh),
+                ):
+                    return False
+    # The box's center is in front of the triangle's plane. Is it in front of the mesh?
+    center = wp.quat_rotate_inv(rotation_box_mesh, -translation_box_mesh)
     return not _mesh_is_hit(mesh_id, mesh_scale, center, wp.quat_rotate_inv(rotation_box_mesh, -area))
 
 

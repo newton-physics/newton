@@ -481,23 +481,31 @@ def test_refinement_triangle_inside_box_keeps_contact(test, device):
 
 
 def test_refinement_thin_box_on_ground_patch(test, device):
-    """Keep pushing a thin box up out of a small ground patch that ends under it.
+    """Keep pushing a thin box up out of a small open ground patch under its low end.
 
     The box is tilted 0.1 rad and its low end has sunk through the patch by more
     than its thickness, so the patch's triangles look at the box's upper face and
     the whole patch could leave through that face with less travel than it takes
-    to push the box back up. The box's center is above the patch all the same:
-    the box came from the front of the mesh, and the contacts must send it back.
+    to push the box back up. The box came from the front of the patch all the
+    same, and every contact must send it back: the patch reaches past the box's
+    sides, or lies behind the box's center, or both.
     """
     half = np.array([0.085, 0.03, 0.005])
     height, pitch = 0.002, 0.1
-    vertices = np.array(
-        [[-0.03, -0.04, 0.0], [0.1, -0.04, 0.0], [0.1, 0.04, 0.0], [-0.03, 0.04, 0.0]], dtype=np.float32
-    )
     box_pose = wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), pitch))
     lowest = half[0] * np.sin(pitch) + half[2] * np.cos(pitch) - height
-    for swap in (False, True):
-        with test.subTest(swap=swap):
+    # Patch bounds, and the least depth of the deepest contact: the box's lowest
+    # corner where the patch reaches under it, 0.5 mm less where it ends 5 mm short.
+    for (x0, x1, y, deepest), swap in product(
+        (
+            (-0.03, 0.1, 0.04, lowest - 2.0e-5),  # past the box's sides and behind its center
+            (0.02, 0.1, 0.04, lowest - 2.0e-5),  # past the box's sides, not behind its center
+            (-0.03, 0.08, 0.025, lowest - 6.0e-4),  # within the box's sides, behind its center
+        ),
+        (False, True),
+    ):
+        with test.subTest(patch=(x0, x1, y), swap=swap):
+            vertices = np.array([[x0, -y, 0.0], [x1, -y, 0.0], [x1, y, 0.0], [x0, y, 0.0]], dtype=np.float32)
             pa, pb, normals = _contacts(
                 test,
                 device,
@@ -511,7 +519,8 @@ def test_refinement_thin_box_on_ground_patch(test, device):
                 ground=box_pose,
             )
             depths = np.sum((pa - pb) * normals, axis=1)
-            test.assertAlmostEqual(float(np.max(depths)), lowest, delta=2.0e-5)
+            test.assertGreater(float(np.max(depths)), deepest)
+            test.assertLess(float(np.max(depths)), lowest + 2.0e-5)
             # Every contact pushes the box up: its normal points from the box down to the patch.
             test.assertLess(float(np.max(normals[:, 2])), -0.9)
 
@@ -585,7 +594,9 @@ def test_refinement_zero_area_triangle_contact(test, device):
     The same captured segment through the public pipeline. With fused
     multiply-adds, the midphase's winding test saw a rounding-noise normal that
     pointed away from the box's center in one of the three orders and culled the
-    segment before the narrow phase could treat it as two-sided.
+    segment before the narrow phase could treat it as two-sided. The midphase
+    reads unscaled vertices, so a triangle that the mesh's scale flattens must be
+    classified with that scale.
     """
     half = np.array([0.55, 0.7, 0.025])
     vertices = np.array(
@@ -598,6 +609,22 @@ def test_refinement_zero_area_triangle_contact(test, device):
             )
             depths = np.sum((pa - pb) * normals, axis=1)
             test.assertAlmostEqual(float(np.max(depths)), half[2] - float(vertices[1, 2]), delta=1.0e-6)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+    # A triangle that only the mesh's scale flattens to a needle across the top face
+    # is the same triangle as one authored flat, and must get the same contact.
+    needle = np.array([[0.30, 0.0, 0.019], [0.37, 1.0, 0.026], [0.37, 0.0, 0.026]], dtype=np.float32)
+    flatten = np.array([1.0, 1.0e-7, 1.0])
+    for (points, scale), order, swap in product(
+        ((needle, flatten), ((needle * flatten).astype(np.float32), np.ones(3))),
+        ((0, 1, 2), (1, 2, 0), (2, 0, 1)),
+        (False, True),
+    ):
+        with test.subTest(scale=tuple(float(s) for s in scale), order=order, swap=swap):
+            pa, pb, normals = _contacts(
+                test, device, half, points, order, wp.transform_identity(), scale, swap=swap, triangle=True
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), half[2] - float(needle[0, 2]), delta=1.0e-6)
             np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
 
 
