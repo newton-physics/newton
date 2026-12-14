@@ -1120,9 +1120,6 @@ class TestStateControlConversions(NewtonTestCase):
 
         # Create a Newton control container
         control_newton: Control = model_newton.control()
-        control_newton.joint_target_q = wp.clone(model_newton.joint_q, device=self.default_device)
-        # TODO: remove above lines if joint_target_q in newton gets updated to take into account
-        # initial pose like joint_q does (cf issue #3380 in newton)
         self.assertIsInstance(control_newton.joint_f, wp.array)
         self.assertEqual(control_newton.joint_f.size, model_newton.joint_dof_count)
 

@@ -733,8 +733,6 @@ class Example:
         return parser
 
     def __init__(self, viewer: ViewerBase, args: argparse.Namespace):
-        newton.use_coord_layout_targets = True
-
         # Cache the viewer
         self.viewer = viewer
 
@@ -963,8 +961,7 @@ class Example:
         self.crate_grip_q_wp = wp.array(crate_grip_q.flatten(), dtype=wp.float32, device=self.model.device)
 
         # Per-world offset and stride for the arm's joint arrays, in the coord layout shared by
-        # state.joint_q and (with newton.use_coord_layout_targets = True, set above)
-        # control.joint_target_q.
+        # state.joint_q and control.joint_target_q.
         arm_view = ArticulationView(self.model, pattern=ROBOT_ARTICULATION_PATTERN)
         arm_coord_layout = arm_view.frequency_layouts[newton.Model.AttributeFrequency.JOINT_COORD]
         self.arm_coord_offset = arm_coord_layout.offset  # into state.joint_q / control.joint_target_q

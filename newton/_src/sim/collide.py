@@ -35,6 +35,7 @@ from ..geometry.contact_reduction_body_pairs import (
 from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
+from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
 from ..geometry.narrow_phase import NarrowPhase, _PipelineNarrowPhase
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
@@ -662,6 +663,8 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             # so we only need to handle the rotation here.
             local_lo = shape_collision_aabb_lower[shape_id]
             local_hi = shape_collision_aabb_upper[shape_id]
+            if geo_type == GeoType.HFIELD:
+                local_lo[2] -= HEIGHTFIELD_RECOVERY_DEPTH
             # Pad rounded gap and margin sums before adding them to the bounds.
             rounding = (wp.abs(shape_gap[shape_id]) + wp.abs(margin)) * (2.0 * 1.1920928955078125e-7)
             margin_vec = wp.vec3(effective_gap + rounding)
@@ -2388,6 +2391,7 @@ class CollisionPipeline:
             tetrahedron_separation = False
             mesh_sdf_texture_only = False
             mesh_sdf_identity_scale_only = False
+            mesh_sdf_max_edges = None
             max_mesh_mesh_pairs = self.shape_pairs_max
             max_mesh_plane_pairs = self.shape_pairs_max
             if hasattr(model, "shape_type") and model.shape_type is not None:
@@ -2469,6 +2473,7 @@ class CollisionPipeline:
                         (route_types != int(GeoType.HFIELD))
                         & ((route_types == int(GeoType.MESH)) | (shape_edge_range[:, 1] > 0))
                     )
+                    mesh_sdf_max_edges = int(shape_edge_range[mesh_sdf_shapes, 1].max(initial=0))
                     coarse_textures = getattr(model, "_texture_sdf_coarse_textures", None)
                     if coarse_textures is not None and len(coarse_textures) > 0:
                         has_texture_sdf = np.array(
@@ -2681,6 +2686,7 @@ class CollisionPipeline:
                 candidate_pair_work_estimate=candidate_pair_work_estimate,
                 mesh_sdf_identity_scale_only=mesh_sdf_identity_scale_only,
                 mesh_sdf_texture_only=mesh_sdf_texture_only,
+                _mesh_sdf_max_edges=mesh_sdf_max_edges,
                 sdf_texture_paired_samples=model._sdf_texture_paired_samples,
                 deterministic=deterministic_mode,
                 contact_max=rigid_contact_max,

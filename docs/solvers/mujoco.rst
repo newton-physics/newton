@@ -366,7 +366,7 @@ back to ``SPHERE``. MuJoCo ignores the third size component of a cylinder
 site, so the MJCF importer sets ``scale[2]`` (Newton's barrel radius) of
 cylinder sites to ``0.0``.
 
-.. deprecated:: 1.8
+.. deprecated:: 1.9
 
     The ``mujoco:site_size_is_display`` shape attribute is no longer populated
     by the MJCF importer. Passing it to :meth:`~newton.ModelBuilder.add_site`
@@ -1345,7 +1345,10 @@ same three-phase cycle:
 
 1. **Push Newton → MuJoCo.** ``SolverMuJoCo._apply_mjc_control`` and
    ``SolverMuJoCo._update_mjc_data`` transfer the Newton ``State``
-   and ``Control`` inputs to MuJoCo's working data. When
+   and ``Control`` inputs to MuJoCo's working data. On MuJoCo Warp,
+   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch unless
+   sleeping, particles, mocap geoms, or ``update_data_interval`` need the
+   separate launches. When
    ``use_mujoco_contacts=False``, Newton-side contacts are also
    converted before the integrator runs. The joint-state re-sync
    frequency can be controlled via the deprecated
@@ -1409,7 +1412,7 @@ individual dynamics timestep. Speculative constraints can consume additional
 constraint rows, so check contact and constraint capacities for the scene.
 
 Push, pull, and contact export are implemented by
-``SolverMuJoCo._apply_mjc_control``, ``SolverMuJoCo._update_newton_state``,
+``SolverMuJoCo._push_inputs_to_mjwarp``, ``SolverMuJoCo._apply_mjc_control``, ``SolverMuJoCo._update_newton_state``,
 and ``SolverMuJoCo._populate_contact_observables``. The MuJoCo Warp path uses kernels
 from :github:`newton/_src/solvers/mujoco/kernels.py` — see
 `Code pointers`_ for the full anchor list.
@@ -2039,7 +2042,7 @@ API and subject to change.
   ``State``) → MuJoCo ``mjModel`` / ``mjData`` (orchestrator).
 - ``SolverMuJoCo._init_pairs`` / ``_init_actuators`` / ``_init_tendons`` —
   category-specific parsers that consume the MuJoCo custom attributes.
-- ``SolverMuJoCo._apply_mjc_control``,
+- ``SolverMuJoCo._push_inputs_to_mjwarp``, ``SolverMuJoCo._apply_mjc_control``,
   ``SolverMuJoCo._update_mjc_data``, and
   ``SolverMuJoCo._update_newton_state`` — per-step control, data, and
   state sync between Newton and MuJoCo.

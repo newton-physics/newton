@@ -1195,8 +1195,9 @@ class ArticulationView:
             arti_shape_ids.extend(model.body_shapes[link_id])
 
         # use shape order as they appear in the model
-        arti_shape_ids = sorted(arti_shape_ids)
-        for shape_id in arti_shape_ids:
+        shape_id_to_index = {}
+        for shape_idx, shape_id in enumerate(sorted(arti_shape_ids)):
+            shape_id_to_index[shape_id] = shape_idx
             arti_shape_labels.append(model.shape_label[shape_id])
             arti_shape_names.append(get_name_from_label(model.shape_label[shape_id]))
 
@@ -1310,7 +1311,7 @@ class ArticulationView:
             self.link_labels.append(arti_link_labels[arti_link_idx])
             shape_ids = model.body_shapes[body_id]
             for shape_id in shape_ids:
-                arti_shape_idx = arti_shape_ids.index(shape_id)
+                arti_shape_idx = shape_id_to_index[shape_id]
                 selected_shape_indices.append(arti_shape_idx)
                 shape_link_idx[arti_shape_idx] = link_idx
             self.link_shapes.append([])

@@ -13,7 +13,7 @@ import numpy as np
 import warp as wp
 
 from ..core.types import Axis, Devicelike, Vec2, Vec3, override
-from ..exceptions import NewtonWarning
+from ..exceptions import NewtonDeprecationWarning, NewtonWarning
 from ..utils.color import ColorSpace
 from ..utils.texture import compute_texture_hash
 
@@ -712,6 +712,11 @@ class Mesh:
     ) -> "Mesh":
         """Create a procedural terrain mesh from terrain blocks.
 
+        .. deprecated:: 1.10
+            Generate terrain vertices and indices in your own code and pass them to
+            :class:`Mesh`, or use :meth:`create_heightfield` or :class:`Heightfield`
+            for elevation-grid terrain.
+
         Args:
             grid_size: Terrain grid size as ``(rows, cols)``.
             block_size [m]: Terrain block dimensions as ``(width, length)``.
@@ -725,6 +730,13 @@ class Mesh:
         Returns:
             A terrain mesh.
         """
+        warnings.warn(
+            "Mesh.create_terrain() is deprecated and will be removed in a future release. Generate terrain "
+            "vertices and indices in your own code and pass them to Mesh(), or use Mesh.create_heightfield() "
+            "or Heightfield for elevation-grid terrain.",
+            NewtonDeprecationWarning,
+            stacklevel=2,
+        )
         from .terrain_generator import create_mesh_terrain  # noqa: PLC0415
 
         vertices, indices = create_mesh_terrain(
