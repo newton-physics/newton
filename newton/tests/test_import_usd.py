@@ -1363,7 +1363,7 @@ def Xform "World" {{
                 "drive_type": "transX",
                 "max_force": 30.0,
             },
-            # An unauthored maxForce means no limit; an axis without a drive gets the default.
+            # Unlimited effort: a drive without maxForce, or a D6 axis without a drive.
             "/joint_AE": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "E"], "drive_type": "angular"},
             "/joint_AF": {
                 "type": UsdPhysics.Joint,
@@ -1431,17 +1431,11 @@ def Xform "World" {{
         self.assertEqual(model.joint_effort_limit.numpy()[joint_dof_idx_AD], 30.0)
 
         qd_start = model.joint_qd_start.numpy()
-        default_effort_limit = builder.default_joint_cfg.effort_limit
-        for path, expected in (
-            ("/joint_AE", newton.MAXVAL),
-            ("/joint_AF", newton.MAXVAL),
-            ("/joint_AG", default_effort_limit),
-            ("/joint_AH1", default_effort_limit),
-        ):
+        for path in ("/joint_AE", "/joint_AF", "/joint_AG", "/joint_AH1"):
             with self.subTest(joint=path):
                 j = model.joint_label.index(path)
                 np.testing.assert_array_equal(
-                    model.joint_effort_limit.numpy()[qd_start[j] : qd_start[j + 1]], np.float32(expected)
+                    model.joint_effort_limit.numpy()[qd_start[j] : qd_start[j + 1]], np.float32(newton.MAXVAL)
                 )
 
     @requires("pxr.Usd")

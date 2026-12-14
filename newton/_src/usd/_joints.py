@@ -392,7 +392,7 @@ def parse_joint(
                 target_vel = 0.0
                 target_ke = 0.0
                 target_kd = 0.0
-                effort_limit = builder.default_joint_cfg.effort_limit
+                effort_limit = MAXVAL
                 has_drive = False
                 for drive in joint_desc.jointDrives:
                     if drive.first != dof:
@@ -869,7 +869,7 @@ def parse_merged_joints(
             rest_q=rest_q,
             armature=dof.armature,
             friction=dof.friction,
-            effort_limit=dof.effort_limit if dof.effort_limit is not None else builder.default_joint_cfg.effort_limit,
+            effort_limit=dof.effort_limit if dof.effort_limit is not None else MAXVAL,
             velocity_limit=dof.velocity_limit if dof.velocity_limit is not None else default_joint_velocity_limit,
             actuator_mode=dof.actuator_mode,
         )
