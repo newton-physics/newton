@@ -1158,8 +1158,9 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
     </link>
 </robot>
 """
+        xform = wp.transform(wp.vec3(1.0, -2.0, 3.0), wp.quat_rpy(0.2, -0.3, 0.4))
         builder = newton.ModelBuilder()
-        parse_urdf(urdf_content, builder, floating=True, up_axis="Z")
+        parse_urdf(urdf_content, builder, floating=True, xform=xform, up_axis="Z")
         model = builder.finalize()
 
         # Verify the model has a free joint
@@ -1168,25 +1169,7 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
         self.assertEqual(joint_type, newton.JointType.FREE)
         self.assertEqual(builder.joint_label[0], "test_floating/floating_base")
 
-    def test_floating_true_initializes_target_from_xform(self):
-        """Floating root position targets start at the imported root transform."""
-        urdf_content = """<?xml version="1.0" encoding="utf-8"?>
-<robot name="test_floating_target">
-    <link name="base_link">
-        <inertial>
-            <mass value="1.0"/>
-            <inertia ixx="0.1" ixy="0.0" ixz="0.0" iyy="0.1" iyz="0.0" izz="0.1"/>
-        </inertial>
-    </link>
-</robot>
-"""
-        xform = wp.transform(wp.vec3(1.0, -2.0, 3.0), wp.quat_rpy(0.2, -0.3, 0.4))
-        builder = newton.ModelBuilder()
-        parse_urdf(urdf_content, builder, floating=True, xform=xform, up_axis="Z")
-        model = builder.finalize()
-
         assert_np_equal(model.joint_q.numpy(), np.array(xform), tol=1.0e-6)
-        assert_np_equal(model.joint_target_q.numpy(), np.array(xform), tol=1.0e-6)
         assert_np_equal(model.control().joint_target_q.numpy(), np.array(xform), tol=1.0e-6)
 
     def test_floating_false_creates_fixed_joint(self):

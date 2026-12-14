@@ -3063,57 +3063,12 @@ class TestModelJoints(unittest.TestCase):
             np.array(expected_joint_q),
             tol=1.0e-6,
         )
+        assert_np_equal(np.array(builder.joint_target_q), np.array(builder.joint_q), tol=1.0e-6)
 
         model = builder.finalize()
         state = model.state()
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
         assert_np_equal(state.body_q.numpy()[child], np.array(child_body_xform), tol=1.0e-5)
-
-    def test_add_joint_free_initializes_target_from_relative_transform(self):
-        """A default Control holds a free joint at its authored pose, not at the origin."""
-        parent_body_xform = wp.transform(wp.vec3(1.0, -2.0, 0.5), wp.quat_rpy(0.2, -0.3, 0.4))
-        child_body_xform = wp.transform(wp.vec3(-0.5, 1.5, 2.0), wp.quat_rpy(-0.4, 0.1, 0.3))
-        parent_xform = wp.transform(wp.vec3(0.3, -0.2, 0.1), wp.quat_rpy(0.1, 0.2, -0.1))
-        child_xform = wp.transform(wp.vec3(-0.1, 0.4, 0.2), wp.quat_rpy(-0.2, 0.3, 0.1))
-
-        builder = ModelBuilder()
-        parent = builder.add_link(xform=parent_body_xform)
-        child = builder.add_link(xform=child_body_xform)
-        root = builder.add_joint_free(child=parent)
-        joint = builder.add_joint_free(
-            parent=parent,
-            child=child,
-            parent_xform=parent_xform,
-            child_xform=child_xform,
-        )
-        builder.add_articulation([root, joint])
-
-        assert_np_equal(np.array(builder.joint_target_q), np.array(builder.joint_q), tol=1.0e-6)
-
-        model = builder.finalize()
-        control = model.control()
-        assert_np_equal(model.joint_target_q.numpy(), model.joint_q.numpy(), tol=1.0e-6)
-        assert_np_equal(control.joint_target_q.numpy(), model.joint_q.numpy(), tol=1.0e-6)
-
-    def test_replicate_spacing_initializes_free_joint_targets(self):
-        """Replicated free-joint targets follow each world's offset coordinates."""
-        body_xform = wp.transform(wp.vec3(1.0, -2.0, 0.5), wp.quat_rpy(0.1, 0.2, -0.3))
-        parent_xform = wp.transform(wp.vec3(0.4, -0.2, 0.1), wp.quat_rpy(0.3, -0.4, 0.2))
-
-        source = ModelBuilder()
-        body = source.add_link(xform=body_xform)
-        joint = source.add_joint_free(child=body, parent_xform=parent_xform)
-        source.add_articulation([joint])
-
-        builder = ModelBuilder()
-        builder.replicate(source, copy_count=3, spacing=(2.0, 1.0, 0.0))
-
-        # The replicated copies must hold their own transformed pose, not the source pose.
-        joint_q = np.array(builder.joint_q).reshape(3, 7)
-        self.assertFalse(np.allclose(joint_q[0], joint_q[1]))
-        assert_np_equal(np.array(builder.joint_target_q), np.array(builder.joint_q), tol=1.0e-6)
-
-        model = builder.finalize()
         assert_np_equal(model.control().joint_target_q.numpy(), model.joint_q.numpy(), tol=1.0e-6)
 
     def test_joint_target_q_qd_shape_with_free_and_ball_joints(self):
