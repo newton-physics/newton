@@ -1646,6 +1646,25 @@ add_function_test(
 )
 
 
+
+def test_invalid_shape_material_id_raises_on_finalize(test: TestReplicateMeshLifetime, device):
+    builder = ModelBuilder()
+    material = builder.add_material("m0")
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
+    shape = builder.add_shape_sphere(body, radius=0.1, cfg=ModelBuilder.ShapeConfig(material_id=material))
+    builder.shape_material_id[shape] = 999
+    with test.assertRaises(ValueError):
+        builder.finalize(device=device, skip_validation_joints=True)
+
+
+add_function_test(
+    TestReplicateMeshLifetime,
+    "test_invalid_shape_material_id_raises_on_finalize",
+    test_invalid_shape_material_id_raises_on_finalize,
+    devices=devices,
+)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

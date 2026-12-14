@@ -16716,6 +16716,14 @@ class ModelBuilder:
             m.shape_source = self.shape_source  # used for rendering
             m.material_names = tuple(self._material_names.values())
             # Configured pairs always come with shape IDs, so pair lookups never read a missing array.
+            if self._shape_material_id is not None:
+                valid_material_ids = set(range(len(self._material_names)))
+                for shape, material_id in enumerate(self._shape_material_id):
+                    if material_id != -1 and material_id not in valid_material_ids:
+                        raise ValueError(
+                            f"shape_material_id[{shape}] = {material_id!r} is invalid. "
+                            "Use -1 or an ID returned by add_material()."
+                        )
             if self._material_names and (self._shape_material_id is not None or self._material_pairs):
                 shape_material_id = self._shape_material_id
                 if shape_material_id is None:
