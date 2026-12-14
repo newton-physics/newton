@@ -275,11 +275,14 @@ def test_config_constructor_options(test, device):
         np.testing.assert_array_equal(array.numpy(), expected)
 
     none_solver.config.iterations = 0
-    observables = none_solver.observables({none_solver.ObservableKind.CONTACT_F}, contacts=contacts)
+    original_contacts = newton.Contacts(1, 1, device=device)
+    observables = none_solver.observables({none_solver.ObservableKind.CONTACT_F}, contacts=original_contacts)
     observables.contact_f.fill_(wp.spatial_vector(17.0))
     with test.subTest(dynamics=none_solver.dynamics, invalid_iterations=0):
+        other_contacts = newton.Contacts(0, 1, device=device)
         with test.assertRaisesRegex(ValueError, "Config.iterations must be at least 1"):
-            none_solver.step(state_in, state_out, control, contacts, 0.01, observables=observables)
+            none_solver.step(state_in, state_out, control, other_contacts, 0.01, observables=observables)
+        test.assertIs(observables.contacts, original_contacts)
         np.testing.assert_array_equal(observables.contact_f.numpy(), 17.0)
         for array, expected in zip(arrays, before, strict=True):
             np.testing.assert_array_equal(array.numpy(), expected)

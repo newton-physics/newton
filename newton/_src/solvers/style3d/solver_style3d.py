@@ -606,6 +606,8 @@ class SolverStyle3D(SolverBase):
             ValueError: If :attr:`Config.iterations` is less than 1. Neither
                 input nor output state is modified in this case.
         """
+        if self.config.iterations < 1:
+            raise ValueError(f"Config.iterations must be at least 1, got {self.config.iterations}.")
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
 
