@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import tracemalloc
 import unittest
 import warnings
 from dataclasses import replace
@@ -9,6 +10,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.sim.collide import _variant_options
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -64,6 +66,38 @@ def _select(model, variants, bodies=None):
         wp.array(variants, dtype=wp.int32, device=model.device),
         bodies=None if bodies is None else wp.array(bodies, dtype=wp.int32, device=model.device),
     )
+
+
+def _two_set_scene(world_count: int) -> newton.ModelBuilder:
+    """Two variant bodies per world with different variant sets, row counts, and shape types."""
+    hidden = newton.ModelBuilder()
+    hidden.add_shape_box(
+        hidden.add_body(), hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
+    )
+    env = newton.ModelBuilder()
+    first = env.add_body(xform=wp.transform((0.0, 0.0, 0.2), wp.quat_identity()), label="first")
+    env.add_body_variants(first, [_variant("cube"), _variant("spheres"), _variant("mesh"), hidden], initial=1)
+    second = env.add_body(xform=wp.transform((1.0, 0.0, 0.2), wp.quat_identity()), label="second")
+    env.add_body_variants(second, [_variant("spheres"), _variant("cube")])
+    scene = newton.ModelBuilder()
+    scene.replicate(env, world_count)
+    return scene
+
+
+def _expanded_variant_pairs(model) -> tuple[np.ndarray, np.ndarray]:
+    """Every (variant row, variant shape) pair a variant body can hold, one entry per body."""
+    table = model._variant_row_shape.numpy()
+    table_start = model._variant_row_shape_start.numpy()
+    rows = model._body_variant_rows.numpy()
+    first = model._body_variant_first.numpy()
+    counts = model._body_variant_count.numpy()
+    row_shapes, variant_shapes = [], []
+    for body in np.flatnonzero(model._body_variant_set >= 0):
+        entries = table[table_start[first[body]] : table_start[first[body] + counts[body]]]
+        held = entries >= 0
+        row_shapes.append(rows[body, 0] + (np.arange(len(entries)) % rows[body, 1])[held])
+        variant_shapes.append(entries[held])
+    return np.concatenate(row_shapes), np.concatenate(variant_shapes)
 
 
 class TestBodyVariants(unittest.TestCase):
@@ -443,6 +477,60 @@ class TestBodyVariants(unittest.TestCase):
         model = builder.finalize(device="cpu")
         pipeline = newton.CollisionPipeline(model)
         self.assertIsNotNone(pipeline.contacts().rigid_contact_surface_velocity)
+
+    def test_variant_options_match_expanded_pairs(self):
+        """The per-set variant options give what every (row, variant shape) pair spelled out gives."""
+        model = _two_set_scene(world_count=5).finalize(device="cpu")
+        options = _variant_options(model)
+        row_shapes, variant_shapes = _expanded_variant_pairs(model)
+        shape_count, variant_count = model.shape_count, model._variant_shape_count
+
+        row_mask = np.zeros(shape_count, dtype=bool)
+        row_mask[row_shapes] = True
+        np.testing.assert_array_equal(options.row_mask, row_mask)
+        rng = np.random.default_rng(0)
+        for _ in range(16):
+            variant_mask = rng.random(variant_count) < 0.4
+            expected = np.zeros(shape_count, dtype=bool)
+            expected[row_shapes[variant_mask[variant_shapes]]] = True
+            np.testing.assert_array_equal(options.any(variant_mask), expected)
+            shape_mask = rng.random(shape_count) < 0.2
+            expected = np.zeros(variant_count, dtype=bool)
+            expected[variant_shapes[shape_mask[row_shapes]]] = True
+            np.testing.assert_array_equal(options.reachable(shape_mask), expected)
+        bits = np.zeros(shape_count, dtype=np.int64)
+        option_bits = np.where(
+            options.variant_collides[variant_shapes],
+            np.left_shift(1, options.variant_types[variant_shapes].astype(np.int64)),
+            0,
+        )
+        np.bitwise_or.at(bits, row_shapes, option_bits)
+        rows, row_bits = options.type_bits()
+        np.testing.assert_array_equal(rows, np.flatnonzero(row_mask))
+        np.testing.assert_array_equal(row_bits, bits[rows])
+        self.assertGreaterEqual(len(np.unique(row_bits)), 3)
+
+    def test_variant_options_memory_is_per_set(self):
+        """Building the variant options allocates far less than one entry per (body, variant shape) pair."""
+        env = newton.ModelBuilder()
+        body = env.add_body(label="object")
+        kinds = ("cube", "spheres", "mesh")
+        env.add_body_variants(body, [_variant(kinds[k % 3]) for k in range(96)])
+        scene = newton.ModelBuilder()
+        scene.replicate(env, 256)
+        model = scene.finalize(device="cpu")
+        _variant_options(model)
+        tracemalloc.start()
+        try:
+            options = _variant_options(model)
+            options.type_bits()
+            options.reachable(np.ones(model.shape_count, dtype=bool))
+            options.any(np.ones(model._variant_shape_count, dtype=bool))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        pair_count = model.body_count * model._variant_shape_count
+        self.assertLess(peak, pair_count * np.dtype(np.int64).itemsize // 4)
 
     def test_viewer_renders_selected_variant(self):
         model = _scene(2).finalize(device="cpu")

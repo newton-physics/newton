@@ -79,11 +79,10 @@ class Example:
                     guide_type=TendonGuideType.ANCHOR,
                     offset=(0.0, 0.0, 0.10),
                     axis=(0.0, 1.0, 0.0),
-                    compliance=1.0e-5,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
-            ]
+            ],
+            compliance=6.73e-6,
+            damping=0.149,
         )
 
         builder.add_ground_plane()

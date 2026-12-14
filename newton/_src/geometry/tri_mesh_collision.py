@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -208,6 +210,166 @@ def leq_n_ring_vertices(
     return np.fromiter(visited, dtype=np.int32)
 
 
+# Shared read-only rows for vertices without endpoint edges, so isolated particles allocate nothing.
+_EMPTY_EDGE_ROW: tuple[int, ...] = ()
+_EMPTY_VERTEX_SET: frozenset[int] = frozenset()
+
+
+def _build_vertex_endpoint_adjacency(
+    particle_count: int,
+    edge_indices: np.ndarray,
+    v_adj_edges: np.ndarray,
+    v_adj_edges_offsets: np.ndarray,
+) -> _VertexRingNeighborhood:
+    """Extract per-vertex endpoint edges and 1-ring vertex neighbor sets once in O(V + E)."""
+    e_v0 = edge_indices[:, 2].tolist()
+    e_v1 = edge_indices[:, 3].tolist()
+    edges_flat = v_adj_edges[::2]
+    is_end = v_adj_edges[1::2] >= 2
+    end_edges = edges_flat[is_end].tolist()
+
+    offs = v_adj_edges_offsets // 2
+    end_prefix = np.empty(is_end.size + 1, dtype=np.int64)
+    end_prefix[0] = 0
+    np.cumsum(is_end, out=end_prefix[1:])
+    end_offs = end_prefix[offs].tolist()
+
+    v_inc_edges: list[Sequence[int]] = []
+    v_1ring: list[AbstractSet[int]] = []
+    for vertex in range(particle_count):
+        start = end_offs[vertex]
+        end = end_offs[vertex + 1]
+        if start == end:
+            v_inc_edges.append(_EMPTY_EDGE_ROW)
+            v_1ring.append(_EMPTY_VERTEX_SET)
+            continue
+        inc = end_edges[start:end]
+        v_inc_edges.append(inc)
+        nbrs: set[int] = set()
+        for e in inc:
+            u = e_v0[e]
+            w = e_v1[e]
+            assert u == vertex or w == vertex
+            if u != vertex:
+                nbrs.add(u)
+            if w != vertex:
+                nbrs.add(w)
+        v_1ring.append(nbrs)
+    return v_inc_edges, v_1ring
+
+
+class _BoundedNRingSets:
+    """Per-vertex ``n``-ring vertex sets (excluding the vertex), computed on first use.
+
+    Rings are cached until their total size reaches ``budget`` memberships; later rings are
+    recomputed on every lookup. This keeps the shared cache linear in the mesh size when a
+    high-degree vertex gives many vertices the same large ring.
+    """
+
+    __slots__ = ("_budget", "_cache", "_n", "_v_1ring")
+
+    def __init__(self, n: int, v_1ring: list[AbstractSet[int]], budget: int):
+        self._n = n
+        self._v_1ring = v_1ring
+        self._cache: list[AbstractSet[int] | None] = [None] * len(v_1ring)
+        self._budget = budget
+
+    def __len__(self) -> int:
+        return len(self._v_1ring)
+
+    def __getitem__(self, vertex: int) -> AbstractSet[int]:
+        ring = self._cache[vertex]
+        if ring is not None:
+            return ring
+        ring = self._compute(vertex)
+        if len(ring) <= self._budget:
+            self._budget -= len(ring)
+            self._cache[vertex] = ring
+        return ring
+
+    def _compute(self, vertex: int) -> AbstractSet[int]:
+        v_1ring = self._v_1ring
+        if not v_1ring[vertex]:
+            return _EMPTY_VERTEX_SET
+        visited = {vertex}
+        frontier = {vertex}
+        for _ in range(self._n):
+            next_frontier: set[int] = set()
+            for current in frontier:
+                for neighbor in v_1ring[current]:
+                    if neighbor not in visited:
+                        visited.add(neighbor)
+                        next_frontier.add(neighbor)
+            if not next_frontier:
+                break
+            frontier = next_frontier
+        visited.discard(vertex)
+        return visited
+
+
+# Ring-set memberships cached per 1-ring membership (plus one per vertex); regular cloth
+# needs about 3x at n = 2 and 6x at n = 3, so typical meshes stay fully cached.
+_N_RING_CACHE_BUDGET_FACTOR = 16
+
+# Per-vertex endpoint edges and ``(n - 1)``-ring vertex sets shared by the n-ring filter builders.
+_VertexRingNeighborhood = tuple[list[Sequence[int]], list[AbstractSet[int]] | _BoundedNRingSets]
+
+
+def _compute_vertex_n_ring_sets(n: int, v_1ring: list[AbstractSet[int]]) -> list[AbstractSet[int]] | _BoundedNRingSets:
+    """Return vertices within ``n`` edge rings of each vertex (excluding the vertex itself).
+
+    For ``n >= 2`` the sets are computed lazily with a cache bounded linearly in the
+    1-ring size (see :class:`_BoundedNRingSets`).
+    """
+    if n <= 0:
+        return [_EMPTY_VERTEX_SET] * len(v_1ring)
+    if n == 1:
+        return v_1ring
+    budget = _N_RING_CACHE_BUDGET_FACTOR * (len(v_1ring) + sum(len(ring) for ring in v_1ring))
+    return _BoundedNRingSets(n, v_1ring, budget)
+
+
+def _prepare_vertex_ring_neighborhood(
+    n: int,
+    particle_count: int,
+    edge_indices: np.ndarray,
+    v_adj_edges: np.ndarray,
+    v_adj_edges_offsets: np.ndarray,
+) -> _VertexRingNeighborhood:
+    """Precompute endpoint adjacency and ``(n - 1)``-ring vertex sets once for shared filter building."""
+    v_inc_edges, v_1ring = _build_vertex_endpoint_adjacency(
+        particle_count, edge_indices, v_adj_edges, v_adj_edges_offsets
+    )
+    return v_inc_edges, _compute_vertex_n_ring_sets(n - 1, v_1ring)
+
+
+def _broadcast_replicated_csr(
+    local_vals: np.ndarray,
+    local_offs: np.ndarray,
+    n_worlds: int,
+    id_stride: int,
+    *,
+    max_entries: int = int(np.iinfo(np.int32).max),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Tile one world's CSR filter table across ``n_worlds`` with ``int32`` capacity checks."""
+    total_entries = int(local_vals.size) * n_worlds
+    if total_entries > max_entries:
+        raise ValueError(
+            f"Replicated filter CSR requires {total_entries} entries across {n_worlds} worlds, "
+            f"exceeding int32 capacity ({max_entries})."
+        )
+    if local_vals.size > 0 and int(local_vals.max()) + (n_worlds - 1) * id_stride > max_entries:
+        raise ValueError(f"Replicated filter index exceeds int32 capacity ({max_entries}) across {n_worlds} worlds.")
+    shifts = (np.arange(n_worlds, dtype=np.int32) * id_stride)[:, None]
+    vals = (local_vals[None, :] + shifts).ravel()
+    row_counts = np.tile(np.diff(local_offs).astype(np.int64, copy=False), n_worlds)
+    offs64 = np.zeros(row_counts.size + 1, dtype=np.int64)
+    np.cumsum(row_counts, out=offs64[1:])
+    if int(offs64[-1]) > max_entries:
+        raise ValueError(f"Replicated filter CSR offsets exceed int32 capacity ({max_entries}).")
+    return vals, offs64.astype(np.int32)
+
+
 def build_vertex_n_ring_tris_collision_filter(
     n: int,
     particle_count: int,
@@ -216,24 +378,35 @@ def build_vertex_n_ring_tris_collision_filter(
     v_adj_edges_offsets: np.ndarray,
     v_adj_tris: np.ndarray,
     v_adj_tris_offsets: np.ndarray,
+    *,
+    _precomputed: _VertexRingNeighborhood | None = None,
 ) -> list[set[int]] | None:
-    """Build vertex-triangle filters from adjacency within ``n`` edge rings."""
+    """Build vertex-triangle filters from adjacency within ``n`` edge rings.
+
+    Precomputes endpoint adjacency in O(V + E) and reuses per-vertex ``(n - 1)``-ring
+    neighborhoods to avoid repeated CSR slicing.
+    """
     if n <= 1:
         return None
 
-    vertex_triangle_sets = [set() for _ in range(particle_count)]
-    for vertex in range(particle_count):
-        if n == 2:
-            neighbor_vertices = one_ring_vertices(vertex, edge_indices, v_adj_edges, v_adj_edges_offsets)
-        else:
-            neighbor_vertices = leq_n_ring_vertices(vertex, edge_indices, n - 1, v_adj_edges, v_adj_edges_offsets)
+    if _precomputed is None:
+        _, neighbor_sets = _prepare_vertex_ring_neighborhood(
+            n, particle_count, edge_indices, v_adj_edges, v_adj_edges_offsets
+        )
+    else:
+        _, neighbor_sets = _precomputed
 
-        incident_tris = set(_csr_row(v_adj_tris, v_adj_tris_offsets, vertex)[::2])
-        filter_set = vertex_triangle_sets[vertex]
-        for neighbor in neighbor_vertices:
-            if neighbor != vertex:
-                filter_set.update(_csr_row(v_adj_tris, v_adj_tris_offsets, neighbor)[::2])
-        filter_set.difference_update(incident_tris)
+    tris_flat = v_adj_tris[::2].tolist()
+    tri_offs = (v_adj_tris_offsets // 2).tolist()
+    v_tris = [tris_flat[tri_offs[v] : tri_offs[v + 1]] for v in range(particle_count)]
+
+    vertex_triangle_sets: list[set[int]] = []
+    for vertex in range(particle_count):
+        filter_set: set[int] = set()
+        for neighbor in neighbor_sets[vertex]:
+            filter_set.update(v_tris[neighbor])
+        filter_set.difference_update(v_tris[vertex])
+        vertex_triangle_sets.append(filter_set)
 
     return vertex_triangle_sets
 
@@ -243,36 +416,37 @@ def build_edge_n_ring_edge_collision_filter(
     edge_indices: np.ndarray,
     v_adj_edges: np.ndarray,
     v_adj_edges_offsets: np.ndarray,
+    *,
+    _precomputed: _VertexRingNeighborhood | None = None,
 ) -> list[set[int]] | None:
-    """Build edge-edge filters from adjacency within ``n`` edge rings."""
+    """Build edge-edge filters from adjacency within ``n`` edge rings.
+
+    Precomputes endpoint adjacency in O(V + E) and reuses per-vertex ``(n - 1)``-ring
+    neighborhoods to avoid per-edge graph traversals.
+    """
     if n <= 1:
         return None
 
-    edge_sets = [set() for _ in range(edge_indices.shape[0])]
-    for edge_id in range(edge_indices.shape[0]):
-        v0 = edge_indices[edge_id, 2]
-        v1 = edge_indices[edge_id, 3]
+    particle_count = int(v_adj_edges_offsets.shape[0]) - 1
+    if _precomputed is None:
+        v_inc_edges, neighbor_sets = _prepare_vertex_ring_neighborhood(
+            n, particle_count, edge_indices, v_adj_edges, v_adj_edges_offsets
+        )
+    else:
+        v_inc_edges, neighbor_sets = _precomputed
 
-        if n == 2:
-            v0_neighbors = one_ring_vertices(v0, edge_indices, v_adj_edges, v_adj_edges_offsets)
-            v1_neighbors = one_ring_vertices(v1, edge_indices, v_adj_edges, v_adj_edges_offsets)
-        else:
-            v0_neighbors = leq_n_ring_vertices(v0, edge_indices, n - 1, v_adj_edges, v_adj_edges_offsets)
-            v1_neighbors = leq_n_ring_vertices(v1, edge_indices, n - 1, v_adj_edges, v_adj_edges_offsets)
-
-        neighbor_vertices = set(v0_neighbors)
-        neighbor_vertices.update(v1_neighbors)
-
-        incident_to_v0 = set(_endpoint_edges(v_adj_edges, v_adj_edges_offsets, v0))
-        incident_to_v1 = set(_endpoint_edges(v_adj_edges, v_adj_edges_offsets, v1))
-
-        filter_set = edge_sets[edge_id]
-        for neighbor in neighbor_vertices:
+    e_v0 = edge_indices[:, 2].tolist()
+    e_v1 = edge_indices[:, 3].tolist()
+    edge_sets: list[set[int]] = []
+    for v0, v1 in zip(e_v0, e_v1, strict=True):
+        # Assemble one row at a time to avoid copying a high-degree vertex's incident edges for every neighbor.
+        filter_set: set[int] = set()
+        for neighbor in neighbor_sets[v0] | neighbor_sets[v1]:
             if neighbor != v0 and neighbor != v1:
-                filter_set.update(_endpoint_edges(v_adj_edges, v_adj_edges_offsets, neighbor))
-
-        filter_set.difference_update(incident_to_v0)
-        filter_set.difference_update(incident_to_v1)
+                filter_set.update(v_inc_edges[neighbor])
+        filter_set.difference_update(v_inc_edges[v0])
+        filter_set.difference_update(v_inc_edges[v1])
+        edge_sets.append(filter_set)
 
     return edge_sets
 
@@ -439,13 +613,47 @@ class TriMeshCollisionDetector:
             adjacency = None
             if topological_contact_filter_threshold >= 2 and self.model.edge_indices is not None:
                 adjacency = self._extract_filter_adjacency()
-            if need_vertex_triangle:
-                self._build_vertex_triangle_filter(
-                    topological_contact_filter_threshold, external_vertex_triangle_filtering_map, adjacency
+            replicated = (
+                self._try_build_replicated_world_filters(
+                    topological_contact_filter_threshold,
+                    need_vertex_triangle and external_vertex_triangle_filtering_map is None,
+                    need_edge_edge and external_edge_edge_filtering_map is None,
+                    adjacency,
                 )
-            if need_edge_edge:
+                if adjacency is not None
+                else (False, False)
+            )
+            need_vt_general = need_vertex_triangle and not replicated[0]
+            need_ee_general = need_edge_edge and not replicated[1]
+            # Share endpoint adjacency and (n-1)-ring vertex sets when both families use the general path.
+            shared_ring = None
+            if (
+                need_vt_general
+                and need_ee_general
+                and topological_contact_filter_threshold >= 2
+                and adjacency is not None
+            ):
+                edge_indices, v_adj_edges, v_adj_edges_offsets, _, _ = adjacency
+                shared_ring = _prepare_vertex_ring_neighborhood(
+                    topological_contact_filter_threshold,
+                    self.model.particle_count,
+                    edge_indices,
+                    v_adj_edges,
+                    v_adj_edges_offsets,
+                )
+            if need_vt_general:
+                self._build_vertex_triangle_filter(
+                    topological_contact_filter_threshold,
+                    external_vertex_triangle_filtering_map,
+                    adjacency,
+                    shared_ring,
+                )
+            if need_ee_general:
                 self._build_edge_edge_filter(
-                    topological_contact_filter_threshold, external_edge_edge_filtering_map, adjacency
+                    topological_contact_filter_threshold,
+                    external_edge_edge_filtering_map,
+                    adjacency,
+                    shared_ring,
                 )
 
         self.lower_bounds_tris = wp.array(shape=(model.tri_count,), dtype=wp.vec3, device=model.device)
@@ -783,11 +991,127 @@ class TriMeshCollisionDetector:
             _as_numpy(source.v_adj_tris_offsets),
         )
 
+    def _try_build_replicated_world_filters(
+        self,
+        topological_contact_filter_threshold: int,
+        build_vt: bool,
+        build_ee: bool,
+        adjacency: tuple,
+    ) -> tuple[bool, bool]:
+        """Fast path for multi-world models with identical contiguous local mesh topology.
+
+        Computes the n-ring filter CSR once on the first particle-bearing world block and broadcasts
+        shifted offsets across all particle-bearing worlds in vectorized NumPy. Decisions are made
+        independently per filter family (a family with an external map uses the general builder).
+
+        Precondition: ``adjacency`` (from ``model.soft_mesh_adjacency``) must match
+        ``model.edge_indices`` and ``model.tri_indices``.
+
+        Returns ``(built_vt, built_ee)``; falls back cleanly to the general builders when worlds
+        differ or have cross-world/global particles.
+        """
+        if not (build_vt or build_ee) or self.model.world_count <= 1:
+            return False, False
+        particle_count = self.model.particle_count
+        tri_count = self.model.tri_count
+        edge_indices, v_adj_edges, v_adj_edges_offsets, v_adj_tris, v_adj_tris_offsets = adjacency
+        edge_count = int(edge_indices.shape[0])
+        if particle_count == 0 or edge_count == 0 or tri_count == 0 or self.model.particle_world is None:
+            return False, False
+
+        particle_world = _as_numpy(self.model.particle_world)
+        w_min = int(particle_world.min())
+        w_max = int(particle_world.max())
+        n_worlds = w_max - w_min + 1
+        if (
+            w_min < 0
+            or n_worlds <= 1
+            or particle_count % n_worlds != 0
+            or edge_count % n_worlds != 0
+            or tri_count % n_worlds != 0
+        ):
+            return False, False
+
+        vp = particle_count // n_worlds
+        ep = edge_count // n_worlds
+        tp = tri_count // n_worlds
+        expected_pw = np.repeat(np.arange(w_min, w_max + 1, dtype=particle_world.dtype), vp)
+        if not np.array_equal(particle_world, expected_pw):
+            return False, False
+
+        v_shifts = (np.arange(n_worlds, dtype=np.int32) * vp)[:, None, None]
+        e_local = edge_indices[:, 2:4].reshape(n_worlds, ep, 2) - v_shifts
+        if not np.array_equal(e_local, np.broadcast_to(e_local[:1], e_local.shape)):
+            return False, False
+        tri_indices = _as_numpy(self.model.tri_indices)
+        t_local = tri_indices.reshape(n_worlds, tp, 3) - v_shifts
+        if not np.array_equal(t_local, np.broadcast_to(t_local[:1], t_local.shape)):
+            return False, False
+        if (
+            int(e_local[0].min()) < 0
+            or int(e_local[0].max()) >= vp
+            or int(t_local[0].min()) < 0
+            or int(t_local[0].max()) >= vp
+        ):
+            return False, False
+
+        w0_e_off = v_adj_edges_offsets[: vp + 1]
+        w0_e = v_adj_edges[: int(w0_e_off[-1])]
+        w0_t_off = v_adj_tris_offsets[: vp + 1]
+        w0_t = v_adj_tris[: int(w0_t_off[-1])]
+        w0_edges = edge_indices[:ep]
+        # Verify the first particle-bearing block's adjacency has no cross-world edge/triangle ids.
+        if (w0_e.size > 0 and (int(w0_e[::2].min()) < 0 or int(w0_e[::2].max()) >= ep)) or (
+            w0_t.size > 0 and (int(w0_t[::2].min()) < 0 or int(w0_t[::2].max()) >= tp)
+        ):
+            return False, False
+
+        shared_w0 = (
+            _prepare_vertex_ring_neighborhood(topological_contact_filter_threshold, vp, w0_edges, w0_e, w0_e_off)
+            if build_vt and build_ee
+            else None
+        )
+        built_vt = False
+        built_ee = False
+        if build_vt:
+            vt0_sets = build_vertex_n_ring_tris_collision_filter(
+                topological_contact_filter_threshold,
+                vp,
+                w0_edges,
+                w0_e,
+                w0_e_off,
+                w0_t,
+                w0_t_off,
+                _precomputed=shared_w0,
+            )
+            if vt0_sets is not None:
+                vt0_vals, vt0_offs = set_to_csr(vt0_sets)
+                vt_vals, vt_offs = _broadcast_replicated_csr(vt0_vals, vt0_offs, n_worlds, tp)
+                self.vertex_triangle_filtering_list = wp.array(vt_vals, dtype=wp.int32, device=self.device)
+                self.vertex_triangle_filtering_list_offsets = wp.array(vt_offs, dtype=wp.int32, device=self.device)
+                built_vt = True
+        if build_ee:
+            ee0_sets = build_edge_n_ring_edge_collision_filter(
+                topological_contact_filter_threshold,
+                w0_edges,
+                w0_e,
+                w0_e_off,
+                _precomputed=shared_w0,
+            )
+            if ee0_sets is not None:
+                ee0_vals, ee0_offs = set_to_csr(ee0_sets)
+                ee_vals, ee_offs = _broadcast_replicated_csr(ee0_vals, ee0_offs, n_worlds, ep)
+                self.edge_filtering_list = wp.array(ee_vals, dtype=wp.int32, device=self.device)
+                self.edge_filtering_list_offsets = wp.array(ee_offs, dtype=wp.int32, device=self.device)
+                built_ee = True
+        return built_vt, built_ee
+
     def _build_vertex_triangle_filter(
         self,
         topological_contact_filter_threshold: int,
         external_vertex_triangle_filtering_map: dict | None,
         adjacency: tuple | None,
+        precomputed: _VertexRingNeighborhood | None = None,
     ) -> None:
         """Build the detector-owned vertex-triangle filter list from the n-ring topology and the optional
         external map. The caller decides whether this side is needed (an explicitly-provided list is left
@@ -804,6 +1128,7 @@ class TriMeshCollisionDetector:
                 v_adj_edges_offsets,
                 v_adj_tris,
                 v_adj_tris_offsets,
+                _precomputed=precomputed,
             )
         if external_vertex_triangle_filtering_map is not None:
             if filter_sets is None:
@@ -823,6 +1148,7 @@ class TriMeshCollisionDetector:
         topological_contact_filter_threshold: int,
         external_edge_edge_filtering_map: dict | None,
         adjacency: tuple | None,
+        precomputed: _VertexRingNeighborhood | None = None,
     ) -> None:
         """Build the detector-owned edge-edge filter list from the n-ring topology and the optional
         external map. The caller decides whether this side is needed (an explicitly-provided list is left
@@ -836,6 +1162,7 @@ class TriMeshCollisionDetector:
                 edge_indices,
                 v_adj_edges,
                 v_adj_edges_offsets,
+                _precomputed=precomputed,
             )
         if external_edge_edge_filtering_map is not None:
             if filter_sets is None:
@@ -1056,6 +1383,8 @@ class TriMeshCollisionDetector:
                 self.bvh_tris.id,
                 self.vertex_positions,
                 self.model.tri_indices,
+                self.tri_groups,
+                self.model.world_count,
                 self.triangle_intersecting_triangles_offsets,
             ],
             outputs=[

@@ -209,42 +209,6 @@ def _build_chain_model(device, num_links=3, num_worlds=2, *, with_free_body=Fals
     return main.finalize(device=device)
 
 
-def _build_limited_chain_on_ground(device, num_links, num_worlds=2, *, with_free_body=False):
-    """A hanging chain of driven, limited capsule links above the ground, optionally with a falling box."""
-    world = newton.ModelBuilder()
-    world.add_ground_plane()
-    joints = []
-    parent = -1
-    top = 0.3 * num_links + 0.2
-    for i in range(num_links):
-        link = world.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, top - 0.3 * i), wp.quat_identity()))
-        world.add_shape_capsule(link, radius=0.04, half_height=0.12)
-        joints.append(
-            world.add_joint_revolute(
-                parent,
-                link,
-                axis=wp.vec3(0.0, 1.0, 0.0),
-                parent_xform=wp.transform(
-                    wp.vec3(0.0, 0.0, top + 0.15) if parent < 0 else wp.vec3(0.0, 0.0, -0.15), wp.quat_identity()
-                ),
-                child_xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()),
-                limit_lower=-0.6,
-                limit_upper=0.6,
-                target_ke=200.0,
-                target_kd=5.0,
-                target_q=0.3,
-            )
-        )
-        parent = link
-    world.add_articulation(joints)
-    if with_free_body:
-        body = world.add_body(xform=wp.transform(wp.vec3(0.3, 0.0, 0.3), wp.quat_rpy(0.2, 0.1, 0.3)))
-        world.add_shape_box(body, hx=0.1, hy=0.08, hz=0.06)
-    builder = newton.ModelBuilder()
-    builder.replicate(world, num_worlds)
-    return builder.finalize(device=device)
-
-
 def _build_heterogeneous_world_model(device):
     free_template = newton.ModelBuilder()
     free_body = free_template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))

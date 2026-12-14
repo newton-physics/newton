@@ -1158,8 +1158,9 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
     </link>
 </robot>
 """
+        xform = wp.transform(wp.vec3(1.0, -2.0, 3.0), wp.quat_rpy(0.2, -0.3, 0.4))
         builder = newton.ModelBuilder()
-        parse_urdf(urdf_content, builder, floating=True, up_axis="Z")
+        parse_urdf(urdf_content, builder, floating=True, xform=xform, up_axis="Z")
         model = builder.finalize()
 
         # Verify the model has a free joint
@@ -1167,6 +1168,9 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
         joint_type = model.joint_type.numpy()[0]
         self.assertEqual(joint_type, newton.JointType.FREE)
         self.assertEqual(builder.joint_label[0], "test_floating/floating_base")
+
+        assert_np_equal(model.joint_q.numpy(), np.array(xform), tol=1.0e-6)
+        assert_np_equal(model.control().joint_target_q.numpy(), np.array(xform), tol=1.0e-6)
 
     def test_floating_false_creates_fixed_joint(self):
         """Test that floating=False creates a fixed joint for the root body."""
@@ -2329,8 +2333,9 @@ class TestMimicConstraints(unittest.TestCase):
         """Scale a flattened chain for its follower and reference coordinates."""
         cases = (
             ("prismatic", "prismatic", (1.0, 6.0)),
-            ("revolute", "prismatic", (1.0, 12.0)),
+            ("continuous", "prismatic", (1.0, 12.0)),
             ("prismatic", "revolute", (0.5, 3.0)),
+            ("planar", "planar", (1.0, 6.0)),
         )
         for reference_type, follower_type, expected in cases:
             with self.subTest(reference_type=reference_type, follower_type=follower_type):

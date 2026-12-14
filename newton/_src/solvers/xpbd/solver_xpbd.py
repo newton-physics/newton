@@ -73,6 +73,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         computed using the harmonic mean of the two bodies' contact counts,
         which is symmetric but not exact.
 
+        **Heightfield push-out speed** -- Heightfield contacts separate a
+        penetrating body at a target speed of at most 1 m/s instead of
+        removing the full penetration in one step, so a deeply buried body
+        rises gradually rather than being launched. The limit applies per
+        contact; with ``rigid_contact_con_weighting`` disabled, several
+        contacts on one body add up and can exceed it.
+
         **Reported parent-joint forces** (request
         :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F`) are
         approximate.  XPBD applies relaxation factors
@@ -180,20 +187,23 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 positional solve. Deep thin-wall recovery contacts suppress restitution while they
                 guide the shapes apart. Defaults to ``False``.
             tendon_max_sweeps: Maximum capstan material-relaxation sweeps per solver iteration.
-            tendon_settle_tol: Relative final capstan-force residual tolerance [dimensionless].
+            tendon_settle_tol: Relative projected capstan-force residual tolerance [dimensionless].
+                Checked before float32 rest-length writeback; on stiff segments, stored forces can miss this tolerance.
                 Zero disables early-out; must be finite and nonnegative.
-            tendon_settle_atol: Absolute final capstan-force residual tolerance [N].
+            tendon_settle_atol: Absolute projected capstan-force residual tolerance [N].
                 Combined with the relative tolerance; must be finite and nonnegative.
             tendon_activation_tol: Relative radius gap that inactive dynamic rollers must cross before activation.
-            tendon_material_direct: Select the linear finite-friction material projection.
+            tendon_material_direct: Solve material transfer jointly across each anchor-to-anchor route.
 
                 .. experimental::
                     The direct material solver option may change.
 
-                Tendons outside its size or compliance range, or without a verified direct result,
-                use sweeps with the configured count and stopping tolerances.
-                Call :meth:`check_tendon_material` on the output State after stepping or CUDA graph replay.
-                Not differentiable.
+                Inextensible tendons and oversized routes use sweeps. If direct projection cannot
+                settle a valid tendon, it retries with the configured sweep budget and tolerances.
+                The direct solve is not differentiable.
+
+                In either mode, call :meth:`check_tendon_material` on the output state after stepping
+                or replaying a CUDA graph.
             deterministic: Opt-in determinism for this solver's atomic-emitting
                 kernel module. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit the current
@@ -705,7 +715,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 # Route activation is based on the accepted pose at the start
                 # of the step, before the inertial predictor is solved.
                 self._update_tendon_guide_active(model, state_in.body_q)
-                self._prepare_tendon_route(model, state_in.body_q)
+                self._prepare_tendon_route(model)
                 self._rebaseline_tendon_geometry(state_in.body_q)
                 self._snapshot_tendon_extension(state_in.body_q, state_in.body_qd, dt)
                 self.tendon_segment_lambda.zero_()
@@ -901,6 +911,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             self.body_inv_mass_effective,
                             self.body_inv_inertia_effective,
                             model.shape_body,
+                            model.shape_type,
                             contacts.rigid_contact_count,
                             contacts.rigid_contact_point0,
                             contacts.rigid_contact_point1,
@@ -1079,11 +1090,11 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 model.tendon_guide_type,
                                 model.tendon_guide_offset,
                                 model.tendon_guide_axis,
-                                self.tendon_segment_rest_length,
+                                self.tendon_segment_material_length,
                                 self.tendon_segment_length,
                                 self.tendon_segment_attachment_l,
                                 self.tendon_segment_attachment_r,
-                                self.tendon_segment_active_compliance,
+                                self._tendon_elasticity,
                                 self.tendon_segment_active_damping,
                                 self._tendon_extension_start,
                                 self._tendon_other_rates,
@@ -1117,13 +1128,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                                 model.tendon_guide_body,
                                 model.tendon_guide_type,
                                 model.tendon_guide_radius,
-                                model.tendon_guide_mu,
+                                self.tendon_guide_cap_ratio,
                                 self.tendon_guide_active,
                                 model.tendon_guide_offset,
                                 model.tendon_guide_axis,
                                 self.tendon_segment_attachment_l,
                                 self.tendon_segment_attachment_r,
-                                self.tendon_segment_active_compliance,
+                                self._tendon_elasticity,
                                 self.tendon_segment_material_tension,
                                 self.tendon_segment_damping_tension,
                                 self.tendon_segment_lambda,
@@ -1377,10 +1388,10 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                         model.tendon_guide_type,
                         model.tendon_guide_offset,
                         model.tendon_guide_axis,
-                        self.tendon_segment_rest_length,
+                        self.tendon_segment_material_length,
                         self.tendon_segment_attachment_l,
                         self.tendon_segment_attachment_r,
-                        self.tendon_segment_active_compliance,
+                        self._tendon_elasticity,
                         self.tendon_segment_active_damping,
                         self.tendon_segment_lambda,
                         self._tendon_extension_start,

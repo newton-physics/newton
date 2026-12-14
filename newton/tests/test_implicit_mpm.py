@@ -1769,7 +1769,7 @@ def test_shape_adhesion_attribute(test, device):
     builder = _make_mpm_particle_builder()
     shape_attributes = (
         (-1.0, {"mpm:collider_adhesion": 0.0}),
-        (1.0, {"mpm:collider_adhesion": 250.0, "mpm:collider_projection_threshold": 0.02}),
+        (1.0, {"mpm:collider_adhesion": 250.0, "mpm:collider_projection_threshold": 0.02, "mpm:collider_margin": 0.03}),
     )
     for x, attributes in shape_attributes:
         builder.add_shape_box(
@@ -1778,20 +1778,24 @@ def test_shape_adhesion_attribute(test, device):
             hx=0.5,
             hy=0.5,
             hz=0.5,
+            cfg=newton.ModelBuilder.ShapeConfig(margin=0.011),
             custom_attributes=attributes,
         )
     model = builder.finalize(device=device)
     solver = SolverImplicitMPM(model, _make_mpm_config())
 
+    np.testing.assert_allclose(solver.collider_materials(0)["margin"].numpy(), [0.011, 0.03])
+    np.testing.assert_allclose(model.shape_margin.numpy(), [0.011, 0.011])
     np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), [0.0, 250.0])
 
     # a negative (default) threshold keeps the solver default, a set one is used as is
     threshold = solver.collider_materials(0)["projection_threshold"].numpy()
     np.testing.assert_allclose(threshold, [0.01 * solver.voxel_size, 0.02], rtol=1.0e-5)
 
-    # explicit per-collider values override the shape attribute
-    solver.setup_collider(collider_adhesion=[10.0], collider_body_ids=[-1])
+    # Explicit per-collider values override shape attributes.
+    solver.setup_collider(collider_adhesion=[10.0], collider_margins=[0.05], collider_body_ids=[-1])
     np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), [10.0, 10.0])
+    np.testing.assert_allclose(solver.collider_materials(0)["margin"].numpy(), [0.05, 0.05])
 
     # particles hanging under a collider fall more slowly when it is adhesive;
     # the iteration budget covers a full batch of the non-graph solver loop
@@ -1917,7 +1921,11 @@ def test_collider_face_materials(test, device):
 
     # shape-based collider: max(shape count, requested count) materials
     shape_model = _make_mpm_particle_builder()
-    for x, friction_mode in ((-1.0, newton.ShapeFrictionMode.NONE), (1.0, newton.ShapeFrictionMode.SLIDING)):
+    for x, friction_mode in (
+        (-1.0, newton.ShapeFrictionMode.NONE),
+        (1.0, newton.ShapeFrictionMode.SLIDING),
+        (3.0, newton.ShapeFrictionMode.NONE),
+    ):
         shape_model.add_shape_box(
             -1,
             xform=wp.transform(wp.vec3(x, -1.0, 0.0), wp.quat_identity()),
@@ -1925,17 +1933,18 @@ def test_collider_face_materials(test, device):
             hy=0.5,
             hz=0.5,
             cfg=newton.ModelBuilder.ShapeConfig(mu=0.7, friction_mode=friction_mode),
+            custom_attributes={"mpm:collider_friction": 0.4} if x < 0.0 else {},
         )
     shape_solver = SolverImplicitMPM(shape_model.finalize(device=device), _make_mpm_config())
-    test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 2)
-    # A frictionless shape gives its collider material zero friction
-    np.testing.assert_allclose(shape_solver.collider_materials(0)["friction"].numpy(), [0.0, 0.7], rtol=1.0e-6)
+    test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 3)
+    # MPM friction overrides even a frictionless shape; unset values retain rigid friction.
+    np.testing.assert_allclose(shape_solver.collider_materials(0)["friction"].numpy(), [0.4, 0.7, 0.0], rtol=1.0e-6)
     shape_solver.setup_collider(collider_body_ids=[-1], collider_adhesion=[7.0], collider_material_counts=[1])
-    test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 2)
+    test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 3)
     shape_solver.setup_collider(collider_body_ids=[-1], collider_adhesion=[7.0], collider_material_counts=[4])
     test.assertEqual(shape_solver.collider_materials(0)["adhesion"].shape[0], 4)
     face_ids = np.unique(shape_solver.collider_face_materials(0).numpy())
-    np.testing.assert_array_equal(face_ids, [0, 1])
+    np.testing.assert_array_equal(face_ids, [0, 1, 2])
     np.testing.assert_allclose(shape_solver.collider_materials(0)["adhesion"].numpy(), 7.0)
     # An explicit collider friction replaces the shape values, including the frictionless one
     shape_solver.setup_collider(collider_body_ids=[-1], collider_friction=[0.3])
@@ -3233,7 +3242,7 @@ def test_collision_triangle_pseudonormal(test, device):
 
 @wp.kernel
 def _query_average_face_normal(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     positions: wp.array[wp.vec3],
     normals: wp.array[wp.vec3],
 ):
