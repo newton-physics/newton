@@ -10,6 +10,7 @@ import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..core.types import MAXVAL
 from ..exceptions import NewtonWarning
 from ..sim.enums import FRICTION_TORSIONAL_BIT, JointTargetMode, ShapeFrictionMode, friction_mode_from_condim
 from ..solvers.mujoco.constants import SOLREF_MODE_FORCE_SPACE, SOLREF_MODE_MJCF_DEFAULT, SOLREF_MODE_RAW
@@ -273,6 +274,9 @@ class _UsdJointProperties:
         joint_effort_limit = self.resolver.get_value(jp_prim, PrimType.JOINT, "effort_limit")
         if joint_effort_limit is not None:
             effort_limit = joint_effort_limit if effort_limit is None else min(effort_limit, joint_effort_limit)
+        # UsdPhysics uses +inf maxForce for "unlimited"; Newton uses the finite MAXVAL.
+        if effort_limit == float("inf"):
+            effort_limit = MAXVAL
         if has_drive:
             actuator_mode = JointTargetMode.from_gains(
                 target_ke, target_kd, force_position_velocity_actuation, has_drive=True
