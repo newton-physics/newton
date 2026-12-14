@@ -660,24 +660,24 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         self.assertTrue(fields["max_contacts_per_world"].kw_only)
 
     def test_capacity_increase_warning(self):
-        """Warn if the automatic capacities exceed the even split of a lowered pipeline capacity."""
+        """Warn if the estimated capacities exceed the even split of a lowered pipeline capacity."""
         model = self._make_three_world_model()
 
-        # The automatic pipeline capacity bounds the estimates
+        # The automatic pipeline capacity bounds the estimate
         with warnings.catch_warnings():
             warnings.simplefilter("error", newton.NewtonWarning)
             newton.CollisionPipeline(model)
-            for setting in ("estimate", "upper_bound"):
-                SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=setting))
+            SolverKamino(model, config=SolverKamino.Config())
 
-        # A lowered capacity warns for the automatic settings only
+        # A lowered capacity warns for the estimate only
         model.rigid_contact_max = 6
         with self.assertWarnsRegex(newton.NewtonWarning, r"reserves 15 contacts in 3 worlds"):
             solver = SolverKamino(model, config=SolverKamino.Config())
         self.assertEqual(solver.world_contact_capacity, [5, 5, 5])
         with warnings.catch_warnings():
             warnings.simplefilter("error", newton.NewtonWarning)
-            SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=5))
+            for setting in ("upper_bound", 5):
+                SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=setting))
 
     def test_capacity_follows_pipeline_pairs(self):
         """Size each world from the pairs that the collision pipeline emits."""
