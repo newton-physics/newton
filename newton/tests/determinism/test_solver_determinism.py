@@ -586,6 +586,17 @@ class TestSolverDeterminismOptions(unittest.TestCase):
                 self.assertEqual(options["deterministic"], DETERMINISTIC_MODE)
                 self.assertEqual(options["deterministic_max_records"], 0)
 
+            # Attachments raise no bound without self-contact, even several on one particle.
+            newton.solvers.SolverVBD(
+                _build_spring_cloth_with_attachments("cpu"),
+                particle_enable_self_contact=False,
+                particle_enable_tile_solve=False,
+                deterministic=DETERMINISTIC_MODE,
+            )
+            self.assertEqual(wp.get_module_options(module=particle_vbd_kernels)["deterministic_max_records"], 0)
+            for kernel in kernels:
+                self.assertEqual(wp.get_module_options(module=kernel.module)["deterministic_max_records"], 0)
+
             newton.solvers.SolverVBD(
                 model,
                 particle_enable_self_contact=False,
