@@ -12,7 +12,7 @@ import warp as wp
 
 import newton
 
-from ....solver_kamino import SolverKamino
+from ....solver_kamino import SolverKamino, _world_contact_capacity
 from ...core.bodies import convert_body_com_to_origin
 from ...core.control import ControlKamino
 from ...core.data import DataKamino
@@ -234,16 +234,16 @@ class Simulator:
         # Allocate time-varying simulation data
         self._data = SimulatorData(model=self.model)
 
-        # Allocate collision detection and Kamino contacts matching the pipeline capacity
+        # Allocate collision detection and Kamino contacts with the contact capacity of each world
         dt = self._config.dt if isinstance(self._config.dt, float) else None
         self._detector = _NewtonContactDetector(model=self.model, config=self._config.solver, dt=dt)
-        world_count = model.world_count
-        rigid_contact_max = self._detector.pipeline.rigid_contact_max
-        self._contacts = ContactsKamino(
-            capacity=[(rigid_contact_max + world_count - 1) // world_count] * world_count,
-            device=model.device,
-            remappable=True,
+        pipeline = self._detector.pipeline
+        world_max_contacts = _world_contact_capacity(
+            model, pipeline, self._config.solver.max_contacts_per_world, pipeline.rigid_contact_max
         )
+        self._contacts = None
+        if sum(world_max_contacts) > 0:
+            self._contacts = ContactsKamino(capacity=world_max_contacts, device=model.device, remappable=True)
 
         # Define a physics solver for time-stepping
         self._solver = SolverKaminoImpl(
@@ -324,7 +324,7 @@ class Simulator:
     @property
     def contacts(self):
         """
-        Returns the contacts container of the simulation.
+        Returns the contacts container of the simulation, or ``None`` if no world has a contact capacity.
         """
         return self._contacts
 
@@ -423,6 +423,8 @@ class Simulator:
             world_mask=world_mask,
             config=config,
         )
+        if self._contacts is not None:
+            self._contacts.clear_contacts_dropped(world_mask)
 
         # Cache the current state as the previous state for the next step
         self._data.cache_state()
@@ -448,5 +450,5 @@ class Simulator:
             state_out=self._data.state_n,
             control=self._data.control,
             contacts=self._contacts,
-            detector=self._detector,
+            detector=self._detector if self._contacts is not None else None,
         )
