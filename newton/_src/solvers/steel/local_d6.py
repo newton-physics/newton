@@ -300,7 +300,6 @@ def _refine(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_pA: wp.array2d[float],
     propagation_tree_u: wp.array[float],
-    propagation_tree_qdd: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
     blocks: wp.array[_Block],
 ):
@@ -330,7 +329,6 @@ def _refine(
                 propagation_tree_D_inv,
                 propagation_tree_pA,
                 propagation_tree_u,
-                propagation_tree_qdd,
                 propagation_tree_body_delta,
             )
             for c in range(6):
@@ -607,7 +605,6 @@ class LocalD6:
                     s._propagation_tree_D_inv,
                     s._propagation_tree_pA,
                     s._propagation_tree_u,
-                    s._propagation_tree_qdd,
                     s._propagation_tree_body_delta,
                     self.blocks,
                 ],

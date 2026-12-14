@@ -12359,7 +12359,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_tree_D_inv = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         self._propagation_tree_u = wp.zeros((dofs,), dtype=wp.float32, device=device)
-        self._propagation_tree_qdd = wp.zeros((dofs,), dtype=wp.float32, device=device)
         self._propagation_tree_body_delta = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         # Cached responses: per world and active-body slot, R (articulation DOFs x 6), the
         # pair blocks B and the twist before the sweep; the world flag selects the cache.
@@ -13139,7 +13138,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._propagation_max_constraints,
                     self._propagation_tree_pA,
                     self._propagation_tree_u,
-                    self._propagation_tree_qdd,
                     self._propagation_tree_body_delta,
                 ],
                 outputs=[
@@ -13312,7 +13310,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=[
                         self._propagation_tree_pA,
                         self._propagation_tree_u,
-                        self._propagation_tree_qdd,
                         self._propagation_tree_body_delta,
                         self._propagation_body_impulses,
                         self._propagation_body_qd,

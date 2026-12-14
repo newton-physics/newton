@@ -9895,11 +9895,13 @@ def _propagation_tree_backward(
         dof_start = joint_qd_start[joint]
         dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
 
+        projected = wp.spatial_vector()
         for a in range(dof_count):
             gdof = dof_start + a
             v = float(0.0)
             for r in range(6):
                 v -= propagation_joint_S_flat[gdof, r] * propagation_tree_pA[child, r]
+            projected[a] = v
             propagation_tree_u[gdof] = v
 
         if parent >= 0:
@@ -9907,7 +9909,7 @@ def _propagation_tree_backward(
             for a in range(dof_count):
                 coeff = float(0.0)
                 for b in range(dof_count):
-                    coeff += propagation_tree_D_inv[joint, a, b] * propagation_tree_u[dof_start + b]
+                    coeff += propagation_tree_D_inv[joint, a, b] * projected[b]
                 propagated_child += _spatial_row(propagation_tree_U, dof_start + a) * coeff
             propagated_parent = translate_wrench_between_parallel_frames(
                 propagated_child, _com_edge(propagation_body_com_rel, child, parent)
@@ -9928,7 +9930,6 @@ def _propagation_joint_qdd(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_u: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
-    propagation_tree_qdd: wp.array[float],
 ):
     """Root-to-leaf step of one joint: store its ``qdd`` and return the parent's twist change at the child."""
     parent_delta_child = wp.spatial_vector()
@@ -9936,16 +9937,21 @@ def _propagation_joint_qdd(
         parent_delta_child = translate_twist_between_parallel_frames(
             _spatial_row(propagation_tree_body_delta, parent), _com_edge(propagation_body_com_rel, child, parent)
         )
+    # The parent projection is common to all rows of this joint's inverse.
+    rhs = wp.spatial_vector()
+    for b in range(dof_count):
+        gdof = dof_start + b
+        parent_term = float(0.0)
+        if parent >= 0:
+            parent_term = wp.dot(_spatial_row(propagation_tree_U, gdof), parent_delta_child)
+        rhs[b] = propagation_tree_u[gdof] - parent_term
+    delta = wp.spatial_vector()
     for a in range(dof_count):
         qdd = float(0.0)
         for b in range(dof_count):
-            gdof_b = dof_start + b
-            parent_term = float(0.0)
-            if parent >= 0:
-                parent_term = wp.dot(_spatial_row(propagation_tree_U, gdof_b), parent_delta_child)
-            qdd += propagation_tree_D_inv[joint, a, b] * (propagation_tree_u[gdof_b] - parent_term)
-        propagation_tree_qdd[dof_start + a] = qdd
-    return parent_delta_child
+            qdd += propagation_tree_D_inv[joint, a, b] * rhs[b]
+        delta[a] = qdd
+    return parent_delta_child, delta
 
 
 @wp.func
@@ -9966,7 +9972,6 @@ def propagate_link_pair(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_pA: wp.array2d[float],
     propagation_tree_u: wp.array[float],
-    propagation_tree_qdd: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
 ):
     """Apply both link wrenches in one tree solve to retain the cross response."""
@@ -9975,9 +9980,6 @@ def propagate_link_pair(
         for r in range(6):
             propagation_tree_pA[body, r] = 0.0
             propagation_tree_body_delta[body, r] = 0.0
-        for dof in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
-            propagation_tree_u[dof] = 0.0
-            propagation_tree_qdd[dof] = 0.0
     for r in range(6):
         propagation_tree_pA[ba, r] = propagation_tree_pA[ba, r] - ja[r]
         propagation_tree_pA[bb, r] = propagation_tree_pA[bb, r] - jb[r]
@@ -10000,7 +10002,7 @@ def propagate_link_pair(
         child = joint_child[joint]
         dof_start = joint_qd_start[joint]
         dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-        value = _propagation_joint_qdd(
+        value, delta = _propagation_joint_qdd(
             joint,
             child,
             joint_parent[joint],
@@ -10011,10 +10013,9 @@ def propagate_link_pair(
             propagation_tree_D_inv,
             propagation_tree_u,
             propagation_tree_body_delta,
-            propagation_tree_qdd,
         )
         for a in range(dof_count):
-            value += _spatial_row(propagation_joint_S_flat, dof_start + a) * propagation_tree_qdd[dof_start + a]
+            value += _spatial_row(propagation_joint_S_flat, dof_start + a) * delta[a]
         for r in range(6):
             propagation_tree_body_delta[child, r] = value[r]
 
@@ -10066,7 +10067,6 @@ def refine_same_articulation_propagation_rows(
     # scratch
     propagation_tree_pA: wp.array2d[float],
     propagation_tree_u: wp.array[float],
-    propagation_tree_qdd: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
     # outputs
     propagation_eff_mass_inv: wp.array2d[float],
@@ -10128,7 +10128,6 @@ def refine_same_articulation_propagation_rows(
             propagation_tree_D_inv,
             propagation_tree_pA,
             propagation_tree_u,
-            propagation_tree_qdd,
             propagation_tree_body_delta,
         )
         d = pgs_cfm
@@ -10331,7 +10330,6 @@ def propagate_tree_impulses_for_size(
     # scratch
     propagation_tree_pA: wp.array2d[float],
     propagation_tree_u: wp.array[float],
-    propagation_tree_qdd: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
     # in/out
     propagation_body_impulses: wp.array2d[float],
@@ -10363,9 +10361,6 @@ def propagate_tree_impulses_for_size(
                 has_impulse = int(1)
             propagation_tree_pA[body, r] = -impulse
             propagation_tree_body_delta[body, r] = 0.0
-        for dof in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
-            propagation_tree_u[dof] = 0.0
-            propagation_tree_qdd[dof] = 0.0
     if has_impulse == 0:
         return
 
@@ -10387,7 +10382,7 @@ def propagate_tree_impulses_for_size(
         child = joint_child[joint]
         dof_start = joint_qd_start[joint]
         dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-        value = _propagation_joint_qdd(
+        value, delta = _propagation_joint_qdd(
             joint,
             child,
             joint_parent[joint],
@@ -10398,28 +10393,25 @@ def propagate_tree_impulses_for_size(
             propagation_tree_D_inv,
             propagation_tree_u,
             propagation_tree_body_delta,
-            propagation_tree_qdd,
         )
-        for a in range(dof_count):
-            gdof = dof_start + a
-            qdd = propagation_tree_qdd[gdof]
-            v_out[gdof] = v_out[gdof] + qdd
-            value += _spatial_row(propagation_joint_S_flat, gdof) * qdd
-        for r in range(6):
-            propagation_tree_body_delta[child, r] = value[r]
-
-    for joint in range(joint_start, joint_end):
-        child = joint_child[joint]
+        # The parent twist is already final. Refresh this link as we write
+        # the generalized velocities, so no second forward pass is needed.
         parent = joint_parent[joint]
-        value = wp.spatial_vector()
+        twist = wp.spatial_vector()
         if parent >= 0:
-            value = translate_twist_between_parallel_frames(
+            twist = translate_twist_between_parallel_frames(
                 _spatial_row(propagation_body_qd, parent), _com_edge(propagation_body_com_rel, child, parent)
             )
-        for dof in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
-            value += _spatial_row(propagation_joint_S_flat, dof) * v_out[dof]
+        for a in range(dof_count):
+            gdof = dof_start + a
+            speed = v_out[gdof] + delta[a]
+            v_out[gdof] = speed
+            axis = _spatial_row(propagation_joint_S_flat, gdof)
+            value += axis * delta[a]
+            twist += axis * speed
         for r in range(6):
-            propagation_body_qd[child, r] = value[r]
+            propagation_tree_body_delta[child, r] = value[r]
+            propagation_body_qd[child, r] = twist[r]
             propagation_body_impulses[child, r] = 0.0
 
 

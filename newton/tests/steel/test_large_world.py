@@ -347,7 +347,8 @@ class TestSteelLargeWorld(unittest.TestCase):
     def test_grid_schedule(self):
         device = wp.get_device("cuda:0")
         capacity = 4096
-        cap = 32
+        # Exercise both branches of the captured 64-round cutoff.
+        cap = 96
         rng = np.random.default_rng(713)
         ids = np.arange(capacity, dtype=np.int32)
         a = rng.integers(0, 512, capacity, dtype=np.int32)

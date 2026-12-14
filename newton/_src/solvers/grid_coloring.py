@@ -268,7 +268,7 @@ class GridColoring:
             wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity)
             wp.launch(_collect_pairs, dim=self.capacity, inputs=[*args, self.groups, self.members], device=self.device)
             n = self.groups
-        a, b = self.queues
+        a = self.queues[0]
         self.counts.zero_()
         self.best.fill_(9223372036854775807)
         wp.launch(
@@ -291,37 +291,54 @@ class GridColoring:
             ],
             device=self.device,
         )
-        for c in range(self.colors):
-            if c:
+
+        def match_range(start, stop):
+            for c in range(start, stop):
+                a, b = self.queues[c % 2], self.queues[1 - c % 2]
+                if c:
+                    wp.launch(
+                        _bid,
+                        dim=self.capacity,
+                        inputs=[c, left, right, a, self.counts, self.tickets, self.best],
+                        device=self.device,
+                    )
                 wp.launch(
-                    _bid,
+                    _match,
                     dim=self.capacity,
-                    inputs=[c, left, right, a, self.counts, self.tickets, self.best],
+                    inputs=[
+                        self.group_pairs,
+                        c,
+                        self.colors,
+                        ids,
+                        widths,
+                        self.longest,
+                        left,
+                        right,
+                        a,
+                        b,
+                        self.counts,
+                        self.tickets,
+                        self.best,
+                        colors,
+                        self.keys,
+                    ],
                     device=self.device,
                 )
-            wp.launch(
-                _match,
-                dim=self.capacity,
-                inputs=[
-                    self.group_pairs,
-                    c,
-                    self.colors,
-                    ids,
-                    widths,
-                    self.longest,
-                    left,
-                    right,
-                    a,
-                    b,
-                    self.counts,
-                    self.tickets,
-                    self.best,
-                    colors,
-                    self.keys,
-                ],
-                device=self.device,
-            )
-            a, b = b, a
+
+        # A small number of colors handles most pair graphs. Skip the remaining
+        # launches on device when the queue empties. Outside a Warp capture,
+        # capture_if would instead synchronize the host.
+        device = self.counts.device
+        if (
+            self.colors > 64
+            and device.is_cuda
+            and device.captures.get(device.stream) is not None
+            and wp.is_conditional_graph_supported()
+        ):
+            match_range(0, 64)
+            wp.capture_if(self.counts[64:65], on_true=lambda: match_range(64, self.colors))
+        else:
+            match_range(0, self.colors)
         wp.launch(_boundaries, dim=self.colors + 2, inputs=[self.counts, offsets], device=self.device)
         wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity)
         wp.launch(
