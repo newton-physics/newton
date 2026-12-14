@@ -541,7 +541,7 @@ def add_cloth_grid(
 @wp.kernel
 def compute_sew_v(
     sew_dist: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[wp.int32],
     vert_indices: wp.array[wp.int32],

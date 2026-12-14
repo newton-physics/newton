@@ -29,9 +29,6 @@ class MaterialMixMode(IntEnum):
     """
     An enumeration defining the heuristic modes for deriving
     pairwise material properties from individual materials.
-
-    This is used when no specific material-pair properties
-    are defined and the properties must be derived.
     """
 
     AVERAGE = 0

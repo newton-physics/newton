@@ -27,7 +27,7 @@ def _floor_tile_coordinates_kernel(
 
 @wp.kernel
 def _sample_sparse_field_kernel(
-    volume: wp.uint64,
+    volume: wp.handle,
     voxel_data: wp.array[wp.float32],
     coordinates: wp.array[wp.vec3],
     background: float,

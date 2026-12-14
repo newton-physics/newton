@@ -31,7 +31,7 @@ from newton.tests.unittest_utils import requires
 
 @wp.kernel
 def _accelerated_support_kernel(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     directions: wp.array[wp.vec3],
     shape_support_data: wp.array[wp.vec4i],
     support_lut: wp.array[int],
