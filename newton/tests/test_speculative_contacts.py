@@ -1376,15 +1376,20 @@ def test_speculative_mesh_sweep_preserves_scaled_bvh_contacts(test, device):
     test.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
 
 
+def _mesh_pair(mesh: newton.Mesh, offset: tuple[float, float, float]) -> newton.Mesh:
+    """Return two copies of ``mesh`` displaced by ``-offset`` and ``+offset``."""
+    offset = np.array(offset, dtype=np.float32)
+    return newton.Mesh(
+        np.concatenate((mesh.vertices - offset, mesh.vertices + offset)),
+        np.concatenate((mesh.indices, mesh.indices + len(mesh.vertices))),
+    )
+
+
 def test_speculative_mesh_sweep_keeps_opening_clear(test, device, *, field="bvh"):
     """Reject BVH flybys through mesh openings and preserve texture-SDF contacts."""
     box = newton.Mesh.create_box(0.025, duplicate_vertices=False)
     post = newton.Mesh.create_box(0.025, 0.06, 0.15, duplicate_vertices=False)
-    offset = np.array([0.0, 0.11, 0.0], dtype=np.float32)
-    target = newton.Mesh(
-        np.concatenate((post.vertices - offset, post.vertices + offset)),
-        np.concatenate((post.indices, post.indices + len(post.vertices))),
-    )
+    target = _mesh_pair(post, (0.0, 0.11, 0.0))
     if field == "custom":
         solid = newton.Mesh.create_box(0.025, 0.17, 0.15, duplicate_vertices=False)
         target.sdf = solid.build_sdf(max_resolution=64, device=device)
@@ -1408,6 +1413,32 @@ def test_speculative_mesh_sweep_keeps_opening_clear(test, device, *, field="bvh"
         pipeline.collide(state, contacts, dt=0.03)
         count = int(contacts.rigid_contact_count.numpy()[0])
         test.assertEqual(count > 0, y != 0.0 or field != "bvh", f"Initial y position {y} m")
+
+
+def test_speculative_mesh_sweep_ignores_shape_order(test, device):
+    """Reject a flyby through an opening whichever mesh of an equal-sized pair comes first."""
+    box = newton.Mesh.create_box(0.025, duplicate_vertices=False)
+    post = newton.Mesh.create_box(0.025, 0.06, 0.15, duplicate_vertices=False)
+    # Both meshes have the same edge count, so neither is preferred as the sweep probe.
+    probe = _mesh_pair(box, (0.0, 0.0, 0.045))
+    target = _mesh_pair(post, (0.0, 0.11, 0.0))
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, margin=0.0)
+    for probe_first in (True, False):
+        with test.subTest(probe_first=probe_first):
+            builder = newton.ModelBuilder(gravity=wp.vec3(0.0))
+            body = builder.add_body(xform=wp.transform(wp.vec3(-0.2, 0.0, 0.0)))
+            builder.body_qd[body] = (10.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            if probe_first:
+                builder.add_shape_mesh(body, mesh=probe, cfg=cfg)
+                builder.add_shape_mesh(-1, mesh=target, cfg=cfg)
+            else:
+                builder.add_shape_mesh(-1, mesh=target, cfg=cfg)
+                builder.add_shape_mesh(body, mesh=probe, cfg=cfg)
+            model = builder.finalize(device=device)
+            pipeline = newton.CollisionPipeline(model, broad_phase="explicit", speculative_contact_gap_max=0.5)
+            contacts = pipeline.contacts()
+            pipeline.collide(model.state(), contacts, dt=0.03)
+            test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
 
 
 def test_speculative_axial_shapes_reach_triangle_mesh(test, device):
@@ -2001,6 +2032,12 @@ add_function_test(
     TestSpeculativeMeshContacts,
     "test_speculative_mesh_sweep_keeps_opening_clear",
     test_speculative_mesh_sweep_keeps_opening_clear,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSpeculativeMeshContacts,
+    "test_speculative_mesh_sweep_ignores_shape_order",
+    test_speculative_mesh_sweep_ignores_shape_order,
     devices=get_test_devices(),
 )
 add_function_test(

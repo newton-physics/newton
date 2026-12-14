@@ -809,32 +809,43 @@ def create_narrow_phase_primitive_kernel(
                         and wp.length_sq(shape_angular_velocity[shape_a]) == 0.0
                         and wp.length_sq(shape_angular_velocity[shape_b]) == 0.0
                     ):
-                        probe, target = shape_a, shape_b
-                        if shape_edge_range[probe][1] > shape_edge_range[target][1]:
-                            probe, target = shape_b, shape_a
-                        target_mesh = shape_source[target]
                         displacement = (
-                            shape_linear_velocity[probe] - shape_linear_velocity[target]
+                            shape_linear_velocity[shape_a] - shape_linear_velocity[shape_b]
                         ) * collision_update_dt
                         clearance = mesh_search_envelope(
                             shape_base_gap[shape_a] + shape_base_gap[shape_b], data_a[3] + data_b[3]
                         )
-                        if (
-                            target_mesh != wp.uint64(0)
-                            and wp.length_sq(displacement) > 0.0
-                            and not _mesh_sweep_may_contact(
-                                shape_transform[probe],
-                                shape_transform[target],
-                                shape_collision_aabb_lower[probe],
-                                shape_collision_aabb_upper[probe],
-                                shape_collision_aabb_lower[target],
-                                shape_collision_aabb_upper[target],
-                                displacement,
-                                clearance,
-                                target_mesh,
-                            )
-                        ):
-                            continue
+                        if wp.length_sq(displacement) > 0.0:
+                            # Either sweep direction proves separation. Trying both keeps the
+                            # result independent of shape order: a bound spanning an opening
+                            # in one mesh can still pass through the other mesh's gaps.
+                            separated = False
+                            if shape_source[shape_b] != wp.uint64(0):
+                                separated = not _mesh_sweep_may_contact(
+                                    shape_transform[shape_a],
+                                    shape_transform[shape_b],
+                                    shape_collision_aabb_lower[shape_a],
+                                    shape_collision_aabb_upper[shape_a],
+                                    shape_collision_aabb_lower[shape_b],
+                                    shape_collision_aabb_upper[shape_b],
+                                    displacement,
+                                    clearance,
+                                    shape_source[shape_b],
+                                )
+                            if not separated and shape_source[shape_a] != wp.uint64(0):
+                                separated = not _mesh_sweep_may_contact(
+                                    shape_transform[shape_b],
+                                    shape_transform[shape_a],
+                                    shape_collision_aabb_lower[shape_b],
+                                    shape_collision_aabb_upper[shape_b],
+                                    shape_collision_aabb_lower[shape_a],
+                                    shape_collision_aabb_upper[shape_a],
+                                    -displacement,
+                                    clearance,
+                                    shape_source[shape_a],
+                                )
+                            if separated:
+                                continue
                 idx = wp.atomic_add(shape_pairs_mesh_mesh_count, 0, 1)
                 if idx < shape_pairs_mesh_mesh.shape[0]:
                     shape_pairs_mesh_mesh[idx] = wp.vec2i(shape_a, shape_b)
