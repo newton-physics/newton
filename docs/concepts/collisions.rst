@@ -2263,6 +2263,46 @@ non-convex geometry. Enable them with ``is_hydroelastic=True`` on both shapes of
 a pair. See :doc:`hydroelastic` for how they work, how to enable them, and how
 to tune them.
 
+Hydroelastic filter pairs
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. experimental::
+
+   ``ModelBuilder.add_shape_hydroelastic_filter_pair`` and
+   ``Model.shape_hydroelastic_filter_pairs`` may change without the normal
+   deprecation period.
+
+By default every pair of hydroelastic shapes uses hydroelastic contact. To keep
+it for the pairs that need it, such as those of compliant pads, list the other
+pairs with :meth:`~ModelBuilder.add_shape_hydroelastic_filter_pair`. A listed
+pair still collides, but uses ordinary contact.
+
+.. testcode:: hydroelastic
+
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(is_hydroelastic=True, sdf_max_resolution=32)
+
+    pad = builder.add_shape_box(builder.add_body(), hx=0.01, hy=0.01, hz=0.01, cfg=cfg)
+    obj = builder.add_shape_box(builder.add_body(), hx=0.05, hy=0.05, hz=0.05, cfg=cfg)
+    table = builder.add_shape_box(-1, hx=0.5, hy=0.5, hz=0.01, cfg=cfg)
+
+    # pad/object and pad/table use hydroelastic contact, object/table ordinary contact.
+    builder.add_shape_hydroelastic_filter_pair(obj, table)
+
+Like collision filter pairs, the pairs replicate with
+:meth:`~ModelBuilder.replicate` and :meth:`~ModelBuilder.add_builder`, and the
+model exposes them as :attr:`Model.shape_hydroelastic_filter_pairs`. The pairs
+of a replicated builder are stored once, not once per copy. Unlike a collision
+filter pair, a hydroelastic filter pair does not remove the pair from collision
+detection. A pair that involves a shape without ``is_hydroelastic`` has no
+effect, and :meth:`~ModelBuilder.finalize` warns about it. The automatic
+contact capacity counts a listed pair as an ordinary pair.
+
+Add the pairs to the builder before :meth:`~ModelBuilder.finalize`. The model
+exposes them read-only, so changing them requires a new model and a new
+:class:`~newton.CollisionPipeline`. A supplied ``narrow_phase`` is not
+supported.
+
 .. _Contact Material Properties:
 
 Contact Materials

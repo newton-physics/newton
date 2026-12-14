@@ -734,6 +734,10 @@ def transfer_to_model(source_dict: Mapping[str, Any], target_obj, post_load_init
             target_obj._set_shape_collision_filter_pairs(source_value)  # pyright: ignore[reportPrivateUsage]
             continue
 
+        if target_is_model and attr_name == "_shape_hydroelastic_filter_pairs":
+            target_obj._set_shape_hydroelastic_filter_pairs(source_value)  # pyright: ignore[reportPrivateUsage]
+            continue
+
         if target_is_model and attr_name in {
             "shape_contact_pairs",
             "_shape_contact_pairs",
