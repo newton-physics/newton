@@ -298,7 +298,7 @@ class TestMuJoCoSolver(unittest.TestCase):
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "MuJoCo Warp requires CUDA")
     def test_step_state_flags_newton_contacts(self):
-        """Newton contacts without the input body state are placed at MuJoCo's body poses."""
+        """Newton contacts read the input body state, and substeps can still skip the joint push."""
         builder = newton.ModelBuilder()
         builder.add_ground_plane()
         for i in range(3):
@@ -309,11 +309,11 @@ class TestMuJoCoSolver(unittest.TestCase):
         all_flags = (newton.StateFlags.ALL, newton.StateFlags.ALL)
         reference = self._step_frames(model, *all_flags, frames=10, newton_contacts=True)
         self.assertTrue((reference.body_q.numpy()[:, 2] > 0.08).all())
-        joint = newton.StateFlags.JOINT_Q | newton.StateFlags.JOINT_QD
-        for flags in ((newton.StateFlags.NONE, newton.StateFlags.NONE), (joint, joint)):
-            with self.subTest(flags=flags):
-                state = self._step_frames(model, *flags, frames=10, newton_contacts=True)
-                self._assert_states_close(state, reference, atol=1.0e-4)
+        body = newton.StateFlags.BODY
+        state = self._step_frames(model, newton.StateFlags.BODY_Q, body, frames=10, newton_contacts=True)
+        self._assert_states_close(state, reference)
+        with self.assertRaisesRegex(ValueError, "BODY_Q"):
+            self._step_frames(model, newton.StateFlags.JOINT_Q | newton.StateFlags.JOINT_QD, body, newton_contacts=True)
 
 
 class _MuJoCoSolverPropertiesFixture:

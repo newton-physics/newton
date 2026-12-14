@@ -630,9 +630,6 @@ def convert_newton_contacts_to_mjwarp_kernel(
     shape_body: wp.array[int],
     shape_types: wp.array[int],
     body_flags: wp.array[int],
-    # MuJoCo body poses; if given, used instead of body_q
-    mj_xpos: wp.array2d[wp.vec3],
-    mj_xquat: wp.array2d[wp.quat],
     # Model:
     geom_bodyid: wp.array[int],
     body_weldid: wp.array[int],
@@ -784,17 +781,9 @@ def convert_newton_contacts_to_mjwarp_kernel(
         X_wb_a = wp.transform_identity()
         X_wb_b = wp.transform_identity()
         if body_a >= 0:
-            if mj_xpos:
-                w = body_a // bodies_per_world
-                X_wb_a = wp.transform(mj_xpos[w, mj_body_a], quat_wxyz_to_xyzw(mj_xquat[w, mj_body_a]))
-            else:
-                X_wb_a = body_q[body_a]
+            X_wb_a = body_q[body_a]
         if body_b >= 0:
-            if mj_xpos:
-                w = body_b // bodies_per_world
-                X_wb_b = wp.transform(mj_xpos[w, mj_body_b], quat_wxyz_to_xyzw(mj_xquat[w, mj_body_b]))
-            else:
-                X_wb_b = body_q[body_b]
+            X_wb_b = body_q[body_b]
 
         recovery_slot = active_recovery_contact(
             recovery,
@@ -1094,19 +1083,9 @@ def convert_newton_contacts_to_mjwarp_kernel(
         X_wb_a = wp.transform_identity()
         X_wb_b = wp.transform_identity()
         if body_a >= 0:
-            if mj_xpos:
-                mj_body = geom_bodyid[newton_shape_to_mjc_geom[shape_a]]
-                w = body_a // bodies_per_world
-                X_wb_a = wp.transform(mj_xpos[w, mj_body], quat_wxyz_to_xyzw(mj_xquat[w, mj_body]))
-            else:
-                X_wb_a = body_q[body_a]
+            X_wb_a = body_q[body_a]
         if body_b >= 0:
-            if mj_xpos:
-                mj_body = geom_bodyid[newton_shape_to_mjc_geom[shape_b]]
-                w = body_b // bodies_per_world
-                X_wb_b = wp.transform(mj_xpos[w, mj_body], quat_wxyz_to_xyzw(mj_xquat[w, mj_body]))
-            else:
-                X_wb_b = body_q[body_b]
+            X_wb_b = body_q[body_b]
 
         offset_scale_a = safe_div(rigid_contact_margin0[tid] - shape_margin[shape_a], rigid_contact_margin0[tid])
         offset_scale_b = safe_div(rigid_contact_margin1[tid] - shape_margin[shape_b], rigid_contact_margin1[tid])

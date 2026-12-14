@@ -5614,8 +5614,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 attributes the step reads. Leave one out only if nothing changed
                 it since this solver's previous step wrote it or skipped writing
                 it. Without the joint or particle state, MuJoCo continues from
-                its own; without ``BODY_Q``, Newton contacts are placed at
-                MuJoCo's body poses.
+                its own. ``use_mujoco_contacts=False`` requires ``BODY_Q``.
             state_out_flags: :class:`~newton.StateFlags` of the ``state_out``
                 attributes that the caller or the next step reads. The others
                 may keep their previous contents; run :func:`newton.eval_fk`
@@ -5635,6 +5634,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Forward kinematics reads the joint state.
         write_joints = update_body_state or bool(out_flags & _JOINT_STATE_FLAGS)
         write_particles = bool(out_flags & _PARTICLE_STATE_FLAGS)
+        if not (in_flags & StateFlags.BODY_Q or self.use_mujoco_cpu or self.mjw_model.opt.run_collision_detection):
+            raise ValueError(
+                "use_mujoco_contacts=False places Newton contacts at state_in.body_q; include StateFlags.BODY_Q "
+                "in state_in_flags."
+            )
         if (
             not read_joints
             and isinstance(observables, self.Observables)
@@ -5715,10 +5719,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             "contacts is required when use_mujoco_contacts=False "
                             "(MuJoCo Warp does not run its own collision detection)."
                         )
-                    from_mjc_poses = not in_flags & StateFlags.BODY_Q
-                    if from_mjc_poses:
-                        self._mujoco_warp.kinematics(self.mjw_model, self.mjw_data)
-                    self._convert_contacts_to_mjwarp(self.model, state_in, contacts, from_mjc_poses=from_mjc_poses)
+                    self._convert_contacts_to_mjwarp(self.model, state_in, contacts)
                 self._mujoco_warp_step()
                 if observables is not None and observables.is_requested(self.ObservableKind.OVERFLOW):
                     # Pipeline overflow is relevant only when Newton supplies collision input.
@@ -6236,9 +6237,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _convert_contacts_to_mjwarp(
-        self, model: Model, state_in: State, contacts: Contacts, from_mjc_poses: bool = False
-    ):
+    def _convert_contacts_to_mjwarp(self, model: Model, state_in: State, contacts: Contacts):
         if self._use_speculative_contacts:
             # The conversion fast path reuses material properties. Restore
             # them before conversion, retaining dim=1 until contact forces
@@ -6317,12 +6316,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             convert_newton_contacts_to_mjwarp_kernel,
             dim=(launch_dim,),
             inputs=[
-                None if from_mjc_poses else state_in.body_q,
+                state_in.body_q,
                 model.shape_body,
                 model.shape_type,
                 model.body_flags,
-                self.mjw_data.xpos if from_mjc_poses else None,
-                self.mjw_data.xquat if from_mjc_poses else None,
                 self.mjw_model.geom_bodyid,
                 self.mjw_model.body_weldid,
                 self.mjw_model.body_dofnum,
