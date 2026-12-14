@@ -17,16 +17,33 @@ from newton.solvers.experimental import slots
 
 
 @wp.kernel(enable_backward=False)
-def _claim(pool: slots.SlotPool, rows: wp.array[int]):
+def _claim(pool: slots.SlotPool, rows: wp.array[slots.SlotHandle]):
     i = wp.tid()
     rows[i] = slots.acquire(pool)
 
 
 @wp.kernel(enable_backward=False)
-def _remove(pool: slots.SlotPool, result: wp.array[bool]):
-    result[0] = slots.release(pool, 1)
-    result[1] = slots.release(pool, 1)
-    result[2] = slots.release(pool, 0)
+def _remove(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], result: wp.array[bool]):
+    for i in range(3):
+        if handles[i].row == 1:
+            result[0] = slots.release(pool, handles[i])
+            result[1] = slots.release(pool, handles[i])
+            result[2] = slots.is_live(pool, handles[i])
+
+
+@wp.kernel(enable_backward=False)
+def _claim_pairs(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], ok: wp.array[bool]):
+    i = wp.tid()
+    ok[i] = slots.acquire_many(pool, 2, handles, 2 * i)
+
+
+@wp.kernel(enable_backward=False)
+def _toggle(pool: slots.SlotPool, saved: wp.array[slots.SlotHandle], requested: wp.array[bool]):
+    if requested[0]:
+        if not slots.is_live(pool, saved[0]):
+            saved[0] = slots.acquire(pool)
+    else:
+        slots.release(pool, saved[0])
 
 
 class TestSteelLargeWorld(unittest.TestCase):
@@ -245,16 +262,22 @@ class TestSteelLargeWorld(unittest.TestCase):
         state, out = m.state(), m.state()
         ctrl = m.control()
         active = wp.ones(1, dtype=bool, device=m.device)
+        pool = slots.TemplatePool(0, 1, m.device)
+        saved = wp.zeros(1, dtype=slots.SlotHandle, device=m.device)
+        requested = wp.zeros_like(active)
         pipe.collide(state, contacts)
         self.assertEqual(contacts.rigid_contact_count.numpy()[0], 1)
         solver.step(state, out, ctrl, contacts, 0.01)
         with wp.ScopedCapture(device=m.device) as capture:
+            wp.launch(_toggle, dim=1, inputs=[pool.data, saved, requested], device=m.device)
+            pool.commit(active)
             solver.set_articulation_activity(state, active)
             pipe.collide(state, contacts)
             solver.step(state, out, ctrl, contacts, 0.01)
         for present in (False, False, True, True, False, True):
-            active.fill_(present)
+            requested.fill_(present)
             wp.capture_launch(capture.graph)
+            self.assertEqual(active.numpy()[0], present)
             self.assertEqual(m.shape_collision_group.numpy()[0], 7 if present else 0)
             self.assertEqual(contacts.rigid_contact_count.numpy()[0], int(present))
             if not present:
@@ -265,20 +288,44 @@ class TestSteelLargeWorld(unittest.TestCase):
             with self.subTest(device=device):
                 pool = slots.TemplatePool(1, 2, device)
                 active = wp.ones(3, dtype=bool, device=device)
-                rows = wp.empty(3, dtype=int, device=device)
+                rows = wp.empty(3, dtype=slots.SlotHandle, device=device)
+                next_row = wp.empty(1, dtype=slots.SlotHandle, device=device)
                 result = wp.empty(3, dtype=bool, device=device)
                 pool.commit(active)
                 np.testing.assert_array_equal(active.numpy(), [True, False, False])
                 wp.launch(_claim, dim=3, inputs=[pool.data, rows], device=device)
-                np.testing.assert_array_equal(np.sort(rows.numpy()), [-1, 1, 2])
-                wp.launch(_remove, dim=1, inputs=[pool.data, result], device=device)
+                np.testing.assert_array_equal(np.sort(rows.numpy()["row"]), [-1, 1, 2])
+                wp.launch(_remove, dim=1, inputs=[pool.data, rows, result], device=device)
                 np.testing.assert_array_equal(result.numpy(), [True, False, False])
-                wp.launch(_claim, dim=1, inputs=[pool.data, rows], device=device)
-                self.assertEqual(rows.numpy()[0], -1)
+                wp.launch(_claim, dim=1, inputs=[pool.data, next_row], device=device)
+                self.assertEqual(next_row.numpy()["row"][0], -1)
                 pool.commit(active)
                 np.testing.assert_array_equal(active.numpy(), [True, False, True])
-                wp.launch(_claim, dim=1, inputs=[pool.data, rows], device=device)
-                self.assertEqual(rows.numpy()[0], 1)
+                wp.launch(_claim, dim=1, inputs=[pool.data, next_row], device=device)
+                self.assertEqual(next_row.numpy()["row"][0], 1)
+                # Neither a duplicate release nor a stale handle may remove the new occupant.
+                wp.launch(_remove, dim=1, inputs=[pool.data, rows, result], device=device)
+                np.testing.assert_array_equal(result.numpy(), False)
+                pool.commit(active)
+                np.testing.assert_array_equal(active.numpy(), True)
+
+    def test_atomic_reservations(self):
+        """An oversubscribed batch cannot take the last slot away from a smaller request."""
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                pool = slots.TemplatePool(0, 17, device)
+                handles = wp.zeros(32, dtype=slots.SlotHandle, device=device)
+                ok = wp.empty(16, dtype=bool, device=device)
+                wp.launch(_claim_pairs, dim=16, inputs=[pool.data, handles, ok], device=device)
+                accepted = ok.numpy()
+                self.assertEqual(accepted.sum(), 8)
+                allocated = handles.numpy()["row"].reshape(-1, 2)[accepted]
+                np.testing.assert_array_equal(np.sort(allocated.ravel()), np.arange(16))
+                wp.launch(_claim, dim=1, inputs=[pool.data, handles], device=device)
+                self.assertEqual(handles.numpy()["row"][0], 16)
+                active = wp.empty(17, dtype=bool, device=device)
+                pool.commit(active)
+                np.testing.assert_array_equal(active.numpy(), True)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_capture_grasp(self):

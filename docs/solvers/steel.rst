@@ -93,12 +93,20 @@ example manages the last eight instances. They begin inactive.
    pool.commit(active)
    solver.set_articulation_activity(state, active)
 
-In a Warp kernel use ``slots.acquire(pool.data)`` with the device pool passed
-as a kernel argument. A result of -1 means the pool is full. Populate the
-selected joint coordinates, velocities and controls. Use ``slots.release``
-to remove an instance. Commit the pool and apply the activity mask before
-the next SAP or all-pairs collision pass. Released rows are reusable only
-after commit. Discard stale handles and enable new attachments explicitly.
+Pass ``pool.data`` as the ``pool`` argument of a Warp kernel. Use
+``handle = slots.acquire(pool)`` to allocate an instance. A negative
+``handle.row`` means the pool is full. For a group of instances of the same
+template, ``slots.acquire_many(pool, count, handles, offset)`` writes all
+the handles starting at the given offset or returns false without reserving
+any rows. Allocate ``handles`` with ``dtype=slots.SlotHandle``.
+
+Initialize the selected joint coordinates, velocities and controls. Keep
+the handle with its original pool. Check ``slots.is_live(pool, handle)``
+before using a retained row index. In a separate launch, remove an instance
+with ``slots.release(pool, handle)``. Duplicate and stale releases return
+false. Commit the pool and apply the activity mask before the next SAP or
+all-pairs collision pass. Released rows are reusable after that boundary.
+Enable new attachments explicitly.
 
 Use a dedicated model because activation edits collision groups. Apply the
 first mask before capturing a solver step or include the edit in the graph.
