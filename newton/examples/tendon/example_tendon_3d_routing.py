@@ -180,9 +180,6 @@ class Example:
                     mu=drive_mu,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis_z,
-                    compliance=1.0e-5,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=p2,
@@ -192,9 +189,6 @@ class Example:
                     mu=drive_mu,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis_z,
-                    compliance=1.0e-5,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=p3,
@@ -204,20 +198,17 @@ class Example:
                     mu=drive_mu,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis_z,
-                    compliance=1.0e-5,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=right,
                     guide_type=TendonGuideType.ANCHOR,
                     offset=(0.0, 0.0, 0.12),
                     axis=(0.0, 1.0, 0.0),
-                    compliance=1.0e-5,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
-            ]
+            ],
+            # Match the original segment parameters at the mean initial free length (1.846 m).
+            compliance=1.0e-5 / 1.846,
+            damping=0.1 * 1.846,
         )
 
         builder.add_ground_plane()

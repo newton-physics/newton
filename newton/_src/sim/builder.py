@@ -2086,6 +2086,10 @@ class ModelBuilder:
         """Names of authored tendon routes."""
         self.tendon_world: list[int] = []
         """Owning world of each tendon route."""
+        self.tendon_compliance: list[float] = []
+        """Uniform tendon compliance 1/EA [1/N]."""
+        self.tendon_damping: list[float] = []
+        """Axial viscosity times cross-sectional area [N·s]."""
         self.tendon_start: list[int] = []
         """Start index into guide arrays for each tendon."""
         self.tendon_guide_body: list[int] = []
@@ -2106,12 +2110,8 @@ class ModelBuilder:
         """Local-frame offset of the cable plane center on each body [m]."""
         self.tendon_guide_axis: list[tuple[float, float, float]] = []
         """Local-frame normal of the cable plane on each body."""
-        self.tendon_segment_compliance: list[float] = []
-        """Compliance [m/N] for each tendon segment."""
-        self.tendon_segment_damping: list[float] = []
-        """Damping coefficient [N·s/m] for each tendon segment."""
-        self.tendon_segment_rest_length: list[float] = []
-        """Initial rest length [m] for each tendon segment."""
+        self.tendon_segment_material_length: list[float] = []
+        """Authored unstretched length [m] of each incoming tendon segment; negative requests automatic measurement."""
 
         # triangles
         self.tri_indices: list[tuple[int, int, int]] = []
@@ -2597,7 +2597,7 @@ class ModelBuilder:
     @property
     def tendon_segment_count(self) -> int:
         """Number of incoming straight spans across all tendon routes."""
-        return len(self.tendon_segment_rest_length)
+        return len(self.tendon_segment_material_length)
 
     @property
     def shape_collision_filter_pairs(self) -> list[tuple[int, int]]:
@@ -8379,11 +8379,17 @@ class ModelBuilder:
         return joint_id
 
     def add_tendon(
-        self, route: Sequence[TendonGuide], *, label: str | None = None, custom_attributes: dict[str, Any] | None = None
+        self,
+        route: Sequence[TendonGuide],
+        *,
+        compliance: float = 0.0,
+        damping: float = 0.0,
+        label: str | None = None,
+        custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Add a complete experimental massless routed tendon atomically.
 
-        Each guide after the first owns the incoming span's material parameters.
+        Each guide after the first can specify the material length of its incoming segment.
         All guides must belong to one simulation world. A guide with ``body=-1``
         is fixed in world space and belongs to :attr:`current_world`. Roller guides
         may be dynamic only when internal and not adjacent to another dynamic guide.
@@ -8398,6 +8404,9 @@ class ModelBuilder:
 
         Args:
             route: At least two ordered guides. The first and last must be anchors.
+            compliance: Axial strain per unit tension (1/EA) [1/N]. Zero requests an inextensible
+                tendon (the default).
+            damping: Axial damping force per unit strain rate [N·s]. Must be zero for an inextensible tendon.
             label: Tendon name; defaults to ``tendon_{index}``.
             custom_attributes: Values of declared ``TENDON``-frequency attributes.
                 Guide and incoming-span attributes are supplied on each :class:`TendonGuide`.
@@ -8414,6 +8423,14 @@ class ModelBuilder:
         route = tuple(route)
         if len(route) < 2:
             raise ValueError("A tendon requires at least two route guides")
+        compliance = float(compliance)
+        if compliance != 0.0 and not np.finfo(np.float32).tiny <= compliance <= float(np.finfo(np.float32).max):
+            raise ValueError("Tendon compliance must be zero or a finite positive float32 normal value [1/N]")
+        damping = float(damping)
+        if not 0.0 <= damping <= float(np.finfo(np.float32).max):
+            raise ValueError("Tendon damping must be finite and non-negative [N·s]")
+        if damping > 0.0 and compliance == 0.0:
+            raise ValueError("Positive tendon damping requires positive tendon compliance")
 
         # Validate every custom-attribute batch before mutating the builder.
         batches = [(self.tendon_count, dict(custom_attributes or {}), Model.AttributeFrequency.TENDON)]
@@ -8485,25 +8502,19 @@ class ModelBuilder:
             for name, raw_value in (
                 ("radius", guide.radius),
                 ("friction coefficient", guide.mu),
-                ("compliance", guide.compliance),
-                ("damping", guide.damping),
-                ("rest length", guide.rest_length),
+                ("material length", guide.material_length),
             ):
                 try:
                     value = float(raw_value)
                 except (TypeError, ValueError, OverflowError) as error:
                     raise ValueError(f"Tendon {name} must be finite") from error
-                if not math.isfinite(value) or (name != "rest length" and value < 0.0):
+                if not math.isfinite(value) or (name != "material length" and value < 0.0):
                     raise ValueError(f"Tendon {name} must be finite and non-negative")
                 values[name] = value
             if guide_type == TendonGuideType.ROLLER and values["radius"] == 0.0:
                 raise ValueError("ROLLER tendon guides require a positive radius")
-            if index == 0 and (
-                values["compliance"] != 0.0 or values["damping"] != 0.0 or values["rest length"] != -1.0
-            ):
-                raise ValueError(
-                    "The first tendon guide has no incoming segment; leave its material parameters at defaults"
-                )
+            if index == 0 and values["material length"] != -1.0:
+                raise ValueError("The first tendon guide has no incoming segment; leave material_length at its default")
             try:
                 offset = tuple(float(value) for value in guide.offset)
                 axis = tuple(float(value) for value in guide.axis)
@@ -8534,15 +8545,15 @@ class ModelBuilder:
                     dynamic=guide.dynamic,
                     offset=offset,
                     axis=axis,
-                    compliance=values["compliance"],
-                    damping=values["damping"],
-                    rest_length=values["rest length"],
+                    material_length=values["material length"],
                 )
             )
 
         tendon_idx = len(self.tendon_start)
         self.tendon_label.append(label or f"tendon_{tendon_idx}")
         self.tendon_world.append(tendon_world)
+        self.tendon_compliance.append(compliance)
+        self.tendon_damping.append(damping)
         self.tendon_start.append(len(self.tendon_guide_body))
         for index, guide in enumerate(normalized):
             self.tendon_guide_body.append(guide.body)
@@ -8555,9 +8566,7 @@ class ModelBuilder:
             self.tendon_guide_offset.append(guide.offset)
             self.tendon_guide_axis.append(guide.axis)
             if index > 0:
-                self.tendon_segment_compliance.append(guide.compliance)
-                self.tendon_segment_damping.append(guide.damping)
-                self.tendon_segment_rest_length.append(guide.rest_length)
+                self.tendon_segment_material_length.append(guide.material_length)
         for index, attributes, frequency in batches:
             self._process_custom_attributes(index, attributes, frequency)
         return tendon_idx
@@ -17327,8 +17336,10 @@ class ModelBuilder:
             tendon_count = len(self.tendon_start)
             m.tendon_label = list(self.tendon_label)
             m.tendon_world = wp.array(self.tendon_world, dtype=int)
+            m.tendon_compliance = wp.array(self.tendon_compliance, dtype=float)
+            m.tendon_damping = wp.array(self.tendon_damping, dtype=float)
             guide_count = len(self.tendon_guide_body)
-            seg_count = len(self.tendon_segment_rest_length)
+            seg_count = len(self.tendon_segment_material_length)
 
             if tendon_count > 0:
                 tendon_end = [*self.tendon_start[1:], guide_count]
@@ -17353,14 +17364,8 @@ class ModelBuilder:
                 m.tendon_guide_flags = wp.array(self.tendon_guide_flags, dtype=wp.int32)
                 m.tendon_guide_offset = wp.array(self.tendon_guide_offset, dtype=wp.vec3)
                 m.tendon_guide_axis = wp.array(self.tendon_guide_axis, dtype=wp.vec3)
-                m.tendon_segment_compliance = wp.array(
-                    self.tendon_segment_compliance, dtype=wp.float32, requires_grad=requires_grad
-                )
-                m.tendon_segment_damping = wp.array(
-                    self.tendon_segment_damping, dtype=wp.float32, requires_grad=requires_grad
-                )
-                m.tendon_segment_rest_length = wp.array(
-                    self.tendon_segment_rest_length, dtype=wp.float32, requires_grad=requires_grad
+                m.tendon_segment_material_length = wp.array(
+                    self.tendon_segment_material_length, dtype=wp.float32, requires_grad=requires_grad
                 )
 
             m.tendon_count = tendon_count
