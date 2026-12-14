@@ -114,14 +114,12 @@ can inherit ``model.vbd`` settings.
      - Rarely; DAT damping with a query radius you cannot raise.
      - Values near 1 leave no safety for detection error.
    * - ``particle_adaptive_initialization`` (False)
-     - Starting point of each step's particle iteration: the inertial target,
-       or, when enabled, a guess that leaves out the part of gravity and
-       external acceleration that contacts, springs and attachments carried in
-       the previous step.
-     - Cloth resting or sliding on supports with friction jitters or creeps
-       too slowly at low iterations; see :ref:`vbd-jitter-pipeline`.
-     - Keeps one force per particle across steps. Particles held only by the
-       surrounding cloth still start at the inertial target.
+     - Predict the initial displacement from current contact gaps, masses,
+       stiffnesses and friction.
+     - Try this when resting cloth jitters or sliding cloth creeps too slowly
+       at low iteration counts. See :ref:`vbd-jitter-pipeline`.
+     - Adds contact sweeps and scratch space proportional to the candidate
+       capacities. Dynamic rigid bodies participate in the regular solve only.
    * - ``particle_enable_self_contact`` (False)
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
@@ -890,13 +888,11 @@ Work through these steps in order and stop at the first one that fixes it.
 3. If it is still not fixed, or there is no contact, increase the elasticity
    damping: bending damping :attr:`edge_kd <newton.Model.edge_bending_properties>` for cloth, tet damping :attr:`k_damp <newton.Model.tet_materials>` for
    soft bodies.
-4. If resting or slowly sliding layers jitter and the jitter goes away without
-   friction, the friction is stiffer than the iterations can resolve. Enable
-   ``particle_adaptive_initialization``, so that resting particles do not start
-   every step sunk into their support by gravity; the tangential part of that
-   sag is what the friction resists. Raising ``friction_epsilon`` also calms the
-   jitter, but it changes the model: static friction then holds less, which
-   changes grasps and folds.
+4. If the jitter decreases when you disable friction, try
+   ``particle_adaptive_initialization=True``. A contact prediction can reduce
+   the initial penetration and the frictional slip that the iterations must
+   correct. Check the result at your chosen time step and iteration count.
+   Raising ``friction_epsilon`` changes the friction law and may weaken a grasp.
 5. Increasing the iterations or the collision detection frequency also helps,
    but both increase the computational cost. Only use them as the last resort.
    Iterations: ``iterations``. Detection frequency: set the self-contact slot

@@ -385,34 +385,31 @@ of one colour can be in contact; they then update in Jacobi fashion. The
 update is Gauss-Seidel across colours and Jacobi inside a colour. Rigid blocks
 are solved before particle blocks in every iteration.
 
-The particle iteration starts at the inertial target
+The particle iteration normally starts at the inertial target
 :math:`\mathbf{y} = \mathbf{x} + h\,\mathbf{v} + h^2\,\mathbf{a}`, where
-:math:`\mathbf{a}` is gravity plus the external force over the mass. With a
-finite iteration count the result depends on this starting point. A particle
-that rests on a support starts :math:`h^2 |\mathbf{a}|` inside it, and the
-iterations must lift it back; where the support is inclined, as on a fold or a
-slope, this lift has a tangential part that friction resists. With stiff
-friction the iterations then end with slips in arbitrary directions, which show
-as jitter and as wrong creep speeds.
-``particle_adaptive_initialization=True`` starts the iteration at
-:math:`\mathbf{x} + h\,\mathbf{v} + h^2 s\,\mathbf{a}` instead, where
-:math:`s` is the part of :math:`\mathbf{a}` that nothing supports. The support is
-the force :math:`\mathbf{f}` that contacts, springs and attachments applied to
-the particle in the last iteration of the previous step:
-:math:`s = \operatorname{clamp}(1 + \mathbf{f} \cdot \mathbf{a} /
-(m\,|\mathbf{a}|^2),\ 0,\ 1)`. A particle that rests on a support gets
-:math:`s = 0`; a falling or swinging particle, or one held only by triangle or
-tetrahedron elasticity, gets :math:`s = 1` and starts at :math:`\mathbf{y}` as
-before. Explicit springs count as support, like contacts. The VBD paper's
-adaptive initialization estimates :math:`s` from the acceleration of the
-previous step instead; with a truncated solve that estimate feeds back into the
-next guess, and a particle released from rest keeps starting without gravity
-and stalls. The iteration also starts at :math:`\mathbf{y}` when
-:math:`\mathbf{a}` is zero, on the first step, on the first step after
-:meth:`~newton.solvers.SolverVBD.reset`, and with zero ``iterations``; a coupled solver that repeats a step
-restores the support of the first pass. Particles held only by the surrounding
-cloth, for example between the contacts of a folded layer, count as unsupported.
-The objective, and with it the minimizer, is unchanged.
+:math:`\mathbf{a}` is gravity plus the external force divided by the mass.
+For a particle resting on an incline this guess penetrates the surface.
+At low iteration counts, correcting the penetration against friction can
+distort the steady sliding speed.
+
+With ``particle_adaptive_initialization=True``, the solver predicts an
+initial displacement from current self-contact pairs and contacts with
+static and kinematic shapes. Each row uses its signed gap, contact normal,
+inverse masses, local stiffness and the regularized Coulomb friction law.
+For example, a single particle of mass :math:`m` with predicted normal
+displacement :math:`u` toward a stationary plane (negative for approach)
+and gap :math:`g` receives a correction
+:math:`\max(0, -(g+u)/(1 + m/(k h^2)))` for quadratic stiffness :math:`k`.
+For a barrier, the predictor uses the local gradient and curvature.
+Self-contact rows distribute opposite impulses to the two features.
+
+The predictor performs four relaxed Jacobi sweeps, or 32 with self-contact
+to propagate support between layers. Its scratch space scales with the
+contact buffer capacities. The full VBD iterations handle elasticity,
+springs, attachments, damping and two-way rigid dynamics. The inertial
+target and objective are unchanged. No support estimate carries over
+between steps. Without a contact or with zero iterations, particles start
+at the inertial target. The usual DAT limits still apply.
 
 The real call tree, with the control flow written out:
 
@@ -420,7 +417,8 @@ The real call tree, with the control flow written out:
 
    SolverVBD.step(state_in, state_out, control, contacts, dt)
      _initialize_rigid_bodies   -> forward_step_rigid_bodies   (predicted poses)
-     _initialize_particles      -> forward_step                (predicted positions y)
+     _initialize_particles      -> forward_step                (inertial target y)
+                                -> optional contact prediction, then DAT
      _initialize_particle_body_attachments -> step_particle_body_attachment_lambda_rho
                                 (attachment rho from the endpoints' support; retained
                                  multipliers scaled by 0.999 by default)
