@@ -2123,11 +2123,13 @@ class SolverSteel(SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_friction` (default 0). ``F`` [N] and ``T`` [N·m] are the force and the torque
           about the child body's center of mass that the joint transmits to its child's subtree under the step's
           free dynamics: gravity, applied body and joint forces, velocity-dependent terms and the resulting
-          accelerations, before contacts, limits, friction and ``drive_mode="rows"`` drives act. ``T`` keeps its
-          component about the joint axis, so a joint's own applied effort raises its friction. This is the joint
-          friction law of PhysX articulations before PhysX 5.6, and the sum mixes units as it does there. USD
-          reads it only from an explicitly authored ``newton:steel:jointFrictionLoadCoefficient``, not from
-          ``physxJoint:jointFriction``, because the rows interact with drives differently from PhysX.
+          accelerations, before contacts, limits, friction and ``drive_mode="rows"`` drives act. The
+          velocity-dependent terms are those of the start-of-step velocity; the delayed correction of
+          ``velocity_terms_theta`` does not enter the load. ``T`` keeps its component about the joint axis, so a
+          joint's own applied effort raises its friction. This is the joint friction law of PhysX articulations
+          before PhysX 5.6, and the sum mixes units as it does there. USD reads it only from an explicitly
+          authored ``newton:steel:jointFrictionLoadCoefficient``, not from ``physxJoint:jointFriction``, because the
+          rows interact with drives differently from PhysX.
 
           .. experimental::
 
