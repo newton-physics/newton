@@ -63,7 +63,7 @@ _warp_support = create_warp_cooperative_support(support_map)
 
 @wp.kernel
 def _warp_support_kernel(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     directions: wp.array[wp.vec3],
     warp_result: wp.array[wp.vec3],
     serial_result: wp.array[wp.vec3],
