@@ -221,12 +221,17 @@ Tetrahedral elasticity
 Style3D supports co-rotational tetrahedral elasticity with a
 volume-preserving projection. Build tetrahedra with
 :meth:`~newton.ModelBuilder.add_tetrahedron`, :meth:`~newton.ModelBuilder.add_soft_grid`, or
-:meth:`~newton.ModelBuilder.add_soft_mesh`; the solver consumes the standard
-``tet_indices``, ``tet_poses``, and ``tet_materials`` model arrays. The existing surface collision path requires surface triangles and edges,
-along with
-:meth:`~newton.solvers.SolverStyle3D.register_custom_attributes` and the corresponding cloth
-attributes. Models containing only tetrahedra without surface topology are
-not supported by this integration. Disable surface stiffness when only volumetric elasticity is desired.
+:meth:`~newton.ModelBuilder.add_soft_mesh`. The solver consumes the standard
+``tet_indices``, ``tet_poses``, and ``tet_materials`` model arrays. Include surface
+triangles and edges for collision handling and call
+:meth:`~newton.solvers.SolverStyle3D.register_custom_attributes` before building
+the model. Models without surface topology are unsupported.
+
+Keep the default ``edge_ke=0.0`` on soft grids and meshes. These builders
+generate surface edges without the rest areas and cotangents required by
+Style3D bending. The solver raises ``ValueError`` at construction if an
+interior edge has nonzero bending stiffness and lacks valid
+``style3d.edge_rest_area`` or ``style3d.edge_bending_cot`` data.
 
 The elastic energy per element is
 ``V * mu * ||F - R||^2 + 1.5 * V * lambda * ||F - Q||^2``, where ``R`` is

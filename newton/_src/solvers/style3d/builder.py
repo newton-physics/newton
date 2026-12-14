@@ -192,6 +192,10 @@ def _compute_max_neighbors(num_verts, tri_indices, edge_indices, tet_indices=Non
     return int(np.bincount(connections // num_verts).max(initial=0))
 
 
+class _PDMatrixOverflow(ValueError):
+    """Signal that assembly can be retried with more neighbor slots."""
+
+
 class PDMatrixBuilder:
     """Helper class for building Projective Dynamics (PD) matrix in sparse ELL format."""
 
@@ -208,7 +212,7 @@ class PDMatrixBuilder:
         """Reject incomplete matrices instead of silently dropping connections."""
         vertex = int((self._overflow if overflow is None else overflow).numpy()[0]) - 1
         if vertex >= 0:
-            raise ValueError(f"PD matrix capacity {self.max_neighbors} exceeded at vertex {vertex}.")
+            raise _PDMatrixOverflow(f"PD matrix capacity {self.max_neighbors} exceeded at vertex {vertex}.")
 
     def add_stretch_constraints(
         self,
@@ -256,11 +260,24 @@ class PDMatrixBuilder:
         edge_inds = np.array(edge_indices).reshape(-1, 4)
         edge_area = np.array(edge_rest_area)
         edge_prop = np.array(edge_bending_properties).reshape(-1, 2)
-        edge_stiff = np.zeros(num_edge, dtype=np.float32)
-        active = edge_prop[:, 0] != 0.0
-        edge_stiff[active] = edge_prop[active, 0] * (3.0 / edge_area[active])
-
         bend_cot = np.array(edge_bending_cot).reshape(-1, 4)
+        # Only interior edges with nonzero stiffness participate in the bending force.
+        active = (edge_inds[:, 0] >= 0) & (edge_inds[:, 1] >= 0) & (edge_prop[:, 0] != 0.0)
+        areas = edge_area[active]
+        cots = bend_cot[active]
+        if (
+            not np.all(np.isfinite(areas) & (areas > 0.0))
+            or not np.all(np.isfinite(cots))
+            or np.any(np.all(cots == 0.0, axis=1))
+        ):
+            raise ValueError(
+                "Style3D bending requires finite, positive edge_rest_area and valid edge_bending_cot data. "
+                "Use edge_ke=0.0 for soft meshes and grids without Style3D bending data."
+            )
+        edge_stiff = np.zeros(num_edge, dtype=np.float32)
+        edge_stiff[active] = edge_prop[active, 0] * (3.0 / areas)
+
+        bend_cot[~active] = 0.0
         bend_weight = np.zeros(shape=(num_edge, 4), dtype=np.float32)
 
         # Compute per-vertex weights using cotangent terms

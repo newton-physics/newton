@@ -305,6 +305,28 @@ def test_tet_volume_projection_compression(test, device):
     np.testing.assert_allclose(forces[1:], 0.5 * (np.eye(3) - deformation), atol=1.0e-6)
 
 
+def test_tet_surface_bending_without_rest_data(test, device):
+    """Reject nonzero surface bending when a soft mesh lacks Style3D bending data."""
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    builder.add_soft_mesh(
+        pos=wp.vec3(0.0),
+        rot=wp.quat_identity(),
+        scale=1.0,
+        vel=wp.vec3(0.0),
+        vertices=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
+        indices=[0, 1, 2, 3],
+        density=1.0,
+        edge_ke=1.0,
+    )
+    model = builder.finalize(device=device)
+    with test.assertRaisesRegex(ValueError, "edge_rest_area.*edge_ke"):
+        newton.solvers.SolverStyle3D(model)
+    model.style3d.edge_rest_area.fill_(1.0)
+    with test.assertRaisesRegex(ValueError, "edge_bending_cot.*edge_ke"):
+        newton.solvers.SolverStyle3D(model)
+
+
 def test_tet_volume_projection_rotated_history(test, device):
     """Keep the previous stretches competitive without introducing internal torque."""
     c, s = np.cos(0.05), np.sin(0.05)
@@ -1939,6 +1961,13 @@ devices = get_test_devices()
 
 add_function_test(
     TestSolverStyle3D, "test_tet_volume_projection_compression", test_tet_volume_projection_compression, devices=devices
+)
+add_function_test(
+    TestSolverStyle3D,
+    "test_tet_surface_bending_without_rest_data",
+    test_tet_surface_bending_without_rest_data,
+    devices=devices,
+    check_output=False,
 )
 add_function_test(
     TestSolverStyle3D,

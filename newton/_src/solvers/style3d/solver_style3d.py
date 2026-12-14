@@ -16,7 +16,7 @@ from ...exceptions import NewtonDeprecationWarning
 from ...sim import Contacts, Control, Model, ModelBuilder, State, StateFlags
 from ..solver import SolverBase
 from .affine_body import AffineBody
-from .builder import PDMatrixBuilder, _compute_max_neighbors
+from .builder import PDMatrixBuilder, _compute_max_neighbors, _PDMatrixOverflow
 from .collision import Collision
 from .contact import Contact
 from .kernels import (
@@ -1060,7 +1060,7 @@ class SolverStyle3D(SolverBase):
 
             try:
                 pd_matrix_builder = assemble(32)
-            except ValueError:
+            except _PDMatrixOverflow:
                 # Only overflowing meshes pay for counting surface and tetrahedral connections.
                 if self._particle_count > 0:
                     max_neighbors = _compute_max_neighbors(
