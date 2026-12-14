@@ -8833,6 +8833,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 elif shape_type[shape] == GeoType.CONE:
                     add_cone_asset(int(shape))
 
+        static_mjc_bodies = {-1}
+
         def add_geoms(newton_body_id: int):
             body = mj_bodies[body_mapping[newton_body_id]]
             shapes = export_body_shapes.get(newton_body_id)
@@ -8886,7 +8888,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     site_mapping[shape] = name
                     continue
 
-                if stype == GeoType.PLANE and newton_body_id != -1:
+                if stype == GeoType.PLANE and newton_body_id not in static_mjc_bodies:
                     raise ValueError("Planes can only be attached to static bodies")
                 geom_params = {
                     "type": geom_type_mapping[stype],
@@ -9224,6 +9226,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # MuJoCo bodies, not loop constraints or synthetic Newton articulations.
         for j in joints_static_roots:
             _, _, child, _, _, _ = add_body_from_joint(int(j), mocap=None)
+            static_mjc_bodies.add(child)
             add_geoms(child)
 
         # Add articulation joints and standalone dynamic roots.
@@ -9342,6 +9345,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 kinematic_mocap_root_joints.append(int(j))
                 worlds = model.world_count if separate_worlds else 1
                 self._total_unmapped_joint_coords += worlds * int(joint_q_start_np[j + 1] - joint_q_start_np[j])
+                static_mjc_bodies.add(child)
                 add_geoms(child)
                 continue
             if (
@@ -9368,6 +9372,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             joint_mjc_dof_start[j] = num_dofs
             joint_mjc_qpos_start[j] = num_qpos
+            mjc_joints_before = num_mjc_joints
 
             if j_type == JointType.FREE:
                 if parent != -1:
@@ -9746,6 +9751,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             elif j_type != JointType.FIXED:
                 raise NotImplementedError(f"Joint type {j_type} is not supported yet")
 
+            if parent in static_mjc_bodies and num_mjc_joints == mjc_joints_before:
+                static_mjc_bodies.add(child)
             add_geoms(child)
 
         def get_body_name(body_idx: int) -> str:

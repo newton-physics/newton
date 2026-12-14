@@ -17431,5 +17431,195 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                 np.testing.assert_allclose(states[0].body_qd.numpy()[0], np.zeros(6), atol=1.0e-5)
 
 
+@requires(*MUJOCO_MODULES)
+class TestMuJoCoStaticBodyPlanes(unittest.TestCase):
+    """Planes attached to static and zero-DOF kinematic bodies."""
+
+    DT = 0.01
+
+    @staticmethod
+    def _step(model, solver, steps: int, *, use_newton_contacts: bool = False, on_step=None):
+        state_in, state_out = model.state(), model.state()
+        control = model.control()
+        pipeline = newton.CollisionPipeline(model) if use_newton_contacts else None
+        contacts = pipeline.contacts() if pipeline is not None else None
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state_in)
+        for i in range(steps):
+            if on_step is not None:
+                on_step(i, state_in)
+            if pipeline is not None:
+                pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, control, contacts, TestMuJoCoStaticBodyPlanes.DT)
+            state_in, state_out = state_out, state_in
+        return state_in
+
+    def test_plane_on_static_and_nested_bodies(self):
+        """MJCF planes on static world-fixed and nested fixed bodies collide at the body pose."""
+        cases = (
+            (
+                "single_static",
+                """
+                <mujoco>
+                  <worldbody>
+                    <body name="floor" pos="0 0 0.5">
+                      <geom type="plane" size="2 2 0.1"/>
+                    </body>
+                    <body name="ball" pos="0 0 0.9">
+                      <freejoint/>
+                      <geom type="sphere" size="0.1" mass="1.0"/>
+                    </body>
+                  </worldbody>
+                </mujoco>
+                """,
+                1,
+            ),
+            (
+                "nested_static",
+                """
+                <mujoco>
+                  <worldbody>
+                    <body name="parent" pos="0 0 0.2">
+                      <body name="child" pos="0 0 0.3">
+                        <geom type="plane" size="2 2 0.1"/>
+                      </body>
+                    </body>
+                    <body name="ball" pos="0 0 0.9">
+                      <freejoint/>
+                      <geom type="sphere" size="0.1" mass="1.0"/>
+                    </body>
+                  </worldbody>
+                </mujoco>
+                """,
+                2,
+            ),
+        )
+        for name, xml, ball_idx in cases:
+            for use_mujoco_cpu in (False, True):
+                with self.subTest(case=name, use_mujoco_cpu=use_mujoco_cpu):
+                    builder = newton.ModelBuilder()
+                    builder.add_mjcf(xml)
+                    model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                    self.assertGreater(int(solver.mj_model.geom_bodyid[0]), 0)
+                    state = self._step(model, solver, steps=80)
+                    self.assertAlmostEqual(float(state.body_q.numpy()[ball_idx, 2]), 0.6, delta=0.02)
+
+    def test_plane_on_multiworld_static_bodies(self):
+        """Multi-world static bodies carrying planes preserve per-world body poses."""
+        scene = newton.ModelBuilder()
+        for height in (0.4, 0.9):
+            world = newton.ModelBuilder()
+            floor = world.add_link(mass=0.0, label="floor")
+            world.add_shape_plane(body=floor, width=0.0, length=0.0)
+            joint = world.add_joint_fixed(
+                parent=-1,
+                child=floor,
+                parent_xform=wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_identity()),
+            )
+            world.add_articulation([joint])
+            ball = world.add_body(
+                xform=wp.transform(wp.vec3(0.0, 0.0, height + 0.3), wp.quat_identity()),
+                mass=1.0,
+                label="ball",
+            )
+            world.add_shape_sphere(body=ball, radius=0.1)
+            scene.add_world(world)
+
+        model = scene.finalize()
+        for use_mujoco_contacts in (True, False):
+            with self.subTest(use_mujoco_contacts=use_mujoco_contacts):
+                solver = SolverMuJoCo(model, use_mujoco_contacts=use_mujoco_contacts)
+                state = self._step(model, solver, steps=80, use_newton_contacts=not use_mujoco_contacts)
+                body_q = state.body_q.numpy()
+                self.assertAlmostEqual(float(body_q[1, 2]), 0.5, delta=0.02)
+                self.assertAlmostEqual(float(body_q[3, 2]), 1.0, delta=0.02)
+
+    def test_plane_on_kinematic_mocap_and_standalone_static_body(self):
+        """Zero-DOF kinematic mocap roots and standalone fixed roots accept plane shapes."""
+        for mode, mass in (("mocap", 1.0), ("weld", 0.0)):
+            with self.subTest(kinematic_root_mode=mode, mass=mass):
+                builder = newton.ModelBuilder()
+                platform = builder.add_body(
+                    xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()),
+                    mass=mass,
+                    inertia=wp.mat33(np.eye(3) * mass),
+                    is_kinematic=True,
+                    label="platform",
+                )
+                builder.add_shape_plane(body=platform, width=0.0, length=0.0)
+                ball = builder.add_body(
+                    xform=wp.transform(wp.vec3(0.0, 0.0, 0.35), wp.quat_identity()),
+                    mass=1.0,
+                    label="ball",
+                )
+                builder.add_shape_sphere(body=ball, radius=0.1)
+                model = builder.finalize()
+                solver = SolverMuJoCo(model, kinematic_root_mode=mode)
+
+                def lift(step_idx, state, _model=model):
+                    q = state.joint_q.numpy()
+                    q[2] = 0.2 + 0.005 * min(step_idx, 60)
+                    state.joint_q.assign(q)
+                    newton.eval_fk(_model, state.joint_q, state.joint_qd, state)
+
+                state = self._step(model, solver, steps=90, on_step=lift)
+                body_q = state.body_q.numpy()
+                self.assertAlmostEqual(float(body_q[0, 2]), 0.5, delta=0.01)
+                self.assertAlmostEqual(float(body_q[1, 2]), 0.6, delta=0.03)
+
+        builder = newton.ModelBuilder()
+        floor = builder.add_link(mass=0.0, label="floor")
+        builder.add_shape_plane(body=floor, width=0.0, length=0.0)
+        builder.add_joint_fixed(
+            parent=-1,
+            child=floor,
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.3), wp.quat_identity()),
+            label="static_root",
+        )
+        ball = builder.add_body(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 0.6), wp.quat_identity()),
+            mass=1.0,
+            label="ball",
+        )
+        builder.add_shape_sphere(body=ball, radius=0.1)
+        model = builder.finalize()
+        with self.assertWarnsRegex(UserWarning, "standalone world roots"):
+            solver = SolverMuJoCo(model)
+        state = self._step(model, solver, steps=80)
+        self.assertAlmostEqual(float(state.body_q.numpy()[1, 2]), 0.4, delta=0.02)
+
+    def test_plane_on_dynamic_body_rejected(self):
+        """Planes on bodies with MuJoCo DOFs remain rejected."""
+        xml_cases = (
+            (
+                "free_body",
+                "<mujoco><worldbody><body name='b'><freejoint/><geom type='plane' size='1 1 0.1'/></body></worldbody></mujoco>",
+            ),
+            (
+                "hinge_body",
+                "<mujoco><worldbody><body name='b'><joint type='hinge'/><geom type='plane' size='1 1 0.1'/></body></worldbody></mujoco>",
+            ),
+            (
+                "fixed_child_of_hinge",
+                "<mujoco><worldbody><body name='p'><joint type='hinge'/><geom type='sphere' size='0.1'/>"
+                "<body name='c'><geom type='plane' size='1 1 0.1'/></body></body></worldbody></mujoco>",
+            ),
+        )
+        for name, xml in xml_cases:
+            with self.subTest(case=name):
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(xml)
+                model = builder.finalize(device="cpu")
+                with self.assertRaisesRegex(ValueError, "Planes can only be attached to static bodies"):
+                    SolverMuJoCo(model, use_mujoco_cpu=True)
+
+        builder = newton.ModelBuilder()
+        body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)), is_kinematic=True, label="kin_weld")
+        builder.add_shape_plane(body=body, width=0.0, length=0.0)
+        model = builder.finalize(device="cpu")
+        with self.assertRaisesRegex(ValueError, "Planes can only be attached to static bodies"):
+            SolverMuJoCo(model, use_mujoco_cpu=True, kinematic_root_mode="weld")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
