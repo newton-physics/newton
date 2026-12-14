@@ -527,6 +527,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 (DAT) truncation: soft self-contact (``particle_enable_self_contact``) and rigid-soft
                 (``rigid_soft_enable_dat``). It scales every truncation scalar, and each side's motion
                 budget between detections is 0.5 x relaxation x the detection query radius.
+                The budget applies to world-space displacement by default and to the residual
+                displacement with relative self-contact truncation.
             integrate_with_external_rigid_solver: Indicator for coupled rigid body-cloth simulation. When set to `True`,
                 the solver assumes rigid bodies are integrated by an external solver (one-way coupling).
 
@@ -535,8 +537,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 for the ``SOFT_SELF_CONTACT`` slot raises at :meth:`step`, because the self-contact
                 trajectory reference is refreshed only when detection runs.
             particle_self_contact_relative_truncation: Bound motion relative to the common translation of
-                potentially interacting particle components. Also permits small rigid turns of isolated
-                components without contact candidates. Adds component reductions and, for multiple
+                potentially interacting particle components. A world axis can carry common translation
+                only if every rigid contact normal in the group has a zero component on that axis.
+                An oblique contact can therefore limit even tangential sliding. Also permits rigid
+                turns of isolated components without contact candidates if every vertex's residual
+                stays within the motion budget. Adds component reductions and, for multiple
                 components, a swept BVH refit per truncation. Requires particle self-contact and is
                 incompatible with rigid-soft DAT, which uses world-space division planes.
             particle_self_contact_radius: Deprecated; use ``particle_self_contact_margin`` +
@@ -3480,8 +3485,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if rigid_dat_active and self.model.body_count > 0 and state.body_q is None:
             raise ValueError("Rigid-soft DAT requires body_q for a model with rigid bodies")
 
-        # Max displacement between collision detections (0.5 * gamma * detection slack
-        # per side); displacements beyond it degenerate to isotropic truncation.
+        # The radius cap is half the relaxed query radius per side. Relative
+        # truncation applies it to the residual after subtracting common motion.
         max_displacement = wp.inf
         if self.particle_enable_self_contact:
             max_displacement = self._self_contact_query_radius * self.dat_conservative_bound_relaxation * 0.5

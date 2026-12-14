@@ -168,8 +168,9 @@ def _check_rigid_contacts(
     i = wp.tid()
     if i >= count[0]:
         return
-    # Keep the normal budget of a rigid contact. Tangential translation
-    # (for example sliding on a frictionless table) is still admissible.
+    # Keep the shared shift within the per-axis sweeps and tangent to every
+    # rigid contact. Even a small nonzero normal component rules out that
+    # axis, so an oblique normal can leave no shared translation.
     for j in range(3):
         p = corners[i][j]
         if p >= 0:
