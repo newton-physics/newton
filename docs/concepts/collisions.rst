@@ -1132,10 +1132,11 @@ Uses BVH (Bounding Volume Hierarchy) queries to find nearby triangles, then gene
    shapes that tunnel through a mesh surface from being trapped by inverted
    contact normals. A shape is behind a triangle when its center is, with two
    exceptions. A triangle without area has no front side and is never
-   culled. A triangle inside a box that looks at the box's nearest face is
-   met from behind when its whole mesh is closer to that face than a contact
-   from the triangle's front side would be deep; its contact then pushes the
-   mesh out through that face.
+   culled. A triangle that reaches into a box and looks at the box face it is
+   nearest to leaving through is met from behind when its whole mesh is
+   closer to that face than a contact from the triangle's front side would
+   be deep, unless the mesh lies behind the box's center along the
+   triangle's normal; its contact then pushes the mesh out through that face.
 
    Supply mesh indices in CCW order when viewed from the outside of the surface.
    If your mesh has inconsistent or clockwise winding, convex shapes may pass

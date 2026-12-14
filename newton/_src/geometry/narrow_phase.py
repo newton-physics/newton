@@ -2227,10 +2227,11 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
             else:
                 quat_a = wp.quat_identity()
 
-            # A triangle inside a box whose whole mesh leaves the box through the
-            # face the triangle looks at, with less travel than the triangle's own
-            # front-side exit, is met from behind, whatever the box's center says.
-            # Reversing its winding makes the way its mesh leaves its front side.
+            # A triangle that looks at the box face it is nearest to leaving
+            # through, while its whole mesh leaves through that face with less
+            # travel than the triangle's own front-side exit, is met from behind,
+            # whatever the plane test against the box's center says. Reversing its
+            # winding makes the way its mesh leaves its front side.
             if type_a == GeoType.MESH and shape_data_b.shape_type == GeoType.BOX:
                 if mesh_triangle_leaves_box_with_mesh(
                     shape_data_a,

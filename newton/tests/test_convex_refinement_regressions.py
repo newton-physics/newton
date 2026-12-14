@@ -480,6 +480,42 @@ def test_refinement_triangle_inside_box_keeps_contact(test, device):
             np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
 
 
+def test_refinement_thin_box_on_ground_patch(test, device):
+    """Keep pushing a thin box up out of a small ground patch that ends under it.
+
+    The box is tilted 0.1 rad and its low end has sunk through the patch by more
+    than its thickness, so the patch's triangles look at the box's upper face and
+    the whole patch could leave through that face with less travel than it takes
+    to push the box back up. The box's center is above the patch all the same:
+    the box came from the front of the mesh, and the contacts must send it back.
+    """
+    half = np.array([0.085, 0.03, 0.005])
+    height, pitch = 0.002, 0.1
+    vertices = np.array(
+        [[-0.03, -0.04, 0.0], [0.1, -0.04, 0.0], [0.1, 0.04, 0.0], [-0.03, 0.04, 0.0]], dtype=np.float32
+    )
+    box_pose = wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), pitch))
+    lowest = half[0] * np.sin(pitch) + half[2] * np.cos(pitch) - height
+    for swap in (False, True):
+        with test.subTest(swap=swap):
+            pa, pb, normals = _contacts(
+                test,
+                device,
+                half,
+                vertices,
+                [0, 1, 2, 0, 2, 3],
+                wp.transform_identity(),
+                np.ones(3),
+                swap=swap,
+                triangle=True,
+                ground=box_pose,
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), lowest, delta=2.0e-5)
+            # Every contact pushes the box up: its normal points from the box down to the patch.
+            test.assertLess(float(np.max(normals[:, 2])), -0.9)
+
+
 def test_refinement_triangle_inside_box_far_from_origin(test, device):
     """Keep a triangle resting inside a box when both are a kilometer from the origin.
 
@@ -784,6 +820,7 @@ for function in (
     test_refinement_triangle_box_tilted_face,
     test_refinement_triangle_inside_wide_box,
     test_refinement_triangle_inside_box_keeps_contact,
+    test_refinement_thin_box_on_ground_patch,
     test_refinement_triangle_inside_box_far_from_origin,
     test_refinement_zero_area_triangle_box_depth,
     test_refinement_zero_area_triangle_contact,

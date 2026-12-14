@@ -1135,6 +1135,19 @@ def _mesh_reaches_below(
 
 
 @wp.func
+def _mesh_is_hit(mesh_id: wp.handle, mesh_scale: wp.vec3, start: wp.vec3, direction: wp.vec3) -> bool:
+    """Check whether a ray, given in the mesh's scaled local frame, hits the mesh."""
+    if mesh_scale[0] == 0.0 or mesh_scale[1] == 0.0 or mesh_scale[2] == 0.0:
+        return True
+    unscaled = wp.cw_div(direction, mesh_scale)
+    length = wp.length(unscaled)
+    if length == 0.0:
+        return True
+    query = wp.mesh_query_ray(mesh_id, wp.cw_div(start, mesh_scale), unscaled / length, 1.0e10)
+    return query.result
+
+
+@wp.func
 def mesh_triangle_leaves_box_with_mesh(
     triangle: GenericShapeData,
     orientation_a: wp.quat,
@@ -1148,24 +1161,33 @@ def mesh_triangle_leaves_box_with_mesh(
     mesh_aabb_lower: wp.vec3,
     mesh_aabb_upper: wp.vec3,
 ) -> bool:
-    """Check whether a mesh triangle inside a box leaves it the way its mesh does, not by its front side.
+    """Check whether a mesh triangle leaves a box the way its mesh does, not by its front side.
 
-    The center of a wide box can lie in front of the plane of a small, slightly
-    tilted triangle far to its side, although the box reaches much further
-    behind that triangle than in front of it. Back-face culling by the center
-    keeps such a triangle, and as a one-sided triangle it leaves the box only
-    through another face than the one it looks at. When the whole mesh lies
-    closer to that face than this exit is long, moving the mesh out through
-    the face separates the pair with less travel, and the triangle's own
-    contact is deeper than the pair's penetration. The caller then resolves
-    the triangle from its other side, along the way its mesh leaves.
+    A one-sided triangle must not push the box behind it. A triangle that
+    looks at the box face it would leave through with the least travel
+    therefore leaves some other way: across the box, when sliding along its
+    plane is longer. Back-face culling by the box's center cannot rule this
+    out for a wide box, whose center can lie in front of the plane of a small,
+    slightly tilted triangle far to its side although the box reaches much
+    further behind that triangle than in front of it.
+
+    When the whole mesh lies closer to that face than the triangle's exit is
+    long, moving the mesh out through the face separates the pair with less
+    travel, and the triangle's own contact is deeper than the pair's
+    penetration. The caller then resolves the triangle from its other side,
+    along the way its mesh leaves. A mesh that reaches as deep below the face
+    as the exit is long keeps its one-sided triangles: a ground under a thin
+    box does, and so does a closed mesh that the box has sunk into by less
+    than the mesh is thick. So does a mesh that lies behind the box's center
+    along the triangle's normal: there the box is in front of the mesh
+    itself, not only of the triangle's plane, like a thin box sunk into a
+    ground patch that ends under it.
 
     The triangle's exit is the one the box-triangle depth certificate reports,
     from the same relative frame, so a triangle that can slide out of the
     nearest face keeps its contact and both always agree. The mesh's reach is
     measured on its vertices in the box frame, so it does not depend on the
-    frame the mesh was authored in. Triangles that straddle the box's surface
-    are left alone.
+    frame the mesh was authored in.
 
     Args:
         triangle: Triangle shape data, with its vertices relative to ``position_a``.
@@ -1181,9 +1203,11 @@ def mesh_triangle_leaves_box_with_mesh(
         mesh_aabb_upper: Upper bound of the mesh in its scaled local frame [m].
 
     Returns:
-        ``True`` if the triangle lies inside the box, looks at the nearest
-        face, and no vertex of its mesh lies as deep below that face as the
-        triangle's one-sided penetration depth.
+        ``True`` if the triangle reaches into the box, looks at the face it
+        is nearest to leaving through, no vertex of its mesh lies as deep
+        below that face as the triangle's one-sided penetration depth, and
+        the mesh does not lie behind the box's center along the triangle's
+        normal.
     """
     # The triangle in the box frame, as the depth certificate computes it.
     rotation = wp.quat_inverse(orientation_a) * orientation_b
@@ -1195,13 +1219,14 @@ def mesh_triangle_leaves_box_with_mesh(
     lower = wp.min(p0, wp.min(p1, p2))
     upper = wp.max(p0, wp.max(p1, p2))
     if (
-        lower[0] < -half[0]
-        or lower[1] < -half[1]
-        or lower[2] < -half[2]
-        or upper[0] > half[0]
-        or upper[1] > half[1]
-        or upper[2] > half[2]
+        lower[0] >= half[0]
+        or lower[1] >= half[1]
+        or lower[2] >= half[2]
+        or upper[0] <= -half[0]
+        or upper[1] <= -half[1]
+        or upper[2] <= -half[2]
     ):
+        # A candidate within the contact gap that does not reach into the box.
         return False
 
     # The nearest way out through a face.
@@ -1216,7 +1241,8 @@ def mesh_triangle_leaves_box_with_mesh(
             travel = half[i] + upper[i]
             outward = wp.vec3(0.0)
             outward[i] = -1.0
-    if wp.dot(wp.cross(p1 - p0, p2 - p0), outward) <= 0.0:
+    area = wp.cross(p1 - p0, p2 - p0)
+    if wp.dot(area, outward) <= 0.0:
         # The triangle does not look at that way out, so it may take it.
         return False
 
@@ -1231,7 +1257,12 @@ def mesh_triangle_leaves_box_with_mesh(
     X_box_mesh = wp.transform_multiply(wp.transform_inverse(wp.transform(position_b, orientation_b)), X_mesh_ws)
     normal = wp.quat_rotate_inv(wp.transform_get_rotation(X_box_mesh), outward)
     level = wp.dot(wp.abs(outward), half) - (depth - slack) - wp.dot(outward, wp.transform_get_translation(X_box_mesh))
-    return not _mesh_reaches_below(mesh_id, mesh_scale, mesh_aabb_lower, mesh_aabb_upper, normal, level)
+    if _mesh_reaches_below(mesh_id, mesh_scale, mesh_aabb_lower, mesh_aabb_upper, normal, level):
+        return False
+    # The box's center is in front of the triangle's plane. Is it in front of the mesh?
+    rotation_box_mesh = wp.transform_get_rotation(X_box_mesh)
+    center = wp.quat_rotate_inv(rotation_box_mesh, -wp.transform_get_translation(X_box_mesh))
+    return not _mesh_is_hit(mesh_id, mesh_scale, center, wp.quat_rotate_inv(rotation_box_mesh, -area))
 
 
 @wp.func
