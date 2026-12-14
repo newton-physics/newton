@@ -531,8 +531,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
             particle_adaptive_initialization: Start the particle iterations with a contact-only
                 prediction from the current gaps, masses, stiffnesses and friction. Supports particle
-                self-contact and contacts with static and kinematic shapes. Adds four Jacobi sweeps
-                (32 with self-contact) and scratch space proportional to the candidate capacities.
+                self-contact and contacts with static, kinematic or externally integrated shapes.
+                Adds four Jacobi sweeps (32 with self-contact) and scratch space proportional
+                to the candidate capacities.
                 The inertial target is unchanged. Zero iterations always use the inertial start.
             particle_enable_self_contact: Whether to enable self-contact detection for particles.
                 Requires an active soft self-contact collision schedule: ``CollisionFrequencyType.NONE``

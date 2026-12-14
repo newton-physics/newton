@@ -394,7 +394,9 @@ distort the steady sliding speed.
 
 With ``particle_adaptive_initialization=True``, the solver predicts an
 initial displacement from current self-contact pairs and contacts with
-static and kinematic shapes. Each row uses its signed gap, contact normal,
+static and kinematic shapes. With ``integrate_with_external_rigid_solver=True``,
+the predictor also uses the motion of dynamic bodies prescribed by the
+input and output poses. Each row uses its signed gap, contact normal,
 inverse masses, local stiffness and the regularized Coulomb friction law.
 For example, a single particle of mass :math:`m` with predicted normal
 displacement :math:`u` toward a stationary plane (negative for approach)
@@ -410,6 +412,12 @@ springs, attachments, damping and two-way rigid dynamics. The inertial
 target and objective are unchanged. No support estimate carries over
 between steps. Without a contact or with zero iterations, particles start
 at the inertial target. The usual DAT limits still apply.
+
+The extra sweeps can be costly for small scenes without graph capture.
+In a five-iteration cloth benchmark on a shared NVIDIA L40, enabling the
+predictor added about 7–14% to step time with CUDA graphs. On a 32×32
+grid with self-contact and eager execution it added about 29%. Measure
+with your own contact workload before enabling the option.
 
 The real call tree, with the control flow written out:
 

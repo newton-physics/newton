@@ -163,6 +163,7 @@ def _collect_rigid_contacts(
     margin: wp.array[float],
     shape_body: wp.array[int],
     body_flags: wp.array[int],
+    external_rigid_motion: bool,
     prev_pose: wp.array[wp.transform],
     next_pose: wp.array[wp.transform],
     stiffness: wp.array[float],
@@ -180,12 +181,14 @@ def _collect_rigid_contacts(
         return
     shape = shapes[k]
     body = shape_body[shape]
-    # A two-way dynamic rigid contact has rotational and translational effective mass.
-    # Its paired rigid/particle update remains the responsibility of the coupled solve.
+    # An external solver prescribes the body's trajectory, even for a
+    # dynamic body. Leave two-way rigid contacts to the coupled solve.
     last = wp.transform_identity()
     current = wp.transform_identity()
     if body >= 0:
-        if (body_flags[body] & int(BodyFlags.KINEMATIC)) == 0 or not prev_pose or not next_pose:
+        if not external_rigid_motion and (body_flags[body] & int(BodyFlags.KINEMATIC)) == 0:
+            return
+        if not prev_pose or not next_pose:
             return
         last = prev_pose[body]
         current = next_pose[body]
@@ -394,6 +397,7 @@ class ContactPredictor:
                     model.shape_margin,
                     model.shape_body,
                     model.body_flags,
+                    solver.integrate_with_external_rigid_solver,
                     previous,
                     pose,
                     solver.body_particle_contact_material_ke,

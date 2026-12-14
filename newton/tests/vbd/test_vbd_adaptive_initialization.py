@@ -54,21 +54,39 @@ def _resting_sheet(device, iterations, cells=4):
 
 
 def test_adaptive_initialization_keeps_free_fall_exact(test, device):
-    """With two iterations a sheet still falls exactly like the implicit-Euler point mass.
-
-    Nothing supports a falling sheet, so every step starts at the inertial target, which is the
-    minimizer of a rigid translation.
-    """
+    """Predict a prescribed push, then recover full free fall when the same contact buffer empties."""
     # Start at zero height: float32 positions near 1 m would round the step-to-step velocities.
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
     _sheet(builder, 0.0)
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -1.0), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.01)
     builder.color()
     model = builder.finalize(device=device)
-    solver = newton.solvers.SolverVBD(model, iterations=2, particle_adaptive_initialization=True)
+    solver = newton.solvers.SolverVBD(
+        model, iterations=2, particle_adaptive_initialization=True, integrate_with_external_rigid_solver=True
+    )
+    pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.002)
+    contacts = pipeline.contacts()
+
+    # An external solver prescribes both poses of a dynamic body. Moving
+    # through a 0.1 mm gap must lift the initial iterate above its start.
     state_in, state_out = model.state(), model.state()
+    state_in.body_q.fill_(wp.transform(wp.vec3(0.0, 0.0, -0.0131), wp.quat_identity()))
+    state_out.body_q.fill_(wp.transform(wp.vec3(0.0, 0.0, -0.0121), wp.quat_identity()))
+    pipeline.collide(state_in, contacts)
+    test.assertGreater(contacts.soft_contact_count.numpy()[0], 0)
+    solver._refresh_body_particle_contact_state(contacts, True)
+    solver._initialize_particles(state_in, state_out, contacts, _DT)
+    test.assertGreater(state_in.particle_q.numpy()[:, 2].min(), 0.0)
+
+    # Reset to the original sheet with the box far below. This exercises
+    # the predictor with allocated storage and no active contacts.
+    state_in, state_out = model.state(), model.state()
+    pipeline.collide(state_in, contacts)
+    test.assertEqual(contacts.soft_contact_count.numpy()[0], 0)
     steps = 60
     for _ in range(steps):
-        solver.step(state_in, state_out, None, None, _DT)
+        solver.step(state_in, state_out, None, contacts, _DT)
         state_in, state_out = state_out, state_in
     z = state_in.particle_q.numpy()[:, 2].astype(np.float64)
     drop = _GRAVITY * _DT * _DT * steps * (steps + 1) / 2
@@ -107,6 +125,7 @@ def test_adaptive_initialization_matches_inertial_start_without_support(test, de
     """A spring-loaded sheet must start at the inertial target as soon as its pins release."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
     _sheet(builder, 0.0, springs=True)
+    builder.add_ground_plane(height=-1.0)
     builder.color()
     model = builder.finalize(device=device)
     mass, inv_mass = model.particle_mass.numpy().copy(), model.particle_inv_mass.numpy().copy()
@@ -123,7 +142,12 @@ def test_adaptive_initialization_matches_inertial_start_without_support(test, de
     model.particle_inv_mass.assign(inv_mass)
     # Inspect the initial iterate directly. Comparing long spring trajectories
     # would also measure differences in the order of force accumulation.
-    solver._initialize_particles(state_in, state_out, None, _DT)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    pipeline.collide(state_in, contacts)
+    test.assertGreater(contacts.soft_contact_max, 0)
+    test.assertEqual(contacts.soft_contact_count.numpy()[0], 0)
+    solver._initialize_particles(state_in, state_out, contacts, _DT)
     np.testing.assert_array_equal(state_in.particle_q.numpy(), solver.inertia.numpy())
 
 

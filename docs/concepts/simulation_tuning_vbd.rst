@@ -119,7 +119,8 @@ can inherit ``model.vbd`` settings.
      - Try this when resting cloth jitters or sliding cloth creeps too slowly
        at low iteration counts. See :ref:`vbd-jitter-pipeline`.
      - Adds contact sweeps and scratch space proportional to the candidate
-       capacities. Dynamic rigid bodies participate in the regular solve only.
+       capacities. The predictor includes externally prescribed body motion.
+       Two-way rigid contacts participate in the regular solve only.
    * - ``particle_enable_self_contact`` (False)
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
