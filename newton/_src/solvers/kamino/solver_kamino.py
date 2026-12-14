@@ -18,6 +18,7 @@ import numpy as np
 import warp as wp
 
 from ...core.types import MAXVAL, override
+from ...exceptions import NewtonWarning
 from ...sim import (
     Contacts,
     Control,
@@ -114,6 +115,28 @@ def _world_contact_capacity(
             )
     # Clamp with Python integers, which do not overflow
     return [min(int(c), rigid_contact_max) for c in capacity]
+
+
+def _warn_contact_capacity_increase(world_max_contacts: list[int], rigid_contact_max: int) -> None:
+    """Warn if the automatic capacities exceed the even split of ``rigid_contact_max`` used until Newton 1.9.
+
+    With the pipeline's automatic capacity, the per-world estimates sum to at most this split,
+    so a larger total means that the user lowered the model or pipeline capacity.
+    """
+    # TODO: Remove in Newton 1.11.
+    world_count = len(world_max_contacts)
+    split_total = world_count * -(-rigid_contact_max // world_count)
+    total = sum(world_max_contacts)
+    if total <= split_total:
+        return
+    warnings.warn(
+        f"SolverKamino reserves {total} contacts in {world_count} worlds, more than the collision pipeline's "
+        f"rigid_contact_max ({rigid_contact_max}), which Newton 1.9 split evenly across worlds. Each world's "
+        "capacity now follows SolverKamino.Config.max_contacts_per_world; set explicit capacities to choose it, "
+        "e.g. rigid_contact_max // world_count for the former split.",
+        NewtonWarning,
+        stacklevel=3,
+    )
 
 
 def _contact_pair_model(model: Model, collision_pipeline: CollisionPipeline | None) -> Model | ModelView:
@@ -1058,6 +1081,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         world_max_contacts = _world_contact_capacity(
             model, collision_pipeline, config.max_contacts_per_world, rigid_contact_max
         )
+        if isinstance(config.max_contacts_per_world, str):
+            _warn_contact_capacity_increase(world_max_contacts, rigid_contact_max)
         self._contacts_converted = self._kamino.ContactsKamino(
             capacity=world_max_contacts,
             device=self.model.device,

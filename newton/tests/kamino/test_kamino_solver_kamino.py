@@ -659,6 +659,26 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         fields = {f.name: f for f in dataclasses.fields(SolverKamino.Config)}
         self.assertTrue(fields["max_contacts_per_world"].kw_only)
 
+    def test_capacity_increase_warning(self):
+        """Warn if the automatic capacities exceed the even split of a lowered pipeline capacity."""
+        model = self._make_three_world_model()
+
+        # The automatic pipeline capacity bounds the estimates
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            newton.CollisionPipeline(model)
+            for setting in ("estimate", "upper_bound"):
+                SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=setting))
+
+        # A lowered capacity warns for the automatic settings only
+        model.rigid_contact_max = 6
+        with self.assertWarnsRegex(newton.NewtonWarning, r"reserves 15 contacts in 3 worlds"):
+            solver = SolverKamino(model, config=SolverKamino.Config())
+        self.assertEqual(solver.world_contact_capacity, [5, 5, 5])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            SolverKamino(model, config=SolverKamino.Config(max_contacts_per_world=5))
+
     def test_capacity_follows_pipeline_pairs(self):
         """Size each world from the pairs that the collision pipeline emits."""
         estimate = [50, 5 + 2 * 40]
@@ -686,7 +706,8 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         model = self._make_heterogeneous_model()
         model.shape_contact_pairs = None
         pipeline = newton.CollisionPipeline(model, broad_phase="sap", rigid_contact_max=16)
-        solver = SolverKamino(model, collision_pipeline=pipeline)
+        with self.assertWarns(newton.NewtonWarning):
+            solver = SolverKamino(model, collision_pipeline=pipeline)
         self.assertEqual(solver.world_contact_capacity, [16, 16])
 
         # External contacts fall back to the topology without assigned pairs
@@ -995,7 +1016,9 @@ class TestCollisionCapacityInitialization(NewtonTestCase):
         for rigid_contact_max, capacity in ((0, [0, 0, 0]), (1000, [5, 5, 5]), (2, [2, 2, 2])):
             with self.subTest(rigid_contact_max=rigid_contact_max):
                 model.rigid_contact_max = rigid_contact_max
-                solver = SolverKamino(model, config=SolverKamino.Config())
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", newton.NewtonWarning)
+                    solver = SolverKamino(model, config=SolverKamino.Config())
                 self.assertEqual(model.rigid_contact_max, rigid_contact_max)
                 self.assertEqual(solver.world_contact_capacity, capacity)
 
