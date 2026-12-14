@@ -556,7 +556,7 @@ def parse_urdf(
                 s = builder.add_shape_capsule(
                     xform=xform,
                     radius=float(capsule.get("radius") or "1") * scale,
-                    half_height=float(capsule.get("height") or "1") * 0.5 * scale,
+                    half_height=float(capsule.get("length", capsule.get("height")) or "1") * 0.5 * scale,
                     color=material_info["color"],
                     **shape_kwargs,
                 )
