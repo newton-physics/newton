@@ -72,8 +72,8 @@ class Example:
             "pos": wp.vec3(0.0, 0.0, 4.0),
             "rot": wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), wp.pi * 0.5),
             "vel": wp.vec3(0.0, 0.0, 0.0),
-            "dim_x": self.sim_width,
-            "dim_y": self.sim_height,
+            "dim_x": self.sim_height,
+            "dim_y": self.sim_width,
             "cell_x": 0.1,
             "cell_y": 0.1,
             "mass": 0.1,
@@ -195,7 +195,7 @@ class Example:
                 lambda q, qd: q[2] > 0.0,
             )
 
-        min_x = -float(self.sim_width) * 0.11
+        min_x = -float(self.sim_height) * 0.11
         p_lower = wp.vec3(min_x, -4.0, -1.8)
         p_upper = wp.vec3(0.1, 7.0, 4.0)
         newton.examples.test_particle_state(
