@@ -14,6 +14,7 @@ import numpy as np
 import warp as wp
 
 from ..core._warnings import _external_warning_stacklevel
+from ..core.types import MAXVAL
 from ..exceptions import NewtonWarning
 from ..sim.builder import ModelBuilder
 from ..sim.enums import JointTargetMode
@@ -402,9 +403,8 @@ def parse_joint(
                         target_pos = drive.second.targetPosition
                         target_ke = drive.second.stiffness
                         target_kd = drive.second.damping
-                        # UsdPhysics uses +inf maxForce for "unlimited"; keep the builder default.
-                        if drive.second.forceLimit != float("inf"):
-                            effort_limit = drive.second.forceLimit
+                        # UsdPhysics uses +inf maxForce for "unlimited"; Newton uses the finite MAXVAL.
+                        effort_limit = drive.second.forceLimit if drive.second.forceLimit != float("inf") else MAXVAL
                 actuator_mode = JointTargetMode.from_gains(
                     target_ke, target_kd, force_position_velocity_actuation, has_drive=has_drive
                 )
