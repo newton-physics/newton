@@ -36,11 +36,13 @@ def _contacts(
     triangle=False,
     hull_box=False,
     ground=None,
+    reduce=True,
 ):
     """Return physical witnesses and box-to-mesh normals through the public pipeline.
 
     With ``hull_box``, the static box is an eight-corner convex hull instead of a box primitive.
-    ``ground`` is the static box's pose (identity by default).
+    ``ground`` is the static box's pose (identity by default). ``reduce`` selects the
+    contact-reduction path or the direct one.
     """
     ground = wp.transform_identity() if ground is None else ground
     builder = newton.ModelBuilder()
@@ -63,7 +65,7 @@ def _contacts(
     model = builder.finalize(device)
     threshold = 0 if split else 10**9
     with patch("newton._src.sim.collide._SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD", threshold):
-        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit", reduce_contacts=reduce)
     test.assertEqual(pipeline.narrow_phase.split_gjk_mpr, split)
     contacts = pipeline.contacts()
     pipeline.collide(model.state(), contacts)
@@ -470,10 +472,20 @@ def test_refinement_triangle_inside_box_keeps_contact(test, device):
     vertices = np.vstack([near, 1.35 * near.mean(axis=0)]).astype(np.float32)
     test.assertGreater(float(vertices[3, 2]), half[2])
     indices = [0, 1, 2, 1, 0, 3, 2, 1, 3, 0, 2, 3]
-    for swap in (False, True):
-        with test.subTest(swap=swap):
+    # The two triangle contact kernels, with and without contact reduction, each reverse the triangle.
+    for swap, reduce in product((False, True), (True, False)):
+        with test.subTest(swap=swap, reduce=reduce):
             pa, pb, normals = _contacts(
-                test, device, half, vertices, indices, wp.transform_identity(), np.ones(3), swap=swap, triangle=True
+                test,
+                device,
+                half,
+                vertices,
+                indices,
+                wp.transform_identity(),
+                np.ones(3),
+                swap=swap,
+                triangle=True,
+                reduce=reduce,
             )
             depths = np.sum((pa - pb) * normals, axis=1)
             test.assertAlmostEqual(float(np.max(depths)), half[2] - float(np.min(vertices[:3, 2])), delta=1.0e-5)
@@ -602,10 +614,19 @@ def test_refinement_zero_area_triangle_contact(test, device):
     vertices = np.array(
         [[-0.126712084, 0.31161353, 0.0249829292], [-0.126405776, 0.311390579, 0.0247639418]], dtype=np.float32
     )
-    for order, swap in product(((0, 1, 1), (1, 1, 0), (1, 0, 1)), (False, True)):
-        with test.subTest(order=order, swap=swap):
+    for order, swap, reduce in product(((0, 1, 1), (1, 1, 0), (1, 0, 1)), (False, True), (True, False)):
+        with test.subTest(order=order, swap=swap, reduce=reduce):
             pa, pb, normals = _contacts(
-                test, device, half, vertices, order, wp.transform_identity(), np.ones(3), swap=swap, triangle=True
+                test,
+                device,
+                half,
+                vertices,
+                order,
+                wp.transform_identity(),
+                np.ones(3),
+                swap=swap,
+                triangle=True,
+                reduce=reduce,
             )
             depths = np.sum((pa - pb) * normals, axis=1)
             test.assertAlmostEqual(float(np.max(depths)), half[2] - float(vertices[1, 2]), delta=1.0e-6)
@@ -625,6 +646,31 @@ def test_refinement_zero_area_triangle_contact(test, device):
             )
             depths = np.sum((pa - pb) * normals, axis=1)
             test.assertAlmostEqual(float(np.max(depths)), half[2] - float(needle[0, 2]), delta=1.0e-6)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+    # Scaled vertex by vertex, as the narrow phase scales it, this triangle has no
+    # area: its two y coordinates, one float32 step apart at 1000, both become 5.
+    # Scaling its edges instead, or fusing the scaling into the subtraction of the
+    # vertices, leaves it an area and a winding to cull it by.
+    far = np.array([[0.0, 1000.0, 1.376], [0.02, 1000.0, 1.376], [0.02, 1000.0000610351562, 1.376]], dtype=np.float32)
+    squash = np.array([1.0, 0.005, 1.0])
+    box_pose = wp.transform(wp.vec3(0.01, 5.0, 1.36), wp.quat_identity())
+    small = np.array([0.5, 0.5, 0.025])
+    for order, swap in product(((0, 1, 2), (1, 2, 0), (2, 0, 1)), (False, True)):
+        with test.subTest(squashed=order, swap=swap):
+            pa, pb, normals = _contacts(
+                test,
+                device,
+                small,
+                far,
+                order,
+                wp.transform_identity(),
+                squash,
+                swap=swap,
+                triangle=True,
+                ground=box_pose,
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), 1.36 + small[2] - 1.376, delta=2.0e-6)
             np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
 
 

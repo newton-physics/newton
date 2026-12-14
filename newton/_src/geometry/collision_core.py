@@ -900,6 +900,7 @@ def _compute_mesh_vs_convex_query_aabb(
 def _mesh_triangle_is_front_facing_local(
     mesh_id: wp.handle,
     mesh_scale: wp.vec3,
+    X_mesh_ws: wp.transform,
     center_in_bvh: wp.vec3,
     tri_idx: int,
 ) -> bool:
@@ -908,8 +909,13 @@ def _mesh_triangle_is_front_facing_local(
     A triangle without area has no winding and faces every point: the narrow
     phase treats it as two-sided, and the sign of its rounding-noise normal
     must not decide here whether it gets there. Whether it has area is
-    decided on the scaled triangle, the one the narrow phase sees.
+    decided on the triangle the narrow phase gets, scaled and placed in the
+    world by the same routine, so that both see the same edges.
     """
+    triangle, _origin = get_triangle_shape_from_mesh(mesh_id, mesh_scale, X_mesh_ws, tri_idx)
+    if not _triangle_has_area(triangle.scale, triangle.auxiliary, wp.cross(triangle.scale, triangle.auxiliary)):
+        return True
+
     mesh = wp.mesh_get(mesh_id)
     idx0 = mesh.indices[tri_idx * 3 + 0]
     idx1 = mesh.indices[tri_idx * 3 + 1]
@@ -918,10 +924,6 @@ def _mesh_triangle_is_front_facing_local(
     v0 = mesh.points[idx0]
     v1 = mesh.points[idx1]
     v2 = mesh.points[idx2]
-    edge = wp.cw_mul(v1 - v0, mesh_scale)
-    other = wp.cw_mul(v2 - v0, mesh_scale)
-    if not _triangle_has_area(edge, other, wp.cross(edge, other)):
-        return True
     face_normal = wp.cross(v1 - v0, v2 - v0)
     center_dist = wp.dot(face_normal, center_in_bvh - v0)
     return not (center_dist < 0.0)
@@ -1061,7 +1063,9 @@ def mesh_vs_convex_midphase(
     while wp.tile_query_valid(query):
         result_tile = wp.tile_mesh_query_aabb_next(query)
         tri_index = wp.untile(result_tile)
-        if tri_index >= 0 and not _mesh_triangle_is_front_facing_local(mesh_id, mesh_scale, center_in_bvh, tri_index):
+        if tri_index >= 0 and not _mesh_triangle_is_front_facing_local(
+            mesh_id, mesh_scale, X_mesh_ws, center_in_bvh, tri_index
+        ):
             tri_index = -1
 
         # Pair order is unconstrained; append without a block-wide scan and broadcast.
