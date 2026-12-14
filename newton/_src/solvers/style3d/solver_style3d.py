@@ -12,7 +12,7 @@ import warp as wp
 
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
-from ...sim import Contacts, Control, Model, ModelBuilder, State
+from ...sim import Contacts, Control, Model, ModelBuilder, ModelFlags, State
 from ..solver import SolverBase
 from .affine_body import AffineBody
 from .builder import PDMatrixBuilder, _compute_max_neighbors
@@ -510,6 +510,7 @@ class SolverStyle3D(SolverBase):
 
         super().__init__(model)
         self._raise_if_kinematic_particles()
+        self._validate_body_gravity_scale(applies_scale=True)
         self._style3d_attr = getattr(model, "style3d", None)
         self.dynamics = dynamics
         self.config = config
@@ -560,6 +561,10 @@ class SolverStyle3D(SolverBase):
         self._drag_pos = wp.zeros(1, dtype=wp.vec3, device=self.device)
         self._drag_index = wp.array([-1], dtype=int, device=self.device)
         self._drag_bary_coord = wp.zeros(1, dtype=wp.vec3, device=self.device)
+
+    @override
+    def notify_model_changed(self, flags: ModelFlags | int) -> None:
+        self._notify_body_gravity_scale(flags, applies_scale=True)
 
     @override
     def step(

@@ -16,6 +16,7 @@ from newton.solvers import (
     SolverMuJoCo,
     SolverSemiImplicit,
     SolverSteel,
+    SolverStyle3D,
     SolverVBD,
     SolverXPBD,
 )
@@ -142,6 +143,15 @@ def test_free_fall(test, device, solver_fn, scene, mujoco):
     acceleration = wp.empty(model.body_count, dtype=wp.vec3, device=device)
     solver.coupling_eval_gravity_acceleration(acceleration, None)
     np.testing.assert_allclose(acceleration.numpy(), _expected_gravity(model), atol=1.0e-6)
+
+
+def test_style3d_affine_free_fall(test, device):
+    """Accelerate each affine body from rest at its scaled world gravity."""
+    model = _free_body_model(device, worlds=two_worlds, global_scales=(), mujoco=False)
+    solver = SolverStyle3D(model, dynamics=SolverStyle3D.Dynamics.AFFINE_BODY)
+    states = [model.state(), model.state()]
+    _advance(solver, model, states, model.control(), 10)
+    np.testing.assert_allclose(states[0].body_qd.numpy()[:, :3], _expected_gravity(model) * 10 * DT, atol=1.0e-3)
 
 
 def _chain_model(device, *, mujoco: bool):
@@ -487,6 +497,11 @@ free_body_scenes = {
     "mujoco_cpu": {"worlds": (), "global_scales": ()},
 }
 
+style3d_solvers = {
+    "style3d_affine": lambda model: SolverStyle3D(model, dynamics=SolverStyle3D.Dynamics.AFFINE_BODY),
+    "style3d_deformable": SolverStyle3D,
+}
+
 unsupported_solvers = {
     "semi_implicit": SolverSemiImplicit,
     "xpbd": SolverXPBD,
@@ -557,6 +572,32 @@ for device in get_test_devices():
                 mujoco=mujoco,
                 requires=requires,
             )
+    add_function_test(
+        TestBodyGravityScaleSolvers,
+        "test_style3d_affine_free_fall",
+        test_style3d_affine_free_fall,
+        devices=[device],
+        check_output=False,
+    )
+    for name, solver_fn in style3d_solvers.items():
+        add_function_test(
+            TestBodyGravityScaleSolvers,
+            f"test_notify_rejects_nonfinite_scale_{name}",
+            test_notify_rejects_nonfinite_scale,
+            devices=[device],
+            solver_fn=solver_fn,
+            mujoco=False,
+            check_output=False,
+        )
+        add_function_test(
+            TestBodyGravityScaleSolvers,
+            f"test_scale_checked_only_on_gravity_notify_{name}",
+            test_scale_checked_only_on_gravity_notify,
+            devices=[device],
+            solver_fn=solver_fn,
+            mujoco=False,
+            check_output=False,
+        )
     for name, solver_fn in unsupported_solvers.items():
         add_function_test(
             TestBodyGravityScaleUnsupported,
