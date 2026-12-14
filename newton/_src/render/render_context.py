@@ -809,7 +809,7 @@ class RenderContext:
             self._triangle_mesh.refit()
 
     @wp.kernel(enable_backward=False)
-    def _compute_mesh_group_roots(mesh_id: wp.uint64, out_group_roots: wp.array[wp.int32]):
+    def _compute_mesh_group_roots(mesh_id: wp.handle, out_group_roots: wp.array[wp.int32]):
         group = wp.tid()
         out_group_roots[group] = wp.mesh_get_group_root(mesh_id, group)
 

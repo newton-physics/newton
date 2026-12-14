@@ -463,7 +463,7 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
 
 SemiImplicit angular springs use the continuous hinge coordinate carried in
 ``State.joint_q`` for REVOLUTE and one-axis D6 joints, so crossing the -pi/pi
-boundary no longer produces a force jump. After a body-only reset, call
+boundary does not produce a force jump. After a body-only reset, call
 ``solver.reset(state, world_mask)`` to re-anchor winding from the body poses.
 See :ref:`passive-joint-springs` for details.
 

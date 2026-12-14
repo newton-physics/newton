@@ -1554,8 +1554,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     def register_custom_attributes(cls, builder: newton.ModelBuilder) -> None:
         """Register MPM-specific custom attributes in the 'mpm' namespace.
 
-        This method registers per-particle material parameters and state variables
-        for the implicit MPM solver.
+        This method registers particle material parameters, state variables, and shape collider materials.
+        Register before :meth:`~newton.ModelBuilder.add_usd` to import the per-shape attributes as
+        ``newton:mpm:collider_*`` custom USD properties; see :ref:`mpm-collider-materials`.
 
         Attributes registered on Model (per-particle):
             - ``mpm:young_modulus``: Young's modulus in Pa
@@ -1572,6 +1573,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             - ``mpm:viscosity``: Viscosity for plasticity [Pa·s]
 
         Attributes registered on Model (per-shape):
+            - ``mpm:collider_margin``: Collider margin in m; a negative value (default) uses the shape margin
+            - ``mpm:collider_friction``: Coulomb friction coefficient; a negative value (default) uses the shape
+              friction and its friction mode
             - ``mpm:collider_adhesion``: Collider adhesion in Pa, used when the shape is a collider
               (see :meth:`setup_collider`)
             - ``mpm:collider_projection_threshold``: Collider projection threshold in m; a negative value (default)
@@ -1719,6 +1723,26 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         )
 
         # Per-shape collider material
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="collider_margin",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=-1.0,
+                namespace="mpm",
+            )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="collider_friction",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=-1.0,
+                namespace="mpm",
+            )
+        )
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="collider_adhesion",
@@ -2005,7 +2029,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         By default, collisions are set up against all shapes in the model with
         ``newton.ShapeFlags.COLLIDE_PARTICLES``. Use this method to customize
-        collider sources, materials, or to read colliders from a different model.
+        collider sources, materials, or to read colliders from a different model. Per-shape MPM material
+        attributes are read during setup; call this method again to apply later changes.
 
         Convex-hull shapes (:attr:`newton.GeoType.CONVEX_MESH`) collide by the convex
         hull of their vertices. Building that hull requires ``scipy``, which the
