@@ -259,7 +259,7 @@ class _Sleeve:
         clearance = 0.00095 + 0.0016 * ramp(t, 1.92, 2.30)
         # The load peaks near the end stop, after the racks have taken
         # up the slack. Maintain clearance during that last part of closure.
-        clearance += 0.0016 * ramp(t, 2.23, 2.41)
+        clearance += 0.0032 * ramp(t, 2.23, 2.49)
         xyz = np.r_[xy, height + clearance + 0.059 * (1.0 - ramp(t, 0.70, 1.39))]
         return xyz, rotation, opening
 
@@ -690,7 +690,7 @@ class _Sleeve:
             self.rotation = wp.quat_slerp(rotation, self.rotation, float(u))
             # Lift before rolling. The heel sweeps down during the first
             # part of this rotation while the loaded wrist still trails.
-            self.xyz[2] += 0.002 * ramp(t, 2.50, 2.68) * (1.0 - ramp(t, 3.00, 3.25))
+            self.xyz[2] += 0.005 * ramp(t, 2.50, 2.68) * (1.0 - ramp(t, 3.00, 3.25))
         if self.sewn_grasp and t < 3.95:
             self.xyz[2] = max(self.xyz[2], self.pad_support(self.rotation, width)[1] + 0.00065)
         turned = self.turn_origin is None or t >= self.turn_start + 0.49
