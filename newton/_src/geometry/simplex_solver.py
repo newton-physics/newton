@@ -423,10 +423,8 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
         iter_count = int(MAX_ITER)
 
         fallback_dist_sq = float(wp.inf)
-        fallback_v = wp.vec3(0.0)
-        fallback_simplex = Mat83f()
-        fallback_barycentric = wp.vec4(0.0)
-        fallback_mask = wp.uint32(0)
+        # Negative while recording the closest stalled iteration, positive while replaying to it.
+        fallback_iter = int(0)
 
         # Get geometric center
         center = geometric_center(geom_a, geom_b, orientation_b, position_b, data_provider)
@@ -440,6 +438,8 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
         support_scale = float(0.0)
 
         while iter_count > 0:
+            if iter_count == fallback_iter:
+                break
             duplicate_epsilon = wp.max(EPSILON, GJK_REFINE_TOLERANCE * support_scale)
 
             if dist_sq < COLLIDE_EPSILON * COLLIDE_EPSILON:
@@ -523,7 +523,6 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
             use_count = used_count + 1
 
             previous_mask = simplex_usage_mask
-            previous_barycentric = simplex_barycentric
 
             # Set vertex in simplex using new storage convention: B, then BtoA
             simplex_v[2 * free_slot] = w.B
@@ -571,13 +570,11 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
 
             if previous_mask != wp.uint32(0) and wp.length_sq(new_v) >= dist_sq:
                 # |v| decreases strictly in exact arithmetic; rounding can cycle until
-                # MAX_ITER and end on a farther simplex with a tilted normal. Keep only
-                # simplices whose support plane separates, so the fallback never reports overlap.
+                # MAX_ITER and end on a farther simplex with a tilted normal. Record the
+                # closest stalled simplex whose support plane separates, so that returning
+                # it never reports overlap.
                 if dist_sq < fallback_dist_sq and wp.dot(v, w_v) > 0.0:
-                    fallback_simplex = simplex_v
-                    fallback_barycentric = previous_barycentric
-                    fallback_mask = previous_mask
-                    fallback_v = v
+                    fallback_iter = -iter_count
                     fallback_dist_sq = dist_sq
 
             v = new_v
@@ -585,13 +582,19 @@ def create_solve_closest_distance(support_func: Any, _support_funcs: Any = None)
             # Decremented last so that a converged exit leaves iter_count > 0.
             iter_count -= 1
 
-        # A converged simplex can be farther than a saved one by rounding alone.
-        if iter_count == 0 and fallback_dist_sq < dist_sq:
-            simplex_v = fallback_simplex
-            simplex_barycentric = fallback_barycentric
-            simplex_usage_mask = fallback_mask
-            v = fallback_v
-            dist_sq = fallback_dist_sq
+            # An exhausted query replays the iterations up to the recorded simplex; a copy of
+            # it would spill registers. A converged query keeps its simplex, since a recorded
+            # one can be closer by rounding alone.
+            if iter_count == 0 and fallback_dist_sq < dist_sq:
+                fallback_iter = -fallback_iter
+                iter_count = MAX_ITER
+                simplex_v = Mat83f()
+                simplex_barycentric = wp.vec4(0.0)
+                simplex_usage_mask = wp.uint32(0)
+                v = center.BtoA
+                dist_sq = wp.length_sq(v)
+                last_search_dir = wp.vec3(1.0, 0.0, 0.0)
+                support_scale = float(0.0)
 
         # Compute closest points first
         point_a, point_b = simplex_get_closest(simplex_v, simplex_barycentric, simplex_usage_mask)
