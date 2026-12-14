@@ -168,14 +168,14 @@ structural rest. After editing rest rotations in
 :attr:`newton.ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES`.
 
 :func:`newton.eval_fk` reconstructs Rod body state from ``joint_q`` and
-``joint_qd`` like free joints. :class:`newton.solvers.SolverVBD` advances Rod
-bodies in maximal coordinates without updating these arrays. Before calling
-``eval_fk`` during the simulation, exclude the rod articulations with
-``mask``/``indices``, or use :func:`newton.eval_ik` to update the coordinate
-arrays passed to ``eval_fk``. To edit other joints of an articulation that
-contains rods, pass a ``joint_mask`` that selects the edited joints and their
-descendants; unselected bodies keep their state. If the selection includes
-rods, refresh the coordinates with ``eval_ik`` before editing them.
+``joint_qd`` like free joints. :class:`newton.solvers.SolverVBD` advances
+bodies in maximal coordinates without updating these arrays, so they are stale
+during a simulation. Before calling ``eval_fk``, update them with
+:func:`newton.eval_ik`, or exclude the affected articulations with
+``mask``/``indices``. To edit some joints and keep the rest of the simulated
+state, refresh the coordinates with ``eval_ik``, apply the edit, and pass a
+``joint_mask`` that selects the edited joints and their descendants;
+unselected bodies keep their state.
 
 To showcase how an articulation state is initialized using reduced coordinates, let's consider an example where we create an articulation with a single revolute joint and initialize
 its joint angle to 0.5 and joint velocity to 10.0:
