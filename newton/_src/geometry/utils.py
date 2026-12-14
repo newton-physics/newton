@@ -46,8 +46,9 @@ def compute_obb_candidates(
     # Create incremental rotation around principal axis
     incremental_quat = wp.quat_from_axis_angle(local_axis, angle)
 
-    # Compose rotations: first rotate into principal frame, then apply incremental rotation
-    quat = base_quat * incremental_quat
+    # Compose rotations: first rotate into the principal frame, then apply the
+    # incremental rotation about a principal axis in that frame
+    quat = incremental_quat * base_quat
 
     # Initialize bounds
     min_bounds = wp.vec3(1e10, 1e10, 1e10)
