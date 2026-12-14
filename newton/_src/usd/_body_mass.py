@@ -425,7 +425,7 @@ def _resolve_colliders(
                         )
                     continue
         else:
-            zero_thickness_shell = not collider.is_solid and collider.thickness <= 0.0
+            zero_thickness_shell = not collider.is_solid and collider.thickness == 0.0
             if values.mass is None or not zero_thickness_shell:
                 geometry_volume, geometry_com, geometry_inertia = geometry.get(collider)
             if geometry_volume <= 0.0 and values.mass is not None:
@@ -556,9 +556,10 @@ def resolve_mass_properties(
             authored mass and no collider mass.
 
     Raises:
-        ValueError: If a body index is out of range or repeated, a collider density is
-            negative or not finite, ``meters_per_unit`` is not positive, or a body needs
-            ``default_density`` and it is not positive. The builder is not modified.
+        ValueError: If a body index is out of range or repeated, a collider density or the
+            thickness of a hollow collider is negative or not finite, ``meters_per_unit`` is
+            not positive, or a body needs ``default_density`` and it is not positive. The
+            builder is not modified.
     """
     if not bodies:
         return
@@ -572,8 +573,14 @@ def resolve_mass_properties(
             raise ValueError(f"Body {body.label}: body index {body.body} appears more than once.")
         row_of_body[body.body] = row
     for collider in colliders:
-        if collider.body in row_of_body and not (math.isfinite(collider.density) and collider.density >= 0.0):
+        if collider.body not in row_of_body:
+            continue
+        if not (math.isfinite(collider.density) and collider.density >= 0.0):
             raise ValueError(f"Collider {collider.label}: density must be finite and >= 0 (got {collider.density}).")
+        if not collider.is_solid and not (math.isfinite(collider.thickness) and collider.thickness >= 0.0):
+            raise ValueError(
+                f"Collider {collider.label}: shell thickness must be finite and >= 0 (got {collider.thickness})."
+            )
     resolver = _MassApiResolver()
     body_values = [resolver.resolve(body.mass_api, body.label) for body in bodies]
 

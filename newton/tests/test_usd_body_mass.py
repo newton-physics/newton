@@ -289,6 +289,20 @@ class TestUsdBodyMass(unittest.TestCase):
             MassInputCollider.from_shape(builder, -1, label="/missing", density=1000.0)
         self.assertEqual(builder.body_mass[first], 0.0)
 
+        negative_shell = MassInputCollider(
+            body=first,
+            label="/negative_shell",
+            type=newton.GeoType.SPHERE,
+            xform=wp.transform_identity(),
+            scale=(0.2, 0.0, 0.0),
+            density=1000.0,
+            is_solid=False,
+            thickness=-0.1,
+            mass_api=MassAPIValues(mass=1.0),
+        )
+        with self.assertRaisesRegex(ValueError, "shell thickness must be finite"):
+            resolve_mass_properties(builder, bodies, [negative_shell], default_density=1000.0)
+
         nan_collider = MassInputCollider.from_shape(builder, cube, label="/nan", density=float("nan"))
         with self.assertRaisesRegex(ValueError, "density must be finite"):
             resolve_mass_properties(builder, bodies, [nan_collider], default_density=1000.0)
