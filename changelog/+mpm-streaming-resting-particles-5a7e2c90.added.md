@@ -1,0 +1,1 @@
+Add `CachedParticleStreaming.resting_particles()` and `resting_revision` to read the sand a cached pool keeps but does not simulate, and `SolverImplicitMPM.particle_streaming` to get the configured pool.

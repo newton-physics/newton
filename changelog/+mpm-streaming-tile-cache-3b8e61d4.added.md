@@ -1,0 +1,1 @@
+Add `CachedParticleStreaming`, an implicit MPM particle pool that saves the tiles it leaves and restores them on return, and let particle streaming run inside a coupled solver through the `model` argument of `SolverImplicitMPM.set_particle_streaming()`.

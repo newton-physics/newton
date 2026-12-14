@@ -36,6 +36,8 @@ https://newton-physics.github.io/newton/stable/solvers/index.html.
    :toctree: _generated
    :nosignatures:
 
+   CachedParticleStreaming
+   ParticleStreaming
    SolverBase
    SolverFeatherstone
    SolverImplicitMPM

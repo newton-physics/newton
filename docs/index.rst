@@ -59,6 +59,7 @@ Newton Physics
    Style3D <solvers/style3d>
    VBD <solvers/vbd>
    Steel <solvers/steel>
+   Implicit MPM sleeping <solvers/implicit_mpm_sleeping>
 
 .. toctree::
    :maxdepth: 1
