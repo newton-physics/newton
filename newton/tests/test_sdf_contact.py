@@ -156,7 +156,6 @@ def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
         pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         narrow = pipeline.narrow_phase
         test.assertEqual(narrow.tile_size_mesh_mesh, 32)
-        test.assertEqual(narrow.mesh_mesh_block_scale, 4)
         contacts = pipeline.contacts()
 
         def collide():
@@ -168,8 +167,9 @@ def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
         warp_count, warp_arrays = collide()
         test.assertGreater(warp_count, 0)
         # Launch the same kernels with the former 128-thread blocks.
-        narrow.num_mesh_mesh_blocks //= narrow.mesh_mesh_block_scale
-        narrow.tile_size_mesh_mesh = 128
+        wide_block_dim = 128
+        narrow.num_mesh_mesh_blocks //= wide_block_dim // narrow.tile_size_mesh_mesh
+        narrow.tile_size_mesh_mesh = wide_block_dim
         wide_count, wide_arrays = collide()
         test.assertEqual(warp_count, wide_count)
         for warp_values, wide_values in zip(warp_arrays, wide_arrays, strict=True):
@@ -1012,7 +1012,7 @@ class TestSDFContact(unittest.TestCase):
                     np.testing.assert_array_equal(endpoints.numpy(), [1, 2, 1, 2, 1, 2])
 
     def test_block_count_scan_ignores_inactive_tail(self) -> None:
-        """Keep active block offsets independent of stale inactive slots."""
+        """Scan active block counts with either launch floor and ignore stale inactive slots."""
         for device in get_test_devices():
             with self.subTest(device=device):
                 weights = wp.array([1024, 2048, 1024, 99, 99, 99, 99, 99], dtype=wp.int32, device=device)
@@ -1040,6 +1040,29 @@ class TestSDFContact(unittest.TestCase):
                 )
                 wp.utils.array_scan(block_counts, offsets, inclusive=False)
                 np.testing.assert_array_equal(offsets.numpy()[:2], [0, 4])
+
+                weights[:2].assign([64, 65])
+                pair_count.assign([2])
+                total_weight.assign([129])
+                for min_weight_per_block, expected_offsets in ((64, [0, 1, 3]), (256, [0, 1, 2])):
+                    with self.subTest(min_weight_per_block=min_weight_per_block):
+                        wp.launch(
+                            compute_block_counts_from_weights,
+                            dim=2,
+                            inputs=[
+                                total_weight,
+                                weights,
+                                pair_count,
+                                len(weights),
+                                4,
+                                min_weight_per_block,
+                                block_counts,
+                                2,
+                            ],
+                            device=device,
+                        )
+                        wp.utils.array_scan(block_counts, offsets, inclusive=False)
+                        np.testing.assert_array_equal(offsets.numpy()[:3], expected_offsets)
 
     def test_mesh_sdf_contact_search_precision_uses_inner_envelope(self) -> None:
         device = wp.get_preferred_device()

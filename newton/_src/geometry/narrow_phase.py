@@ -2935,7 +2935,7 @@ class NarrowPhase:
         assert self.tile_size_mesh_mesh <= MESH_SDF_BLOCK_DIM, (
             "mesh-SDF tile launches must use block_dim <= MESH_SDF_BLOCK_DIM"
         )
-        self.mesh_mesh_block_scale = MESH_SDF_BLOCK_DIM // self.tile_size_mesh_mesh
+        mesh_mesh_block_scale = MESH_SDF_BLOCK_DIM // self.tile_size_mesh_mesh
         self.tile_size_mesh_plane = 512
         # Generic block dim for non-tile-stack kernels (primitive /
         # GJK-MPR / export). Not used for the mesh-SDF tile launches,
@@ -3291,7 +3291,7 @@ class NarrowPhase:
             target_blocks = device_obj.sm_count * 4 if device_obj.is_cuda else 64
             # Mesh-mesh
             self.num_mesh_mesh_blocks = (
-                target_blocks * 4 * self.mesh_mesh_block_scale if device_obj.is_cuda else target_blocks
+                target_blocks * 4 * mesh_mesh_block_scale if device_obj.is_cuda else target_blocks
             )
             self._flat_mesh_blocks = wp.empty(
                 self.num_mesh_mesh_blocks if self._flat_mesh_kernels else 0, dtype=int, device=device
@@ -3307,7 +3307,7 @@ class NarrowPhase:
             self.mesh_plane_block_offsets = wp.zeros(mesh_plane_scan_size, dtype=wp.int32, device=device)
             self.mesh_plane_block_counts = wp.zeros(mesh_plane_scan_size, dtype=wp.int32, device=device)
         else:
-            self.num_mesh_mesh_blocks = self.num_tile_blocks * self.mesh_mesh_block_scale
+            self.num_mesh_mesh_blocks = self.num_tile_blocks * mesh_mesh_block_scale
             self.mesh_mesh_target_blocks = self.num_tile_blocks
             self.mesh_mesh_block_offsets = None
             self.mesh_mesh_block_counts = None
