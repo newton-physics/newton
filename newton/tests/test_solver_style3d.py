@@ -647,7 +647,7 @@ def test_dynamics_with_empty_ranges(test, device):
                     state_out.particle_qd.fill_(wp.vec3(7.0))
                 elif scene == "rigid":
                     state_out.body_qd.fill_(wp.spatial_vector(7.0))
-                contacts = newton.Contacts(2, 3, device=device)
+                contacts = newton.Contacts(2, 0 if scene == "cloth" else 3, device=device)
                 observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
                 observables.contact_f.fill_(wp.spatial_vector(17.0))
                 solver.step(state_in, state_out, None, contacts, dt, observables=observables)
@@ -1371,6 +1371,17 @@ def test_soft_contact_linear_system(test, device):
     np.testing.assert_allclose(
         solver._A_diag.numpy(), solver._A_diag_base.numpy()[:, None, None] * np.eye(3), atol=1e-5
     )
+
+    # Reuse the two output rows for rigid contacts only, with particles still selected.
+    rigid_only = newton.Contacts(2, 0, device=device)
+    rigid_only.rigid_contact_count.fill_(1)
+    rigid_only.rigid_contact_shape0.fill_(ground)
+    rigid_only.rigid_contact_shape1.fill_(box)
+    rigid_only.rigid_contact_normal.fill_(wp.vec3(0.0, 0.0, 1.0))
+    solver.step(state_in, state_out, None, rigid_only, dt, observables=observables)
+    forces = observables.contact_f.numpy()
+    test.assertLess(forces[0, 2], 0.0)
+    np.testing.assert_array_equal(forces[1], 0.0)
 
     body_free_model.soft_contact_ke = model.soft_contact_ke
     body_free_model.soft_contact_kd = model.soft_contact_kd

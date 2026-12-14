@@ -833,7 +833,7 @@ class SolverStyle3D(SolverBase):
                     dt,
                     contact_f=contact_f,
                 )
-            elif self.collision is not None:
+            elif self.collision is not None and contacts.soft_contact_max > 0:
                 self.collision.eval_body_contacts(
                     dt,
                     contacts,
