@@ -20,8 +20,13 @@ from newton._src.geometry.kernels import (
     vertex_adjacent_to_triangle,
 )
 from newton._src.geometry.tri_mesh_collision import (
+    _as_numpy,
+    _broadcast_replicated_csr,
+    _compute_vertex_n_ring_sets,
     build_edge_n_ring_edge_collision_filter,
     build_tri_mesh_collision_info,
+    build_vertex_n_ring_tris_collision_filter,
+    one_ring_vertices,
 )
 from newton._src.solvers.vbd.particle_vbd_kernels import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
@@ -1921,15 +1926,27 @@ class TestCollision(unittest.TestCase):
         # Leave room for temporary sets and Python allocator differences.
         self.assertLess(peak, 1024**2)
 
+    def test_edge_filter_memory_for_isolated_particles(self):
+        """Build edge filters without allocating per-particle rows for particles that have no edges."""
+        isolated_count = 100_000
+        # One triangle's three edges followed by many particles that no edge touches.
+        edges = np.array([[-1, -1, 0, 1], [-1, -1, 1, 2], [-1, -1, 2, 0]], dtype=np.int32)
+        adjacency = MeshAdjacency.compute_vertex_adjacency(3 + isolated_count, edge_indices=edges)
+        v_adj_edges = _as_numpy(adjacency.v_adj_edges)
+        v_adj_edges_offsets = _as_numpy(adjacency.v_adj_edges_offsets)
+        tracemalloc.start()
+        try:
+            rows = build_edge_n_ring_edge_collision_filter(2, edges, v_adj_edges, v_adj_edges_offsets)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(rows, [set() for _ in range(3)])
+        # Shared empty rows cost one list slot per particle; per-particle lists and sets peaked near 29 MiB.
+        self.assertLess(peak, 8 * 1024**2)
+
     def test_n_ring_filter_equivalence_and_replicated_worlds(self):
         """Verify precomputed n-ring builders and replicated-world CSR fast path match direct BFS."""
-        from newton._src.geometry.tri_mesh_collision import (  # noqa: PLC0415
-            _as_numpy,
-            _broadcast_replicated_csr,
-            _compute_vertex_n_ring_sets,
-            build_vertex_n_ring_tris_collision_filter,
-            one_ring_vertices,
-        )
 
         def ref_filters(model, ring, ext_vt=None, ext_ee=None):
             adj = model.soft_mesh_adjacency.init_vertex_adjacency(model.particle_count)

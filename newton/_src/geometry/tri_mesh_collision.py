@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -208,12 +210,20 @@ def leq_n_ring_vertices(
     return np.fromiter(visited, dtype=np.int32)
 
 
+# Per-vertex endpoint edges and ``(n - 1)``-ring vertex sets shared by the n-ring filter builders.
+_VertexRingNeighborhood = tuple[list[Sequence[int]], list[AbstractSet[int]]]
+
+# Shared read-only rows for vertices without endpoint edges, so isolated particles allocate nothing.
+_EMPTY_EDGE_ROW: tuple[int, ...] = ()
+_EMPTY_VERTEX_SET: frozenset[int] = frozenset()
+
+
 def _build_vertex_endpoint_adjacency(
     particle_count: int,
     edge_indices: np.ndarray,
     v_adj_edges: np.ndarray,
     v_adj_edges_offsets: np.ndarray,
-) -> tuple[list[list[int]], list[set[int]]]:
+) -> _VertexRingNeighborhood:
     """Extract per-vertex endpoint edges and 1-ring vertex neighbor sets once in O(V + E)."""
     e_v0 = edge_indices[:, 2].tolist()
     e_v1 = edge_indices[:, 3].tolist()
@@ -227,10 +237,16 @@ def _build_vertex_endpoint_adjacency(
     np.cumsum(is_end, out=end_prefix[1:])
     end_offs = end_prefix[offs].tolist()
 
-    v_inc_edges: list[list[int]] = []
-    v_1ring: list[set[int]] = []
+    v_inc_edges: list[Sequence[int]] = []
+    v_1ring: list[AbstractSet[int]] = []
     for vertex in range(particle_count):
-        inc = end_edges[end_offs[vertex] : end_offs[vertex + 1]]
+        start = end_offs[vertex]
+        end = end_offs[vertex + 1]
+        if start == end:
+            v_inc_edges.append(_EMPTY_EDGE_ROW)
+            v_1ring.append(_EMPTY_VERTEX_SET)
+            continue
+        inc = end_edges[start:end]
         v_inc_edges.append(inc)
         nbrs: set[int] = set()
         for e in inc:
@@ -245,14 +261,17 @@ def _build_vertex_endpoint_adjacency(
     return v_inc_edges, v_1ring
 
 
-def _compute_vertex_n_ring_sets(n: int, v_1ring: list[set[int]]) -> list[set[int]]:
+def _compute_vertex_n_ring_sets(n: int, v_1ring: list[AbstractSet[int]]) -> list[AbstractSet[int]]:
     """Return vertices within ``n`` edge rings of each vertex (excluding the vertex itself)."""
     if n <= 0:
-        return [set() for _ in range(len(v_1ring))]
+        return [_EMPTY_VERTEX_SET] * len(v_1ring)
     if n == 1:
         return v_1ring
-    ring_sets: list[set[int]] = []
+    ring_sets: list[AbstractSet[int]] = []
     for vertex in range(len(v_1ring)):
+        if not v_1ring[vertex]:
+            ring_sets.append(_EMPTY_VERTEX_SET)
+            continue
         visited = {vertex}
         frontier = {vertex}
         for _ in range(n):
@@ -276,7 +295,7 @@ def _prepare_vertex_ring_neighborhood(
     edge_indices: np.ndarray,
     v_adj_edges: np.ndarray,
     v_adj_edges_offsets: np.ndarray,
-) -> tuple[list[list[int]], list[set[int]]]:
+) -> _VertexRingNeighborhood:
     """Precompute endpoint adjacency and ``(n - 1)``-ring vertex sets once for shared filter building."""
     v_inc_edges, v_1ring = _build_vertex_endpoint_adjacency(
         particle_count, edge_indices, v_adj_edges, v_adj_edges_offsets
@@ -320,7 +339,7 @@ def build_vertex_n_ring_tris_collision_filter(
     v_adj_tris: np.ndarray,
     v_adj_tris_offsets: np.ndarray,
     *,
-    _precomputed: tuple[list[list[int]], list[set[int]]] | None = None,
+    _precomputed: _VertexRingNeighborhood | None = None,
 ) -> list[set[int]] | None:
     """Build vertex-triangle filters from adjacency within ``n`` edge rings.
 
@@ -358,7 +377,7 @@ def build_edge_n_ring_edge_collision_filter(
     v_adj_edges: np.ndarray,
     v_adj_edges_offsets: np.ndarray,
     *,
-    _precomputed: tuple[list[list[int]], list[set[int]]] | None = None,
+    _precomputed: _VertexRingNeighborhood | None = None,
 ) -> list[set[int]] | None:
     """Build edge-edge filters from adjacency within ``n`` edge rings.
 
@@ -1052,7 +1071,7 @@ class TriMeshCollisionDetector:
         topological_contact_filter_threshold: int,
         external_vertex_triangle_filtering_map: dict | None,
         adjacency: tuple | None,
-        precomputed: tuple[list[list[int]], list[set[int]]] | None = None,
+        precomputed: _VertexRingNeighborhood | None = None,
     ) -> None:
         """Build the detector-owned vertex-triangle filter list from the n-ring topology and the optional
         external map. The caller decides whether this side is needed (an explicitly-provided list is left
@@ -1089,7 +1108,7 @@ class TriMeshCollisionDetector:
         topological_contact_filter_threshold: int,
         external_edge_edge_filtering_map: dict | None,
         adjacency: tuple | None,
-        precomputed: tuple[list[list[int]], list[set[int]]] | None = None,
+        precomputed: _VertexRingNeighborhood | None = None,
     ) -> None:
         """Build the detector-owned edge-edge filter list from the n-ring topology and the optional
         external map. The caller decides whether this side is needed (an explicitly-provided list is left
