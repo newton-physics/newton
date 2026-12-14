@@ -174,7 +174,8 @@ bodies in maximal coordinates without updating these arrays. Before calling
 ``mask``/``indices``, or use :func:`newton.eval_ik` to update the coordinate
 arrays passed to ``eval_fk``. To edit other joints of an articulation that
 contains rods, pass a ``joint_mask`` that selects the edited joints and their
-descendants; unselected bodies, including the rod bodies, keep their state.
+descendants; unselected bodies keep their state. If the selection includes
+rods, refresh the coordinates with ``eval_ik`` before editing them.
 
 To showcase how an articulation state is initialized using reduced coordinates, let's consider an example where we create an articulation with a single revolute joint and initialize
 its joint angle to 0.5 and joint velocity to 10.0:
