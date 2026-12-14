@@ -23,18 +23,24 @@ def _activate(
     joints: wp.array[int],
     bodies: wp.array[int],
     velocities: wp.array[int],
+    inserted: wp.array[bool],
+    refresh: wp.array[int],
+    fk_valid: wp.array[int],
 ):
     art = wp.tid()
     value = int(active[art])
-    changed = arts[art] != value
+    inserted[art] = active[art] and arts[art] == 0
+    if arts[art] == value:
+        return
+    refresh[art] = 1
+    fk_valid[art] = 0
     arts[art] = value
     constraints[art] = value
     for j in range(starts[art], ends[art]):
         joints[j] = value
         body = children[j]
         bodies[body] = value
-        if changed:
-            body_force[body] = wp.spatial_vector()
+        body_force[body] = wp.spatial_vector()
         for i in range(dofs[j], dofs[j + 1]):
             velocities[i] = value
 
@@ -42,14 +48,56 @@ def _activate(
 @wp.kernel
 def _filter(
     bodies: wp.array[int],
-    active: wp.array[int],
-    initial: wp.array[int],
+    owners: wp.array[int],
+    previous: wp.array[int],
+    active: wp.array[bool],
+    saved: wp.array[int],
     groups: wp.array[int],
 ):
+    # Save on the falling edge only. A clone inside a capture would copy the
+    # disabled group back over its saved value on the following replay.
     i = wp.tid()
     b = bodies[i]
-    if b >= 0:
-        groups[i] = wp.where(active[b] != 0, initial[i], 0)
+    if b < 0:
+        return
+    art = owners[b]
+    if art < 0 or previous[art] == int(active[art]):
+        return
+    if active[art]:
+        groups[i] = saved[i]
+    else:
+        saved[i] = groups[i]
+        groups[i] = 0
+
+
+@wp.kernel
+def _discard_contacts(
+    active: wp.array[int],
+    art_a: wp.array[int],
+    art_b: wp.array[int],
+    dense: wp.array[int],
+    free: wp.array[int],
+    propagation: wp.array[int],
+    bodies: wp.array[int],
+    patch_a: wp.array[int],
+    patch_b: wp.array[int],
+    valid: wp.array[int],
+):
+    """Cut the links to old rows without touching unrelated contacts or the step clock."""
+    i = wp.tid()
+    if dense:
+        # These endpoints and slot maps still refer to the last solved contact set.
+        a = art_a[i]
+        b = art_b[i]
+        if (a >= 0 and active[a] == 0) or (b >= 0 and active[b] == 0):
+            dense[i] = -1
+            free[i] = -1
+            propagation[i] = -1
+    if valid and valid[i] != 0:
+        x = patch_a[i]
+        y = patch_b[i]
+        if (x >= 0 and bodies[x] == 0) or (y >= 0 and bodies[y] == 0):
+            valid[i] = 0
 
 
 @wp.kernel
@@ -73,9 +121,25 @@ def apply_membership(solver, state, active):
         raise ValueError("Expected one boolean per articulation on the model device")
     if solver._enable_sleeping or solver._connect_count or solver._mimic_count:
         raise ValueError("Runtime slots require sleeping, connect and mimic constraints to be disabled")
+    if m.articulation_count == 0:
+        return active
     if solver._slot_groups is None:
-        solver._slot_groups = wp.clone(m.shape_collision_group)
-    wp.copy(solver._dynamics_art_mask, active)
+        solver._slot_groups = wp.empty_like(m.shape_collision_group)
+        solver._slot_inserted = wp.empty_like(active)
+    if m.shape_count:
+        wp.launch(
+            _filter,
+            dim=m.shape_count,
+            inputs=[
+                m.shape_body,
+                solver._body_to_articulation,
+                solver._dynamics_art_active,
+                active,
+                solver._slot_groups,
+                m.shape_collision_group,
+            ],
+            device=m.device,
+        )
     wp.launch(
         _activate,
         dim=m.articulation_count,
@@ -91,14 +155,30 @@ def apply_membership(solver, state, active):
             solver._dynamics_joint_active,
             solver._dynamics_body_active,
             solver._dynamics_dof_active,
+            solver._slot_inserted,
+            solver._mass_update_requested,
+            solver._fk_id_valid,
         ],
         device=m.device,
     )
-    if m.shape_count:
+    warm = solver._contact_warmstart
+    patches = solver._friction_patches.previous if solver._friction_anchors_enabled else None
+    if warm or patches is not None:
         wp.launch(
-            _filter,
-            dim=m.shape_count,
-            inputs=[m.shape_body, solver._dynamics_body_active, solver._slot_groups, m.shape_collision_group],
+            _discard_contacts,
+            dim=solver._max_contacts_alloc,
+            inputs=[
+                solver._dynamics_art_active,
+                solver._contact_art_a,
+                solver._contact_art_b,
+                solver._ws_prev_dense_slot if warm else None,
+                solver._ws_prev_mf_slot if warm else None,
+                solver._ws_prev_propagation_slot if warm else None,
+                solver._dynamics_body_active,
+                patches.body_a if patches is not None else None,
+                patches.body_b if patches is not None else None,
+                patches.valid if patches is not None else None,
+            ],
             device=m.device,
         )
     if solver._local_joints is not None:
@@ -109,7 +189,7 @@ def apply_membership(solver, state, active):
             inputs=[joints, m.joint_parent, m.joint_child, solver._dynamics_body_active, m.joint_enabled],
             device=m.device,
         )
-    solver.reset(state)
+    return solver._slot_inserted
 
 
 @wp.kernel

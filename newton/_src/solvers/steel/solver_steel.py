@@ -4249,15 +4249,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint coordinates and velocities for reused slots first. Forward kinematics
         publishes them for collision. The model's collision groups are reserved by this
         solver from the first call. Use a dedicated model and rebuild contacts after edits.
-        All solver history is reset. Detached local D6 joints require explicit re-enabling.
+        Only newly activated slots publish poses. Changed articulations request fresh
+        mass factors. Removed bodies lose their anchors and warm starts. Detached
+        local D6 joints require explicit re-enabling. Call before capturing the
+        step, or include this operation in the captured graph.
         This experimental operation excludes sleeping, connect and mimic constraints.
 
         Args:
             state: Next input state, including initialized coordinates for newly active slots.
             active: Boolean membership per articulation on the model device.
         """
-        apply_membership(self, state, active)
-        eval_fk(self.model, state.joint_q, state.joint_qd, state, mask=active)
+        inserted = apply_membership(self, state, active)
+        eval_fk(self.model, state.joint_q, state.joint_qd, state, mask=inserted)
 
     @override
     def reset(

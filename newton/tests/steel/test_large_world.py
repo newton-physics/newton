@@ -191,6 +191,75 @@ class TestSteelLargeWorld(unittest.TestCase):
         s.step(a, z, None, contacts, 0.01)
         self.assertAlmostEqual(z.body_qd.numpy()[1, 2], -0.0981, places=5)
 
+    def test_slot_history(self):
+        """Recycling one box leaves the other box's warm start and patch anchors alive."""
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                b = newton.ModelBuilder()
+                for x in (0.0, 1.0):
+                    body = b.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.099), wp.quat_identity()))
+                    b.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+                b.add_ground_plane()
+                m = b.finalize(device=device)
+                pipe = newton.CollisionPipeline(m, broad_phase="sap", contact_matching="latest")
+                contacts = pipe.contacts()
+                solver = SolverSteel(
+                    m, articulated_contact_response="propagation", contact_warmstart=True, friction_anchor_beta=0.2
+                )
+                state, out = m.state(), m.state()
+                pipe.collide(state, contacts)
+                solver.step(state, out, None, contacts, 0.01)
+                slots_before = solver._ws_prev_propagation_slot.numpy().copy()
+                patch = solver._friction_patches.previous
+                anchors = patch.valid.numpy().copy()
+                retained = (solver._contact_art_a.numpy() == 1) | (solver._contact_art_b.numpy() == 1)
+                self.assertTrue(np.any(slots_before[retained] >= 0))
+                self.assertTrue(np.any(slots_before[~retained] >= 0))
+                self.assertTrue(np.any(anchors[retained]))
+                self.assertTrue(np.any(anchors[~retained]))
+                solver._mass_update_requested.zero_()
+                active = wp.array([False, True], dtype=bool, device=device)
+                solver.set_articulation_activity(out, active)
+                active.fill_(True)
+                solver.set_articulation_activity(out, active)
+                np.testing.assert_array_equal(solver._mass_update_requested.numpy(), [1, 0])
+                np.testing.assert_array_equal(
+                    solver._ws_prev_propagation_slot.numpy(), np.where(retained, slots_before, -1)
+                )
+                np.testing.assert_array_equal(patch.valid.numpy(), np.where(retained, anchors, 0))
+                self.assertEqual(float(solver._ws_history_dt.numpy()[0]), np.float32(0.01))
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_captured_membership(self):
+        """Capture the first edit and repeatedly reuse slots without losing the collision group."""
+        b = newton.ModelBuilder()
+        body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.099), wp.quat_identity()))
+        b.add_shape_sphere(body, radius=0.1, cfg=b.ShapeConfig(collision_group=7))
+        b.add_ground_plane(cfg=b.ShapeConfig(collision_group=7))
+        m = b.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(m, broad_phase="sap", contact_matching="latest")
+        contacts = pipe.contacts()
+        solver = SolverSteel(
+            m, articulated_contact_response="propagation", solve_mode="colored", contact_warmstart=True
+        )
+        state, out = m.state(), m.state()
+        ctrl = m.control()
+        active = wp.ones(1, dtype=bool, device=m.device)
+        pipe.collide(state, contacts)
+        self.assertEqual(contacts.rigid_contact_count.numpy()[0], 1)
+        solver.step(state, out, ctrl, contacts, 0.01)
+        with wp.ScopedCapture(device=m.device) as capture:
+            solver.set_articulation_activity(state, active)
+            pipe.collide(state, contacts)
+            solver.step(state, out, ctrl, contacts, 0.01)
+        for present in (False, False, True, True, False, True):
+            active.fill_(present)
+            wp.capture_launch(capture.graph)
+            self.assertEqual(m.shape_collision_group.numpy()[0], 7 if present else 0)
+            self.assertEqual(contacts.rigid_contact_count.numpy()[0], int(present))
+            if not present:
+                np.testing.assert_array_equal(out.body_qd.numpy(), state.body_qd.numpy())
+
     def test_pool(self):
         for device in wp.get_devices():
             with self.subTest(device=device):

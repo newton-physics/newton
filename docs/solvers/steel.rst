@@ -100,9 +100,13 @@ to remove an instance. Commit the pool and apply the activity mask before
 the next SAP or all-pairs collision pass. Released rows are reusable only
 after commit. Discard stale handles and enable new attachments explicitly.
 
-Use a dedicated model because activation edits collision groups. Each
-membership edit clears solver history for all worlds. Inactive slots retain
-their allocated storage. Sleeping, connect and mimic constraints are excluded.
+Use a dedicated model because activation edits collision groups. Apply the
+first mask before capturing a solver step or include the edit in the graph.
+On removal Steel saves each shape's collision group and discards the body's
+contact warm starts and friction anchors. Reinsertion restores the group and
+publishes the new pose. Other articulations retain their history, even in the
+same world. Inactive slots retain their allocated storage. Sleeping, connect
+and mimic constraints are excluded.
 
 External resources
 ------------------
