@@ -74,6 +74,9 @@ def test_kernel_overrides_are_scoped_to_construction(test, device):
     test.assertEqual((default._tile_threads, default._serial_kernel_block_dim), (64, "auto"))
     test.assertEqual(pinned._kernel_overrides, {"tile_threads": 32, "serial_kernel_block_dim": 64})
     test.assertEqual(default._kernel_overrides, {})
+    # Some serial kernels do not launch on CUDA with 1024 threads per block.
+    with kernel_overrides({"serial_kernel_block_dim": 1024}), test.assertRaises(ValueError):
+        SolverSteel(model)
 
 
 def test_serial_block_dim_is_bitwise(test, device):
