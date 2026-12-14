@@ -2993,7 +2993,32 @@ def test_distance_joint_max_holds_a_falling_weight(test, device):
             test.assertLess(distances.max(), 0.4 + 1.0e-3)
             test.assertGreater(distances.max(), 0.4 - 1.0e-3)
     # Joint limits are opt-in for DISTANCE joints as for every other joint.
-    test.assertGreater(_tether_distances(model, body, 240)[-1], 1.0)
+    with test.assertWarnsRegex(newton.NewtonWarning, IGNORED_JOINT_LIMITS_WARNING):
+        test.assertGreater(_tether_distances(model, body, 240)[-1], 1.0)
+
+
+def test_ignored_limits_warning_counts_root_distance_bounds(test, device):
+    """Count a root DISTANCE joint whose bounds ``enable_joint_limits=True`` enforces in the ignored-limits warning."""
+    for lower, upper, kinematic, count in (
+        (0.1, 1.0, False, 1),
+        (-1.0, 0.0, False, 1),
+        (0.1, -1.0, False, 1),
+        (-1.0, -1.0, False, 0),
+        (0.0, MAXVAL, False, 0),
+        (0.1, 1.0, True, 0),
+    ):
+        with test.subTest(lower=lower, upper=upper, kinematic=kinematic):
+            builder = _tether_builder(start=(0.3, 0.0, 1.0), lower=lower, upper=upper, gravity=False)
+            if kinematic:
+                builder.body_flags[0] = int(BodyFlags.KINEMATIC)
+            model = builder.finalize(device=device)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                SolverSteel(model)
+            ignored = [str(w.message) for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]
+            test.assertEqual(len(ignored), min(count, 1), ignored)
+            if count:
+                test.assertIn(f"of {count} joint DOF(s)", ignored[0])
 
 
 def test_distance_joint_min_holds_an_approaching_weight(test, device):
@@ -3561,6 +3586,10 @@ class TestSteelDistanceJointLimits(unittest.TestCase):
 
 for _name, _func in (
     ("test_distance_joint_max_holds_a_falling_weight", test_distance_joint_max_holds_a_falling_weight),
+    (
+        "test_ignored_limits_warning_counts_root_distance_bounds",
+        test_ignored_limits_warning_counts_root_distance_bounds,
+    ),
     ("test_distance_joint_min_holds_an_approaching_weight", test_distance_joint_min_holds_an_approaching_weight),
     ("test_taut_distance_joint_swings_like_a_pendulum", test_taut_distance_joint_swings_like_a_pendulum),
     ("test_distance_joint_below_a_link_is_rejected", test_distance_joint_below_a_link_is_rejected),
