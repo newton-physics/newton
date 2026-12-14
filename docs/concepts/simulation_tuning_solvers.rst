@@ -194,13 +194,7 @@ repository examples spend tuning effort, not a shared solver API.
      - Rigid contacts, structural joints, drives, and limits use the unified
        finite-material compliant ALM formulation. Authored stiffness determines
        physical compliance; :class:`~newton.solvers.SolverVBD` selects the
-       numerical ALM conditioning parameters internally. The legacy AVBD path
-       (``rigid_compliant_alm=False``) and its penalty-ramping and hard/soft
-       controls were removed after their 1.6 deprecation; rigid simulations
-       that relied on them may require stiffness retuning. The
-       ``rigid_avbd_alpha``, ``rigid_avbd_joint_alpha``,
-       ``rigid_avbd_contact_alpha``, and ``rigid_avbd_gamma`` arguments are
-       deprecated; omit them.
+       numerical ALM conditioning parameters internally.
 
        Optional numeric contact warm-starting with
        ``rigid_contact_history=True`` requires
@@ -274,10 +268,7 @@ repository examples spend tuning effort, not a shared solver API.
        batches (see below). On CPU both modes run world-serial portable kernels;
        contact torsion, contact compliance, joint friction, the non-default
        ``friction_mode`` values, ``nesterov_momentum`` and sleeping with
-       ``solve_mode="colored"`` require CUDA. The spellings
-       ``solve_mode="matrix_free"`` and ``"split"`` (whose dense
-       Delassus solve was removed) and ``articulated_contact_response="propagation_colored"``
-       are deprecated and map to the new options with a warning.
+       ``solve_mode="colored"`` require CUDA.
        Joint limits are enforced only with ``enable_joint_limits=True`` (off by
        default). Joint friction (:attr:`~newton.Model.joint_friction`, for
        example from MJCF ``frictionloss``) is enforced only with
@@ -400,7 +391,8 @@ repository examples spend tuning effort, not a shared solver API.
        and a world count whose sparse rows would pass 2**31 - 1 elements
        keep the dense factors;
        ``parallel_tree`` traverses independent tree branches in parallel and is
-       worth measuring on broad trees such as hands. The opt-in
+       worth measuring on broad trees such as hands and on articulations with
+       many loop closures, whose spanning tree it traverses. The opt-in
        ``reuse_kinematics`` (off by default) carries the kinematics a step
        publishes into the next step on CUDA when none of the restrictions in
        the option's docstring apply (gradients, joint velocity limits, sleeping,
@@ -489,20 +481,18 @@ repository examples spend tuning effort, not a shared solver API.
        use shape material coefficients, while particle-rigid contacts use
        ``Model.soft_contact_ke``, ``soft_contact_kd``, ``soft_contact_kf``, and
        ``soft_contact_mu``. See :doc:`/solvers/style3d` for formulas and mixing
-       rules. The original constructor keyword
-       options and solver attribute aliases are deprecated as of Newton 1.8;
-       use ``Config`` and ``solver.config`` instead. Deprecated constructor
-       options cannot be combined with an explicit ``config``.
+       rules.
    * - :class:`~newton.solvers.SolverKamino`
      - :class:`~newton.solvers.SolverKamino.Config`, including
-       ``sparse_jacobian``, ``sparse_dynamics``, ``use_collision_detector``,
-       ``use_fk_solver``, ``collision_detector``, ``constraints``,
-       ``dynamics``, ``padmm``, ``fk``, ``rotation_correction``, and
-       ``integrator``.
-     - Experimental. Keep tuning guidance conservative and prefer a dedicated
-       Kamino guide for detailed PADMM or closed-loop mechanism tuning.
-       Examples construct and pass a ``Config`` object, often with
-       ``Config.from_model``.
+       ``dynamics_solver`` (``"padmm"``, ``"scc"``, or ``"lox"``),
+       ``sparse_jacobian``, ``sparse_dynamics``, ``use_fk_solver``,
+       ``constraints``, ``dynamics``, ``padmm``, ``scc``, ``lox``, ``fk``,
+       ``rotation_correction``, and ``integrator``.
+     - Experimental. See :doc:`/solvers/kamino` for choosing a dynamics solver,
+       constraint recovery and contact or limit compliance, and backend
+       settings. Select ``dynamics_solver`` when constructing the ``Config`` so
+       dependent defaults initialize consistently. Examples construct and pass
+       a ``Config`` object, often with ``Config.from_model``.
 
 Drive Gain Sanity Checks
 ------------------------

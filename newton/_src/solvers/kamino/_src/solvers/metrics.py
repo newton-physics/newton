@@ -73,8 +73,6 @@ A typical example for using this module is:
     )
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Any
 

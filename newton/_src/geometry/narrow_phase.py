@@ -71,9 +71,16 @@ from ..geometry.contact_reduction_global import (
 )
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import ShapeFlags
+from ..geometry.heightfield_recovery import (
+    HeightfieldRecovery,
+    create_heightfield_recovery,
+    create_heightfield_recovery_prepare,
+)
 from ..geometry.mpr import create_solve_mpr, create_support_map_function
 from ..geometry.sdf_contact import (
     MESH_SDF_BLOCK_DIM,
+    MESH_SDF_CUDA_BLOCK_DIM,
+    MESH_SDF_CUDA_BLOCK_MAX_EDGES,
     compute_block_counts_from_weights,
     compute_mesh_mesh_block_offsets_scan,
     create_narrow_phase_process_mesh_mesh_contacts_kernel,
@@ -242,7 +249,7 @@ def create_prepare_convex_pair(external_aabb: bool, speculative: bool = False):
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         shape_collision_radius: wp.array[float],
         shape_aabb_lower: wp.array[wp.vec3],
@@ -464,8 +471,8 @@ def _write_contact_simple_speculative(
 
 @wp.func
 def _tetrahedra_separated(
-    source_a: wp.uint64,
-    source_b: wp.uint64,
+    source_a: wp.handle,
+    source_b: wp.handle,
     scale_a: wp.vec3,
     scale_b: wp.vec3,
     pose_a: wp.transform,
@@ -473,7 +480,7 @@ def _tetrahedra_separated(
     threshold: float,
 ) -> bool:
     """Reject four-vertex hulls only when their padded bounds separate in A's frame."""
-    if source_a == wp.uint64(0) or source_b == wp.uint64(0):
+    if not source_a or not source_b:
         return False
     mesh_a = wp.mesh_get(source_a)
     mesh_b = wp.mesh_get(source_b)
@@ -596,7 +603,7 @@ def create_narrow_phase_primitive_kernel(
         shape_angular_velocity: wp.array[wp.vec3],
         collision_update_dt: float,
         max_speculative_extension: float,
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         shape_flags: wp.array[wp.int32],
         shape_sdf_index: wp.array[wp.int32],
@@ -755,7 +762,7 @@ def create_narrow_phase_primitive_kernel(
             # Mesh-plane collision (infinite plane only)
             if is_infinite_plane_a and is_mesh_b:
                 mesh_id = shape_source[shape_b]
-                if mesh_id != wp.uint64(0):
+                if mesh_id:
                     mesh_obj = wp.mesh_get(mesh_id)
                     vertex_count = mesh_obj.points.shape[0]
                     mesh_plane_idx = wp.atomic_add(shape_pairs_mesh_plane_count, 0, 1)
@@ -1210,7 +1217,7 @@ def create_narrow_phase_kernel_gjk_mpr(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -1449,7 +1456,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -1591,7 +1598,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             shape_types: wp.array[int],
             shape_data: wp.array[wp.vec4],
             shape_transform: wp.array[wp.transform],
-            shape_source: wp.array[wp.uint64],
+            shape_source: wp.array[wp.handle],
             shape_support_data: wp.array[wp.vec4i],
             support_lut: wp.array[int],
             support_vertex_offsets: wp.array[int],
@@ -1771,7 +1778,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -1848,6 +1855,60 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     return narrow_phase_mpr_kernel, narrow_phase_gjk_kernel, narrow_phase_refine_kernel, narrow_phase_manifold_kernel
 
 
+@lru_cache
+def create_prepare_heightfield_recovery_kernel(accelerated: bool):
+    """Create the query that caches one recovery direction per heightfield/convex pair."""
+    support = support_map_accelerated if accelerated else support_map
+    provider_type = AcceleratedSupportMapDataProvider if accelerated else SupportMapDataProvider
+    prepare = create_heightfield_recovery_prepare(support)
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def prepare_heightfield_recovery_kernel(
+        shape_types: wp.array[int],
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        shape_support_data: wp.array[wp.vec4i],
+        support_lut: wp.array[int],
+        support_vertex_offsets: wp.array[int],
+        support_neighbors: wp.array[int],
+        shape_interior_point: wp.array[wp.vec3],
+        shape_heightfield_index: wp.array[int],
+        heightfield_data: wp.array[HeightfieldData],
+        elevations: wp.array[float],
+        pairs: wp.array[wp.vec2i],
+        pair_count: wp.array[int],
+        recovery: wp.array[HeightfieldRecovery],
+        total_threads: int,
+    ):
+        for i in range(wp.tid(), wp.min(pair_count[0], pairs.shape[0]), total_threads):
+            pair = pairs[i]
+            if shape_types[pair[0]] != GeoType.HFIELD:
+                continue
+            position, rotation, shape, _scale, _margin = extract_shape_data(
+                pair[1], shape_transform, shape_types, shape_data, shape_source
+            )
+            if shape.shape_type == GeoType.CONVEX_MESH:
+                shape.center = shape_interior_point[pair[1]]
+            provider = provider_type()
+            provider.shape_support_data = shape_support_data
+            provider.support_neighbors = support_neighbors
+            if wp.static(accelerated):
+                provider.support_lut = support_lut
+                provider.support_vertex_offsets = support_vertex_offsets
+            recovery[i] = wp.static(prepare)(
+                shape,
+                heightfield_data[shape_heightfield_index[pair[0]]],
+                elevations,
+                shape_transform[pair[0]],
+                position,
+                rotation,
+                provider,
+            )
+
+    return prepare_heightfield_recovery_kernel
+
+
 @wp.kernel(enable_backward=False)
 def narrow_phase_find_heightfield_triangle_overlaps_kernel(
     shape_types: wp.array[int],
@@ -1865,6 +1926,7 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
     # outputs
     triangle_pairs: wp.array[wp.vec3i],
     triangle_pairs_count: wp.array[int],
+    triangle_pair_indices: wp.array[int],
 ):
     """Find heightfield triangles that overlap with a convex shape, one pair per thread.
 
@@ -1890,6 +1952,8 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
             triangle_pairs_count,
             # A plane's cached local AABB does not bound its surface.
             shape_types[pair[1]] != GeoType.PLANE,
+            i,
+            triangle_pair_indices,
         )
 
 
@@ -1897,7 +1961,7 @@ def narrow_phase_find_heightfield_triangle_overlaps_kernel(
 def compute_shape_interior_points_kernel(
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     # outputs
     shape_interior_point: wp.array[wp.vec3],
 ):
@@ -1931,7 +1995,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
     def narrow_phase_find_mesh_triangle_overlaps_kernel(
         shape_types: wp.array[int],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],  # Per-shape contact gaps
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_collision_radius: wp.array[float],
@@ -1947,6 +2011,7 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
         # outputs
         triangle_pairs: wp.array[wp.vec3i],  # (shape_a, shape_b, triangle_idx)
         triangle_pairs_count: wp.array[int],
+        triangle_pair_indices: wp.array[int],
     ):
         """Find triangles that overlap with a convex shape for mesh and heightfield pairs.
 
@@ -1999,6 +2064,8 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
                     triangle_pairs_count,
                     # A plane's cached local AABB does not bound its surface.
                     type_b != GeoType.PLANE,
+                    i,
+                    triangle_pair_indices,
                 )
                 continue
 
@@ -2018,9 +2085,9 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int):
                 # Mesh-mesh collision not supported in this path
                 continue
 
-            # Get mesh BVH ID and mesh transform
+            # Skip shapes without a backing mesh.
             mesh_id = shape_source[mesh_shape]
-            if mesh_id == wp.uint64(0):
+            if not mesh_id:
                 continue
 
             # Get mesh world transform
@@ -2075,6 +2142,7 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
         use_precomputed_center=True,
         penetration_refiner=create_triangle_prism_penetration_refiner(support_func),
     )
+    recover_heightfield = create_heightfield_recovery(support_func, writer_func)
 
     wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
 
@@ -2083,7 +2151,7 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -2095,6 +2163,8 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
         heightfield_elevations: wp.array[wp.float32],
         triangle_pairs: wp.array[wp.vec3i],
         triangle_pairs_count: wp.array[int],
+        triangle_pair_indices: wp.array[int],
+        heightfield_recovery: wp.array[HeightfieldRecovery],
         writer_data: Any,
         total_num_threads: int,
     ):
@@ -2168,6 +2238,24 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
             if wp.static(convex_support_acceleration):
                 data_provider.support_lut = support_lut
                 data_provider.support_vertex_offsets = support_vertex_offsets
+            if type_a == GeoType.HFIELD and wp.static(recover_heightfield)(
+                shape_data_a,
+                shape_data_b,
+                hfd,
+                heightfield_elevations,
+                X_ws_a,
+                pos_a,
+                pos_b,
+                quat_b,
+                triple,
+                heightfield_recovery[triangle_pair_indices[i]],
+                margin_offset_a,
+                margin_offset_b,
+                gap_sum,
+                data_provider,
+                writer_data,
+            ):
+                continue
             wp.static(compute_contacts)(
                 shape_data_a,
                 shape_data_b,
@@ -2192,7 +2280,7 @@ def create_narrow_phase_process_mesh_triangle_contacts_kernel(
 def compute_mesh_plane_vert_counts(
     shape_pairs_mesh_plane: wp.array[wp.vec2i],
     shape_pairs_mesh_plane_count: wp.array[int],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     vert_counts: wp.array[wp.int32],
     total_vert_count: wp.array[wp.int32],
     total_num_threads: int,
@@ -2208,7 +2296,7 @@ def compute_mesh_plane_vert_counts(
         mesh_shape = pair[0]
         mesh_id = shape_source[mesh_shape]
         pair_verts = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
-        if mesh_id != wp.uint64(0):
+        if mesh_id:
             pair_verts = wp.mesh_get(mesh_id).points.shape[0]
         vert_counts[i] = wp.int32(pair_verts)
         wp.atomic_add(total_vert_count, 0, pair_verts)
@@ -2217,7 +2305,7 @@ def compute_mesh_plane_vert_counts(
 def compute_mesh_plane_block_offsets_scan(
     shape_pairs_mesh_plane: wp.array[wp.vec2i],
     shape_pairs_mesh_plane_count: wp.array[int],
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
@@ -2254,6 +2342,7 @@ def compute_mesh_plane_block_offsets_scan(
             shape_pairs_mesh_plane_count,
             shape_pairs_mesh_plane.shape[0],
             target_blocks,
+            256,
             block_offsets,  # reuse as temp for block counts
             launch_threads,
         ],
@@ -2287,7 +2376,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     def narrow_phase_process_mesh_plane_contacts_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         _shape_collision_aabb_lower: wp.array[wp.vec3],  # Unused but kept for API compatibility
         _shape_collision_aabb_upper: wp.array[wp.vec3],  # Unused but kept for API compatibility
@@ -2314,7 +2403,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
             # Get mesh
             mesh_id = shape_source[mesh_shape]
-            if mesh_id == wp.uint64(0):
+            if not mesh_id:
                 continue
 
             mesh_obj = wp.mesh_get(mesh_id)
@@ -2395,7 +2484,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
     def narrow_phase_process_mesh_plane_contacts_reduce_kernel(
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_gap: wp.array[float],
         _shape_collision_aabb_lower: wp.array[wp.vec3],
         _shape_collision_aabb_upper: wp.array[wp.vec3],
@@ -2443,7 +2532,7 @@ def create_narrow_phase_process_mesh_plane_contacts_kernel(
 
             # Get mesh
             mesh_id = shape_source[mesh_shape]
-            if mesh_id == wp.uint64(0):
+            if not mesh_id:
                 continue
 
             mesh_obj = wp.mesh_get(mesh_id)
@@ -2717,6 +2806,7 @@ class NarrowPhase:
         speculative: bool = False,
         contact_writer_supports_speculative: bool = False,
         _group_reduction: GroupReductionConfig | None = None,
+        _mesh_sdf_max_edges: int | None = None,
     ) -> None:
         """
         Initialize NarrowPhase with pre-allocated buffers.
@@ -2912,15 +3002,26 @@ class NarrowPhase:
         # Dense mesh queries benefit from wider cooperative result batches;
         # heightfields only use lane zero and retain the leaner launch.
         self.tile_size_mesh_convex = 1 if device_obj.is_cpu else (128 if has_heightfields else 256)
-        # Must match ``MESH_SDF_BLOCK_DIM`` in sdf_contact.py: the mesh-SDF
-        # kernels assume ``wp.block_dim()`` equals that constant so the
-        # tile-stack overflow margin (``STACK_CAPACITY = 2 *
-        # MESH_SDF_BLOCK_DIM``) is correctly sized. Re-use the constant
-        # rather than duplicating the value so the two can't drift.
-        self.tile_size_mesh_mesh = MESH_SDF_BLOCK_DIM
-        assert self.tile_size_mesh_mesh == MESH_SDF_BLOCK_DIM, (
-            "mesh-SDF tile launches must use block_dim == MESH_SDF_BLOCK_DIM"
+        # One-warp blocks on CUDA when every mesh-SDF shape has at most
+        # ``MESH_SDF_CUDA_BLOCK_MAX_EDGES`` edges (see
+        # ``MESH_SDF_CUDA_BLOCK_DIM``). ``_mesh_sdf_max_edges`` is the
+        # largest edge count of a routed shape; None (unknown) and
+        # heightfields keep 128-thread blocks. The tile-stack overflow
+        # margin (``STACK_CAPACITY = 2 * MESH_SDF_BLOCK_DIM``) holds for any
+        # block size up to ``MESH_SDF_BLOCK_DIM``. The mesh-mesh launches
+        # scale their block count by ``mesh_mesh_block_scale`` to keep the
+        # thread count.
+        use_warp_mesh_blocks = (
+            device_obj.is_cuda
+            and not has_heightfields
+            and _mesh_sdf_max_edges is not None
+            and _mesh_sdf_max_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES
         )
+        self.tile_size_mesh_mesh = MESH_SDF_CUDA_BLOCK_DIM if use_warp_mesh_blocks else MESH_SDF_BLOCK_DIM
+        assert self.tile_size_mesh_mesh <= MESH_SDF_BLOCK_DIM, (
+            "mesh-SDF tile launches must use block_dim <= MESH_SDF_BLOCK_DIM"
+        )
+        mesh_mesh_block_scale = MESH_SDF_BLOCK_DIM // self.tile_size_mesh_mesh
         self.tile_size_mesh_plane = 512
         # Generic block dim for non-tile-stack kernels (primitive /
         # GJK-MPR / export). Not used for the mesh-SDF tile launches,
@@ -3161,6 +3262,17 @@ class NarrowPhase:
             self.triangle_pairs = (
                 wp.zeros(max_triangle_pairs, dtype=wp.vec3i, device=device) if has_meshes or has_heightfields else None
             )
+            self._triangle_pair_indices = wp.empty(
+                max_triangle_pairs if has_heightfields else 0, dtype=wp.int32, device=device
+            )
+            self._heightfield_recovery = (
+                wp.empty(max_candidate_pairs, dtype=HeightfieldRecovery, device=device) if has_heightfields else None
+            )
+            self._prepare_heightfield_recovery_kernel = (
+                create_prepare_heightfield_recovery_kernel(convex_support_acceleration or self.reduce_contacts)
+                if has_heightfields
+                else None
+            )
             self.shape_pairs_mesh_plane = (
                 wp.zeros(self.max_mesh_plane_pairs, dtype=wp.vec2i, device=device) if has_meshes else None
             )
@@ -3275,7 +3387,9 @@ class NarrowPhase:
         if self.reduce_contacts:
             target_blocks = device_obj.sm_count * 4 if device_obj.is_cuda else 64
             # Mesh-mesh
-            self.num_mesh_mesh_blocks = target_blocks * 4 if device_obj.is_cuda else target_blocks
+            self.num_mesh_mesh_blocks = (
+                target_blocks * 4 * mesh_mesh_block_scale if device_obj.is_cuda else target_blocks
+            )
             self._flat_mesh_blocks = wp.empty(
                 self.num_mesh_mesh_blocks if self._flat_mesh_kernels else 0, dtype=int, device=device
             )
@@ -3290,7 +3404,7 @@ class NarrowPhase:
             self.mesh_plane_block_offsets = wp.zeros(mesh_plane_scan_size, dtype=wp.int32, device=device)
             self.mesh_plane_block_counts = wp.zeros(mesh_plane_scan_size, dtype=wp.int32, device=device)
         else:
-            self.num_mesh_mesh_blocks = self.num_tile_blocks
+            self.num_mesh_mesh_blocks = self.num_tile_blocks * mesh_mesh_block_scale
             self.mesh_mesh_target_blocks = self.num_tile_blocks
             self.mesh_mesh_block_offsets = None
             self.mesh_mesh_block_counts = None
@@ -3306,7 +3420,7 @@ class NarrowPhase:
         shape_types: wp.array[int],
         shape_data: wp.array[wp.vec4],
         shape_transform: wp.array[wp.transform],
-        shape_source: wp.array[wp.uint64],
+        shape_source: wp.array[wp.handle],
         shape_support_data: wp.array[wp.vec4i],
         support_lut: wp.array[int],
         support_vertex_offsets: wp.array[int],
@@ -3442,7 +3556,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.uint64],  # The index into the source array, type define by shape_types
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -3489,7 +3603,7 @@ class NarrowPhase:
             shape_types: Array of geometry types for all shapes
             shape_data: Array of vec4 containing scale (xyz) and margin (w) for each shape
             shape_transform: Array of world-space transforms for each shape
-            shape_source: Array of source pointers (mesh IDs, etc.) for each shape
+            shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
             shape_support_data: Optional per-shape ``wp.vec4i`` metadata containing
                 packed support-LUT, vertex-offset, and ``support_neighbors`` block starts
                 plus the LUT resolution. The block start is also set for verified hulls
@@ -3597,7 +3711,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.uint64],  # The index into the source array, type define by shape_types
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -3859,6 +3973,7 @@ class NarrowPhase:
                 outputs=[
                     self.triangle_pairs,
                     self.triangle_pairs_count,
+                    self._triangle_pair_indices,
                 ],
                 device=device,
                 block_dim=self.tile_size_mesh_convex,
@@ -3875,9 +3990,36 @@ class NarrowPhase:
                     outputs=[
                         self.triangle_pairs,
                         self.triangle_pairs_count,
+                        self._triangle_pair_indices,
                     ],
                     device=device,
                     block_dim=_MIDPHASE_NARROW_TILE_SIZE,
+                    record_tape=False,
+                )
+
+            if self.has_heightfields:
+                wp.launch(
+                    self._prepare_heightfield_recovery_kernel,
+                    dim=self.total_num_threads,
+                    inputs=[
+                        shape_types,
+                        shape_data,
+                        shape_transform,
+                        shape_source,
+                        shape_support_data,
+                        support_lut,
+                        support_vertex_offsets,
+                        support_neighbors,
+                        shape_interior_point,
+                        shape_heightfield_index,
+                        heightfield_data,
+                        heightfield_elevations,
+                        self.shape_pairs_mesh,
+                        self.shape_pairs_mesh_count,
+                        self._heightfield_recovery,
+                        self.total_num_threads,
+                    ],
+                    device=device,
                     record_tape=False,
                 )
 
@@ -3944,6 +4086,8 @@ class NarrowPhase:
                         heightfield_elevations,
                         self.triangle_pairs,
                         self.triangle_pairs_count,
+                        self._triangle_pair_indices,
+                        self._heightfield_recovery,
                         reducer_data,
                         self.total_num_threads,
                     ],
@@ -3972,6 +4116,8 @@ class NarrowPhase:
                         heightfield_elevations,
                         self.triangle_pairs,
                         self.triangle_pairs_count,
+                        self._triangle_pair_indices,
+                        self._heightfield_recovery,
                         writer_data,
                         self.total_num_threads,
                     ],
@@ -4091,6 +4237,7 @@ class NarrowPhase:
                         total_num_threads=self.total_num_threads,
                         device=device,
                         record_tape=False,
+                        min_edges_per_block=2 * self.tile_size_mesh_mesh,
                     )
 
                     inputs = [
@@ -4142,7 +4289,7 @@ class NarrowPhase:
                     # Non-reduce fallback: direct contact write, no dynamic allocation
                     wp.launch_tiled(
                         kernel=mesh_mesh_contacts_kernel,
-                        dim=(self.num_tile_blocks,),
+                        dim=(self.num_mesh_mesh_blocks,),
                         inputs=[
                             shape_data,
                             shape_transform,
@@ -4172,7 +4319,7 @@ class NarrowPhase:
                             mesh_edge_halves,
                             shape_edge_range,
                             writer_data,
-                            self.num_tile_blocks,
+                            self.num_mesh_mesh_blocks,
                         ],
                         device=device,
                         block_dim=self.tile_size_mesh_mesh,
@@ -4206,7 +4353,7 @@ class NarrowPhase:
                         writer_data,
                         export_num_blocks,
                         int(self.block_dim > 1),
-                        int(self.global_contact_reducer.deterministic),
+                        self.global_contact_reducer.deterministic_packing,
                     ],
                     device=device,
                     block_dim=EXPORT_REDUCED_CONTACTS_BLOCK_DIM,
@@ -4369,7 +4516,7 @@ class NarrowPhase:
         shape_types: wp.array[wp.int32],  # All shape types, pairs index into it
         shape_data: wp.array[wp.vec4],  # Shape data (scale xyz, margin w)
         shape_transform: wp.array[wp.transform],  # In world space
-        shape_source: wp.array[wp.uint64],  # The index into the source array, type define by shape_types
+        shape_source: wp.array[wp.handle],  # Geometry source ID for each shape
         shape_support_data: wp.array[wp.vec4i] | None = None,
         support_lut: wp.array[wp.int32] | None = None,
         support_vertex_offsets: wp.array[wp.int32] | None = None,
@@ -4412,7 +4559,7 @@ class NarrowPhase:
             shape_types: Array of geometry types for all shapes
             shape_data: Array of vec4 containing scale (xyz) and margin (w) for each shape
             shape_transform: Array of world-space transforms for each shape
-            shape_source: Array of source pointers (mesh IDs, etc.) for each shape
+            shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
             shape_support_data: Optional per-shape ``wp.vec4i`` metadata containing
                 packed support-LUT, vertex-offset, and ``support_neighbors`` block starts
                 plus the LUT resolution. The block start is also set for verified hulls

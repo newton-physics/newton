@@ -6,6 +6,7 @@
 import itertools
 import math
 import unittest
+import unittest.mock
 
 import numpy as np
 import warp as wp
@@ -931,6 +932,27 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         # The unscaled coefficient is in range.
         model.shape_material_mu_rolling.fill_(1.0e30)
         SolverSteel(model)
+
+    def test_eager_shape_notify_reads_one_status_on_the_host(self):
+        """Check an eager shape notification's friction inputs on the device and read back one small status."""
+        model, _ = _scene("sphere", count=64)
+        numpy = wp.array.numpy
+        for mode, rows in ((_ROLLING_MODE, True), (_SLIDING, False)):
+            model.shape_material_friction_mode.fill_(int(mode))
+            model.shape_material_mu_torsional.fill_(1.0e-3)
+            model.shape_material_mu_rolling.fill_(1.0e-3)
+            solver = SolverSteel(model)
+            self.assertEqual(solver._free_rigid_angular_rows, rows)
+            sizes = []
+
+            def counting_numpy(array, *args, sizes=sizes, **kwargs):
+                sizes.append(int(array.size))
+                return numpy(array, *args, **kwargs)
+
+            with self.subTest(mode=mode.name), unittest.mock.patch.object(wp.array, "numpy", counting_numpy):
+                solver.notify_model_changed(newton.ModelFlags.SHAPE_PROPERTIES)
+            # The angular rows add the mode and coefficient checks to the status; neither copies a shape array.
+            self.assertEqual(sizes, [2] if rows else [1])
 
     def test_articulated_rolling_warns_whatever_the_free_body_shapes(self):
         """Warn about rolling friction on an articulated sphere's contact, which keeps three rows, with or without a free sphere.

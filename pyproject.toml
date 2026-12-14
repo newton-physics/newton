@@ -34,7 +34,7 @@ dependencies = [
 
 # Optional hardware-accelerated camera traversal.
 optix = [
-    "warp-optix~=0.3.2; python_version == '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
+    "warp-optix~=0.4.0; python_version == '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
 ]
 
 # Core simulation dependencies
@@ -359,7 +359,8 @@ name = "Fixed"
 showcontent = true
 
 [tool.typos]
-files.extend-exclude = ["/examples/assets", "*.urdf", "*.usd", "*.usda", "*.mjcf", "*.js"]
+# PUBLICATIONS.md is full of author names and paper titles, not project prose.
+files.extend-exclude = ["/examples/assets", "*.urdf", "*.usd", "*.usda", "*.mjcf", "*.js", "/PUBLICATIONS.md"]
 
 [tool.typos.default.extend-words]
 arange = "arange"

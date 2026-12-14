@@ -193,7 +193,7 @@ def invert_mesh_winding(mesh: Mesh) -> Mesh:
 # Warp kernel for sampling SDF values
 @wp.kernel
 def sample_sdf_kernel(
-    volume_id: wp.uint64,
+    volume_id: wp.handle,
     points: wp.array[wp.vec3],
     values: wp.array[wp.float32],
 ):
@@ -206,7 +206,7 @@ def sample_sdf_kernel(
 # Warp kernel for sampling SDF gradients
 @wp.kernel
 def sample_sdf_gradient_kernel(
-    volume_id: wp.uint64,
+    volume_id: wp.handle,
     points: wp.array[wp.vec3],
     values: wp.array[wp.float32],
     gradients: wp.array[wp.vec3],
