@@ -26,11 +26,11 @@ def _surface_height(mesh: wp.handle, x: float, y: float, ray_z: float, ray_lengt
 
 
 @wp.kernel(enable_backward=False)
-def _mark_resets(selected: wp.array[wp.bool], pending: wp.array[int]):
+def _mark_resets(selected: wp.array[wp.bool], worlds: wp.array[int], pending: wp.array[wp.bool]):
     """Mark selected worlds for particle reinitialization."""
     i = wp.tid()
-    if selected[i]:
-        pending[i] = 1
+    if selected[worlds[i]]:
+        pending[i] = True
 
 
 @wp.kernel(enable_backward=False)
@@ -62,7 +62,7 @@ def _recycle_particles(
     particle_world: wp.array[int],
     window_centers: wp.array[wp.vec2],
     template_positions: wp.array[wp.vec3],
-    reset_requested: wp.array[int],
+    reset_requested: wp.array[wp.bool],
     dynamic_mass: wp.array[float],
     initial_plastic_volume_ratio: wp.array[float],
     window_size: wp.vec2,
@@ -88,8 +88,8 @@ def _recycle_particles(
     """Wrap particles into the pool, restore the default material state, and zero the mass of the ring.
 
     ``template_positions`` holds fixed world XY coordinates [m] and particle-layer Z offsets [m].
-    ``reset_positions`` holds surface-adjusted world XYZ positions [m]. ``reset_requested`` flags
-    request reinitialization of a world.
+    ``reset_positions`` holds surface-adjusted world XYZ positions [m]. A requested reset
+    stays pending for each particle until its ray hits the surface.
     """
     i = wp.tid()
     world = particle_world[i]
@@ -102,21 +102,26 @@ def _recycle_particles(
     x = wp.clamp(x, center[0] - 0.5 * pool_size[0], center[0] + 0.5 * pool_size[0])
     y = wp.clamp(y, center[1] - 0.5 * pool_size[1], center[1] + 0.5 * pool_size[1])
     reset_position = reset_positions[i]
-    reset_site = wp.abs(reset_position[0] - x) > 1.0e-5 or wp.abs(reset_position[1] - y) > 1.0e-5
-    if reset_site or reset_requested[world] != 0:
+    # A site wraps by whole pool widths. Ignore roundoff at an unchanged boundary.
+    reset_site = (
+        reset_requested[i]
+        or wp.abs(reset_position[0] - x) > 0.5 * pool_size[0]
+        or wp.abs(reset_position[1] - y) > 0.5 * pool_size[1]
+    )
+    if reset_site:
         hit, height = _surface_height(surface_mesh, x, y, ray_z, ray_length)
         if not hit:
             wp.atomic_add(surface_miss_count, 0, 1)
             return
         reset_position = wp.vec3(x, y, height + template[2])
+        reset_requested[i] = False
     dynamic = int(wp.abs(x - center[0]) < 0.5 * window_size[0] and wp.abs(y - center[1]) < 0.5 * window_size[1])
-    reset_position_changed = wp.length(reset_position - reset_positions[i]) > 1.0e-5
     escaped = (
         wp.abs(particle_q[i][0] - center[0]) >= 0.5 * pool_size[0]
         or wp.abs(particle_q[i][1] - center[1]) >= 0.5 * pool_size[1]
     )
     # Ring particles are rewritten every step; only a new site or state counts as recycled.
-    moved = reset_position_changed or escaped or dynamic != is_dynamic[i] or reset_requested[world] != 0
+    moved = reset_site or escaped or dynamic != is_dynamic[i]
     if moved or dynamic == 0:
         particle_q[i] = reset_position
         particle_qd[i] = wp.vec3(0.0)
@@ -295,7 +300,7 @@ class ParticleStreaming:
             raise ValueError("Initial particle masses must be positive and finite.")
         self._dynamic_inv_mass = wp.clone(self._inv_mass)
         self._initial_plastic_volume_ratio = wp.clone(model.mpm.particle_Jp)
-        self._reset_requested = wp.ones(world_count, dtype=int, device=device)
+        self._reset_requested = wp.ones(model.particle_count, dtype=wp.bool, device=device)
         self._surface_miss_count = wp.zeros(1, dtype=int, device=device)
 
     def pre_step(self, state: newton.State) -> None:
@@ -356,7 +361,6 @@ class ParticleStreaming:
             ],
             device=model.device,
         )
-        self._reset_requested.zero_()
 
     def post_step(self, state: newton.State) -> None:
         """Remove numerical drift of the kinematic ring from the step's output state."""
@@ -378,12 +382,12 @@ class ParticleStreaming:
             world_mask, world_count=self._model.world_count, device=self._model.device
         )
         if world_mask is None:
-            self._reset_requested.fill_(1)
+            self._reset_requested.fill_(True)
         else:
             wp.launch(
                 _mark_resets,
-                dim=self._model.world_count,
-                inputs=[world_mask, self._reset_requested],
+                dim=self._model.particle_count,
+                inputs=[world_mask, self._particle_world, self._reset_requested],
                 device=self._model.device,
             )
 

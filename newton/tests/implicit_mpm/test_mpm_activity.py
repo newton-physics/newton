@@ -171,6 +171,42 @@ def test_streaming_recycles_only_leaving_sites(test, device):
     np.testing.assert_array_equal(model.particle_mass.numpy(), np.ones(6))
     np.testing.assert_array_equal(model.particle_inv_mass.numpy(), np.ones(6))
 
+    with test.subTest("retry only missed reset sites"):
+        # The sloping edge leaves a hole at the wrapped site (0.575, 0).
+        pool_args["surface_mesh"] = wp.Mesh(
+            points=wp.array(
+                [(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0), (0.08, 1.0, 0.0), (-1.0, 1.0, 0.0)], dtype=wp.vec3, device=device
+            ),
+            indices=surface.indices,
+        )
+        state.body_q.assign(model.body_q)
+        pool = ParticleStreaming(model, cfg, **pool_args)
+        pool.pre_step(state)
+        pool.check_status()
+        state.mpm.particle_Jp.fill_(0.7)
+        pool.reset()
+        state.body_q.assign(np.array([[0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
+        pool.pre_step(state)
+        with test.assertRaisesRegex(RuntimeError, "surface mesh"):
+            pool.check_status()
+        state.mpm.particle_Jp.fill_(0.8)
+        state.body_q.assign(model.body_q)
+        pool.pre_step(state)
+        pool.check_status()
+        pool.restore()
+        np.testing.assert_allclose(state.mpm.particle_Jp.numpy()[[2, 4]], [1.0, 0.8])
+
+    with test.subTest("wrap below ten micrometers"):
+        model.particle_q.assign(model.particle_q.numpy() * 1.0e-5)
+        pool_args.update(size=(4.0e-6, 4.0e-6), margin=1.0e-6, tile_size=1.0e-6, surface_mesh=surface)
+        pool = ParticleStreaming(model, cfg, **pool_args)
+        pool.pre_step(state)
+        state.body_q.assign(np.array([[1.0e-6, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
+        pool.pre_step(state)
+        pool.check_status()
+        np.testing.assert_allclose(state.particle_q.numpy()[0, 0], 3.75e-6, rtol=1.0e-6)
+        pool.restore()
+
 
 class TestMPMActivity(unittest.TestCase):
     """Exercise standalone activity helpers with real implicit MPM steps."""
