@@ -363,7 +363,7 @@ def build_edge_n_ring_edge_collision_filter(
     """Build edge-edge filters from adjacency within ``n`` edge rings.
 
     Precomputes endpoint adjacency in O(V + E) and reuses per-vertex ``(n - 1)``-ring
-    neighborhoods and incident-edge sets to avoid per-edge graph traversals.
+    neighborhoods to avoid per-edge graph traversals.
     """
     if n <= 1:
         return None
@@ -376,19 +376,15 @@ def build_edge_n_ring_edge_collision_filter(
     else:
         v_inc_edges, neighbor_sets = _precomputed
 
-    # Precompute edges incident to each vertex's (n-1)-ring once per vertex rather than per edge.
-    v_ring_edges: list[set[int]] = []
-    for vertex in range(particle_count):
-        ring_e: set[int] = set()
-        for neighbor in neighbor_sets[vertex]:
-            ring_e.update(v_inc_edges[neighbor])
-        v_ring_edges.append(ring_e)
-
     e_v0 = edge_indices[:, 2].tolist()
     e_v1 = edge_indices[:, 3].tolist()
     edge_sets: list[set[int]] = []
     for v0, v1 in zip(e_v0, e_v1, strict=True):
-        filter_set = v_ring_edges[v0] | v_ring_edges[v1]
+        # Assemble one row at a time to avoid copying a high-degree vertex's incident edges for every neighbor.
+        filter_set: set[int] = set()
+        for neighbor in neighbor_sets[v0] | neighbor_sets[v1]:
+            if neighbor != v0 and neighbor != v1:
+                filter_set.update(v_inc_edges[neighbor])
         filter_set.difference_update(v_inc_edges[v0])
         filter_set.difference_update(v_inc_edges[v1])
         edge_sets.append(filter_set)

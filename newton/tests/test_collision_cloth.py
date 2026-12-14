@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import tracemalloc
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -18,12 +19,16 @@ from newton._src.geometry.kernels import (
     triangle_closest_point_barycentric,
     vertex_adjacent_to_triangle,
 )
-from newton._src.geometry.tri_mesh_collision import build_tri_mesh_collision_info
+from newton._src.geometry.tri_mesh_collision import (
+    build_edge_n_ring_edge_collision_filter,
+    build_tri_mesh_collision_info,
+)
 from newton._src.solvers.vbd.particle_vbd_kernels import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
     accumulate_self_contact_force_and_hessian,
 )
 from newton._src.solvers.vbd.tri_mesh_collision import TriMeshCollisionDetector, leq_n_ring_vertices, set_to_csr
+from newton._src.utils.mesh import MeshAdjacency
 from newton.solvers import SolverVBD
 from newton.tests.unittest_utils import (
     add_function_test,
@@ -1896,13 +1901,32 @@ class TestCollision(unittest.TestCase):
                 detector.model.edge_count = edge_count
                 self.assertEqual(detector._edge_collision_block_size(), expected)
 
+    def test_edge_filter_memory_for_high_degree_vertex(self):
+        """Build empty edge filters for a star without retaining a copy of its edges per leaf."""
+        degree = 256
+        edges = np.full((degree, 4), -1, dtype=np.int32)
+        edges[:, 2] = 0
+        edges[:, 3] = np.arange(1, degree + 1, dtype=np.int32)
+        adjacency = MeshAdjacency.compute_vertex_adjacency(degree + 1, edge_indices=edges)
+        tracemalloc.start()
+        try:
+            rows = build_edge_n_ring_edge_collision_filter(
+                2, edges, adjacency.v_adj_edges, adjacency.v_adj_edges_offsets
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(rows, [set() for _ in range(degree)])
+        # Leave room for temporary sets and Python allocator differences.
+        self.assertLess(peak, 1024**2)
+
     def test_n_ring_filter_equivalence_and_replicated_worlds(self):
         """Verify precomputed n-ring builders and replicated-world CSR fast path match direct BFS."""
         from newton._src.geometry.tri_mesh_collision import (  # noqa: PLC0415
             _as_numpy,
             _broadcast_replicated_csr,
             _compute_vertex_n_ring_sets,
-            build_edge_n_ring_edge_collision_filter,
             build_vertex_n_ring_tris_collision_filter,
             one_ring_vertices,
         )
