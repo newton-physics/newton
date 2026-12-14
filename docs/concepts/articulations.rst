@@ -171,8 +171,10 @@ structural rest. After editing rest rotations in
 ``joint_qd`` like free joints. :class:`newton.solvers.SolverVBD` advances Rod
 bodies in maximal coordinates without updating these arrays. Before calling
 ``eval_fk`` during the simulation, exclude the rod articulations with
-``mask``/``indices`` or use :func:`newton.eval_ik` to update the coordinate
-arrays passed to ``eval_fk``.
+``mask``/``indices``, or use :func:`newton.eval_ik` to update the coordinate
+arrays passed to ``eval_fk``. To edit other joints of an articulation that
+contains rods, pass a ``joint_mask`` that selects the edited joints and their
+descendants; unselected bodies, including the rod bodies, keep their state.
 
 To showcase how an articulation state is initialized using reduced coordinates, let's consider an example where we create an articulation with a single revolute joint and initialize
 its joint angle to 0.5 and joint velocity to 10.0:

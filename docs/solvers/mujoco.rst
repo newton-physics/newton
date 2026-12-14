@@ -1844,8 +1844,8 @@ for D6 roots with at most one angular axis, this is the same as keeping the
 pushed joint velocities. A D6 root with two or three angular axes instead keeps
 its body angular velocity, so its joint velocities drift within a step, by
 about ω²·Δt for angular speed ω. Newton still returns the prescribed state,
-and each step's push resets the drift, but contacts and dynamic descendants
-see the motion MuJoCo integrates.
+and each push resets the drift, but contacts and dynamic descendants see the
+motion MuJoCo integrates.
 
 The weld is resolved by MuJoCo's constraint solver, so dynamic bodies attached
 to a kinematic root by joints follow fixed-base dynamics only as closely as
