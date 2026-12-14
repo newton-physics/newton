@@ -83,12 +83,14 @@ def _recycle_particles(
     mass_change_count: wp.array[int],
     surface_miss_count: wp.array[int],
     recycle_count: wp.array[int],
+    site_pending: wp.array[int],
 ):
     """Wrap particles into the pool, restore the default material state, and zero the mass of the ring.
 
     ``template_positions`` holds fixed world XY coordinates [m] and particle-layer Z offsets [m].
     ``reset_positions`` holds surface-adjusted world XYZ positions [m]. ``reset_requested`` flags
-    request reinitialization of a world. Each counter is a one-element array shared by the launch.
+    request reinitialization of a world. ``site_pending`` flags a particle whose ray missed the surface,
+    so that it is placed again on the next update. Each counter is a one-element array shared by the launch.
     """
     i = wp.tid()
     world = particle_world[i]
@@ -102,12 +104,15 @@ def _recycle_particles(
     y = wp.clamp(y, center[1] - 0.5 * pool_size[1], center[1] + 0.5 * pool_size[1])
     reset_position = reset_positions[i]
     reset_site = wp.abs(reset_position[0] - x) > 1.0e-5 or wp.abs(reset_position[1] - y) > 1.0e-5
-    if reset_site or reset_requested[world] != 0:
+    reset_particle = reset_requested[world] != 0 or site_pending[i] != 0
+    if reset_site or reset_particle:
         hit, height = _surface_height(surface_meshes[world], x, y, ray_z, ray_length)
         if not hit:
             wp.atomic_add(surface_miss_count, 0, 1)
             recycled[i] = 0
+            site_pending[i] = 1
             return
+        site_pending[i] = 0
         reset_position = wp.vec3(x, y, height + template[2])
     dynamic = int(wp.abs(x - center[0]) < 0.5 * window_size[0] and wp.abs(y - center[1]) < 0.5 * window_size[1])
     reset_position_changed = wp.length(reset_position - reset_positions[i]) > 1.0e-5
@@ -116,7 +121,7 @@ def _recycle_particles(
         or wp.abs(particle_q[i][1] - center[1]) >= 0.5 * pool_size[1]
     )
     # Ring particles are rewritten every step; only a new site or state counts as recycled.
-    moved = reset_position_changed or escaped or dynamic != is_dynamic[i] or reset_requested[world] != 0
+    moved = reset_position_changed or escaped or dynamic != is_dynamic[i] or reset_particle
     recycled[i] = wp.where(moved, 1, 0)
     if moved:
         wp.atomic_add(recycle_count, 0, 1)
@@ -386,10 +391,10 @@ class ParticleStreaming:
         mass = self.dynamic_mass.numpy()
         if np.any(mass <= 0.0) or not np.isfinite(mass).all():
             raise ValueError("Initial particle masses must be positive and finite.")
-        self._dynamic_inv_mass = wp.clone(model.particle_inv_mass)
         self.initial_plastic_volume_ratio = wp.clone(state.mpm.particle_Jp)
         self.reset_requested = wp.ones(world_count, dtype=int, device=device)
         self.recycled = wp.zeros(model.particle_count, dtype=int, device=device)
+        self._site_pending = wp.zeros(model.particle_count, dtype=int, device=device)
         self._counts = wp.zeros(3, dtype=int, device=device)
         # Mass changes and recycles control GPU branches; surface misses accumulate until check_status().
         self.mass_change_count = self._counts[:1]
@@ -454,11 +459,14 @@ class ParticleStreaming:
                 self.mass_change_count,
                 self.surface_miss_count,
                 self.recycle_count,
+                self._site_pending,
             ],
             device=model.device,
         )
         self.reset_requested.zero_()
         wp.capture_if(self.mass_change_count, self._refresh_particle_mass)
+        # A particle recycled between two dynamic sites keeps its mass, but not its contact history.
+        wp.capture_if(self.recycle_count, lambda: self.solver._clear_reset_warmstarts(None, (None, None)))
         if self.solver._particle_activity is not None:
             wp.capture_if(
                 self.recycle_count,
@@ -518,7 +526,8 @@ class ParticleStreaming:
     def _restore_mass(self) -> None:
         """Restore the model's masses when streaming is disabled."""
         self.model.particle_mass.assign(self.dynamic_mass)
-        self.model.particle_inv_mass.assign(self._dynamic_inv_mass)
+        # the dynamic masses are positive, and a density change may have replaced the initial ones
+        self.model.particle_inv_mass.assign(1.0 / self.dynamic_mass.numpy())
         self._refresh_particle_mass()
 
     def _refresh_particle_mass(self) -> None:
@@ -546,14 +555,8 @@ class ParticleStreaming:
                 device=self.model.device,
             )
         # A full solver reset also clears sparse-grid error status and is forbidden during capture.
-        # Recycling only invalidates warm starts and collider history.
+        # Recycling only invalidates warm starts. The colliders did not move, so their pose history stays.
         self.solver._clear_reset_warmstarts(None, (None, None))
-        if self._material_state is not None:
-            self.solver._last_step_data.save_collider_current_position(
-                self._material_state.body_q,
-                body_world=solver_model.body_world,
-                world_count=solver_model.world_count,
-            )
 
 
 class CachedParticleStreaming:
@@ -634,12 +637,17 @@ class CachedParticleStreaming:
         if self.tile_size > self.patch_margin:
             raise ValueError("Streaming tile size must not exceed the patch margin.")
         self.pool_size = tuple(v + 2.0 * self.patch_margin for v in self.patch_size)
+        tiles = np.asarray(self.pool_size) / self.tile_size
+        if np.any(np.abs(tiles - np.rint(tiles)) > 1.0e-6):
+            raise ValueError("The patch with its margin on both sides must be a whole number of tiles along X and Y.")
 
         indices = np.asarray(body_indices, dtype=np.int32)
         if indices.ndim == 1:
             indices = indices[:, None]
         if indices.ndim != 2 or indices.shape[0] != world_count or np.any(indices[:, 0] < 0):
             raise ValueError("Particle streaming needs at least one anchor body index per world.")
+        if np.any((indices[:, 1:] >= 0) & (indices[:, :-1] < 0)):
+            raise ValueError("A world with fewer anchors pads its row of body indices with -1 at the end only.")
         self.tracked_body_counts = (indices >= 0).sum(axis=1).astype(np.int32)
         self.tracked_bodies = wp.array(indices, dtype=int, device=device)
 
@@ -894,10 +902,5 @@ class CachedParticleStreaming:
             activity.refresh_material(derived)
             activity.settle_particles(material_state, self._arrived)
         # A full solver reset also clears sparse-grid error status and is forbidden during capture.
-        # Paging only invalidates warm starts and collider history.
+        # Paging only invalidates warm starts. The colliders did not move, so their pose history stays.
         self.solver._clear_reset_warmstarts(None, (None, None))
-        self.solver._last_step_data.save_collider_current_position(
-            material_state.body_q,
-            body_world=solver_model.body_world,
-            world_count=solver_model.world_count,
-        )

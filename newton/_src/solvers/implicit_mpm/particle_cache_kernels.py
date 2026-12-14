@@ -498,10 +498,14 @@ def save_outgoing(
     entry, _inserted = find_or_insert(keys, visited_count, w, pack_tile(tile[0], tile[1]))
     if entry < 0 or visited_count[w] > max_visited:
         wp.atomic_or(errors, w, ERROR_TILES)
-    if entry >= 0:
-        old = wp.atomic_exch(heads, w, entry, record)
-        record_next[record] = old
-        revisions[w, entry] = wp.atomic_add(tile_counter, 0, 1) + 1
+    if entry < 0:
+        # No tile holds the record: hand it back and leave the particle in its simulation slot.
+        free = wp.atomic_add(record_free_count, w, 1)
+        record_free[w * record_capacity + free] = record
+        return
+    old = wp.atomic_exch(heads, w, entry, record)
+    record_next[record] = old
+    revisions[w, entry] = wp.atomic_add(tile_counter, 0, 1) + 1
     top = wp.atomic_add(slot_free_count, w, 1)
     slot_free[w * slot_capacity + top] = slot
 
@@ -645,7 +649,11 @@ def generate_fresh_tiles(
     y = float(tile[1]) * tile_size + p[1]
     hit, height = surface_height(meshes[w], x, y, ray_z, ray_length)
     if not hit:
+        # There is no surface to place the particle on: hand its slot back.
         wp.atomic_add(missed, 0, 1)
+        top = wp.atomic_add(slot_free_count, w, 1)
+        slot_free[w * slot_capacity + top] = i
+        return
     live.q[i] = wp.vec3(x, y, height + p[2])
     live.qd[i] = wp.vec3(0.0)
     live.grad[i] = wp.mat33(0.0)

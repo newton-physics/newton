@@ -2673,7 +2673,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 material state and take no memory in the store; None keeps all.
                 The model must hold the spare particle slots, and ``body_indices`` may
                 list several anchors per world as a ``(world_count, anchors)`` array
-                padded with -1.
+                whose rows are padded with -1 at their end.
 
         Returns:
             The :class:`~newton.solvers.ParticleStreaming` or

@@ -617,6 +617,17 @@ def test_streaming_recycles_only_leaving_sites(test, device):
     solver.set_particle_streaming(state, body_indices=None)
     np.testing.assert_array_equal(model.particle_mass.numpy(), np.ones(6, dtype=np.float32))
 
+    with test.subTest("masses after a density change"):
+        # disabling the pool restores the mass of the new density with its inverse
+        pool = solver.set_particle_streaming(state, **pool_args)
+        pool.set_dynamic_particle_density(
+            wp.array([3000.0], dtype=float, device=device), wp.array([True], dtype=wp.bool, device=device)
+        )
+        solver.set_particle_streaming(state, body_indices=None)
+        mass, inv_mass = model.particle_mass.numpy(), model.particle_inv_mass.numpy()
+        test.assertFalse(np.isclose(mass, 1.0).any())
+        np.testing.assert_allclose(mass * inv_mass, 1.0, rtol=1.0e-6)
+
     with test.subTest("fixed grid"):
         fixed = SolverImplicitMPM(model, SolverImplicitMPM.Config(grid_type="fixed", voxel_size=0.05))
         with test.assertRaisesRegex(ValueError, "non-fixed grid"):
@@ -630,7 +641,11 @@ def test_cached_streaming_restores_left_sand(test, device):
     template = np.array([(x, y, z) for x in lattice for y in lattice for z in (-0.075, -0.025)], dtype=np.float32)
     tiles_per_pool, spare = 16, 1.5
 
-    def make_pool(properties=None):
+    def sort_rows(positions):
+        """Order whole positions, so that a particle is compared with itself whatever slot it returns to."""
+        return positions[np.lexsort(np.round(positions, 4).T[::-1])]
+
+    def make_pool(properties=None, **settings):
         builder = newton.ModelBuilder()
         SolverImplicitMPM.register_custom_attributes(builder)
         body = builder.add_body(is_kinematic=True)
@@ -658,20 +673,31 @@ def test_cached_streaming_restores_left_sand(test, device):
         }
         if properties is not None:
             cache["cache_property"] = properties
-        pool = solver.set_particle_streaming(
-            state,
-            body_indices=[[body]],
-            size=(0.4, 0.4),
-            margin=0.2,
-            tile_size=tile,
-            surface_mesh=surface,
-            world_origins=[(0.0, 0.0, 0.0)],
-            particle_cache=cache,
-        )
+        arguments = {
+            "body_indices": [[body]],
+            "size": (0.4, 0.4),
+            "margin": 0.2,
+            "tile_size": tile,
+            "surface_mesh": surface,
+            "world_origins": [(0.0, 0.0, 0.0)],
+            "particle_cache": cache,
+        }
+        arguments.update(settings)
+        pool = solver.set_particle_streaming(state, **arguments)
         return model, state, pool
+
+    with test.subTest("rejected settings"):
+        # a pool of 0.9 m is four and a half tiles wide
+        with test.assertRaisesRegex(ValueError, "whole number of tiles"):
+            make_pool(margin=0.25)
+        # a row of anchors is padded at its end only
+        with test.assertRaisesRegex(ValueError, "at the end only"):
+            make_pool(body_indices=[[0, -1, 0]])
 
     model, state, pool = make_pool()
     test.assertIsInstance(pool, newton.solvers.CachedParticleStreaming)
+    # no pool is placed before the first update
+    test.assertEqual(pool.sand_tiles(0).shape, (0, 2))
 
     def loaded():
         return (model.particle_flags.numpy() & int(newton.ParticleFlags.ACTIVE)) != 0
@@ -732,7 +758,7 @@ def test_cached_streaming_restores_left_sand(test, device):
         model, state, pool = make_pool()
         move(0.0)
         state.mpm.particle_Jp.assign(np.where(window(), 0.7, 1.0).astype(np.float32))
-        before = np.sort(state.particle_q.numpy()[window()], axis=0)
+        before = sort_rows(state.particle_q.numpy()[window()])
         move(6.0 * tile)
         test.assertEqual(int(loaded().sum()), tiles_per_pool * len(template))
         test.assertEqual(int(window().sum()), 4 * len(template))
@@ -741,7 +767,7 @@ def test_cached_streaming_restores_left_sand(test, device):
         np.testing.assert_allclose(state.particle_q.numpy()[loaded()][:, 0].mean(), 6.0 * tile, atol=1.0e-3)
         move(0.0)
         np.testing.assert_array_equal(np.isclose(state.mpm.particle_Jp.numpy(), 0.7) & loaded(), window())
-        np.testing.assert_allclose(np.sort(state.particle_q.numpy()[window()], axis=0), before, atol=1.0e-6)
+        np.testing.assert_allclose(sort_rows(state.particle_q.numpy()[window()]), before, atol=1.0e-6)
         test.assertEqual(pool.particle_cache.cached_particle_counts, (tiles_per_pool * len(template),))
 
     with test.subTest("selected properties"):

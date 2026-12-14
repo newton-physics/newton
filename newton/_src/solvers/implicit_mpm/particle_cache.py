@@ -203,6 +203,10 @@ def get_particle_settled_state(
     }
 
 
+_NO_TILE = 1_000_000_000
+"""Tile coordinate of a pool that has not been placed yet."""
+
+
 class SettledParticleStateTemplate:
     """Particle state of one tile of settled material, from which never-visited tiles are generated.
 
@@ -377,8 +381,9 @@ class ParticleStateCache:
         self.slot_free_count = wp.zeros(self.world_count, dtype=int, device=self.device)
         self.slot_free = wp.zeros(self.slot_capacity * self.world_count, dtype=int, device=self.device)
         # per-update bookkeeping
-        self.tile_begins = wp.empty(pool.tracked_bodies.shape, dtype=wp.vec2i, device=self.device)
-        self.prev_begins = wp.full(pool.tracked_bodies.shape, 1_000_000_000, dtype=wp.vec2i, device=self.device)
+        # no pool is placed before the first update
+        self.tile_begins = wp.full(pool.tracked_bodies.shape, _NO_TILE, dtype=wp.vec2i, device=self.device)
+        self.prev_begins = wp.full(pool.tracked_bodies.shape, _NO_TILE, dtype=wp.vec2i, device=self.device)
         self.flags = wp.zeros(8, dtype=int, device=self.device)
         self.changed = wp.zeros(1, dtype=int, device=self.device)
         self.revision = wp.zeros(1, dtype=int, device=self.device)
@@ -657,6 +662,7 @@ class ParticleStateCache:
     def loaded_tiles(self, world: int) -> np.ndarray:
         """Return the tiles under the pools of a world, shape ``(count, 2)``. Reads from the device."""
         begins = self.tile_begins[world].numpy()[: self.pool.tracked_body_counts[world]]
+        begins = begins[begins[:, 0] != _NO_TILE]
         cells = np.stack(np.meshgrid(*(np.arange(n) for n in self.tile_shape), indexing="ij"), axis=-1)
         return (begins[:, None, :] + cells.reshape(1, -1, 2)).reshape(-1, 2)
 
