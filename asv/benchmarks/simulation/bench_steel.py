@@ -126,6 +126,82 @@ class SteelFrictionPatches:
             self.scene.check_finite()
 
 
+class SteelLargeWorld:
+    """Twenty captured SAP and solve steps with one driven hinge and vertical sphere columns."""
+
+    params = [[4096, 8192], [1, 4]]
+    param_names = ["bodies", "layers"]
+    number = 1
+    rounds = 2
+    repeat = 7
+    warmup_time = 0
+    timeout = 600
+    graph = None
+
+    def setup(self, bodies, layers):
+        import newton  # noqa: PLC0415
+
+        _require_cuda_graphs()
+        if getattr(self, "_key", None) == (bodies, layers):
+            return
+        builder = newton.ModelBuilder()
+        anchor = wp.transform(wp.vec3(-1.0, 0.0, 1.0), wp.quat_identity())
+        link = builder.add_link(xform=anchor)
+        builder.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        joint = builder.add_joint_revolute(-1, link, parent_xform=anchor, target_ke=50.0, target_kd=2.0)
+        builder.add_articulation([joint])
+        for i in range(bodies):
+            center = wp.vec3(0.6 * (i % 128), 0.6 * (i // (128 * layers)), 0.1 + 0.2 * ((i // 128) % layers))
+            builder.add_shape_sphere(builder.add_body(xform=wp.transform(center, wp.quat_identity())), radius=0.1)
+        builder.add_ground_plane()
+        m = builder.finalize(device="cuda:0")
+        m.rigid_contact_max = 2 * bodies
+        self.solver = newton.solvers.SolverSteel(
+            m,
+            contact_hertz=80.0,
+            friction_anchor_beta=0.0,
+            iterations=12,
+            velocity_iterations=0,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            articulation_constraint_max=32,
+            propagation_constraint_max=12 * bodies,
+        )
+        self.pipeline = newton.CollisionPipeline(
+            m, broad_phase="sap", contact_matching="latest", rigid_contact_max=2 * bodies
+        )
+        self.contacts = self.pipeline.contacts()
+        self.control = m.control()
+        self.states = m.state(), m.state()
+        self._step_pair()
+        with wp.ScopedCapture(device=m.device) as capture:
+            self._step_pair()
+        self.graph = capture.graph
+        wp.capture_launch(self.graph)
+        wp.synchronize_device(m.device)
+        self._key = bodies, layers
+
+    def _step_pair(self):
+        for a, b in (self.states, self.states[::-1]):
+            self.pipeline.collide(a, self.contacts)
+            self.solver.step(a, b, self.control, self.contacts, 1.0 / 240.0)
+
+    @skip_benchmark_if(wp.get_cuda_device_count() == 0)
+    def time_simulate(self, bodies, layers):
+        for _ in range(10):
+            wp.capture_launch(self.graph)
+        wp.synchronize_device(self.solver.model.device)
+
+    def teardown(self, bodies, layers):
+        if self.graph is None:
+            return
+        self.solver.check_constraint_capacity()
+        heights = self.states[0].body_q.numpy()[1:, 2]
+        expected = 0.1 + 0.2 * ((np.arange(bodies) // 128) % layers)
+        if not np.allclose(heights, expected, rtol=0.0, atol=0.002):
+            raise RuntimeError("Large-world sphere height error exceeds 2 mm")
+
+
 class SteelFrictionPatchBuild:
     """20 captured friction-patch constructions on fixed contacts, without collision or solving.
 

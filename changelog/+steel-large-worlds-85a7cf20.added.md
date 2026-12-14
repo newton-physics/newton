@@ -1,0 +1,1 @@
+Add experimental frequency-controlled contacts, standalone D6 constraints and activation of prebuilt articulations to `SolverSteel`. Distribute large colored propagation solves across CUDA blocks and compact free-body response storage.

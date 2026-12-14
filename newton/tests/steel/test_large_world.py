@@ -1,0 +1,299 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise large-world Steel contact and standalone joint paths."""
+
+import unittest
+
+import numpy as np
+import warp as wp
+
+import newton
+from newton._src.solvers.constraint_schedule import color_constraints, get_constraint_coloring_kernel
+from newton.solvers import SolverSteel
+from newton.solvers.experimental import slots
+
+
+@wp.kernel(enable_backward=False)
+def _claim(pool: slots.SlotPool, rows: wp.array[int]):
+    i = wp.tid()
+    rows[i] = slots.acquire(pool)
+
+
+@wp.kernel(enable_backward=False)
+def _remove(pool: slots.SlotPool, result: wp.array[bool]):
+    result[0] = slots.release(pool, 1)
+    result[1] = slots.release(pool, 1)
+    result[2] = slots.release(pool, 0)
+
+
+class TestSteelLargeWorld(unittest.TestCase):
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_compact_propagation(self):
+        """Keep a driven hinge's dense response independent of the free population."""
+        b = newton.ModelBuilder()
+        link = b.add_link()
+        b.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        b.add_articulation([b.add_joint_revolute(-1, link, target_ke=50.0, target_kd=2.0)])
+        for i in range(64):
+            b.add_shape_sphere(
+                b.add_body(xform=wp.transform(wp.vec3(i + 1.0, 0.0, 1.0), wp.quat_identity())), radius=0.1
+            )
+        m = b.finalize(device="cuda:0")
+        solver = SolverSteel(
+            m, solve_mode="colored", articulated_contact_response="propagation", articulation_constraint_max=32
+        )
+        self.assertEqual(solver._max_world_dofs, 1)
+        a, z = m.state(), m.state()
+        solver.step(a, z, None, None, 0.01)
+        np.testing.assert_allclose(z.body_qd.numpy()[1:, 2], -0.0981, atol=1e-5)
+
+    def test_frequency_response(self):
+        """Match the unsplit frequency law across different masses and timesteps."""
+        b = newton.ModelBuilder()
+        b.add_ground_plane()
+        for x, density in enumerate((100.0, 10000.0)):
+            body = b.add_body(xform=wp.transform(wp.vec3(float(x), 0.0, 0.099), wp.quat_identity()))
+            b.add_shape_sphere(body, radius=0.1, cfg=b.ShapeConfig(density=density))
+        m = b.finalize(device="cpu")
+        a, z = m.state(), m.state()
+        pipe = newton.CollisionPipeline(m)
+        contacts = pipe.contacts()
+        pipe.collide(a, contacts)
+        for response in ("immediate", "propagation"):
+            solver = SolverSteel(m, contact_hertz=20.0, articulated_contact_response=response, cfm=0.0)
+            for dt in (1 / 120, 1 / 240):
+                solver.step(a, z, None, contacts, dt)
+                x = 2 * np.pi * 20 * dt
+                weight = x * (2 + x) / (1 + x * (2 + x))
+                expected = -9.81 * dt * (1 - weight) + weight * 0.001 * x / ((2 + x) * dt)
+                np.testing.assert_allclose(z.body_qd.numpy()[:, 2], expected, atol=2e-6)
+
+    def test_local_joint(self):
+        """Transfer a load through a standalone D6 hinge without changing free-body ownership."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        a = b.add_body()
+        c = b.add_body()
+        for body in (a, c):
+            b.add_shape_sphere(body, radius=0.1)
+        b.add_joint_d6(a, c, angular_axes=[b.JointDofConfig(axis=(0.0, 0.0, 1.0))])
+        m = b.finalize(device="cpu")
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        state, out = m.state(), m.state()
+        forces = np.zeros((2, 6), np.float32)
+        forces[1, 0] = float(m.body_mass.numpy()[1])
+        forces[1, 5] = 0.01
+        state.body_f.assign(forces)
+        solver.step(state, out, None, None, 0.01)
+        velocities = out.body_qd.numpy()
+        np.testing.assert_allclose(velocities[:, 0], 0.005, atol=1e-6)
+        self.assertGreater(velocities[1, 5], 0.0)
+        self.assertAlmostEqual(velocities[0, 5], 0.0)
+
+    def test_driven_attachment(self):
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        link = b.add_link()
+        b.add_shape_sphere(link, radius=0.1)
+        b.add_articulation([b.add_joint_revolute(-1, link, axis=(0.0, 0.0, 1.0))])
+        body = b.add_body()
+        b.add_shape_sphere(body, radius=0.1)
+        joint = b.add_joint_d6(
+            link, body, angular_axes=[b.JointDofConfig(axis=(0.0, 0.0, 1.0), target_ke=10.0, effort_limit=0.01)]
+        )
+        m = b.finalize(device="cpu")
+        s = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        ctrl = m.control()
+        target = ctrl.joint_target_q.numpy().copy()
+        target[-1] = 1.0
+        ctrl.joint_target_q.assign(target)
+        a, z = m.state(), m.state()
+        s.step(a, z, ctrl, None, 0.01)
+        speed = 0.0001 / m.body_inertia.numpy()[body, 2, 2]
+        np.testing.assert_allclose(z.body_qd.numpy()[:, 5], [-speed, speed * (1 - 0.05 * 0.01)], rtol=1e-4)
+        enabled = m.joint_enabled.numpy().copy()
+        enabled[joint] = False
+        m.joint_enabled.assign(enabled)
+        s.step(a, z, ctrl, None, 0.01)
+        np.testing.assert_allclose(z.body_qd.numpy(), 0.0, atol=1e-7)
+
+    def test_runtime_membership(self):
+        b = newton.ModelBuilder()
+        b.default_shape_cfg.gap = 0.005
+        for height in (0.1, 0.299):
+            body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_identity()))
+            b.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        b.add_ground_plane()
+        m = b.finalize(device="cpu")
+        s = SolverSteel(m, articulated_contact_response="propagation")
+        a, z = m.state(), m.state()
+        pipe = newton.CollisionPipeline(m, broad_phase="sap")
+        contacts = pipe.contacts()
+        pipe.collide(a, contacts)
+        self.assertGreater(contacts.rigid_contact_count.numpy()[0], 0)
+        s.step(a, z, None, contacts, 0.01)
+        active = wp.array([False, True], dtype=bool, device=m.device)
+        s.set_articulation_activity(a, active)
+        pipe.collide(a, contacts)
+        self.assertEqual(contacts.rigid_contact_count.numpy()[0], 0)
+        s.step(a, z, None, contacts, 0.01)
+        np.testing.assert_allclose(z.body_qd.numpy()[:, 2], [0.0, -0.0981], atol=1e-5)
+        a.joint_q.numpy()[0] = 10.0
+        active.fill_(True)
+        s.set_articulation_activity(a, active)
+        pipe.collide(a, contacts)
+        self.assertAlmostEqual(a.body_q.numpy()[0, 0], 10.0)
+        self.assertGreater(contacts.rigid_contact_count.numpy()[0], 0)
+        s.step(a, z, None, contacts, 0.01)
+        self.assertAlmostEqual(z.body_qd.numpy()[1, 2], -0.0981, places=5)
+
+    def test_pool(self):
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                pool = slots.TemplatePool(1, 2, device)
+                active = wp.ones(3, dtype=bool, device=device)
+                rows = wp.empty(3, dtype=int, device=device)
+                result = wp.empty(3, dtype=bool, device=device)
+                pool.commit(active)
+                np.testing.assert_array_equal(active.numpy(), [True, False, False])
+                wp.launch(_claim, dim=3, inputs=[pool.data, rows], device=device)
+                np.testing.assert_array_equal(np.sort(rows.numpy()), [-1, 1, 2])
+                wp.launch(_remove, dim=1, inputs=[pool.data, result], device=device)
+                np.testing.assert_array_equal(result.numpy(), [True, False, False])
+                wp.launch(_claim, dim=1, inputs=[pool.data, rows], device=device)
+                self.assertEqual(rows.numpy()[0], -1)
+                pool.commit(active)
+                np.testing.assert_array_equal(active.numpy(), [True, False, True])
+                wp.launch(_claim, dim=1, inputs=[pool.data, rows], device=device)
+                self.assertEqual(rows.numpy()[0], 1)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_capture_grasp(self):
+        b = newton.ModelBuilder()
+        body = b.add_body()
+        b.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        b.add_joint_d6(-1, body, linear_axes=[], angular_axes=[])
+        m = b.finalize(device="cuda:0")
+        solver = SolverSteel(m, local_d6=True, articulated_contact_response="propagation", solve_mode="colored")
+        a, z = m.state(), m.state()
+        ctrl = m.control()
+        solver.step(a, z, ctrl, None, 0.01)
+        with wp.ScopedCapture(device=m.device) as capture:
+            solver.step(a, z, ctrl, None, 0.01)
+        for live in (True, False, True):
+            m.joint_enabled.assign(np.array([True, live]))
+            wp.capture_launch(capture.graph)
+            self.assertAlmostEqual(z.body_qd.numpy()[0, 2], 0.0 if live else -0.0981, places=5)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_mixed_six_dof_group(self):
+        b = newton.ModelBuilder()
+        parent = -1
+        joints = []
+        for _ in range(6):
+            child = b.add_link()
+            b.add_shape_box(child, hx=0.1, hy=0.1, hz=0.1)
+            joints.append(b.add_joint_revolute(parent, child, target_ke=20.0, target_kd=1.0))
+            parent = child
+        b.add_articulation(joints)
+        for _ in range(64):
+            b.add_shape_sphere(b.add_body(), radius=0.1)
+        m = b.finalize(device="cuda:0")
+        solver = SolverSteel(
+            m, solve_mode="colored", articulated_contact_response="propagation", articulation_constraint_max=32
+        )
+        self.assertEqual(solver._max_world_dofs, 6)
+        a, z = m.state(), m.state()
+        solver.step(a, z, None, None, 0.01)
+        np.testing.assert_allclose(z.body_qd.numpy()[6:, 2], -0.0981, atol=1e-5)
+        np.testing.assert_allclose(z.body_qd.numpy()[:6], 0.0, atol=1e-6)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_dynamic_coloring(self):
+        device = wp.get_device("cuda:0")
+        n = 1536
+        stride = 2048
+        entries = 514
+        kernel = get_constraint_coloring_kernel(stride, entries, 256, stride, device.arch)
+
+        def ints(size):
+            return wp.zeros(size, dtype=int, device=device)
+
+        count = wp.array([n], dtype=int, device=device)
+        order, colors, slots, rows, offsets, sorted_ids = [
+            ints(size) for size in (stride, stride, stride, stride, entries, stride)
+        ]
+        previous = wp.zeros(stride + 1, dtype=wp.vec4i, device=device)
+        masks = ints(16 * stride)
+        rng = np.random.default_rng(42)
+        for shift in (0, 0, 1, 1, 2):
+            ids = np.arange(n, dtype=np.int32)
+            a = ids % 512
+            b = 512 + (ids + shift * (ids // 512)) % 512
+            if shift == 2:
+                b[:600] = 1024
+            perm = rng.permutation(n)
+            inputs = [wp.array(arr[perm], dtype=int, device=device) for arr in (ids, a, b, np.ones(n, dtype=np.int32))]
+            wp.launch_tiled(
+                kernel,
+                dim=[1],
+                inputs=[1, count, *inputs, masks, order, colors, slots, rows, offsets, sorted_ids, previous],
+                block_dim=256,
+                device=device,
+            )
+            expected = color_constraints(zip(a.tolist(), b.tolist(), strict=True))
+            reference = np.empty(n, dtype=int)
+            for color, group in enumerate(expected):
+                reference[group] = min(color, entries - 2)
+            np.testing.assert_array_equal(colors.numpy()[:n], reference[perm])
+            np.testing.assert_array_equal(sorted_ids.numpy()[:n], np.argsort(reference, kind="stable"))
+            np.testing.assert_array_equal(np.diff(offsets.numpy()), np.bincount(reference, minlength=entries - 1))
+            np.testing.assert_array_equal(slots.numpy()[sorted_ids.numpy()[:n]], ids)
+
+    def test_local_slider_stops(self):
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        a = b.add_body()
+        c = b.add_body()
+        for body in (a, c):
+            b.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
+        axis = b.JointDofConfig(axis=(1.0, 0.0, 0.0), limit_lower=-0.002, limit_upper=0.002, velocity_limit=0.15)
+        b.add_joint_d6(a, c, linear_axes=[axis])
+        m = b.finalize(device="cpu")
+        solver = SolverSteel(
+            m,
+            local_d6=True,
+            articulated_contact_response="propagation",
+            enable_joint_velocity_limits=True,
+            enable_joint_limits=True,
+        )
+        ctrl = m.control()
+        ctrl.joint_f.numpy()[-1] = 50.0
+        first, second = m.state(), m.state()
+        for expected in (0.0015, 0.002, 0.002):
+            solver.step(first, second, ctrl, None, 0.01)
+            self.assertAlmostEqual(second.joint_q.numpy()[-1], expected, places=6)
+            self.assertAlmostEqual(second.body_q.numpy()[:, 0].sum(), 0.0, places=6)
+            first, second = second, first
+
+    def test_tree_closure(self):
+        # Lock the inner rotation in a two-link chain. The joint reaction cannot
+        # change the combined angular momentum about the common center.
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        a = b.add_link()
+        c = b.add_link()
+        for body in (a, c):
+            b.add_shape_sphere(body, radius=0.1)
+        b.add_articulation(
+            [b.add_joint_revolute(-1, a, axis=(0.0, 0.0, 1.0)), b.add_joint_revolute(a, c, axis=(0.0, 0.0, 1.0))]
+        )
+        b.add_joint_d6(a, c, linear_axes=[], angular_axes=[])
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                m = b.finalize(device=device)
+                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+                first, second = m.state(), m.state()
+                load = np.zeros((2, 6), dtype=np.float32)
+                load[1, 5] = 1.0
+                first.body_f.assign(load)
+                solver.step(first, second, None, None, 0.01)
+                expected = 0.01 / m.body_inertia.numpy()[:, 2, 2].sum()
+                np.testing.assert_allclose(second.body_qd.numpy()[:, 5], expected, rtol=1e-4)

@@ -1,0 +1,674 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Standalone maximal D6 constraints for Steel's propagation sweep."""
+
+import warp as wp
+
+from ...geometry.utils import WARP_DETERMINISM_OFF
+from ...math import orthonormal_basis
+from ...sim import BodyFlags
+from ...sim.articulation import eval_angular_coordinates, eval_articulation_ik
+from ..constraint_schedule import color_constraints, constraint_islands
+from .kernels import propagate_link_pair
+
+wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
+
+
+@wp.struct
+class _Block:
+    parent: wp.int32
+    child: wp.int32
+    locked: wp.int32
+    first: wp.int32
+    ja: wp.spatial_matrix
+    jb: wp.spatial_matrix
+    ra: wp.spatial_matrix
+    rb: wp.spatial_matrix
+    factor: wp.spatial_matrix
+    diagonal_scale: wp.spatial_vector
+    bias: wp.spatial_vector
+    coord: wp.spatial_vector
+    drive: wp.spatial_vector
+    softness: wp.spatial_vector
+    preload: wp.spatial_vector
+    resistance: wp.spatial_vector
+
+
+@wp.struct
+class _AxisImpulses:
+    passive: wp.spatial_vector
+    friction: wp.spatial_vector
+    speed: wp.spatial_vector
+
+
+@wp.func
+def _basis(axes: wp.array[wp.vec3], start: int, count: int):
+    x = wp.vec3(1.0, 0.0, 0.0)
+    y = wp.vec3(0.0, 1.0, 0.0)
+    z = wp.vec3(0.0, 0.0, 1.0)
+    if count > 0:
+        x = axes[start]
+        y, z = orthonormal_basis(x)
+    if count > 1:
+        y = axes[start + 1]
+        z = wp.normalize(wp.cross(x, y))
+    if count == 3:
+        z = axes[start + 2]
+    return wp.matrix_from_rows(x, y, z)
+
+
+@wp.func
+def _wrench(f: wp.vec3, t: wp.vec3, center: wp.vec3, point: wp.vec3, anchor: wp.quat):
+    a = wp.quat_rotate_inv(anchor, f)
+    b = wp.quat_rotate_inv(anchor, t + wp.cross(point - center, f))
+    return wp.spatial_vector(a, b)
+
+
+@wp.func
+def _response(body: int, mobility: wp.array3d[float], row: wp.spatial_vector):
+    v = wp.spatial_vector()
+    if body >= 0:
+        for k in range(6):
+            for j in range(6):
+                v[k] += mobility[body, k, j] * row[j]
+    return v
+
+
+@wp.func
+def _factor(block: _Block):
+    ja = block.ja
+    jb = block.jb
+    ra = block.ra
+    rb = block.rb
+    count = block.locked
+    # Store the unit lower triangle and reciprocal pivots of this joint only.
+    factor = wp.spatial_matrix()
+    for r in range(6):
+        for c in range(r + 1):
+            if r < count or r == c:
+                entry = wp.dot(ja[r], ra[c]) + wp.dot(jb[r], rb[c])
+                if r < count:
+                    for k in range(c):
+                        if factor[k, k] > 0.0:
+                            entry -= factor[r, k] * factor[c, k] / factor[k, k]
+                if r == c:
+                    # Compare against the two separate endpoint contributions. At a
+                    # redundant closure the combined diagonal itself is roundoff.
+                    if entry > 1.0e-5 * block.diagonal_scale[r]:
+                        factor[r, r] = 1.0 / entry
+                else:
+                    factor[r, c] = entry * factor[c, c]
+    block.factor = factor
+    return block
+
+
+@wp.kernel
+def _prepare(
+    joints: wp.array[int],
+    parent: wp.array[int],
+    child: wp.array[int],
+    enabled: wp.array[bool],
+    xp: wp.array[wp.transform],
+    xc: wp.array[wp.transform],
+    pose: wp.array[wp.transform],
+    com: wp.array[wp.vec3],
+    owner: wp.array[int],
+    anchor: wp.array[wp.quat],
+    axes: wp.array[wp.vec3],
+    dims: wp.array2d[int],
+    starts: wp.array[int],
+    mobility: wp.array3d[float],
+    beta_dt: float,
+    dt: float,
+    target_start: wp.array[int],
+    target: wp.array[float],
+    rate: wp.array[float],
+    ke: wp.array[float],
+    kd: wp.array[float],
+    force: wp.array[float],
+    damping: wp.array[float],
+    stiffness: wp.array[float],
+    rest: wp.array[float],
+    coords_start: wp.array[int],
+    armature: wp.array[float],
+    twists: wp.array[wp.spatial_vector],
+    reactions: wp.array[_AxisImpulses],
+    motor: wp.array[wp.spatial_vector],
+    blocks: wp.array[_Block],
+    accumulated: wp.array[wp.spatial_vector],
+):
+    i = wp.tid()
+    j = joints[i]
+    a = parent[j]
+    b = child[j]
+    block = _Block()
+    block.parent = a
+    block.child = b
+    accumulated[i] = wp.spatial_vector()
+    motor[i] = wp.spatial_vector()
+    reactions[i] = _AxisImpulses()
+    if not enabled[j]:
+        block.child = -1
+        blocks[i] = block
+        return
+    pa = xp[j]
+    ca = wp.vec3()
+    qa = wp.quat_identity()
+    if a >= 0:
+        pa = pose[a] * pa
+        ca = wp.transform_point(pose[a], com[a])
+        qa = anchor[owner[a]]
+    pb = pose[b] * xc[j]
+    cb = wp.transform_point(pose[b], com[b])
+    qb = anchor[owner[b]]
+    point = wp.transform_get_translation(pb)
+    rot = wp.transform_get_rotation(pa)
+    rot_b = wp.transform_get_rotation(pb)
+    dx = wp.quat_rotate_inv(rot, point - wp.transform_get_translation(pa))
+    relative = wp.quat_inverse(rot) * rot_b
+    vector = wp.vec3(relative[0], relative[1], relative[2])
+    if relative[3] < 0.0:
+        vector = -vector
+    angle = 2.0 * wp.atan2(wp.length(vector), wp.abs(relative[3]))
+    dr = wp.normalize(vector) * angle
+    n = dims[j, 0]
+    m = dims[j, 1]
+    first = starts[j]
+    lin = _basis(axes, first, n)
+    ang = _basis(axes, first + n, m)
+    coords = ang * dr
+    if m == 1:
+        # A hinge's error lies in its swing, independent of free twist.
+        axis = ang[0]
+        swing = wp.cross(axis, wp.quat_rotate(relative, axis))
+        coords = ang * swing
+        coords[0] = 2.0 * wp.atan2(wp.dot(vector, axis), wp.abs(relative[3]))
+    if m >= 2:
+        coords, ang = eval_angular_coordinates(axes, first + n, m, rot, rot_b)
+    count = 6 - n - m
+    block.locked = count
+    block.first = first
+    ja = wp.spatial_matrix()
+    jb = wp.spatial_matrix()
+    ra = wp.spatial_matrix()
+    rb = wp.spatial_matrix()
+    bias = wp.spatial_vector()
+    q = wp.spatial_vector()
+    for k in range(6):
+        f = wp.vec3()
+        t = wp.vec3()
+        row = int(0)
+        value = float(0.0)
+        if k < 3:
+            f = wp.quat_rotate(rot, lin[k])
+            value = wp.dot(lin[k], dx)
+            row = wp.where(k < n, count + k, k - n)
+        else:
+            u = k - 3
+            t = ang[u]
+            if m < 2:
+                t = wp.quat_rotate(rot, t)
+            value = coords[u]
+            row = wp.where(u < m, count + n + u, 3 - n + u - m)
+        q[row] = value
+        if row < count:
+            bias[row] = value * beta_dt
+        # The translation axes rotate with the parent. Both moments therefore
+        # use the child anchor, even when the joint permits translation.
+        wa = _wrench(-f, -t, ca, point, qa)
+        wb = _wrench(f, t, cb, point, qb)
+        ja[row] = wa
+        jb[row] = wb
+        ra[row] = _response(a, mobility, wa)
+        rb[row] = _response(b, mobility, wb)
+    diagonal_scale = wp.spatial_vector()
+    for r in range(6):
+        diagonal_scale[r] = wp.abs(wp.dot(ja[r], ra[r])) + wp.abs(wp.dot(jb[r], rb[r]))
+    block.diagonal_scale = diagonal_scale
+    block.ja = ja
+    block.jb = jb
+    block.ra = ra
+    block.rb = rb
+    block.bias = bias
+    block.coord = q
+    drive = wp.spatial_vector()
+    softness = wp.spatial_vector()
+    preload = wp.spatial_vector()
+    resistance = wp.spatial_vector()
+    initial_a = wp.spatial_vector()
+    if a >= 0:
+        initial_a = wp.spatial_vector(
+            wp.quat_rotate_inv(qa, wp.spatial_top(twists[a])), wp.quat_rotate_inv(qa, wp.spatial_bottom(twists[a]))
+        )
+    initial_b = wp.spatial_vector(
+        wp.quat_rotate_inv(qb, wp.spatial_top(twists[b])), wp.quat_rotate_inv(qb, wp.spatial_bottom(twists[b]))
+    )
+    for r in range(count, 6):
+        dof = first + r - count
+        error = target[target_start[j] + r - count] - q[r]
+        drive[r] = dt * (ke[dof] * error + kd[dof] * rate[dof])
+        softness[r] = dt * (dt * ke[dof] + kd[dof])
+        initial = wp.dot(ja[r], initial_a) + wp.dot(jb[r], initial_b)
+        displacement = rest[coords_start[j] + r - count] - q[r]
+        preload[r] = armature[dof] * initial + dt * (force[dof] + stiffness[dof] * displacement)
+        resistance[r] = armature[dof] + dt * (dt * stiffness[dof] + damping[dof])
+    block.preload = preload
+    block.resistance = resistance
+    block.drive = drive
+    block.softness = softness
+    blocks[i] = _factor(block)
+
+
+@wp.kernel
+def _refine(
+    arts: wp.array[int],
+    offsets: wp.array[int],
+    items: wp.array[int],
+    starts: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    propagation_joint_S_flat: wp.array2d[float],
+    propagation_body_com_rel: wp.array2d[float],
+    propagation_tree_U: wp.array2d[float],
+    propagation_tree_D_inv: wp.array3d[float],
+    propagation_tree_pA: wp.array2d[float],
+    propagation_tree_u: wp.array[float],
+    propagation_tree_qdd: wp.array[float],
+    propagation_tree_body_delta: wp.array2d[float],
+    blocks: wp.array[_Block],
+):
+    # One worker per tree owns its ABA scratch across all local closures.
+    group = wp.tid()
+    art = arts[group]
+    for k in range(offsets[group], offsets[group + 1]):
+        i = items[k]
+        b = blocks[i]
+        if b.child < 0:
+            continue
+        for r in range(6):
+            propagate_link_pair(
+                starts[art],
+                starts[art + 1],
+                b.parent,
+                b.child,
+                b.ja[r],
+                b.jb[r],
+                joint_parent,
+                joint_child,
+                joint_qd_start,
+                joint_dof_dim,
+                propagation_joint_S_flat,
+                propagation_body_com_rel,
+                propagation_tree_U,
+                propagation_tree_D_inv,
+                propagation_tree_pA,
+                propagation_tree_u,
+                propagation_tree_qdd,
+                propagation_tree_body_delta,
+            )
+            for c in range(6):
+                b.ra[r, c] = propagation_tree_body_delta[b.parent, c]
+                b.rb[r, c] = propagation_tree_body_delta[b.child, c]
+        blocks[i] = _factor(b)
+
+
+@wp.kernel
+def _mark_endpoints(
+    joints: wp.array[int],
+    enabled: wp.array[bool],
+    parents: wp.array[int],
+    children: wp.array[int],
+    owners: wp.array[int],
+    worlds: wp.array[int],
+    seen: wp.array[int],
+    counts: wp.array[int],
+    bodies: wp.array2d[int],
+    slots: wp.array[int],
+):
+    j = joints[wp.tid()]
+    if enabled[j]:
+        for side in range(2):
+            body = wp.where(side == 0, parents[j], children[j])
+            if body >= 0 and wp.atomic_add(seen, body, 1) == 0:
+                world = worlds[owners[body]]
+                slot = wp.atomic_add(counts, world, 1)
+                if slot < bodies.shape[1]:
+                    bodies[world, slot] = body
+                    slots[body] = slot
+
+
+@wp.func
+def _load(body: int, data: wp.array2d[float]):
+    v = wp.spatial_vector()
+    if body >= 0:
+        for k in range(6):
+            v[k] = data[body, k]
+    return v
+
+
+@wp.func
+def _apply(
+    body: int,
+    twist: wp.spatial_vector,
+    impulse: wp.spatial_vector,
+    velocity: wp.array2d[float],
+    impulses: wp.array2d[float],
+):
+    if body >= 0:
+        for k in range(6):
+            velocity[body, k] = twist[k]
+            impulses[body, k] += impulse[k]
+
+
+@wp.kernel
+def _solve(
+    start: int,
+    blocks: wp.array[_Block],
+    lower: wp.array[float],
+    upper: wp.array[float],
+    effort: wp.array[float],
+    motor: wp.array[wp.spatial_vector],
+    reactions: wp.array[_AxisImpulses],
+    friction: wp.array[float],
+    speed_limit: wp.array[float],
+    use_friction: bool,
+    use_speed_limit: bool,
+    limits: bool,
+    dt: float,
+    beta: float,
+    biased: bool,
+    velocity: wp.array2d[float],
+    impulses: wp.array2d[float],
+    accumulated: wp.array[wp.spatial_vector],
+):
+    i = start + wp.tid()
+    b = blocks[i]
+    if b.child < 0:
+        return
+    va = _load(b.parent, velocity)
+    vb = _load(b.child, velocity)
+    delta = wp.spatial_vector()
+    previous = accumulated[i]
+    # Scalar stops on the free axes. The locked block corrects their coupled motion.
+    applied = motor[i]
+    reaction = reactions[i]
+    for r in range(b.locked, 6):
+        axis = b.first + r - b.locked
+        speed = wp.dot(b.ja[r], va) + wp.dot(b.jb[r], vb)
+        inv = b.factor[r, r]
+        if biased and inv > 0.0:
+            # Backward Euler at the velocity after the incremental motor impulse.
+            change = (b.drive[r] - b.softness[r] * speed - applied[r]) * inv / (inv + b.softness[r])
+            cap = effort[axis] * dt
+            total = wp.clamp(applied[r] + change, -cap, cap)
+            step = total - applied[r]
+            applied[r] = total
+            va += b.ra[r] * step
+            vb += b.rb[r] * step
+            speed += step / inv
+            delta[r] = step
+            # Passive impedance and feed-forward loads are independent of drive saturation.
+            force_step = (b.preload[r] - b.resistance[r] * speed - reaction.passive[r]) * inv / (inv + b.resistance[r])
+            reaction.passive[r] += force_step
+            va += b.ra[r] * force_step
+            vb += b.rb[r] * force_step
+            speed += force_step / inv
+            delta[r] += force_step
+        if use_friction and inv > 0.0:
+            bound = dt * wp.max(friction[axis], 0.0)
+            drag = wp.clamp(reaction.friction[r] - speed * inv, -bound, bound)
+            change_drag = drag - reaction.friction[r]
+            reaction.friction[r] = drag
+            va += b.ra[r] * change_drag
+            vb += b.rb[r] * change_drag
+            speed += change_drag / inv
+            delta[r] += change_drag
+        if use_speed_limit and inv > 0.0:
+            bound = wp.max(speed_limit[axis], 0.0)
+            unconstrained = speed - reaction.speed[r] / inv
+            correction = (wp.clamp(unconstrained, -bound, bound) - speed) * inv
+            reaction.speed[r] += correction
+            va += b.ra[r] * correction
+            vb += b.rb[r] * correction
+            speed += correction / inv
+            delta[r] += correction
+        if limits:
+            lo = lower[axis] - b.coord[r]
+            hi = upper[axis] - b.coord[r]
+            gain = wp.where(biased, beta, 0.0)
+            vmin = wp.where(lo > 0.0, lo * gain, lo) / dt
+            vmax = wp.where(hi < 0.0, hi * gain, hi) / dt
+            updated = wp.max(0.0, previous[r] + (vmin - speed) * inv) + wp.min(0.0, previous[r] + (vmax - speed) * inv)
+            step = updated - previous[r]
+            previous[r] = updated
+            va += b.ra[r] * step
+            vb += b.rb[r] * step
+            delta[r] += step
+    reactions[i] = reaction
+    motor[i] = applied
+    for r in range(b.locked):
+        val = -wp.dot(b.ja[r], va) - wp.dot(b.jb[r], vb)
+        if biased:
+            val -= b.bias[r]
+        for c in range(r):
+            val -= b.factor[r, c] * delta[c]
+        delta[r] = val
+    for k in range(b.locked):
+        r = b.locked - 1 - k
+        val = delta[r] * b.factor[r, r]
+        for c in range(r + 1, b.locked):
+            val -= b.factor[c, r] * delta[c]
+        delta[r] = val
+        va += b.ra[r] * val
+        vb += b.rb[r] * val
+    accumulated[i] = previous
+    _apply(b.parent, va, wp.transpose(b.ja) * delta, velocity, impulses)
+    _apply(b.child, vb, wp.transpose(b.jb) * delta, velocity, impulses)
+
+
+class LocalD6:
+    """Color authored joints once, preserving stable slots across enable/disable edits."""
+
+    def __init__(self, solver, indices):
+        m = solver.model
+        parents = m.joint_parent.numpy()[indices]
+        children = m.joint_child.numpy()[indices]
+        owner = solver._body_to_articulation.numpy()
+        plan = solver._model_plan
+        for a, b in zip(parents, children, strict=True):
+            if owner[b] < 0 or (a >= 0 and owner[a] < 0):
+                raise ValueError("local_d6 requires articulated or free endpoints")
+            if a >= 0 and (a == b or plan.articulation_world[owner[a]] != plan.articulation_world[owner[b]]):
+                raise ValueError("local_d6 requires distinct links in the same world")
+        pairs = list(zip(parents.tolist(), children.tolist(), strict=True))
+        # Propagate a color before solving another joint on the same tree.
+        # This serializes dependent links, including closures with shared ancestors.
+        resources = [(int(owner[a]) if a >= 0 else -1, int(owner[b])) for a, b in pairs]
+        groups = color_constraints(resources)
+        islands = constraint_islands(resources)
+        ordered = []
+        self.schedule = []
+        for group in groups:
+            trees = {}
+            for art in sorted({art for i in group for art in resources[i] if art >= 0}):
+                if not plan.is_free_rigid[art] and plan.response_dof_count[art] > 0:
+                    trees.setdefault(int(plan.response_dof_count[art]), []).append(art)
+            self.schedule.append(
+                (len(ordered), len(group), {k: wp.array(v, dtype=int, device=m.device) for k, v in trees.items()})
+            )
+            ordered.extend(sorted(group, key=lambda i: islands[resources[i][1]]))
+        loops = {}
+        for i, idx in enumerate(ordered):
+            a, b = pairs[idx]
+            if a >= 0 and owner[a] == owner[b]:
+                loops.setdefault(int(owner[b]), []).append(i)
+        self.loop_count = len(loops)
+        if loops:
+            offsets = [0]
+            items = []
+            for members in loops.values():
+                items.extend(members)
+                offsets.append(len(items))
+            self.loop_offsets = wp.array(offsets, dtype=int, device=m.device)
+            self.loop_items = wp.array(items, dtype=int, device=m.device)
+            self.loop_arts = wp.array(list(loops), dtype=int, device=m.device)
+        self.joints = wp.array(indices[ordered], dtype=int, device=m.device)
+        self.ends = wp.array(indices[ordered] + 1, dtype=int, device=m.device)
+        self.blocks = wp.empty(len(indices), dtype=_Block, device=m.device)
+        self.accumulated = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
+
+        self.reactions = wp.empty(len(indices), dtype=_AxisImpulses, device=m.device)
+        self.motor = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
+
+    def prepare(self, s, state, control, dt):
+        m = s.model
+        self.dt = dt
+        wp.launch(
+            _prepare,
+            dim=len(self.joints),
+            inputs=[
+                self.joints,
+                m.joint_parent,
+                m.joint_child,
+                m.joint_enabled,
+                m.joint_X_p,
+                m.joint_X_c,
+                state.body_q,
+                m.body_com,
+                s._body_to_articulation,
+                s._free_root_anchor,
+                m.joint_axis,
+                m.joint_dof_dim,
+                m.joint_qd_start,
+                s._propagation_body_response,
+                s._baumgarte / dt,
+                dt,
+                m.joint_target_q_start,
+                control.joint_target_q,
+                control.joint_target_qd,
+                m.joint_target_ke,
+                m.joint_target_kd,
+                control.joint_f,
+                s._passive_joint_damping,
+                m.joint_stiffness,
+                m.joint_rest_q,
+                m.joint_q_start,
+                m.joint_armature,
+                state.body_qd,
+            ],
+            outputs=[self.reactions, self.motor, self.blocks, self.accumulated],
+            device=m.device,
+        )
+
+        if self.loop_count:
+            wp.launch(
+                _refine,
+                dim=self.loop_count,
+                inputs=[
+                    self.loop_arts,
+                    self.loop_offsets,
+                    self.loop_items,
+                    s._propagation_starts,
+                    m.joint_parent,
+                    m.joint_child,
+                    m.joint_qd_start,
+                    m.joint_dof_dim,
+                    s._propagation_joint_S_flat,
+                    s._propagation_body_com_rel,
+                    s._propagation_tree_U,
+                    s._propagation_tree_D_inv,
+                    s._propagation_tree_pA,
+                    s._propagation_tree_u,
+                    s._propagation_tree_qdd,
+                    s._propagation_tree_body_delta,
+                    self.blocks,
+                ],
+                device=m.device,
+            )
+
+    def mark_endpoints(self, s):
+        m = s.model
+        wp.launch(
+            _mark_endpoints,
+            dim=len(self.joints),
+            inputs=[
+                self.joints,
+                m.joint_enabled,
+                m.joint_parent,
+                m.joint_child,
+                s._body_to_articulation,
+                s._art_to_world,
+                s._propagation_body_seen,
+                s._propagation_body_count,
+                s._propagation_body_list,
+                s._propagation_body_local_slot,
+            ],
+            device=m.device,
+        )
+
+    def publish(self, m, state):
+        # Each unowned D6 is a one-joint range. Recover its state from the final
+        # endpoint poses, without projecting the owning trees a second time.
+        wp.launch(
+            eval_articulation_ik,
+            dim=(len(self.joints), 1),
+            inputs=[
+                self.joints,
+                self.ends,
+                len(self.joints),
+                None,
+                None,
+                state.body_q,
+                state.body_qd,
+                m.body_com,
+                m.joint_type,
+                m.joint_parent,
+                m.joint_child,
+                m.joint_X_p,
+                m.joint_X_c,
+                m.joint_axis,
+                m.joint_dof_dim,
+                m.joint_q_start,
+                m.joint_qd_start,
+                m.body_flags,
+                BodyFlags.ALL,
+            ],
+            outputs=[state.joint_q, state.joint_qd],
+            device=m.device,
+        )
+
+    def solve(self, s, biased, flush):
+        m = s.model
+        for start, count, trees in self.schedule:
+            wp.launch(
+                _solve,
+                dim=count,
+                inputs=[
+                    start,
+                    self.blocks,
+                    m.joint_limit_lower,
+                    m.joint_limit_upper,
+                    m.joint_effort_limit,
+                    self.motor,
+                    self.reactions,
+                    m.joint_friction,
+                    m.joint_velocity_limit,
+                    s._enable_joint_friction,
+                    s._enable_joint_velocity_limits,
+                    s._enable_joint_limits,
+                    self.dt,
+                    s._baumgarte,
+                    biased,
+                    s._propagation_body_qd,
+                    s._propagation_body_impulses,
+                    self.accumulated,
+                ],
+                device=m.device,
+            )
+            if trees or (flush and start + count == len(self.joints)):
+                s._propagation_propagate_impulses(
+                    tree_groups=trees, flush_free=flush and start + count == len(self.joints)
+                )

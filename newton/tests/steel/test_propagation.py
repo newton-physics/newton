@@ -12,6 +12,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.constraint_schedule import get_constraint_coloring_kernel
 from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.kernels import (
     PGS_CONSTRAINT_TYPE_CONTACT,
@@ -25,7 +26,6 @@ from newton._src.solvers.steel.kernels import (
 )
 from newton._src.solvers.steel.solver_steel import (
     _colored_staging_supported,
-    _get_color_propagation_prebuild_kernel,
     _SteelTreePlan,
 )
 from newton.solvers import SolverSteel
@@ -2175,7 +2175,7 @@ def _run_prebuild(device, worlds, max_constraints, max_body_span, longest_first)
     row_order = wp.zeros(count * max_constraints, dtype=wp.int32, device=device)
     offsets = wp.zeros(count * entries, dtype=wp.int32, device=device)
     sorted_contact = wp.zeros(count * max_constraints, dtype=wp.int32, device=device)
-    kernel = _get_color_propagation_prebuild_kernel(
+    kernel = get_constraint_coloring_kernel(
         max_constraints, entries, 256, stride, device.arch, max_body_span=max_body_span, longest_first=longest_first
     )
     wp.launch_tiled(
@@ -2195,6 +2195,7 @@ def _run_prebuild(device, worlds, max_constraints, max_body_span, longest_first)
             row_order,
             offsets,
             sorted_contact,
+            wp.zeros(0, dtype=wp.vec4i, device=device),
         ],
         block_dim=256,
         device=device,

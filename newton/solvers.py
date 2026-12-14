@@ -60,9 +60,11 @@ experimental.__doc__ = """Experimental solver namespaces.
 
 .. experimental::
 """
-experimental.__all__ = ["coupled"]
+experimental.__all__ = ["coupled", "slots"]
 experimental.__path__ = []
 experimental.coupled = _LazyCoupledModule(f"{__name__}.experimental.coupled")
+experimental.slots = importlib.import_module("._src.solvers.slots", __package__)
+sys.modules[f"{__name__}.experimental.slots"] = experimental.slots
 
 sys.modules[f"{__name__}.experimental"] = experimental
 sys.modules[f"{__name__}.experimental.coupled"] = experimental.coupled

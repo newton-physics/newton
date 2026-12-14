@@ -12,6 +12,9 @@ import warp as wp
 from ...core.reset import reset_world_selected
 from ...sim import Model
 from ...sim.enums import BodyFlags, JointType, ModelFlags
+from ..islands import compress_islands as _compress
+from ..islands import reset_islands as _reset_parent
+from ..islands import union_islands as _union
 from .kernels import CONTACT_GENERATION_NONE, WARP_DETERMINISM_OFF, warmstart_history_relation
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
@@ -735,25 +738,6 @@ def _pose_changed(a: wp.transform, b: wp.transform):
 
 
 @wp.func
-def _root(parent: wp.array[int], node: int):
-    while parent[node] != node:
-        node = parent[node]
-    return node
-
-
-@wp.func
-def _union(parent: wp.array[int], a: int, b: int):
-    while True:
-        a = _root(parent, a)
-        b = _root(parent, b)
-        if a == b:
-            break
-        high, low = wp.max(a, b), wp.min(a, b)
-        if wp.atomic_cas(parent, high, high, low) == high:
-            break
-
-
-@wp.func
 def _node(body: int, body_nodes: wp.array[int], flags: wp.array[int]):
     node = int(-1)
     if body >= 0 and (flags[body] & int(BodyFlags.KINEMATIC)) == 0:
@@ -882,12 +866,6 @@ def _wake_world_bodies(
 
 
 @wp.kernel(enable_backward=False)
-def _reset_parent(parent: wp.array[int]):
-    i = wp.tid()
-    parent[i] = i
-
-
-@wp.kernel(enable_backward=False)
 def _join_previous(awake: wp.array[int], previous: wp.array[int], parent: wp.array[int]):
     i = wp.tid()
     if awake[i] == 0:
@@ -920,12 +898,6 @@ def _join_contacts(
                 _union(parent, a, b)
             else:
                 wp.atomic_max(incomplete, 0, 1)
-
-
-@wp.kernel(enable_backward=False)
-def _compress(parent: wp.array[int]):
-    i = wp.tid()
-    parent[i] = _root(parent, i)
 
 
 @wp.kernel(enable_backward=False)

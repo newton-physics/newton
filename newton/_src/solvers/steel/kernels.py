@@ -6771,6 +6771,9 @@ def gather_JY_to_world(
     world = art_to_world[art]
     if c >= world_constraint_count[world]:
         return
+    # A six-DOF group may contain both trees and propagation-only free bodies.
+    if articulation_world_dof_offset[art] < 0:
+        return
     local_d = articulation_world_dof_offset[art] + d
     # Write unconditionally (including zeros) so J_world/Y_world don't need pre-zeroing
     J_world[world, c, local_d] = J_group[idx, c, d]
@@ -9945,6 +9948,77 @@ def _propagation_joint_qdd(
     return parent_delta_child
 
 
+@wp.func
+def propagate_link_pair(
+    joint_start: int,
+    joint_end: int,
+    ba: int,
+    bb: int,
+    ja: wp.spatial_vector,
+    jb: wp.spatial_vector,
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    propagation_joint_S_flat: wp.array2d[float],
+    propagation_body_com_rel: wp.array2d[float],
+    propagation_tree_U: wp.array2d[float],
+    propagation_tree_D_inv: wp.array3d[float],
+    propagation_tree_pA: wp.array2d[float],
+    propagation_tree_u: wp.array[float],
+    propagation_tree_qdd: wp.array[float],
+    propagation_tree_body_delta: wp.array2d[float],
+):
+    """Apply both link wrenches in one tree solve to retain the cross response."""
+    for joint in range(joint_start, joint_end):
+        body = joint_child[joint]
+        for r in range(6):
+            propagation_tree_pA[body, r] = 0.0
+            propagation_tree_body_delta[body, r] = 0.0
+        for dof in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
+            propagation_tree_u[dof] = 0.0
+            propagation_tree_qdd[dof] = 0.0
+    for r in range(6):
+        propagation_tree_pA[ba, r] = propagation_tree_pA[ba, r] - ja[r]
+        propagation_tree_pA[bb, r] = propagation_tree_pA[bb, r] - jb[r]
+
+    _propagation_tree_backward(
+        joint_start,
+        joint_end,
+        joint_parent,
+        joint_child,
+        joint_qd_start,
+        joint_dof_dim,
+        propagation_joint_S_flat,
+        propagation_body_com_rel,
+        propagation_tree_U,
+        propagation_tree_D_inv,
+        propagation_tree_pA,
+        propagation_tree_u,
+    )
+    for joint in range(joint_start, joint_end):
+        child = joint_child[joint]
+        dof_start = joint_qd_start[joint]
+        dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
+        value = _propagation_joint_qdd(
+            joint,
+            child,
+            joint_parent[joint],
+            dof_start,
+            dof_count,
+            propagation_body_com_rel,
+            propagation_tree_U,
+            propagation_tree_D_inv,
+            propagation_tree_u,
+            propagation_tree_body_delta,
+            propagation_tree_qdd,
+        )
+        for a in range(dof_count):
+            value += _spatial_row(propagation_joint_S_flat, dof_start + a) * propagation_tree_qdd[dof_start + a]
+        for r in range(6):
+            propagation_tree_body_delta[child, r] = value[r]
+
+
 @wp.kernel
 def refine_same_articulation_propagation_rows(
     is_free_rigid: wp.array[int],
@@ -10002,21 +10076,18 @@ def refine_same_articulation_propagation_rows(
         if body_to_articulation[ba] != art or body_to_articulation[bb] != art:
             continue
 
-        for joint in range(joint_start, joint_end):
-            body = joint_child[joint]
-            for r in range(6):
-                propagation_tree_pA[body, r] = 0.0
-                propagation_tree_body_delta[body, r] = 0.0
-            for dof in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
-                propagation_tree_u[dof] = 0.0
-                propagation_tree_qdd[dof] = 0.0
+        ja = wp.spatial_vector()
+        jb = wp.spatial_vector()
         for r in range(6):
-            propagation_tree_pA[ba, r] = propagation_tree_pA[ba, r] - propagation_J_a[world, i, r]
-            propagation_tree_pA[bb, r] = propagation_tree_pA[bb, r] - propagation_J_b[world, i, r]
-
-        _propagation_tree_backward(
+            ja[r] = propagation_J_a[world, i, r]
+            jb[r] = propagation_J_b[world, i, r]
+        propagate_link_pair(
             joint_start,
             joint_end,
+            ba,
+            bb,
+            ja,
+            jb,
             joint_parent,
             joint_child,
             joint_qd_start,
@@ -10027,29 +10098,9 @@ def refine_same_articulation_propagation_rows(
             propagation_tree_D_inv,
             propagation_tree_pA,
             propagation_tree_u,
+            propagation_tree_qdd,
+            propagation_tree_body_delta,
         )
-        for joint in range(joint_start, joint_end):
-            child = joint_child[joint]
-            dof_start = joint_qd_start[joint]
-            dof_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-            value = _propagation_joint_qdd(
-                joint,
-                child,
-                joint_parent[joint],
-                dof_start,
-                dof_count,
-                propagation_body_com_rel,
-                propagation_tree_U,
-                propagation_tree_D_inv,
-                propagation_tree_u,
-                propagation_tree_body_delta,
-                propagation_tree_qdd,
-            )
-            for a in range(dof_count):
-                value += _spatial_row(propagation_joint_S_flat, dof_start + a) * propagation_tree_qdd[dof_start + a]
-            for r in range(6):
-                propagation_tree_body_delta[child, r] = value[r]
-
         d = pgs_cfm
         for r in range(6):
             mi_a = propagation_tree_body_delta[ba, r]

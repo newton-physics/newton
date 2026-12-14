@@ -1377,7 +1377,7 @@ _KERNEL_FACTORIES = (
     "_get_pgs_solve_sparse_diagonal_kernel",
     "_get_propagation_tree_cached_response_kernel",
     "_get_propagation_cached_gemv_kernel",
-    "_get_color_propagation_prebuild_kernel",
+    "get_constraint_coloring_kernel",
     "_get_colored_friction_setup_kernel",
     "_get_colored_payload_pack_kernel",
     "_get_pgs_solve_propagation_colored_warp_kernel",
@@ -1464,6 +1464,13 @@ class TestSteelPrivateApi(unittest.TestCase):
         cls.top_level_functions = {
             node.name: node for node in cls.solver_module.body if isinstance(node, ast.FunctionDef)
         }
+        # The CUDA pair-coloring factory is shared with other solvers.
+        schedule = ast.parse((_PACKAGE_DIR.parent / "constraint_schedule.py").read_text(encoding="utf-8"))
+        cls.top_level_functions["get_constraint_coloring_kernel"] = next(
+            node
+            for node in schedule.body
+            if isinstance(node, ast.FunctionDef) and node.name == "get_constraint_coloring_kernel"
+        )
         cls.solver_class = next(
             node for node in cls.solver_module.body if isinstance(node, ast.ClassDef) and node.name == "SolverSteel"
         )

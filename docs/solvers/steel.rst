@@ -26,11 +26,81 @@ reference describes construction, supported features and the constructor
 options, the Steel rows of the :ref:`Tuning Solver Reference` cover its tuning
 knobs, and :doc:`/concepts/determinism` covers its run-to-run determinism.
 
+Large single worlds
+-------------------
+
+For a CUDA scene with many free objects and some robots, start with
+``solve_mode="colored"`` and ``articulated_contact_response="propagation"``.
+Budget contacts separately from joint rows. Call
+:meth:`~newton.solvers.SolverSteel.check_constraint_capacity` after a trial
+run. A full contact buffer can also indicate truncation in collision detection.
+
+A world with at least 64 free bodies can keep their velocities outside the
+dense response when rigid-body velocity limits are absent. Wide colors use
+multiple CUDA blocks in large worlds. A serial tail handles excess colors.
+The schedule can be reused when the same contact IDs, endpoints and uniform
+row widths recur. Contact geometry and response are rebuilt every step.
+
+Contact frequency
+~~~~~~~~~~~~~~~~~
+
+``contact_hertz`` requests a critically damped response for closed normals.
+Use the default fixed-normal friction and leave explicit regularization and
+compliance off. The solver limits the requested frequency for the timestep
+and sweep count. For a single supported body well below the frequency cap,
+the expected compression under gravity is approximately
+:math:`g / (2 \pi f)^2`. Smaller timesteps can improve convergence while
+keeping the requested frequency fixed. The default ``None`` preserves Steel's
+existing contact law.
+
+Temporary joints
+~~~~~~~~~~~~~~~~
+
+Author a D6 joint after the owning trees. Leave it out of
+``add_articulation`` and pass ``local_d6=True`` with propagation and sleeping
+disabled. Empty axis lists lock both frames. Add an angular axis for a hinge
+or a linear axis for a slider. Set the joint's entry in ``model.joint_enabled``
+on the device before stepping to attach or release it during graph replay.
+Use ``collision_filter_parent=False`` if the bodies must collide after release.
+The enabled flag does not edit builder collision exclusions.
+
+This option also routes unowned revolute joints through the local solve.
+Local constraints use the tree response at each endpoint and a factorization
+of at most six rows per joint. Tree joints keep their generalized coordinates.
+Use the same world for both links. World anchors use parent index -1.
+Angular coordinates follow the principal inverse-kinematics branch.
+
+Template activation
+~~~~~~~~~~~~~~~~~~~
+
+Build all shapes and trees before creating the collision pipeline. Reserve
+one contiguous range of identical articulations per template. The following
+example manages the last eight instances. They begin inactive.
+
+.. code-block:: python
+
+   from newton.solvers.experimental import slots
+
+   pool = slots.TemplatePool(model.articulation_count - 8, 8, model.device)
+   active = wp.ones(model.articulation_count, dtype=wp.bool, device=model.device)
+   pool.commit(active)
+   solver.set_articulation_activity(state, active)
+
+In a Warp kernel use ``slots.acquire(pool.data)`` with the device pool passed
+as a kernel argument. A result of -1 means the pool is full. Populate the
+selected joint coordinates, velocities and controls. Use ``slots.release``
+to remove an instance. Commit the pool and apply the activity mask before
+the next SAP or all-pairs collision pass. Released rows are reusable only
+after commit. Discard stale handles and enable new attachments explicitly.
+
+Use a dedicated model because activation edits collision groups. Each
+membership edit clears solver history for all worlds. Inactive slots retain
+their allocated storage. Sleeping, connect and mimic constraints are excluded.
+
 External resources
 ------------------
 
-Skild maintains the Steel documentation on its own site, and this page only
-points to it, so the two do not drift.
+Skild maintains additional Steel documentation on its own site.
 
 - `Steel documentation <https://steel.skild.ai/>`_: the documentation site,
   with concepts, guides, reference pages and examples.
