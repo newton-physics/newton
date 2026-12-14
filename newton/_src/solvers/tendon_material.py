@@ -34,6 +34,9 @@ class TendonMaterialStatus(IntEnum):
     SLACK_REDISTRIBUTED = 4
     """Redistribute slack with the least squared net material transfer."""
 
+    STICK_UNCHANGED = 5
+    """The trial material distribution satisfies every guide with zero slip."""
+
     BAD_INPUT = -1
     """Reject unsupported dimensions or nonfinite/out-of-range inputs."""
 

@@ -7,11 +7,13 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.tendon_material import TendonMaterialStatus
 from newton._src.solvers.tendon_material_parallel import _direct_parallel_ids
 from newton._src.solvers.tendon_wrap_material import (
     _accept_parallel,
     _Mesh,
     _rolling_boundary_material,
+    _trial_sticks,
 )
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
@@ -227,6 +229,99 @@ def test_wrap_provisional_sweep_budget(test, device):
                 else:
                     test.assertGreater(max(provisional), 8)
                     test.assertLessEqual(max(provisional + final), limit)
+
+
+@wp.kernel
+def _check_wrap_trial(mesh: _Mesh, result: wp.array[int]):
+    result[0] = int(_trial_sticks(mesh, 0, mesh.start[0], mesh.end[0], 1.0 / 120.0, 100.0, 0.3, 0.0, 1e-6))
+
+
+def test_wrap_sticking_trial_guards(test, device):
+    model = _loaded_wrap_model(device, 32, 0.35, damping=0.3)
+    s = newton.solvers.SolverXPBD(model, iterations=1, tendon_material_direct=True)
+    s._wrap_material.parallel = False
+    s.step(model.state(), model.state(), None, None, 1 / 120)
+    mesh = s._wrap_material.mesh
+    result = wp.empty(1, dtype=int, device=device)
+
+    def sticks():
+        wp.launch(_check_wrap_trial, dim=1, inputs=[mesh], outputs=[result], device=device)
+        return bool(result.numpy()[0])
+
+    test.assertTrue(sticks())
+    original = mesh.stretch.numpy()
+    # Elastic tensions remain equal. Only the last segment is extending from zero strain.
+    previous = mesh.previous_strain.numpy()
+    previous[-1] = 0.0
+    mesh.previous_strain.assign(previous)
+    viscous = mesh.damping_force.numpy()
+    viscous[-1] = 20.0
+    mesh.damping_force.assign(viscous)
+    test.assertFalse(sticks())
+    np.testing.assert_array_equal(mesh.stretch.numpy(), original)
+    mesh.damping_force.zero_()
+    test.assertTrue(sticks())
+    # On a frictionless interface even a small imbalance inside the usual sweep tolerance needs projection.
+    ratios = mesh.ratio.numpy()
+    equal_tension = ratios.copy()
+    equal_tension[-2] = 1.0
+    mesh.ratio.assign(equal_tension)
+    viscous[-1] = 0.002
+    mesh.damping_force.assign(viscous)
+    test.assertFalse(sticks())
+    mesh.ratio.assign(ratios)
+    mesh.damping_force.zero_()
+    # A disconnected guide must go through component discovery even when tensions match.
+    active = mesh.on.numpy()
+    active[len(active) // 2] = False
+    mesh.on.assign(active)
+    test.assertFalse(sticks())
+    active[len(active) // 2] = True
+    mesh.on.assign(active)
+    # Near slack, a force below the absolute tolerance must not trigger a whole-chain projection.
+    near_slack = np.zeros_like(original)
+    near_slack[-1] = 1e-12 * mesh.length.numpy()[-1]
+    mesh.stretch.assign(near_slack)
+    mesh.previous_strain.zero_()
+    test.assertTrue(sticks())
+
+
+def test_direct_wrap_sticking_trial(test, device):
+    # Use the long-chain scalar path selected for large batches without building thousands of worlds.
+    for cls in (newton.solvers.SolverXPBD, newton.solvers.SolverVBD):
+        with test.subTest(solver=cls.__name__):
+            model = _loaded_wrap_model(device, 32, 0.35, damping=0.3)
+            solver = cls(model, iterations=1, tendon_material_direct=True)
+            wrap = solver._wrap_material
+            wrap.parallel = False
+            state = model.state()
+            out = model.state()
+            solver.step(state, out, None, None, 1 / 120)
+            solver.check_tendon_material(out)
+            test.assertEqual(wrap.workspace.status.numpy()[0], TendonMaterialStatus.STICK_UNCHANGED)
+            np.testing.assert_array_equal(wrap.mesh.transfer.numpy(), 0.0)
+            np.testing.assert_allclose(solver.tendon_segment_material_tension.numpy(), 10.0, atol=8e-5)
+            np.testing.assert_allclose(solver.tendon_segment_damping_tension.numpy(), 0.0, atol=8e-5)
+            before = out.tendon_segment_material_length.numpy()
+            prefix = out._tendon_wrap_material_prefix.numpy()
+            total = before.sum(dtype=float) + prefix[-1]
+
+            # Pull one end past the capstan bound. Keeping the initial distribution would produce
+            # a large tension jump at the last guide, even though the rest of the arc still sticks.
+            pose = out.body_q.numpy()
+            pose[0, 2] -= 0.08
+            out.body_q.assign(pose)
+            solver.step(out, state, None, None, 1 / 120)
+            solver.check_tendon_material(state)
+            test.assertNotEqual(wrap.workspace.status.numpy()[0], TendonMaterialStatus.STICK_UNCHANGED)
+            after = state.tendon_segment_material_length.numpy()
+            test.assertGreater(after[1] - before[1], 1e-3)
+            test.assertAlmostEqual(
+                after.sum(dtype=float) + state._tendon_wrap_material_prefix.numpy()[-1], total, delta=2e-6
+            )
+            tension = solver.tendon_segment_material_tension.numpy() + solver.tendon_segment_damping_tension.numpy()
+            test.assertGreater(tension[1], tension[0])
+            test.assertLessEqual(tension[1], np.exp(0.35 * np.pi / 2) * tension[0] + 0.02)
 
 
 def test_wrap_material_budget(test, device):
@@ -1502,6 +1597,8 @@ for function in (
     test_wrap_state_layout,
     test_wrap_material_budget,
     test_wrap_provisional_sweep_budget,
+    test_direct_wrap_sticking_trial,
+    test_wrap_sticking_trial_guards,
     test_wrap_extension_in_series,
     test_stiff_wrap_refinement,
     test_spin_then_slow_loading,

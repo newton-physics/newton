@@ -189,6 +189,38 @@ def tendon_damping_tangent(
 
 
 @wp.func
+def _sweep_segment_tension(
+    seg: int,
+    stretch: wp.array[float],
+    length: wp.array[float],
+    viscous: wp.array[float],
+    extension_start: wp.array[float],
+    other_rates: wp.array[wp.vec2],
+    damping: wp.array[float],
+    inv_dt: float,
+    ea: float,
+    floor: float,
+    material_damping: float,
+    body_segment: wp.array[bool],
+) -> float:
+    rest = length[seg] - stretch[seg]
+    compliance = _compliance_at_rest(rest, ea, _segment_floor(body_segment, seg, floor))
+    damp = (
+        tendon_damping_tension(
+            stretch[seg],
+            extension_start[seg],
+            tendon_damping_bounds(viscous[seg], damping[seg], other_rates[seg]),
+            damping[seg] * inv_dt,
+            rest,
+            material_damping * inv_dt,
+        )
+        if compliance > 0.0
+        else 0.0
+    )
+    return wp.max(stretch[seg] / wp.max(compliance, _MIN_POSITIVE_COMPLIANCE) + damp, 0.0)
+
+
+@wp.func
 def _material_sweep_guide_converged(
     guide: int,
     stretch: wp.array[float],
@@ -213,34 +245,34 @@ def _material_sweep_guide_converged(
     """Check an active guide after both adjacent spans have their final sweep values."""
     left = cone_l[guide]
     right = cone_r[guide]
-    c_l = _compliance_at_rest(length[left] - stretch[left], ea, _segment_floor(body_segment, left, floor))
-    c_r = _compliance_at_rest(length[right] - stretch[right], ea, _segment_floor(body_segment, right, floor))
-    damping_l = (
-        tendon_damping_tension(
-            stretch[left],
-            extension_start[left],
-            tendon_damping_bounds(viscous[left], damping[left], other_rates[left]),
-            damping[left] * inv_dt,
-            length[left] - stretch[left],
-            material_damping * inv_dt,
-        )
-        if c_l > 0.0
-        else 0.0
+    tension_l = _sweep_segment_tension(
+        left,
+        stretch,
+        length,
+        viscous,
+        extension_start,
+        other_rates,
+        damping,
+        inv_dt,
+        ea,
+        floor,
+        material_damping,
+        body_segment,
     )
-    damping_r = (
-        tendon_damping_tension(
-            stretch[right],
-            extension_start[right],
-            tendon_damping_bounds(viscous[right], damping[right], other_rates[right]),
-            damping[right] * inv_dt,
-            length[right] - stretch[right],
-            material_damping * inv_dt,
-        )
-        if c_r > 0.0
-        else 0.0
+    tension_r = _sweep_segment_tension(
+        right,
+        stretch,
+        length,
+        viscous,
+        extension_start,
+        other_rates,
+        damping,
+        inv_dt,
+        ea,
+        floor,
+        material_damping,
+        body_segment,
     )
-    tension_l = wp.max(stretch[left] / wp.max(c_l, _MIN_POSITIVE_COMPLIANCE) + damping_l, 0.0)
-    tension_r = wp.max(stretch[right] / wp.max(c_r, _MIN_POSITIVE_COMPLIANCE) + damping_r, 0.0)
     # Bounds are applied at stretch scale in the pair update. Any remaining
     # transferable material can still matter for a stiff neighboring span.
     error = _material_sweep_contact_error(

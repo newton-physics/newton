@@ -10,9 +10,11 @@ from ..sim.tendon import TendonGuideType
 from .tendon_kernels import (
     _MIN_POSITIVE_COMPLIANCE,
     TendonElasticity,
+    _material_sweep_contact_error,
     _material_sweep_guide_converged,
     _signed_parts,
     _split_rigid_wrap,
+    _sweep_segment_tension,
     _sweep_tendon_material,
     reset_tendon_state_array,
     tendon_damping_bounds,
@@ -27,6 +29,7 @@ from .tendon_material_state import (
     _PUBLISHED_TENSION_RTOL,
     _allocate_tendon_material_workspace,
     _project_prepared_material,
+    _publish_material,
     _record_material_failure,
     _TendonMaterialWorkspace,
 )
@@ -415,6 +418,67 @@ def _accept_parallel(
     return valid
 
 
+@wp.func
+def _trial_sticks(mesh: _Mesh, t: int, a: int, b: int, dt: float, ea: float, eta: float, floor: float, atol: float):
+    """Check zero slip on one continuous active chain before projecting its material."""
+    if not wp.isfinite(ea) or ea <= 0.0 or not wp.isfinite(eta) or eta < 0.0:
+        return False
+    first = a - t
+    previous = float(0.0)
+    for c in range(first, b - t - 1):
+        x = mesh.stretch[c]
+        length = mesh.length[c]
+        if (
+            not mesh.active[c]
+            or not wp.isfinite(x)
+            or not wp.isfinite(length)
+            or length < 0.0
+            or not wp.isfinite(mesh.rest[c])
+            or mesh.rest[c] < 1.0e-6
+            or x >= length - 1.0e-6
+            or not wp.isfinite(mesh.damping_force[c])
+            or not wp.isfinite(mesh.damping[c])
+            or mesh.damping[c] < 0.0
+            or not wp.isfinite(mesh.previous_strain[c])
+            or not wp.isfinite(mesh.others[c][0])
+            or not wp.isfinite(mesh.others[c][1])
+        ):
+            return False
+        tension = _sweep_segment_tension(
+            c,
+            mesh.stretch,
+            mesh.length,
+            mesh.damping_force,
+            mesh.previous_strain,
+            mesh.others,
+            mesh.damping,
+            1.0 / dt,
+            ea,
+            floor,
+            eta,
+            mesh.body_segment,
+        )
+        if not wp.isfinite(tension):
+            return False
+        if c > first:
+            e = c + t
+            ratio = mesh.ratio[e]
+            if (
+                mesh.kinds[e] != int(TendonGuideType.PINHOLE)
+                or not mesh.on[e]
+                or mesh.left[e] != c - 1
+                or mesh.right[e] != c
+                or not wp.isfinite(ratio)
+                or ratio < 1.0
+            ):
+                return False
+            error = _material_sweep_contact_error(previous, tension, ratio, 0.0, True, True)
+            if error > atol + _PUBLISHED_TENSION_RTOL * wp.max(previous, tension):
+                return False
+        previous = tension
+    return True
+
+
 def _make_wrap_material_kernel(scalar_sweeps: bool):
     # Keep the direct solver and cooperative retry out of scalar sweep kernels.
     @wp.kernel(enable_backward=False, module="unique")
@@ -747,6 +811,27 @@ def _make_wrap_material_kernel(scalar_sweeps: bool):
                 if lane != 0:
                     return
                 stride = 1
+        if direct != 0 and phase == 0 and end - first > 32:
+            if _trial_sticks(mesh, t, a, b, dt, ea, eta, floor, atol):
+                _publish_material(
+                    first,
+                    end,
+                    mesh.active,
+                    mesh.length,
+                    mesh.stretch,
+                    mesh.rest,
+                    mesh.damping_force,
+                    mesh.previous_strain,
+                    mesh.damping,
+                    mesh.others,
+                    dt,
+                    eta,
+                    eta > 0.0,
+                )
+                workspace.valid[first] = 0
+                workspace.status[first] = int(TendonMaterialStatus.STICK_UNCHANGED)
+                workspace.failed_component[t] = -1
+                fast = True
         publish = bool(True)
         if direct != 0 and not fast:
             law = RigidityLaw()
