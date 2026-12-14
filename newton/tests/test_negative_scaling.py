@@ -441,7 +441,7 @@ class TestUsdNegativeScale(unittest.TestCase):
         tet_points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]])
         tet_indices = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
         corners = np.array([[x, y, z] for x in (-1.0, 1.0) for y in (-1.0, 1.0) for z in (-1.0, 1.0)])
-        x_axis, z_axis = np.eye(3)[0], np.eye(3)[2]
+        x_axis, y_axis, z_axis = np.eye(3)
         # Gprim, its axis, its points in the USD prim frame, and whether their order is fixed.
         # The mesh corners and the cone's apex and base are ordered; a box or capsule maps onto
         # itself in more than one way.
@@ -450,6 +450,7 @@ class TestUsdNegativeScale(unittest.TestCase):
             ("Cube", None, corners, False),
             ("Capsule", "X", np.array([0.5 * x_axis, -0.5 * x_axis]), False),
             ("Cone", "X", np.array([x_axis, -x_axis]), True),
+            ("Cone", "Y", np.array([y_axis, -y_axis]), True),
             ("Cone", "Z", np.array([z_axis, -z_axis]), True),
         )
 
