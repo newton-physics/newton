@@ -32,36 +32,32 @@ def _symmetric_axes(a: wp.float64, b: wp.float64, d: wp.float64):
 
 
 @wp.func
-def _symmetric_spectrum(a: wp.float64, b: wp.float64, d: wp.float64, det: wp.float64):
-    values = _symmetric_values(a, b, d, det)
-    if values[0] <= wp.float64(0.0):
-        return values, wp.identity(n=2, dtype=wp.float64)
-    return values, _symmetric_axes(a, b, d)
-
-
-@wp.func
-def _metric_spectrum(metric: wp.vec3):
-    a = wp.float64(metric[0])
-    b = wp.float64(metric[1])
-    d = wp.float64(metric[2])
-    return _symmetric_spectrum(a, b, d, a * d - b * b)
-
-
-@wp.func
 def _spectral_matrix(values: wp.vec2d, axes: wp.mat22d):
     return axes * wp.diag(values) * wp.transpose(axes)
-
-
-@wp.func
-def _inverse_stretch(values: wp.vec2d, axes: wp.mat22d):
-    inv = wp.vec2d(wp.float64(1.0) / wp.sqrt(values[0]), wp.float64(1.0) / wp.sqrt(values[1]))
-    return _spectral_matrix(inv, axes)
 
 
 @wp.func
 def _metric_is_usable(values: wp.vec2d) -> bool:
     # Reject ill-conditioned float32 history before taking its inverse square root.
     return wp.isfinite(values[1]) and values[1] > wp.float64(1.0e-12) * wp.max(wp.float64(1.0), values[0])
+
+
+@wp.func
+def _metric_stretch(metric: wp.vec3, inverse: bool):
+    a = wp.float64(metric[0])
+    b = wp.float64(metric[1])
+    d = wp.float64(metric[2])
+    determinant = a * d - b * b
+    if inverse and not _metric_is_usable(_symmetric_values(a, b, d, determinant)):
+        return wp.mat22d(), False
+
+    # The principal square root of an SPD 2x2 matrix is (C + sqrt(det(C)) I)
+    # divided by sqrt(trace(C) + 2 sqrt(det(C))).
+    root_det = wp.sqrt(determinant)
+    scale = wp.float64(1.0) / wp.sqrt(a + d + wp.float64(2.0) * root_det)
+    if inverse:
+        return wp.mat22d(d + root_det, -b, -b, a + root_det) * (scale / root_det), True
+    return wp.mat22d(a + root_det, b, b, d + root_det) * scale, True
 
 
 @wp.func
@@ -120,9 +116,9 @@ def prepare_reference(
     effective[face] = poses[face]
     status[face] = 0
     if wp.isfinite(thresholds[face]):
-        values, axes = _metric_spectrum(metric[face])
-        if _metric_is_usable(values):
-            effective[face] = wp.mat22(wp.mat22d(poses[face]) * _inverse_stretch(values, axes))
+        inverse_stretch, usable = _metric_stretch(metric[face], True)
+        if usable:
+            effective[face] = wp.mat22(wp.mat22d(poses[face]) * inverse_stretch)
         else:
             status[face] = INVALID
 
@@ -153,8 +149,7 @@ def _project_metric(
         return old, 0
 
     axes = _symmetric_axes(a, b, d)
-    values, metric_axes = _metric_spectrum(old)
-    stretch = _spectral_matrix(wp.vec2d(wp.sqrt(values[0]), wp.sqrt(values[1])), metric_axes)
+    stretch, _ = _metric_stretch(old, False)
     increment = wp.float64(2.0) * (wp.float64(1.0) - threshold / norm) * strain
     candidate = stretch * _spectral_matrix(wp.vec2d(wp.exp(increment[0]), wp.exp(increment[1])), axes) * stretch
     limited = False
@@ -162,7 +157,7 @@ def _project_metric(
         a = candidate[0, 0]
         b = wp.float64(0.5) * (candidate[0, 1] + candidate[1, 0])
         d = candidate[1, 1]
-        eig, basis = _symmetric_spectrum(a, b, d, a * d - b * b)
+        eig = _symmetric_values(a, b, d, a * d - b * b)
         if not wp.isfinite(eig[1]) or eig[1] <= wp.float64(0.0):
             return old, INVALID
         lo = wp.float64(limit[0]) * wp.float64(limit[0])
@@ -170,16 +165,16 @@ def _project_metric(
         clipped = wp.vec2d(wp.clamp(eig[0], lo, hi), wp.clamp(eig[1], lo, hi))
         limited = eig[0] != clipped[0] or eig[1] != clipped[1]
         if limited:
-            candidate = _spectral_matrix(clipped, basis)
+            candidate = _spectral_matrix(clipped, _symmetric_axes(a, b, d))
 
     # Verify the history that will actually be stored, including float32 rounding.
     stored = wp.vec3(
         float(candidate[0, 0]), float(wp.float64(0.5) * (candidate[0, 1] + candidate[1, 0])), float(candidate[1, 1])
     )
-    eig, basis = _metric_spectrum(stored)
-    if not _metric_is_usable(eig):
+    inverse_stretch, usable = _metric_stretch(stored, True)
+    if not usable:
         return old, INVALID
-    corrected_pose = wp.mat22(pose * _inverse_stretch(eig, basis))
+    corrected_pose = wp.mat22(pose * inverse_stretch)
     g0, g1 = _elastic_columns(edge1, edge2, wp.mat22d(corrected_pose))
     corrected = _elastic_stretches(g0, g1, wp.length_sq(g0), wp.dot(g0, g1), wp.length_sq(g1))
     if not _elastic_is_usable(corrected):
