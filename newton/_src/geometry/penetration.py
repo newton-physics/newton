@@ -69,6 +69,19 @@ def _box_triangle_axis(first: wp.vec3, second: wp.vec3, third: wp.vec3, index: i
 
 
 @wp.func
+def _triangle_has_area(edge: wp.vec3, other: wp.vec3, area: wp.vec3) -> bool:
+    """Check whether a triangle with edges ``edge`` and ``other`` from one vertex has a front side.
+
+    A triangle without area has none: ``area``, the cross product of its
+    parallel edges, is rounding noise, and can be a coordinate axis exactly.
+    Twice the area over the longest edge is the height on that edge, whichever
+    vertex comes first.
+    """
+    longest = wp.max(wp.length_sq(edge), wp.max(wp.length_sq(other), wp.length_sq(other - edge)))
+    return wp.length_sq(area) > _DEGENERATE_TRIANGLE_HEIGHT_SQ * longest * longest
+
+
+@wp.func
 def _box_triangle_depth(
     half: wp.vec3, first: wp.vec3, second: wp.vec3, third: wp.vec3, one_sided: bool = False
 ) -> tuple[float, wp.vec3]:
@@ -91,12 +104,7 @@ def _box_triangle_depth(
         edge = second - first
         other = third - first
         area = wp.cross(edge, other)
-        # A triangle without area has no front side: the cross product of its
-        # parallel edges is rounding noise, and can be a box axis exactly.
-        # Twice the area over the longest edge is the height on that edge,
-        # whichever vertex comes first.
-        longest = wp.max(wp.length_sq(edge), wp.max(wp.length_sq(other), wp.length_sq(third - second)))
-        if wp.length_sq(area) > _DEGENERATE_TRIANGLE_HEIGHT_SQ * longest * longest:
+        if _triangle_has_area(edge, other, area):
             front = wp.normalize(area)
     depth = float(1.0e30)
     direction = wp.vec3(1.0, 0.0, 0.0)

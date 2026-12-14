@@ -412,21 +412,33 @@ def test_refinement_triangle_inside_wide_box(test, device):
     The mesh's upper triangles lie inside the box and face its top face, tilted
     5 degrees toward the box's center a third of a meter to the side. The center
     is then in front of their planes although the box reaches 45 mm behind them
-    and 5 mm in front, and their only front-side exit crosses the box.
+    and 5 mm in front, and their only front-side exit crosses the box. The frame
+    the mesh is authored in must not matter: turned in its own frame, the same
+    plate has much looser local bounds.
     """
     half = np.array([0.55, 0.7, 0.025])
     depth, tilt = 0.0075, float(np.radians(5.0))
-    plate = newton.Mesh.create_box(
-        0.006, 0.006, 0.001, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+    frames = (
+        wp.quat_identity(),
+        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), float(np.radians(45.0))),
+        wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 0.4, -0.7)), float(np.radians(33.0))),
     )
-    vertices = np.asarray(plate.vertices, dtype=np.float32)
-    for offset, swap in product(((-0.12, 0.31), (0.3, -0.45)), (False, True)):
-        with test.subTest(offset=offset, swap=swap):
+    for (hx, hy), offset, frame, swap in product(
+        ((0.006, 0.006), (0.006, 0.055)), ((-0.12, 0.31), (0.3, -0.45)), frames, (False, True)
+    ):
+        with test.subTest(plate=(hx, hy), offset=offset, frame=tuple(frame), swap=swap):
+            plate = newton.Mesh.create_box(
+                hx, hy, 0.001, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
+            )
             # Lean the plate's upper face toward the box's center.
             toward = -np.array(offset) / np.linalg.norm(offset)
             rotation = wp.quat_from_axis_angle(wp.vec3(float(-toward[1]), float(toward[0]), 0.0), tilt)
-            lowest = min(float(wp.quat_rotate(rotation, wp.vec3(vertex))[2]) for vertex in vertices)
-            pose = wp.transform(wp.vec3(offset[0], offset[1], half[2] - depth - lowest), rotation)
+            lowest = min(float(wp.quat_rotate(rotation, wp.vec3(vertex))[2]) for vertex in plate.vertices)
+            # The same plate in the world, with its vertices turned in the mesh's frame.
+            vertices = np.array([wp.quat_rotate(frame, wp.vec3(vertex)) for vertex in plate.vertices], dtype=np.float32)
+            pose = wp.transform(
+                wp.vec3(offset[0], offset[1], half[2] - depth - lowest), rotation * wp.quat_inverse(frame)
+            )
             pa, pb, normals = _contacts(
                 test, device, half, vertices, plate.indices, pose, np.ones(3), swap=swap, triangle=True
             )
@@ -437,12 +449,44 @@ def test_refinement_triangle_inside_wide_box(test, device):
             np.testing.assert_allclose(pa[:, 2], half[2], atol=1.0e-5)
 
 
+def test_refinement_triangle_inside_box_keeps_contact(test, device):
+    """Keep a contact for a closed mesh whose only candidate triangle looks out of the box.
+
+    A sliver tetrahedron has its near face inside a wide box, 5.5 to 6.5 mm below
+    the top face, and its apex just above that face, on the line from the box's
+    center through the near face. Seen from the center, the near face hides the
+    three others, so it is the only triangle the midphase keeps, and as a
+    one-sided triangle it leaves the box only through the bottom. The mesh leaves
+    through the top face, and the pair must keep a contact that pushes it there.
+    """
+    half = np.array([0.55, 0.7, 0.025])
+    tilt = wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), float(np.radians(5.0)))
+    near = np.array(
+        [
+            wp.quat_rotate(tilt, wp.vec3(*corner))
+            for corner in ((-0.006, -0.006, 0.0), (0.006, -0.006, 0.0), (0.0, 0.006, 0.0))
+        ]
+    ) + np.array([-0.33, 0.0, 0.019])
+    vertices = np.vstack([near, 1.35 * near.mean(axis=0)]).astype(np.float32)
+    test.assertGreater(float(vertices[3, 2]), half[2])
+    indices = [0, 1, 2, 1, 0, 3, 2, 1, 3, 0, 2, 3]
+    for swap in (False, True):
+        with test.subTest(swap=swap):
+            pa, pb, normals = _contacts(
+                test, device, half, vertices, indices, wp.transform_identity(), np.ones(3), swap=swap, triangle=True
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), half[2] - float(np.min(vertices[:3, 2])), delta=1.0e-5)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
+
+
 def test_refinement_triangle_inside_box_far_from_origin(test, device):
     """Keep a triangle resting inside a box when both are a kilometer from the origin.
 
     The triangle's depth is measured from world coordinates, which round by 0.1 mm
-    at 1024 m, and the depth of its mesh's bounding box from the mesh's local frame.
-    The two differ by more than they do at the origin, where the triangle is kept.
+    at 1024 m, and the reach of its mesh into the box from the mesh's local frame.
+    The two differ by more than they do at the origin, where the triangle keeps
+    its front-side contact.
     """
     half = np.array([1.0, 1.0, 0.1])
     vertices = np.array([[0.99, -0.2, 0.07999], [-0.99, 0.0, 0.07999], [0.99, 0.2, 0.07999]], dtype=np.float32)
@@ -497,6 +541,28 @@ def test_refinement_zero_area_triangle_box_depth(test, device):
             direction_depth = result.numpy()[0]
             np.testing.assert_allclose(direction_depth[:3], [0.0, 0.0, 1.0], atol=1.0e-6)
             test.assertAlmostEqual(float(direction_depth[3]), half[2] - lowest[2], delta=1.0e-6)
+
+
+def test_refinement_zero_area_triangle_contact(test, device):
+    """Keep the contact of a mesh triangle without area, in any vertex order.
+
+    The same captured segment through the public pipeline. With fused
+    multiply-adds, the midphase's winding test saw a rounding-noise normal that
+    pointed away from the box's center in one of the three orders and culled the
+    segment before the narrow phase could treat it as two-sided.
+    """
+    half = np.array([0.55, 0.7, 0.025])
+    vertices = np.array(
+        [[-0.126712084, 0.31161353, 0.0249829292], [-0.126405776, 0.311390579, 0.0247639418]], dtype=np.float32
+    )
+    for order, swap in product(((0, 1, 1), (1, 1, 0), (1, 0, 1)), (False, True)):
+        with test.subTest(order=order, swap=swap):
+            pa, pb, normals = _contacts(
+                test, device, half, vertices, order, wp.transform_identity(), np.ones(3), swap=swap, triangle=True
+            )
+            depths = np.sum((pa - pb) * normals, axis=1)
+            test.assertAlmostEqual(float(np.max(depths)), half[2] - float(vertices[1, 2]), delta=1.0e-6)
+            np.testing.assert_allclose(normals, np.tile([0.0, 0.0, 1.0], (len(normals), 1)), atol=1.0e-3)
 
 
 def test_refinement_triangle_above_wide_ground(test, device):
@@ -717,8 +783,10 @@ for function in (
     test_refinement_triangle_thin_box_face,
     test_refinement_triangle_box_tilted_face,
     test_refinement_triangle_inside_wide_box,
+    test_refinement_triangle_inside_box_keeps_contact,
     test_refinement_triangle_inside_box_far_from_origin,
     test_refinement_zero_area_triangle_box_depth,
+    test_refinement_zero_area_triangle_contact,
     test_refinement_triangle_above_wide_ground,
     test_refinement_resting_box_stack,
     test_refinement_box_hull_depth,

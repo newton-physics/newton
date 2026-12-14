@@ -15,7 +15,7 @@ from .collision_convex import (
     create_write_convex_query_result,
 )
 from .contact_data import ContactData
-from .penetration import _box_box_depth, _box_triangle_depth
+from .penetration import _box_triangle_depth, _triangle_has_area
 from .support_function import (
     GenericShapeData,
     GeoTypeEx,
@@ -902,7 +902,12 @@ def _mesh_triangle_is_front_facing_local(
     center_in_bvh: wp.vec3,
     tri_idx: int,
 ) -> bool:
-    """Check triangle winding against a point in unscaled mesh-local space."""
+    """Check triangle winding against a point in unscaled mesh-local space.
+
+    A triangle without area has no winding and faces every point: the narrow
+    phase treats it as two-sided, and the sign of its rounding-noise normal
+    must not decide here whether it gets there.
+    """
     mesh = wp.mesh_get(mesh_id)
     idx0 = mesh.indices[tri_idx * 3 + 0]
     idx1 = mesh.indices[tri_idx * 3 + 1]
@@ -912,6 +917,8 @@ def _mesh_triangle_is_front_facing_local(
     v1 = mesh.points[idx1]
     v2 = mesh.points[idx2]
     face_normal = wp.cross(v1 - v0, v2 - v0)
+    if not _triangle_has_area(v1 - v0, v2 - v0, face_normal):
+        return True
     center_dist = wp.dot(face_normal, center_in_bvh - v0)
     return not (center_dist < 0.0)
 
@@ -1059,30 +1066,106 @@ def mesh_vs_convex_midphase(
 
 
 @wp.func
-def mesh_triangle_exceeds_mesh_depth_in_box(
+def _aabb_part_below(lower: wp.vec3, upper: wp.vec3, normal: wp.vec3, level: float) -> tuple[bool, wp.vec3, wp.vec3]:
+    """Return the bounds of the part of an axis-aligned box with ``dot(normal, p) <= level``.
+
+    Returns:
+        Whether the part is non-empty, and its lower and upper bounds.
+    """
+    part_lower = wp.vec3(1.0e30)
+    part_upper = wp.vec3(-1.0e30)
+    found = False
+    for corner in range(8):
+        p = wp.vec3(
+            wp.where((corner & 1) != 0, upper[0], lower[0]),
+            wp.where((corner & 2) != 0, upper[1], lower[1]),
+            wp.where((corner & 4) != 0, upper[2], lower[2]),
+        )
+        height = wp.dot(normal, p) - level
+        if height <= 0.0:
+            found = True
+            part_lower = wp.min(part_lower, p)
+            part_upper = wp.max(part_upper, p)
+        for axis in range(3):
+            if (corner & (1 << axis)) == 0:
+                # The edge from this corner along the axis, where it crosses the plane.
+                q = p
+                q[axis] = upper[axis]
+                other = wp.dot(normal, q) - level
+                if (height <= 0.0) != (other <= 0.0):
+                    crossing = p + (height / (height - other)) * (q - p)
+                    part_lower = wp.min(part_lower, crossing)
+                    part_upper = wp.max(part_upper, crossing)
+    return found, part_lower, part_upper
+
+
+@wp.func
+def _mesh_reaches_below(
+    mesh_id: wp.handle,
+    mesh_scale: wp.vec3,
+    mesh_aabb_lower: wp.vec3,
+    mesh_aabb_upper: wp.vec3,
+    normal: wp.vec3,
+    level: float,
+) -> bool:
+    """Check whether a mesh has a vertex with ``dot(normal, p) <= level`` in its scaled local frame.
+
+    The answer does not depend on the frame the mesh was authored in: the
+    mesh's bounds only limit the search, to the part of them below the level.
+    For a mesh that stays above the level together with its bounds, no
+    triangle is visited.
+    """
+    found, lower, upper = _aabb_part_below(mesh_aabb_lower, mesh_aabb_upper, normal, level)
+    if not found:
+        return False
+    if mesh_scale[0] == 0.0 or mesh_scale[1] == 0.0 or mesh_scale[2] == 0.0:
+        return True
+    pad = wp.vec3(1.0e-5 * wp.length(upper - lower) + 1.0e-6 * wp.max(wp.max(wp.abs(lower)), wp.max(wp.abs(upper))))
+    first = wp.cw_div(lower - pad, mesh_scale)
+    second = wp.cw_div(upper + pad, mesh_scale)
+    unscaled_normal = wp.cw_mul(normal, mesh_scale)
+    mesh = wp.mesh_get(mesh_id)
+    query = wp.mesh_query_aabb(mesh_id, wp.min(first, second), wp.max(first, second))
+    tri_idx = int(0)
+    while wp.mesh_query_aabb_next(query, tri_idx):
+        for vertex in range(3):
+            if wp.dot(unscaled_normal, mesh.points[mesh.indices[tri_idx * 3 + vertex]]) <= level:
+                return True
+    return False
+
+
+@wp.func
+def mesh_triangle_leaves_box_with_mesh(
     triangle: GenericShapeData,
     orientation_a: wp.quat,
     position_a: wp.vec3,
     box: GenericShapeData,
     orientation_b: wp.quat,
     position_b: wp.vec3,
+    mesh_id: wp.handle,
+    mesh_scale: wp.vec3,
     X_mesh_ws: wp.transform,
     mesh_aabb_lower: wp.vec3,
     mesh_aabb_upper: wp.vec3,
 ) -> bool:
-    """Check whether a mesh triangle inside a box can only leave it deeper than its mesh is in it.
+    """Check whether a mesh triangle inside a box leaves it the way its mesh does, not by its front side.
 
     The center of a wide box can lie in front of the plane of a small, slightly
     tilted triangle far to its side, although the box reaches much further
     behind that triangle than in front of it. Back-face culling by the center
     keeps such a triangle, and as a one-sided triangle it leaves the box only
-    through another face. That contact is deeper than the pair's penetration:
-    moving the mesh's bounding box out of the box takes every triangle out.
+    through another face than the one it looks at. When the whole mesh lies
+    closer to that face than this exit is long, moving the mesh out through
+    the face separates the pair with less travel, and the triangle's own
+    contact is deeper than the pair's penetration. The caller then resolves
+    the triangle from its other side, along the way its mesh leaves.
 
-    The depth is the one the box-triangle depth certificate reports, from the
-    same relative frame, so a triangle that can slide out of the nearest face
-    keeps its contact and both always agree. Triangles that straddle the box's
-    surface are left alone.
+    The triangle's exit is the one the box-triangle depth certificate reports,
+    from the same relative frame, so a triangle that can slide out of the
+    nearest face keeps its contact and both always agree. The mesh's reach is
+    measured on its vertices in the box frame, so it does not depend on the
+    frame the mesh was authored in. Triangles that straddle the box's surface
+    are left alone.
 
     Args:
         triangle: Triangle shape data, with its vertices relative to ``position_a``.
@@ -1091,13 +1174,16 @@ def mesh_triangle_exceeds_mesh_depth_in_box(
         box: Box shape data.
         orientation_b: Box orientation.
         position_b: Box position [m].
+        mesh_id: Warp mesh ID of the triangle's mesh.
+        mesh_scale: Scale of the mesh.
         X_mesh_ws: Mesh world-space transform.
         mesh_aabb_lower: Lower bound of the mesh in its scaled local frame [m].
         mesh_aabb_upper: Upper bound of the mesh in its scaled local frame [m].
 
     Returns:
-        ``True`` if the triangle lies inside the box and its one-sided
-        penetration depth exceeds that of the mesh's bounding box.
+        ``True`` if the triangle lies inside the box, looks at the nearest
+        face, and no vertex of its mesh lies as deep below that face as the
+        triangle's one-sided penetration depth.
     """
     # The triangle in the box frame, as the depth certificate computes it.
     rotation = wp.quat_inverse(orientation_a) * orientation_b
@@ -1118,8 +1204,7 @@ def mesh_triangle_exceeds_mesh_depth_in_box(
     ):
         return False
 
-    # The nearest way out through a face, and a lower bound of the mesh's depth:
-    # each vertex has to travel at least to its own nearest face.
+    # The nearest way out through a face.
     travel = float(1.0e30)
     outward = wp.vec3(0.0)
     for i in range(3):
@@ -1131,29 +1216,22 @@ def mesh_triangle_exceeds_mesh_depth_in_box(
             travel = half[i] + upper[i]
             outward = wp.vec3(0.0)
             outward[i] = -1.0
-    bound = wp.max(
-        wp.min(half - wp.abs(p0)),
-        wp.max(wp.min(half - wp.abs(p1)), wp.min(half - wp.abs(p2))),
-    )
-    # The triangle is read from world coordinates and the mesh's bounds from its
-    # local frame, so the two depths differ by the float32 spacing of the box's
-    # extent and of the world positions.
-    slack = 1.0e-5 + 1.0e-6 * (wp.max(half) + wp.max(wp.abs(position_a)) + wp.max(wp.abs(position_b)))
-    if wp.dot(wp.cross(p1 - p0, p2 - p0), outward) <= 0.0 and travel <= bound + slack:
-        # The triangle does not face that way out, so it may take it.
+    if wp.dot(wp.cross(p1 - p0, p2 - p0), outward) <= 0.0:
+        # The triangle does not look at that way out, so it may take it.
         return False
 
+    # The triangle is read from world coordinates and the mesh from its local
+    # frame, so the two depths differ by the float32 spacing of the box's
+    # extent and of the world positions.
+    slack = 1.0e-5 + 1.0e-6 * (wp.max(half) + wp.max(wp.abs(position_a)) + wp.max(wp.abs(position_b)))
     depth, _direction = _box_triangle_depth(half, p0, p1, p2, True)
-    if depth <= bound + slack:
+    if depth <= travel + slack:
         return False
+    # The plane ``depth`` below the nearest face, in the mesh's scaled local frame.
     X_box_mesh = wp.transform_multiply(wp.transform_inverse(wp.transform(position_b, orientation_b)), X_mesh_ws)
-    _normal, mesh_depth = _box_box_depth(
-        half,
-        0.5 * (mesh_aabb_upper - mesh_aabb_lower),
-        wp.transform_get_rotation(X_box_mesh),
-        wp.transform_point(X_box_mesh, 0.5 * (mesh_aabb_lower + mesh_aabb_upper)),
-    )
-    return depth > mesh_depth + slack
+    normal = wp.quat_rotate_inv(wp.transform_get_rotation(X_box_mesh), outward)
+    level = wp.dot(wp.abs(outward), half) - (depth - slack) - wp.dot(outward, wp.transform_get_translation(X_box_mesh))
+    return not _mesh_reaches_below(mesh_id, mesh_scale, mesh_aabb_lower, mesh_aabb_upper, normal, level)
 
 
 @wp.func
