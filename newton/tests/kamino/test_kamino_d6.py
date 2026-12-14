@@ -61,6 +61,32 @@ def _measure_wrapped_angles(
     )
 
 
+@wp.kernel
+def _antiparallel_locked_rates(
+    reference: wp.array[float], coords: wp.array[float], rates: wp.array[float], result: wp.array[wp.vec2f]
+):
+    layout = pack_d6_layout(0, 1, False, wp.identity(3, dtype=wp.float32))
+    omega = wp.vec3f(1.0, 0.5, 0.25)
+    # Hinge axes start antiparallel, so the twist angle is frozen at the reference.
+    _values, writer_rates = write_d6_joint_motion(
+        layout,
+        int(JointCorrectionMode.TWOPI),
+        0,
+        0,
+        wp.vec3f(0.0),
+        wp.quatf(0.0, 1.0, 0.0, 0.0),
+        wp.spatial_vectorf(0.0, 0.0, 0.0, omega[0], omega[1], omega[2]),
+        reference,
+        coords,
+        rates,
+    )
+    # The Jacobian evaluates the same pose from the wrapped coordinate the writer stored.
+    _angles, covectors = d6_angular_coordinates(
+        layout, wp.quatf(0.0, 1.0, 0.0, 0.0), wp.vec3f(coords[0], 0.0, 0.0), True
+    )
+    result[0] = wp.vec2f(writer_rates[5], wp.dot(wp.vec3f(covectors[:, 2]), omega))
+
+
 class TestKaminoD6(unittest.TestCase):
     def setUp(self):
         if not test_context.setup_done:
@@ -402,6 +428,19 @@ class TestKaminoD6(unittest.TestCase):
                 _measure_wrapped_angles, dim=1, inputs=[mode, reference], outputs=[result, rates], device=self.device
             )
             self.assertAlmostEqual(result.numpy()[0], expected, delta=2.0e-6)
+
+    def test_antiparallel_locked_rate_matches_wrapped_chart(self):
+        """Report the locked-axis rate in the chart the Jacobian reads after wrapping."""
+        reference = wp.array([2.0 * np.pi], dtype=float, device=self.device)
+        coords = wp.zeros(1, dtype=float, device=self.device)
+        rates = wp.zeros(1, dtype=float, device=self.device)
+        result = wp.zeros(1, dtype=wp.vec2f, device=self.device)
+        wp.launch(
+            _antiparallel_locked_rates, dim=1, inputs=[reference], outputs=[coords, rates, result], device=self.device
+        )
+        writer_rate, jacobian_rate = result.numpy()[0]
+        self.assertGreater(abs(jacobian_rate), 0.1)
+        self.assertAlmostEqual(writer_rate, jacobian_rate, delta=1.0e-5)
 
     def test_antiparallel_hinge_axes_recover(self):
         """Reduce a 180-degree swing error with a bounded correction on every backend."""

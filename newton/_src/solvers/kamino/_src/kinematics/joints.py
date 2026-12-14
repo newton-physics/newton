@@ -300,7 +300,8 @@ def d6_angular_coordinates(
             # The twist is indeterminate when the hinge axes are antiparallel.
             # Freeze it at the reference angle and let the swing rows restore alignment.
             angle = reference[0]
-            inverse_twist = wp.quat_from_axis_angle(twist_axis, -angle)
+            # Wrap first: references 2π apart give opposite quaternions and would flip the swing chart.
+            inverse_twist = wp.quat_from_axis_angle(twist_axis, -wp.mod(angle, wp.tau))
         if use_reference:
             angle = correct_rotational_coord(angle, reference[0])
         swing = q * inverse_twist
