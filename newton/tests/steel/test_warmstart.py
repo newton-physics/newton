@@ -95,6 +95,7 @@ def _gather_rows(
     dt_scale=1.0,
     stiffness=None,
     friction=None,
+    patch=False,
 ):
     """Launch the identity gather of one row family and return its row buffer."""
     max_c = len(current_types)
@@ -123,7 +124,7 @@ def _gather_rows(
             wp.array([[0.0, 0.0, 1.0]] * n, dtype=wp.vec3, device=device),
             wp.array(stiffness, dtype=float, device=device) if stiffness is not None else None,
             wp.array(friction, dtype=float, device=device) if friction is not None else None,
-            wp.full((1, max_c), 100.0, dtype=wp.float32, device=device),
+            None if patch else wp.full((1, max_c), 100.0, dtype=wp.float32, device=device),
             decay,
             dt_scale,
             # The previous step is 1, so the step ratio is dt_scale; generation 1 of

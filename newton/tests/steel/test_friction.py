@@ -45,6 +45,7 @@ from newton.tests.steel._fixtures import (
     select_colored_variant,
     set_torsion_radius,
 )
+from newton.tests.steel.test_warmstart import _gather_rows
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -2143,10 +2144,10 @@ class TestFrictionPatchHistory(unittest.TestCase):
         self.assertEqual(int(patches.current.source.numpy()[0]), -1)
         slots = wp.zeros(1, dtype=int, device=_DEVICE)
         lengths = wp.array([3], dtype=int, device=_DEVICE)
-        mu = wp.array([[0.5, 0.25, 0.25] + [0.0] * 5], dtype=float, device=_DEVICE)
+        mu = wp.array([[0.5, 0.25, 0.25, 0.5]], dtype=float, device=_DEVICE)
         # Cone radius is 0.25 times the region load: 1.0 or 0.0 on the anchor alone, or 0.5 on a linked row 3.
-        unlinked = [-1] * 8
-        linked = [3, -1, -1, 0] + [-1] * 4
+        unlinked = [-1] * 4
+        linked = [3, -1, -1, 0]
         cases = (
             (unlinked, 1.0, 0.0, (0.15, -0.1), 1.0, (0.15, -0.1)),
             (unlinked, 1.0, 0.0, (0.3, -0.2), 1.0, (0.2080, -0.1387)),
@@ -2160,7 +2161,24 @@ class TestFrictionPatchHistory(unittest.TestCase):
                 material[0, 2] = weight
                 patches.current.mu.assign(material)
                 parents = wp.array([row_parents], dtype=int, device=_DEVICE)
-                seeded = [anchor_normal, *seeded_tangent, linked_normal] + [0.0] * 4
+                normal, tangent = PGS_CONSTRAINT_TYPE_CONTACT, PGS_CONSTRAINT_TYPE_FRICTION
+                kinds = [normal, tangent, tangent, normal]
+                seeded = _gather_rows(
+                    _DEVICE,
+                    route=0,
+                    prev_impulses=[anchor_normal, *seeded_tangent, linked_normal],
+                    prev_types=kinds,
+                    prev_parents=[-1, 0, 0, -1],
+                    prev_slots=[0, 3],
+                    current_types=kinds,
+                    current_parents=[-1, 0, 0, -1],
+                    current_slots=[0, 3],
+                    match_indices=[0, 1],
+                    count=4,
+                    stiffness=[1.0, 1.0],
+                    friction=[weight, weight],
+                    patch=True,
+                )
                 impulses = wp.array([seeded], dtype=float, device=_DEVICE)
                 wp.launch(
                     seed_patch_impulses,

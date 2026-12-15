@@ -10581,7 +10581,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._ws_prev_contact_normal,
                 contacts.rigid_contact_stiffness if self._contact_compliance else None,
                 contacts.rigid_contact_friction if self._contact_compliance else None,
-                row_mu,
+                # seed_patch_impulses clamps compliant anchors against the whole patch load.
+                None if self._contact_compliance and self._friction_anchors_enabled else row_mu,
                 self._contact_warmstart_decay,
                 dt,
                 self._ws_history_dt,

@@ -6533,7 +6533,8 @@ def _transport_warmstart_contact(
     A carried normal impulse is dropped when it is not finite or the normal reversed.
     """
     normal_impulse = impulses[world, slot]
-    if not wp.isfinite(normal_impulse) or wp.dot(normal, previous_normal) <= 0.0:
+    valid = wp.isfinite(normal_impulse) and wp.dot(normal, previous_normal) > 0.0
+    if not valid:
         normal_impulse = 0.0
     normal_impulse = wp.max(normal_impulse, 0.0)
     impulses[world, slot] = normal_impulse
@@ -6553,11 +6554,13 @@ def _transport_warmstart_contact(
     tangent_world = impulses[world, slot + 1] * old_t0 + impulses[world, slot + 2] * old_t1
     tangent = wp.vec2(wp.dot(tangent_world, new_t0), wp.dot(tangent_world, new_t1))
     magnitude = wp.length(tangent)
-    radius = wp.max(row_mu[world, slot + 1] * weight * normal_impulse, 0.0)
-    if not wp.isfinite(magnitude) or radius <= 0.0:
+    if not valid or not wp.isfinite(magnitude):
         tangent = wp.vec2(0.0)
-    elif magnitude > radius:
-        tangent *= radius / magnitude
+    elif row_mu:
+        # Compliant patches defer this limit until all supporting normal impulses have been gathered.
+        radius = wp.max(row_mu[world, slot + 1] * weight * normal_impulse, 0.0)
+        if magnitude > radius:
+            tangent *= radius / magnitude
     impulses[world, slot + 1] = tangent[0]
     impulses[world, slot + 2] = tangent[1]
 

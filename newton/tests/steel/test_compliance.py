@@ -845,7 +845,7 @@ def test_captured_steps_match_eager_steps(test, device):
 def test_matched_compliant_warmstart_replays(test, device):
     """Carry compliant support across captured steps for each supported contact row family."""
     for articulated, routing in ((False, {}), (True, {}), (True, _COLORED)):
-        opts = dict(routing, contact_warmstart=True)
+        opts = dict(routing, contact_warmstart=True, friction_anchor_beta=0.2)
         with test.subTest(articulated=articulated, routing=routing):
             cold = _CompliantScene(device, articulated=articulated, height=0.048, solver_options=routing)
             warm = _CompliantScene(device, articulated=articulated, height=0.048, solver_options=opts)
@@ -857,6 +857,16 @@ def test_matched_compliant_warmstart_replays(test, device):
             test.assertEqual(int(warm.contacts.rigid_contact_match_index.numpy()[0]), 0)
             np.testing.assert_allclose(warm.pose(), cold.pose(), rtol=1e-5, atol=2e-6)
             warm.solver.check_constraint_capacity()
+
+            # Inspect the next matched seed before a sweep can rebuild the support from scratch.
+            solver = warm.solver
+            route = int(solver._contact_path.numpy()[0])
+            slot = int(solver._contact_slot.numpy()[0])
+            impulses = next(values for path, _, _, values in solver._patch_row_arrays() if path == route)
+            impulses.zero_()
+            warm.collide()
+            solver._gather_warmstart(warm.contacts, route, 0.005)
+            test.assertGreater(impulses.numpy()[0, slot], 0.0)
 
 
 def test_capture_interleaves_with_eager_steps_and_reset(test, device):
