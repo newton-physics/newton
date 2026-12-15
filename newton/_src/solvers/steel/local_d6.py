@@ -766,8 +766,8 @@ class LocalD6:
 
     def __init__(self, solver, indices):
         m = solver.model
-        max_axes = int(m.joint_dof_dim.numpy()[indices].sum(axis=1).max())
-        self.solve_kernel = _get_solve_kernel(6 - max_axes)
+        axis_counts = m.joint_dof_dim.numpy()[indices].sum(axis=1)
+        self.solve_kernel = _get_solve_kernel(6 - int(axis_counts.max()))
         parents = m.joint_parent.numpy()[indices]
         children = m.joint_child.numpy()[indices]
         owner = solver._body_to_articulation.numpy()
@@ -854,7 +854,9 @@ class LocalD6:
             if len(batches) < len(self.schedule):
                 trees_by_start = {start: trees for start, _, trees, _ in self.schedule}
                 self.schedule = [(start, width, trees_by_start[start], n) for start, width, n in batches]
-                self.closure_kernel = _get_solve_kernel(6 - max_axes, True)
+                # Unrelated joints may have more free axes than any closure.
+                closure_axes = max(axis_counts[ordered[i]] for members in loops.values() for i in members)
+                self.closure_kernel = _get_solve_kernel(6 - int(closure_axes), True)
                 # Store six responses at both endpoints for each forward pair.
                 runs = [(0, 0, 0)] * len(ordered)
                 pair_count = 0
@@ -993,11 +995,12 @@ class LocalD6:
         return self.accepted
 
     def _build_runs(self, m):
+        # Closures use fixed lanes and singletons already have unique roots.
         self.runs.build(
             self.joints,
             m.joint_parent,
             m.joint_child,
-            ((start, count * colors) for start, count, _, colors in self.schedule),
+            ((start, count) for start, count, _, colors in self.schedule if colors == 1 and count > 1),
         )
 
     def reset(self, model, world_mask):

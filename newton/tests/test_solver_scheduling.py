@@ -88,7 +88,7 @@ class TestSolverScheduling(unittest.TestCase):
     def test_endpoint_islands(self):
         """Components must remain deterministic and separate across color boundaries."""
         rng = np.random.default_rng(365)
-        sizes = (1536, 1024, 512)
+        sizes = (1, 1536, 1, 1, 1024, 512, 1)
         count = sum(sizes)
         nodes = 2048
         ids = rng.permutation(count).astype(np.int32)
@@ -99,7 +99,8 @@ class TestSolverScheduling(unittest.TestCase):
         expected = []
         start = 0
         for n in sizes:
-            batches.append((start, n))
+            if n > 1:
+                batches.append((start, n))
             pairs = edges[ids[start : start + n]]
             roots = constraint_islands(pairs)
             groups = {}

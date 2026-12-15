@@ -128,7 +128,7 @@ class IslandRuns:
         self.order = wp.empty(2 * jobs, dtype=int, device=device)
 
     def build(self, ids, left, right, batches):
-        """Build runs in place. Batches partition IDs in ascending (start, count) ranges."""
+        """Build runs for disjoint ascending (start, count) ranges. Omitted jobs stay singletons."""
         device = self.parent.device
         n = len(self.parent)
         self.last.fill_(-1)
