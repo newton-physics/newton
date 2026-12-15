@@ -71,6 +71,13 @@ For articulated self-contact use ``propagation_same_articulation_rows=True``.
 Mixed dense contacts, compliance, torsion, cached tree responses, double
 buffering and mesh recovery use the regular preparation on every substep.
 
+The mass update interval counts integration substeps. For example,
+``substeps=4, update_mass_matrix_interval=4`` factors the mass matrix
+once per call. In a single world with a shared contact schedule, Steel skips
+launching the intervening mass assembly and factorization kernels.
+The tree response and joint limits still update every substep. Compare
+against the default interval of one for rapidly changing poses.
+
 The contact set and friction anchors are fixed between collision calls.
 New pairs cannot enter during the step. Shorten the collision interval for
 rapidly rotating mechanisms and high-speed impacts.

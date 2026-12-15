@@ -2489,7 +2489,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contacts use ``contact_regularization`` or ``contact_compliance``.
             relaxation: Successive over-relaxation factor of the PGS sweep.
             update_mass_matrix_interval: Rebuild and refactor the mass matrix every this many
-                calls to :meth:`step`; must be in ``[1, 2**31 - 1]``. ``1`` rebuilds it every step.
+                integration substeps. Must be in ``[1, 2**31 - 1]``. The default of one rebuilds it
+                every substep. Set it equal to ``substeps`` for one rebuild per call to :meth:`step`.
                 Larger values reuse a stale factorization between rebuilds. A change of ``dt`` beyond a relative
                 tolerance of ``1e-6``, :meth:`reset` and :meth:`notify_model_changed` request a
                 refresh of the affected articulations. The refresh cadence advances on the device,
@@ -8406,33 +8407,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     device=model.device,
                 )
                 parent_wrench_prescale = self._parent_wrench_prescale
-        self._stage1_crba(state_aug, dt)
-
-        # Stage 2: factor the augmented mass matrix of every articulation group.
-        self._profile_stage("factor")
-        for size in self._for_sizes():
-            if size in (self._sparse_mass_matrix_size, self._sparse_diagonal_response_size):
-                continue
-            # Fused groups were assembled and factored in stage 1.
-            if self._crba_cholesky_kernels_by_size[size] or self._crba_cholesky_warp_kernels_by_size[size]:
-                pass
-            elif self._execution_plan.use_diagonal_mass(size):
-                self._stage2_factor_diagonal(size)
-            elif self._execution_plan.use_tiled_cholesky(size):
-                self._stage2_cholesky_tiled(size)
-            else:
-                self._stage2_cholesky_loop(size)
-            if size in self._Linv_by_size:
-                self._stage2_invert_lower_factor(size)
-            if self._inverse_cholesky_kernels_by_size[size] is not None:
-                wp.launch(
-                    self._inverse_cholesky_kernels_by_size[size],
-                    dim=self._n_arts_by_size[size] * 32,
-                    inputs=[self._L_by_size[size], self._group_to_art[size], self._mass_update_mask],
-                    outputs=[self._Hinv_by_size[size]],
-                    block_dim=256,
-                    device=model.device,
-                )
+        # Keep the device schedule for batched worlds where it benchmarked faster.
+        # With a shared schedule the awake set and dt stay fixed. A full refresh
+        # interval fits in this call, so no intervening substep can need new factors.
+        shared_mass = (
+            self._world_count == 1 and (keep_rows or reuse_rows) and self._update_mass_matrix_interval == self._substeps
+        )
+        if not (shared_mass and reuse_rows):
+            self._factor_mass(state_aug, dt, shared_mass)
 
         # Stage 3: unconstrained acceleration and velocity prediction.
         self._profile_stage("unconstrained_velocity")
@@ -10069,7 +10051,37 @@ class SolverSteel(SolverBase, CouplingInterface):
                 launches.append((group, len(plan_rows), wp.array(plan_rows, dtype=wp.int32, device=self.model.device)))
         return tuple(launches)
 
-    def _stage1_crba(self, state_aug: State, dt: float):
+    def _factor_mass(self, state_aug: State, dt: float, shared_mass: bool) -> None:
+        model = self.model
+        self._stage1_crba(state_aug, dt, shared_mass=shared_mass)
+
+        # Stage 2: factor the augmented mass matrix of every articulation group.
+        self._profile_stage("factor")
+        for size in self._for_sizes():
+            if size in (self._sparse_mass_matrix_size, self._sparse_diagonal_response_size):
+                continue
+            # Fused groups were assembled and factored in stage 1.
+            if self._crba_cholesky_kernels_by_size[size] or self._crba_cholesky_warp_kernels_by_size[size]:
+                pass
+            elif self._execution_plan.use_diagonal_mass(size):
+                self._stage2_factor_diagonal(size)
+            elif self._execution_plan.use_tiled_cholesky(size):
+                self._stage2_cholesky_tiled(size)
+            else:
+                self._stage2_cholesky_loop(size)
+            if size in self._Linv_by_size:
+                self._stage2_invert_lower_factor(size)
+            if self._inverse_cholesky_kernels_by_size[size] is not None:
+                wp.launch(
+                    self._inverse_cholesky_kernels_by_size[size],
+                    dim=self._n_arts_by_size[size] * 32,
+                    inputs=[self._L_by_size[size], self._group_to_art[size], self._mass_update_mask],
+                    outputs=[self._Hinv_by_size[size]],
+                    block_dim=256,
+                    device=model.device,
+                )
+
+    def _stage1_crba(self, state_aug: State, dt: float, *, shared_mass: bool = False):
         """Build the joint-space mass matrix of articulations due for a refresh and add drive terms."""
         model = self.model
         # Only the every-step case can select unmasked assembly on the host. Longer intervals
@@ -10080,7 +10092,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             build_mass_update_mask,
             dim=model.articulation_count,
             inputs=[
-                self._update_mass_matrix_interval,
+                # One launch represents a whole interval. Leave the phase at zero
+                # for the next call, which may use the ordinary device schedule.
+                1 if shared_mass else self._update_mass_matrix_interval,
                 dt,
                 self._mass_update_phase,
                 self._mass_update_requested,

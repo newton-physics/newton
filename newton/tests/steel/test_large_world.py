@@ -97,6 +97,12 @@ class TestSteelLargeWorld(unittest.TestCase):
                 np.testing.assert_allclose(z.body_qd.numpy(), x.body_qd.numpy(), atol=2e-5)
                 np.testing.assert_array_equal(z.body_f.numpy(), 0.0)
                 np.testing.assert_array_equal(a.body_f.numpy(), forces)
+                cached = SolverSteel(m, substeps=4, update_mass_matrix_interval=4, **options)
+                with patch.object(cached, "_stage1_crba", wraps=cached._stage1_crba) as assemble:
+                    cached.step(a, z, None, contacts, 0.01)
+                    assemble.assert_called_once()
+                np.testing.assert_allclose(z.body_q.numpy(), x.body_q.numpy(), atol=2e-6)
+                np.testing.assert_allclose(z.body_qd.numpy(), x.body_qd.numpy(), atol=2e-5)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_adaptive_gap_replay(self):
