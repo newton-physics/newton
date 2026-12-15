@@ -580,7 +580,7 @@ python -m newton.examples --describe robot_omniwheel
   <tr>
     <td align="center" width="33%">
       <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/vbd/example_vbd_cloth_through_tube.py">
-        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_vbd_cloth_through_tube.jpg" alt="Flat elastic cloth and wrinkled elastoplastic cloth after passing through thin-walled tubes">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_vbd_cloth_through_tube.jpg" alt="Three cloth sheets comparing elastic behavior, bending plasticity, and membrane plasticity after passing through tubes">
       </a>
     </td>
     <td align="center" width="33%"></td>
