@@ -9993,19 +9993,19 @@ def propagate_link_pair(
     propagation_body_com_rel: wp.array2d[float],
     propagation_tree_U: wp.array2d[float],
     propagation_tree_D_inv: wp.array3d[float],
-    propagation_tree_pA: wp.array2d[float],
     propagation_tree_u: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
 ):
     """Apply both link wrenches in one tree solve to retain the cross response."""
+    # The backward pass leaves the projected forces in u. The forward pass
+    # writes each parent before reading it, so it can overwrite the forces.
     for joint in range(joint_start, joint_end):
         body = joint_child[joint]
         for r in range(6):
-            propagation_tree_pA[body, r] = 0.0
             propagation_tree_body_delta[body, r] = 0.0
     for r in range(6):
-        propagation_tree_pA[ba, r] = propagation_tree_pA[ba, r] - ja[r]
-        propagation_tree_pA[bb, r] = propagation_tree_pA[bb, r] - jb[r]
+        propagation_tree_body_delta[ba, r] = propagation_tree_body_delta[ba, r] - ja[r]
+        propagation_tree_body_delta[bb, r] = propagation_tree_body_delta[bb, r] - jb[r]
 
     _propagation_tree_backward(
         joint_start,
@@ -10018,7 +10018,7 @@ def propagate_link_pair(
         propagation_body_com_rel,
         propagation_tree_U,
         propagation_tree_D_inv,
-        propagation_tree_pA,
+        propagation_tree_body_delta,
         propagation_tree_u,
     )
     for joint in range(joint_start, joint_end):
@@ -10088,7 +10088,6 @@ def refine_same_articulation_propagation_rows(
     contact_w: float,
     propagation_max_constraints: int,
     # scratch
-    propagation_tree_pA: wp.array2d[float],
     propagation_tree_u: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
     # outputs
@@ -10149,7 +10148,6 @@ def refine_same_articulation_propagation_rows(
             propagation_body_com_rel,
             propagation_tree_U,
             propagation_tree_D_inv,
-            propagation_tree_pA,
             propagation_tree_u,
             propagation_tree_body_delta,
         )

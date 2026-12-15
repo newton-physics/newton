@@ -14,7 +14,7 @@ from ...sim import BodyFlags
 from ...sim.articulation import eval_angular_coordinates, eval_articulation_ik
 from ..constraint_schedule import color_constraints, island_color_runs
 from ..islands import IslandRuns, constraint_islands, island_run_end
-from .kernels import propagate_link_pair
+from .kernels import _spatial_row, propagate_link_pair
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -285,7 +285,10 @@ def _prepare(
     block.resistance = resistance
     block.drive = drive
     block.softness = softness
-    blocks[i] = _factor(block)
+    if a >= 0 and owner[a] == owner[b]:
+        blocks[i] = block
+    else:
+        blocks[i] = _factor(block)
 
 
 @wp.kernel
@@ -302,56 +305,65 @@ def _refine(
     propagation_body_com_rel: wp.array2d[float],
     propagation_tree_U: wp.array2d[float],
     propagation_tree_D_inv: wp.array3d[float],
-    propagation_tree_pA: wp.array2d[float],
-    propagation_tree_u: wp.array[float],
-    propagation_tree_body_delta: wp.array2d[float],
+    scratch: wp.array3d[float],
+    projected: wp.array2d[float],
     blocks: wp.array[_Block],
+    responses: wp.array3d[wp.spatial_vector],
 ):
-    # One worker per tree owns its ABA scratch across all local closures.
-    group = wp.tid()
+    # Each direction has its own workspace. Closures on the same tree
+    # share it in sequence, independent trees use disjoint indices.
+    group, r = wp.tid()
     art = arts[group]
     for k in range(offsets[group], offsets[group + 1]):
-        i = items[k]
-        b = blocks[i]
+        b = blocks[items[k]]
         if b.child < 0:
             continue
-        for r in range(6):
-            propagate_link_pair(
-                starts[art],
-                starts[art + 1],
-                b.parent,
-                b.child,
-                b.ja[r],
-                b.jb[r],
-                joint_parent,
-                joint_child,
-                joint_qd_start,
-                joint_dof_dim,
-                propagation_joint_S_flat,
-                propagation_body_com_rel,
-                propagation_tree_U,
-                propagation_tree_D_inv,
-                propagation_tree_pA,
-                propagation_tree_u,
-                propagation_tree_body_delta,
-            )
-            for c in range(6):
-                b.ra[r, c] = propagation_tree_body_delta[b.parent, c]
-                b.rb[r, c] = propagation_tree_body_delta[b.child, c]
-        # On a planar linkage even the separate endpoint mobilities can be
-        # roundoff along a redundant axis. Use a relative floor within each
-        # physical unit so a tiny frame tilt cannot generate a huge impulse.
-        linear = float(0.0)
-        angular = float(0.0)
-        for r in range(6):
-            if wp.length_sq(wp.spatial_top(b.ja[r])) > 0.0:
-                linear = wp.max(linear, b.diagonal_scale[r])
-            else:
-                angular = wp.max(angular, b.diagonal_scale[r])
-        for r in range(6):
-            scale = wp.where(wp.length_sq(wp.spatial_top(b.ja[r])) > 0.0, linear, angular)
-            b.diagonal_scale[r] = wp.max(b.diagonal_scale[r], 0.01 * scale)
-        blocks[i] = _factor(b)
+        propagate_link_pair(
+            starts[art],
+            starts[art + 1],
+            b.parent,
+            b.child,
+            b.ja[r],
+            b.jb[r],
+            joint_parent,
+            joint_child,
+            joint_qd_start,
+            joint_dof_dim,
+            propagation_joint_S_flat,
+            propagation_body_com_rel,
+            propagation_tree_U,
+            propagation_tree_D_inv,
+            projected[r],
+            scratch[r],
+        )
+        responses[k, r, 0] = _spatial_row(scratch[r], b.parent)
+        responses[k, r, 1] = _spatial_row(scratch[r], b.child)
+
+
+@wp.kernel
+def _factor_loops(items: wp.array[int], responses: wp.array3d[wp.spatial_vector], blocks: wp.array[_Block]):
+    k = wp.tid()
+    i = items[k]
+    b = blocks[i]
+    if b.child < 0:
+        return
+    for r in range(6):
+        b.ra[r] = responses[k, r, 0]
+        b.rb[r] = responses[k, r, 1]
+    # On a planar linkage even the separate endpoint mobilities can be
+    # roundoff along a redundant axis. Use a relative floor within each
+    # physical unit so a tiny frame tilt cannot generate a huge impulse.
+    linear = float(0.0)
+    angular = float(0.0)
+    for r in range(6):
+        if wp.length_sq(wp.spatial_top(b.ja[r])) > 0.0:
+            linear = wp.max(linear, b.diagonal_scale[r])
+        else:
+            angular = wp.max(angular, b.diagonal_scale[r])
+    for r in range(6):
+        scale = wp.where(wp.length_sq(wp.spatial_top(b.ja[r])) > 0.0, linear, angular)
+        b.diagonal_scale[r] = wp.max(b.diagonal_scale[r], 0.01 * scale)
+    blocks[i] = _factor(b)
 
 
 @wp.func
@@ -732,6 +744,9 @@ class LocalD6:
             for members in loops.values():
                 items.extend(members)
                 offsets.append(len(items))
+            self.scratch = wp.empty((6, m.body_count, 6), dtype=float, device=m.device)
+            self.projected = wp.empty((6, m.joint_dof_count), dtype=float, device=m.device)
+            self.responses = wp.empty((len(items), 6, 2), dtype=wp.spatial_vector, device=m.device)
             self.loop_offsets = wp.array(offsets, dtype=int, device=m.device)
             self.loop_items = wp.array(items, dtype=int, device=m.device)
             self.loop_arts = wp.array(list(loops), dtype=int, device=m.device)
@@ -840,7 +855,7 @@ class LocalD6:
         if self.loop_count:
             wp.launch(
                 _refine,
-                dim=self.loop_count,
+                dim=(self.loop_count, 6),
                 inputs=[
                     self.loop_arts,
                     self.loop_offsets,
@@ -854,11 +869,17 @@ class LocalD6:
                     s._propagation_body_com_rel,
                     s._propagation_tree_U,
                     s._propagation_tree_D_inv,
-                    s._propagation_tree_pA,
-                    s._propagation_tree_u,
-                    s._propagation_tree_body_delta,
+                    self.scratch,
+                    self.projected,
                     self.blocks,
                 ],
+                outputs=[self.responses],
+                device=m.device,
+            )
+            wp.launch(
+                _factor_loops,
+                dim=len(self.loop_items),
+                inputs=[self.loop_items, self.responses, self.blocks],
                 device=m.device,
             )
 

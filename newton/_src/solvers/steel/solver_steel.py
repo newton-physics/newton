@@ -13467,7 +13467,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._cfm,
                     self._contact_w,
                     self._propagation_max_constraints,
-                    self._propagation_tree_pA,
                     self._propagation_tree_u,
                     self._propagation_tree_body_delta,
                 ],
