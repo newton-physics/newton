@@ -302,6 +302,15 @@ class TestSteelLargeWorld(unittest.TestCase):
         expected = (0.001 / dt - 9.81 * dt) / 6
         np.testing.assert_allclose(z.body_qd.numpy()[:, 2], expected, atol=2e-6)
 
+        # Twelve substeps still share one contact sample. Frequencies above
+        # twice the sample rate should give the same motion as the cap.
+        velocities = []
+        for hertz in (240.0, 1000.0):
+            solver = SolverSteel(m, contact_hertz=hertz, substeps=12, cfm=0.0)
+            solver.step(a, z, None, contacts, dt)
+            velocities.append(z.body_qd.numpy().copy())
+        np.testing.assert_allclose(*velocities, atol=1e-6)
+
     def test_local_joint(self):
         """Transfer a load through a standalone D6 hinge without changing free-body ownership."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))

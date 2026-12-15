@@ -359,12 +359,15 @@ _SUPPORTED_JOINT_TYPES = (
 
 @functools.lru_cache(maxsize=128)
 def _frequency_weights(
-    hertz: float, dt: float, iterations: int, relax: int, damping_ratio: float
+    hertz: float, dt: float, iterations: int, relax: int, damping_ratio: float, substeps: int
 ) -> tuple[float, float]:
     """Limit the bias retained across sweeps using the slow-mode stability bound."""
     if not math.isfinite(dt) or dt <= 0.0:
         raise ValueError("contact_hertz requires a finite positive timestep")
-    lo, hi = 0.0, min(math.pi, 2.0 * math.pi * hertz * dt)
+    # All internal steps share the contact sample. Correcting stale geometry
+    # too quickly can inject energy on curved surfaces. Limit the spring to
+    # two cycles per sample, in addition to the per-substep Nyquist bound.
+    lo, hi = 0.0, min(math.pi, 4.0 * math.pi / substeps, 2.0 * math.pi * hertz * dt)
     damping = 2.0 * damping_ratio
     x = hi
     for _ in range(55):
@@ -2703,7 +2706,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 tree and all alternatives during coloring and impulse propagation. Keep candidate
                 lists small. Free bodies already support reassignment without reservations.
             contact_hertz: Experimental upper bound on contact frequency [Hz].
-                Applies to closed fixed-normal contacts. Caps frequency by the timestep and sweep count.
+                Applies to closed fixed-normal contacts. Caps frequency by the timestep,
+                sweep count and twice the outer step rate when sharing contacts across substeps.
                 Keeps joint bias, rebound and speculative contacts independent. Requires positive iterations
                 and excludes explicit regularization and compliance. None keeps the existing contact law.
                 This is a runtime solver setting.
@@ -8203,10 +8207,20 @@ class SolverSteel(SolverBase, CouplingInterface):
             else None
         )
         try:
+            if self._substeps > 1:
+                dt = dt / self._substeps
+            if self._contact_hertz is not None:
+                self._contact_beta, self._contact_w = _frequency_weights(
+                    self._contact_hertz,
+                    dt,
+                    self._iterations,
+                    self._velocity_iterations,
+                    self._contact_damping_ratio,
+                    self._substeps,
+                )
             if self._substeps == 1:
                 self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
             else:
-                dt /= self._substeps
                 self._advance_substeps(state_in, state_out, control, contacts, dt, body_parent_f)
         except BaseException:
             if self._double_buffer_selected:
@@ -8283,10 +8297,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     ) -> State:
         """Run the stages of :meth:`step` after its input checks."""
         reuse_rows = batch_input is not None
-        if self._contact_hertz is not None:
-            self._contact_beta, self._contact_w = _frequency_weights(
-                self._contact_hertz, dt, self._iterations, self._velocity_iterations, self._contact_damping_ratio
-            )
         if self._coupling_patch_history_restore_pending:
             self._friction_patches.restore_history()
         elif self._coupling_patch_history_snapshot_pending:

@@ -83,7 +83,10 @@ The default ``contact_damping_ratio=1.0`` gives critical damping. Lower
 values allow oscillation. Higher values slow the return to equilibrium.
 Use the default fixed-normal friction and leave explicit regularization and
 compliance off. The solver limits the requested frequency for the timestep
-and sweep count. For a single supported body well below the frequency cap,
+and sweep count. Internal substeps share one contact sample, so the
+frequency is also limited to twice the outer step rate. This additional
+limit can only matter above four substeps. For a single supported body
+well below the frequency cap,
 the expected compression under gravity is approximately
 :math:`g / (2 \pi f)^2`. Smaller timesteps can improve convergence while
 keeping the requested frequency fixed. The default ``None`` preserves Steel's
