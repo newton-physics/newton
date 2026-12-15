@@ -7,6 +7,7 @@ import unittest
 import warnings
 from collections import Counter
 from enum import IntFlag, auto
+from functools import partial
 from unittest import mock
 
 import numpy as np
@@ -59,6 +60,7 @@ from newton._src.sim.collide import (
     _compute_per_world_shape_pairs_max,
     _count_soft_particle_rigid_contact_pairs,
     _estimate_rigid_contact_max,
+    _estimate_rigid_contact_upper_bound_per_world,
     write_contact,
 )
 from newton._src.solvers.coupled.model_view import ModelView
@@ -808,6 +810,43 @@ def test_mesh_mesh_bvh_vs_bvh(_test, device, broad_phase: str):
     )
 
 
+def test_mesh_mesh_rejects_separated_oriented_bounds(test, device):
+    """Skip disjoint BVH meshes whose world boxes overlap, honoring the contact gap."""
+    mesh = newton.Mesh.create_box(0.25, 0.015, 0.015, duplicate_vertices=False)
+    rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), math.pi / 4.0)
+    builder = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.003, margin=0.0)
+    body = builder.add_body()
+    builder.add_shape_mesh(body, mesh=mesh, cfg=cfg)
+    builder.add_shape_mesh(-1, xform=wp.transform(wp.vec3(0.0), rotation), mesh=mesh, cfg=cfg)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="nxn")
+    contacts = pipeline.contacts()
+    state = model.state()
+    narrow_phase = pipeline.narrow_phase
+    # Exercise the real launch with a base gap that differs from the detection gap.
+    shape_base_gap = wp.zeros(model.shape_count, dtype=wp.float32, device=device)
+    launch = partial(narrow_phase._launch_with_prepared_counters, shape_base_gap=shape_base_gap)
+    with mock.patch.object(narrow_phase, "_launch_with_prepared_counters", new=launch):
+        for separation, expect_pair in ((0.025, True), (0.034, True), (0.05, False)):
+            position = wp.quat_rotate(rotation, wp.vec3(0.0, separation, 0.0))
+            state.body_q.fill_(wp.transform(position, rotation))
+            pipeline.collide(state, contacts)
+            routed = int(narrow_phase.shape_pairs_mesh_mesh_count.numpy()[0])
+            contact_count = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertEqual(routed, int(expect_pair), f"Center separation {separation} m")
+            test.assertEqual(contact_count > 0, expect_pair, f"Center separation {separation} m")
+
+
+add_function_test(
+    TestCollisionPipeline,
+    "test_mesh_mesh_rejects_separated_oriented_bounds",
+    test_mesh_mesh_rejects_separated_oriented_bounds,
+    devices=get_test_devices(),
+    check_output=False,
+)
+
+
 # Add mesh-mesh SDF mode tests for all broad phase modes
 mesh_mesh_sdf_tests = [
     ("sdf_vs_sdf", test_mesh_mesh_sdf_vs_sdf),
@@ -989,7 +1028,7 @@ add_function_test(
 
 @wp.kernel
 def _query_mesh_signs(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     max_dist: float,
     parity_sign: wp.array[float],
@@ -1007,7 +1046,7 @@ def _query_mesh_signs(
 
 @wp.kernel(enable_backward=False)
 def _sample_bounded_mesh_sdf(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     sign_method: int,
     boundary_flags: wp.array[wp.uint8],
@@ -1024,7 +1063,7 @@ def _sample_bounded_mesh_sdf(
 
 @wp.kernel
 def _query_mesh_sdf(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     max_dist: float,
     distances: wp.array[float],
@@ -1412,7 +1451,7 @@ def test_mixed_winding_convex_pile_contact_normal(test, device):
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([int(GeoType.CONVEX_MESH)], dtype=wp.int32, device=device),
             wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
-            wp.array([mesh.id], dtype=wp.uint64, device=device),
+            wp.array([mesh.id], dtype=wp.handle, device=device),
             # Tagged watertight so the sign method resolves to parity.
             wp.array([int(MeshProperties.WATERTIGHT)], dtype=wp.int32, device=device),
             wp.array([-1], dtype=wp.int32, device=device),
@@ -1642,7 +1681,7 @@ def _launch_open_box_soft_contact(test, device, mesh_id, points, mesh_properties
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([int(GeoType.MESH)], dtype=wp.int32, device=device),
             wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
-            wp.array([mesh_id], dtype=wp.uint64, device=device),
+            wp.array([mesh_id], dtype=wp.handle, device=device),
             wp.array([mesh_properties], dtype=wp.int32, device=device),
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([wp.vec3(-1.0)], dtype=wp.vec3, device=device),
@@ -3018,6 +3057,47 @@ class TestContactCountEstimator(unittest.TestCase):
         # 2 boxes + plane: 3 pairs * 5 = 15 -> floored to 1000.
         self.assertEqual(_estimate_rigid_contact_max(model), 1000)
 
+    def test_upper_bound_per_world(self):
+        """The per-world bound applies the pair caps and the locality cap to each world."""
+        builder = newton.ModelBuilder()
+        for num_boxes in (25, 2):
+            builder.begin_world()
+            for i in range(num_boxes):
+                b = builder.add_body(xform=wp.transform(wp.vec3(0.5 * float(i), 0.0, 0.5), wp.quat_identity()))
+                builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+            builder.end_world()
+        builder.add_ground_plane()
+        model = builder.finalize(device="cpu")
+
+        # World 0 is capped by locality as in the single-world case; world 1 keeps its 3 pair caps.
+        dense = 25 * _CONVEX_PAIR_MAX_CONTACTS + 25 * _CONVEX_PAIR_MAX_CONTACTS * 20 // 2
+        sparse = 3 * _CONVEX_PAIR_MAX_CONTACTS
+        bound = _estimate_rigid_contact_upper_bound_per_world(model)
+        np.testing.assert_array_equal(bound, [0, dense, sparse])
+
+        # The global minimum of the pipeline estimate is at least the sum of the per-world minima.
+        self.assertLessEqual(int(bound.sum()), _estimate_rigid_contact_max(model))
+
+    def test_upper_bound_per_world_folds_globals(self):
+        """Folding the global shapes into each world keeps their locality budget for the world's pairs."""
+        builder = newton.ModelBuilder()
+        for i in range(13):
+            xform = wp.transform(wp.vec3(0.3 * float(i), 0.0, 0.0), wp.quat_identity())
+            builder.add_shape_box(body=-1, xform=xform, hx=0.1, hy=0.1, hz=0.1)
+        builder.begin_world()
+        b = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()))
+        builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+        builder.end_world()
+        model = builder.finalize(device="cpu")
+
+        # The local box's 13 pairs with the global boxes exceed its own locality budget of 20 // 2 neighbors.
+        pair_caps = 13 * _CONVEX_PAIR_MAX_CONTACTS
+        local_budget = _CONVEX_PAIR_MAX_CONTACTS * 20 // 2
+        np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(model), [0, local_budget])
+        np.testing.assert_array_equal(
+            _estimate_rigid_contact_upper_bound_per_world(model, fold_globals=True), [pair_caps]
+        )
+
 
 def _flat_mesh(cells: int = 2) -> newton.Mesh:
     xs, ys = np.meshgrid(np.linspace(-1.0, 1.0, cells + 1), np.linspace(-1.0, 1.0, cells + 1))
@@ -3122,8 +3202,10 @@ class TestTrianglePairCapacityEstimator(unittest.TestCase):
         self.assertEqual(CollisionPipeline(model, max_triangle_pairs=4096).narrow_phase.max_triangle_pairs, 4096)
         self.assertEqual(CollisionPipeline(model).narrow_phase.max_triangle_pairs, _TRIANGLE_PAIRS_MIN_CAPACITY)
         with mock.patch("newton._src.sim.collide._TRIANGLE_PAIRS_PER_MESH_PAIR", 1 << 20):
-            with self.assertWarnsRegex(newton.NewtonWarning, "deterministic contact reduction"):
-                pipeline = CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+            # Lower the packing limit (16,777,215) to keep the allocation small.
+            with mock.patch("newton._src.sim.collide.MAX_DETERMINISTIC_CONTACTS", (1 << 20) - 1):
+                with self.assertWarnsRegex(newton.NewtonWarning, "deterministic contact reduction"):
+                    pipeline = CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             self.assertEqual(pipeline.narrow_phase.max_triangle_pairs, (1 << 20) - 1)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", newton.NewtonWarning)
@@ -3566,6 +3648,38 @@ class TestShapePairsMaxScaling(unittest.TestCase):
         self.assertEqual(pipeline.narrow_phase.max_mesh_plane_pairs, 1)
         pipeline.collide(model.state(), contacts)
         self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+    def test_mesh_plane_contact_admission_is_translation_invariant(self):
+        """Keep shallow separation and penetration at a translated, rotated plane."""
+        rotation = wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7)
+        box = newton.Mesh.create_box(0.25, 0.25, 0.1, duplicate_vertices=False)
+        cfg = newton.ModelBuilder.ShapeConfig(gap=0.0, margin=0.0)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        pairs = []
+        for position in (wp.vec3(0.0), wp.vec3(32768.0, -32768.0, 32768.0)):
+            pose = wp.transform(position, rotation)
+            plane = builder.add_shape_plane(xform=pose, width=0.0, length=0.0, cfg=cfg)
+            for height in (0.1002, 0.0998):
+                vertices = box.vertices.copy()
+                vertices[:, 2] += height
+                mesh = newton.Mesh(vertices, box.indices)
+                shape = builder.add_shape_mesh(builder.add_body(xform=pose), mesh=mesh, cfg=cfg)
+                pairs.append((shape, plane))
+        model = builder.finalize(device="cpu")
+        shape_pairs = wp.array(pairs, dtype=wp.vec2i, device="cpu")
+        for reduce_contacts in (False, True):
+            with self.subTest(reduce_contacts=reduce_contacts):
+                pipeline = newton.CollisionPipeline(
+                    model, broad_phase="explicit", shape_pairs_filtered=shape_pairs, reduce_contacts=reduce_contacts
+                )
+                contacts = pipeline.contacts()
+                pipeline.collide(model.state(), contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                a = contacts.rigid_contact_shape0.numpy()[:count]
+                b = contacts.rigid_contact_shape1.numpy()[:count]
+                for i, (mesh_shape, _plane) in enumerate(pairs):
+                    rows = np.count_nonzero((a == mesh_shape) | (b == mesh_shape))
+                    self.assertEqual(rows, 4 if i % 2 else 0, f"pair {i}")
 
     def test_explicit_cross_world_mesh_pair_uses_explicit_bound(self):
         """Keep explicit cross-world mesh pairs in mesh work buffers."""

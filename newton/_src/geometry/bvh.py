@@ -246,7 +246,7 @@ def compute_gaussian_bounds(gaussians_data: Gaussian.Data, tid: wp.int32) -> tup
 @wp.kernel(enable_backward=False)
 def compute_shape_local_bounds(
     in_shape_type: wp.array[wp.int32],
-    in_shape_ptr: wp.array[wp.uint64],
+    in_shape_ptr: wp.array[wp.handle],
     in_gaussians: wp.array[Gaussian.Data],
     out_bounds: wp.array2d[wp.vec3f],
 ):
@@ -267,7 +267,7 @@ def compute_shape_local_bounds(
             max_point = wp.max(max_point, mesh.points[i])
 
     elif in_shape_type[shape_index] == GeoType.GAUSSIAN:
-        gaussian_id = in_shape_ptr[shape_index]
+        gaussian_id = int(in_shape_ptr[shape_index])
         for i in range(lane, in_gaussians[gaussian_id].num_points, wp.block_dim()):
             lower, upper = compute_gaussian_bounds(in_gaussians[gaussian_id], i)
             min_point = wp.min(min_point, lower)
@@ -395,7 +395,7 @@ def compute_particle_bvh_bounds(
 
 
 @wp.kernel(enable_backward=False)
-def compute_bvh_group_roots(bvh_id: wp.uint64, out_bvh_group_roots: wp.array[wp.int32]):
+def compute_bvh_group_roots(bvh_id: wp.handle, out_bvh_group_roots: wp.array[wp.int32]):
     tid = wp.tid()
     out_bvh_group_roots[tid] = wp.bvh_get_group_root(bvh_id, tid)
 
