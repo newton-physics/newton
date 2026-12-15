@@ -114,7 +114,7 @@ def _parse_actuator_parameters(value: str) -> vec10:
 _C_WHITESPACE = " \t\n\v\f\r"
 
 
-def _parse_actuator_gain(text: str) -> float:
+def _parse_actuator_float(text: str) -> float:
     # MuJoCo reads numbers with C's strtod, which also accepts hex floats and nan(...).
     text = text.strip(_C_WHITESPACE)
     if text.lstrip("+-")[:2].lower() == "0x":
@@ -122,6 +122,29 @@ def _parse_actuator_gain(text: str) -> float:
     if re.fullmatch(r"[+-]?nan\([0-9a-z_]*\)", text, re.ASCII | re.IGNORECASE):
         return float(text.partition("(")[0])
     return float(text)
+
+
+def _resolve_dcmotor_parameters(root: ET.Element) -> dict[ET.Element, dict[str, str]]:
+    # Scalar torque limits need no native backend. Current limits depend on the
+    # motor constant MuJoCo infers from the full default hierarchy.
+    limits = {}
+    current_limit_defaults = {}
+    for default in root.iter("default"):
+        motor = default.find("dcmotor")
+        if motor is None:
+            continue
+        saturation = motor.get("saturation", "").split()
+        if not saturation:
+            continue
+        torque = _parse_actuator_float(saturation[0])
+        if torque == 0.0 and len(saturation) > 1 and _parse_actuator_float(saturation[1]) > 0.0:
+            current_limit_defaults[motor] = default.get("class")
+        else:
+            limits[motor] = {
+                "forcerange": f"{-torque} {torque}" if torque > 0.0 else "0 0",
+                "forcelimited": "true" if torque > 0.0 else "auto",
+            }
+    return limits | dcmotor.resolve_native_mjcf_parameters(root, current_limit_defaults)
 
 
 def _load_mujoco_msh(filename: str) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
@@ -616,8 +639,8 @@ def parse_mjcf(
     """
     Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
     MuJoCo-specific custom attributes are registered on the builder automatically.
-    Importing ``<dcmotor>`` actuators requires the optional ``mujoco-core`` package
-    (included in ``newton[sim]``) to resolve native defaults, and raises
+    Importing ``<dcmotor>`` actuators or resolving current-based saturation in ``<dcmotor>``
+    defaults requires the optional ``mujoco-core`` package (included in ``newton[sim]``) and raises
     :class:`ImportError` if it is unavailable. Other MJCF import remains independent of MuJoCo.
 
     Geom material defaults and RGBA are preserved. Meshes also retain base-color textures
@@ -800,7 +823,7 @@ def parse_mjcf(
             for key in ("kp", "kv", "dampratio"):
                 if key in element.attrib and not element.attrib[key].strip(_C_WHITESPACE):
                     del element.attrib[key]
-    dcmotor_parameters = dcmotor.resolve_mjcf_parameters(root)
+    dcmotor_parameters = _resolve_dcmotor_parameters(root)
     mjcf_dirname = base_dir or "."  # Backward compatible fallback for mesh paths
     start_body_count = len(builder.body_mass)
 
@@ -988,17 +1011,13 @@ def parse_mjcf(
 
     def shortcut_default_resets(element: ET.Element) -> dict[str, str]:
         # Native shortcuts in a default class overwrite shared limits that later siblings inherit.
-        resets = {}
-        saturation = element.get("saturation", "").split() if element.tag == "dcmotor" else []
-        if saturation:
-            torque = abs(float(saturation[0]))
-            limited = torque > 0.0
-            resets["forcerange"] = f"{-torque} {torque}" if limited else "0 0"
-            resets["forcelimited"] = "true" if limited else "auto"
-        inheritrange = element.get("inheritrange", "").split() if element.tag in {"position", "pid"} else []
-        if inheritrange and float(inheritrange[0]) > 0.0:
-            resets["ctrlrange"] = "0 0"
-        return resets
+        if element.tag == "dcmotor":
+            return dcmotor_parameters.get(element, {})
+        if element.tag in {"position", "pid"}:
+            inheritrange = element.get("inheritrange", "").split()
+            if inheritrange and _parse_actuator_float(inheritrange[0]) > 0.0:
+                return {"ctrlrange": "0 0"}
+        return {}
 
     def parse_default(node, parent):
         nonlocal class_parent
@@ -1533,8 +1552,8 @@ def parse_mjcf(
 
     def parse_float(attrib, key, default) -> float:
         if key in attrib:
-            if key in ("kp", "kv", "dampratio"):
-                return _parse_actuator_gain(attrib[key])
+            if key in ("kp", "kv", "dampratio", "inheritrange"):
+                return _parse_actuator_float(attrib[key])
             return float(attrib[key])
         else:
             return default

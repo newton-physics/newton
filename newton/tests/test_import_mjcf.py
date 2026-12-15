@@ -11325,10 +11325,22 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
                     <dcmotor saturation="0" motorconst="1" resistance="1"/>
                 </default>
                 <default class="sat3">
-                    <dcmotor saturation="3" motorconst="1" resistance="1"/>
+                    <dcmotor saturation="0x1.8p+1" motorconst="1" resistance="1"/>
+                </default>
+                <default class="negative">
+                    <dcmotor saturation="-2" motorconst="1" resistance="1"/>
+                </default>
+                <default class="current">
+                    <dcmotor saturation="0 3" motorconst="2" resistance="1"/>
+                    <default class="inherited">
+                        <dcmotor saturation="0 4"/>
+                    </default>
+                    <default class="overridden">
+                        <dcmotor saturation="0 3" motorconst="2 4"/>
+                    </default>
                 </default>
                 <default class="position_range">
-                    <position inheritrange="1"/>
+                    <position inheritrange="0x1p+0"/>
                 </default>
                 <default class="pid_range">
                     <pid inheritrange="1"/>
@@ -11347,7 +11359,12 @@ class TestMjcfSharedActuatorDefaults(unittest.TestCase):
             <actuator>
                 <motor joint="j" class="sat0"/>
                 <motor joint="j" class="sat3"/>
+                <motor joint="j" class="negative"/>
+                <motor joint="j" class="current"/>
+                <motor joint="j" class="inherited"/>
+                <motor joint="j" class="overridden"/>
                 <motor joint="j" class="position_range"/>
+                <position joint="j" class="position_range"/>
                 <motor joint="j" class="pid_range"/>
                 <motor joint="j" class="override"/>
             </actuator>

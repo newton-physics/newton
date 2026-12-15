@@ -497,9 +497,17 @@ class TestMuJoCoActuators(unittest.TestCase):
 
     @requires(*MUJOCO_MODULES)
     def test_mjcf_dcmotor_optional_dependency(self):
-        """Require native MuJoCo only for high-level DC-motor import, not ordinary MJCF."""
+        """Require native MuJoCo for DC motors and current-derived default limits."""
+        motor = MJCF_DCMOTOR_SIMPLE.replace(
+            '<dcmotor name="dc" joint="hinge" motorconst="0.05" resistance="2"/>', '<motor joint="hinge"/>'
+        ).replace(
+            "<worldbody>", '<default><dcmotor motorconst="2" resistance="1" saturation="0 3"/></default><worldbody>'
+        )
         with patch_sys_module("mujoco", None), patch_sys_module("mujoco_warp", None):
             ModelBuilder().add_mjcf(MJCF_ACTUATORS)
+            ModelBuilder().add_mjcf(motor.replace('saturation="0 3"', 'saturation="0x1p+1"'))
+            with self.assertRaisesRegex(ImportError, r"<dcmotor>.*newton\[sim\]"):
+                ModelBuilder().add_mjcf(motor)
             ModelBuilder().add_mjcf(
                 MJCF_DCMOTOR_SIMPLE.replace('dcmotor name="dc"', 'general gaintype="dcmotor" name="dc"')
             )
