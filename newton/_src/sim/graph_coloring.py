@@ -199,6 +199,28 @@ def construct_trimesh_graph_edges(
     return edges
 
 
+def construct_spring_graph_edges(spring_indices: np.array, spring_active_mask=None):
+    """
+    Convert spring connectivity (n_springs x 2, or flat 2*n_springs) into unique graph edges (u, v).
+    """
+    if spring_indices is None:
+        return np.empty((0, 2), dtype=np.int32)
+
+    spring_np = (
+        spring_indices.numpy() if isinstance(spring_indices, wp.array) else np.asarray(spring_indices, dtype=np.int32)
+    )
+    spring_np = spring_np.reshape(-1, 2)
+
+    if spring_active_mask is not None:
+        spring_np = spring_np[np.asarray(spring_active_mask, dtype=bool)]
+
+    if spring_np.size == 0:
+        return np.empty((0, 2), dtype=np.int32)
+
+    valid = (spring_np[:, 0] >= 0) & (spring_np[:, 1] >= 0) & (spring_np[:, 0] != spring_np[:, 1])
+    return _canonicalize_edges_np(spring_np[valid])
+
+
 def construct_particle_graph(
     tri_graph_edges: np.array,
     tri_active_mask: np.array,
@@ -206,13 +228,15 @@ def construct_particle_graph(
     bending_edge_active_mask: np.array,
     tet_graph_edges_np: np.array,
     tet_active_mask: np.array,
+    spring_indices: np.array = None,
+    spring_active_mask: np.array = None,
 ):
-    """Construct unified particle graph edges from triangular and tetrahedral meshes.
+    """Construct unified particle graph edges from triangular, tetrahedral, and spring constraints.
 
-    Combines triangle mesh edges (including optional bending edges) with tetrahedral
-    mesh edges into a single unified graph for particle coloring. The resulting graph
-    represents all constraints between particles that must be considered during
-    parallel Gauss-Seidel iteration.
+    Combines triangle mesh edges (including optional bending edges), tetrahedral
+    mesh edges, and spring edges into a single unified graph for particle coloring.
+    The resulting graph represents all constraints between particles that must be
+    considered during parallel Gauss-Seidel iteration.
 
     Args:
         tri_graph_edges: Triangle mesh indices (N_tris x 3) or None.
@@ -222,6 +246,8 @@ def construct_particle_graph(
         bending_edge_active_mask: Boolean mask indicating which bending edges are active, or None.
         tet_graph_edges_np: Tetrahedral mesh indices (N_tets x 4) or None.
         tet_active_mask: Boolean mask indicating which tetrahedra are active, or None.
+        spring_indices: Spring particle index pairs (N_springs x 2 or flat 2*N_springs) or None.
+        spring_active_mask: Boolean mask indicating which springs are active, or None.
 
     Returns:
         wp.array: Canonicalized graph edges (N_edges x 2) as a warp array on CPU,
@@ -235,8 +261,11 @@ def construct_particle_graph(
         return_wp_array=False,
     )
     tet_graph_edges = construct_tetmesh_graph_edges(tet_graph_edges_np, tet_active_mask)
+    spring_graph_edges = construct_spring_graph_edges(spring_indices, spring_active_mask)
 
-    merged_edges = _canonicalize_edges_np(np.vstack([tri_graph_edges, tet_graph_edges]).astype(np.int32))
+    merged_edges = _canonicalize_edges_np(
+        np.vstack([tri_graph_edges, tet_graph_edges, spring_graph_edges]).astype(np.int32)
+    )
     graph_edge_indices = wp.array(merged_edges, dtype=int, device="cpu")
 
     return graph_edge_indices
