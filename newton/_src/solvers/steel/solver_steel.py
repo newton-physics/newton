@@ -21589,15 +21589,15 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
 
     All per-joint metadata (indices, motion subspace, U, D_inv, COM offsets)
     is preloaded into shared memory with lane-parallel strided loads, so the
-    three serial tree passes are pure on-chip compute plus warp shuffles. Only
-    v_out, propagation_body_qd, and the deferred impulse clear touch global
-    memory after the preload. This matters because the passes are dependent
+    two serial tree passes use on-chip data and warp shuffles. Only the
+    velocity writes and deferred impulse clear touch global memory after
+    the preload. This matters because the passes are dependent
     serial chains whose cost is dominated by memory latency per joint.
 
     ``has_free_root`` compiles a special case for articulations whose FIRST
     joint is a multi-DOF world-rooted joint (e.g. a floating base, up to
     6 DOFs) while every remaining joint stays 0/1-DOF. The root joint gets
-    dedicated shared blocks (S_root/U_root/D_inv_root 6x6, u_root/qdd_root 6)
+    dedicated shared blocks (S_root/D_inv_root 6x6, u_root/qdd_root/v_root 6)
     and replicates the generic per-DOF math of the serial
     ``propagate_tree_impulses_for_size`` kernel; the root has no parent so it
     never participates in the upward/downward parent propagation. Eligibility
@@ -21608,7 +21608,7 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
     if has_free_root:
         root_decl = """
     __shared__ float s_S_root[36];
-    __shared__ float s_U_root[36];
+    __shared__ float s_v_root[6];
     __shared__ float s_Dinv_root[36];
     __shared__ float s_u_root[6];
     __shared__ float s_qdd_root[6];
@@ -21621,7 +21621,9 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
         const int a = idx / 6;
         const int comp = idx - a * 6;
         s_S_root[a * 6 + comp] = propagation_joint_S_flat.data[(root_gdof + a) * 6 + comp];
-        s_U_root[a * 6 + comp] = propagation_tree_U.data[(root_gdof + a) * 6 + comp];
+    }
+    if (lane < root_dc) {
+        s_v_root[lane] = v_out.data[root_gdof + lane];
     }
     for (int idx = lane; idx < root_dc * root_dc; idx += 32) {
         const int a = idx / root_dc;
@@ -21652,27 +21654,17 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
                         qdd_root += s_Dinv_root[lane * 6 + b] * s_u_root[b];
                     }
                     s_qdd_root[lane] = qdd_root;
-                    v_out.data[root_gdof + lane] += qdd_root;
+                    s_v_root[lane] += qdd_root;
+                    v_out.data[root_gdof + lane] = s_v_root[lane];
                 }
                 __syncwarp(mask);
                 if (lane < 6) {
-                    float value = 0.0f;
+                    float delta = 0.0f, value = 0.0f;
                     for (int a = 0; a < root_dc; ++a) {
-                        value += s_S_root[a * 6 + lane] * s_qdd_root[a];
+                        delta += s_S_root[a * 6 + lane] * s_qdd_root[a];
+                        value += s_S_root[a * 6 + lane] * s_v_root[a];
                     }
-                    s_bd[lane] = value;
-                }
-                __syncwarp(mask);
-                continue;
-            }
-"""
-        root_recompute = """
-            if (j == 0) {
-                if (lane < 6) {
-                    float value = 0.0f;
-                    for (int a = 0; a < root_dc; ++a) {
-                        value += s_S_root[a * 6 + lane] * v_out.data[root_gdof + a];
-                    }
+                    s_bd[lane] = delta;
                     s_pA[lane] = value;
                     propagation_body_qd.data[s_child[0] * 6 + lane] = value;
                     propagation_body_impulses.data[s_child[0] * 6 + lane] = 0.0f;
@@ -21687,7 +21679,6 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
         root_preload = ""
         root_backward = ""
         root_forward = ""
-        root_recompute = ""
     if multi_axis:
         return f"""
     // One warp per tree. The backward and forward passes use one lane per
@@ -21821,6 +21812,8 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
         s_gdof[j] = (has_dof{root_gdof_guard}) ? dof_start : -1;
         s_dinv[j] = has_dof ? propagation_tree_D_inv.data[joint * 36] : 0.0f;
         s_u[j] = 0.0f;
+        // Stage the old speed in the joint's unused delta slot until the forward pass.
+        if (has_dof{root_gdof_guard}) s_bd[6 * j] = v_out.data[dof_start];
     }}
     __syncwarp(mask);
 
@@ -21835,7 +21828,7 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
         s_pA[idx] = -imp;
         if (imp != 0.0f) any_impulse = 1;
     }}
-    any_impulse = __any_sync(mask, any_impulse != 0);
+    if (!__any_sync(mask, any_impulse != 0)) return;
     for (int idx = lane; idx < n_joints * 3; idx += 32) {{
         const int j = idx / 3;
         const int comp = idx - j * 3;
@@ -21850,122 +21843,81 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
 {root_preload}
     __syncwarp(mask);
 
-    if (any_impulse != 0) {{
-        for (int offset = 0; offset < n_joints; ++offset) {{
-            const int j = n_joints - 1 - offset;
+    // Cyclic components of the cross products. Only lanes 0..5 contribute to the reductions.
+    const int a = (lane + 1) % 3, b = (lane + 2) % 3;
+    for (int offset = 0; offset < n_joints; ++offset) {{
+        const int j = n_joints - 1 - offset;
 {root_backward}
-            const int parent_slot = s_pslot[j];
-            const int has_dof = (s_gdof[j] >= 0);
+        const int parent_slot = s_pslot[j];
+        const int has_dof = (s_gdof[j] >= 0);
 
-            float u = 0.0f;
-            if (has_dof && lane < 6) {{
-                u = -s_S[j * 6 + lane] * s_pA[j * 6 + lane];
-            }}
-            for (int shfl = 16; shfl > 0; shfl >>= 1) {{
-                u += __shfl_down_sync(mask, u, shfl);
-            }}
-            u = __shfl_sync(mask, u, 0);
-            if (has_dof && lane == 0) {{
-                s_u[j] = u;
-            }}
-
-            if (parent_slot >= 0 && lane < 6) {{
-                const float inv_du = has_dof ? s_dinv[j] * u : 0.0f;
-                float propagated = s_pA[j * 6 + lane] + s_U[j * 6 + lane] * inv_du;
-                if (lane >= 3) {{
-                    const float ex = s_e[j * 3 + 0];
-                    const float ey = s_e[j * 3 + 1];
-                    const float ez = s_e[j * 3 + 2];
-                    const float px = s_pA[j * 6 + 0] + s_U[j * 6 + 0] * inv_du;
-                    const float py = s_pA[j * 6 + 1] + s_U[j * 6 + 1] * inv_du;
-                    const float pz = s_pA[j * 6 + 2] + s_U[j * 6 + 2] * inv_du;
-                    if (lane == 3) propagated += ey * pz - ez * py;
-                    else if (lane == 4) propagated += ez * px - ex * pz;
-                    else propagated += ex * py - ey * px;
-                }}
-                s_pA[parent_slot * 6 + lane] += propagated;
-            }}
-            __syncwarp(mask);
+        float u = 0.0f;
+        if (has_dof && lane < 6) {{
+            u = -s_S[j * 6 + lane] * s_pA[j * 6 + lane];
+        }}
+        for (int shfl = 4; shfl > 0; shfl >>= 1) {{
+            u += __shfl_down_sync(mask, u, shfl);
+        }}
+        u = __shfl_sync(mask, u, 0);
+        if (has_dof && lane == 0) {{
+            s_u[j] = u;
         }}
 
-        for (int j = 0; j < n_joints; ++j) {{
+        if (parent_slot >= 0 && lane < 6) {{
+            const float inv_du = has_dof ? s_dinv[j] * u : 0.0f;
+            float propagated = s_pA[j * 6 + lane] + s_U[j * 6 + lane] * inv_du;
+            if (lane >= 3) {{
+                const float pa = s_pA[j * 6 + a] + s_U[j * 6 + a] * inv_du;
+                const float pb = s_pA[j * 6 + b] + s_U[j * 6 + b] * inv_du;
+                propagated += s_e[j * 3 + a] * pb - s_e[j * 3 + b] * pa;
+            }}
+            s_pA[parent_slot * 6 + lane] += propagated;
+        }}
+        __syncwarp(mask);
+    }}
+
+    // Carry both the velocity increment and the full twist down the tree.
+    // The backward pass is done with s_pA, so reuse it for the full twists.
+    for (int j = 0; j < n_joints; ++j) {{
 {root_forward}
-            const int parent_slot = s_pslot[j];
-            const int gdof = s_gdof[j];
-            const int has_dof = (gdof >= 0);
-
-            float parent_delta = 0.0f;
-            if (parent_slot >= 0 && lane < 6) {{
-                parent_delta = s_bd[parent_slot * 6 + lane];
-                const float ex = s_e[j * 3 + 0];
-                const float ey = s_e[j * 3 + 1];
-                const float ez = s_e[j * 3 + 2];
-                const float wx = s_bd[parent_slot * 6 + 3];
-                const float wy = s_bd[parent_slot * 6 + 4];
-                const float wz = s_bd[parent_slot * 6 + 5];
-                if (lane == 0) parent_delta += wy * ez - wz * ey;
-                else if (lane == 1) parent_delta += wz * ex - wx * ez;
-                else if (lane == 2) parent_delta += wx * ey - wy * ex;
+        const int parent_slot = s_pslot[j];
+        const int gdof = s_gdof[j];
+        float parent_delta = 0.0f, value = 0.0f;
+        if (parent_slot >= 0 && lane < 6) {{
+            const int p = 6 * parent_slot;
+            parent_delta = s_bd[p + lane];
+            value = s_pA[p + lane];
+            if (lane < 3) {{
+                const float ea = s_e[3 * j + a], eb = s_e[3 * j + b];
+                parent_delta += s_bd[p + 3 + a] * eb - s_bd[p + 3 + b] * ea;
+                value += s_pA[p + 3 + a] * eb - s_pA[p + 3 + b] * ea;
             }}
-
-            float qdd = 0.0f;
-            if (has_dof) {{
-                float parent_term = 0.0f;
-                if (parent_slot >= 0 && lane < 6) {{
-                    parent_term = s_U[j * 6 + lane] * parent_delta;
-                }}
-                for (int shfl = 16; shfl > 0; shfl >>= 1) {{
-                    parent_term += __shfl_down_sync(mask, parent_term, shfl);
-                }}
-                parent_term = __shfl_sync(mask, parent_term, 0);
-                qdd = s_dinv[j] * (s_u[j] - parent_term);
-                if (lane == 0) {{
-                    v_out.data[gdof] += qdd;
-                }}
-                qdd = __shfl_sync(mask, qdd, 0);
-            }}
-
-            if (lane < 6) {{
-                s_bd[j * 6 + lane] = parent_delta + (has_dof ? s_S[j * 6 + lane] * qdd : 0.0f);
-            }}
-            __syncwarp(mask);
         }}
-
-        // Recompute full live body velocities from the updated generalized
-        // velocities (replacing the row solve's diagonal-response estimates)
-        // and clear deferred impulses for the next GS iteration. s_pA is dead
-        // after the reverse pass and is reused to stage the full twists. With
-        // no deferred impulses v_out and propagation_body_qd are untouched
-        // since the previous consistent recompute, so the pass is skipped.
-        for (int j = 0; j < n_joints; ++j) {{
-{root_recompute}
-            const int parent_slot = s_pslot[j];
-            const int gdof = s_gdof[j];
-            const int child = s_child[j];
-
-            if (lane < 6) {{
-                float value = 0.0f;
-                if (parent_slot >= 0) {{
-                    value = s_pA[parent_slot * 6 + lane];
-                    const float ex = s_e[j * 3 + 0];
-                    const float ey = s_e[j * 3 + 1];
-                    const float ez = s_e[j * 3 + 2];
-                    const float wx = s_pA[parent_slot * 6 + 3];
-                    const float wy = s_pA[parent_slot * 6 + 4];
-                    const float wz = s_pA[parent_slot * 6 + 5];
-                    if (lane == 0) value += wy * ez - wz * ey;
-                    else if (lane == 1) value += wz * ex - wx * ez;
-                    else if (lane == 2) value += wx * ey - wy * ex;
-                }}
-                if (gdof >= 0) {{
-                    value += s_S[j * 6 + lane] * v_out.data[gdof];
-                }}
-                s_pA[j * 6 + lane] = value;
-                propagation_body_qd.data[child * 6 + lane] = value;
-                propagation_body_impulses.data[child * 6 + lane] = 0.0f;
+        float qdd = 0.0f, speed = 0.0f;
+        if (gdof >= 0) {{
+            float term = 0.0f;
+            if (parent_slot >= 0 && lane < 6) term = s_U[j * 6 + lane] * parent_delta;
+            for (int shfl = 4; shfl > 0; shfl >>= 1) {{
+                term += __shfl_down_sync(mask, term, shfl);
             }}
-            __syncwarp(mask);
+            if (lane == 0) {{
+                qdd = s_dinv[j] * (s_u[j] - term);
+                speed = s_bd[j * 6] + qdd;
+                v_out.data[gdof] = speed;
+            }}
+            qdd = __shfl_sync(mask, qdd, 0);
+            speed = __shfl_sync(mask, speed, 0);
         }}
+        if (lane < 6) {{
+            const int idx = j * 6 + lane;
+            const int body_idx = s_child[j] * 6 + lane;
+            if (gdof >= 0) value += s_S[idx] * speed;
+            s_bd[idx] = parent_delta + (gdof >= 0 ? s_S[idx] * qdd : 0.0f);
+            s_pA[idx] = value;
+            propagation_body_qd.data[body_idx] = value;
+            propagation_body_impulses.data[body_idx] = 0.0f;
+        }}
+        __syncwarp(mask);
     }}
 """
 
