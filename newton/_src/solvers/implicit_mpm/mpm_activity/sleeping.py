@@ -190,7 +190,7 @@ class ParticleSleeping:
 
     .. experimental::
 
-        For standalone, in-place PIC with grid strain and contact bases.
+        For standalone, in-place PIC on sparse or fixed grids with grid strain and contact bases.
         This helper exclusively owns model flags, masses and inverse masses until
         :meth:`restore`. It assumes settled initial and reset states. Supply a wake
         mask covering swept colliders, contact margins and unsettled material.
@@ -224,6 +224,8 @@ class ParticleSleeping:
             raise ValueError("Velocity threshold and sleep time must be finite and nonnegative.")
         if config.integration_scheme != "pic" or model.requires_grad:
             raise ValueError("Sleeping requires PIC integration without gradients.")
+        if config.grid_type == "dense":
+            raise ValueError("Sleeping does not support dynamic dense grids. Use a sparse or fixed grid.")
         if config.strain_basis.startswith("pic") or config.collider_basis.startswith("pic"):
             raise ValueError("Sleeping requires grid strain and contact bases.")
         n, device = model.particle_count, model.device
@@ -332,7 +334,16 @@ class ParticleSleeping:
         )
 
     def reset(self, world_mask: wp.array[wp.bool] | None = None) -> None:
-        """Forget previous motion for settled worlds selected by the solver reset mask."""
+        """Clear only the settling timers for the selected worlds.
+
+        Call alongside :meth:`~newton.solvers.SolverImplicitMPM.reset` to reset
+        solver history. The next :meth:`pre_step` updates particle flags and masses.
+
+        Args:
+            world_mask: Optional Warp boolean array on the model device with shape
+                ``(model.world_count + 1,)``. The last entry selects global particles
+                (world ``-1``). ``None`` selects all particles.
+        """
         m = self._model
         mask = normalize_reset_world_mask(world_mask, world_count=m.world_count, device=m.device)
         if mask is None:
