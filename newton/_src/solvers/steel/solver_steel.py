@@ -21863,8 +21863,8 @@ def _get_factor_propagation_tree_revolute_kernel(
     ``has_free_root`` compiles a special case for articulations whose FIRST
     joint is a multi-DOF world-rooted joint (dof_count <= 6, e.g. a floating
     base) while every remaining joint stays 0/1-DOF. The root joint's U rows,
-    joint-space block D (Cholesky-factored and inverted serially on lane 0 —
-    once per articulation per factor pass), and the U D^-1 U^T reduction of
+    joint-space block D (factored by row and inverted by column in the
+    warp), and the U D^-1 U^T reduction of
     the child's articulated inertia replicate the generic per-DOF math of the
     serial ``factor_propagation_tree_for_size`` kernel. The root has no
     parent, so it never reduces into a parent inertia. Eligibility (root
@@ -21875,19 +21875,29 @@ def _get_factor_propagation_tree_revolute_kernel(
 #if defined(__CUDA_ARCH__)
     const int lane = threadIdx.x & 31;
     const unsigned mask = 0xffffffffu;
+    __shared__ float axis_u[6], inertia[36], shifted[36];
 //FREE_ROOT_DECL
     const int art = group_to_art.data[group_idx];
     const int joint_start = articulation_start.data[art];
     const int joint_end = articulation_start.data[art + 1];
     if (articulation_active.data && articulation_active.data[art] == 0) return;
 
-    for (int joint = joint_start; joint < joint_end; ++joint) {
-        const int body = joint_child.data[joint];
-        const wp::quat_t<wp::float32> q = wp::quat_inverse(body_q_com.data[body].q);
-        const wp::mat_t<3, 3, wp::float32> R = wp::quat_to_matrix(q);
-        const wp::mat_t<6, 6, wp::float32> I_local = body_I_m.data[body];
+    // Rotate one body per lane, then distribute all tensor entries across the warp.
+    __shared__ float rotation[32][9];
+    for (int start = joint_start; start < joint_end; start += 32) {
+        const int count = min(32, joint_end - start);
+        if (lane < count) {
+            const int body = joint_child.data[start + lane];
+            const auto R = wp::quat_to_matrix(wp::quat_inverse(body_q_com.data[body].q));
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b) rotation[lane][3 * a + b] = R.data[a][b];
+        }
+        __syncwarp(mask);
 
-        for (int elem = lane; elem < 36; elem += 32) {
+        for (int i = lane; i < count * 36; i += 32) {
+            const int j = i / 36, elem = i % 36;
+            const int body = joint_child.data[start + j];
+            const auto& I_local = body_I_m.data[body];
             const int row = elem / 6;
             const int col = elem - row * 6;
             const int row_block = (row >= 3) ? 3 : 0;
@@ -21897,7 +21907,8 @@ def _get_factor_propagation_tree_revolute_kernel(
             float value = 0.0f;
             for (int a = 0; a < 3; ++a) {
                 for (int b = 0; b < 3; ++b) {
-                    value += R.data[a][rr] * I_local.data[row_block + a][col_block + b] * R.data[b][cc];
+                    value += rotation[j][3 * a + rr] * I_local.data[row_block + a][col_block + b]
+                        * rotation[j][3 * b + cc];
                 }
             }
             propagation_tree_Ia.data[body * 36 + elem] = value;
@@ -21922,11 +21933,13 @@ def _get_factor_propagation_tree_revolute_kernel(
                     * propagation_joint_S_flat.data[gdof * 6 + c];
             }
             propagation_tree_U.data[gdof * 6 + lane] = u;
+            axis_u[lane] = u;
             d_part = propagation_joint_S_flat.data[gdof * 6 + lane] * u;
         }
-        for (int shfl = 16; shfl > 0; shfl >>= 1) {
+        for (int shfl = 4; shfl > 0; shfl >>= 1) {
             d_part += __shfl_down_sync(mask, d_part, shfl);
         }
+        float inv_d = 0.0f;
         if (has_dof && lane == 0) {
             float d_value = d_part + joint_armature.data[gdof];
             const float K = drive_dof_K.data[gdof];
@@ -21934,19 +21947,20 @@ def _get_factor_propagation_tree_revolute_kernel(
             if (d_value <= 1.0e-12f) {
                 d_value = 1.0e-12f;
             }
-            propagation_tree_D_inv.data[joint * 36] = 1.0f / d_value;
+            inv_d = 1.0f / d_value;
+            propagation_tree_D_inv.data[joint * 36] = inv_d;
         }
         __syncwarp(mask);
 
-        const float inv_d = has_dof ? propagation_tree_D_inv.data[joint * 36] : 0.0f;
+        inv_d = __shfl_sync(mask, inv_d, 0);
         for (int elem = lane; elem < 36; elem += 32) {
             const int row = elem / 6;
             const int col = elem - row * 6;
             float reduced = propagation_tree_Ia.data[child * 36 + elem];
             if (has_dof) {
-                reduced -= propagation_tree_U.data[gdof * 6 + row] * inv_d
-                    * propagation_tree_U.data[gdof * 6 + col];
+                reduced -= axis_u[row] * inv_d * axis_u[col];
             }
+            inertia[elem] = reduced;
             propagation_tree_Ia.data[child * 36 + elem] = reduced;
         }
         __syncwarp(mask);
@@ -21963,83 +21977,24 @@ def _get_factor_propagation_tree_revolute_kernel(
                 const int row = elem / 6;
                 const int col = elem - row * 6;
 
-                float v0 = 0.0f;
-                float v1 = 0.0f;
-                float v2 = 0.0f;
-                float v3 = 0.0f;
-                float v4 = 0.0f;
-                float v5 = 0.0f;
-                if (col == 0) {
-                    v0 = 1.0f;
-                } else if (col == 1) {
-                    v1 = 1.0f;
-                } else if (col == 2) {
-                    v2 = 1.0f;
-                } else if (col == 3) {
-                    v1 = -ez;
-                    v2 = ey;
-                    v3 = 1.0f;
-                } else if (col == 4) {
-                    v0 = ez;
-                    v2 = -ex;
-                    v4 = 1.0f;
-                } else {
-                    v0 = -ey;
-                    v1 = ex;
-                    v5 = 1.0f;
-                }
-
-                const float w0 = propagation_tree_Ia.data[child * 36 + 0 * 6 + 0] * v0
-                    + propagation_tree_Ia.data[child * 36 + 0 * 6 + 1] * v1
-                    + propagation_tree_Ia.data[child * 36 + 0 * 6 + 2] * v2
-                    + propagation_tree_Ia.data[child * 36 + 0 * 6 + 3] * v3
-                    + propagation_tree_Ia.data[child * 36 + 0 * 6 + 4] * v4
-                    + propagation_tree_Ia.data[child * 36 + 0 * 6 + 5] * v5;
-                const float w1 = propagation_tree_Ia.data[child * 36 + 1 * 6 + 0] * v0
-                    + propagation_tree_Ia.data[child * 36 + 1 * 6 + 1] * v1
-                    + propagation_tree_Ia.data[child * 36 + 1 * 6 + 2] * v2
-                    + propagation_tree_Ia.data[child * 36 + 1 * 6 + 3] * v3
-                    + propagation_tree_Ia.data[child * 36 + 1 * 6 + 4] * v4
-                    + propagation_tree_Ia.data[child * 36 + 1 * 6 + 5] * v5;
-                const float w2 = propagation_tree_Ia.data[child * 36 + 2 * 6 + 0] * v0
-                    + propagation_tree_Ia.data[child * 36 + 2 * 6 + 1] * v1
-                    + propagation_tree_Ia.data[child * 36 + 2 * 6 + 2] * v2
-                    + propagation_tree_Ia.data[child * 36 + 2 * 6 + 3] * v3
-                    + propagation_tree_Ia.data[child * 36 + 2 * 6 + 4] * v4
-                    + propagation_tree_Ia.data[child * 36 + 2 * 6 + 5] * v5;
-                const float w3 = propagation_tree_Ia.data[child * 36 + 3 * 6 + 0] * v0
-                    + propagation_tree_Ia.data[child * 36 + 3 * 6 + 1] * v1
-                    + propagation_tree_Ia.data[child * 36 + 3 * 6 + 2] * v2
-                    + propagation_tree_Ia.data[child * 36 + 3 * 6 + 3] * v3
-                    + propagation_tree_Ia.data[child * 36 + 3 * 6 + 4] * v4
-                    + propagation_tree_Ia.data[child * 36 + 3 * 6 + 5] * v5;
-                const float w4 = propagation_tree_Ia.data[child * 36 + 4 * 6 + 0] * v0
-                    + propagation_tree_Ia.data[child * 36 + 4 * 6 + 1] * v1
-                    + propagation_tree_Ia.data[child * 36 + 4 * 6 + 2] * v2
-                    + propagation_tree_Ia.data[child * 36 + 4 * 6 + 3] * v3
-                    + propagation_tree_Ia.data[child * 36 + 4 * 6 + 4] * v4
-                    + propagation_tree_Ia.data[child * 36 + 4 * 6 + 5] * v5;
-                const float w5 = propagation_tree_Ia.data[child * 36 + 5 * 6 + 0] * v0
-                    + propagation_tree_Ia.data[child * 36 + 5 * 6 + 1] * v1
-                    + propagation_tree_Ia.data[child * 36 + 5 * 6 + 2] * v2
-                    + propagation_tree_Ia.data[child * 36 + 5 * 6 + 3] * v3
-                    + propagation_tree_Ia.data[child * 36 + 5 * 6 + 4] * v4
-                    + propagation_tree_Ia.data[child * 36 + 5 * 6 + 5] * v5;
-
-                float value = 0.0f;
-                if (row == 0) {
-                    value = w0;
-                } else if (row == 1) {
-                    value = w1;
-                } else if (row == 2) {
-                    value = w2;
-                } else if (row == 3) {
-                    value = w3 + ey * w2 - ez * w1;
-                } else if (row == 4) {
-                    value = w4 + ez * w0 - ex * w2;
-                } else {
-                    value = w5 + ex * w1 - ey * w0;
-                }
+                // Form I X once in component order, then apply X^T.
+                const float v0 = col == 0 ? 1.0f : col == 4 ? ez : col == 5 ? -ey : 0.0f;
+                const float v1 = col == 1 ? 1.0f : col == 3 ? -ez : col == 5 ? ex : 0.0f;
+                const float v2 = col == 2 ? 1.0f : col == 3 ? ey : col == 4 ? -ex : 0.0f;
+                const float v3 = col == 3 ? 1.0f : 0.0f;
+                const float v4 = col == 4 ? 1.0f : 0.0f;
+                const float v5 = col == 5 ? 1.0f : 0.0f;
+                const float* r = inertia + row * 6;
+                shifted[elem] = r[0] * v0 + r[1] * v1 + r[2] * v2 + r[3] * v3 + r[4] * v4 + r[5] * v5;
+            }
+            __syncwarp(mask);
+            for (int elem = lane; elem < 36; elem += 32) {
+                const int row = elem / 6;
+                const int col = elem - row * 6;
+                float value = shifted[elem];
+                if (row == 3) value = value + ey * shifted[12 + col] - ez * shifted[6 + col];
+                if (row == 4) value = value + ez * shifted[col] - ex * shifted[12 + col];
+                if (row == 5) value = value + ex * shifted[6 + col] - ey * shifted[col];
                 propagation_tree_Ia.data[parent * 36 + elem] += value;
             }
         }
@@ -22050,7 +22005,7 @@ def _get_factor_propagation_tree_revolute_kernel(
 
     if has_free_root:
         root_decl = """
-    __shared__ float s_D_root[36];
+    __shared__ float s_D_root[36], root_u[36];
     __shared__ float s_Dinv_root[36];
 """
         root_factor = """
@@ -22066,6 +22021,7 @@ def _get_factor_propagation_tree_revolute_kernel(
                         * propagation_joint_S_flat.data[(dof_start + a) * 6 + c];
                 }
                 propagation_tree_U.data[(dof_start + a) * 6 + r] = u_val;
+                root_u[a * 6 + r] = u_val;
             }
             __syncwarp(mask);
             // D = S^T U (+ armature and drive stiffness on the diagonal).
@@ -22075,7 +22031,7 @@ def _get_factor_propagation_tree_revolute_kernel(
                 float value = 0.0f;
                 for (int r = 0; r < 6; ++r) {
                     value += propagation_joint_S_flat.data[(dof_start + a) * 6 + r]
-                        * propagation_tree_U.data[(dof_start + b) * 6 + r];
+                        * root_u[b * 6 + r];
                 }
                 if (a == b) {
                     value += joint_armature.data[dof_start + a];
@@ -22085,45 +22041,42 @@ def _get_factor_propagation_tree_revolute_kernel(
                 s_D_root[a * 6 + b] = value;
             }
             __syncwarp(mask);
-            if (lane == 0) {
-                // In-place Cholesky mirroring the serial kernel: the lower
-                // triangle holds the factor, the upper keeps raw D entries.
-                for (int jj = 0; jj < dc; ++jj) {
-                    float s = s_D_root[jj * 6 + jj];
-                    for (int k = 0; k < jj; ++k) {
-                        const float cjk = s_D_root[jj * 6 + k];
-                        s -= cjk * cjk;
-                    }
-                    if (s <= 1.0e-12f) {
-                        s = 1.0e-12f;
-                    }
-                    s = sqrtf(s);
-                    s_D_root[jj * 6 + jj] = s;
-                    const float inv_s = 1.0f / s;
-                    for (int i = jj + 1; i < dc; ++i) {
-                        float v = s_D_root[i * 6 + jj];
-                        for (int k = 0; k < jj; ++k) {
-                            v -= s_D_root[i * 6 + k] * s_D_root[jj * 6 + k];
-                        }
-                        s_D_root[i * 6 + jj] = v * inv_s;
-                    }
+            // One lane per row, including the diagonal. Each column
+            // depends only on the earlier columns of the lower triangle.
+            for (int j = 0; j < dc; ++j) {
+                float v = 0.0f;
+                if (lane >= j && lane < dc) {
+                    v = s_D_root[lane * 6 + j];
+                    for (int k = 0; k < j; ++k)
+                        v -= s_D_root[lane * 6 + k] * s_D_root[j * 6 + k];
                 }
-                // Invert D column by column via forward/backward solves.
-                for (int col = 0; col < dc; ++col) {
-                    for (int i = 0; i < dc; ++i) {
-                        float v = (i == col) ? 1.0f : 0.0f;
-                        for (int k = 0; k < i; ++k) {
-                            v -= s_D_root[i * 6 + k] * s_Dinv_root[k * 6 + col];
-                        }
-                        s_Dinv_root[i * 6 + col] = v / s_D_root[i * 6 + i];
+                float inv = 0.0f;
+                if (lane == j) {
+                    if (v <= 1.0e-12f) v = 1.0e-12f;
+                    const float diag = sqrtf(v);
+                    s_D_root[j * 6 + j] = diag;
+                    inv = 1.0f / diag;
+                }
+                inv = __shfl_sync(mask, inv, j);
+                if (lane > j && lane < dc) s_D_root[lane * 6 + j] = v * inv;
+                __syncwarp(mask);
+            }
+            // Each lane solves one independent column of the inverse.
+            if (lane < dc) {
+                const int col = lane;
+                for (int i = 0; i < dc; ++i) {
+                    float v = (i == col) ? 1.0f : 0.0f;
+                    for (int k = 0; k < i; ++k) {
+                        v -= s_D_root[i * 6 + k] * s_Dinv_root[k * 6 + col];
                     }
-                    for (int i = dc - 1; i >= 0; --i) {
-                        float v = s_Dinv_root[i * 6 + col];
-                        for (int k = i + 1; k < dc; ++k) {
-                            v -= s_D_root[k * 6 + i] * s_Dinv_root[k * 6 + col];
-                        }
-                        s_Dinv_root[i * 6 + col] = v / s_D_root[i * 6 + i];
+                    s_Dinv_root[i * 6 + col] = v / s_D_root[i * 6 + i];
+                }
+                for (int i = dc - 1; i >= 0; --i) {
+                    float v = s_Dinv_root[i * 6 + col];
+                    for (int k = i + 1; k < dc; ++k) {
+                        v -= s_D_root[k * 6 + i] * s_Dinv_root[k * 6 + col];
                     }
+                    s_Dinv_root[i * 6 + col] = v / s_D_root[i * 6 + i];
                 }
             }
             __syncwarp(mask);
@@ -22139,10 +22092,10 @@ def _get_factor_propagation_tree_revolute_kernel(
                 const int col = elem - row * 6;
                 float reduced = propagation_tree_Ia.data[child * 36 + elem];
                 for (int a = 0; a < dc; ++a) {
-                    const float U_ar = propagation_tree_U.data[(dof_start + a) * 6 + row];
+                    const float U_ar = root_u[a * 6 + row];
                     for (int b = 0; b < dc; ++b) {
                         reduced -= U_ar * s_Dinv_root[a * 6 + b]
-                            * propagation_tree_U.data[(dof_start + b) * 6 + col];
+                            * root_u[b * 6 + col];
                     }
                 }
                 propagation_tree_Ia.data[child * 36 + elem] = reduced;
