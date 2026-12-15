@@ -199,16 +199,16 @@ class Picking:
     def apply_force(self, state: newton.State) -> None:
         """Add the picking spring's force and torque to the picked body.
 
-        The wrench is accumulated into :attr:`State.body_f <newton.State.body_f>`,
-        so call this after the state's forces are cleared and before the solver
-        step. Does nothing when no body is picked. The kernel is launched even
+        The wrench is accumulated into the state's body forces, which
+        :meth:`State.clear_forces() <newton.State.clear_forces>` zeroes, so call
+        this after the state's forces are cleared and before the solver step. Does nothing when no body is picked. The kernel is launched even
         then, so this call can be captured in a CUDA graph.
 
         Args:
             state: The simulation state to read the picked body's pose and
                 velocity from and add the force to.
         """
-        if self.model.body_count == 0 or state.body_q is None or state.body_qd is None or state.body_f is None:
+        if self.model.body_count == 0 or state.body_q is None or state.body_qd is None or state._body_f is None:
             return
 
         # Launch kernel always because of graph capture
@@ -218,7 +218,7 @@ class Picking:
             inputs=[
                 state.body_q,
                 state.body_qd,
-                state.body_f,
+                state._body_f,
                 self._pick_body,
                 self._pick_state,
                 self.model.body_flags,

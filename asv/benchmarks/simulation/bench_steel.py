@@ -69,7 +69,7 @@ class _TiledBodyScene:
         self.dt = 0.005
 
     def step(self, source, dest):
-        wp.copy(source.body_f, self.load)
+        wp.copy(self.control.body_f, self.load)
         self.pipeline.collide(source, self.contacts)
         self.solver.step(source, dest, self.control, self.contacts, self.dt)
 

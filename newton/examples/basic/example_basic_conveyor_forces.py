@@ -436,7 +436,8 @@ class ConveyorForceModel:
     Register belts (a static shape + a velocity field) with :meth:`add_constant_belt` or
     :meth:`add_pivot_belt`, call :meth:`finalize`, then drive it each substep::
 
-        conveyor.apply(state_0)  # add the conveyor wrench from the last step
+        control.body_f.zero_()
+        conveyor.apply(control)  # add the conveyor wrench from the last step
         collision_pipeline.collide(state_0, contacts)
         solver.step(state_0, state_1, control, contacts, dt, observables=observables)
         conveyor.update(contacts, observables, state_1, dt)  # read forces, recompute wrench
@@ -611,12 +612,12 @@ class ConveyorForceModel:
         """Set a global multiplier on all belt target velocities (e.g. a start-up ramp)."""
         self.global_velocity_scale.fill_(scale)
 
-    def apply(self, state: newton.State) -> None:
-        """Add the conveyor wrench computed by the previous :meth:`update` into ``state.body_f``."""
+    def apply(self, control: newton.Control) -> None:
+        """Add the conveyor wrench computed by the previous :meth:`update` into ``control.body_f``."""
         wp.launch(
             add_spatial,
             dim=self.model.body_count,
-            inputs=[state.body_f, self.conveyor_body_f],
+            inputs=[control.body_f, self.conveyor_body_f],
             device=self.device,
         )
 
@@ -1170,7 +1171,8 @@ class Example:
             self.viewer.apply_forces(self.state_0)
 
             # Add the wrench the conveyor computed from the previous step's contacts.
-            self.conveyor.apply(self.state_0)
+            self.control.body_f.zero_()
+            self.conveyor.apply(self.control)
 
             self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(

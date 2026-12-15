@@ -146,7 +146,6 @@ class Example:
         self.sand_state_0 = self.sand_model.state()
         self.sand_state_0.body_q = wp.empty_like(self.state_0.body_q)
         self.sand_state_0.body_qd = wp.empty_like(self.state_0.body_qd)
-        self.sand_state_0.body_f = wp.empty_like(self.state_0.body_f)
 
         self.control = self.model.control()
 
@@ -174,7 +173,7 @@ class Example:
         self.collider_body_id = self.mpm_solver.collider_body_index
 
         # per-body forces and torques applied by sand to rigid bodies
-        self.body_sand_forces = wp.zeros_like(self.state_0.body_f)
+        self.body_sand_forces = wp.zeros_like(self.control.body_f)
 
         self.particle_render_colors = wp.full(
             self.sand_model.particle_count, value=wp.vec3(0.7, 0.6, 0.4), dtype=wp.vec3, device=self.sand_model.device
@@ -190,6 +189,7 @@ class Example:
     def simulate(self):
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
+            self.control.body_f.zero_()
 
             wp.launch(
                 compute_body_forces,
@@ -202,11 +202,11 @@ class Example:
                     self.collider_body_id,
                     self.state_0.body_q,
                     self.model.body_com,
-                    self.state_0.body_f,
+                    self.control.body_f,
                 ],
             )
             # saved applied force to subtract later on
-            self.body_sand_forces.assign(self.state_0.body_f)
+            self.body_sand_forces.assign(self.control.body_f)
 
             # apply forces to the model
             self.viewer.apply_forces(self.state_0)

@@ -1359,7 +1359,7 @@ class SolverCoupledProxy(SolverCoupled):
             # interval, so relaxation restarts copy the original distributed
             # input state and only carry harvested feedback buffers forward.
             if k > 0:
-                self._distribute_state(state_in, dt=dt, iteration_restart=True)
+                self._distribute_state(state_in, control=control, dt=dt, iteration_restart=True)
             self._step_proxy(state_in, control, contacts, dt, iteration_restart=k > 0)
 
     def _reset_aitken_iteration_state(self) -> None:
@@ -1417,7 +1417,9 @@ class SolverCoupledProxy(SolverCoupled):
 
             if src.has_body_force_input and (src.body_indices.shape[0] > 0 or body_proxies):
                 self._clear_body_force_input(src)
-                self._add_body_force_input(src, src.body_local_to_global, state_in.body_f)
+                self._add_body_force_input(src, src.body_local_to_global, state_in._body_f)
+                if control is not None:
+                    self._add_body_force_input(src, src.body_local_to_global, control.body_f)
                 for proxy in body_proxies:
                     self._add_body_force_input(
                         src,

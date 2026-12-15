@@ -2531,7 +2531,7 @@ def _cable_d6_joint_attaches_rod_endpoint_impl(test: unittest.TestCase, device):
             wp.launch(
                 _apply_y_axis_torque,
                 dim=1,
-                inputs=[rod0_id, sim_time_arr, 1.0e-2, 2.0, state0.body_f],
+                inputs=[rod0_id, sim_time_arr, 1.0e-2, 2.0, control.body_f],
                 device=device,
             )
             collision_pipeline.collide(state0, contacts)

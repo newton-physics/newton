@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
+import numpy as np
 import warp as wp
+
+if TYPE_CHECKING:
+    from ...sim.builder import ModelBuilder
+    from ...sim.model import Model
 
 
 def _row0(rows: wp.array2d[wp.uint32]) -> wp.array[wp.uint32]:
@@ -45,7 +50,27 @@ class TransmissionBase:
     :meth:`compute_velocity` and :meth:`compute`.
     """
 
+    class Frequencies(NamedTuple):
+        """Frequencies of the arrays a transmission reads and writes."""
+
+        positions: Model.AttributeFrequency
+        """Frequency of the positions :meth:`TransmissionBase.compute_state` reads."""
+        velocities: Model.AttributeFrequency
+        """Frequency of the velocities :meth:`TransmissionBase.compute_state` reads."""
+        output: Model.AttributeFrequency
+        """Frequency of the output :meth:`TransmissionBase.compute` writes."""
+
     SHARED_PARAMS: ClassVar[set[str]] = set()
+
+    custom_state_inputs: tuple[str, ...] = ()
+    """Names of the ``sim_state`` arrays :meth:`compute` needs to apply the effort, e.g. the body poses.
+
+    :class:`~newton.actuators.Actuator` reads them from ``sim_state`` in
+    every step, whatever its state attributes and feedback space, and
+    passes them to :meth:`compute` as the keyword argument
+    ``custom_state_inputs``, a dict keyed by name. They are indexed like
+    the positions in :meth:`compute_state`.
+    """
 
     @classmethod
     def resolve_arguments(cls, args: dict[str, Any]) -> dict[str, Any]:
@@ -63,6 +88,93 @@ class TransmissionBase:
             Complete arguments with defaults filled in.
         """
         raise NotImplementedError(f"{cls.__name__} must implement resolve_arguments")
+
+    @classmethod
+    def attribute_frequencies(cls) -> TransmissionBase.Frequencies:
+        """Return the frequencies of the positions and velocities the transmission reads and of its output.
+
+        Returns:
+            The frequencies, per joint by default.
+        """
+        from ...sim.model import Model  # noqa: PLC0415
+
+        frequency = Model.AttributeFrequency
+        return cls.Frequencies(frequency.JOINT_COORD, frequency.JOINT_DOF, frequency.JOINT_DOF)
+
+    @classmethod
+    def _builder_index_frequencies(cls) -> tuple[Model.AttributeFrequency, Model.AttributeFrequency]:
+        """Return the frequencies of the *index* and *pos_index* that ModelBuilder.add_actuator stores."""
+        frequencies = cls.Frequencies(*cls.attribute_frequencies())
+        return frequencies.velocities, frequencies.positions
+
+    @classmethod
+    def _resolve_builder_target(
+        cls, builder: ModelBuilder, index: Any, pos_index: Any, args: dict[str, Any]
+    ) -> tuple[Any, Any, dict[str, Any]]:
+        """Return the *index*, *pos_index* and remaining parameters given to ModelBuilder.add_actuator."""
+        return index, pos_index, args
+
+    @classmethod
+    def _resolve_builder_args(
+        cls, args: dict[str, Any], joint_count: int
+    ) -> tuple[dict[str, Any], dict[str, list[Any]]]:
+        """Split the parameters given to ModelBuilder.add_actuator into shared and per-joint parameters."""
+        resolved = cls.resolve_arguments(args)
+        unrecognized = set(args) - set(resolved)
+        if unrecognized:
+            raise ValueError(
+                f"add_actuator: {cls.__name__} got unknown parameter(s): {', '.join(sorted(unrecognized))}"
+            )
+        shared, per_joint = {}, {}
+        for name, value in resolved.items():
+            if name in cls.SHARED_PARAMS:
+                shared[name] = value
+                continue
+            values = [value] * joint_count if np.ndim(value) == 0 else list(value)
+            if len(values) != joint_count:
+                raise ValueError(
+                    f"add_actuator: {cls.__name__} '{name}' has {len(values)} value(s) for {joint_count} joint(s)"
+                )
+            per_joint[name] = values
+        return shared, per_joint
+
+    @classmethod
+    def _from_builder(
+        cls,
+        builder: ModelBuilder,
+        model: Model,
+        indices: list[Any],
+        pos_indices: list[Any],
+        args: list[dict[str, list[Any]]],
+        shared: dict[str, Any],
+        device: wp.Device,
+        requires_grad: bool,
+    ) -> tuple[TransmissionBase, list[Any], list[Any]]:
+        """Construct the transmission of a group of actuators at ModelBuilder.finalize.
+
+        Args:
+            builder: The builder.
+            model: The model being finalized.
+            indices: The *index* of each actuator that ModelBuilder.add_actuator stored.
+            pos_indices: The *pos_index* of each actuator.
+            args: The per-joint parameters of each actuator.
+            shared: The shared parameters.
+            device: Warp device.
+            requires_grad: Whether the arrays need gradients.
+
+        Returns:
+            The transmission and the *indices* and *pos_indices* of the actuators.
+        """
+        arrays = {
+            key: wp.array(
+                np.asarray([actuator[key] for actuator in args], dtype=np.float32).T.copy(),
+                dtype=wp.float32,
+                device=device,
+                requires_grad=requires_grad,
+            )
+            for key in (args[0] if args else ())
+        }
+        return cls(**arrays, **shared), indices, pos_indices
 
     def finalize(self, device: wp.Device, num_actuators: int, num_joints: int, requires_grad: bool = False) -> None:
         """Called by :class:`~newton.actuators.Actuator` after construction.
@@ -89,13 +201,19 @@ class TransmissionBase:
     ) -> None:
         """Accumulate the mapped effort into the output arrays.
 
-        Receives the joint state of the step, so a transmission whose ratios
-        depend on the pose can evaluate them where the effort acts. The
-        positions are the simulation's, even with a sensor.
+        Receives the state of the step, read from ``state_pos_attr`` and
+        ``state_vel_attr`` of :class:`~newton.actuators.Actuator`, so a
+        transmission whose ratios depend on the pose can evaluate them where
+        the effort acts. The positions are the simulation's, even with a
+        sensor. State it always needs, whatever those attributes, it declares
+        in :attr:`custom_state_inputs`.
 
         Args:
-            positions: Joint positions [m or rad].
-            velocities: Joint velocities [m/s or rad/s].
+            positions: Joint positions [m or rad], or ``None`` if the actuator
+                reads none, e.g. with
+                :attr:`FeedbackSpace.ACTUATOR <newton.actuators.FeedbackSpace.ACTUATOR>`.
+            velocities: Joint velocities [m/s or rad/s], or ``None`` if the
+                actuator reads none.
             pos_indices: Index of each joint of each actuator into
                 *positions*, shape ``(joints, N)``.
             dof_indices: DOF of each joint of each actuator, shape

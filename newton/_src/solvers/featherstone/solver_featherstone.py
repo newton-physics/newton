@@ -23,7 +23,7 @@ from ..semi_implicit.kernels_particle import (
     eval_tetrahedra_forces,
     eval_triangle_forces,
 )
-from ..solver import SolverBase, warn_unsupported_friction_modes
+from ..solver import SolverBase, external_body_wrenches, warn_unsupported_friction_modes
 from . import kernels
 from .kernels import (
     accumulate_free_distance_joint_f_to_body_force,
@@ -123,7 +123,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         in world frame at the COM), matching the wrench-transmitted-through-
         the-inbound-joint convention used by :class:`~newton.solvers.SolverMuJoCo`'s
         ``cfrc_int``. In equilibrium this reaction counters all forces acting
-        on the body's subtree (gravity, contacts, ``State.body_f``, and the
+        on the body's subtree (gravity, contacts, :attr:`~newton.Control.body_f`, and the
         net effect of :attr:`~newton.Control.joint_f`) by Newton's third law.
 
         Free-floating roots (bodies whose only inbound joint is FREE) are
@@ -701,7 +701,11 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
 
             if state_in.body_count:
                 body_f = state_aug.body_f_ext
-                wp.copy(body_f, state_in.body_f)
+                src = external_body_wrenches(state_in, control, out=body_f)
+                if src is None:
+                    body_f.zero_()
+                elif src is not body_f:
+                    wp.copy(body_f, src)
                 if model.joint_count:
                     wp.launch(
                         accumulate_free_distance_joint_f_to_body_force,

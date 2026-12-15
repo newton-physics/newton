@@ -354,16 +354,14 @@ def test_rigid_tau_external_wrench(test, device):
 
     def rollout_loss(wrench64=None, q64=None):
         """One eager solver step under the wrench; returns the hinge-velocity probe loss."""
-        # a fresh state's force buffers are already zero - clear_forces()
-        # must NOT be called after the assign (it would zero the wrench)
         st0 = model.state()
         st1 = model.state()
         if q64 is not None:
             st0.joint_q.assign(q64.astype(np.float32))
         f = np.zeros((model.body_count, 6), dtype=np.float32)
         f[BODY] = (WRENCH if wrench64 is None else wrench64).astype(np.float32)
-        st0.body_f.assign(f)
         ctrl = model.control()
+        ctrl.body_f.assign(f)
         solver.step(st0, st1, ctrl, None, SIM_DT)
         # loss on a HINGE dof velocity: the gradient must flow through
         # eval_rigid_tau's tau path (a root-body twist loss can bypass it -
@@ -376,15 +374,15 @@ def test_rigid_tau_external_wrench(test, device):
     st1 = model.state(requires_grad=True)
     f0 = np.zeros((model.body_count, 6), dtype=np.float32)
     f0[BODY] = WRENCH.astype(np.float32)
-    st0.body_f.assign(f0)
     ctrl = model.control(requires_grad=True)
+    ctrl.body_f.assign(f0)
     loss = wp.zeros(1, dtype=wp.float32, requires_grad=True, device=device)
     tape = wp.Tape()
     with tape:
         solver.step(st0, st1, ctrl, None, SIM_DT)
         wp.launch(_joint_qd_loss_kernel, dim=1, inputs=[st1.joint_qd, loss], device=device)
     tape.backward(loss)
-    ana = st0.body_f.grad.numpy().astype(np.float64)[BODY]
+    ana = ctrl.body_f.grad.numpy().astype(np.float64)[BODY]
     ana_q = st0.joint_q.grad.numpy().astype(np.float64).copy()
     tape.zero()
 

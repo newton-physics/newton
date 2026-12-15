@@ -419,13 +419,14 @@ class Example:
     def simulate(self):
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
+            self.control.body_f.zero_()
             wp.launch(
                 kernel=_apply_gizmo_force,
                 dim=1,
                 inputs=(
                     self.state_0.body_q,
                     self.state_0.body_qd,
-                    self.state_0.body_f,
+                    self.control.body_f,
                     self.model.body_mass,
                     self._pick_target,
                     self.pick_stiffness,

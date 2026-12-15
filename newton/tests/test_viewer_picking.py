@@ -200,11 +200,11 @@ class TestPickingSetup(unittest.TestCase):
         state = model.state()
         picking = Picking(model)
 
-        state.body_f.zero_()
+        state._body_f.zero_()
         picking.apply_force(state)
 
         # No body picked -> no force applied
-        forces = state.body_f.numpy()
+        forces = state._body_f.numpy()
         assert_np_equal(forces, np.zeros_like(forces), tol=1e-9)
 
     def test_apply_force_when_picking(self):
@@ -221,10 +221,10 @@ class TestPickingSetup(unittest.TestCase):
 
         # Move target by updating with a ray offset from center so target != attachment point
         picking.update(wp.vec3(0.5, 0.0, -2.0), wp.vec3(0.0, 0.0, 1.0))
-        state.body_f.zero_()
+        state._body_f.zero_()
         picking.apply_force(state)
 
-        forces = state.body_f.numpy()
+        forces = state._body_f.numpy()
         self.assertEqual(forces.shape[0], model.body_count)
         self.assertFalse(np.allclose(forces[0], np.zeros(6), atol=1e-9))
 
@@ -271,11 +271,11 @@ def test_picking_setup_device(test: TestPickingSetup, device):
 
     # update and apply_force should not crash
     picking.update(ray_start, ray_dir)
-    state.body_f.zero_()
+    state._body_f.zero_()
     picking.apply_force(state)
 
     # The target is the pick point and the body is at rest, so the spring applies no wrench.
-    assert_np_equal(state.body_f.numpy()[0], np.zeros(6), tol=1.0e-6)
+    assert_np_equal(state._body_f.numpy()[0], np.zeros(6), tol=1.0e-6)
 
     picking.release()
     test.assertFalse(picking.is_picking())
@@ -287,9 +287,9 @@ def _apply_picking_target(
 ) -> np.ndarray:
     """Apply one picking step and return the controller wrench."""
     picking.pick_target = wp.vec3(*target)
-    state.body_f.zero_()
+    state._body_f.zero_()
     picking.apply_force(state)
-    return state.body_f.numpy()[body].copy()
+    return state._body_f.numpy()[body].copy()
 
 
 def _pin_felt_mass(picking: Picking, mass: float) -> None:

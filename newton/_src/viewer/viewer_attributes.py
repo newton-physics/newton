@@ -69,6 +69,8 @@ def component_attributes(
         # Custom assignments are authoritative, even though their seed lives on Model.
         if spec.assignment is not None and spec.assignment != component:
             continue
+        if name in getattr(type(owner), "_DEPRECATED_ATTRIBUTES", ()):
+            continue
         parent, attribute, value = resolve_attribute(owner, name)
         if value is None:
             continue

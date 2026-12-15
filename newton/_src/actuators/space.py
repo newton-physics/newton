@@ -13,6 +13,15 @@ class OutputSpace(StrEnum):
     """Dimensionless signed duty, converted to voltage by the actuator."""
 
 
+class FeedbackSpace(StrEnum):
+    """Space of the position and velocity an actuator gets for its control."""
+
+    TRANSMISSION = "transmission"
+    """Joint or body state from ``sim_state``, which the transmission maps onto the actuator coordinate."""
+    ACTUATOR = "actuator"
+    """One position and velocity per actuator from ``sim_control``, e.g. a measured rotor speed."""
+
+
 def _validate_spaces(output_space, clamp_spaces, has_motor):
     """Reject mixed modeling paths before allocating or stepping components."""
     expected = OutputSpace.DUTY if has_motor else OutputSpace.EFFORT

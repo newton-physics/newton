@@ -53,7 +53,7 @@ def test_floating_body(
     solver = solver_fn(model)
 
     state_0, state_1 = model.state(), model.state()
-    control = model.control() if use_control else None
+    control = model.control()
 
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
@@ -79,8 +79,7 @@ def test_floating_body(
     if use_control:
         control.joint_f.assign(wrench)
     else:
-        state_0.body_f.assign(wrench)
-        state_1.body_f.assign(wrench)
+        control.body_f.assign(wrench)
 
     for _ in range(1):
         solver.step(state_0, state_1, control, None, sim_dt)
@@ -126,6 +125,7 @@ def test_3d_articulation(test: TestBodyForce, device, solver_fn, test_angular, u
     for control_dim in range(3):
         solver = solver_fn(model)
         state_0, state_1 = model.state(), model.state()
+        control = model.control()
 
         if test_angular:
             control_idx = control_dim + 3
@@ -136,13 +136,12 @@ def test_3d_articulation(test: TestBodyForce, device, solver_fn, test_angular, u
 
         input = np.zeros(model.body_count * 6, dtype=np.float32)
         input[control_idx] = 1000.0
-        state_0.body_f.assign(input)
-        state_1.body_f.assign(input)
+        control.body_f.assign(input)
 
         sim_dt = 1.0 / 10.0
 
         for _ in range(1):
-            solver.step(state_0, state_1, None, None, sim_dt)
+            solver.step(state_0, state_1, control, None, sim_dt)
             state_0, state_1 = state_1, state_0
 
         if not isinstance(solver, newton.solvers.SolverMuJoCo | newton.solvers.SolverFeatherstone):
@@ -377,7 +376,7 @@ def test_force_no_rotation(test, device, solver_fn, use_control=False):
     model = builder.finalize(device=device)
     solver = solver_fn(model)
     state_0, state_1 = model.state(), model.state()
-    control = model.control() if use_control else None
+    control = model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
     force_magnitude = 10.0
@@ -388,17 +387,13 @@ def test_force_no_rotation(test, device, solver_fn, use_control=False):
     if use_control:
         control.joint_f.assign(wrenches.reshape(-1))
     else:
-        state_0.body_f.assign(wrenches)
-        state_1.body_f.assign(wrenches)
+        control.body_f.assign(wrenches)
 
     sim_dt = 0.01
     num_steps = 5
     for _ in range(num_steps):
         solver.step(state_0, state_1, control, None, sim_dt)
         state_0, state_1 = state_1, state_0
-        if not use_control:
-            state_0.body_f.assign(wrenches)
-            state_1.body_f.assign(wrenches)
 
     masses = model.body_mass.numpy()
     velocities = state_0.body_qd.numpy()
@@ -429,7 +424,7 @@ def test_combined_force_torque(test, device, solver_fn, use_control=False):
     model = builder.finalize(device=device)
     solver = solver_fn(model)
     state_0, state_1 = model.state(), model.state()
-    control = model.control() if use_control else None
+    control = model.control()
     newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
 
     force_magnitude = 10.0
@@ -441,17 +436,13 @@ def test_combined_force_torque(test, device, solver_fn, use_control=False):
     if use_control:
         control.joint_f.assign(wrenches.reshape(-1))
     else:
-        state_0.body_f.assign(wrenches)
-        state_1.body_f.assign(wrenches)
+        control.body_f.assign(wrenches)
 
     sim_dt = 0.01
     num_steps = 10
     for _ in range(num_steps):
         solver.step(state_0, state_1, control, None, sim_dt)
         state_0, state_1 = state_1, state_0
-        if not use_control:
-            state_0.body_f.assign(wrenches)
-            state_1.body_f.assign(wrenches)
 
     masses = model.body_mass.numpy()
     inertias = model.body_inertia.numpy()

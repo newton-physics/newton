@@ -2591,7 +2591,7 @@ def compute_body_parent_f(
     * ``body_ft_s``                          (accumulated descendant wrenches)
     * ``body_f_ext``                         (external + contact wrenches in
       the public convention: world-frame force, torque referenced to the
-      body COM -- ``State.body_f`` plus contact and FREE/DISTANCE wrenches)
+      body COM -- ``Control.body_f`` and ``State.body_f`` plus contact and FREE/DISTANCE wrenches)
 
     ``body_f_s`` and ``body_ft_s`` are in Featherstone's internal solve
     frame, but ``body_f_ext`` is not, so this kernel applies the same

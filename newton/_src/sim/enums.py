@@ -125,7 +125,7 @@ class StateFlags(IntEnum):
     """Indicates particle velocities: ``State.particle_qd``."""
 
     BODY_F = 1 << 6
-    """Indicates rigid-body force inputs: ``State.body_f``."""
+    """Indicates rigid-body force inputs: ``Control.body_f`` and the deprecated ``State.body_f``."""
 
     PARTICLE_F = 1 << 7
     """Indicates particle force inputs: ``State.particle_f``."""

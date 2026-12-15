@@ -43,8 +43,10 @@ def _transmission_fixed_state_kernel(
     q = float(0.0)
     qd = float(0.0)
     for j in range(dof_indices.shape[0]):
-        q += gear[j, i] * positions[pos_indices[j, i]]
-        qd += gear[j, i] * velocities[dof_indices[j, i]]
+        if positions:
+            q += gear[j, i] * positions[pos_indices[j, i]]
+        if velocities:
+            qd += gear[j, i] * velocities[dof_indices[j, i]]
     output_positions[i] = q
     output_velocities[i] = qd
 

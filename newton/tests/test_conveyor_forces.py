@@ -147,8 +147,8 @@ def run_conveyor(
 
     for f in range(frames):
         for _ in range(substeps):
-            state_0.clear_forces()
-            conveyor.apply(state_0)
+            control.body_f.zero_()
+            conveyor.apply(control)
             collision_pipeline.collide(state_0, contacts)
             solver.step(state_0, state_1, control, contacts, sim_dt, observables=solver_observables)
             conveyor.update(contacts, solver_observables, state_1, sim_dt)
@@ -255,8 +255,8 @@ def run_multi_belt(device, solver_name, belts, box_xy, *, box_half=(0.45, 0.2, 0
 
     for f in range(frames):
         for _ in range(substeps):
-            state_0.clear_forces()
-            conveyor.apply(state_0)
+            control.body_f.zero_()
+            conveyor.apply(control)
             collision_pipeline.collide(state_0, contacts)
             solver.step(state_0, state_1, control, contacts, sim_dt, observables=solver_observables)
             conveyor.update(contacts, solver_observables, state_1, sim_dt)

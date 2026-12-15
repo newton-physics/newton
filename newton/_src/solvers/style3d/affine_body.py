@@ -321,7 +321,14 @@ class AffineBody:
             device=self.model.device,
         )
 
-    def to_internal_state(self, state: State, x: wp.array[wp.vec3], x_inertia: wp.array[wp.vec3], dt: float) -> None:
+    def to_internal_state(
+        self,
+        state: State,
+        body_f: wp.array[wp.spatial_vector],
+        x: wp.array[wp.vec3],
+        x_inertia: wp.array[wp.vec3],
+        dt: float,
+    ) -> None:
         """Write current affine coordinates and inertial targets for a positive time step."""
         wp.launch(
             body_to_affine_kernel,
@@ -329,7 +336,7 @@ class AffineBody:
             inputs=[
                 state.body_q,
                 state.body_qd,
-                state.body_f,
+                body_f,
                 self.model.body_com,
                 self.model.body_inertia,
                 self.model.body_inv_mass,

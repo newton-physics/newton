@@ -550,7 +550,7 @@ class Example:
         self.tape.backward()
 
     def update_drone(self, drone: Drone, solver) -> None:
-        drone.state.clear_forces()
+        drone.control.body_f.zero_()
 
         wp.launch(
             interpolate_control_linear,
@@ -577,13 +577,13 @@ class Example:
                 drone.state.body_q,
                 drone.model.body_com,
             ),
-            outputs=(drone.state.body_f,),
+            outputs=(drone.control.body_f,),
         )
 
         solver.step(
             drone.state,
             drone.next_state,
-            None,
+            drone.control,
             None,
             self.sim_dt,
         )

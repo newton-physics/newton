@@ -506,6 +506,14 @@ See :ref:`passive-joint-springs` for details.
      - |yes|
      - |yes|
      - |yes|
+   * - :attr:`~newton.Control.body_f` (external body wrenches)
+     - |yes|
+     - |yes|
+     - |yes|
+     - |yes|
+     - |yes|
+     - |yes|
+     - |yes|
 
 **Constraints**
 
@@ -655,28 +663,34 @@ not capturable.
 External Forces
 ---------------
 
-:attr:`State.body_f <newton.State.body_f>` and
+:attr:`Control.body_f <newton.Control.body_f>` and
 :attr:`State.particle_f <newton.State.particle_f>` hold external forces that the
-caller applies. Every solver reads them from ``state_in`` and never writes them
-in ``state_in`` or ``state_out``; contact, joint, and elastic forces are
-accumulated in solver-owned buffers. Forces therefore persist until the caller
-clears them, so a force written once can act on every substep of a frame, and
-double-buffered states may share their force arrays:
+caller applies. Every solver reads them from ``control`` and ``state_in`` and
+never writes them; contact, joint, and elastic forces are accumulated in
+solver-owned buffers. Forces therefore persist until the caller clears them, so
+a force written once can act on every substep of a frame, and double-buffered
+states may share their particle force arrays:
 
 .. code-block:: python
 
-    state_1.body_f = state_0.body_f
     state_1.particle_f = state_0.particle_f
 
+    control.body_f.zero_()
     state_0.clear_forces()
-    apply_external_forces(state_0)  # written once per frame
+    apply_external_forces(control, state_0)  # written once per frame
     for _ in range(sim_substeps):
         solver.step(state_0, state_1, control, contacts, sim_dt)
         state_0, state_1 = state_1, state_0
 
-Forces that are recomputed every substep, such as viewer picking forces, still
-call :meth:`State.clear_forces() <newton.State.clear_forces>` before they are
-reapplied on each substep.
+Forces that are recomputed every substep are cleared before they are reapplied
+on each substep: viewer picking forces with
+:meth:`State.clear_forces() <newton.State.clear_forces>`, and wrenches the
+caller writes to ``control.body_f`` with ``control.body_f.zero_()``.
+
+.. deprecated:: 1.10
+   :attr:`State.body_f <newton.State.body_f>` is deprecated in favor of
+   :attr:`Control.body_f <newton.Control.body_f>`. Solvers still apply wrenches
+   written to ``state_in.body_f`` in addition to ``control.body_f``.
 
 .. _Differentiability:
 

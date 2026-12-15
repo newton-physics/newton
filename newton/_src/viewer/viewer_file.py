@@ -1400,8 +1400,9 @@ class ViewerFile(ViewerBase):
 
         state_data = self.history[frame_id]
         for name, value_wp in state_data.items():
-            if hasattr(state, name):
-                setattr(state, name, value_wp)
+            attr = "_body_f" if name == "body_f" else name
+            if hasattr(state, attr):
+                setattr(state, attr, value_wp)
 
     def record_model(self, model: Model):
         """Record a reference to the simulation model for later serialization.

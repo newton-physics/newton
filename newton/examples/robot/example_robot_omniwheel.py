@@ -529,6 +529,7 @@ class Example:
         """Advance one frame."""
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
+            self.control.body_f.zero_()
             self.viewer.apply_forces(self.state_0)
             wp.launch(
                 set_ballbot_torques,
@@ -536,7 +537,7 @@ class Example:
                 inputs=[
                     self.state_0.body_q,
                     self.state_0.body_qd,
-                    self.state_0.body_f,
+                    self.control.body_f,
                     self.state_0.joint_qd,
                     self.control.joint_f,
                     self.ballbot_body,

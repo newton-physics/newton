@@ -311,11 +311,11 @@ def test_sleeping_diagonal_dynamics_skip_is_exact(test, device):
     for step in range(500):
         for run in runs:
             solver, pipeline, contacts, state, out, control = run
-            state.clear_forces()
+            control.body_f.zero_()
             if 300 <= step < 306:
-                forces = state.body_f.numpy()
+                forces = control.body_f.numpy()
                 forces[1, 2] = 50.0
-                state.body_f.assign(forces)
+                control.body_f.assign(forces)
             pipeline.collide(state, contacts)
             solver.step(state, out, control, contacts, 1.0 / 120.0)
             run[3], run[4] = out, state

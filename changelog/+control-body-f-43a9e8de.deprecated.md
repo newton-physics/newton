@@ -1,0 +1,1 @@
+Deprecate `State.body_f` in favor of `Control.body_f`. Solvers still apply wrenches written to `State.body_f` in addition to `Control.body_f`; write external body wrenches to `control.body_f` and clear them with `control.body_f.zero_()` instead of `State.clear_forces()`.

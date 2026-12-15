@@ -347,10 +347,10 @@ class CouplingInterface:
         """Rewind lagged proxy-body feedback, gravity acceleration and external forces
         before the destination solve, so those are not double-counted.
 
-        Implementations may update either ``state.body_qd`` or ``state.body_f``.
+        Implementations may update either ``state.body_qd`` or the state's external body force input.
         """
         del dt
-        if body_local_to_proxy_global.shape[0] == 0 or state.body_f is None:
+        if body_local_to_proxy_global.shape[0] == 0 or state._body_f is None:
             return
 
         model = self.model
@@ -359,7 +359,7 @@ class CouplingInterface:
             dim=body_local_to_proxy_global.shape[0],
             inputs=[
                 body_gravity_acceleration,
-                state.body_f,
+                state._body_f,
                 coupling_forces,
                 body_local_to_proxy_global,
                 model.body_mass,

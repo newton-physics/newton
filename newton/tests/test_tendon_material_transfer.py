@@ -1100,8 +1100,7 @@ def test_oversized_tendon_keeps_sweep_progress(test, device):
                 model, iterations=64, joint_linear_relaxation=0.8, tendon_material_direct=direct
             )
             a, b, control = model.state(), model.state(), model.control()
-            a.body_f.assign(pull)
-            b.body_f.assign(pull)
+            control.body_f.assign(pull)
             for step in range(2):
                 solver.step(a, b, control, None, 1 / 2400)
                 solver.check_tendon_material(b)
@@ -1672,9 +1671,7 @@ def test_stiff_pinhole_body_force_balance(test, device):
                 control = model.control()
                 force = np.zeros((model.body_count, 6), dtype=np.float32)
                 force[slider, 2] = -10.0
-                # Both buffers keep the same external pull.
-                a.body_f.assign(force)
-                b.body_f.assign(force)
+                control.body_f.assign(force)
                 dt = 1 / 2400
                 # Check the cold step and reuse of its persisted material history.
                 for _ in range(2):

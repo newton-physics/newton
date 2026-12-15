@@ -1392,15 +1392,15 @@ class TestAdmmExternalForces(unittest.TestCase):
             state_0.clear_forces()
             wrench = np.zeros((model_b.body_count, 6), dtype=np.float32)
             wrench[body_idx, 2] = upward_force  # linear z
-            state_0.body_f = wp.array(wrench, dtype=wp.spatial_vector, device=model_b.device)
+            state_0._body_f = wp.array(wrench, dtype=wp.spatial_vector, device=model_b.device)
             # Distinct output-state sentinels: solvers never write force inputs in either state.
-            state_1.body_f.assign(output_body_f)
+            state_1._body_f.assign(output_body_f)
             state_1.particle_f.assign(output_particle_f)
             collision_pipeline.collide(state_0, contacts)
             solver_b.step(state_0, state_1, control, contacts, 1.0 / 60.0)
-            np.testing.assert_array_equal(state_0.body_f.numpy(), wrench)
+            np.testing.assert_array_equal(state_0._body_f.numpy(), wrench)
             np.testing.assert_array_equal(state_0.particle_f.numpy(), 0.0)
-            np.testing.assert_array_equal(state_1.body_f.numpy(), output_body_f)
+            np.testing.assert_array_equal(state_1._body_f.numpy(), output_body_f)
             np.testing.assert_array_equal(state_1.particle_f.numpy(), output_particle_f)
             state_0, state_1 = state_1, state_0
         z_with_force = state_0.body_q.numpy()[0, 2]
@@ -1411,6 +1411,32 @@ class TestAdmmExternalForces(unittest.TestCase):
             f"external body_f didn't reach MuJoCo: baseline z={z_baseline:.4f}, "
             f"with 5g upward force z={z_with_force:.4f}",
         )
+
+    def test_control_body_f_matches_state_body_f(self):
+        """``Control.body_f`` reaches the sub-solvers exactly like the deprecated state input."""
+
+        def simulate(use_control):
+            model, rs, re, _ = _build_cloth_rigid_scene(rigid_pos=(0.0, 0.0, 5.0))
+            solver = _make_solver(model, rs, re, admm_iters=2)
+            state_0, state_1 = model.state(), model.state()
+            collision_pipeline = newton.CollisionPipeline(model)
+            contacts = collision_pipeline.contacts()
+            control = model.control()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
+            wrench = np.zeros((model.body_count, 6), dtype=np.float32)
+            wrench[rs, 2] = 5.0 * float(model.body_mass.numpy()[rs]) * 9.81
+            for _ in range(3):
+                state_0.clear_forces()
+                (control.body_f if use_control else state_0._body_f).assign(wrench)
+                collision_pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, 1.0 / 60.0)
+                state_0, state_1 = state_1, state_0
+            return state_0.body_q.numpy(), state_0.body_qd.numpy()
+
+        q_state, qd_state = simulate(use_control=False)
+        q_control, qd_control = simulate(use_control=True)
+        np.testing.assert_allclose(q_control, q_state, rtol=1.0e-5, atol=1.0e-5)
+        np.testing.assert_allclose(qd_control, qd_state, rtol=1.0e-5, atol=1.0e-5)
 
 
 class TestAdmmCollisionDetection(unittest.TestCase):

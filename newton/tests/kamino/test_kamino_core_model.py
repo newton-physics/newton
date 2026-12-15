@@ -993,7 +993,7 @@ class TestStateControlConversions(NewtonTestCase):
         self.assertEqual(state_kamino.q_i.size, model_kamino.size.sum_of_num_bodies)
         # NOTE: Check ptr due to conversion from wp.spatial_vectorf
         self.assertIs(state_kamino.u_i.ptr, state_newton.body_qd.ptr)
-        self.assertIs(state_kamino.w_i_e.ptr, state_newton.body_f.ptr)
+        self.assertIs(state_kamino.w_i_e.ptr, state_newton._body_f.ptr)
         self.assertIs(state_kamino.w_i.ptr, state_newton.body_f_total.ptr)
         # NOTE: Check that arrays are the same because these should be pure references
         self.assertIs(state_kamino.q_i, state_newton.body_q)
@@ -1010,7 +1010,7 @@ class TestStateControlConversions(NewtonTestCase):
         self.assertEqual(state_newton_converted.body_q.size, model_newton.body_count)
         # NOTE: Check ptr due to conversion from wp.spatial_vectorf
         self.assertIs(state_newton_converted.body_qd.ptr, state_kamino.u_i.ptr)
-        self.assertIs(state_newton_converted.body_f.ptr, state_kamino.w_i_e.ptr)
+        self.assertIs(state_newton_converted._body_f.ptr, state_kamino.w_i_e.ptr)
         self.assertIs(state_newton_converted.body_f_total.ptr, state_kamino.w_i.ptr)
         # NOTE: Check that arrays are the same because these should be pure references
         self.assertIs(state_newton_converted.body_q, state_kamino.q_i)

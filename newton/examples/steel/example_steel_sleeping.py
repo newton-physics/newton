@@ -193,13 +193,14 @@ class Example:
         """Launch one rendered frame of substeps; ``capture()`` records it into the CUDA graph."""
         for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
+            self.control.body_f.zero_()
             self.viewer.apply_forces(self.state_0)
             if substep == 0:
                 wp.launch(
                     apply_kick,
                     dim=1,
                     inputs=[self.frame_index, KICK_FRAME, self.block, self.kick_force],
-                    outputs=[self.state_0.body_f],
+                    outputs=[self.control.body_f],
                 )
             self.collision_pipeline.collide(self.state_0, self.contacts)
             # Only the last substep's flags are rendered.

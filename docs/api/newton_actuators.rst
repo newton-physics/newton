@@ -44,6 +44,7 @@ construction.
    CommandInterfaceBase
    CommandInterfaceDelay
    ComponentKind
+   FeedbackSpace
    JointSpaceResponse
    MotorDC
    OutputSpace
@@ -54,6 +55,7 @@ construction.
    TransmissionBase
    TransmissionDirect
    TransmissionFixed
+   TransmissionSite
 
 .. rubric:: Functions
 
