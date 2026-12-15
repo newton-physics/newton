@@ -258,7 +258,7 @@ from .kernels import (
     warp_momentum,
     zero_unattached_parent_wrenches,
 )
-from .local_d6 import LocalD6
+from .local_d6 import LocalD6, mixed_tree_batch
 from .runtime_slots import apply_membership, preserve_inactive
 from .sleeping import _publish_body_awake, _SleepState
 from .sparse_contact import (
@@ -12922,6 +12922,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_tree_arts[0] = wp.array(np.concatenate(generic), dtype=int, device=model.device)
 
         self._mixed_tree_caps = ()
+        self._mixed_impulse_arts = None
         if self._local_joints is not None:
             # Factor, response and sweep kernels read each tree's joint range.
             # Use one batch per arithmetic path with room for its longest tree.
@@ -12949,6 +12950,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             if model.device.is_cuda and len(trees) > 1 and multi <= 64 and 4 * words <= _PROPAGATION_TREE_SHARED_BYTES:
                 self._mixed_tree_caps = (scalar, floating, multi)
                 kinds = {key: 2 if key == 0 else int(self._propagation_free_root_tree[key]) for key in trees}
+                # Warm starts and contact sweeps can share the mixed D6 kernel.
+                # Factor and response kernels still require separate batches.
+                self._mixed_impulse_arts = mixed_tree_batch(trees, kinds, model.device)
             self._local_joints.batch_trees(keys, model.device, kinds)
 
         if self._solve_mode == "colored" and model.device.is_cuda:
@@ -14071,7 +14075,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 block_dim=32 * wpb,
                 device=model.device,
             )
-        for size, arts in (self._propagation_tree_arts if tree_groups is None else tree_groups).items():
+        if tree_groups is None:
+            tree_groups = self._mixed_impulse_arts or self._propagation_tree_arts
+        for size, arts in tree_groups.items():
             n_arts = len(arts)
             tree_inputs = [
                 self._propagation_starts,

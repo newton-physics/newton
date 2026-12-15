@@ -724,6 +724,12 @@ def _add_wrenches(
             wp.atomic_add(wrenches, body, wp.spatial_vector(force, torque + wp.cross(offset, force)))
 
 
+def mixed_tree_batch(trees, kinds, device):
+    """Pack one (articulation, kernel kind) per warp for the mixed impulse kernel."""
+    entries = [(art, kinds[key]) for key, batch in trees.items() for art in batch]
+    return {-1: wp.array(entries, dtype=wp.vec2i, device=device)}
+
+
 class LocalD6:
     """Color authored joints once, preserving stable slots across enable/disable edits."""
 
@@ -861,9 +867,7 @@ class LocalD6:
             for size, arts in by_size.items():
                 trees.setdefault(keys[size], []).extend(arts)
             if kinds and len(trees) > 1:
-                # Negative key selects the mixed kernel. One warp owns each tree.
-                entries = [(art, kinds[key]) for key, batch in trees.items() for art in batch]
-                groups = {-1: wp.array(entries, dtype=wp.vec2i, device=device)}
+                groups = mixed_tree_batch(trees, kinds, device)
             else:
                 groups = {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()}
             self.schedule[i] = (start, count, groups, colors)

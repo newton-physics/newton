@@ -1303,6 +1303,11 @@ class TestSteelLargeWorld(unittest.TestCase):
             self.assertAlmostEqual(float(z.body_qd.numpy()[hinge, 5]), 0.0, places=5)
             self.assertAlmostEqual(float(z.body_qd.numpy()[tip, 3]), 0.0, places=5)
             results.append(np.concatenate((z.joint_qd.numpy(), z.body_qd.numpy().ravel())))
+            if kind == "auto":
+                # The full contact sweep should also issue one launch for all four trees.
+                with patch.object(wp, "launch_tiled", wraps=wp.launch_tiled) as launch:
+                    solver._propagation_propagate_impulses()
+                self.assertEqual(launch.call_count, 1)
         self.assertGreater(np.linalg.norm(results[0]), 1e-5)
         np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-5)
 
