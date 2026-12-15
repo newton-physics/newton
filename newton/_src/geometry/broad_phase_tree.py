@@ -193,12 +193,18 @@ def _morton_keys(
     i = wp.tid()
     shape = shape_index[i]
     code = wp.uint64(0)
+    # An invalid sweep can pass every separating-axis comparison and flood
+    # the mesh midphase. Keep its world slot empty, as for inactive shapes.
+    values[i] = -1
     if shape < active_count:
+        center = _center(shape, lower, upper, displacement)
+        valid = wp.isfinite(center)
+        if valid:
+            values[i] = shape
         low = bounds[0]
         extent = wp.max(-bounds[1] - low)
         # With no spatial extent, sort by world alone.
-        if extent > 0.0:
-            center = _center(shape, lower, upper, displacement)
+        if valid and extent > 0.0:
             scale = float(1 << _AXIS_BITS) / wp.max(extent, 1.0e-6)
             code = (
                 (_spread_bits(_quantize(center[0], low[0], scale)) << wp.uint64(2))
@@ -207,7 +213,6 @@ def _morton_keys(
             )
     # Inactive shapes retain their slots in the world run without reading an AABB.
     keys[i] = (wp.uint64(shape_run[shape]) << wp.uint64(3 * _AXIS_BITS)) | code
-    values[i] = i
 
 
 @wp.func
@@ -236,14 +241,12 @@ def _leaf_bounds(
 
 @wp.kernel
 def _write_leaves(
-    shape_index: wp.array[wp.int32],
     sorted_values: wp.array[wp.int32],
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     gap: wp.array[float],
     displacement: wp.array[wp.vec3],
     leaf_count: int,
-    active_count: int,
     nodes: wp.array[_TreeNode],
     leaf_shape: wp.array[wp.int32],
 ):
@@ -257,9 +260,7 @@ def _write_leaves(
     record.last_leaf = -1
     shape = wp.int32(-1)
     if slot < leaf_count:
-        shape = shape_index[sorted_values[slot]]
-    if shape >= active_count:
-        shape = -1
+        shape = sorted_values[slot]
     if shape >= 0:
         low, high = _leaf_bounds(shape, lower, upper, gap, displacement)
         record.lower = low
@@ -552,14 +553,12 @@ class _BroadPhaseImplicitTree:
             _write_leaves,
             dim=self._leaf_base,
             inputs=[
-                self.world_index_map,
                 self._values,
                 shape_lower,
                 shape_upper,
                 shape_gap,
                 shape_displacement,
                 self._leaf_count,
-                shape_count,
                 self._nodes,
                 self._leaf_shape,
             ],

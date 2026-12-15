@@ -375,6 +375,23 @@ class TestBroadPhase(unittest.TestCase):
                     self.assertEqual(len(actual), len(expected))
                     self.assertEqual({tuple(pair) for pair in actual}, expected)
 
+    def test_tree_skips_invalid_bounds(self):
+        """An invalid pose must not send spurious mesh pairs to the narrow phase."""
+        for device in get_test_devices():
+            with self.subTest(device=device):
+                worlds = wp.zeros(3, dtype=wp.int32, device=device)
+                bounds = np.zeros((3, 3), dtype=np.float32)
+                bounds[1] = np.nan
+                lower = wp.array(bounds, dtype=wp.vec3, device=device)
+                upper = wp.array(bounds + 1.0, dtype=wp.vec3, device=device)
+                groups = wp.ones(3, dtype=wp.int32, device=device)
+                pairs = wp.empty(6, dtype=wp.vec2i, device=device)
+                count = wp.zeros(1, dtype=wp.int32, device=device)
+                tree = _BroadPhaseImplicitTree(worlds)
+                motion = wp.array(bounds, dtype=wp.vec3, device=device)
+                tree.launch(lower, upper, None, groups, 3, pairs, count, shape_displacement=motion)
+                np.testing.assert_array_equal(pairs.numpy()[: int(count.numpy()[0])], [[0, 2]])
+
     def test_tree_accepts_sparse_world_ids(self):
         """Keep sparse worlds isolated and pair each one with global shapes."""
         device = wp.get_device()
