@@ -806,6 +806,92 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(forced_collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(forced_collision_flags & ShapeFlags.VISIBLE)
 
+    def test_fixed_joint_chains_filter_like_mujoco_weld_bodies(self):
+        """Bodies joined by fixed joints act as one weld body for contact filtering, as in MuJoCo."""
+        mjcf = """<mujoco>
+  <worldbody>
+    <geom name="floor" type="plane" size="1 1 0.1"/>
+    <body name="wrist" pos="0 0 0.5">
+      <joint name="hinge" type="hinge" axis="0 0 1"/>
+      <geom name="wrist_geom" type="capsule" size="0.03 0.05"/>
+      <body name="mount_a" pos="0.03 0 0">
+        <geom name="mount_a_geom" type="box" size="0.01 0.01 0.01"/>
+      </body>
+      <body name="mount_b" pos="0.04 0 0">
+        <geom name="mount_b_geom" type="box" size="0.01 0.01 0.01"/>
+      </body>
+      <body name="finger" pos="0 0.02 -0.05">
+        <joint name="slide" type="slide" axis="0 1 0"/>
+        <geom name="finger_geom" type="box" size="0.01 0.01 0.02"/>
+        <body name="pad" pos="0 0 -0.03">
+          <geom name="pad_geom" type="box" size="0.01 0.005 0.01"/>
+        </body>
+      </body>
+      <body name="other_finger" pos="0 -0.02 -0.05">
+        <joint name="slide2" type="slide" axis="0 1 0"/>
+        <geom name="other_geom" type="box" size="0.01 0.01 0.02"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>"""
+
+        def filtered(filter_parent=True):
+            builder = newton.ModelBuilder()
+            builder.default_shape_cfg.collision_filter_parent = filter_parent
+            builder.add_mjcf(mjcf)
+            model = builder.finalize(device="cpu")
+            index = {label.rsplit("/", 1)[-1]: i for i, label in enumerate(model.shape_label)}
+            pairs = model.shape_collision_filter_pairs
+
+            def pair(a, b):
+                i, j = index[a], index[b]
+                return (min(i, j), max(i, j)) in pairs
+
+            return pair
+
+        # Opting out of parent filtering leaves every imported pair eligible.
+        pair = filtered(filter_parent=False)
+        self.assertFalse(pair("finger_geom", "wrist_geom"))
+        self.assertFalse(pair("pad_geom", "wrist_geom"))
+        self.assertFalse(pair("mount_a_geom", "mount_b_geom"))
+
+        pair = filtered()
+        # Bodies welded to the same parent belong to one weld body, so they never collide.
+        self.assertTrue(pair("mount_a_geom", "mount_b_geom"))
+        # The finger's weld body (finger + pad) does not collide with its parent weld body (wrist + mounts).
+        self.assertTrue(pair("pad_geom", "wrist_geom"))
+        self.assertTrue(pair("pad_geom", "mount_a_geom"))
+        self.assertTrue(pair("finger_geom", "mount_b_geom"))
+        # Siblings and the world still collide.
+        self.assertFalse(pair("pad_geom", "other_geom"))
+        self.assertFalse(pair("pad_geom", "floor"))
+
+    def test_fixed_base_joint_without_parent_filter_keeps_roots_separate(self):
+        """Roots attached by fixed joints that opt out of parent filtering do not form one weld body."""
+        mjcf = """<mujoco><worldbody>
+  <body name="a"><geom name="a_geom" type="box" size="0.01 0.01 0.01"/></body>
+  <body name="b" pos="0.015 0 0"><geom name="b_geom" type="box" size="0.01 0.01 0.01"/></body>
+</worldbody></mujoco>"""
+        builder = newton.ModelBuilder()
+        base = builder.add_link(label="base")
+        builder.add_shape_box(base, hx=0.05, hy=0.05, hz=0.05, label="base_geom")
+        builder.add_articulation([builder.add_joint_free(base)])
+        builder.add_mjcf(
+            mjcf,
+            parent_body=base,
+            base_joint={"joint_type": newton.JointType.FIXED, "collision_filter_parent": False},
+        )
+        model = builder.finalize(device="cpu")
+        index = {label.rsplit("/", 1)[-1]: i for i, label in enumerate(model.shape_label)}
+        pairs = model.shape_collision_filter_pairs
+
+        def pair(a, b):
+            i, j = index[a], index[b]
+            return (min(i, j), max(i, j)) in pairs
+
+        self.assertFalse(pair("a_geom", "b_geom"))
+        self.assertFalse(pair("a_geom", "base_geom"))
+
     @requires("PIL", "scipy", *MUJOCO_MODULES)
     def test_mujoco_binary_msh_mesh(self):
         """Preserve MSH geometry, normals, and UVs with authored or convex-hull faces."""
@@ -1153,16 +1239,13 @@ class TestImportMjcfBasic(unittest.TestCase):
         # Filter out sites when checking shape material properties (sites don't have these attributes)
         non_site_indices = [i for i, flags in enumerate(builder.shape_flags) if not (flags & ShapeFlags.SITE)]
 
-        # Check ke/kd from nv_humanoid.xml: solref=".015 1"
-        # ke = 1/(0.015^2 * 1^2) ≈ 4444.4, kd = 2/0.015 ≈ 133.3
-        # MJCF-specified solref overrides user defaults (like friction does).
-        # The same authored ``solref`` is also stored verbatim in the
+        # nv_humanoid.xml authors solref=".015 1". It is stored verbatim in the
         # ``mujoco.solref`` custom attribute (with ``solref_mode`` =
-        # ``SOLREF_MODE_RAW``); the MuJoCo solver consults that raw value
-        # for ``SOLREF_MODE_RAW`` shapes so the ``shape_material_ke`` value
-        # here remains the legacy back-compat fallback.
-        self.assertTrue(np.allclose(np.array(builder.shape_material_ke)[non_site_indices], 4444.4, rtol=0.01))
-        self.assertTrue(np.allclose(np.array(builder.shape_material_kd)[non_site_indices], 133.3, rtol=0.01))
+        # ``SOLREF_MODE_RAW``) and the MuJoCo solver uses that raw value. Its
+        # per-unit-mass gains are not force-space ke/kd, so
+        # ``shape_material_ke`` / ``shape_material_kd`` keep the user defaults.
+        self.assertTrue(np.allclose(np.array(builder.shape_material_ke)[non_site_indices], 123.0))
+        self.assertTrue(np.allclose(np.array(builder.shape_material_kd)[non_site_indices], 456.0))
 
         # Check friction values from nv_humanoid.xml: friction="1.0 0.05 0.05"
         # mu = 1.0, torsional = 0.05, rolling = 0.05
@@ -6105,12 +6188,11 @@ class TestImportMjcfSolverParams(unittest.TestCase):
         # No solref specified -> Newton defaults: ke=2500 (ShapeConfig.ke), kd=100 (ShapeConfig.kd)
         self.assertAlmostEqual(builder.shape_material_ke[0], 2500.0, places=1)
         self.assertAlmostEqual(builder.shape_material_kd[0], 100.0, places=1)
-        # Custom solref [0.04, 1.0]: ke = 1/(0.04^2 * 1^2) = 625, kd = 2/0.04 = 50
-        self.assertAlmostEqual(builder.shape_material_ke[1], 625.0, places=1)
-        self.assertAlmostEqual(builder.shape_material_kd[1], 50.0, places=1)
-        # Direct mode solref [-1000, -50]: ke = 1000, kd = 50
-        self.assertAlmostEqual(builder.shape_material_ke[2], 1000.0, places=1)
-        self.assertAlmostEqual(builder.shape_material_kd[2], 50.0, places=1)
+        # Authored solref (standard [0.04, 1.0] and direct [-1000, -50]) is not converted:
+        # its per-unit-mass gains (625 / 50 and 1000 / 50) would not be force-space values.
+        for shape in (1, 2):
+            self.assertAlmostEqual(builder.shape_material_ke[shape], 2500.0, places=1)
+            self.assertAlmostEqual(builder.shape_material_kd[shape], 100.0, places=1)
 
         # ``mjc:solref`` is *also* preserved verbatim in the per-shape
         # ``mujoco.solref`` custom attribute. ``mujoco.solref_mode``

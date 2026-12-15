@@ -11,8 +11,6 @@ they remain suitable for graph capture. Kamino contact vectors remain normal-las
 throughout this boundary.
 """
 
-from __future__ import annotations
-
 import math
 from collections.abc import Sequence
 
@@ -1623,6 +1621,8 @@ class LOXProblem:
                     self.contacts.model_max_contacts_host,
                     self.contacts.wid,
                     self.contacts.cid,
+                    self.contacts.gid_AB,
+                    self.model.geoms.type,
                     self.contacts.bid_AB,
                     self.contacts.position_A,
                     self.contacts.position_B,
