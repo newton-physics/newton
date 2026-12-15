@@ -59,6 +59,7 @@ from newton._src.sim.collide import (
     _compute_per_world_shape_pairs_max,
     _count_soft_particle_rigid_contact_pairs,
     _estimate_rigid_contact_max,
+    _estimate_rigid_contact_upper_bound_per_world,
     write_contact,
 )
 from newton._src.solvers.coupled.model_view import ModelView
@@ -3010,6 +3011,47 @@ class TestContactCountEstimator(unittest.TestCase):
         model = self._build_box_scene(num_boxes=2)
         # 2 boxes + plane: 3 pairs * 5 = 15 -> floored to 1000.
         self.assertEqual(_estimate_rigid_contact_max(model), 1000)
+
+    def test_upper_bound_per_world(self):
+        """The per-world bound applies the pair caps and the locality cap to each world."""
+        builder = newton.ModelBuilder()
+        for num_boxes in (25, 2):
+            builder.begin_world()
+            for i in range(num_boxes):
+                b = builder.add_body(xform=wp.transform(wp.vec3(0.5 * float(i), 0.0, 0.5), wp.quat_identity()))
+                builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+            builder.end_world()
+        builder.add_ground_plane()
+        model = builder.finalize(device="cpu")
+
+        # World 0 is capped by locality as in the single-world case; world 1 keeps its 3 pair caps.
+        dense = 25 * _CONVEX_PAIR_MAX_CONTACTS + 25 * _CONVEX_PAIR_MAX_CONTACTS * 20 // 2
+        sparse = 3 * _CONVEX_PAIR_MAX_CONTACTS
+        bound = _estimate_rigid_contact_upper_bound_per_world(model)
+        np.testing.assert_array_equal(bound, [0, dense, sparse])
+
+        # The global minimum of the pipeline estimate is at least the sum of the per-world minima.
+        self.assertLessEqual(int(bound.sum()), _estimate_rigid_contact_max(model))
+
+    def test_upper_bound_per_world_folds_globals(self):
+        """Folding the global shapes into each world keeps their locality budget for the world's pairs."""
+        builder = newton.ModelBuilder()
+        for i in range(13):
+            xform = wp.transform(wp.vec3(0.3 * float(i), 0.0, 0.0), wp.quat_identity())
+            builder.add_shape_box(body=-1, xform=xform, hx=0.1, hy=0.1, hz=0.1)
+        builder.begin_world()
+        b = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()))
+        builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+        builder.end_world()
+        model = builder.finalize(device="cpu")
+
+        # The local box's 13 pairs with the global boxes exceed its own locality budget of 20 // 2 neighbors.
+        pair_caps = 13 * _CONVEX_PAIR_MAX_CONTACTS
+        local_budget = _CONVEX_PAIR_MAX_CONTACTS * 20 // 2
+        np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(model), [0, local_budget])
+        np.testing.assert_array_equal(
+            _estimate_rigid_contact_upper_bound_per_world(model, fold_globals=True), [pair_caps]
+        )
 
 
 def _flat_mesh(cells: int = 2) -> newton.Mesh:
