@@ -1104,6 +1104,46 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertEqual(solver._color_world_offsets.numpy()[-1], m.body_count)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_contact_island_replay(self):
+        """An inactive standalone joint changes the schedule but leaves all stack responses identical."""
+        b = newton.ModelBuilder()
+        b.add_ground_plane()
+        for i in range(1024):
+            pose = wp.transform(wp.vec3(float(i // 8), 0.0, 0.098 + 0.199 * (i % 8)), wp.quat_identity())
+            b.add_shape_box(b.add_body(xform=pose), hx=0.1, hy=0.1, hz=0.1)
+
+        def run(local):
+            if local:
+                b.add_joint_d6(0, 1, enabled=False, collision_filter_parent=False)
+            m = b.finalize(device="cuda:0")
+            pipe = newton.CollisionPipeline(
+                m, broad_phase="sap", rigid_contact_max=32768, deterministic=wp.DeterministicMode.RUN_TO_RUN
+            )
+            contacts = pipe.contacts()
+            solver = SolverSteel(
+                m,
+                substeps=2,
+                articulated_contact_response="propagation",
+                solve_mode="colored",
+                local_d6=local,
+                iterations=4,
+                articulation_constraint_max=32,
+                propagation_constraint_max=131072,
+            )
+            a, z, ctrl = m.state(), m.state(), m.control()
+            pipe.collide(a, contacts)
+            solver.step(a, z, ctrl, contacts, 1.0 / 120)
+            with wp.ScopedCapture(device=m.device) as capture:
+                solver.step(a, z, ctrl, contacts, 1.0 / 120)
+            wp.capture_launch(capture.graph)
+            if local:
+                self.assertGreater(solver._grid_coloring.islands.starts.numpy()[0], 1)
+            return z.body_qd.numpy(), solver._propagation_impulses.numpy()
+
+        for original, scheduled in zip(run(False), run(True), strict=True):
+            np.testing.assert_array_equal(original, scheduled)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_sparse_grid_replay(self):
         # Reserve room for bursts, then change contact membership at fixed graph size.
         b = newton.ModelBuilder()

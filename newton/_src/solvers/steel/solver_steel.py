@@ -43,7 +43,7 @@ from ..constraint_schedule import (
     wide_color_blocks,
 )
 from ..coupled.interface import CouplingInterface
-from ..grid_coloring import GridColoring
+from ..grid_coloring import GridColoring, IslandColors
 from ..solver import SolverBase
 from . import contact_compliance as _contact_compliance
 from ._testing import current_kernel_overrides
@@ -12895,6 +12895,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # wide middle colors off the one-block tail as well.
                 head = 4
                 grouped = False
+                island_start = None
                 if self._world_count == 1 and rows >= 131072 and self._max_contacts_alloc >= 32768:
                     # Dense manifolds can share one work item and one register load per
                     # ordered body pair. Coupled friction and torsion retain their own units.
@@ -12904,6 +12905,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                         and bodies * 4 <= self._max_contacts_alloc <= rows
                         and (model.body_count + 1) ** 2 * self._max_contacts_alloc < 2**63
                     )
+                    # Solve the two widest colors globally. The remaining contacts
+                    # can separate into islands until the next tree or D6 update.
+                    if grouped and self._local_joints is not None and self._friction_anchors_enabled:
+                        island_start = 2
                     self._grid_coloring = GridColoring(
                         min(self._max_contacts_alloc, rows),
                         model.body_count,
@@ -12911,33 +12916,37 @@ class SolverSteel(SolverBase, CouplingInterface):
                         model.device,
                         longest_first=self._propagation_color_order == "longest_first",
                         group_pairs=grouped,
+                        island_start=island_start,
                     )
                     head = min(entries - 2, 24 if grouped else max(8, 4 * rows // bodies))
                 passes = wide_color_blocks(
                     bodies,
                     block_size=32,
-                    parallel_colors=head,
+                    parallel_colors=island_start or head,
                     variable_work=grouped and self._friction_anchors_enabled,
                 )
-                self._wide_color_passes = tuple(
-                    (
-                        _get_pgs_solve_propagation_colored_block_kernel(
-                            rows,
-                            entries,
-                            32,
-                            bodies,
-                            device_arch,
-                            contact_compliance=self._contact_compliance,
-                            friction_mode=self._friction_mode,
-                            contact_torsion=self._propagation_torsion_rows,
-                            blocks_per_world=width,
-                            grouped=grouped,
-                            friction_patches=self._friction_anchors_enabled,
-                        ),
-                        width * self._world_count,
+
+                def make_pass(width):
+                    islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
+                    threads = 128 if islands is not None else 32
+                    tiles = model.body_count if islands is not None else width * self._world_count
+                    kernel = _get_pgs_solve_propagation_colored_block_kernel(
+                        rows,
+                        entries,
+                        threads,
+                        bodies,
+                        device_arch,
+                        contact_compliance=self._contact_compliance,
+                        friction_mode=self._friction_mode,
+                        contact_torsion=self._propagation_torsion_rows,
+                        blocks_per_world=width,
+                        island_tail=islands is not None,
+                        grouped=grouped,
+                        friction_patches=self._friction_anchors_enabled,
                     )
-                    for width in passes
-                )
+                    return kernel, tiles, threads, islands
+
+                self._wide_color_passes = tuple(make_pass(width) for width in passes)
         self._allocate_colored_buffers(model, rows)
         if self._grid_coloring is not None:
             return
@@ -14095,9 +14104,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             inputs.extend((self._relaxation, int(regularize), int(friction_start_iteration), int(global_iter)))
 
             def launch(entry, color):
-                kernel, tiles = entry
+                kernel, tiles, threads, islands = entry
+                schedule = islands if islands is not None else color
                 wp.launch_tiled(
-                    kernel, dim=[tiles], inputs=[*inputs, color], outputs=outputs, block_dim=32, device=device
+                    kernel, dim=[tiles], inputs=[*inputs, schedule], outputs=outputs, block_dim=threads, device=device
                 )
 
             launch_color_passes(
@@ -20130,8 +20140,12 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     blocks_per_world: int = 1,
     grouped: bool = False,
     friction_patches: bool = False,
+    island_tail: bool = False,
 ) -> "wp.Kernel":
-    """Build the block-per-world colored sweep, one thread per contact unit.
+    """Build the colored sweep, one thread per contact unit.
+
+    For grouped pairs the first colors can use a grid each, followed by
+    one block per independent island. Both schedules use the same row loop.
 
     Colors run in sequence with ``__syncthreads()`` between them; units past the color cap run
     in order on thread 0. Used when the warp sweep's per-world staging does not fit.
@@ -20513,6 +20527,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     const int off_base = world * {NE};
     const int n_units = world_color_offsets.data[off_base + {NE} - 1];
 {stage_prologue}
+    const int first_color = schedule;
     int seg_start = world_color_offsets.data[off_base + first_color];
     for (int c = first_color; c < {stop_color} && seg_start < n_units; ++c) {{
         const int seg_end = world_color_offsets.data[off_base + c + 1];
@@ -20536,6 +20551,29 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 #endif
 """
 
+    schedule_type = IslandColors if island_tail else int
+    if island_tail:
+        snippet = f"""
+#if defined(__CUDA_ARCH__)
+        if (tile >= schedule.starts.data[0]) return;
+        const int world_base = 0;
+        const int t = threadIdx.x;
+        const int m = min(propagation_constraint_count.data[0], {M});
+        const int n_units = world_color_offsets.data[{NE}-1];
+        int start = schedule.starts.data[tile + 1];
+        while (true) {{
+            const int stop = schedule.ends.data[start];
+            for (int j = start + t; j < abs(stop); j += {B}) {{
+                const int w = schedule.jobs.data[j];
+                const int start_slot = world_row_order.data[w];
+{body}
+            }}
+            if (stop < 0) break;
+            __syncthreads();
+            start = stop;
+        }}
+#endif
+"""
     # The coupled update falls back to the friction pair, so it follows FRICTION_PAIR_CUDA.
     coupled = coupled_contact_cuda(friction_mode) if friction_mode != "fixed_normal" else ""
     snippet = snippet.replace(
@@ -20572,7 +20610,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         regularize: int,
         friction_start_iteration: int,
         global_iter: int,
-        first_color: int,
+        schedule: schedule_type,
         propagation_impulses: wp.array2d[float],
         propagation_body_qd: wp.array2d[float],
         propagation_body_impulses: wp.array2d[float],
@@ -20606,7 +20644,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         regularize: int,
         friction_start_iteration: int,
         global_iter: int,
-        first_color: int,
+        schedule: schedule_type,
         propagation_impulses: wp.array2d[float],
         propagation_body_qd: wp.array2d[float],
         propagation_body_impulses: wp.array2d[float],
@@ -20641,7 +20679,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
             regularize,
             friction_start_iteration,
             global_iter,
-            first_color,
+            schedule,
             propagation_impulses,
             propagation_body_qd,
             propagation_body_impulses,
@@ -20655,6 +20693,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     )
     if blocks_per_world > 1:
         name += f"_b{blocks_per_world}"
+    if island_tail:
+        name += "_islands"
     if grouped:
         name += "_pairs"
         if friction_patches and blocks_per_world > 1:

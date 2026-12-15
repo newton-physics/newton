@@ -272,6 +272,52 @@ class TestSolverScheduling(unittest.TestCase):
                 self.assertEqual(len(np.unique(writable)), len(writable))
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_island_colors(self):
+        """Every writable endpoint sees the same order after the grid prefix, including overflow."""
+        device = wp.get_device("cuda:0")
+        pairs = [(0, 1), (1, 2), (0, -1), (2, 1), (4, 3), (-1, 3), (5, 4), (3, 4)] * 32
+        n = len(pairs)
+        a, b = np.asarray(pairs, dtype=np.int32).T
+        cap = 80
+        g = GridColoring(n, 6, cap, device, island_start=1)
+        cutoff = wp.zeros(1, dtype=int, device=device)
+        arrays = [wp.array(v, dtype=int, device=device) for v in ([n], np.arange(n), a, b, np.ones(n))]
+        outputs = [wp.zeros(k, dtype=int, device=device) for k in (n, n, n, cap + 2, n)]
+        g.build(*arrays, *outputs)
+        with wp.ScopedCapture(device=device) as capture:
+            g.build(*arrays, *outputs)
+            g.schedule_tail(1, cutoff.fill_)
+        for size in (n, 0, 6, n):
+            arrays[0].fill_(size)
+            wp.capture_launch(capture.graph)
+            offsets, order = [buf.numpy() for buf in outputs[-2:]]
+            self.assertEqual(cutoff.numpy()[0], 1)
+            if size == n:
+                self.assertLess(offsets[-2], n)
+            plan = g.islands
+            starts, jobs, ends = plan.starts.numpy(), plan.jobs.numpy(), plan.ends.numpy()
+            covered = []
+            owners = {}
+            for root in starts[1 : starts[0] + 1]:
+                i = root
+                while True:
+                    stop = abs(ends[i])
+                    self.assertTrue(i < stop <= size)
+                    group = jobs[i:stop]
+                    covered.extend(group)
+                    nodes = [node for job in group for node in pairs[order[job]] if node >= 0]
+                    self.assertEqual(len(set(nodes)), len(nodes))
+                    for node in nodes:
+                        self.assertEqual(owners.setdefault(node, root), root)
+                    if ends[i] < 0:
+                        break
+                    i = stop
+            self.assertEqual(sorted(covered), list(range(offsets[1], size)))
+            for node in owners:
+                visits = [job for job in covered if node in pairs[order[job]]]
+                self.assertEqual(visits, sorted(visits))
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_compact_grid_schedule(self):
         """A priority-ordered path needs two colors even when bids serialize."""
         device = wp.get_device("cuda:0")

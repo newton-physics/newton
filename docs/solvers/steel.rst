@@ -51,6 +51,12 @@ coloring across the GPU. In dense scenes with fixed-normal friction and
 no torsion, a thread can solve all contacts of an ordered body pair in
 contact index order. The scheduler prioritizes longer groups. All rows
 are retained. Changing the order of updates can change the trajectory.
+When grouped pairs use friction anchors and standalone joints, the first
+two colors run across the grid. The remaining pairs form independent
+contact islands. Each island visits its colors in order within one block.
+The islands apply only during a contact sweep. Tree propagation and joint
+updates can couple them again before the next sweep.
+
 The schedule can be reused when the same contact IDs, endpoints and uniform
 row widths recur. Contact geometry and response are rebuilt every step.
 

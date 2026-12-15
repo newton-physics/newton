@@ -8,6 +8,7 @@ import functools
 import warp as wp
 
 from ..geometry.utils import WARP_DETERMINISM_OFF, _scan_scratch_size, scan_with_total
+from .islands import island_root, reset_islands, union_islands
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -248,6 +249,74 @@ def _scatter(
         k += 1
 
 
+@wp.struct
+class IslandColors:
+    """One block per island. Each color ends at abs(ends[start]), negative for the last color."""
+
+    starts: wp.array[int]
+    jobs: wp.array[int]
+    ends: wp.array[int]
+
+
+@wp.kernel
+def _join_tail(
+    first: int,
+    offsets: wp.array[int],
+    order: wp.array[int],
+    left: wp.array[int],
+    right: wp.array[int],
+    parent: wp.array[int],
+):
+    i = wp.tid()
+    if i >= offsets[first] and i < offsets[offsets.shape[0] - 1]:
+        j = order[i]
+        if left[j] >= 0 and right[j] >= 0:
+            union_islands(parent, left[j], right[j])
+
+
+@wp.kernel
+def _tail_keys(
+    first: int,
+    offsets: wp.array[int],
+    left: wp.array[int],
+    right: wp.array[int],
+    parent: wp.array[int],
+    colors: wp.array[int],
+    keys: wp.array[wp.int64],
+    order: wp.array[int],
+):
+    i = wp.tid()
+    keys[i] = wp.int64(9223372036854775807)
+    if i >= offsets[first] and i < offsets[offsets.shape[0] - 1]:
+        j = order[i]
+        node = wp.max(0, wp.max(left[j], right[j]))
+        root = island_root(parent, node)
+        keys[i] = (wp.int64(root) << wp.int64(32)) | wp.int64(colors[j])
+        order[i] = i
+
+
+@wp.kernel
+def _tail_ranges(keys: wp.array[wp.int64], overflow: int, plan: IslandColors):
+    i = wp.tid()
+    if keys[i] == wp.int64(9223372036854775807):
+        return
+    root = keys[i] >> wp.int64(32)
+    serial = (keys[i] & wp.int64(0xFFFFFFFF)) == wp.int64(overflow)
+    # One thread per run. Keep overflow serial even if several jobs share a body.
+    if i == 0 or keys[i - 1] >> wp.int64(32) != root:
+        plan.starts[1 + wp.atomic_add(plan.starts, 0, 1)] = i
+    elif not serial and keys[i - 1] == keys[i]:
+        return
+    end = i + 1
+    n = plan.ends.shape[0]
+    while end < n and keys[end] >> wp.int64(32) == root:
+        if serial or keys[end] != keys[i]:
+            plan.ends[i] = end
+            return
+        end += 1
+    plan.ends[i] = -end
+
+
 class GridColoring:
     """Elect one edge per writable endpoint per round, then pack by color and stable ID.
 
@@ -255,9 +324,13 @@ class GridColoring:
     are read-only. Every work item has a unique nonnegative int32 ID. The final
     segment is serial overflow. A new round has strictly smaller tickets, so
     stale bids need no per-round clearing. Queue order has no effect on winners.
+
+    With island_start set, build a second indexing of the remaining colors.
+    Once the global prefix finishes, connected components can independently
+    visit their occupied colors. Each component keeps its original row order.
     """
 
-    def __init__(self, capacity, nodes, colors, device, *, longest_first=False, group_pairs=False):
+    def __init__(self, capacity, nodes, colors, device, *, longest_first=False, group_pairs=False, island_start=None):
         self.group_pairs = group_pairs
         self.stride = nodes + 1
         if group_pairs and self.stride**2 * capacity >= 2**63:
@@ -279,6 +352,17 @@ class GridColoring:
         self.total = wp.empty(1, dtype=int, device=device)
         self.scratch = wp.zeros(_scan_scratch_size(capacity, device), dtype=wp.int64, device=device)
 
+        self.islands = None
+        if island_start is not None:
+            if not 0 <= island_start <= colors or nodes < 1:
+                raise ValueError("Expected an island start within the color range and positive node count")
+            self.island_start = island_start
+            self.parent = wp.empty(nodes, dtype=int, device=device)
+            self.islands = IslandColors()
+            self.islands.starts = wp.empty(nodes + 1, dtype=int, device=device)
+            self.islands.jobs = self.values
+            self.islands.ends = self.queues[0]
+
     def _conditional(self):
         device = self.counts.device
         return device.is_cuda and device.captures.get(device.stream) is not None and wp.is_conditional_graph_supported()
@@ -290,7 +374,7 @@ class GridColoring:
         launches any further grid passes up to the selected cutoff, then a
         single block for the remaining colors and serial overflow.
         """
-        if first < 64 < self.colors and self._conditional():
+        if self.islands is None and first < 64 < self.colors and self._conditional():
             wp.capture_if(
                 self.counts[64:65],
                 on_true=lambda: launch(min(128, self.colors)),
@@ -416,3 +500,39 @@ class GridColoring:
             inputs=[self.counts, ordered_ids, starts, slots, self.members, a],
             device=self.device,
         )
+        if self.islands is not None:
+            # Reuse the sort and queue buffers once all global slots are final.
+            self.islands.starts.zero_()
+            wp.launch(reset_islands, dim=len(self.parent), inputs=[self.parent], device=self.device)
+            wp.launch(
+                _join_tail,
+                dim=self.capacity,
+                inputs=[self.island_start, offsets, self.values, left, right, self.parent],
+                device=self.device,
+            )
+            wp.launch(
+                _tail_keys,
+                dim=self.capacity,
+                inputs=[
+                    self.island_start,
+                    offsets,
+                    left,
+                    right,
+                    self.parent,
+                    colors,
+                    self.keys,
+                    self.values,
+                ],
+                device=self.device,
+            )
+            # Stable sort by root only. The low bits carry the original color,
+            # preserving even the serial order of overflow jobs in each island.
+            wp.utils.radix_sort_pairs(
+                self.keys, self.values, self.capacity, begin_bit=32, end_bit=32 + len(self.parent).bit_length()
+            )
+            wp.launch(
+                _tail_ranges,
+                dim=self.capacity,
+                inputs=[self.keys, self.colors, self.islands],
+                device=self.device,
+            )
