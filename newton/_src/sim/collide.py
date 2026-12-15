@@ -16,6 +16,7 @@ from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit
 from ..geometry.broad_phase_sap import BroadPhaseSAP
+from ..geometry.broad_phase_tree import _BroadPhaseImplicitTree
 from ..geometry.collision_core import compute_tight_aabb_from_support
 from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
@@ -59,7 +60,7 @@ from ..geometry.support_function import (
 )
 from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
-from ..geometry.utils import WARP_DETERMINISM_OFF, resolve_deterministic_mode
+from ..geometry.utils import _INFINITE_PLANE_EXTENT, WARP_DETERMINISM_OFF, resolve_deterministic_mode
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
 from ..sim.enums import BodyFlags
 from ..sim.model import Model
@@ -578,17 +579,15 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             # conservative for every shape it does not already prune laterally; a
             # tilted plane's rise exceeds that reach and the bound stays unbounded.
             normal = wp.quat_rotate(orientation, wp.vec3(0.0, 0.0, 1.0))
-            # Matches compute_shape_radius's infinite-plane radius.
-            HALF_SPACE_EXTENT = 1.0e6
-            half_extents = wp.vec3(HALF_SPACE_EXTENT, HALF_SPACE_EXTENT, HALF_SPACE_EXTENT)
+            half_extents = wp.vec3(_INFINITE_PLANE_EXTENT)
             lo = pos - half_extents - margin_vec
             hi = pos + half_extents + margin_vec
             for i in range(3):
                 n_i = normal[i]
-                # Below this the rise exceeds HALF_SPACE_EXTENT anyway, and the division stays well conditioned.
+                # Below this the rise exceeds the plane extent, and the division stays well conditioned.
                 if wp.abs(n_i) > 0.5:
                     lateral = wp.abs(normal[(i + 1) % 3]) + wp.abs(normal[(i + 2) % 3])
-                    rise = lateral * HALF_SPACE_EXTENT / wp.abs(n_i)
+                    rise = lateral * _INFINITE_PLANE_EXTENT / wp.abs(n_i)
                     if n_i > 0.0:
                         hi[i] = wp.min(hi[i], pos[i] + rise + effective_gap)
                     else:
@@ -1540,7 +1539,7 @@ def _resolve_shape_pairs_max(model: Model, override: int | None) -> int:
     return int(override)
 
 
-BROAD_PHASE_MODES = ("nxn", "sap", "explicit")
+BROAD_PHASE_MODES = ("nxn", "sap", "tree", "explicit")
 # The fused kernel inlines overlap refinement for every pair, while split
 # kernels refine on a concurrent stream. Splitting pays off once the extra
 # launches amortize: from about 4k lean or 8k full-support pairs.
@@ -1619,7 +1618,9 @@ def _normalize_broad_phase_mode(mode: str) -> str:
     return mode_str
 
 
-def _infer_broad_phase_mode_from_instance(broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseExplicit) -> str:
+def _infer_broad_phase_mode_from_instance(
+    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseExplicit,
+) -> str:
     if isinstance(broad_phase, BroadPhaseAllPairs):
         return "nxn"
     if isinstance(broad_phase, BroadPhaseSAP):
@@ -1627,7 +1628,8 @@ def _infer_broad_phase_mode_from_instance(broad_phase: BroadPhaseAllPairs | Broa
     if isinstance(broad_phase, BroadPhaseExplicit):
         return "explicit"
     raise TypeError(
-        "broad_phase must be a BroadPhaseAllPairs, BroadPhaseSAP, or BroadPhaseExplicit instance "
+        "broad_phase must be a BroadPhaseAllPairs, BroadPhaseSAP, or BroadPhaseExplicit "
+        "instance "
         f"(got {type(broad_phase)!r})"
     )
 
@@ -1863,7 +1865,7 @@ def _immovable_shape_pair_count(
     model: Model,
     immovable: np.ndarray,
     shape_pairs: np.ndarray | None,
-    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | None,
+    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | _BroadPhaseImplicitTree | None,
 ) -> int:
     """Count the pairs of two ``immovable`` shapes in the host list ``shape_pairs``, or that NXN and SAP test."""
     if shape_pairs is None:
@@ -1986,7 +1988,7 @@ class CollisionPipeline:
         soft_contact_gap: float | None = None,
         enable_rigid_soft_full_surface_contact: bool = False,
         requires_grad: bool | None = None,
-        broad_phase: Literal["nxn", "sap", "explicit"]
+        broad_phase: Literal["nxn", "sap", "tree", "explicit"]
         | BroadPhaseAllPairs
         | BroadPhaseSAP
         | BroadPhaseExplicit
@@ -2087,15 +2089,21 @@ class CollisionPipeline:
                 If None, uses ``model.requires_grad``. Rigid-contact gradients come from
                 :func:`newton.eval_rigid_contact_kinematics` and do not depend on this flag.
             broad_phase:
-                Either a broad phase mode string ("explicit", "nxn", "sap") or
-                a prebuilt broad phase instance for expert usage.
+                Either a broad phase mode string ("explicit", "nxn", "sap", "tree") or
+                a prebuilt broad phase instance for expert usage. ``"tree"`` uses
+                an implicit bounding volume hierarchy, which can speed up
+                broad-phase queries in large worlds with thousands of shapes.
+
+                .. experimental::
+
+                    The ``"tree"`` mode may change without prior notice.
             narrow_phase: Optional prebuilt narrow phase instance. Must be
                 provided together with a broad phase instance for expert usage.
                 If its voxel-resolution table is omitted, use the model's table.
                 A supplied table must match the model's shape count and device.
             shape_pairs_filtered: Precomputed shape pairs for EXPLICIT mode.
                 When broad_phase is "explicit", uses model.shape_contact_pairs if not provided. For
-                "nxn"/"sap" modes, ignored. The pair count and shape-type routing are used to size
+                "nxn"/"sap"/"tree" modes, ignored. The pair count and shape-type routing are used to size
                 and specialize internal buffers at construction, so do not modify or resize the
                 array while the pipeline is in use. Rebuild the pipeline after changing the pairs.
             include_static_kinematic_pairs: Whether to generate contacts for static-kinematic and
@@ -2109,7 +2117,7 @@ class CollisionPipeline:
             sdf_hydroelastic_config: Configuration for hydroelastic collision
                 handling. Defaults to None.
             shape_pairs_max: Override for the broad-phase candidate-pair
-                buffer capacity used by the ``"nxn"`` and ``"sap"`` modes.
+                buffer capacity used by the ``"nxn"``, ``"sap"``, and ``"tree"`` modes.
                 Defaults to the worst-case ``N*(N-1)/2`` per-world bound,
                 which is rarely hit by either ``"nxn"`` or ``"sap"`` in
                 practice -- ``"nxn"`` still applies AABB overlap, group,
@@ -2406,20 +2414,17 @@ class CollisionPipeline:
                     # The kernel's first thread resets the counters, so an empty list keeps the full launch.
                     if 0 < np.count_nonzero(listed) < shape_count:
                         self._updated_shapes = wp.array(np.flatnonzero(listed), dtype=wp.int32, device=device)
-            elif self.broad_phase_mode == "nxn":
+            elif self.broad_phase_mode in ("nxn", "sap", "tree"):
                 if shape_world is None:
-                    raise ValueError("model.shape_world is required for broad_phase=NXN")
-                self.broad_phase = BroadPhaseAllPairs(shape_world, shape_flags=shape_flags, device=device)
-                self.shape_pairs_filtered = None
-                self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max)
-                self.shape_pairs_excluded = self._build_excluded_pairs(model)
-                self.shape_pairs_excluded_count = (
-                    self.shape_pairs_excluded.shape[0] if self.shape_pairs_excluded is not None else 0
-                )
-            elif self.broad_phase_mode == "sap":
-                if shape_world is None:
-                    raise ValueError("model.shape_world is required for broad_phase=SAP")
-                self.broad_phase = BroadPhaseSAP(shape_world, shape_flags=shape_flags, sort_type="auto", device=device)
+                    raise ValueError(f"model.shape_world is required for broad_phase={self.broad_phase_mode!r}")
+                if self.broad_phase_mode == "nxn":
+                    self.broad_phase = BroadPhaseAllPairs(shape_world, shape_flags=shape_flags, device=device)
+                elif self.broad_phase_mode == "sap":
+                    self.broad_phase = BroadPhaseSAP(
+                        shape_world, shape_flags=shape_flags, sort_type="auto", device=device
+                    )
+                else:
+                    self.broad_phase = _BroadPhaseImplicitTree(shape_world, shape_flags=shape_flags, device=device)
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max)
                 self.shape_pairs_excluded = self._build_excluded_pairs(model)
@@ -3620,34 +3625,16 @@ class CollisionPipeline:
 
         # Run broad phase (AABBs are already expanded by effective gaps, so pass None)
         broad_phase_speculative_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
-        if isinstance(self.broad_phase, BroadPhaseAllPairs):
-            self.broad_phase.launch(
-                self.narrow_phase.shape_aabb_lower,
-                self.narrow_phase.shape_aabb_upper,
-                None,  # AABBs are pre-expanded, no additional margin needed
-                model.shape_collision_group,
-                model.shape_world,
-                model.shape_count,
-                self.broad_phase_shape_pairs,
-                self.broad_phase_pair_count,
-                shape_body=model.shape_body,
-                body_flags=model.body_flags,
-                include_static_kinematic_pairs=self.include_static_kinematic_pairs,
-                device=self.device,
-                filter_pairs=self.shape_pairs_excluded,
-                num_filter_pairs=self.shape_pairs_excluded_count,
-                skip_count_zero=True,  # Already zeroed by compute_shape_aabbs
-                **broad_phase_speculative_kwargs,
-            )
-        elif isinstance(self.broad_phase, BroadPhaseSAP):
-            if speculative_active:
+        if isinstance(self.broad_phase, BroadPhaseAllPairs | BroadPhaseSAP | _BroadPhaseImplicitTree):
+            world_args = () if isinstance(self.broad_phase, _BroadPhaseImplicitTree) else (model.shape_world,)
+            if speculative_active and isinstance(self.broad_phase, BroadPhaseSAP):
                 broad_phase_speculative_kwargs["sort_axis_displacement_limit"] = max_speculative_extension
             self.broad_phase.launch(
                 self.narrow_phase.shape_aabb_lower,
                 self.narrow_phase.shape_aabb_upper,
                 None,  # AABBs are pre-expanded, no additional margin needed
                 model.shape_collision_group,
-                model.shape_world,
+                *world_args,
                 model.shape_count,
                 self.broad_phase_shape_pairs,
                 self.broad_phase_pair_count,
