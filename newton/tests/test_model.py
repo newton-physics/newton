@@ -438,9 +438,10 @@ class TestModelBuilderBvhConstructor(unittest.TestCase):
         builder.default_bvh_cfg.shape_constructor = "lbvh"
         builder.default_bvh_cfg.shape_flags = newton.ShapeFlags.VISIBLE | newton.ShapeFlags.COLLIDE_SHAPES
 
+        # A closed mesh needs no open-edge sweep, which would query the mocked Warp mesh.
         mesh = newton.Mesh(
-            vertices=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32),
-            indices=np.array([0, 1, 2], dtype=np.int32),
+            vertices=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+            indices=np.array([0, 2, 1, 0, 1, 3, 1, 2, 3, 0, 3, 2], dtype=np.int32),
             compute_inertia=False,
         )
         gaussian = newton.Gaussian(positions=np.zeros((1, 3), dtype=np.float32))
