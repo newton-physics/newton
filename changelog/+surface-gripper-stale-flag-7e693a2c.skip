@@ -1,0 +1,1 @@
+Remove an assignment to the removed layout flag from the surface gripper example; behavior is unchanged.

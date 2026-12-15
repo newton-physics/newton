@@ -295,8 +295,8 @@ inertia. Validation skipping omits finiteness, symmetry, positive-definiteness,
 mass and inertia bounds, and triangle-inequality checks. The caller is
 responsible for supplying consistent properties supported by the chosen
 solver. ``finalize(skip_all_validations=True)`` also skips this stage.
-Unlike earlier releases, ``skip_all_validations=True`` now also disables mass
-and inertia bounds and balancing. To retain those corrections while skipping
+``skip_all_validations=True`` also disables mass and inertia bounds and
+balancing. To retain those corrections while skipping
 other checks, leave ``skip_all_validations=False`` and
 ``skip_validation_inertia=False`` and enable the individual skip flags for
 the checks you want to omit.

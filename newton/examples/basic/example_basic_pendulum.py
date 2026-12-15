@@ -122,7 +122,6 @@ class Example:
         self.graph = capture.graph
 
     def simulate(self):
-        contacts = None if self.solver_type == "kamino" else self.contacts
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
 
@@ -131,7 +130,7 @@ class Example:
 
             if self.collision_pipeline is not None:
                 self.collision_pipeline.collide(self.state_0, self.contacts)
-            self.solver.step(self.state_0, self.state_1, self.control, contacts, self.sim_dt)
+            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
 
             # swap states
             self.state_0, self.state_1 = self.state_1, self.state_0

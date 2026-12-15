@@ -127,7 +127,7 @@ def _candidate_voxel_bit_address_hash(keys: wp.array[wp.uint64], coordinate: wp.
 
 
 @wp.func
-def _candidate_voxel_slot(leaf_grid: wp.uint64, coordinate: wp.vec3i) -> int:
+def _candidate_voxel_slot(leaf_grid: wp.handle, coordinate: wp.vec3i) -> int:
     key = _leaf_key(coordinate)
     leaf = wp.volume_lookup_index(leaf_grid, key[0], key[1], key[2])
     if leaf < 0:
@@ -148,7 +148,7 @@ def _set_bit(bits: wp.array[wp.uint32], slot: int):
 
 @wp.func
 def _field_value(
-    node_grid: wp.uint64,
+    node_grid: wp.handle,
     field: wp.array[float],
     coordinate: wp.vec3i,
     outside_value: float,
@@ -327,7 +327,7 @@ def emit_particle_support_voxels(
 
 @wp.kernel
 def expand_candidate_leaf_keys(
-    leaf_grid: wp.uint64,
+    leaf_grid: wp.handle,
     leaf_ijk: wp.array[wp.vec3i],
     leaf_radius: int,
     points: wp.array[wp.vec3i],
@@ -353,7 +353,7 @@ def expand_candidate_leaf_keys(
 
 @wp.kernel
 def check_leaf_expansion_capacity(
-    leaf_grid: wp.uint64,
+    leaf_grid: wp.handle,
     neighbor_count: int,
     point_capacity: int,
     status: wp.array[wp.uint32],
@@ -558,7 +558,7 @@ def mark_particle_support_voxels_hash(
 
 @wp.kernel
 def mark_particle_support_voxels(
-    leaf_grid: wp.uint64,
+    leaf_grid: wp.handle,
     positions: wp.array[wp.vec3],
     radii: wp.array[float],
     flags: wp.array[wp.int32],
@@ -658,7 +658,7 @@ def mark_particle_support_voxels(
 
 @wp.kernel
 def dilate_topology_axis(
-    leaf_grid: wp.uint64,
+    leaf_grid: wp.handle,
     leaf_ijk: wp.array[wp.vec3i],
     source: wp.array[wp.uint32],
     destination: wp.array[wp.uint32],
@@ -804,7 +804,7 @@ def emit_topology_voxels_hash(
 
 @wp.kernel
 def emit_topology_voxels(
-    leaf_grid: wp.uint64,
+    leaf_grid: wp.handle,
     leaf_ijk: wp.array[wp.vec3i],
     occupancy: wp.array[wp.uint32],
     points: wp.array[wp.vec3i],
@@ -834,7 +834,7 @@ def emit_topology_voxels(
 
 @wp.kernel
 def classify_sparse_topology_single_world(
-    grid: wp.uint64,
+    grid: wp.handle,
     voxel_world: wp.array[wp.int32],
     grid_counts: wp.array[wp.int32],
     stride: int,
@@ -851,7 +851,7 @@ def classify_sparse_topology_single_world(
 
 @wp.kernel
 def classify_sparse_topology(
-    grid: wp.uint64,
+    grid: wp.handle,
     voxel_ijk: wp.array[wp.vec3i],
     packed_lower: wp.array[wp.vec3i],
     packed_upper: wp.array[wp.vec3i],
@@ -902,7 +902,7 @@ def finalize_sparse_topology(
 
 
 @wp.kernel
-def fill_field(node_grid: wp.uint64, field: wp.array[float], value: float, stride: int):
+def fill_field(node_grid: wp.handle, field: wp.array[float], value: float, stride: int):
     node = wp.tid()
     node_count = wp.volume_voxel_count(node_grid)
     while node < node_count:
@@ -912,7 +912,7 @@ def fill_field(node_grid: wp.uint64, field: wp.array[float], value: float, strid
 
 @wp.kernel
 def evaluate_density(
-    node_grid: wp.uint64,
+    node_grid: wp.handle,
     smoothed: wp.array[wp.vec3],
     radii: wp.array[float],
     flags: wp.array[wp.int32],
@@ -981,7 +981,7 @@ def evaluate_density(
 
 @wp.kernel
 def evaluate_particle_sdf_isotropic(
-    node_grid: wp.uint64,
+    node_grid: wp.handle,
     smoothed: wp.array[wp.vec3],
     radii: wp.array[float],
     flags: wp.array[wp.int32],
@@ -1026,7 +1026,7 @@ def evaluate_particle_sdf_isotropic(
 
 @wp.kernel
 def evaluate_particle_sdf_anisotropic(
-    node_grid: wp.uint64,
+    node_grid: wp.handle,
     smoothed: wp.array[wp.vec3],
     radii: wp.array[float],
     flags: wp.array[wp.int32],
@@ -1090,7 +1090,7 @@ def evaluate_particle_sdf_anisotropic(
 
 
 @wp.kernel
-def density_to_sdf(node_grid: wp.uint64, field: wp.array[float], threshold: float, stride: int):
+def density_to_sdf(node_grid: wp.handle, field: wp.array[float], threshold: float, stride: int):
     node = wp.tid()
     node_count = wp.volume_voxel_count(node_grid)
     while node < node_count:
@@ -1100,7 +1100,7 @@ def density_to_sdf(node_grid: wp.uint64, field: wp.array[float], threshold: floa
 
 @wp.kernel
 def blur_field_axis(
-    node_grid: wp.uint64,
+    node_grid: wp.handle,
     node_ijk: wp.array[wp.vec3i],
     source: wp.array[float],
     destination: wp.array[float],
@@ -1130,7 +1130,7 @@ def blur_field_axis(
 
 @wp.kernel
 def redistance_step(
-    node_grid: wp.uint64,
+    node_grid: wp.handle,
     node_ijk: wp.array[wp.vec3i],
     sdf: wp.array[float],
     sdf_out: wp.array[float],
@@ -1161,7 +1161,7 @@ def redistance_step(
 
 
 @wp.kernel
-def reset_edge_indices(node_grid: wp.uint64, edge_indices: wp.array[wp.int32], stride: int):
+def reset_edge_indices(node_grid: wp.handle, edge_indices: wp.array[wp.int32], stride: int):
     edge = wp.tid()
     edge_count = 3 * wp.volume_voxel_count(node_grid)
     while edge < edge_count:
@@ -1171,7 +1171,7 @@ def reset_edge_indices(node_grid: wp.uint64, edge_indices: wp.array[wp.int32], s
 
 @wp.kernel
 def extract_mesh_vertices(
-    node_grid: wp.uint64,
+    node_grid: wp.handle,
     node_ijk: wp.array[wp.vec3i],
     node_world: wp.array[wp.int32],
     env_offsets: wp.array[wp.vec3i],
@@ -1221,8 +1221,8 @@ def extract_mesh_vertices(
 
 @wp.kernel
 def extract_mesh_indices(
-    cell_grid: wp.uint64,
-    node_grid: wp.uint64,
+    cell_grid: wp.handle,
+    node_grid: wp.handle,
     cell_ijk: wp.array[wp.vec3i],
     cell_world: wp.array[wp.int32],
     field: wp.array[float],

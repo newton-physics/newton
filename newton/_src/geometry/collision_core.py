@@ -34,12 +34,6 @@ ENABLE_MULTI_CONTACT = True
 # is restored by the post-processors below, so a reported distance is the true surface distance.
 MINKOWSKI_CORE_RADIUS = wp.constant(1.0e-4)
 
-# Type definitions for multi-contact manifolds
-_mat53f = wp.types.matrix((5, 3), wp.float32)
-
-# Type definitions for single-contact mode
-_vec1 = wp.types.vector(1, wp.float32)
-
 
 @wp.func
 def is_discrete_shape(shape_type: int) -> bool:
@@ -804,7 +798,7 @@ def transform_normal_with_scale(
 
 
 @wp.func
-def convex_mesh_interior_point(mesh_id: wp.uint64, scale: wp.vec3) -> wp.vec3:
+def convex_mesh_interior_point(mesh_id: wp.handle, scale: wp.vec3) -> wp.vec3:
     """Return the scaled volume centroid of a convex hull, which lies inside it.
 
     Unlike the vertex mean, the centroid does not depend on how densely each region
@@ -868,7 +862,7 @@ def _compute_mesh_vs_convex_query_aabb(
     X_ws: wp.transform,
     shape_type: wp.array[int],
     shape_data: wp.array[wp.vec4],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     contact_threshold: float,
     non_mesh_center: wp.vec3,
 ) -> tuple[wp.vec3, wp.vec3, wp.vec3]:
@@ -903,7 +897,7 @@ def _compute_mesh_vs_convex_query_aabb(
 
 @wp.func
 def _mesh_triangle_is_front_facing_local(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     center_in_bvh: wp.vec3,
     tri_idx: int,
 ) -> bool:
@@ -928,7 +922,7 @@ def _compute_mesh_vs_hull_query_aabb_tiled(
     X_mesh_ws: wp.transform,
     X_ws: wp.transform,
     shape_data: wp.array[wp.vec4],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     contact_threshold: float,
     hull_center: wp.vec3,
     lane: int,
@@ -968,10 +962,10 @@ def mesh_vs_convex_midphase(
     non_mesh_shape: int,
     X_mesh_ws: wp.transform,
     X_ws: wp.transform,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     shape_type: wp.array[int],
     shape_data: wp.array[wp.vec4],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     contact_threshold: float,
     non_mesh_center: wp.vec3,
     triangle_pairs: wp.array[wp.vec3i],
@@ -990,10 +984,10 @@ def mesh_vs_convex_midphase(
         non_mesh_shape: Index of the non-mesh (convex) shape
         X_mesh_ws: Mesh world-space transform
         X_ws: Non-mesh shape world-space transform
-        mesh_id: Mesh BVH ID
+        mesh_id: Warp mesh ID for the mesh shape
         shape_type: Array of shape types
         shape_data: Array of shape data (vec4: scale.xyz, margin.w)
-        shape_source_ptr: Array of mesh/SDF source pointers
+        shape_source_ptr: Per-shape geometry source IDs, including convex mesh IDs
         contact_threshold: Contact candidate distance [m], including margin and gap
         non_mesh_center: Interior point of the convex shape in its scaled local frame [m]
         triangle_pairs: Output array for triangle pairs (mesh_shape, non_mesh_shape, tri_index)
@@ -1065,7 +1059,7 @@ def mesh_vs_convex_midphase(
 
 @wp.func
 def get_triangle_shape_from_mesh(
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     mesh_scale: wp.vec3,
     X_mesh_ws: wp.transform,
     tri_idx: int,
@@ -1078,7 +1072,7 @@ def get_triangle_shape_from_mesh(
     vertex A as the origin.
 
     Args:
-        mesh_id: The mesh ID (use wp.mesh_get to retrieve the mesh object)
+        mesh_id: Warp mesh ID passed to ``wp.mesh_get``
         mesh_scale: Scale to apply to mesh vertices
         X_mesh_ws: Mesh world-space transform
         tri_idx: Triangle index in the mesh

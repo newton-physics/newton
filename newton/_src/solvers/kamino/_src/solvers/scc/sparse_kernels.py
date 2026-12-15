@@ -3,8 +3,6 @@
 
 """Sparse Warp kernels for the Kamino SCC solver."""
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp
@@ -3078,8 +3076,6 @@ def make_compact_schur_pgs_kernel(max_rows: int):
 
     @wp.func
     def get_component(values: vector, index: int32) -> float32:
-        # Capture the local type so Warp can resolve deferred annotations.
-        values = vector(values)
         value = values[0]
         for i in range(1, wp.static(chunks)):
             value = wp.where(index == int32(i), values[i], value)

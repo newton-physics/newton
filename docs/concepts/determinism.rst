@@ -85,7 +85,7 @@ Contact matching (``contact_matching`` other than ``"disabled"``) implies
 contact set differs from the default. The pipeline does not support
 ``GPU_TO_GPU``: passing it raises :class:`ValueError`, and inheriting it from
 ``wp.config.deterministic`` emits a :class:`~newton.NewtonWarning` and runs
-``RUN_TO_RUN``. Passing a ``bool`` is deprecated.
+``RUN_TO_RUN``.
 
 Solver support
 --------------
@@ -180,7 +180,7 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   avoid recorded atomics for rigid contacts: each contact stores its result for
   both bodies in its own slots, and a second kernel sums each body's slots in
   contact order. The contacts are grouped by body with one integer sort per
-  step, so the rigid-contact cost no longer includes sorting worst-case record
+  step, so the rigid-contact cost does not include sorting worst-case record
   buffers. Particle contacts and joints still use recorded atomics.
 - **Memory.** Record buffers are sized for the worst case and stay allocated for
   the lifetime of a captured graph.

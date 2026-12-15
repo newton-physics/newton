@@ -57,6 +57,20 @@ class TestSensorIMU(unittest.TestCase):
         self.assertEqual(sensor.accelerometer.shape[0], 1)
         self.assertEqual(sensor.gyroscope.shape[0], 1)
 
+    def test_deprecated_request_state_attributes(self):
+        """Warn at the caller for the ``False`` form that 1.7 and 1.8 prescribed; reject the removed ``True`` form."""
+        builder = newton.ModelBuilder()
+        body = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        site = builder.add_site(body)
+        model = builder.finalize(device="cpu")
+
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "request_state_attributes") as cm:
+            SensorIMU(model, sites=[site], request_state_attributes=False)
+        self.assertEqual(cm.filename, __file__)
+
+        with self.assertRaisesRegex(ValueError, "solver_observable_kinds"):
+            SensorIMU(model, sites=[site], request_state_attributes=True)
+
     def test_sensor_multiple_sites(self):
         """Test sensor with multiple sites."""
         builder = newton.ModelBuilder()
