@@ -743,6 +743,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             SolverBase.ObservableKind.BODY_QDD,
             SolverBase.ObservableKind.BODY_PARENT_F,
             SolverBase.ObservableKind.CONTACT_F,
+            SolverBase.ObservableKind.SOLVER_ITERATIONS,
             ObservableKind.QFRC_ACTUATOR,
             ObservableKind.QFRC_BIAS,
             ObservableKind.QFRC_CONSTRAINT,
@@ -827,6 +828,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ):
                 self._mjw_qfrc_frictionloss = wp.zeros_like(self.mjw_data.qfrc_constraint)
             return observables
+
+    def _update_solver_iterations_cpu(self, observables: SolverBase.Observables) -> None:
+        """Write the iteration count of MuJoCo's C solver for the latest step (host evaluation)."""
+        out = np.zeros(self.model.world_count + 1, dtype=np.int32)
+        # MuJoCo reports one count per island when islands are active, and a single entry otherwise.
+        niter = self.mj_data.solver_niter[: max(1, int(self.mj_data.nisland))]
+        out[self.model.world_count if self._option_world < 0 else 0] = int(niter.max())
+        observables.solver_iterations.assign(out)
+
+    def _update_solver_iterations(self, observables: SolverBase.Observables) -> None:
+        """Copy MuJoCo Warp's per-world constraint-solver iteration counts into ``observables.solver_iterations``."""
+        # Report each MuJoCo world in the entry of the Newton world it simulates; a single
+        # world that simulates global entities reports in the global entry (as for overflow).
+        out = observables.solver_iterations
+        out.zero_()
+        if self._option_world < 0:
+            world_count = self.model.world_count
+            out = out[world_count : world_count + 1]
+        wp.copy(out, self.mjw_data.solver_niter, count=self.mjw_data.nworld)
 
     @override
     def _validate_native_contact_export(self, observables: SolverBase.Observables, contacts: Contacts) -> None:
@@ -5644,6 +5664,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self._populate_contact_observables(
                         observables.contacts, observables.contact_f, warning_stacklevel=5
                     )
+            if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_ITERATIONS):
+                self._update_solver_iterations_cpu(observables)
             self._update_newton_state(self.model, state_out, self.mj_data, state_prev=state_in, observables=observables)
         else:
             with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
@@ -5665,6 +5687,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         )
                     self._convert_contacts_to_mjwarp(self.model, state_in, contacts)
                 self._mujoco_warp_step()
+                if observables is not None and observables.is_requested(SolverBase.ObservableKind.SOLVER_ITERATIONS):
+                    self._update_solver_iterations(observables)
                 if observables is not None and observables.is_requested(self.ObservableKind.OVERFLOW):
                     # Pipeline overflow is relevant only when Newton supplies collision input.
                     newton_contacts = int(not self.mjw_model.opt.run_collision_detection and contacts is not None)

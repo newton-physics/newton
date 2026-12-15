@@ -99,6 +99,9 @@ Standard observables
    * - ``SOLVER_RESIDUAL`` / ``observables.solver_residual``
      - Per-world convergence residual of the step; see :ref:`solver_residual_observable`
      - :class:`~newton.solvers.SolverKamino` and :class:`~newton.solvers.SolverVBD`
+   * - ``SOLVER_ITERATIONS`` / ``observables.solver_iterations``
+     - Per-world iteration count of the step; see :ref:`solver_iterations_observable`
+     - :class:`~newton.solvers.SolverMuJoCo`
    * - ``TENDON_SEGMENT_TENSION``, ``TENDON_SEGMENT_LENGTH``,
        ``TENDON_SEGMENT_ELONGATION``, ``TENDON_SEGMENT_ACTIVE``
      - Axial tension [N], straight length [m], signed elongation [m], or activity,
@@ -252,6 +255,50 @@ bodies, including every entity of a model built without
 ``iterations=0`` the array is zero, and with
 ``integrate_with_external_rigid_solver=True`` only particles contribute. VBD also
 records this value for every iteration; see :ref:`vbd_residual_history`.
+
+.. _solver_iterations_observable:
+
+Solver iterations
+^^^^^^^^^^^^^^^^^
+
+``SOLVER_ITERATIONS`` exposes one ``int32`` value per world through
+``observables.solver_iterations``, with the same shape and world mapping as
+:ref:`solver residuals <solver_residual_observable>`: ``world_count + 1`` entries,
+the last for global world ``-1``. It is the number of iterations the solver's main
+iterative loop ran in the most recent step. Each solver defines one iteration, so
+compare counts within one solver configuration, for example against its iteration
+budget, but not across solvers. A world that uses the whole budget did not stop
+early, so read the count together with the residual when the solver provides one.
+
+.. code-block:: python
+
+   solver = newton.solvers.SolverMuJoCo(model)
+   observables = solver.observables({solver.ObservableKind.SOLVER_ITERATIONS})
+   solver.step(state_in, state_out, control, contacts, dt, observables=observables)
+   iterations = observables.solver_iterations.numpy()
+
+A step that receives the container overwrites the array on the device without
+host synchronization, including during graph replay on the GPU backend. Other
+steps and :meth:`~newton.solvers.SolverBase.reset` leave it unchanged.
+
+:class:`~newton.solvers.SolverMuJoCo` reports the iterations of MuJoCo's
+constraint solver, Newton or conjugate-gradient steps and not line-search
+iterations, as MuJoCo Warp's per-world ``solver_niter``. With ``noslip_iterations``
+above zero, the count also includes the noslip iterations: in the models tested, ten allowed
+noslip iterations raised the count from about one to about four or five on both backends. A world without
+constraints reported one iteration on MuJoCo Warp and zero on the C backend in the versions
+tested. The C backend (``use_mujoco_cpu=True``) simulates a single world and, when MuJoCo
+reports one count per island, reports the largest. Entries follow the Newton world
+each MuJoCo world simulates, as for the overflow observable. Worlds built with
+:meth:`~newton.ModelBuilder.add_world`, :meth:`~newton.ModelBuilder.replicate`, or
+:meth:`~newton.ModelBuilder.begin_world` report in their own entries. A single MuJoCo
+world whose bodies are all global, such as a model built directly on a builder without any of
+those, reports in the final (global) entry.
+
+:class:`~newton.solvers.SolverKamino` does not provide this observable yet. It
+keeps per-world iteration counts in :attr:`~newton.solvers.SolverKamino.status`,
+where one iteration is a PADMM iteration, an accepted APGD inner step for SCC, or
+a splitting iteration for LOX.
 
 .. _contact_force_observables:
 
