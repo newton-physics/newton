@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.steel._testing import kernel_overrides
 from newton.solvers import SolverSteel
 from newton.solvers.experimental import slots
 
@@ -428,6 +429,41 @@ class TestSteelLargeWorld(unittest.TestCase):
             self.assertAlmostEqual(second.joint_q.numpy()[-1], expected, places=6)
             self.assertAlmostEqual(second.body_q.numpy()[:, 0].sum(), 0.0, places=6)
             first, second = second, first
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_multiaxis_attachment(self):
+        # Branches share a floating parent. Both attachment sweeps must
+        # see the previous impulse propagated through the whole tree.
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        root = b.add_link()
+        b.add_shape_box(root, hx=0.2, hy=0.1, hz=0.1)
+        links = []
+        joints = [b.add_joint_free(root)]
+        for x in (-0.3, 0.3):
+            link = b.add_link()
+            b.add_shape_sphere(link, radius=0.08)
+            joints.append(
+                b.add_joint_ball(root, link, parent_xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
+            )
+            links.append(link)
+        b.add_articulation(joints)
+        for link, x in zip(links, (-0.3, 0.3), strict=True):
+            b.add_joint_d6(-1, link, parent_xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
+        m = b.finalize(device="cuda:0")
+        results = []
+        for kind in ("generic", "auto"):
+            with kernel_overrides({"propagation_tree_kernel": kind}):
+                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+            self.assertEqual(12 in solver._propagation_propagate_kernels, kind == "auto")
+            a, z = m.state(), m.state()
+            newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+            load = np.zeros((3, 6), dtype=np.float32)
+            load[0, 1:] = (12.0, 5.0, 1.0, 0.2, -0.1)
+            a.body_f.assign(load)
+            solver.step(a, z, None, None, 0.01)
+            results.append(np.concatenate((z.joint_qd.numpy(), z.body_qd.numpy().ravel())))
+        self.assertGreater(np.linalg.norm(results[0]), 1e-5)
+        np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-5)
 
     def test_redundant_hinge(self):
         # A float32 frame mismatch must not turn a duplicate planar hinge into a motor.

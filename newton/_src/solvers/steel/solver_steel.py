@@ -12517,12 +12517,24 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_response_kernels[size] = _get_propagation_tree_body_response_revolute_kernel(
                 size, device_arch, has_free_root=free_root
             )
-            self._propagation_propagate_kernels[size] = _get_propagate_tree_impulses_revolute_kernel(
+            self._propagation_propagate_kernels[size] = _get_propagate_tree_impulses_kernel(
                 size, max_joints, device_arch, has_free_root=free_root
             )
             self._propagation_refresh_kernels[size] = _get_refresh_propagation_tree_body_qd_warp_kernel(
                 size, max_joints, device_arch
             )
+        # Local sweeps revisit small multi-axis trees after each dependent color.
+        # Bound shared storage to 64 * 144 + 13 words, below 48 KiB per block.
+        if (
+            self._local_joints is not None
+            and model.device.is_cuda
+            and self._kernel_overrides.get("propagation_tree_kernel", "auto") == "auto"
+            and 0 < self._generic_max_joints <= 64
+        ):
+            kernel = _get_propagate_tree_impulses_kernel(0, self._generic_max_joints, device_arch, multi_axis=True)
+            for size, native in self._propagation_native_tree.items():
+                if not native:
+                    self._propagation_propagate_kernels[size] = kernel
         self._propagation_cached_kernels = {
             size: _get_propagation_tree_cached_response_kernel(
                 size,
@@ -13326,7 +13338,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.joint_child,
                 model.joint_qd_start,
             ]
-            if self._propagation_native_tree[size]:
+            if size in self._propagation_propagate_kernels:
                 guard = (
                     self._propagation_cache_world_flag
                     if size in self._propagation_cached_kernels
@@ -21323,10 +21335,14 @@ def _get_propagation_tree_body_response_revolute_kernel(
 
 
 @cache
-def _get_propagate_tree_impulses_revolute_kernel(
-    size: int, max_joints: int, device_arch: str, *, has_free_root: bool = False
+def _get_propagate_tree_impulses_kernel(
+    size: int, max_joints: int, device_arch: str, *, has_free_root: bool = False, multi_axis: bool = False
 ) -> "wp.Kernel":
-    """Build a one-warp propagation tree propagation kernel for 0/1-DOF joint trees.
+    """Build a one-warp propagation tree propagation kernel for articulated trees.
+
+    With multi_axis, use the same warp launch and argument layout for
+    trees with up to six DOFs per joint. Other cases specialize non-root
+    joints to zero or one DOF.
 
     All per-joint metadata (indices, motion subspace, U, D_inv, COM offsets)
     is preloaded into shared memory with lane-parallel strided loads, so the
@@ -21429,7 +21445,7 @@ def _get_propagate_tree_impulses_revolute_kernel(
         root_backward = ""
         root_forward = ""
         root_recompute = ""
-    snippet = f"""
+    header = """
 #if defined(__CUDA_ARCH__)
     const int lane = threadIdx.x & 31;
     const unsigned mask = 0xffffffffu;
@@ -21442,6 +21458,124 @@ def _get_propagate_tree_impulses_revolute_kernel(
     if (articulation_active.data && articulation_active.data[art] == 0) return;
     const int n_joints = joint_end - joint_start;
 
+"""
+    if multi_axis:
+        snippet = (
+            header
+            + f"""
+    // One warp per tree. The backward and forward passes use one lane per
+    // active joint axis or spatial component, with shared intermediates.
+    constexpr int N = {joints_cap};
+    __shared__ int parent[N], child[N], first[N + 1];
+    __shared__ float edge[N][3], S[6 * N][6], U[6 * N][6], D[N][6][6];
+    __shared__ float u[6 * N], v[6 * N], force[N][6], delta[N][6], twist[N][6], rhs[6], step[6];
+    const int base = joint_qd_start.data[joint_start];
+    const int dof_count = joint_qd_start.data[joint_end] - base;
+    for (int j = lane; j < n_joints; j += 32) {{
+        child[j] = joint_child.data[joint_start + j];
+        parent[j] = joint_parent_slot.data[joint_start + j];
+        first[j] = joint_qd_start.data[joint_start + j] - base;
+    }}
+    if (lane == 0) first[n_joints] = dof_count;
+    __syncwarp(mask);
+    bool touched = false;
+    for (int i = lane; i < n_joints * 6; i += 32) {{
+        const int j = i / 6, k = i % 6, p = parent[j];
+        const float f = propagation_body_impulses.data[6 * child[j] + k];
+        force[j][k] = -f;
+        touched |= f != 0.0f;
+        if (k < 3 && p >= 0)
+            edge[j][k] = propagation_body_com_rel.data[3 * child[j] + k] - propagation_body_com_rel.data[3 * child[p] + k];
+    }}
+    if (!__any_sync(mask, touched)) return;
+    for (int i = lane; i < dof_count * 6; i += 32) {{
+        S[i / 6][i % 6] = propagation_joint_S_flat.data[6 * base + i];
+        U[i / 6][i % 6] = propagation_tree_U.data[6 * base + i];
+    }}
+    for (int i = lane; i < dof_count; i += 32) v[i] = v_out.data[base + i];
+    for (int i = lane; i < n_joints * 36; i += 32)
+        D[i / 36][(i / 6)%6][i % 6] = propagation_tree_D_inv.data[36 * joint_start + i];
+    __syncwarp(mask);
+    // Cyclic indices for shifting moments and linear velocities between centers.
+    const int a = (lane + 1)%3, b = (lane + 2)%3;
+    for (int j = n_joints - 1; j >= 0; --j) {{
+        const int p = parent[j], d = first[j], n = first[j + 1] - d;
+        if (lane < n) {{
+            float x = 0;
+            for (int k = 0; k < 6; ++k) x -= S[d + lane][k] * force[j][k];
+            u[d + lane] = x;
+        }}
+        __syncwarp(mask);
+        if (p < 0) continue;
+        if (lane < n) {{
+            float x = 0;
+            for (int k = 0; k < n; ++k) x += D[j][lane][k] * u[d + k];
+            step[lane] = x;
+        }}
+        __syncwarp(mask);
+        if (lane < 6) {{
+            float x = force[j][lane];
+            for (int k = 0; k < n; ++k) x += U[d + k][lane] * step[k];
+            force[j][lane] = x;
+        }}
+        __syncwarp(mask);
+        if (lane < 6) {{
+            float x = force[j][lane];
+            if (lane >= 3) x += edge[j][a] * force[j][b] - edge[j][b] * force[j][a];
+            force[p][lane] += x;
+        }}
+        __syncwarp(mask);
+    }}
+    for (int j = 0; j < n_joints; ++j) {{
+        const int p = parent[j], d = first[j], n = first[j + 1] - d;
+        float dv = 0, vel = 0;
+        if (lane < 6) {{
+            if (p >= 0) {{
+                dv = delta[p][lane];
+                vel = twist[p][lane];
+                if (lane < 3) {{
+                    dv += delta[p][3 + a] * edge[j][b] - delta[p][3 + b] * edge[j][a];
+                    vel += twist[p][3 + a] * edge[j][b] - twist[p][3 + b] * edge[j][a];
+                }}
+            }}
+            delta[j][lane] = dv;
+        }}
+        __syncwarp(mask);
+        if (lane < n) {{
+            float x = 0;
+            for (int k = 0; k < 6; ++k) x += U[d + lane][k] * delta[j][k];
+            rhs[lane] = u[d + lane] - x;
+        }}
+        __syncwarp(mask);
+        if (lane < n) {{
+            float x = 0;
+            for (int k = 0; k < n; ++k) x += D[j][lane][k] * rhs[k];
+            step[lane] = x;
+            v[d + lane] += x;
+        }}
+        __syncwarp(mask);
+        if (lane < 6) {{
+            for (int k = 0; k < n; ++k) {{
+                dv += S[d + k][lane] * step[k];
+                vel += S[d + k][lane] * v[d + k];
+            }}
+            delta[j][lane] = dv;
+            twist[j][lane] = vel;
+        }}
+        __syncwarp(mask);
+    }}
+    for (int i = lane; i < dof_count; i += 32) v_out.data[base + i] = v[i];
+    for (int i = lane; i < n_joints * 6; i += 32) {{
+        int idx = 6 * child[i / 6] + i % 6;
+        propagation_body_qd.data[idx] = twist[i / 6][i % 6];
+        propagation_body_impulses.data[idx] = 0.0f;
+    }}
+"""
+        )
+    else:
+        snippet = (
+            header
+            + f"""
     __shared__ float s_pA[{joints_cap} * 6];
     __shared__ float s_bd[{joints_cap} * 6];
     __shared__ float s_u[{joints_cap}];
@@ -21609,11 +21743,12 @@ def _get_propagate_tree_impulses_revolute_kernel(
             __syncwarp(mask);
         }}
     }}
-#endif
 """
+        )
+    snippet += "#endif\n"
 
     @wp.func_native(snippet)
-    def propagate_tree_impulses_revolute_native(
+    def propagate_tree_impulses_native(
         group_idx: int,
         group_to_art: wp.array[int],
         articulation_active: wp.array[int],
@@ -21633,7 +21768,7 @@ def _get_propagate_tree_impulses_revolute_kernel(
         v_out: wp.array[float],
     ): ...
 
-    def propagate_tree_impulses_revolute_template(  # pragma: no cover - compiled by wp.kernel
+    def propagate_tree_impulses_template(  # pragma: no cover - compiled by wp.kernel
         group_to_art: wp.array[int],
         articulation_active: wp.array[int],
         art_to_world: wp.array[int],
@@ -21652,7 +21787,7 @@ def _get_propagate_tree_impulses_revolute_kernel(
         v_out: wp.array[float],
     ):
         group_idx, _lane = wp.tid()
-        propagate_tree_impulses_revolute_native(
+        propagate_tree_impulses_native(
             group_idx,
             group_to_art,
             articulation_active,
@@ -21672,13 +21807,17 @@ def _get_propagate_tree_impulses_revolute_kernel(
             v_out,
         )
 
-    name = f"propagate_tree_impulses_revolute_{size}_j{joints_cap}"
+    name = (
+        f"propagate_tree_impulses_multi_j{joints_cap}"
+        if multi_axis
+        else f"propagate_tree_impulses_revolute_{size}_j{joints_cap}"
+    )
     if has_free_root:
         name += "_fr"
-    propagate_tree_impulses_revolute_template.__name__ = name
-    propagate_tree_impulses_revolute_template.__qualname__ = name
+    propagate_tree_impulses_template.__name__ = name
+    propagate_tree_impulses_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
-        propagate_tree_impulses_revolute_template
+        propagate_tree_impulses_template
     )
 
 
