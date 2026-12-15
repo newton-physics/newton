@@ -1,0 +1,1 @@
+Add `g1_trampoline` to demonstrate a Unitree G1 jumping on a deformable cloth mat. Enable Style3D in the joint, pendulum, URDF, multi-solver overlay, Newton's cradle, and robot examples, including ANYmal C and D, G1, H1, Allegro Hand, Cartpole, UR10, and Panda Hydro.

@@ -11,6 +11,7 @@ Success criteria:
 - The double pendulum is consistently moving.
 
 Runs:
+- `python -m newton.examples robot_cartpole --solver style3d`
 - `python -m newton.examples robot_cartpole --world-count 2`
   - 2 cartpole setups appear.
 - `python -m newton.examples robot_cartpole --world-count 100`
@@ -149,16 +150,16 @@ class Example:
         self.viewer.end_frame()
 
     def test_final(self):
-        constrained_atol = 1.0e-6
+        # Style3D enforces joints with finite stiffness and recovers velocities from pose differences.
+        is_style3d = self.solver_type == "style3d"
+        pose_atol = 5.0e-5 if is_style3d else 1.0e-6
+        constrained_atol = 2.5e-4 if is_style3d else 1.0e-6
         num_bodies_per_world = self.model.body_count // self.world_count
         newton.examples.test_body_state(
             self.model,
             self.state_0,
             "cart is at ground level and has correct orientation",
-            lambda q, qd: (
-                abs(q[2]) < constrained_atol
-                and newton.math.vec_allclose(q.q, wp.quat_identity(), atol=constrained_atol)
-            ),
+            lambda q, qd: abs(q[2]) < pose_atol and newton.math.vec_allclose(q.q, wp.quat_identity(), atol=pose_atol),
             indices=[i * num_bodies_per_world for i in range(self.world_count)],
         )
         # fmt: off
@@ -172,13 +173,15 @@ class Example:
             and wp.length_sq(wp.spatial_bottom(qd)) < constrained_atol * constrained_atol,
             indices=[i * num_bodies_per_world for i in range(self.world_count)],
         )
+        # The pole's center of mass can move vertically. Its hinge stays at rail height.
+        pole1_anchor = wp.vec3(*self.model.joint_X_c.numpy()[1, :3])
         newton.examples.test_body_state(
             self.model,
             self.state_0,
-            "pole1 only has y-axis linear velocity and x-axis angular velocity",
+            "pole1 swings around the x-axis at the cart hinge",
             lambda q, qd: abs(qd[0]) < constrained_atol
             and abs(qd[1]) > 0.05
-            and abs(qd[2]) < constrained_atol
+            and (abs(wp.transform_point(q, pole1_anchor)[2]) < pose_atol if is_style3d else abs(qd[2]) < constrained_atol)
             and abs(qd[3]) > 0.3
             and abs(qd[4]) < constrained_atol
             and abs(qd[5]) < constrained_atol,
@@ -202,7 +205,7 @@ class Example:
         world0_pole1_vel = wp.spatial_vector(*qd[1])
         world0_pole2_vel = wp.spatial_vector(*qd[2])
         # Replicated GPU worlds can accumulate small relative differences in body twists.
-        world_velocity_atol = 1e-6
+        world_velocity_atol = 5.0e-3 if is_style3d else 1e-6
         world_velocity_rtol = 2.5e-4
         newton.examples.test_body_state(
             self.model,

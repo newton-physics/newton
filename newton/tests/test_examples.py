@@ -1498,6 +1498,14 @@ add_example_test(
     test_suffix="kamino",
 )
 add_example_test(
+    TestRobotExamples,
+    name="robot.example_robot_cartpole",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd",), "num-frames": 100, "world-count": 2, "solver": "style3d"},
+    use_viewer=True,
+    test_suffix="style3d",
+)
+add_example_test(
     TestSelectionAPIExamples,
     name="selection.example_selection_cartpole",
     devices=cuda_test_devices,
@@ -2009,7 +2017,7 @@ add_example_test(
     TestMultiphysicsExamples,
     name="multiphysics.example_g1_trampoline",
     devices=cuda_test_devices,
-    test_options={"requires": ("pxr.Usd",), "num-frames": 600},
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 600},
     allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
     use_viewer=True,
 )

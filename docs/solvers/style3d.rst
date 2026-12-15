@@ -2,7 +2,7 @@
 .. SPDX-License-Identifier: CC-BY-4.0
 
 Style3D
-=======
+========
 
 :class:`~newton.solvers.SolverStyle3D` solves cloth with projective dynamics
 and rigid bodies with affine body dynamics. Cloth and rigid bodies can
@@ -82,6 +82,35 @@ velocities are copied unchanged from ``state_in`` to ``state_out``, including
 zero-mass kinematic bodies. Other zero-mass body outputs remain caller-owned.
 ``Dynamics.DEFORMABLE`` and ``Dynamics.NONE`` leave all body outputs untouched.
 Changes to model particle and body flags are read at the start of each step.
+
+.. _style3d-joints:
+
+Joint constraints
+-----------------
+
+Use ``Dynamics.AFFINE_BODY`` for articulated rigid bodies or ``Dynamics.ALL``
+to couple them to cloth. Initialize body poses and velocities with
+:func:`~newton.eval_fk` when the initial state is specified in joint
+coordinates. The solver advances ``body_q`` and ``body_qd``. Call
+:func:`~newton.eval_ik` before reading generalized coordinates for a
+controller or diagnostic.
+
+- FIXED joints and D6 joints with no free axes weld two bodies together.
+  Enabled welds to the world also fix their welded descendants.
+- BALL joints keep their anchors coincident. REVOLUTE joints additionally
+  align their axes while allowing rotation about the hinge.
+- PRISMATIC joints allow translation along their axis. D6 joints support up
+  to three linear and three angular axes and constrain locked directions
+  independently.
+- DISTANCE joints bound the separation of two anchors. A negative minimum
+  or maximum disables that end of the interval.
+- FREE joints add no constraints. The affine solver rejects models with
+  ROD joints at construction.
+
+The structural constraints and limits use ``Config.joint_stiffness_ratio``
+and the augmented Lagrangian settings below. Per-axis ``joint_limit_ke``
+and ``joint_limit_kd`` do not set the penalty. Recreate the solver after
+changing prismatic travel limits, which are part of the cached geometry.
 
 Joint drives
 ------------
@@ -345,6 +374,20 @@ require no additional USD-authored attributes.
 
 Examples
 --------
+
+Run an articulated mechanism, a robot, or the coupled G1 trampoline:
+
+.. code-block:: console
+
+   uv run -m newton.examples basic_joints --solver style3d
+   uv run -m newton.examples robot_cartpole --solver style3d
+   uv run -m newton.examples robot_g1 --solver style3d
+   uv run -m newton.examples robot_panda_hydro --solver style3d
+   uv run -m newton.examples g1_trampoline
+
+The Panda example uses Newton's hydroelastic contacts to pick up a pen
+or a cube (``--scene cube``). The trampoline uses ``Dynamics.ALL`` so the
+robot's feet deform the cloth and the mat pushes back on the robot.
 
 The ``basic_shapes``, ``basic_dzhanibekov``, ``balance_bird``,
 ``domino_spiral``, and ``pyramid`` examples accept ``--solver style3d``:

@@ -325,7 +325,10 @@ class Example:
         mass = model.body_mass.numpy()
         self.mass_fraction = wp.array(mass / mass.sum(), dtype=wp.float32, device=model.device)
 
-        self.pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.035, soft_contact_max=192)
+        # Keep the foot contact order stable across repeated landings.
+        self.pipeline = newton.CollisionPipeline(
+            model, soft_contact_gap=0.035, soft_contact_max=192, deterministic=wp.DeterministicMode.RUN_TO_RUN
+        )
         self.contacts = self.pipeline.contacts()
         self.solver = SolverStyle3D(
             model,
@@ -363,7 +366,7 @@ class Example:
         self.landed = False
         self.last_jump = 0
         self.graph = None
-        if model.device.is_cuda:
+        if model.device.is_cuda and not wp.config.verify_cuda:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph

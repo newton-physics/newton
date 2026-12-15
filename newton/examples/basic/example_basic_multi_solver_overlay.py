@@ -3,9 +3,9 @@
 
 """Example Basic Multi-Solver Overlay
 
-Demonstrates the viewer "layer" system by running four simulations of
+Demonstrates the viewer "layer" system by running five simulations of
 the same quadruple-pendulum chain in a single viewer window, each driven
-by a different solver (XPBD, Featherstone, MuJoCo Warp, Kamino SCC). By default the
+by a different solver (XPBD, Featherstone, MuJoCo Warp, Style3D, Kamino SCC). By default the
 layers overlay exactly so the per-solver divergence is obvious; bumping
 the ``spacing`` constant lays them out side-by-side along the world
 X-axis via ``viewer.set_layer_transform``. Layers can also be toggled
@@ -22,7 +22,7 @@ without changing the underlying physics state, so passing
 layers overlay exactly.
 
 Success criteria:
-- Four solver layers show connected four-link pendulum chains initially overlaid in the same view.
+- Five solver layers show connected four-link pendulum chains initially overlaid in the same view.
 - The chains swing; solver-dependent trajectories can diverge while links remain connected and
   within their pendulum planes.
 - Toggling a layer in the Layers panel hides or shows only that solver layer without removing the
@@ -245,7 +245,7 @@ class Example:
 
         # Bind each layer to the viewer. Activating then calling ``set_model``
         # is all the per-solver wiring needed — the viewer auto-prefixes object
-        # names so all four pendulums coexist in the same scene.
+        # names so all pendulums coexist in the same scene.
         # ``set_layer_transform`` positions each layer relative to the others.
         # The default ``spacing = 0`` overlays them so per-solver divergence
         # is obvious; raise ``spacing`` (each link is 2 m long, so ~9 m gives

@@ -221,6 +221,8 @@ class Example:
 
     def test_final(self):
         """Verify the robot joint state remains finite while tracking targets."""
+        if self.solver_type == "style3d":
+            newton.eval_ik(self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd)
         joint_q = self.state_0.joint_q.numpy()
         if not np.isfinite(joint_q).all():
             raise ValueError("UR10 joint positions contain non-finite values")

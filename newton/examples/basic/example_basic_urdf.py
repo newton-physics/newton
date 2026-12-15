@@ -250,7 +250,7 @@ class Example:
             type=str,
             default="xpbd",
             choices=["vbd", "xpbd", "kamino", "style3d"],
-            help="Solver type: xpbd (default), vbd, or kamino",
+            help="Solver type: xpbd (default), vbd, kamino, or style3d",
         )
         return parser
 

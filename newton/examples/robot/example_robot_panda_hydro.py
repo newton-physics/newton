@@ -90,7 +90,6 @@ class Example:
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.world_count = args.world_count
         self.viewer = viewer
-        self.viewer.picking_enabled = True
 
         sdf_max_resolution = 64
         sdf_narrow_band_range = (-0.01, 0.01)
@@ -437,11 +436,9 @@ class Example:
         self.graph = capture.graph
 
     def simulate(self):
-        self.state_0.clear_forces()
-        self.state_1.clear_forces()
-        self.viewer.apply_forces(self.state_0)
-
         for i in range(self.sim_substeps):
+            self.state_0.clear_forces()
+            self.viewer.apply_forces(self.state_0)
             if i % self.collide_substeps == 0:
                 self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)

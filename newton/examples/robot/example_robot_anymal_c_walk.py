@@ -93,9 +93,14 @@ class Example:
     def __init__(self, viewer, args):
         self.viewer = viewer
         self.device = wp.get_device()
+        self.solver_type = args.solver
+        use_mujoco_contacts = getattr(args, "use_mujoco_contacts", False)
+        if use_mujoco_contacts and self.solver_type != "mujoco":
+            raise ValueError("--use-mujoco-contacts requires --solver mujoco")
 
         builder = newton.ModelBuilder()
-        newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+        if self.solver_type == "mujoco":
+            newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
         builder.default_joint_cfg = newton.ModelBuilder.JointDofConfig(
             armature=0.06,
             limit_ke=1.0e3,
@@ -127,7 +132,6 @@ class Example:
 
         self.sim_substeps = 4
         self.sim_dt = self.frame_dt / self.sim_substeps
-        self.solver_type = args.solver
 
         initial_q = {
             "RH_HAA": 0.0,
@@ -157,7 +161,6 @@ class Example:
             builder.joint_target_kd[i] = 5
 
         self.model = builder.finalize()
-        use_mujoco_contacts = getattr(args, "use_mujoco_contacts", False)
 
         if self.solver_type == "mujoco":
             self.solver = newton.solvers.SolverMuJoCo(
@@ -397,12 +400,12 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        parser.add_argument("--solver", choices=["mujoco", "style3d"], default="mujoco")
         newton.examples.add_mujoco_contacts_arg(parser)
         return parser
 
 
 if __name__ == "__main__":
     parser = Example.create_parser()
-    parser.add_argument("--solver", choices=["mujoco", "style3d"], default="mujoco")
     viewer, args = newton.examples.init(parser)
     newton.examples.run(Example(viewer, args), args)

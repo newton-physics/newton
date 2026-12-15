@@ -274,6 +274,8 @@ class Example:
 
     def test_post_step(self):
         """Accumulate finger and cube checks on device throughout the trajectory."""
+        if self.solver_type == "style3d":
+            newton.eval_ik(self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd)
         if self._test_metrics is None:
             self._test_metrics = wp.zeros(self.world_count, dtype=_TestMetrics, device=self.device)
             self._test_first_finger_targets = wp.clone(self.control.joint_target_q)

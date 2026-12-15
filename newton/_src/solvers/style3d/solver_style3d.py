@@ -507,7 +507,9 @@ class SolverStyle3D(SolverBase):
                 a configuration is combined with legacy keyword options.
             AttributeError: If deformable dynamics are selected for a model with
                 particles and the model is missing Style3D custom attributes.
-            ValueError: If ``dynamics`` contains unsupported flags.
+            ValueError: If ``dynamics`` contains unsupported flags, or affine body dynamics
+                are selected for a model with ROD joints or D6 joints with more than
+                three linear or three angular axes.
         """
 
         legacy_options = {
@@ -1102,7 +1104,7 @@ class SolverStyle3D(SolverBase):
     def _to_internal_state(self, state: State, dt: float):
         """Populate internal solver state and refresh flags for all DOF blocks."""
         if self._affine_body is not None:
-            update_fixed_bodies(self.model, self._affine_body._body_fixed)
+            update_fixed_bodies(self._affine_body)
         if self._particle_count > 0:
             wp.copy(self._x, state.particle_q, count=self._particle_count)
             wp.copy(self._v, state.particle_qd, count=self._particle_count)
@@ -1133,12 +1135,7 @@ class SolverStyle3D(SolverBase):
             wp.copy(state_out.particle_qd, self._v, count=self._particle_count)
         if self._affine_body_count > 0:
             self._affine_body.from_internal_state(
-                state_in,
-                state_out,
-                self._x[self._particle_count :],
-                self._v[self._particle_count :],
-                dt,
-                self._particle_flags[self._particle_count :],
+                state_in, state_out, self._x[self._particle_count :], self._v[self._particle_count :], dt
             )
 
     def _configure_determinism(self, deterministic: wp.DeterministicMode | None) -> None:

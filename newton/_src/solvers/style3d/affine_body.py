@@ -6,7 +6,6 @@
 import warp as wp
 
 from ...core.types import MAXVAL
-from ...geometry import ParticleFlags
 from ...math import orthonormal_basis, velocity_at_point
 from ...sim import BodyFlags, Control, JointTargetMode, JointType, Model, State
 from ...sim.articulation import eval_angular_coordinates, transform_2d_rotational_axes
@@ -202,6 +201,8 @@ def body_to_affine_kernel(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
     body_f: wp.array[wp.spatial_vector],
+    body_fixed: wp.array[bool],
+    fixed_pose: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
     body_inertia: wp.array[wp.mat33],
     body_inv_mass: wp.array[float],
@@ -216,7 +217,7 @@ def body_to_affine_kernel(
 ):
     body = wp.tid()
     start = 4 * body
-    pose = body_q[body]
+    pose = fixed_pose[body] if body_fixed[body] else body_q[body]
 
     # Anchor the affine map at the COM, accounting for the local body-frame offset.
     center = wp.transform_point(pose, body_com[body])
@@ -271,7 +272,8 @@ def affine_to_body_kernel(
     dt: float,
     body_mass: wp.array[float],
     body_flags: wp.array[int],
-    solver_flags: wp.array[int],
+    body_fixed: wp.array[bool],
+    fixed_pose: wp.array[wp.transform],
     # outputs
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
@@ -289,8 +291,8 @@ def affine_to_body_kernel(
         return
 
     start = 4 * body
-    if solver_flags.shape[0] > 0 and (solver_flags[start] & ParticleFlags.ACTIVE) == 0:
-        body_q[body] = body_q_in[body]
+    if body_fixed[body]:
+        body_q[body] = fixed_pose[body]
         body_qd[body] = wp.spatial_vector(wp.vec3(0.0), wp.vec3(0.0))
         return
     center = x[start]
@@ -721,8 +723,12 @@ def propagate_world_fixed_bodies_kernel(
     joint_enabled: wp.array[bool],
     joint_parent: wp.array[int],
     joint_child: wp.array[int],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_flags: wp.array[int],
     # outputs
     body_fixed: wp.array[bool],
+    fixed_pose: wp.array[wp.transform],
 ):
     """Mark descendants of enabled world welds in an initially cleared mask.
 
@@ -747,7 +753,11 @@ def propagate_world_fixed_bodies_kernel(
                 anchored = parent == -1
                 if parent >= 0:
                     anchored = body_fixed[parent]
-                if anchored and not body_fixed[child]:
+                if anchored and not body_fixed[child] and (body_flags[child] & BodyFlags.KINEMATIC) == 0:
+                    anchor = joint_X_p[joint]
+                    if parent >= 0:
+                        anchor = wp.transform_multiply(fixed_pose[parent], anchor)
+                    fixed_pose[child] = wp.transform_multiply(anchor, wp.transform_inverse(joint_X_c[joint]))
                     body_fixed[child] = True
                     changed = True
 
@@ -807,9 +817,11 @@ def init_joint_primitives_kernel(
     # World-fixed bodies contribute zero inverse mass, but retain their body-local geometry.
     mass_body_a = child
     mass_body_b = parent
-    if body_fixed[child]:
+    # A weld anchored to the world is skipped during assembly. Cache its
+    # free-body coefficients for the step when the upstream weld is released.
+    if not weld and body_fixed[child]:
         mass_body_a = -1
-    if parent >= 0:
+    if not weld and parent >= 0:
         if body_fixed[parent]:
             mass_body_b = -1
 
@@ -1148,17 +1160,17 @@ def eval_affine_joints_kernel(
             reference_b = origin_b
             anchor_a = origin_a
             if kind == JointType.DISTANCE:
-                length = wp.length(delta)
-                if lower >= 0.0 and length < lower:
-                    error = length - lower
-                elif upper >= 0.0 and upper < MAXVAL and length > upper:
-                    error = length - upper
+                # Use the same disabled bounds for the penalty and multiplier updates.
+                lower = lower if lower >= 0.0 else -MAXVAL
+                upper = upper if upper >= 0.0 else MAXVAL
+                coordinate = wp.length(delta)
+                error = joint_limit_error(coordinate, lower, upper)
                 # At coincidence, choose a stable parent-frame direction to open a minimum distance.
                 plane_normal = wp.normalize(wp.transform_vector(joint_X_p[joint], wp.vec3(1.0, 0.0, 0.0)))
                 plane_normal = wp.normalize(frame_b * plane_normal)
-                if length > 1.0e-8:
-                    plane_normal = delta / length
-                anchor_b = origin_b + inv_frame_b * ((length - error) * plane_normal)
+                if coordinate > 1.0e-8:
+                    plane_normal = delta / coordinate
+                anchor_b = origin_b + inv_frame_b * ((coordinate - error) * plane_normal)
                 reference_b = anchor_b
             elif axis < linear_count:
                 covector = linear_covectors[axis]
@@ -1199,15 +1211,9 @@ def eval_affine_joints_kernel(
             upper_gap = float(-MAXVAL)
             if kind != JointType.PRISMATIC:
                 if lower > -MAXVAL:
-                    if kind == JointType.DISTANCE:
-                        lower_gap = (lower - wp.length(delta)) / scale
-                    else:
-                        lower_gap = (lower - coordinate) / scale
+                    lower_gap = (lower - coordinate) / scale
                 if upper < MAXVAL:
-                    if kind == JointType.DISTANCE:
-                        upper_gap = (wp.length(delta) - upper) / scale
-                    else:
-                        upper_gap = (coordinate - upper) / scale
+                    upper_gap = (coordinate - upper) / scale
             limit_errors[dof] = wp.vec2(lower_gap, upper_gap)
             if kind == JointType.PRISMATIC or kind == JointType.REVOLUTE or kind == JointType.D6:
                 target = float(0.0)
@@ -1453,10 +1459,11 @@ def affine_joint_off_diag_multiply_kernel(
                 wp.atomic_add(Ax, 4 * bodies[side] + block, products[4 * side + block])
 
 
-def update_fixed_bodies(model: Model, body_fixed: wp.array[bool]) -> None:
-    """Refresh the world-fixed mask from current joint flags without host transfers."""
+def update_fixed_bodies(affine: "AffineBody") -> None:
+    """Refresh the world-fixed mask and anchor poses without host transfers."""
+    model = affine.model
     if model.joint_count:
-        body_fixed.zero_()
+        affine._body_fixed.zero_()
         wp.launch(
             propagate_world_fixed_bodies_kernel,
             dim=model.world_count + 1,
@@ -1467,8 +1474,11 @@ def update_fixed_bodies(model: Model, body_fixed: wp.array[bool]) -> None:
                 model.joint_enabled,
                 model.joint_parent,
                 model.joint_child,
+                model.joint_X_p,
+                model.joint_X_c,
+                model.body_flags,
             ],
-            outputs=[body_fixed],
+            outputs=[affine._body_fixed, affine._fixed_pose],
             device=model.device,
         )
 
@@ -1481,7 +1491,8 @@ def init_joint_primitives(affine: "AffineBody") -> None:
     """
     model = affine.model
     affine._body_fixed = wp.zeros(model.body_count, dtype=bool, device=model.device)
-    update_fixed_bodies(model, affine._body_fixed)
+    affine._fixed_pose = wp.empty(model.body_count, dtype=wp.transform, device=model.device)
+    update_fixed_bodies(affine)
     affine._joint_primitives = wp.empty(model.joint_count, dtype=AffineJointPrimitives, device=model.device)
     affine._joint_tangents = wp.empty(model.joint_count, dtype=AffineJointTangent, device=model.device)
     pair_capacity = _JOINT_PAIR_CAPACITY * model.joint_count
@@ -1538,6 +1549,14 @@ class AffineBody:
     """
 
     def __init__(self, model: Model) -> None:
+        if model.joint_count:
+            # Validate topology once, before indexing the three-axis bases in Warp.
+            kinds = model.joint_type.numpy()
+            if (kinds == JointType.ROD).any():
+                raise ValueError("Style3D affine body dynamics do not support ROD joints.")
+            d6 = kinds == JointType.D6
+            if d6.any() and (model.joint_dof_dim.numpy()[d6] > 3).any():
+                raise ValueError("Style3D D6 joints support at most three linear and three angular axes.")
         self.model = model
         self.device = model.device
         init_joint_primitives(self)
@@ -1745,6 +1764,8 @@ class AffineBody:
                 state.body_q,
                 state.body_qd,
                 state.body_f,
+                self._body_fixed,
+                self._fixed_pose,
                 self.model.body_com,
                 self.model.body_inertia,
                 self.model.body_inv_mass,
@@ -1765,7 +1786,6 @@ class AffineBody:
         x: wp.array[wp.vec3],
         v: wp.array[wp.vec3],
         dt: float,
-        solver_flags: wp.array[int] | None = None,
     ) -> None:
         """Fit solved rigid states and copy prescribed kinematic states unchanged."""
         wp.launch(
@@ -1781,7 +1801,8 @@ class AffineBody:
                 dt,
                 self.model.body_mass,
                 self.model.body_flags,
-                solver_flags,
+                self._body_fixed,
+                self._fixed_pose,
             ],
             outputs=[state_out.body_q, state_out.body_qd],
             device=self.model.device,

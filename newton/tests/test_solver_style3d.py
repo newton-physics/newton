@@ -460,7 +460,7 @@ class TestSolverStyle3D(unittest.TestCase):
 
 
 def test_invalid_topology_is_rejected_before_precompute(test, device):
-    """Reject malformed cloth topology before Style3D precomputation."""
+    """Reject malformed cloth and unsupported affine joint topology at construction."""
     builder = newton.ModelBuilder()
     newton.solvers.SolverStyle3D.register_custom_attributes(builder)
     newton.solvers.style3d.add_cloth_grid(
@@ -485,6 +485,24 @@ def test_invalid_topology_is_rejected_before_precompute(test, device):
             )
 
     precompute.assert_not_called()
+
+    for case in ("ROD", "linear_axes", "angular_axes"):
+        with test.subTest(case=case):
+            builder = newton.ModelBuilder()
+            parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            root = builder.add_joint_free(parent)
+            if case == "ROD":
+                joint = builder.add_joint_rod(parent, child)
+                message = "ROD"
+            else:
+                axes = [builder.JointDofConfig(axis=axis) for axis in (*np.eye(3), (1.0, 0.0, 0.0))]
+                joint = builder.add_joint_d6(parent, child, **{case: axes})
+                message = "D6"
+            builder.add_articulation([root, joint])
+            model = builder.finalize(device=device)
+            with test.assertRaisesRegex(ValueError, message):
+                newton.solvers.SolverStyle3D(model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY)
 
 
 def test_zero_mass_isolated_particle_remains_finite(test, device):
@@ -1911,6 +1929,34 @@ def test_affine_revolute_axis_stiffness(test, device):
         affine.update_joint_multipliers(dt, rho_scale=3.0)
 
 
+def test_affine_world_welds(test, device):
+    """Follow world anchors and retain the internal weld when the root is released."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    root = builder.add_joint_fixed(-1, parent, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity()))
+    weld = builder.add_joint_d6(parent, child, child_xform=wp.transform((-0.5, 0.0, 0.0), wp.quat_identity()))
+    builder.add_articulation([root, weld])
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(model, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY)
+    state, out = model.state(), model.state()
+    dt = 0.01
+    solver.step(state, out, None, None, dt)
+    with test.subTest(case="world anchors"):
+        np.testing.assert_allclose(out.body_q.numpy()[:, 0], [1.0, 1.5], atol=1e-6)
+        np.testing.assert_array_equal(out.body_qd.numpy(), 0.0)
+
+    # Release the root and pull along the line of centers. Both equal masses
+    # should share the impulse, even though the solver started with both fixed.
+    model.joint_enabled.assign(np.array([False, True]))
+    forces = np.zeros((2, 6), dtype=np.float32)
+    forces[child, 0] = 100.0
+    out.body_f.assign(forces)
+    solver.step(out, state, None, None, dt)
+    with test.subTest(case="released root"):
+        np.testing.assert_allclose(state.body_qd.numpy()[:, 0], 0.5, atol=0.02)
+
+
 def test_affine_joint_limits(test, device):
     """Check limit forces and PCG nullspaces in FK coordinates, including changing active sets."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2096,6 +2142,18 @@ def test_affine_joint_limits(test, device):
                 restored_force, restored_response = evaluate()
                 np.testing.assert_allclose(restored_force, force, atol=2e-6)
                 np.testing.assert_allclose(restored_response, response, atol=2e-6)
+
+    # A disabled upper bound must stay inactive after the first multiplier update.
+    affine.begin_augmented_lagrangian()
+    affine.eval_joints(x, predicted, rhs, diag, 1.0, 1.0, rho_scale=1.0)
+    affine.update_joint_multipliers(1.0, rho_scale=1.0)
+    rhs.zero_()
+    diag.zero_()
+    affine.eval_joints(x, predicted, rhs, diag, 1.0, 1.0, rho_scale=1.0)
+    forces = rhs.numpy().reshape(-1, 4, 3)
+    for joint, child, _, is_distance in cases:
+        if is_distance and upper[velocity_starts[joint]] < 0.0:
+            np.testing.assert_array_equal(forces[child], 0.0)
 
     # Large hinge violations must still produce restoring torque, not the sign
     # reversal of a chord spring. Other bodies stay in the previous feasible pose.
@@ -2822,6 +2880,14 @@ add_function_test(
     check_output=False,
 )
 
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_world_welds",
+    test_affine_world_welds,
+    devices=devices,
+    check_output=False,
+)
 
 add_function_test(
     TestSolverStyle3D,
