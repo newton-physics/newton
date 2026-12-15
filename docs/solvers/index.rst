@@ -50,7 +50,8 @@ Start from what you simulate:
   as MuJoCo flexes (see :ref:`mujoco-flexes`).
 - Cloth, soft bodies, and cables, optionally with rigid bodies:
   :class:`~newton.solvers.SolverVBD` (experimental; limited joint support).
-- Garments: :class:`~newton.solvers.SolverStyle3D`.
+- Cloth with two-way contact against free rigid bodies:
+  :class:`~newton.solvers.SolverStyle3D`.
 - Granular material such as sand or soil:
   :class:`~newton.solvers.SolverImplicitMPM`.
 - Mechanisms with kinematic loops and hard frictional contacts:
@@ -59,8 +60,8 @@ Start from what you simulate:
   :class:`~newton.solvers.SolverSemiImplicit` or
   :class:`~newton.solvers.SolverFeatherstone`; see :ref:`Differentiability`.
 - Parts that need different solvers, such as a robot handling cloth or walking
-  on sand: :ref:`Coupled Solvers`. Do not step two solvers on the same
-  :class:`~newton.State`.
+  on sand: :ref:`Coupled Solvers`. Do not let two solvers advance the same
+  bodies or particles.
 
 For a rigid articulated robot, also decide which coordinate representation
 fits the application. :class:`~newton.solvers.SolverMuJoCo`,

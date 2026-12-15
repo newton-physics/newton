@@ -163,6 +163,8 @@ normal force, contacts, or controller effort. If ``refsafe`` limits the requeste
 positive-format response, reduce ``dt`` or increase substeps rather than
 repeatedly raising the gains.
 
+.. _mujoco-make-harder-vs-stable:
+
 Make Harder vs. Make Stable
 ---------------------------
 

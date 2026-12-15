@@ -132,7 +132,7 @@ one solver, see :ref:`faq-couple-solvers`.
 How do I combine solvers, for example a robot with cloth or sand?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Do not call two solvers on the same :class:`~newton.State`: each solver
+Do not let two solvers advance the same bodies or particles: each solver
 advances every body or particle it simulates and generates its own contact
 response, so shared entities are advanced twice. Use the experimental
 :ref:`Coupled Solvers`, where each entry owns a disjoint set of bodies and
@@ -151,8 +151,9 @@ differently. For example:
 
 - :class:`~newton.solvers.SolverXPBD` enforces joint limits as hard constraints
   and ignores ``joint_limit_ke`` and ``joint_limit_kd``.
-- :class:`~newton.solvers.SolverVBD` interprets ``joint_target_kd`` and
-  ``joint_limit_kd`` as absolute damping coefficients.
+- :class:`~newton.solvers.SolverXPBD` and :class:`~newton.solvers.SolverVBD`
+  ignore passive :attr:`~newton.Model.joint_damping`, which the URDF importer
+  fills from ``<dynamics damping>`` by default.
 - Joint armature, joint friction, effort limits, passive joint damping, and
   ``restitution`` are read by some solvers only.
 - Solvers combine the friction of two contacting shapes differently (see
@@ -164,11 +165,13 @@ and :ref:`Contact material support`, then follow :ref:`solver-backend-changes`.
 Why are ``joint_q`` and ``joint_qd`` not updated after stepping?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Maximal-coordinate solvers such as :class:`~newton.solvers.SolverXPBD`,
-:class:`~newton.solvers.SolverSemiImplicit`, and
+Maximal-coordinate solvers such as :class:`~newton.solvers.SolverXPBD` and
 :class:`~newton.solvers.SolverVBD` integrate body poses and velocities. Call
 :func:`newton.eval_ik` to recover joint coordinates from ``body_q`` and
-``body_qd``. Conversely, call :func:`newton.eval_fk` after writing joint
+``body_qd``. :class:`~newton.solvers.SolverSemiImplicit` updates only the
+coordinates of revolute joints and of D6 joints with one angular DOF, and keeps
+their winding across steps; writing :func:`newton.eval_ik` output into them
+replaces the winding with wrapped angles. Conversely, call :func:`newton.eval_fk` after writing joint
 coordinates, before collision detection or stepping uses ``body_q``. See
 :ref:`Articulation parameterization` and :ref:`FK-IK`.
 
@@ -225,7 +228,8 @@ attached by fixed joints. In maximal-coordinate solvers such as
 body with zero mass is immovable, so it pins the bodies attached to it.
 Generalized-coordinate solvers are less affected because fixed joints add no
 degrees of freedom. Import with ``collapse_fixed_joints=True`` (or
-``collapse_massless_fixed_root=True`` for the root only) in
+``collapse_massless_fixed_root=True`` for the massless chain below a free
+root only) in
 :meth:`~newton.ModelBuilder.add_urdf`, or give every dynamic body positive mass.
 See :doc:`concepts/mass_inertia`.
 
@@ -325,15 +329,18 @@ solver:
 - :class:`~newton.solvers.SolverMuJoCo`: if one shape has a higher
   ``mujoco:geom_priority``, its friction, ``condim``, ``solref``, and ``solimp``
   define the contact alone. At equal priority, friction and ``condim`` take the
-  larger value of the two shapes, and ``solref``/``solimp`` are mixed by
-  ``mujoco:geom_solmix``. Lowering the smaller friction or stiffening the shape
+  larger value of the two shapes, and ``solref``/``solimp`` are averaged. Lowering the smaller friction or stiffening the shape
   that loses the priority comparison has no effect.
 - :class:`~newton.solvers.SolverVBD` uses the geometric mean of the two friction
   coefficients for rigid contacts, so zero friction on one shape removes
   friction for the pair.
 - Most other solvers average the values of the two shapes.
 
-Edit the shape that decides the contact, and check that the edit reached the
+Not every solver reads contact ``ke`` and ``kd``:
+:class:`~newton.solvers.SolverXPBD` ignores them, and
+:class:`~newton.solvers.SolverSteel` and :class:`~newton.solvers.SolverKamino`
+use them only with contact compliance enabled (see
+:ref:`Contact material support`). Edit the shape that decides the contact, and check that the edit reached the
 solver (see :ref:`faq-runtime-edits`).
 
 What do ``ke`` and ``kd`` mean for contacts, and why does stiffening stop helping?
@@ -359,8 +366,8 @@ Only some solvers read ``restitution`` (see :ref:`Contact material support`);
 ``enable_restitution=True``. Elsewhere, a bounce comes from the contact's
 stiffness and damping:
 
-- :class:`~newton.solvers.SolverMuJoCo`: increase the contact damping ratio; see
-  the "Impact / Rebound" template in :ref:`Tuning MuJoCo`.
+- :class:`~newton.solvers.SolverMuJoCo`: raise the contact damping toward
+  critical damping; see :ref:`mujoco-make-harder-vs-stable`.
 - :class:`~newton.solvers.SolverSemiImplicit` and
   :class:`~newton.solvers.SolverFeatherstone`: contact damping acts only while
   the contact closes, so all dissipation happens during compression; increase
@@ -392,7 +399,7 @@ Torsional or rolling friction has no effect. Why?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Shapes default to sliding friction only. Torsional and rolling friction act only
-when the shape's :class:`~newton.ShapeFrictionMode` enables them and the solver
+when the :class:`~newton.ShapeFrictionMode` of either shape enables them and the solver
 supports them (see :ref:`Contact material support`). The friction mode is fixed
 when the solver is created, so create a new solver after changing it.
 ``mu_torsional`` and ``mu_rolling`` are lengths in meters, and these terms
@@ -501,4 +508,4 @@ Follow :ref:`vbd-explosion-checklist` and :ref:`Tuning VBD`. To move cloth or
 soft bodies, use attachments or kinematic particles (see
 :ref:`deformable-objects-kinematic-particles`). VBD damping coefficients are
 absolute, so damping values tuned for older releases, where damping scaled with
-stiffness, need to be converted.
+stiffness, need to be converted: multiply the old value by the paired stiffness.
