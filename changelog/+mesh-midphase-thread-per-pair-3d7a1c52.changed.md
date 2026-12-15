@@ -1,1 +1,0 @@
-Speed up the mesh midphase for scenes with many mesh-convex pairs by querying each pair's mesh BVH in its own thread and moving dense queries to a warp each. Skip the mesh-convex triangle buffer and kernels when only mesh-mesh pairs can occur.

@@ -1,1 +1,0 @@
-Keep contacts between nearly parallel cylinder sides and between capsule sides and sharp edges from collapsing to a single moving point. Clip tilted sides at both rims and compute the contact line analytically for parallel cylinder barrels.
