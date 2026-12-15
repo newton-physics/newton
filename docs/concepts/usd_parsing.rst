@@ -282,16 +282,10 @@ The first release deliberately supports a narrow, predictable set of inputs:
   Surface and curve physical size comes from simulation-geometry ``physics:thicknesses`` and
   ``physics:thicknesses:elementType``. Surfaces accept ``constant``, ``face``, and ``point``;
   curves accept ``constant``, ``curve``, ``segment``, and ``point``. Newton averages adjacent
-  samples when it needs thickness at another element type and uses the proposal's 1 mm physical
-  default when no valid thickness source is available. Because Newton previously used 2 mm, this
-  fallback emits a migration warning that includes the equivalent stage-unit value and an explicit
-  ``physics:thicknesses`` authoring recipe. The proposal fallback is
-  ``0.001 / metersPerUnit`` in stage units. To preserve Newton's previous 2 mm shell behavior,
-  author ``physics:thicknesses = [0.002 / metersPerUnit]`` with
-  ``physics:thicknesses:elementType = "constant"``. Completely bare cloth could also inherit
-  ``ModelBuilder.default_particle_radius`` previously; it now receives the physical 0.5 mm radius
-  implied by the proposal thickness. Thickness controls density volume, collision radius, and any
-  stiffness derived from the isotropic material.
+  samples when it needs thickness at another element type. When no valid thickness source is
+  available, it uses the proposal's 1 mm physical default (``0.001 / metersPerUnit`` in stage
+  units), and completely bare cloth receives the matching 0.5 mm radius. Thickness controls
+  density volume, collision radius, and any stiffness derived from the isotropic material.
 
   Poisson's ratios in ``(-1, 0.5)`` retain their authored value. Newton approximates ``0.5`` and
   legacy values in ``(0.5, 1)`` as ``0.499`` with a warning; values in the latter interval are a
@@ -318,19 +312,6 @@ The first release deliberately supports a narrow, predictable set of inputs:
     applies ``PhysicsVolumeDeformableMaterialAPI`` receives the proposal's elasticity fallbacks
     even when it authors no values. A TetMesh with no applicable deformable material retains the
     builder's elasticity defaults instead.
-
-  Removed material ``physics:surfaceThickness`` / ``physics:curvesThickness`` attributes remain
-  accepted during a deprecation window and supply only a thickness fallback. Move their values to
-  simulation-geometry ``physics:thicknesses`` and author the corresponding
-  ``physics:thicknesses:elementType``; an authored geometry array takes precedence. In particular,
-  migrate scalar cable ``physics:curvesThickness = d`` to ``physics:thicknesses = [d]`` with
-  ``physics:thicknesses:elementType = "constant"``.
-
-  The earlier unprefixed material stiffness attributes have a separate compatibility path. They
-  retain their former modulus interpretation during the deprecation window; convert them to the
-  appropriate family-prefixed structural stiffnesses. Both migrations emit an actionable
-  ``DeprecationWarning``. The ``newton:curves*Damping`` attributes always use structural units and
-  remain independent per mode, including on a material using deprecated stiffness attributes.
 * Typed simulation-geometry ``physics:masses`` arrays. Every non-empty array must author
   ``physics:masses:elementType``: volume supports ``constant``, ``tetrahedron``, and ``point``;
   surface supports ``constant``, ``face``, and ``point``; curves support ``constant``, ``curve``,
@@ -339,9 +320,7 @@ The first release deliberately supports a narrow, predictable set of inputs:
   Constant and curve totals are distributed by element volume, point values are converted through
   the proposal's volume-weighted relation, and simplex element masses are lumped equally to Newton
   particles. Point conversion preserves the mass authored on points referenced by simulation
-  elements but ignores, with a warning, values on orphan points. It can redistribute the preserved
-  mass relative to Newton's former direct point interpretation, which untyped arrays retain during
-  the deprecation window with a warning.
+  elements but ignores, with a warning, values on orphan points.
 * Simulation points, topology, normals, and rest arrays are read at the USD default time.
 * Cloth and volume ``restShapePoints`` define element rest poses and mass distribution.
   Simulation ``points`` remain the initial pose. Optional ``restTriVertexIndices`` /
@@ -381,8 +360,8 @@ The first release deliberately supports a narrow, predictable set of inputs:
   the prim's linear transform as material directions.
 
   With both rest fields absent, the cable uses its initial geometry as its rest shape,
-  without a rest-shape warning. Welded cables now honor authored initial normals even
-  without rest fields; earlier versions ignored those normals.
+  without a rest-shape warning. Welded cables honor authored initial normals even
+  without rest fields.
 
   Invalid rest arrays warn and use these fallbacks. A wrong array size or shape rejects that
   field for the whole prim. Non-finite points or zero-length rest segments reject only that
@@ -531,8 +510,7 @@ are skipped. For duplicate pairs, the last valid angle wins. Each of these cases
 applies to malformed cloth or TetMesh topology, non-finite or degenerate cloth simulation geometry,
 and invalid ``restBendAnglesDefault`` tokens. Capture these with logging handlers.
 
-Compatibility and deprecation notices remain Python warnings. This includes the migration notice
-when the unauthored flat-bend default replaces non-planar cloth dihedrals.
+Compatibility and deprecation notices are Python warnings instead.
 
 Every imported deformable can be looked up by its prim path in the mapping
 :meth:`~newton.ModelBuilder.add_usd` returns when called with ``return_deformable_results=True``:
@@ -541,8 +519,7 @@ are excluded. Welded curves return empty joint lists; see :ref:`deformable-objec
 ``path_cloth_map`` / ``path_soft_map`` hold each cloth's and soft body's ``[start, end)`` particle and topology
 ranges. Without the flag the return shape carries no deformable entries.
 The corresponding ``path_*_attrs`` entry preserves valid authored ``masses`` and ``thicknesses``
-values with their resolved element type under ``simulation``; a legacy untyped mass entry is also
-marked ``legacy_implicit_type``.
+values with their resolved element type under ``simulation``.
 
 After finalization, use the recorded labels to select deformable objects with
 :class:`~newton.selection.DeformableCurveView`,
@@ -643,9 +620,8 @@ and ``resolved_density``; valid geometry ``masses`` / ``thicknesses`` arrays are
 ``simulation`` with their element type. The volume entry exposes ``resolved_density`` and typed
 masses (a volume material's ``youngsModulus`` / ``poissonsRatio`` are applied to the built soft
 body and not repeated there). Cable material metadata includes structural stiffness and damping.
-Removed thickness names and earlier unprefixed material attributes remain in ``material`` when
-authored during their deprecation windows; a cloth entry also keeps moduli its isotropic membrane
-cannot express. This lets another solver rebuild the supported state without re-parsing the stage.
+A cloth entry also keeps moduli its isotropic membrane cannot express. This lets another solver
+rebuild the supported state without re-parsing the stage.
 A cable entry carries a ``graph_component`` identifier only when the curve was welded into a rod
 graph; curves of one graph share it, and independent or fallback cables have no such key.
 It is also the label of the complete graph in ``ModelBuilder.curve_label``;

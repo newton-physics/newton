@@ -2668,7 +2668,7 @@ written to the output buffer can vary between runs.  Pass
 ``deterministic=wp.DeterministicMode.RUN_TO_RUN`` to :class:`~newton.CollisionPipeline`
 (or :class:`~newton.geometry.NarrowPhase`) to guarantee a reproducible order of rigid contacts.
 Soft (particle-shape) contacts are not sorted, so their order can still vary. Omitting
-``deterministic`` inherits ``wp.config.deterministic``, and passing a ``bool`` is deprecated:
+``deterministic`` inherits ``wp.config.deterministic``:
 
 .. code-block:: python
 
@@ -3096,14 +3096,6 @@ Caller-owned arrays can use the full public :attr:`~newton.Mesh.edges` set and
 zero endpoint-ownership codes, but reproducing the pipeline's simplified edges
 and ownership requires internal data without a stable public accessor. Use
 :class:`~newton.CollisionPipeline` for model collision detection.
-
-.. deprecated:: 1.8
-
-   The ``Model.mesh_edge_indices``, ``Model.mesh_edge_centers``,
-   ``Model.mesh_edge_halves``, and ``Model.shape_edge_range`` aliases expose
-   internal collision acceleration data. They remain readable and writable with
-   :class:`~newton.NewtonDeprecationWarning` through Newton 1.8 and
-   will be removed in 1.9. Use :class:`~newton.CollisionPipeline` instead.
 
 .. code-block:: python
 
