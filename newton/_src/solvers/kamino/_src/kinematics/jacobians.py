@@ -136,9 +136,8 @@ def build_full_joint_jacobian(
     if dof_type == JointDoFType.D6:
         layout = model_joints_d6_layout[joint_id]
         follower_anchor = wp.transform_point(T_F_j, model_joints_F_r_Fj[joint_id])
-        rel_q = compute_joint_relative_quaternion(
-            T_B_j, T_F_j, model_joints_X_Bj[joint_id], model_joints_X_Fj[joint_id]
-        )
+        q_Fj = wp.transform_get_rotation(T_F_j) * wp.quat_from_matrix(model_joints_X_Fj[joint_id])
+        rel_q = wp.quat_inverse(wp.transform_get_rotation(T_j)) * q_Fj
         reference = d6_angular_reference(layout, model_joints_coords_offset[joint_id], state_joints_q)
         _, angular = d6_angular_coordinates(layout, rel_q, reference, True)
         linear = d6_linear_frame(layout, R_X_j)
@@ -467,23 +466,6 @@ def store_joint_dof_jacobian_sparse(
         )
 
 
-@wp.func
-def compute_joint_relative_quaternion(
-    T_B_j: wp.transformf, T_F_j: wp.transformf, X_Bj: wp.mat33f, X_Fj: wp.mat33f
-) -> wp.quatf:
-    """
-    Computes the relative quaternion mapping base to follower joint frame, from the current base
-    and follower pose, and the joint frames in local coordinates on either body.
-    """
-    q_B_j = wp.transform_get_rotation(T_B_j)
-    q_F_j = wp.transform_get_rotation(T_F_j)
-    q_X_Bj = wp.quat_from_matrix(X_Bj)
-    q_X_Fj = wp.quat_from_matrix(X_Fj)
-    q_Bj = q_B_j * q_X_Bj
-    q_Fj = q_F_j * q_X_Fj
-    return wp.quat_inverse(q_Bj) * q_Fj
-
-
 ###
 # Kernels
 ###
@@ -604,14 +586,17 @@ def _build_joint_jacobians_dense(
     # Store joint kinematic constraint jacobians
     if dof_type == JointDoFType.D6:
         count = model_joints_dofs_offset[jid + 1] - dofs_offset
-        for row in range(num_kin_cts):
-            store_joint_dof_jacobian_dense(
-                dof_type, count + row, J_jkc_row_start + nbd * row, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
-            )
-        for row in range(count):
-            store_joint_dof_jacobian_dense(
-                dof_type, row, J_jdof_row_start + nbd * row, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_dofs_data
-            )
+        # Static columns let Warp unroll the stores. Immovable pairs have no locked rows.
+        for column in range(6):
+            if column < count:
+                store_joint_dof_jacobian_dense(
+                    dof_type, column, J_jdof_row_start + nbd * column, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_dofs_data
+                )
+            elif num_kin_cts > 0:
+                row = column - count
+                store_joint_dof_jacobian_dense(
+                    dof_type, column, J_jkc_row_start + nbd * row, bio, bid_B, bid_F, JT_B_j, JT_F_j, jac_cts_data
+                )
     elif num_kin_cts > 0:
         store_joint_cts_jacobian_dense(
             dof_type,
@@ -746,15 +731,18 @@ def _build_joint_jacobians_sparse(
     if dof_type == JointDoFType.D6:
         layout = model_joints_d6_layout[jid]
         count = d6_layout_linear_count(layout) + d6_layout_angular_count(layout)
-        for row in range(num_kin_cts):
-            store_joint_dof_jacobian_sparse(
-                dof_type, count + row, is_binary, JT_B_j, JT_F_j, nzb_offset + row, num_kin_cts, jacobian_cts_nzb_values
-            )
         dofs_start = jacobian_dofs_nzb_offsets[jid]
-        for row in range(count):
-            store_joint_dof_jacobian_sparse(
-                dof_type, row, is_binary, JT_B_j, JT_F_j, dofs_start + row, count, jacobian_dofs_nzb_values
-            )
+        # Static columns let Warp unroll the stores. Immovable pairs have no locked rows.
+        for column in range(6):
+            if column < count:
+                store_joint_dof_jacobian_sparse(
+                    dof_type, column, is_binary, JT_B_j, JT_F_j, dofs_start + column, count, jacobian_dofs_nzb_values
+                )
+            elif num_kin_cts > 0:
+                row = column - count
+                store_joint_dof_jacobian_sparse(
+                    dof_type, column, is_binary, JT_B_j, JT_F_j, nzb_offset + row, num_kin_cts, jacobian_cts_nzb_values
+                )
     elif num_kin_cts > 0:
         store_joint_cts_jacobian_sparse(
             dof_type,

@@ -338,8 +338,9 @@ def d6_angular_coordinates(
 @wp.func
 def d6_angular_reference(layout: int, coords_offset: int, joint_q: wp.array[wp.float32]) -> wp.vec3f:
     reference = wp.vec3f(0.0)
-    for i in range(d6_layout_angular_count(layout)):
-        reference[i] = joint_q[coords_offset + d6_layout_linear_count(layout) + i]
+    for i in range(3):
+        if i < d6_layout_angular_count(layout):
+            reference[i] = joint_q[coords_offset + d6_layout_linear_count(layout) + i]
     return reference
 
 
@@ -373,16 +374,17 @@ def write_d6_joint_motion(
     translation = d6_linear_components(layout, position)
     linear_rates = d6_linear_components(layout, wp.spatial_top(twist))
     angular_rates = wp.transpose(angular_covectors) @ wp.spatial_bottom(twist)
-    values = vec6f(*translation, *angles)
-    rates = vec6f(*linear_rates, *angular_rates)
-    for i in range(linear_count + angular_count):
-        axis = d6_dof_axis(linear_count, i)
-        value = values[axis]
-        if not is_gimbal and i >= linear_count and correction == JointCorrectionMode.TWOPI:
-            value = wp.mod(value, wp.tau)
-        joint_q[coords_offset + i] = value
-        joint_qd[dofs_offset + i] = rates[axis]
-    return values, rates
+    for i in range(3):
+        if i < linear_count:
+            joint_q[coords_offset + i] = translation[i]
+            joint_qd[dofs_offset + i] = linear_rates[i]
+        if i < angular_count:
+            value = angles[i]
+            if not is_gimbal and correction == JointCorrectionMode.TWOPI:
+                value = wp.mod(value, wp.tau)
+            joint_q[coords_offset + linear_count + i] = value
+            joint_qd[dofs_offset + linear_count + i] = angular_rates[i]
+    return vec6f(*translation, *angles), vec6f(*linear_rates, *angular_rates)
 
 
 @wp.func
@@ -588,10 +590,17 @@ def make_write_joint_data(correction: JointCorrectionMode = JointCorrectionMode.
                 data_dq_j,
             )
             if cts_offset >= 0:
-                for i in range(6 - d6_layout_linear_count(layout) - d6_layout_angular_count(layout)):
-                    axis = d6_locked_axis(d6_layout_linear_count(layout), d6_layout_angular_count(layout), i)
-                    data_r_j[cts_offset + i] = values[axis]
-                    data_dr_j[cts_offset + i] = rates[axis]
+                linear_count = d6_layout_linear_count(layout)
+                angular_count = d6_layout_angular_count(layout)
+                # Locked translations precede locked rotations in the constraint rows.
+                angular_offset = cts_offset + 3 - linear_count
+                for i in range(3):
+                    if i >= linear_count:
+                        data_r_j[cts_offset + i - linear_count] = values[i]
+                        data_dr_j[cts_offset + i - linear_count] = rates[i]
+                    if i >= angular_count:
+                        data_r_j[angular_offset + i - angular_count] = values[3 + i]
+                        data_dr_j[angular_offset + i - angular_count] = rates[3 + i]
         elif dof_type == JointDoFType.SPHERICAL:
             wp.static(make_typed_write_joint_data(JointDoFType.SPHERICAL))(
                 cts_offset,
