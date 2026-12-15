@@ -101,6 +101,11 @@ For an enabled joint with one angular axis, initialize its coordinate in
 ``state.joint_q`` to select the turn count. Keep motion below half a turn per
 step. Multi-axis rotations follow the principal inverse-kinematics branch.
 
+When requesting ``BODY_PARENT_F``, the reported wrench belongs to the body's
+inbound tree joint. A standalone joint contributes an external load to each
+tree. For example, if a gripper holds a free payload, the arm carries its
+weight while the payload's free root reports zero force at equilibrium.
+
 To reuse a gripper with a different product, call
 :meth:`~newton.solvers.SolverSteel.set_local_joint_endpoints` after membership
 edits and before collision. Supply a device array of parent and child pairs

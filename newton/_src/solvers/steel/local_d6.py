@@ -571,11 +571,48 @@ def _solve(
             for c in range(r + 1, b.locked):
                 val -= b.factor[c, r] * delta[c]
             delta[r] = val
+            # Locked rows have no stops. Keep their reactions in those unused slots.
+            previous[r] += val
             va += b.ra[r] * val
             vb += b.rb[r] * val
         accumulated[i] = previous
         _apply(b.parent, va, wp.transpose(b.ja) * delta, velocity, impulses)
         _apply(b.child, vb, wp.transpose(b.jb) * delta, velocity, impulses)
+
+
+@wp.kernel
+def _add_wrenches(
+    blocks: wp.array[_Block],
+    accumulated: wp.array[wp.spatial_vector],
+    motor: wp.array[wp.spatial_vector],
+    reactions: wp.array[_AxisImpulses],
+    owner: wp.array[int],
+    anchor: wp.array[wp.quat],
+    origin: wp.array[wp.vec3],
+    pose: wp.array[wp.transform],
+    com: wp.array[wp.vec3],
+    inv_dt: float,
+    wrenches: wp.array[wp.spatial_vector],
+):
+    """Shift each endpoint's solved wrench from its COM to its tree origin."""
+    i = wp.tid()
+    block = blocks[i]
+    if block.child < 0:
+        return
+    axes = reactions[i]
+    load = (accumulated[i] + motor[i] + axes.passive + axes.friction + axes.speed) * inv_dt
+    for side in range(2):
+        body = block.parent
+        wrench = wp.transpose(block.ja) * load
+        if side == 1:
+            body = block.child
+            wrench = wp.transpose(block.jb) * load
+        if body >= 0:
+            art = owner[body]
+            force = wp.quat_rotate(anchor[art], wp.spatial_top(wrench))
+            torque = wp.quat_rotate(anchor[art], wp.spatial_bottom(wrench))
+            offset = wp.transform_point(pose[body], com[body]) - origin[art]
+            wp.atomic_add(wrenches, body, wp.spatial_vector(force, torque + wp.cross(offset, force)))
 
 
 class LocalD6:
@@ -758,6 +795,27 @@ class LocalD6:
                 s._propagation_body_local_slot,
             ],
             device=m.device,
+        )
+
+    def add_wrenches(self, s, state, inv_dt, wrenches):
+        """Account for standalone loads separately from inbound tree joints."""
+        wp.launch(
+            _add_wrenches,
+            dim=len(self.joints),
+            inputs=[
+                self.blocks,
+                self.accumulated,
+                self.motor,
+                self.reactions,
+                s._body_to_articulation,
+                s._free_root_anchor,
+                s._articulation_origin,
+                state.body_q,
+                s.model.body_com,
+                inv_dt,
+            ],
+            outputs=[wrenches],
+            device=s.model.device,
         )
 
     def publish(self, m, state):

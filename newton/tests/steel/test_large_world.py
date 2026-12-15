@@ -249,6 +249,80 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertGreater(velocities[1, 5], 0.0)
         self.assertAlmostEqual(velocities[0, 5], 0.0)
 
+    def test_local_joint_parent_wrench(self):
+        """An off-center standalone reaction is external to both owning FREE joints."""
+
+        def check(device):
+            b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            a = b.add_body()
+            c = b.add_body(xform=wp.transform(wp.vec3(0.3, 0.0, 0.0), wp.quat_identity()))
+            for body in (a, c):
+                b.add_shape_sphere(body, radius=0.1)
+            joint = b.add_joint_d6(
+                a,
+                c,
+                parent_xform=wp.transform(wp.vec3(0.3, 0.0, 0.0), wp.quat_identity()),
+                angular_axes=[b.JointDofConfig(axis=(0.0, 0.0, 1.0), target_ke=2.0, effort_limit=0.1)],
+            )
+            m = b.finalize(device=device)
+            solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True, velocity_iterations=2)
+            state, out, control = m.state(), m.state(), m.control()
+            newton.eval_fk(m, state.joint_q, state.joint_qd, state)
+            forces = np.zeros((2, 6), np.float32)
+            forces[1, 1] = 10.0
+            state.body_f.assign(forces)
+            target = control.joint_target_q.numpy().copy()
+            target[-1] = 1.0
+            control.joint_target_q.assign(target)
+            obs = solver.observables({SolverSteel.ObservableKind.BODY_PARENT_F})
+
+            def step():
+                solver.step(state, out, control, None, 0.01, observables=obs)
+
+            step()
+            if m.device.is_cuda:
+                with wp.ScopedCapture(device=m.device) as capture:
+                    step()
+            for enabled in (True, False, True):
+                flags = m.joint_enabled.numpy().copy()
+                flags[joint] = enabled
+                m.joint_enabled.assign(flags)
+                if m.device.is_cuda:
+                    wp.capture_launch(capture.graph)
+                else:
+                    step()
+                np.testing.assert_allclose(obs.body_parent_f.numpy(), 0.0, atol=2.0e-5)
+                if enabled:
+                    self.assertGreater(abs(out.body_qd.numpy()[a, 5]), 0.01)
+                else:
+                    np.testing.assert_allclose(out.body_qd.numpy()[a], 0.0, atol=1.0e-7)
+
+        for device in ["cpu", "cuda:0"] if wp.get_cuda_device_count() else ["cpu"]:
+            with self.subTest(device=device):
+                check(device)
+
+    def test_local_weld_support_load(self):
+        """The tree's support carries the offset load of an attached payload."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        link = b.add_link()
+        b.add_shape_sphere(link, radius=0.1)
+        b.add_articulation([b.add_joint_revolute(-1, link, axis=(0.0, 0.0, 1.0))])
+        offset = wp.transform(wp.vec3(0.3, 0.0, 0.0), wp.quat_identity())
+        payload = b.add_body(xform=offset)
+        b.add_shape_sphere(payload, radius=0.1)
+        b.add_joint_d6(link, payload, parent_xform=offset)
+        m = b.finalize(device="cpu")
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+        state = m.state()
+        newton.eval_fk(m, state.joint_q, state.joint_qd, state)
+        forces = np.zeros((2, 6), np.float32)
+        forces[payload, 2] = -10.0
+        state.body_f.assign(forces)
+        obs = solver.observables({SolverSteel.ObservableKind.BODY_PARENT_F})
+        solver.step(state, m.state(), None, None, 0.01, observables=obs)
+        np.testing.assert_allclose(obs.body_parent_f.numpy()[link], [0, 0, 10, 0, -3, 0], atol=2.0e-5)
+        np.testing.assert_allclose(obs.body_parent_f.numpy()[payload], 0.0, atol=2.0e-5)
+
     def test_driven_attachment(self):
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         link = b.add_link()

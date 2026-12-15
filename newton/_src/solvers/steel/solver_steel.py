@@ -2056,7 +2056,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         dynamics with the post-solve joint accelerations (taken from the velocities the dynamics
         start from, after any velocity-limit prescaling), less gravity,
         :attr:`~newton.State.body_f`, and the solved impulses divided by ``dt`` of the subtree's
-        contact normal, friction and spin rows and its loop-closure rows. Joint-space rows
+        contact normal, friction and spin rows, loop closures and standalone D6 joints. Joint-space rows
         (drives, limits, joint friction, mimic) enter through the accelerations. Linear force [N]
         first, torque [N·m] about the body's center of mass second, world frame. Bodies outside
         every articulation report zero.
@@ -8817,6 +8817,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=[contact_wrench],
                     device=model.device,
                 )
+        if self._local_joints is not None and self._propagation_active:
+            self._run_propagation(lambda: self._local_joints.add_wrenches(self, state_in, inv_dt, contact_wrench))
         if self._connect_count and not self._preelim_active:
             wp.launch(
                 accumulate_connect_wrenches_from_impulses,
