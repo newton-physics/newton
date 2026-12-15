@@ -773,7 +773,7 @@ class TestSteelLaunchConfig(unittest.TestCase):
 
 
 def test_drive_mode_validation(test, device):
-    """Default to the implicit drive and reject unknown drive formulations."""
+    """Default to the implicit drive and reject unknown drive formulations and theta outside [0, 1]."""
     model = _build_chain_model(device, num_links=2, num_worlds=1)
     solver = SolverSteel(model)
     test.assertEqual(solver.drive_mode, "augmented")
@@ -781,6 +781,15 @@ def test_drive_mode_validation(test, device):
     test.assertEqual(SolverSteel(model, drive_mode="rows").drive_mode, "rows")
     with test.assertRaisesRegex(ValueError, "drive_mode"):
         SolverSteel(model, drive_mode="implicit")
+    test.assertEqual(solver.drive_stiffness_theta, 1.0)
+    test.assertEqual(SolverSteel(model, drive_stiffness_theta=0.0).drive_stiffness_theta, 0.0)
+    with test.assertRaises(AttributeError):
+        solver.drive_stiffness_theta = 0.0
+    for theta in (-0.1, 1.5, float("nan")):
+        with test.assertRaisesRegex(ValueError, "drive_stiffness_theta"):
+            SolverSteel(model, drive_stiffness_theta=theta)
+    with test.assertRaisesRegex(ValueError, "drive_stiffness_theta"):
+        SolverSteel(model, drive_mode="rows", drive_stiffness_theta=0.0)
 
 
 def test_fuse_joint_velocity_limits_validation(test, device):
@@ -1812,38 +1821,121 @@ def test_captured_step_replays_the_same_result_from_an_unchanged_input(test, dev
             np.testing.assert_array_equal(actual, expected, err_msg=f"{name} differs on replay {replay}")
 
 
-def test_extra_free_joints_keep_the_generic_publication(test, device):
-    """A FREE joint below another body, or a second free root, is published through eval_fk.
+def test_extra_free_joints_carry_the_published_kinematics(test, device):
+    """Carry the kinematics of a FREE joint below another body, or of a second free root, like any other joint.
 
-    Their twists are referenced at the articulation origin, a convention eval_fk does not share.
+    Their twists are referenced at their child COMs, as eval_fk's are, so the carried run reproduces the
+    recomputing one, which publishes through eval_fk.
     """
     for label, second_parent in (("free child", "root"), ("second free root", "world")):
         with test.subTest(label):
             builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-            inertia = wp.mat33(np.eye(3) * 0.1)
+            inertia = wp.mat33(0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3)
             root = builder.add_link(
                 xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
             )
             other = builder.add_link(
-                xform=wp.transform(wp.vec3(0.5, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                xform=wp.transform(wp.vec3(0.5, 0.0, 1.0), wp.quat_identity()),
+                mass=1.0,
+                com=wp.vec3(0.05, -0.03, 0.02),
+                inertia=inertia,
             )
             first = builder.add_joint_free(root)
             second = builder.add_joint_free(other, parent=root if second_parent == "root" else -1)
             builder.add_articulation([first, second])
             model = builder.finalize(device=device)
-            solver = SolverSteel(model, reuse_kinematics=True)
-            test.assertFalse(solver.reuse_kinematics)
-            state_in, state_out = model.state(), model.state()
             joint_qd = np.zeros(model.joint_dof_count, dtype=np.float32)
-            joint_qd[5] = 3.0
-            joint_qd[6] = 0.2
-            joint_qd[11] = 3.0
-            state_in.joint_qd.assign(joint_qd)
-            newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
-            solver.step(state_in, state_out, model.control(), None, 1.0 / 240.0)
-            expected = model.state()
-            newton.eval_fk(model, state_out.joint_q, state_out.joint_qd, expected)
-            np.testing.assert_array_equal(state_out.body_qd.numpy(), expected.body_qd.numpy())
+            joint_qd[3:6] = (0.0, 1.0, 3.0)
+            joint_qd[6:12] = (0.2, 0.0, 0.1, 3.0, 2.0, 1.0)
+            model.joint_qd.assign(joint_qd)
+            reference_solver, reference = _carry_trajectory(model, 24, reuse=False)
+            carried_solver, carried = _carry_trajectory(model, 24, reuse=True)
+            test.assertFalse(reference_solver.reuse_kinematics)
+            test.assertTrue(carried_solver.reuse_kinematics)
+            _assert_histories_close(test, reference, carried)
+
+
+def test_joint_parent_outside_the_articulation_selects_the_publication(test, device):
+    """Carry joints on a link that no joint places; publish joints on another articulation's link through eval_fk.
+
+    Both publications hold a link that no joint places at rest, so the carry reproduces the generic trajectory
+    even with an input velocity on that link. Another articulation's link twist sits in a per-body buffer that
+    only that articulation writes, so the carry stays off for its joints.
+    """
+    for label in ("free", "fixed then free", "revolute"):
+        for parent_kind in ("jointless", "other articulation"):
+            with test.subTest(label=label, parent=parent_kind):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                inertia = wp.mat33(0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3)
+                parent = builder.add_link(
+                    xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                )
+                if parent_kind == "other articulation":
+                    builder.add_articulation([builder.add_joint_free(parent)])
+                child = builder.add_link(
+                    xform=wp.transform(wp.vec3(0.5, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                )
+                parent_xform = wp.transform(wp.vec3(0.5, 0.0, 0.0), wp.quat_identity())
+                if label == "free":
+                    joints = [builder.add_joint_free(child, parent=parent)]
+                elif label == "revolute":
+                    joints = [
+                        builder.add_joint_revolute(parent, child, parent_xform=parent_xform, axis=(0.0, 0.0, 1.0))
+                    ]
+                else:
+                    grandchild = builder.add_link(
+                        xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                    )
+                    joints = [
+                        builder.add_joint_fixed(parent, child, parent_xform=parent_xform),
+                        builder.add_joint_free(grandchild, parent=child),
+                    ]
+                builder.add_articulation(joints)
+                # finalize rejects a joint between two articulations unless joint validation is skipped.
+                model = builder.finalize(device=device, skip_validation_joints=parent_kind == "other articulation")
+                if parent_kind == "other articulation":
+                    test.assertFalse(SolverSteel(model, reuse_kinematics=True).reuse_kinematics)
+                    continue
+                body_qd = model.body_qd.numpy()
+                body_qd[parent] = (0.3, -0.2, 0.1, 0.5, 0.0, -0.4)
+                model.body_qd.assign(body_qd)
+                model.joint_qd.assign(np.linspace(0.1, 0.6, model.joint_dof_count, dtype=np.float32))
+                _, reference = _carry_trajectory(model, 24, reuse=False)
+                carried_solver, carried = _carry_trajectory(model, 24, reuse=True)
+                test.assertTrue(carried_solver.reuse_kinematics)
+                _assert_histories_close(test, reference, carried)
+
+
+def test_joint_listed_before_its_parent_selects_the_publication(test, device):
+    """Publish through eval_fk when a joint precedes its parent body's joint; eval_fk places the parent first."""
+    inertia = wp.mat33(0.1, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.3)
+    anchor = wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity())
+    hinge = wp.transform(wp.vec3(0.5, 0.0, 0.0), wp.quat_identity())
+    # (method, args, kwargs) of the child's joint, then the parent's; body 0 is the parent, body 1 the child.
+    joint_specs = {
+        "free": (("add_joint_free", (1,), {"parent": 0}), ("add_joint_fixed", (-1, 0), {"parent_xform": anchor})),
+        "revolute": (
+            ("add_joint_revolute", (0, 1), {"parent_xform": hinge, "axis": (0.0, 0.0, 1.0)}),
+            ("add_joint_revolute", (-1, 0), {"parent_xform": anchor, "axis": (0.0, 1.0, 0.0)}),
+        ),
+    }
+    for kind, specs in joint_specs.items():
+        for child_first in (False, True):
+            with test.subTest(kind=kind, child_first=child_first):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                # The parent link starts at the origin, away from where its joint places it.
+                builder.add_link(mass=1.0, inertia=inertia)
+                builder.add_link(
+                    xform=wp.transform(wp.vec3(0.5, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=inertia
+                )
+                ordered = specs if child_first else specs[::-1]
+                builder.add_articulation([getattr(builder, name)(*args, **kwargs) for name, args, kwargs in ordered])
+                model = builder.finalize(device=device)
+                model.joint_qd.assign(np.linspace(0.1, 0.6, model.joint_dof_count, dtype=np.float32))
+                _, reference = _carry_trajectory(model, 8, reuse=False)
+                carried_solver, carried = _carry_trajectory(model, 8, reuse=True)
+                test.assertEqual(carried_solver.reuse_kinematics, not child_first)
+                _assert_histories_close(test, reference, carried)
 
 
 def test_state_notice_validates_its_world_mask(test, device):
@@ -1938,7 +2030,9 @@ for _fn in (
     test_reused_kinematics_follow_resets_and_notices,
     test_reused_kinematics_follow_a_timestep_change,
     test_captured_step_replays_the_same_result_from_an_unchanged_input,
-    test_extra_free_joints_keep_the_generic_publication,
+    test_extra_free_joints_carry_the_published_kinematics,
+    test_joint_parent_outside_the_articulation_selects_the_publication,
+    test_joint_listed_before_its_parent_selects_the_publication,
     test_state_notice_validates_its_world_mask,
     test_torsion_rollback_drops_the_carried_kinematics,
     test_captured_chain_with_a_refresh_interval_matches_the_recomputing_solver,
