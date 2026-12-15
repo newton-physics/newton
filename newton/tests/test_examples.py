@@ -1289,6 +1289,14 @@ add_example_test(
     test_options={"requires": ("pxr.Usd", "trimesh", "collada", *MUJOCO_MODULES), "num-frames": 720},
     use_viewer=True,
 )
+add_example_test(
+    TestRobotExamples,
+    name="robot.example_robot_panda_hydro",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd", "trimesh", "collada"), "num-frames": 720, "solver": "style3d"},
+    use_viewer=True,
+    test_suffix="style3d",
+)
 
 
 class TestRobotPolicyExamples(unittest.TestCase):

@@ -14,6 +14,8 @@ Success criteria:
   until the grip starts loosening above the cup.
 
 Runs:
+- `python -m newton.examples robot_panda_hydro --solver style3d`
+  - The arm uses Style3D to pick up the pen and place it in the cup.
 - `python -m newton.examples robot_panda_hydro --world-count 2 --scene cube`
   - The arm grasps the cube and releases it on top of the cup.
   - Two worlds appear.
@@ -76,23 +78,26 @@ class Example:
         self.scene = SceneType(args.scene)
         self.test_mode = args.test
         self.deterministic = args.deterministic
-        self.deterministic_solver = args.deterministic_solver
+        use_style3d = args.solver == "style3d"
+        if use_style3d and args.deterministic_solver:
+            raise ValueError("--deterministic-solver requires --solver mujoco")
         self.show_isosurface = False  # Disabled by default for performance
         self.fps = 60
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
         self.sim_substeps = 10
-        self.collide_substeps = 2  # run collision detection every X simulation steps
+        self.collide_substeps = 1 if use_style3d else 2
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.world_count = args.world_count
         self.viewer = viewer
-        self.viewer.picking_enabled = False
+        self.viewer.picking_enabled = True
 
         sdf_max_resolution = 64
         sdf_narrow_band_range = (-0.01, 0.01)
 
         shape_cfg = newton.ModelBuilder.ShapeConfig(
-            kh=1e11,
+            # Style3D applies the hydroelastic patch stiffness directly as a penalty.
+            kh=1.0e8 if use_style3d else 1.0e11,
             gap=0.01,
             mu_torsional=0.0,
             mu_rolling=0.0,
@@ -294,6 +299,13 @@ class Example:
         # build model for IK
         self.model_single = copy.deepcopy(builder).finalize()
 
+        if use_style3d:
+            # Merge the massless wrist link for dynamics while keeping the hand frame for IK.
+            remap = builder.collapse_fixed_joints()["body_remap"]
+            self.object_body_local = remap[self.object_body_local]
+            if self.cup_body_local is not None:
+                self.cup_body_local = remap[self.cup_body_local]
+
         # Store bodies per world before replication
         self.bodies_per_world = builder.body_count
 
@@ -318,6 +330,8 @@ class Example:
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
             reduce_contacts=True,
+            # Style3D iterates over the full contact buffer during each linear solve.
+            rigid_contact_max=1024 * self.world_count if use_style3d else None,
             broad_phase="explicit",
             sdf_hydroelastic_config=sdf_hydroelastic_config,
             deterministic=wp.DeterministicMode.RUN_TO_RUN
@@ -326,23 +340,32 @@ class Example:
         )
         self.contacts = self.collision_pipeline.contacts()
 
-        # Create MuJoCo solver with Newton contacts
-        self.solver = newton.solvers.SolverMuJoCo(
-            self.model,
-            use_mujoco_contacts=False,
-            disable_sensors=True,
-            solver="newton",
-            integrator="implicitfast",
-            cone="elliptic",
-            njmax=500,
-            nconmax=500,
-            iterations=15,
-            ls_iterations=100,
-            impratio=1000.0,
-            deterministic=wp.DeterministicMode.RUN_TO_RUN
-            if self.deterministic_solver
-            else wp.DeterministicMode.NOT_GUARANTEED,
-        )
+        if use_style3d:
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    augmented_lagrangian_rho_scale=1000.0,
+                    linear_iterations=20,
+                ),
+            )
+        else:
+            self.solver = newton.solvers.SolverMuJoCo(
+                self.model,
+                use_mujoco_contacts=False,
+                disable_sensors=True,
+                solver="newton",
+                integrator="implicitfast",
+                cone="elliptic",
+                njmax=500,
+                nconmax=500,
+                iterations=15,
+                ls_iterations=100,
+                impratio=1000.0,
+                deterministic=wp.DeterministicMode.RUN_TO_RUN
+                if args.deterministic_solver
+                else wp.DeterministicMode.NOT_GUARANTEED,
+            )
 
         self.viewer.set_model(self.model)
         if hasattr(self.viewer, "renderer"):
@@ -416,6 +439,7 @@ class Example:
     def simulate(self):
         self.state_0.clear_forces()
         self.state_1.clear_forces()
+        self.viewer.apply_forces(self.state_0)
 
         for i in range(self.sim_substeps):
             if i % self.collide_substeps == 0:
@@ -596,6 +620,7 @@ class Example:
     def create_parser():
         parser = newton.examples.create_parser()
         newton.examples.add_world_count_arg(parser)
+        parser.add_argument("--solver", choices=("mujoco", "style3d"), default="mujoco")
         parser.set_defaults(num_frames=720)
         parser.set_defaults(world_count=1)
         parser.add_argument(
@@ -612,7 +637,7 @@ class Example:
             action=argparse.BooleanOptionalAction,
             default=False,
             help=(
-                "Additionally make the solver bit-exact. Separate from --deterministic because "
+                "Additionally make the MuJoCo solver bit-exact. Separate from --deterministic because "
                 "it instruments every atomic scatter in the solver and costs ~7x step time, "
                 "while contact ordering is what varies between runs."
             ),
