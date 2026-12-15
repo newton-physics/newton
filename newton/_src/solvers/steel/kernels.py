@@ -6027,6 +6027,7 @@ def update_body_qd_from_featherstone(
 
 @wp.kernel
 def compute_world_contact_bias(
+    lanes: int,
     world_constraint_count: wp.array[int],
     world_phi: wp.array2d[float],
     world_row_type: wp.array2d[int],
@@ -6054,9 +6055,9 @@ def compute_world_contact_bias(
     penetrating contacts and 1 otherwise. It is written only when regularization is on
     (``contact_w < 1``).
     """
-    world = wp.tid()
+    world, lane = wp.tid()
     inv_dt = 1.0 / dt
-    for i in range(world_constraint_count[world]):
+    for i in range(lane, world_constraint_count[world], lanes):
         phi = world_phi[world, i]
         row_type = world_row_type[world, i]
         rhs = -world_target_velocity[world, i]
@@ -6221,6 +6222,7 @@ def compute_world_contact_velocity_bias(
 
 @wp.kernel
 def prepare_world_impulses(
+    lanes: int,
     world_constraint_count: wp.array[int],
     max_constraints: int,
     warmstart: int,
@@ -6233,11 +6235,11 @@ def prepare_world_impulses(
     capacity: only contact and friction rows carry an identity across steps, so every
     other row starts cold and no stale impulse survives a change of the row layout.
     """
-    world = wp.tid()
+    world, lane = wp.tid()
     clear_count = max_constraints
     if warmstart == 0:
         clear_count = world_constraint_count[world]
-    for i in range(clear_count):
+    for i in range(lane, clear_count, lanes):
         world_impulses[world, i] = 0.0
 
 
@@ -7885,6 +7887,7 @@ def compute_mf_world_dof_offsets(
 
 @wp.kernel
 def finalize_world_diag_cfm(
+    lanes: int,
     world_constraint_count: wp.array[int],
     world_row_type: wp.array2d[int],
     pgs_cfm: float,
@@ -7897,8 +7900,8 @@ def finalize_world_diag_cfm(
     and the fused velocity clamp divide by the exact response, and the drive is already
     regularized by its own stiffness and damping.
     """
-    world = wp.tid()
-    for i in range(world_constraint_count[world]):
+    world, lane = wp.tid()
+    for i in range(lane, world_constraint_count[world], lanes):
         if world_row_type[world, i] != PGS_CONSTRAINT_TYPE_JOINT_TARGET:
             world_diag[world, i] += pgs_cfm
 

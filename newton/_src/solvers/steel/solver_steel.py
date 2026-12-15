@@ -3540,6 +3540,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         self._setup_propagation(model)
         self._articulation_constraint_max = self._requested_dense_max_constraints
+        # Spread independent rows over up to one block per SM across all worlds.
+        threads = 256 * model.device.sm_count if model.device.is_cuda else 1
+        self._dense_row_lanes = max(1, min(self._articulation_constraint_max, threads // max(1, self._world_count)))
         self._setup_diagonal_mass(model)
         self._setup_sparse_diagonal(model)
         self._setup_sparse_mass_matrix(model)
@@ -9183,11 +9186,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._preelim_active:
                 self._stage4_bilateral_preelim()
             self._stage4_compute_matrix_free_diag()
+        lanes = self._dense_row_lanes
         # Sparse row builders write the response diagonals directly.
         wp.launch(
             finalize_world_diag_cfm,
-            dim=self._world_count,
-            inputs=[self._constraint_count, self._row_type, self._cfm],
+            dim=(self._world_count, lanes),
+            inputs=[lanes, self._constraint_count, self._row_type, self._cfm],
             outputs=[self._diag],
             device=model.device,
         )
@@ -9217,8 +9221,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         # The right-hand side holds only the bias; J v is recomputed every iteration.
         wp.launch(
             compute_world_contact_bias,
-            dim=self._world_count,
+            dim=(self._world_count, lanes),
             inputs=[
+                lanes,
                 self._constraint_count,
                 self._phi,
                 self._row_type,
@@ -9268,8 +9273,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         # Stages 5 and 6: projected Gauss-Seidel in impulse space, starting from v_hat.
         wp.launch(
             prepare_world_impulses,
-            dim=self._world_count,
-            inputs=[self._constraint_count, self._articulation_constraint_max, int(self._contact_warmstart)],
+            dim=(self._world_count, lanes),
+            inputs=[lanes, self._constraint_count, self._articulation_constraint_max, int(self._contact_warmstart)],
             outputs=[self._impulses],
             device=model.device,
         )

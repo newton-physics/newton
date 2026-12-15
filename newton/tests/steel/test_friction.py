@@ -399,8 +399,8 @@ def _position_rhs(family: str, *, phi, baumgarte, friction_anchor_beta, dt, devi
     if family == "dense":
         wp.launch(
             compute_world_contact_bias,
-            dim=1,
-            inputs=[count, phi_arr, row_type, zeros3(), baumgarte, friction_anchor_beta, 1.0, 1.0, dt],
+            dim=(1, 2),
+            inputs=[2, count, phi_arr, row_type, zeros3(), baumgarte, friction_anchor_beta, 1.0, 1.0, dt],
             outputs=[rhs, zeros3()],
             device=device,
         )

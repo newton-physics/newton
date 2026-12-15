@@ -255,8 +255,9 @@ def _dense_speculative_rhs(device, scale: float) -> float:
     rhs = wp.zeros((1, 1), dtype=wp.float32, device=device)
     wp.launch(
         compute_world_contact_bias,
-        dim=1,
+        dim=(1, 1),
         inputs=[
+            1,
             wp.array([1], dtype=wp.int32, device=device),
             wp.array([[1.0]], dtype=wp.float32, device=device),
             wp.array([[PGS_CONSTRAINT_TYPE_CONTACT]], dtype=wp.int32, device=device),
@@ -327,8 +328,8 @@ def _dense_restitution_rhs(device, scale: float) -> float:
     row_w = wp.ones((1, 1), dtype=wp.float32, device=device)
     wp.launch(
         compute_world_contact_bias,
-        dim=1,
-        inputs=[wp.array([1], dtype=wp.int32, device=device), phi, row_type, target, 0.2, 0.2, scale, 1.0, 0.5],
+        dim=(1, 1),
+        inputs=[1, wp.array([1], dtype=wp.int32, device=device), phi, row_type, target, 0.2, 0.2, scale, 1.0, 0.5],
         outputs=[rhs, row_w],
         device=device,
     )
