@@ -206,6 +206,8 @@ class TestMuJoCoWarpCollision(unittest.TestCase):
         </mujoco>
         """
         builder = _builder(xml)
+        builder.approximate_meshes(raise_on_failure=True)
+        self.assertIn(newton.GeoType.CONVEX_MESH, builder.shape_type)
         velocities = [(0.0, 0.0, -50.0, 0.0, 0.0, 0.0)] * 6
         _, state, dist, _, _ = self._step(builder, velocities=velocities, dt=0.01)
         self.assertEqual(len(dist), 0)
