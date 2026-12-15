@@ -306,6 +306,9 @@ _REFINE_WARPS_PER_SM = 8
 # hull pair. Measured: 1 loses the gain on robots in many worlds, 8 or more
 # slows long queues of mildly penetrating pairs.
 _REFINE_SHARED_PAIRS_PER_WARP = 4
+# Accelerated hulls scan only a vertex neighborhood. Sharing those shorter
+# scans stops paying off sooner than sharing exhaustive vertex scans.
+_REFINE_ACCELERATED_PAIRS_PER_WARP = 2
 
 
 def create_prepare_convex_pair(external_aabb: bool, speculative: bool = False):
@@ -1786,12 +1789,12 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         num_work_items = wp.min(query_results.shape[0], wp.min(candidate_pair.shape[0], candidate_pair_count[0]))
         block_dim = wp.block_dim()
         num_blocks = total_num_threads // block_dim
-        if wp.static(not accelerated_support):
-            if num_work_items >= _DENSE_GJK_PAIR_COUNT_THRESHOLD:
-                # Pack exhaustive support scans into full blocks while retaining
-                # enough independent blocks to hide latency on smaller queues.
-                packed_blocks = wp.max(num_blocks // 4, (num_work_items + block_dim - 1) // block_dim)
-                num_blocks = wp.min(num_blocks, packed_blocks)
+        if num_work_items >= _DENSE_GJK_PAIR_COUNT_THRESHOLD:
+            # Pack queries into full blocks while retaining enough independent
+            # blocks to hide latency on smaller queues, including one-warp
+            # blocks for accelerated support.
+            packed_blocks = wp.max(num_blocks // 4, (num_work_items + block_dim - 1) // block_dim)
+            num_blocks = wp.min(num_blocks, packed_blocks)
         block_index = tid // block_dim
         if block_index >= num_blocks:
             return
@@ -2159,6 +2162,9 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     refine_queued_pair = create_solve_queued_pair(True)
 
     def create_distance_kernel(refine_overlap: bool):
+        shared_pairs_per_warp = (
+            _REFINE_ACCELERATED_PAIRS_PER_WARP if accelerated_support else _REFINE_SHARED_PAIRS_PER_WARP
+        )
         # Compile refinement separately: its retries and raycast would raise
         # register pressure for every ordinary separated GJK query.
         kernel_module = f"narrow_phase_gjk_{suffix}_{refine_overlap}"
@@ -2227,15 +2233,13 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                 # the group's pairs with a warp-sized hull (see
                 # _warp_sized_hull) one by one, sharing every hull query; then each lane solves its own other pair.
                 # Sharing repeats all other work on every lane, so a long
-                # queue, more than _REFINE_SHARED_PAIRS_PER_WARP per warp,
+                # queue, more than shared_pairs_per_warp per warp,
                 # takes 32 pairs per warp, one per lane. One call serves all
                 # cases, so the refinement code is compiled once.
                 num_work_items = wp.min(gjk_work_items.shape[0] - num_distance, gjk_work_count[1])
                 lane = tid % _WARP_PAIR_BLOCK_DIM
                 num_warps = total_num_threads / _WARP_PAIR_BLOCK_DIM
-                shared = wp.static(warp_shared) and (
-                    num_work_items <= wp.static(_REFINE_SHARED_PAIRS_PER_WARP) * num_warps
-                )
+                shared = wp.static(warp_shared) and num_work_items <= wp.static(shared_pairs_per_warp) * num_warps
                 group_size = _WARP_PAIR_BLOCK_DIM
                 if shared:
                     group_size = wp.clamp((num_work_items + num_warps - 1) / num_warps, 1, _WARP_PAIR_BLOCK_DIM)
