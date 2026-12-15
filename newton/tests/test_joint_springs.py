@@ -328,10 +328,6 @@ class TestJointSprings(unittest.TestCase):
                     owner.mujoco.dof_passive_stiffness = [5.0]
                 np.testing.assert_array_equal(owner.joint_stiffness.numpy(), [5.0])
         view.joint_stiffness.assign([7.0])
-        namespace = view.mujoco
-        del owner, view
-        with self.assertWarns(DeprecationWarning), self.assertRaises(ReferenceError):
-            namespace.dof_passive_stiffness = [9.0]
         np.testing.assert_array_equal(model.joint_stiffness.numpy(), [5.0])
         self.assertTrue(model._attribute_spec("mujoco:dof_passive_stiffness").deprecated)
         self.assertNotIn("mujoco:dof_passive_stiffness", dict(model._iter_attribute_specs()))

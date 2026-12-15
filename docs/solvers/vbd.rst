@@ -276,17 +276,13 @@ curvatures as ``custom float``. For welded cables, see
 ``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
 outside CUDA graph capture. The flag covers shared coefficients, joint bindings
 and per-joint Dahl angles registered with ``SolverVBD.register_custom_attributes(builder)``.
-For coupled entries, replace ``JOINT_PROPERTIES`` with this flag when editing
-``model.vbd.dahl_eps_max`` or ``model.vbd.dahl_tau``. Existing graphs replay
-with the updated coefficients.
-Enabling relaxation or Dahl friction after solver construction requires a new
-:class:`~newton.solvers.SolverVBD` and newly captured graphs. If no joint had an
-active relaxation branch at model finalization, also rebuild the model to allocate
-State history. When
-replaying a standalone CUDA graph with an odd number of substeps, use
-``state_0.assign(state_1)`` instead of swapping the States after the final
-substep, so that the next replay reads the current history from its input
-buffer.
+Existing graphs replay with the updated coefficients.
+To enable relaxation or Dahl friction that was inactive at solver construction,
+create a new :class:`~newton.solvers.SolverVBD` and recapture graphs. If no joint
+had an active relaxation branch at model finalization, also rebuild the model to
+allocate State history. When replaying a standalone CUDA graph with an odd number
+of substeps, use ``state_0.assign(state_1)`` instead of swapping the States after
+the final substep so the next replay reads the current history.
 
 **State history and restarts.** Register VBD attributes before finalizing the builder.
 A bound branch reserves the two experimental State attributes when it has a
@@ -318,16 +314,11 @@ The body solve uses float32. When shear stiffness is much larger than stretch
 stiffness, stretch can lose accuracy at some rod orientations. A smaller
 timestep can help.
 
-**Coupled solves.** VBD must integrate the rod bodies. A
-:class:`~newton.solvers.experimental.coupled.SolverCoupled` entry keeps its own
-history, so neither a saved parent State nor an entry State alone can resume
-it. To start from a relaxed pose, call ``coupled.sync_entry_states(state)``,
-then
-``coupled.solver(name).reset_relaxation_history(coupled.entry_state(name, "input"))``;
-``coupled.reset(state)`` restores the model default.
-Repeated proxy or ADMM solves restore the rod's interval-start relaxation
-and Dahl history. This also applies to bidirectional proxies and nested
-VBD entries.
+**Solver support.** Use :class:`~newton.solvers.SolverVBD` with the complete model
+for shared rod materials. Partial views and views that disable bound joints are
+unsupported. :class:`~newton.solvers.experimental.coupled.SolverCoupled` rejects
+models that define a shared rod material, even if no joint uses it. Per-joint
+Dahl inputs remain supported.
 
 See the :ref:`cable examples <vbd-cable-examples>` for runnable examples.
 

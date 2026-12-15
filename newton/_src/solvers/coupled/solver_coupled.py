@@ -163,7 +163,7 @@ def _zero_reset_view_rows_kernel(
 
 # Overloads instantiated lazily on launch change the module hash, making the
 # compiled module depend on launch order; declare the common dtypes up front.
-for _dtype in (wp.float32, wp.vec3, wp.mat33, wp.mat44d, wp.transform, wp.spatial_vector):
+for _dtype in (wp.float32, wp.vec3, wp.mat33, wp.transform, wp.spatial_vector):
     wp.overload(_copy_reset_view_rows_kernel, {"src": wp.array[_dtype], "dst": wp.array[_dtype]})
     wp.overload(_scatter_reset_owned_rows_kernel, {"src": wp.array[_dtype], "dst": wp.array[_dtype]})
     wp.overload(_zero_reset_view_rows_kernel, {"values": wp.array[_dtype], "zero_value": _dtype})
@@ -595,6 +595,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
 
         if model.tendon_count:
             raise ValueError("SolverCoupled does not yet support partitioning tendon routes; use XPBD or VBD directly")
+        if model.rod_material_count:
+            raise ValueError("SolverCoupled does not yet support shared rod materials; use SolverVBD directly")
 
         self._attribute_projections = self._build_attribute_projections()
         self._joint_constraint_starts = self._build_joint_constraint_starts()
@@ -947,14 +949,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 free_root_joints=None if index_lists is None else index_lists.free_root_joints,
             )
 
-        self._parent_substeps = 1
-        self._parent_iteration_restart = None
-        self._parent_restarts_enabled = False
-        self._parent_history = None
-        self._replaying_parent_step = False
-        self._entry_restarts_enabled = self._iteration_restarts_possible()
+        restarts = self._iteration_restarts_possible()
         for entry in self._entries.values():
-            entry.solver._coupling_configure_iteration_restarts(self._entry_restarts_enabled, entry.substeps)
+            entry.solver.coupling_notify_iteration_restarts(restarts)
 
         self._after_entries_constructed()
 
@@ -1548,7 +1545,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
         keep_deformables = bool(particle_order)
         built_in_frequency_orders = {
             model.AttributeFrequency.ONCE: [0],
-            model.AttributeFrequency.ROD_MATERIAL: list(range(model.rod_material_count)),
             model.AttributeFrequency.BODY: body_order,
             model.AttributeFrequency.JOINT: joint_order,
             model.AttributeFrequency.JOINT_COORD: joint_coord_order,
@@ -2338,11 +2334,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         if ":" not in full_name:
             return self._raw_view_value(view, full_name)
         namespace_name, attr_name = full_name.split(":", 1)
-        namespace = self._raw_view_value(view, namespace_name)
-        if isinstance(namespace, _AttributeNamespaceView):
-            if attr_name in vars(namespace):
-                return vars(namespace)[attr_name]
-            namespace = namespace._parent_namespace
+        namespace = getattr(view, namespace_name, None)
         return None if namespace is None else getattr(namespace, attr_name, None)
 
     def _set_view_attribute_value(self, view: ModelView, full_name: str, value) -> None:
@@ -2350,7 +2342,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
             setattr(view, full_name, value)
             return
         namespace_name, attr_name = full_name.split(":", 1)
-        setattr(getattr(view, namespace_name), attr_name, value)
+        overrides = object.__getattribute__(view, "_overrides")
+        namespace = overrides.get(namespace_name)
+        if namespace is None:
+            parent_namespace = getattr(self.model, namespace_name)
+            namespace = _AttributeNamespaceView(parent_namespace, view)
+            setattr(view, namespace_name, namespace)
+        setattr(namespace, attr_name, value)
 
     def _update_view_attribute_value(self, view: ModelView, full_name: str, value) -> None:
         """Update a projected value in-place when a solver may alias its storage."""
@@ -2700,58 +2698,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """Return whether :meth:`step` may re-solve an entry within one step."""
         return False
 
-    @override
-    def _coupling_configure_iteration_restarts(self, enabled: bool, substeps: int) -> None:
-        self._parent_substeps = substeps
-        self.coupling_notify_iteration_restarts(enabled)
-
-    @override
-    def coupling_notify_iteration_restarts(self, enabled: bool) -> None:
-        """Inform nested entries when an outer solver can repeat their interval."""
-        restarts = enabled or self._iteration_restarts_possible()
-        if restarts != self._entry_restarts_enabled:
-            for entry in self._entries.values():
-                entry.solver._coupling_configure_iteration_restarts(restarts, entry.substeps)
-            self._entry_restarts_enabled = restarts
-        if enabled != self._parent_restarts_enabled:
-            self._parent_restarts_enabled = enabled
-            if not enabled:
-                self._parent_history = None
-            elif self._parent_substeps > 1:
-                self._parent_history = self.coupling_create_interval_checkpoint()
-            else:
-                self._parent_history = self._local_interval_checkpoint()
-
-    def _local_interval_checkpoint(self, *, multiple_substeps: bool = False) -> Callable[[bool], None] | None:
-        return None
-
-    @override
-    def coupling_create_interval_checkpoint(self) -> Callable[[bool], None] | None:
-        candidates = [self._local_interval_checkpoint(multiple_substeps=True)]
-        candidates.extend(entry.solver.coupling_create_interval_checkpoint() for entry in self._entries.values())
-        callbacks = tuple(callback for callback in candidates if callback is not None)
-        if not callbacks:
-            return None
-
-        def checkpoint(restore: bool) -> None:
-            for callback in callbacks:
-                callback(restore)
-
-        return checkpoint
-
-    @override
-    def coupling_notify_input_state_update(
-        self,
-        state: State,
-        flags: StateFlags | int,
-        *,
-        iteration_restart: bool = False,
-        dt: float = 0.0,
-    ) -> None:
-        """Forward a replay when step distributes the final outer input to the entries."""
-        if self._parent_restarts_enabled and dt > 0.0:
-            self._parent_iteration_restart = bool(self._parent_iteration_restart) or iteration_restart
-
     def _after_entry_states_created(self) -> None:
         """Hook called after per-entry states and scratch buffers are allocated."""
         self._refresh_gravity_accelerations()
@@ -3039,7 +2985,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
             raise ValueError("'state' argument is required.")
         world_mask = self._normalize_reset_world_mask(world_mask)
 
-        self._parent_iteration_restart = None
         output_state_was_valid = self._entry_output_state_valid
         reset_world_mask = self._full_reset_world_mask if world_mask is None else world_mask
         self._distribute_reset_state(state, reset_world_mask)
@@ -3077,21 +3022,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
-        replay = self._parent_iteration_restart
-        self._parent_iteration_restart = None
-        substepping = self._parent_substeps > 1
-        if replay is not None and self._parent_history is not None:
-            self._parent_history(replay)
-        # A multi-substep replay restored a separate outer checkpoint. Begin a fresh
-        # inner interval so its own iterations can still use their single checkpoint.
-        self._replaying_parent_step = bool(replay) and not substepping
-        self._distribute_state(state_in, dt=dt, iteration_restart=self._replaying_parent_step)
+        self._distribute_state(state_in, dt=dt)
         self._active_observables = observables
         try:
             self._step_coupled(state_in, state_out, control, contacts, dt)
         finally:
             self._active_observables = None
-            self._replaying_parent_step = False
         # External force inputs are never written to the output state.
         _copy_state(state_in, state_out, copy_forces=False)
         self._reconcile_state(state_out)

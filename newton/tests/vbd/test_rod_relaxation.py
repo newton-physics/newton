@@ -4,7 +4,6 @@
 """Tests for viscoelastic relaxation of VBD rod joints."""
 
 import unittest
-from dataclasses import replace
 
 import numpy as np
 import warp as wp
@@ -14,7 +13,6 @@ from newton._src.solvers.vbd.rod_relaxation_kernels import (
     visco_step_stiffness,
     visco_update_history,
 )
-from newton.solvers.experimental.coupled import ModelView, SolverCoupled, SolverCoupledProxy
 from newton.tests._usd_deformable_test_utils import _add_cable_curve, _bind_deformable_material, _deformable_stage
 from newton.tests.unittest_utils import add_function_test, get_test_devices, requires
 
@@ -528,216 +526,6 @@ def test_relaxation_restarts_from_a_state_copy(test, device):
             test.assertGreater(
                 _relative_angle(continued.body_q.numpy()[link, 3:], reference.body_q.numpy()[link, 3:]), 0.01
             )
-
-
-def test_relaxation_as_coupled_entry(test, device):
-    """Creep through SolverCoupled, replay restarted intervals, and propagate compact ModelView updates."""
-    params = {"stiffness": 1.0e3, "damping": 5.0, "mass": 1.0e-3, "ratio": (3.0, 1.0), "tau": (0.2, 1.0)}
-    for in_place in (False, True):
-        model, link = _axial_rod(device, gravity=9810.0, **params)
-        entry = SolverCoupled.Entry(
-            name="rod",
-            solver=lambda view: newton.solvers.SolverVBD(view, iterations=20),
-            bodies=range(model.body_count),
-            joints=range(model.joint_count),
-            in_place=in_place,
-        )
-        coupled = SolverCoupled(model, entries=[entry])
-        _creep(model, link, coupled, 15, 0.01, load=9.81, **params)
-        edited = dict(params, ratio=(0.5, 0.25), tau=(0.1, 0.5))
-        model.rod_material_stretch_relaxation_ratio.fill_(_branches(*edited["ratio"]))
-        model.rod_material_relaxation_time.fill_(_branches(*edited["tau"]))
-        coupled.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        coupled.reset(model.state())
-        _creep(model, link, coupled, 8, 0.01, load=9.81, **edited)
-
-    def run_intervals(restart):
-        """Drive three two-substep intervals through coupling hooks; with ``restart`` solve each interval twice."""
-        model, link = _axial_rod(device, gravity=9810.0, twist_ratio=(2.0, 1.0), **params)
-        solver = newton.solvers.SolverVBD(model, iterations=0)
-        solver.coupling_notify_iteration_restarts(restart)
-        states = [model.state(), model.state()]
-        q, qd = states[0].body_q.numpy().copy(), states[0].body_qd.numpy().copy()
-        q[link, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 3.13))
-        qd[link, 5] = 1.0
-        states[0].body_q.assign(q)
-        solver.reset_relaxation_history(states[0])
-        for _ in range(3):
-            history_start = solver._rod_visco_history(states[0]).numpy().copy()
-            reference_start = solver._rod_visco_history(states[0], "relaxation_twist_reference").numpy().copy()
-            for attempt in range(2 if restart else 1):
-                state_in, state_out = states
-                state_in.body_q.assign(q)
-                state_in.body_qd.assign(qd)
-                if attempt > 0:
-                    solver.coupling_notify_input_state_update(state_in, 0, iteration_restart=True, dt=0.03)
-                    np.testing.assert_array_equal(solver._rod_visco_history(state_in).numpy(), history_start)
-                    np.testing.assert_array_equal(
-                        solver._rod_visco_history(state_in, "relaxation_twist_reference").numpy(), reference_start
-                    )
-                solver.coupling_notify_input_state_update(
-                    state_in,
-                    newton.StateFlags.BODY_Q | newton.StateFlags.BODY_QD,
-                    iteration_restart=attempt > 0,
-                    dt=0.03,
-                )
-                for _ in range(2):
-                    solver.step(state_in, state_out, None, None, 0.015)
-                    state_in, state_out = state_out, state_in
-                solver.coupling_notify_input_state_update(
-                    state_in, newton.StateFlags.BODY_F | newton.StateFlags.BODY_QD, iteration_restart=False, dt=0.03
-                )
-            q, qd = state_in.body_q.numpy().copy(), state_in.body_qd.numpy().copy()
-        return (
-            solver._rod_visco_history(states[0]).numpy()[0, :2, [_TWIST, _AXIAL]],
-            solver._rod_visco_history(states[0], "relaxation_twist_reference").numpy(),
-        )
-
-    single = run_intervals(False)
-    test.assertGreater(np.abs(single[0]).min(), 1.0e-4)  # The replay comparison below is not of zeros.
-    test.assertLess(single[1][0], -3.0)
-    repeated = run_intervals(True)
-    np.testing.assert_allclose(repeated[0], single[0], rtol=1.0e-6)
-    np.testing.assert_array_equal(repeated[1], single[1])
-
-    # Compact two-entry ModelView: notify_model_changed, entry reset_relaxation_history, and captured coupled reset.
-    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
-    newton.solvers.SolverVBD.register_custom_attributes(builder)
-    other_body = builder.add_body(
-        xform=wp.transform(wp.vec3(5.0, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-2)
-    )
-    origin = wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity())
-    rod_body = builder.add_link(xform=origin, mass=1.0e-3, inertia=wp.mat33(np.eye(3) * 1.0e-3))
-    builder.add_rod_material()
-    rod_material = builder.add_rod_material(relaxation_time=_branches(0.4), stretch_relaxation_ratio=_branches(3.0))
-    rod_joint = builder.add_joint_rod(
-        -1,
-        rod_body,
-        parent_xform=origin,
-        child_xform=wp.transform_identity(),
-        stretch_stiffness=1.0e3,
-        stretch_damping=5.0,
-        rod_material_id=rod_material,
-        dual_length=0.1,
-        twist_stiffness=1.0,
-    )
-    builder.add_articulation([rod_joint])
-    builder.color()
-    coupled_model = builder.finalize(device=device)
-
-    entries = [
-        SolverCoupled.Entry(
-            name="other", solver=lambda v: newton.solvers.SolverVBD(v, iterations=2), bodies=[other_body], joints=[0]
-        ),
-        SolverCoupled.Entry(
-            name="rod",
-            solver=lambda v: newton.solvers.SolverVBD(v, iterations=20),
-            bodies=[rod_body],
-            joints=[rod_joint],
-        ),
-    ]
-    coupled = SolverCoupled(coupled_model, entries)
-    np.testing.assert_array_equal(coupled.view("rod").joint_rod_material_id.numpy(), [rod_material])
-    coupled_model.rod_material_stretch_relaxation_ratio.fill_(_branches(0.5))
-    coupled.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-    fresh = SolverCoupled(coupled_model, entries)
-    s0, s1 = coupled_model.state(), coupled_model.state()
-    f0, f1 = coupled_model.state(), coupled_model.state()
-    for _ in range(8):
-        coupled.step(s0, s1, None, None, 0.01)
-        s0, s1 = s1, s0
-        fresh.step(f0, f1, None, None, 0.01)
-        f0, f1 = f1, f0
-    np.testing.assert_allclose(s0.body_q.numpy(), f0.body_q.numpy(), atol=1.0e-7)
-
-    pose = s0.body_q.numpy()
-    pose[rod_body, 2] = 0.12
-    pose[rod_body, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.2))
-    s0.body_q.assign(pose)
-    s0.body_qd.zero_()
-    coupled.sync_entry_states(s0)
-    rod_solver = coupled.solver("rod")
-    rod_solver.reset_relaxation_history(coupled.entry_state("rod", "input"))
-    np.testing.assert_allclose(rod_solver._coupling_relaxation_history.numpy()[0, 0, _AXIAL], 0.02, atol=1.0e-6)
-    np.testing.assert_allclose(rod_solver._coupling_relaxation_twist_reference.numpy(), 0.2, atol=1.0e-6)
-    s0.vbd.relaxation_history.fill_(wp.mat44(1.0))
-    s0.vbd.relaxation_twist_reference.fill_(0.4)
-    if wp.get_device(device).is_cuda:
-        with wp.ScopedCapture(device=device) as reset_cap:
-            coupled.reset(s0)
-        wp.capture_launch(reset_cap.graph)
-    else:
-        coupled.reset(s0)
-    np.testing.assert_array_equal(rod_solver._coupling_relaxation_history.numpy(), 0.0)
-    np.testing.assert_array_equal(rod_solver._coupling_relaxation_twist_reference.numpy(), 0.0)
-    np.testing.assert_array_equal(s0.vbd.relaxation_history.numpy()[rod_joint], 0.0)
-    np.testing.assert_array_equal(s0.vbd.relaxation_twist_reference.numpy()[rod_joint], 0.0)
-
-    if wp.get_device(device).is_cpu:
-        forward = SolverCoupledProxy.Proxy(source="other", destination="rod", bodies=[other_body])
-        reverse = SolverCoupledProxy.Proxy(source="rod", destination="other", bodies=[rod_body])
-        # The proxy bodies are disjoint from the rod, so a second pass must replay the same material interval.
-        proxy_pose = coupled_model.body_q.numpy().copy()
-        proxy_pose[rod_body, 2] += 0.02
-        proxy_pose[rod_body, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.2))
-        velocity = coupled_model.body_qd.numpy().copy()
-        velocity[rod_body, 5] = 4.0
-        coupled_model.rod_material_dahl_max_persistent_curvature.fill_(1.0)
-        coupled_model.rod_material_dahl_transition_curvature.fill_(0.5)
-
-        def nested_rod(view):
-            leaf = replace(entries[1], name="leaf", bodies=range(view.body_count), joints=range(view.joint_count))
-            return SolverCoupled(view, [leaf])
-
-        nested = [entries[0], replace(entries[1], solver=nested_rod)]
-        two_substeps = [entries[0], replace(nested[1], substeps=2)]
-        outputs = []
-        for solvers, directions, passes in (
-            (entries, [forward], 1),
-            (entries, [forward], 2),
-            (entries, [forward, reverse], 2),
-            (nested, [forward], 2),
-            (nested, [forward, reverse], 2),
-            (two_substeps, [forward], 1),
-            (two_substeps, [forward, reverse], 2),
-        ):
-            config = SolverCoupledProxy.Config(proxies=directions, iterations=passes)
-            proxy = SolverCoupledProxy(coupled_model, solvers, config)
-            start, end = coupled_model.state(), coupled_model.state()
-            start.body_q.assign(proxy_pose)
-            start.body_qd.assign(velocity)
-            rod_solver = proxy.solver("rod")
-            if solvers is not entries:
-                rod_solver = rod_solver.solver("leaf")
-            intervals = []
-            for _ in range(2):
-                proxy.step(start, end, None, None, 0.01)
-                intervals.append(
-                    (
-                        end.body_q.numpy()[rod_body, 2],
-                        rod_solver.joint_sigma_prev.numpy()[0, 2],
-                        rod_solver._coupling_relaxation_history.numpy()[0, 0, _AXIAL],
-                    )
-                )
-                start, end = end, start
-            outputs.append(intervals)
-        test.assertGreater(abs(outputs[0][0][0] - proxy_pose[rod_body, 2]), 1.0e-3)
-        test.assertGreater(abs(outputs[0][0][1]), 1.0e-4)
-        test.assertGreater(abs(outputs[0][0][2]), 1.0e-6)
-        np.testing.assert_allclose(outputs[-2], outputs[-1], rtol=0, atol=1.0e-7)
-        for repeated in outputs[1:-2]:
-            np.testing.assert_allclose(repeated, outputs[0], rtol=0, atol=1.0e-7)
-
-    disabled_view = ModelView(coupled_model, "disabled")
-    disabled_joints = wp.array([rod_joint], dtype=int, device=device)
-    disabled_view.disable_joints(disabled_joints)
-    test.assertEqual(int(disabled_view.joint_rod_material_id.numpy()[rod_joint]), -1)
-    test.assertEqual(int(coupled_model.joint_rod_material_id.numpy()[rod_joint]), rod_material)
-    disabled_solver = newton.solvers.SolverVBD(disabled_view, iterations=1)
-    wp.copy(disabled_view.joint_rod_material_id, coupled_model.joint_rod_material_id)
-    disabled_view.disable_joints(disabled_joints)
-    test.assertEqual(int(disabled_view.joint_rod_material_id.numpy()[rod_joint]), -1)
-    disabled_solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
 
 def test_held_bend_twist_and_stretch_relaxation(test, device):
@@ -1317,18 +1105,6 @@ def test_relaxation_rigidity_follows_dual_length(test, device):
     _, joints = builder.add_rod(rod=rod, rod_material_id=material)
     builder.color()
     model = builder.finalize(device=device)
-    prefix = newton.solvers.experimental.coupled.ModelView(model, "prefix")
-    prefix.joint_count = model.joint_count - 1
-    prefix_state = prefix.state()
-    test.assertEqual(prefix_state.vbd.relaxation_history.shape, (prefix.joint_count,))
-    test.assertEqual(prefix_state.vbd.relaxation_twist_reference.shape, (prefix.joint_count,))
-    nested = ModelView(prefix, "nested")
-    nested_state = nested.state()
-    test.assertEqual(nested_state.vbd.relaxation_history.shape, (prefix.joint_count,))
-    test.assertEqual(nested_state.vbd.relaxation_twist_reference.shape, (prefix.joint_count,))
-    prefix_solver = newton.solvers.SolverVBD(prefix, iterations=1)
-    prefix_solver.coupling_notify_iteration_restarts(True)
-    prefix_solver.reset_relaxation_history(prefix_state)
     solver = newton.solvers.SolverVBD(model, iterations=1)
     # Packed per joint as [branch][time, bend, twist, stretch].
     np.testing.assert_allclose(
@@ -1377,12 +1153,6 @@ add_function_test(
     TestVBDRelaxation,
     "test_relaxation_restarts_from_a_state_copy",
     test_relaxation_restarts_from_a_state_copy,
-    devices=devices,
-)
-add_function_test(
-    TestVBDRelaxation,
-    "test_relaxation_as_coupled_entry",
-    test_relaxation_as_coupled_entry,
     devices=devices,
 )
 add_function_test(

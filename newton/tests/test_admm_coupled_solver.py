@@ -1219,25 +1219,6 @@ class TestAdmmBodyParticleAttachment(unittest.TestCase):
         disabled = _make_semi_body_particle_solver(model)
         self.assertEqual(disabled._admm_rp_groups, [])
 
-    def test_nested_attachment_replay_after_model_change(self):
-        """Restore rebuilt attachment buffers when a model notification precedes a replay."""
-
-        def run(iterations):
-            model = _build_body_particle_attachment_scene()
-            model.attachment_particle_body_enabled.fill_(False)
-            inner = SolverCoupled.Entry("inner", _make_semi_body_particle_solver, bodies=[0], particles=[0], substeps=2)
-            outer = SolverCoupledADMM(model, [inner], SolverCoupledADMM.Config(iterations=iterations, gamma=0.0))
-            model.attachment_particle_body_enabled.fill_(True)
-            outer.notify_model_changed(newton.ModelFlags.CONSTRAINT_PROPERTIES)
-            state = model.state()
-            outer.step(model.state(), state, None, None, 0.01)
-            impulse = outer.solver("inner")._admm_rp_groups[0].lambda_.numpy()
-            self.assertGreater(np.linalg.norm(impulse), 0.0)
-            return state.body_q.numpy(), state.particle_q.numpy(), impulse
-
-        for expected, actual in zip(run(1), run(2), strict=True):
-            np.testing.assert_array_equal(actual, expected)
-
     def test_legacy_attachment_rows_are_consumed(self):
         """Keep ADMM compatible with the legacy ``coupling:body_particle_attachment`` rows."""
 
@@ -1487,41 +1468,6 @@ class TestAdmmCollisionDetection(unittest.TestCase):
                 solver.step(state_in, state_out, model.control(), None, 1.0 / 60.0)
                 self.assertGreater(solver.collision_contact_count_max, 0)
                 self.assertTrue(np.all(np.isfinite(state_out.body_q.numpy())))
-
-    def test_nested_contact_replay(self):
-        """Preserve nonzero particle contact impulses and motion across replayed entry substeps."""
-        model = _build_two_particle_contact_scene(gap=-0.09, vel_a=(1.0, 0.0, 0.0), vel_b=(-1.0, 0.0, 0.0))
-
-        def inner(view):
-            entries = [
-                SolverCoupled.Entry("a", SolverSemiImplicit, particles=[0]),
-                SolverCoupled.Entry("b", SolverSemiImplicit, particles=[1]),
-            ]
-            pair = SolverCoupledADMM.ContactPair(source="a", destination="b")
-            return SolverCoupledADMM(
-                view, entries, SolverCoupledADMM.Config(iterations=2, gamma=0.0, contact_pairs=[pair])
-            )
-
-        def run(iterations, substeps):
-            cfg = SolverCoupledADMM.Config(iterations=iterations, gamma=0.0)
-            solver = SolverCoupledADMM(
-                model, [SolverCoupled.Entry("contacts", inner, particles=[0, 1], substeps=substeps)], cfg
-            )
-            s0, s1 = model.state(), model.state()
-            results = []
-            for dt in (0.01, 0.006):
-                solver.step(s0, s1, None, None, dt)
-                group = solver.solver("contacts")._admm_dynamic_pp_contact_groups[0]
-                results.append((s1.particle_q.numpy().copy(), group.lambda_.numpy().copy()))
-                s0, s1 = s1, s0
-            return results
-
-        for substeps in (1, 2):
-            reference = run(1, substeps)
-            self.assertGreater(np.abs(reference[0][1]).max(), 0.01)
-            for (pose, impulse), (expected_pose, expected_impulse) in zip(run(2, substeps), reference, strict=True):
-                np.testing.assert_allclose(pose, expected_pose, atol=1.0e-7)
-                np.testing.assert_allclose(impulse, expected_impulse, atol=1.0e-6)
 
     def test_masked_reset_preserves_unselected_contact_history(self):
         """Clear only dynamic contact duals touching the reset world."""

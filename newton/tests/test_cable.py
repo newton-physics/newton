@@ -7114,6 +7114,17 @@ class TestCable(unittest.TestCase):
         newton.solvers.SolverVBD.register_custom_attributes(batch)
         vbd_model = batch.finalize(device="cpu")
         self.assertEqual(len(vbd_model.state().vbd.relaxation_history), vbd_model.joint_count)
+        # Coupling needs material projection even for an unused row.
+        plain.add_rod_material()
+        for candidate in (vbd_model, plain.finalize(device="cpu")):
+            entry = newton.solvers.experimental.coupled.SolverCoupled.Entry(
+                name="rod",
+                solver=newton.solvers.SolverVBD,
+                bodies=range(candidate.body_count),
+                joints=range(candidate.joint_count),
+            )
+            with self.assertRaisesRegex(ValueError, "shared rod materials"):
+                newton.solvers.experimental.coupled.SolverCoupled(candidate, entries=[entry])
         # Three equal segments of a 0.5 m rod: every bound joint records its rest length.
         np.testing.assert_allclose(
             model.joint_rod_dual_length.numpy().reshape(2, -1)[:, joints], 0.5 / 3.0, rtol=1.0e-6
@@ -7255,19 +7266,6 @@ class TestCable(unittest.TestCase):
         with np.errstate(invalid="raise"):
             solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
         np.testing.assert_array_equal(solver.joint_dahl_eps_max.numpy(), (0.0, 0.0))
-        model.joint_rod_dual_length.assign(lengths)
-        model.rod_material_dahl_transition_curvature.fill_(0.5)
-        partial_view = newton.solvers.experimental.coupled.ModelView(model, "partial")
-        partial_view.joint_rod_material_id = model.joint_rod_material_id
-        partial_view.joint_type = model.joint_type[:]
-        partial_view.joint_enabled = model.joint_enabled
-        partial_view.disable_joints(wp.array([0], dtype=int, device="cpu"))
-        np.testing.assert_array_equal(model.joint_enabled.numpy(), (True, True))
-        np.testing.assert_array_equal(model.joint_type.numpy(), (newton.JointType.ROD, newton.JointType.ROD))
-        np.testing.assert_array_equal(partial_view.joint_rod_material_id.numpy(), (-1, material))
-        np.testing.assert_array_equal(model.joint_rod_material_id.numpy(), (material, material))
-        partial_solver = newton.solvers.SolverVBD(partial_view)
-        np.testing.assert_array_equal(partial_solver.joint_dahl_eps_max.numpy(), (0.0, 0.5))
 
     def test_dahl_inputs_use_one_source_per_joint(self):
         """Use per-joint Dahl coefficients on rods and reject conflicts with a bound rod material."""
