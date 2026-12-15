@@ -1584,7 +1584,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
 
 
 @wp.kernel
-def count_mesh_aabb_hits_kernel(mesh_ids: wp.array[wp.uint64], hits: wp.array[wp.int32]):
+def count_mesh_aabb_hits_kernel(mesh_ids: wp.array[wp.handle], hits: wp.array[wp.int32]):
     query = wp.mesh_query_aabb(mesh_ids[0], wp.vec3(-2.0, -2.0, -2.0), wp.vec3(2.0, 2.0, 2.0))
     face = wp.int32(0)
     while wp.mesh_query_aabb_next(query, face):

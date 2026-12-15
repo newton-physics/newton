@@ -498,8 +498,8 @@ class Example:
             default=False,
             help=(
                 "Make contact generation and ordering reproducible across runs on the same GPU. "
-                "Costs a few percent of step time. Needs a world count small enough to keep the "
-                "hydroelastic face-contact buffer under the 2^20 deterministic contact-id limit."
+                "Costs a few percent of step time. The world count must keep generated hydroelastic face contacts "
+                "within the buffer capacity, which is capped at 2^20 - 1 in deterministic mode."
             ),
         )
         parser.add_argument(

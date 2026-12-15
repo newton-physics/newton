@@ -34,7 +34,7 @@ dependencies = [
 
 # Optional hardware-accelerated camera traversal.
 optix = [
-    "warp-optix~=0.3.2; python_version == '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
+    "warp-optix~=0.4.0; python_version == '3.12' and ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
 ]
 
 # Core simulation dependencies

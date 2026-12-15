@@ -49,15 +49,6 @@ class GeometriesModel:
     num_collidable: int = 0
     """Total number of collidable geometry entities in the model (host-side)."""
 
-    model_minimum_contacts: int = 0
-    """The minimum number of contacts required for the entire model (host-side)."""
-
-    world_minimum_contacts: list[int] | None = None
-    """
-    List of the minimum number of contacts required for each world in the model (host-side).
-    The sum of all elements in `world_minimum_contacts` should equal `model_minimum_contacts`.
-    """
-
     label: list[str] | None = None
     """
     A list containing the label of each geometry.
@@ -102,11 +93,10 @@ class GeometriesModel:
     Shape of ``(num_geoms,)``.
     """
 
-    ptr: wp.array[wp.uint64] | None = None
+    ptr: wp.array[wp.handle] | None = None
     """
-    Pointer to the source data of the shape.
-    For primitive shapes this is `0` indicating NULL, otherwise it points to
-    the shape data, which can correspond to a mesh, heightfield, or SDF.
+    Source IDs for each geometry entity. Mesh-backed shapes, including heightfields,
+    store Warp mesh IDs. Shapes without a geometry source store zero.
     Shape of ``(num_geoms,)``.
     """
 

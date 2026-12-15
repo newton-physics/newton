@@ -82,11 +82,12 @@ from ..geometry.inertia import (
     verify_and_correct_inertia,
 )
 from ..geometry.materials import MaterialPairProperties, material_pair_key
+from ..geometry.obb import compute_mesh_obb
 from ..geometry.rest_shape import _dihedral_angles, _tet_rest_geometry, _triangle_rest_geometry
 from ..geometry.sdf_utils import _resolve_paired_samples_flag
 from ..geometry.support_function import _CONVEX_HULL_VALID
 from ..geometry.types import Heightfield, _ConvexSupportData, _normalize_texture_input
-from ..geometry.utils import RemeshingMethod, compute_inertia_obb, remesh_convex_hull, remesh_mesh
+from ..geometry.utils import RemeshingMethod, remesh_convex_hull, remesh_mesh
 from ..math import quat_between_vectors_robust
 from ..usd.schema_resolver import SchemaResolver
 from ..utils import compute_world_offsets, tree_joint_mask
@@ -1846,19 +1847,20 @@ class ModelBuilder:
         """Default particle radius used when particle radius is not provided explicitly."""
 
         self.default_tri_ke = 100.0
-        """Default triangle elastic stiffness for cloth/soft-triangle constraints."""
+        """Default triangle elastic stiffness [N/m] for cloth/soft-triangle constraints.
+        Per unit length, not a pressure: see :attr:`Model.tri_materials`."""
 
         self.default_tri_ka = 100.0
-        """Default triangle area stiffness for cloth/soft-triangle constraints."""
+        """Default triangle area stiffness [N/m] for cloth/soft-triangle constraints."""
 
         self.default_tri_kd = 10.0
-        """Default triangle damping for cloth/soft-triangle constraints."""
+        """Default triangle damping [N·s/m] for cloth/soft-triangle constraints."""
 
         self.default_tri_drag = 0.0
-        """Default aerodynamic drag coefficient for triangle elements."""
+        """Default aerodynamic drag coefficient [kg/m³] for triangle elements."""
 
         self.default_tri_lift = 0.0
-        """Default aerodynamic lift coefficient for triangle elements."""
+        """Default aerodynamic lift coefficient [kg/m³] for triangle elements."""
 
         self.default_spring_ke = 100.0
         """Default spring elastic stiffness for distance constraints."""
@@ -2089,6 +2091,10 @@ class ModelBuilder:
         """Names of authored tendon routes."""
         self.tendon_world: list[int] = []
         """Owning world of each tendon route."""
+        self.tendon_compliance: list[float] = []
+        """Uniform tendon compliance 1/EA [1/N]."""
+        self.tendon_damping: list[float] = []
+        """Axial viscosity times cross-sectional area [N·s]."""
         self.tendon_start: list[int] = []
         """Start index into guide arrays for each tendon."""
         self.tendon_guide_body: list[int] = []
@@ -2099,6 +2105,8 @@ class ModelBuilder:
         """Contact radius [m] for each tendon guide."""
         self.tendon_guide_orientation: list[int] = []
         """Winding direction (+1/-1) for each tendon guide."""
+        self.tendon_guide_initial_turns: list[int] = []
+        """Initial extra roller turns; -1 selects the signed short arc."""
         self.tendon_guide_mu: list[float] = []
         """Friction coefficient at each tendon guide."""
         self.tendon_guide_flags: list[int] = []
@@ -2107,12 +2115,8 @@ class ModelBuilder:
         """Local-frame offset of the cable plane center on each body [m]."""
         self.tendon_guide_axis: list[tuple[float, float, float]] = []
         """Local-frame normal of the cable plane on each body."""
-        self.tendon_segment_compliance: list[float] = []
-        """Compliance [m/N] for each tendon segment."""
-        self.tendon_segment_damping: list[float] = []
-        """Damping coefficient [N·s/m] for each tendon segment."""
-        self.tendon_segment_rest_length: list[float] = []
-        """Initial rest length [m] for each tendon segment."""
+        self.tendon_segment_material_length: list[float] = []
+        """Authored unstretched length [m] of each incoming tendon segment; negative requests automatic measurement."""
 
         # triangles
         self.tri_indices: list[tuple[int, int, int]] = []
@@ -2625,7 +2629,7 @@ class ModelBuilder:
     @property
     def tendon_segment_count(self) -> int:
         """Number of incoming straight spans across all tendon routes."""
-        return len(self.tendon_segment_rest_length)
+        return len(self.tendon_segment_material_length)
 
     @property
     def shape_collision_filter_pairs(self) -> list[tuple[int, int]]:
@@ -8091,6 +8095,7 @@ class ModelBuilder:
         """Adds a free joint to the model.
         It has 7 positional degrees of freedom (first 3 linear and then 4 angular dimensions for the orientation quaternion in `xyzw` notation) and 6 velocity degrees of freedom (see :ref:`Twist conventions in Newton <Twist conventions>`).
         The positional dofs are initialized so that forward kinematics reproduces the child body's transform, accounting for the parent body and both joint anchor transforms (see :attr:`body_q` and the ``xform`` argument to :meth:`add_body`).
+        :attr:`joint_target_q` is initialized to the same coordinates, so a default :class:`~newton.Control` targets the authored pose.
 
         Args:
             child: The index of the child body.
@@ -8129,6 +8134,8 @@ class ModelBuilder:
             custom_attributes=custom_attributes,
         )
         self._init_joint_q_from_body_poses(joint_id, parent, child)
+        q_start = self.joint_q_start[joint_id]
+        self.joint_target_q[q_start : q_start + 7] = self.joint_q[q_start : q_start + 7]
         return joint_id
 
     def add_joint_distance(
@@ -8530,11 +8537,17 @@ class ModelBuilder:
         return joint_id
 
     def add_tendon(
-        self, route: Sequence[TendonGuide], *, label: str | None = None, custom_attributes: dict[str, Any] | None = None
+        self,
+        route: Sequence[TendonGuide],
+        *,
+        compliance: float = 0.0,
+        damping: float = 0.0,
+        label: str | None = None,
+        custom_attributes: dict[str, Any] | None = None,
     ) -> int:
         """Add a complete experimental massless routed tendon atomically.
 
-        Each guide after the first owns the incoming span's material parameters.
+        Each guide after the first can specify the material length of its incoming segment.
         All guides must belong to one simulation world. A guide with ``body=-1``
         is fixed in world space and belongs to :attr:`current_world`. Roller guides
         may be dynamic only when internal and not adjacent to another dynamic guide.
@@ -8549,6 +8562,9 @@ class ModelBuilder:
 
         Args:
             route: At least two ordered guides. The first and last must be anchors.
+            compliance: Axial strain per unit tension (1/EA) [1/N]. Zero requests an inextensible
+                tendon (the default).
+            damping: Axial damping force per unit strain rate [N·s]. Must be zero for an inextensible tendon.
             label: Tendon name; defaults to ``tendon_{index}``.
             custom_attributes: Values of declared ``TENDON``-frequency attributes.
                 Guide and incoming-span attributes are supplied on each :class:`TendonGuide`.
@@ -8565,6 +8581,14 @@ class ModelBuilder:
         route = tuple(route)
         if len(route) < 2:
             raise ValueError("A tendon requires at least two route guides")
+        compliance = float(compliance)
+        if compliance != 0.0 and not np.finfo(np.float32).tiny <= compliance <= float(np.finfo(np.float32).max):
+            raise ValueError("Tendon compliance must be zero or a finite positive float32 normal value [1/N]")
+        damping = float(damping)
+        if not 0.0 <= damping <= float(np.finfo(np.float32).max):
+            raise ValueError("Tendon damping must be finite and non-negative [N·s]")
+        if damping > 0.0 and compliance == 0.0:
+            raise ValueError("Positive tendon damping requires positive tendon compliance")
 
         # Validate every custom-attribute batch before mutating the builder.
         batches = [(self.tendon_count, dict(custom_attributes or {}), Model.AttributeFrequency.TENDON)]
@@ -8620,30 +8644,35 @@ class ModelBuilder:
                 raise ValueError(f"The {end} guide of an open tendon must be an ANCHOR, got {guide_type.name}")
             if guide.orientation not in (-1, 1):
                 raise ValueError("Tendon guide orientation must be -1 or 1")
+            turns = guide.initial_turns
+            if turns is not None:
+                if guide_type != TendonGuideType.ROLLER or index in (0, len(route) - 1):
+                    raise ValueError("initial_turns requires an internal roller")
+                if (
+                    isinstance(turns, (bool, np.bool_))
+                    or not self._is_integer_scalar(turns)
+                    or not 0 <= int(turns) <= 2**31 - 1
+                ):
+                    raise ValueError("initial_turns must be a nonnegative int32")
+                turns = int(turns)
 
             values = {}
             for name, raw_value in (
                 ("radius", guide.radius),
                 ("friction coefficient", guide.mu),
-                ("compliance", guide.compliance),
-                ("damping", guide.damping),
-                ("rest length", guide.rest_length),
+                ("material length", guide.material_length),
             ):
                 try:
                     value = float(raw_value)
                 except (TypeError, ValueError, OverflowError) as error:
                     raise ValueError(f"Tendon {name} must be finite") from error
-                if not math.isfinite(value) or (name != "rest length" and value < 0.0):
+                if not math.isfinite(value) or (name != "material length" and value < 0.0):
                     raise ValueError(f"Tendon {name} must be finite and non-negative")
                 values[name] = value
             if guide_type == TendonGuideType.ROLLER and values["radius"] == 0.0:
                 raise ValueError("ROLLER tendon guides require a positive radius")
-            if index == 0 and (
-                values["compliance"] != 0.0 or values["damping"] != 0.0 or values["rest length"] != -1.0
-            ):
-                raise ValueError(
-                    "The first tendon guide has no incoming segment; leave its material parameters at defaults"
-                )
+            if index == 0 and values["material length"] != -1.0:
+                raise ValueError("The first tendon guide has no incoming segment; leave material_length at its default")
             try:
                 offset = tuple(float(value) for value in guide.offset)
                 axis = tuple(float(value) for value in guide.axis)
@@ -8669,33 +8698,33 @@ class ModelBuilder:
                     guide_type=guide_type,
                     radius=values["radius"],
                     orientation=guide.orientation,
+                    initial_turns=turns,
                     mu=values["friction coefficient"],
                     dynamic=guide.dynamic,
                     offset=offset,
                     axis=axis,
-                    compliance=values["compliance"],
-                    damping=values["damping"],
-                    rest_length=values["rest length"],
+                    material_length=values["material length"],
                 )
             )
 
         tendon_idx = len(self.tendon_start)
         self.tendon_label.append(label or f"tendon_{tendon_idx}")
         self.tendon_world.append(tendon_world)
+        self.tendon_compliance.append(compliance)
+        self.tendon_damping.append(damping)
         self.tendon_start.append(len(self.tendon_guide_body))
         for index, guide in enumerate(normalized):
             self.tendon_guide_body.append(guide.body)
             self.tendon_guide_type.append(int(guide.guide_type))
             self.tendon_guide_radius.append(guide.radius)
             self.tendon_guide_orientation.append(guide.orientation)
+            self.tendon_guide_initial_turns.append(-1 if guide.initial_turns is None else guide.initial_turns)
             self.tendon_guide_mu.append(guide.mu)
             self.tendon_guide_flags.append(int(TendonGuideFlags.DYNAMIC) if guide.dynamic else 0)
             self.tendon_guide_offset.append(guide.offset)
             self.tendon_guide_axis.append(guide.axis)
             if index > 0:
-                self.tendon_segment_compliance.append(guide.compliance)
-                self.tendon_segment_damping.append(guide.damping)
-                self.tendon_segment_rest_length.append(guide.rest_length)
+                self.tendon_segment_material_length.append(guide.material_length)
         for index, attributes, frequency in batches:
             self._process_custom_attributes(index, attributes, frequency)
         return tendon_idx
@@ -11332,10 +11361,15 @@ class ModelBuilder:
         | ``<remeshing_method>`` | Any remeshing method supported by :func:`newton.utils.remesh_mesh`            |
         +------------------------+-------------------------------------------------------------------------------+
 
+        The ``bounding_box`` method considers up to eight convex hull face normals and,
+        for a hull with positive volume, its three principal inertia axes. For each direction
+        it fits the minimum-area rectangle around the projected hull, then chooses the
+        smallest-volume box among these candidates.
+
         .. note::
 
             The ``coacd`` and ``vhacd`` methods require additional dependencies (``coacd`` or ``trimesh`` and ``vhacdx`` respectively) to be installed.
-            The convex hull approximation requires ``scipy`` to be installed.
+            The ``convex_hull`` and ``bounding_box`` methods use ``scipy`` to construct the hull.
             For ``coacd`` and ``vhacd``, each geometrically connected component
             is decomposed separately and may produce one or more convex shapes,
             each limited to the source mesh's ``maxhullvert`` vertices.
@@ -11350,7 +11384,8 @@ class ModelBuilder:
             - If `True`, an exception is raised when the remeshing fails.
             - If `False`, a warning is logged, and the method falls back to the next available method in the order of preference:
                 - If convex decomposition via CoACD or V-HACD fails or dependencies are not available, the method will fall back to using the ``convex_hull`` method.
-                - If convex hull approximation fails, it will fall back to the ``bounding_box`` method.
+                - If ``convex_hull`` or another remeshing method fails for a shape, the builder tries to fit an oriented bounding box.
+                  If that box's hull cannot be constructed, the builder warns and bounds the scaled vertices along the mesh coordinate axes.
 
         .. important::
 
@@ -11670,12 +11705,12 @@ class ModelBuilder:
                 # kwargs were addressed to the failed decomposition method
                 remeshing_kwargs = {}
 
+        remesh_failed = False
         if method in RemeshingMethod.__args__:
             # remeshing of the individual meshes
             remeshed = {}
             # Shapes sharing one source mesh, e.g. USD instances, share its remeshed replacement.
             replacements: dict[int, tuple[Mesh, Mesh]] = {}
-            remesh_failed = False
             for shape in shape_indices:
                 if shape in remeshed_shapes:
                     # already remeshed with coacd or vhacd
@@ -11716,7 +11751,7 @@ class ModelBuilder:
                     self.shape_type[shape] = GeoType.CONVEX_MESH
                 remeshed_shapes.add(shape)
             if remesh_failed:
-                # route the shapes that failed (not in remeshed_shapes) into the fallback below
+                # Only shapes that failed remeshing reach the fallback below.
                 method = "bounding_box"
 
         if method == "bounding_box":
@@ -11726,7 +11761,7 @@ class ModelBuilder:
                 mesh: Mesh = self.shape_source[shape]
                 scale = self.shape_scale[shape]
                 vertices = mesh.vertices * np.array([*scale])
-                tf, scale = compute_inertia_obb(vertices)
+                tf, scale = compute_mesh_obb(vertices, allow_axis_aligned_fallback=remesh_failed)
                 self.shape_type[shape] = GeoType.BOX
                 self.shape_source[shape] = None
                 self.shape_scale[shape] = scale
@@ -16656,7 +16691,7 @@ class ModelBuilder:
                         generated_sdf_edge_meshes.append(unit_box_edge_mesh)
                     generated_shape_sources[shape_idx] = unit_box_edge_mesh
 
-            # build array of ids for geometry sources (meshes, sdfs, heightfields)
+            # Stage mesh IDs and Gaussian indices in NumPy before uploading as wp.handle.
             geo_sources = np.zeros(n_shapes, dtype=np.uint64)
             finalized_geos = {}  # content hash -> finalized geometry
             finalized_geos_by_identity = {}  # object id -> finalized geometry
@@ -16764,7 +16799,7 @@ class ModelBuilder:
                 shape_mesh_properties[collidable_mesh_indices] = group_mesh_properties[shape_group]
 
             m.shape_type = wp.array(shape_type_arr, dtype=wp.int32)
-            m.shape_source_ptr = wp.array(geo_sources, dtype=wp.uint64)
+            m.shape_source_ptr = wp.array(geo_sources, dtype=wp.handle)
             m.heightfield_meshes = heightfield_meshes
             m._mesh_keep_alive = mesh_keep_alive
 
@@ -17486,8 +17521,10 @@ class ModelBuilder:
             tendon_count = len(self.tendon_start)
             m.tendon_label = list(self.tendon_label)
             m.tendon_world = wp.array(self.tendon_world, dtype=int)
+            m.tendon_compliance = wp.array(self.tendon_compliance, dtype=float)
+            m.tendon_damping = wp.array(self.tendon_damping, dtype=float)
             guide_count = len(self.tendon_guide_body)
-            seg_count = len(self.tendon_segment_rest_length)
+            seg_count = len(self.tendon_segment_material_length)
 
             if tendon_count > 0:
                 tendon_end = [*self.tendon_start[1:], guide_count]
@@ -17507,18 +17544,13 @@ class ModelBuilder:
                     self.tendon_guide_radius, dtype=wp.float32, requires_grad=requires_grad
                 )
                 m.tendon_guide_orientation = wp.array(self.tendon_guide_orientation, dtype=wp.int32)
+                m.tendon_guide_initial_turns = wp.array(self.tendon_guide_initial_turns, dtype=wp.int32)
                 m.tendon_guide_mu = wp.array(self.tendon_guide_mu, dtype=wp.float32, requires_grad=requires_grad)
                 m.tendon_guide_flags = wp.array(self.tendon_guide_flags, dtype=wp.int32)
                 m.tendon_guide_offset = wp.array(self.tendon_guide_offset, dtype=wp.vec3)
                 m.tendon_guide_axis = wp.array(self.tendon_guide_axis, dtype=wp.vec3)
-                m.tendon_segment_compliance = wp.array(
-                    self.tendon_segment_compliance, dtype=wp.float32, requires_grad=requires_grad
-                )
-                m.tendon_segment_damping = wp.array(
-                    self.tendon_segment_damping, dtype=wp.float32, requires_grad=requires_grad
-                )
-                m.tendon_segment_rest_length = wp.array(
-                    self.tendon_segment_rest_length, dtype=wp.float32, requires_grad=requires_grad
+                m.tendon_segment_material_length = wp.array(
+                    self.tendon_segment_material_length, dtype=wp.float32, requires_grad=requires_grad
                 )
 
             m.tendon_count = tendon_count

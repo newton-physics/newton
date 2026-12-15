@@ -744,7 +744,7 @@ def sdf_plane_grad(point: wp.vec3, width: float, length: float):
 
 
 @wp.func
-def mesh_query_point_sign(mesh: wp.uint64, point: wp.vec3, max_dist: float, sign_method: int):
+def mesh_query_point_sign(mesh: wp.handle, point: wp.vec3, max_dist: float, sign_method: int):
     """Closest-point query with the inside/outside sign strategy selected by *sign_method*."""
     if sign_method == MeshSignMethod.PARITY:
         return wp.mesh_query_point_sign_parity(mesh, point, max_dist)
@@ -752,7 +752,7 @@ def mesh_query_point_sign(mesh: wp.uint64, point: wp.vec3, max_dist: float, sign
 
 
 @wp.func
-def mesh_sdf(mesh: wp.uint64, point: wp.vec3, max_dist: float):
+def mesh_sdf(mesh: wp.handle, point: wp.vec3, max_dist: float):
     res = wp.mesh_query_point_sign_parity(mesh, point, max_dist)
 
     if res.result:
@@ -762,7 +762,7 @@ def mesh_sdf(mesh: wp.uint64, point: wp.vec3, max_dist: float):
 
 
 @wp.func
-def sdf_mesh(mesh: wp.uint64, point: wp.vec3, max_dist: float):
+def sdf_mesh(mesh: wp.handle, point: wp.vec3, max_dist: float):
     """Compute signed distance to a triangle mesh.
 
     Args:
@@ -863,7 +863,7 @@ def create_soft_contacts(
     shape_body: wp.array[int],
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[wp.int32],
     shape_world: wp.array[int],  # World indices for shapes
     shape_aabb_lower: wp.array[wp.vec3],
@@ -1172,7 +1172,7 @@ def init_triangle_collision_data_kernel(
 def vertex_triangle_collision_detection_kernel(
     max_query_radius: float,
     min_query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     bvh_group_roots: wp.array[wp.int32],
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
@@ -1343,7 +1343,7 @@ def vertex_triangle_collision_detection_kernel(
 def edge_colliding_edges_detection_kernel(
     max_query_radius: float,
     min_query_radius: float,
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     bvh_group_roots: wp.array[wp.int32],
     pos: wp.array[wp.vec3],
     edge_indices: wp.array2d[wp.int32],
@@ -1484,7 +1484,7 @@ def edge_colliding_edges_detection_kernel(
 
 @wp.kernel
 def triangle_triangle_collision_detection_kernel(
-    bvh_id: wp.uint64,
+    bvh_id: wp.handle,
     pos: wp.array[wp.vec3],
     tri_indices: wp.array2d[wp.int32],
     tri_groups: wp.array[wp.int32],
