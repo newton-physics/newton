@@ -9749,7 +9749,6 @@ def factor_propagation_tree_for_size(
     # outputs
     propagation_tree_Ia: wp.array3d[float],
     propagation_tree_U: wp.array2d[float],
-    propagation_tree_D_chol: wp.array3d[float],
     propagation_tree_D_inv: wp.array3d[float],
 ):
     """Factor the articulations of one size group into articulated-body inertia terms.
@@ -9780,7 +9779,6 @@ def factor_propagation_tree_for_size(
                 propagation_tree_U[dof, r] = 0.0
         for r in range(6):
             for c in range(6):
-                propagation_tree_D_chol[joint, r, c] = 0.0
                 propagation_tree_D_inv[joint, r, c] = 0.0
 
     for offset in range(joint_end - joint_start):
@@ -9798,6 +9796,8 @@ def factor_propagation_tree_for_size(
                     value += propagation_tree_Ia[child, r, c] * propagation_joint_S_flat[gdof, c]
                 propagation_tree_U[gdof, r] = value
 
+        chol = wp.spatial_matrix()
+        inverse = wp.spatial_matrix()
         for a in range(dof_count):
             gdof_a = dof_start + a
             for b in range(dof_count):
@@ -9813,24 +9813,24 @@ def factor_propagation_tree_for_size(
                             K = aug_row_K[row_index]
                             if K > 0.0:
                                 value += K
-                propagation_tree_D_chol[joint, a, b] = value
+                chol[a, b] = value
 
         # Cholesky factorization of the joint-space block D.
         for j in range(dof_count):
-            s = propagation_tree_D_chol[joint, j, j]
+            s = chol[j, j]
             for k in range(j):
-                chol_jk = propagation_tree_D_chol[joint, j, k]
+                chol_jk = chol[j, k]
                 s -= chol_jk * chol_jk
             if s <= 1.0e-12:
                 s = 1.0e-12
             s = wp.sqrt(s)
-            propagation_tree_D_chol[joint, j, j] = s
+            chol[j, j] = s
             inv_s = 1.0 / s
             for i in range(j + 1, dof_count):
-                v = propagation_tree_D_chol[joint, i, j]
+                v = chol[i, j]
                 for k in range(j):
-                    v -= propagation_tree_D_chol[joint, i, k] * propagation_tree_D_chol[joint, j, k]
-                propagation_tree_D_chol[joint, i, j] = v * inv_s
+                    v -= chol[i, k] * chol[j, k]
+                chol[i, j] = v * inv_s
 
         # Invert D one column at a time with forward and backward solves.
         for col in range(dof_count):
@@ -9839,32 +9839,36 @@ def factor_propagation_tree_for_size(
                 if i == col:
                     v = 1.0
                 for k in range(i):
-                    v -= propagation_tree_D_chol[joint, i, k] * propagation_tree_D_inv[joint, k, col]
-                propagation_tree_D_inv[joint, i, col] = v / propagation_tree_D_chol[joint, i, i]
+                    v -= chol[i, k] * inverse[k, col]
+                inverse[i, col] = v / chol[i, i]
             for i_rev in range(dof_count):
                 i = dof_count - 1 - i_rev
-                v = propagation_tree_D_inv[joint, i, col]
+                v = inverse[i, col]
                 for k in range(i + 1, dof_count):
-                    v -= propagation_tree_D_chol[joint, k, i] * propagation_tree_D_inv[joint, k, col]
-                propagation_tree_D_inv[joint, i, col] = v / propagation_tree_D_chol[joint, i, i]
+                    v -= chol[k, i] * inverse[k, col]
+                inverse[i, col] = v / chol[i, i]
 
-        # Reduce the child's articulated inertia across this joint.
+        for a in range(dof_count):
+            for b in range(dof_count):
+                propagation_tree_D_inv[joint, a, b] = inverse[a, b]
+
+        # Subtract rank-one contributions in the same order for every entry.
+        I_child = wp.spatial_matrix()
         for r in range(6):
             for c in range(6):
-                reduced = propagation_tree_Ia[child, r, c]
-                for a in range(dof_count):
-                    U_ar = propagation_tree_U[dof_start + a, r]
-                    for b in range(dof_count):
-                        reduced -= U_ar * propagation_tree_D_inv[joint, a, b] * propagation_tree_U[dof_start + b, c]
-                propagation_tree_Ia[child, r, c] = reduced
+                I_child[r, c] = propagation_tree_Ia[child, r, c]
+        for a in range(dof_count):
+            U_a = _spatial_row(propagation_tree_U, dof_start + a)
+            for b in range(dof_count):
+                U_b = _spatial_row(propagation_tree_U, dof_start + b)
+                I_child -= wp.outer(U_a * inverse[a, b], U_b)
+        for r in range(6):
+            for c in range(6):
+                propagation_tree_Ia[child, r, c] = I_child[r, c]
 
         if parent >= 0:
             # Add the reduced child inertia to the parent, referenced at the parent's COM.
             edge = _com_edge(propagation_body_com_rel, child, parent)
-            I_child = wp.spatial_matrix()
-            for r in range(6):
-                for c in range(6):
-                    I_child[r, c] = propagation_tree_Ia[child, r, c]
             for c in range(6):
                 v_child = translate_twist_between_parallel_frames(_unit_spatial_vector(c), edge)
                 w_parent = translate_wrench_between_parallel_frames(I_child * v_child, edge)

@@ -12474,7 +12474,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_joint_S_flat = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
         self._propagation_tree_Ia = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_U = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_D_chol = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_D_inv = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         self._propagation_tree_u = wp.zeros((dofs,), dtype=wp.float32, device=device)
@@ -13098,7 +13097,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             factor_outputs = [
                 self._propagation_tree_Ia,
                 self._propagation_tree_U,
-                self._propagation_tree_D_chol,
                 self._propagation_tree_D_inv,
             ]
             if self._propagation_native_tree[size]:
@@ -20878,7 +20876,6 @@ def _get_factor_propagation_tree_revolute_kernel(
             if (d_value <= 1.0e-12f) {
                 d_value = 1.0e-12f;
             }
-            propagation_tree_D_chol.data[joint * 36] = sqrtf(d_value);
             propagation_tree_D_inv.data[joint * 36] = 1.0f / d_value;
         }
         __syncwarp(mask);
@@ -21083,7 +21080,6 @@ def _get_factor_propagation_tree_revolute_kernel(
             for (int elem = lane; elem < dc * dc; elem += 32) {
                 const int a = elem / dc;
                 const int b = elem - a * dc;
-                propagation_tree_D_chol.data[joint * 36 + a * 6 + b] = s_D_root[a * 6 + b];
                 propagation_tree_D_inv.data[joint * 36 + a * 6 + b] = s_Dinv_root[a * 6 + b];
             }
             __syncwarp(mask);
@@ -21129,7 +21125,6 @@ def _get_factor_propagation_tree_revolute_kernel(
         propagation_body_com_rel: wp.array2d[float],
         propagation_tree_Ia: wp.array3d[float],
         propagation_tree_U: wp.array2d[float],
-        propagation_tree_D_chol: wp.array3d[float],
         propagation_tree_D_inv: wp.array3d[float],
     ): ...
 
@@ -21151,7 +21146,6 @@ def _get_factor_propagation_tree_revolute_kernel(
         propagation_body_com_rel: wp.array2d[float],
         propagation_tree_Ia: wp.array3d[float],
         propagation_tree_U: wp.array2d[float],
-        propagation_tree_D_chol: wp.array3d[float],
         propagation_tree_D_inv: wp.array3d[float],
     ):
         group_idx, _lane = wp.tid()
@@ -21174,7 +21168,6 @@ def _get_factor_propagation_tree_revolute_kernel(
             propagation_body_com_rel,
             propagation_tree_Ia,
             propagation_tree_U,
-            propagation_tree_D_chol,
             propagation_tree_D_inv,
         )
 
