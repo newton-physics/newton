@@ -15532,22 +15532,21 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         model.mujoco.solref_mode.assign(mode)
 
     @staticmethod
-    def _add_force_space_box(builder, *, mass: float, ke: float, kd: float, mu: float = 1.0):
+    def _add_force_space_box(builder, *, mass: float, ke: float, kd: float):
         body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()), label="dyn")
-        cfg = newton.ModelBuilder.ShapeConfig(ke=ke, kd=kd, mu=mu, density=mass / 0.008)
+        cfg = newton.ModelBuilder.ShapeConfig(ke=ke, kd=kd, density=mass / 0.008)
         builder.add_shape_box(
             body, hx=0.1, hy=0.1, hz=0.1, cfg=cfg, custom_attributes={"mujoco:solref_mode": SOLREF_MODE_FORCE_SPACE}
         )
         return body
 
-    def _build_box_on_plane(self, *, mass: float, ke: float, kd: float, mu: float = 1.0):
+    def _build_box_on_plane(self, *, mass: float, ke: float, kd: float):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         SolverMuJoCo.register_custom_attributes(builder)
         builder.default_shape_cfg.ke = ke
         builder.default_shape_cfg.kd = kd
-        builder.default_shape_cfg.mu = mu
         builder.add_ground_plane()
-        body = self._add_force_space_box(builder, mass=mass, ke=ke, kd=kd, mu=mu)
+        body = self._add_force_space_box(builder, mass=mass, ke=ke, kd=kd)
         model = builder.finalize()
         self._make_force_space(model)
         return model, body
@@ -15615,11 +15614,12 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
 
     def test_force_space_contact_timeconst_stays_finite_without_damping(self):
         """Zero damping with a tiny pyramidal gain must keep ``timeconst**2`` finite in float32."""
-        model, _ = self._build_box_on_plane(mass=5.0, ke=1.0e4, kd=0.0, mu=2.0e-5)
+        model, _ = self._build_box_on_plane(mass=5.0, ke=1.0e4, kd=0.0)
+        model.shape_material_mu.fill_(2.0e-5)
         solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=20, nconmax=20, iterations=10)
         self._run_to_first_contact(model, solver)
         timeconst = solver.mjw_data.contact.solref.numpy()[0, 0]
-        self.assertTrue(np.isfinite(np.float32(timeconst) ** 2))
+        self.assertTrue(np.isfinite(np.square(timeconst, dtype=np.float32)))
 
     def test_force_space_contact_caps_overdamped_damping(self):
         """Overdamped shape-material gains keep their stiffness at the refsafe floor."""

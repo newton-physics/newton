@@ -463,8 +463,9 @@ and ``g`` is the factor above divided by the inverse weight. Shape-material
 damping is scaled by ``1 / sqrt(1 - d_eff)`` more than stiffness. This matches
 a single contact's damping ratio ``kd / (2 * sqrt(ke * m))``, but its natural
 frequency remains ``sqrt(1 - d_eff)`` times lower. Each contact is tuned as if
-it carried the whole body, so ``N`` contacts give about ``1 / sqrt(N)`` of the
-damping ratio of ``N`` parallel spring-dampers.
+it carried the whole body. At high effective impedance, ``N`` similar contacts
+resisting the same motion give about ``1 / sqrt(N)`` of the damping ratio of
+``N`` parallel spring-dampers.
 
 Explicit per-contact stiffness and damping retain their existing conversion.
 Outside the :ref:`mujoco-hydroelastic-patch-response`, both gains receive the
