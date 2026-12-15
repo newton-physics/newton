@@ -22225,37 +22225,12 @@ def _get_propagation_tree_body_response_revolute_kernel(
             ez = propagation_body_com_rel.data[child * 3 + 2] - propagation_body_com_rel.data[parent * 3 + 2];
         }
 
-        for (int elem = lane; elem < 36; elem += 32) {
-            const int row = elem / 6;
-            const int col = elem - row * 6;
-
-            float b0 = 0.0f;
-            float b1 = 0.0f;
-            float b2 = 0.0f;
-            float b3 = 0.0f;
-            float b4 = 0.0f;
-            float b5 = 0.0f;
-            if (col == 0) {
-                b0 = 1.0f;
-            } else if (col == 1) {
-                b1 = 1.0f;
-            } else if (col == 2) {
-                b2 = 1.0f;
-            } else if (col == 3) {
-                b3 = 1.0f;
-            } else if (col == 4) {
-                b4 = 1.0f;
-            } else {
-                b5 = 1.0f;
-            }
-
+        // Each column has one parent response and one joint projection.
+        if (lane < 6) {
+            const int col = lane;
             const float s_dot_f = has_dof ? propagation_joint_S_flat.data[gdof * 6 + col] : 0.0f;
-            float p0 = b0;
-            float p1 = b1;
-            float p2 = b2;
-            float p3 = b3;
-            float p4 = b4;
-            float p5 = b5;
+            float p0 = col == 0, p1 = col == 1, p2 = col == 2;
+            float p3 = col == 3, p4 = col == 4, p5 = col == 5;
             if (has_dof) {
                 const float scale = inv_d * s_dot_f;
                 p0 -= propagation_tree_U.data[gdof * 6 + 0] * scale;
@@ -22288,8 +22263,7 @@ def _get_propagation_tree_body_response_revolute_kernel(
                 parent_split[2] += parent_split[3] * ey - parent_split[4] * ex;
             }
 
-            float value = parent_delta[row];
-            float split_value = parent_split[row];
+            float correction = 0.0f, split_correction = 0.0f;
             if (has_dof) {
                 float parent_dot = 0.0f;
                 float split_dot = 0.0f;
@@ -22298,13 +22272,22 @@ def _get_propagation_tree_body_response_revolute_kernel(
                     split_dot += propagation_tree_U.data[gdof * 6 + r] * parent_split[r];
                 }
                 const float weight = (float)max(propagation_joint_split.data[joint], 1);
-                value += propagation_joint_S_flat.data[gdof * 6 + row] * (inv_d * (s_dot_f - parent_dot));
-                split_value += propagation_joint_S_flat.data[gdof * 6 + row] * (inv_d * (weight * s_dot_f - split_dot));
+                correction = inv_d * (s_dot_f - parent_dot);
+                split_correction = inv_d * (weight * s_dot_f - split_dot);
             }
-
-            propagation_tree_Ia.data[child * 36 + elem] = value;
-            propagation_body_response.data[child * 36 + elem] = value;
-            propagation_body_response_split.data[child * 36 + elem] = split_value;
+            #pragma unroll
+            for (int row = 0; row < 6; ++row) {
+                const int idx = child * 36 + row * 6 + col;
+                float value = parent_delta[row], split_value = parent_split[row];
+                if (has_dof) {
+                    const float axis = propagation_joint_S_flat.data[gdof * 6 + row];
+                    value += axis * correction;
+                    split_value += axis * split_correction;
+                }
+                propagation_tree_Ia.data[idx] = value;
+                propagation_body_response.data[idx] = value;
+                propagation_body_response_split.data[idx] = split_value;
+            }
         }
         __syncwarp(mask);
     }
@@ -22319,21 +22302,24 @@ def _get_propagation_tree_body_response_revolute_kernel(
             const int root_dc = joint_qd_start.data[joint + 1] - root_dof_start;
             const int root_child = joint_child.data[joint];
             const float root_weight = (float)max(propagation_joint_split.data[joint], 1);
-            for (int elem = lane; elem < 36; elem += 32) {
-                const int row = elem / 6;
-                const int col = elem - row * 6;
-                float value = 0.0f;
+            if (lane < 6) {
+                const int col = lane;
+                float value[6] = {};
                 for (int a = 0; a < root_dc; ++a) {
                     float qdd = 0.0f;
                     for (int b = 0; b < root_dc; ++b) {
                         qdd += propagation_tree_D_inv.data[joint * 36 + a * 6 + b]
                             * propagation_joint_S_flat.data[(root_dof_start + b) * 6 + col];
                     }
-                    value += propagation_joint_S_flat.data[(root_dof_start + a) * 6 + row] * qdd;
+                    for (int row = 0; row < 6; ++row)
+                        value[row] += propagation_joint_S_flat.data[(root_dof_start + a) * 6 + row] * qdd;
                 }
-                propagation_tree_Ia.data[root_child * 36 + elem] = value;
-                propagation_body_response.data[root_child * 36 + elem] = value;
-                propagation_body_response_split.data[root_child * 36 + elem] = root_weight * value;
+                for (int row = 0; row < 6; ++row) {
+                    const int idx = root_child * 36 + row * 6 + col;
+                    propagation_tree_Ia.data[idx] = value[row];
+                    propagation_body_response.data[idx] = value[row];
+                    propagation_body_response_split.data[idx] = root_weight * value[row];
+                }
             }
             __syncwarp(mask);
             continue;
