@@ -1937,11 +1937,13 @@ class SolverSteel(SolverBase, CouplingInterface):
       ``dt^2 * ke`` term down to a symplectic stiffness); only the explicit drive force is
       clamped to :attr:`~newton.Model.joint_effort_limit`, and the implicit stiffness and
       damping response is unbounded, so under a large external load the drive reaction
-      can exceed the limit. ``drive_mode="rows"`` instead solves one PGS row per driven DOF with the PhysX articulation force-drive
+      can exceed the limit. ``drive_mode="scaled"`` also reduces the implicit drive
+      diagonal when the explicit force saturates. Both modes approximate effort limits.
+      ``drive_mode="rows"`` solves one PGS row per driven DOF with the PhysX articulation force-drive
       update and clamps its impulse, which bounds the complete reaction.
       :attr:`~newton.Model.joint_armature` is applied. Positive passive
       :attr:`~newton.Model.joint_damping` on PRISMATIC, REVOLUTE, BALL and D6 DOFs is
-      integrated implicitly by adding ``dt * damping`` to the mass diagonal in either
+      integrated implicitly by adding ``dt * damping`` to the mass diagonal in every
       drive mode. Passive damping is independent of drive targets and effort limits.
     - Passive joint springs: :attr:`~newton.Model.joint_stiffness` and
       :attr:`~newton.Model.joint_rest_q` on PRISMATIC, REVOLUTE and D6 DOFs, applied
@@ -2500,7 +2502,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_constraint_max: int | None = None,
         warn_constraint_overflow: bool = True,
         row_watermark: bool = False,
-        drive_mode: Literal["augmented", "rows"] = "augmented",
+        drive_mode: Literal["augmented", "scaled", "rows"] = "augmented",
         fuse_joint_velocity_limits: bool = True,
         enable_bilateral_preelimination: bool = False,
         bilateral_preelimination_include_mimics: bool = True,
@@ -2669,7 +2671,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 grows by its coefficient times the load its joint transmits under that step's free dynamics.
                 The row is solved together with the drives, so it resists a drive up to its bound, whereas
                 PhysX applies the friction before each DOF's drive in every iteration and a stiff drive
-                largely overrides it. With ``drive_mode="augmented"`` the implicit drive forces are part of
+                largely overrides it. With ``drive_mode="augmented"`` or ``"scaled"`` the implicit drive forces are part of
                 the free dynamics and count toward the load; ``drive_mode="rows"`` leaves them out, as PhysX
                 does. The coefficients follow the validity rules and notify contract of
                 :attr:`~newton.Model.joint_friction`. A model built with every coefficient zero must keep them
@@ -2725,7 +2727,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 every row family and of the contact count on the device in every step,
                 including captured ones; read them with :meth:`constraint_row_watermarks`.
             drive_mode: Joint drive formulation. ``"augmented"`` integrates drives
-                implicitly in the mass matrix. ``"rows"`` adds one dense PGS row per driven DOF (positive ``joint_target_ke`` or
+                implicitly in the mass matrix. Experimental ``"scaled"`` multiplies the drive
+                diagonal by the ratio of clamped to requested force magnitude at saturation.
+                This preserves braking authority for stiff, effort-limited motors without extra
+                rows. Requires ``update_mass_matrix_interval=1`` to track saturation each substep.
+                ``"rows"`` adds one dense PGS row per driven DOF (positive ``joint_target_ke`` or
                 ``joint_target_kd``) whose impulse
                 follows the PhysX articulation force-drive update in every iteration, so
                 drives are solved together with contacts and limits instead of before them.
@@ -3353,8 +3359,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._row_watermark
             else None
         )
-        if drive_mode not in ("augmented", "rows"):
-            raise ValueError(f"drive_mode must be 'augmented' or 'rows', got {drive_mode!r}")
+        if drive_mode not in ("augmented", "scaled", "rows"):
+            raise ValueError(f"drive_mode must be 'augmented', 'scaled' or 'rows', got {drive_mode!r}")
+        if drive_mode == "scaled" and self._update_mass_matrix_interval != 1:
+            raise ValueError(
+                "drive_mode='scaled' requires update_mass_matrix_interval=1 because saturation changes the mass diagonal"
+            )
         self._drive_mode = drive_mode
         drive_stiffness_theta = float(drive_stiffness_theta)
         if not 0.0 <= drive_stiffness_theta <= 1.0:
@@ -10298,7 +10308,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                             state_in.joint_q,
                             state_in.joint_qd,
                             self._passive_joint_damping,
-                            self._drive_mode == "augmented",
+                            self._drive_mode != "rows",
+                            self._drive_mode == "scaled",
                             model.joint_target_ke,
                             model.joint_target_kd,
                             control.joint_target_q,
@@ -10323,7 +10334,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._articulation_H_rows,
                     *tau_inputs,
                     state_in.joint_qd,
-                    self._drive_mode == "augmented",
+                    self._drive_mode != "rows",
+                    self._drive_mode == "scaled",
                     model.joint_target_ke,
                     model.joint_target_kd,
                     control.joint_target_q,

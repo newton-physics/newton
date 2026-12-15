@@ -2124,6 +2124,16 @@ def _tree_lane_last(value: int, width: int) -> int:
     ...
 
 
+@wp.func
+def _limit_augmented_drive(force: float, diagonal: float, limit: float, scale_drive: bool):
+    """Reduce both gains by the same factor on saturation, leaving passive damping untouched."""
+    if limit > 0.0:
+        if scale_drive and wp.abs(force) > limit:
+            diagonal = diagonal * (limit / wp.abs(force))
+        force = wp.clamp(force, -limit, limit)
+    return force, diagonal
+
+
 @cache
 def _get_tree_augmented_drives_kernel(lanes: int):
     """Build the drive pass of :func:`prepare_articulation_augmented_drives` with an articulation's joints split over its lanes.
@@ -2151,6 +2161,7 @@ def _get_tree_augmented_drives_kernel(lanes: int):
         joint_qd: wp.array[float],
         joint_damping: wp.array[float],
         augment_drives: bool,
+        scale_drive: bool,
         joint_target_ke: wp.array[float],
         joint_target_kd: wp.array[float],
         joint_target_pos: wp.array[float],
@@ -2232,8 +2243,8 @@ def _get_tree_augmented_drives_kernel(lanes: int):
                     drive_K = float(0.0)
                     if drive:
                         drive_K = stiffness_theta * ke * dt * dt + kd * dt
-                    K = drive_K + wp.max(joint_damping[dof_index], 0.0) * dt
-                    if not drive and K <= 0.0:
+                    passive_K = wp.max(joint_damping[dof_index], 0.0) * dt
+                    if not drive and passive_K <= 0.0:
                         continue
                     u0 = float(0.0)
                     if drive:
@@ -2243,12 +2254,10 @@ def _get_tree_augmented_drives_kernel(lanes: int):
                         u0 = -(
                             ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index])
                         )
-                        effort_limit = joint_effort_limit[dof_index]
-                        if effort_limit > 0.0:
-                            u0 = wp.clamp(u0, -effort_limit, effort_limit)
+                        u0, drive_K = _limit_augmented_drive(u0, drive_K, joint_effort_limit[dof_index], scale_drive)
                     row_index = art * max_dofs + slot
                     row_dof_index[row_index] = dof_index
-                    row_K[row_index] = K
+                    row_K[row_index] = drive_K + passive_K
                     tau[dof_index] = tau[dof_index] + u0
                     slot += 1
             base += _tree_lane_last(inclusive, lanes)
@@ -3288,6 +3297,7 @@ def prepare_articulation_augmented_drives(
     joint_qd: wp.array[float],
     joint_damping: wp.array[float],
     augment_drives: bool,
+    scale_drive: bool,
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     joint_target_pos: wp.array[float],
@@ -3350,8 +3360,8 @@ def prepare_articulation_augmented_drives(
                 drive_K = stiffness_theta * ke * dt * dt + kd * dt
             # The explicit -damping * qd remains in tau. This diagonal makes
             # its velocity dependence implicit without applying drive limits.
-            K = drive_K + wp.max(joint_damping[dof_index], 0.0) * dt
-            if not drive and K <= 0.0:
+            passive_K = wp.max(joint_damping[dof_index], 0.0) * dt
+            if not drive and passive_K <= 0.0:
                 continue
 
             u0 = float(0.0)
@@ -3360,13 +3370,11 @@ def prepare_articulation_augmented_drives(
                 qd = joint_qd[dof_index]
                 target_pos = joint_target_pos[joint_target_q_start[joint_index] + axis]
                 u0 = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index]))
-                effort_limit = joint_effort_limit[dof_index]
-                if effort_limit > 0.0:
-                    u0 = wp.clamp(u0, -effort_limit, effort_limit)
+                u0, drive_K = _limit_augmented_drive(u0, drive_K, joint_effort_limit[dof_index], scale_drive)
 
             row_index = articulation * max_dofs + slot
             row_dof_index[row_index] = dof_index
-            row_K[row_index] = K
+            row_K[row_index] = drive_K + passive_K
             if reset_tau != 0:
                 tau[dof_index] = u0
             else:
@@ -3405,6 +3413,7 @@ def eval_rigid_tau_and_augmented_drives(
     articulation_origin: wp.array[wp.vec3],
     drive_joint_qd: wp.array[float],
     augment_drives: bool,
+    scale_drive: bool,
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     joint_target_pos: wp.array[float],
@@ -3467,6 +3476,7 @@ def eval_rigid_tau_and_augmented_drives(
         drive_joint_qd,
         joint_damping,
         augment_drives,
+        scale_drive,
         joint_target_ke,
         joint_target_kd,
         joint_target_pos,

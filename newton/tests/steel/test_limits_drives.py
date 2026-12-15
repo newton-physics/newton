@@ -1398,14 +1398,19 @@ def test_saturated_pgs_drive_differs_from_the_augmented_drive(test, device):
     """
     effort_limit = 5.0
     model = _build_slider(device, effort_limit=effort_limit)
+    with test.assertRaisesRegex(ValueError, "update_mass_matrix_interval"):
+        SolverSteel(model, drive_mode="scaled", update_mass_matrix_interval=2)
     qd = {}
-    for drive_mode in ("augmented", "rows"):
+    for drive_mode in ("augmented", "scaled", "rows"):
         solver = SolverSteel(model, drive_mode=drive_mode, iterations=100)
         state_0, state_1 = model.state(), model.state()
         solver.step(state_0, state_1, model.control(), None, DT)
         qd[drive_mode] = float(state_1.joint_qd.numpy()[0])
     augmented_mass = MASS + ARMATURE + DT * KD + DT * DT * KE
     test.assertAlmostEqual(qd["augmented"], DT * effort_limit / augmented_mass, delta=1.0e-6)
+    scale = effort_limit / (KE * TARGET_POS + KD * TARGET_VEL)
+    scaled_mass = MASS + ARMATURE + scale * (DT * KD + DT * DT * KE)
+    test.assertAlmostEqual(qd["scaled"], DT * effort_limit / scaled_mass, delta=1.0e-6)
     test.assertAlmostEqual(qd["rows"], DT * effort_limit / (MASS + ARMATURE), delta=1.0e-6)
     test.assertGreater(qd["rows"] - qd["augmented"], 1.0e-3)
 
