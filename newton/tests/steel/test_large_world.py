@@ -410,6 +410,15 @@ class TestSteelLargeWorld(unittest.TestCase):
         for x, height in enumerate((0.099, 1.0)):
             body = b.add_body(xform=wp.transform(wp.vec3(float(x), 0.0, height), wp.quat_identity()))
             b.add_shape_sphere(body, radius=0.1)
+        # A rigid assembly with a rotated root anchor must follow the same
+        # trajectory, including when the contact acts on the fixed child.
+        anchor = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.7))
+        for x, height in enumerate((0.099, 1.0), start=2):
+            pose = wp.transform(wp.vec3(float(x), 0.0, height), wp.quat_identity())
+            root = b.add_link(xform=pose, mass=1.0, inertia=wp.diag(wp.vec3(1.0)))
+            tip = b.add_link(xform=pose)
+            b.add_shape_sphere(tip, radius=0.1)
+            b.add_articulation([b.add_joint_free(root, parent_xform=anchor), b.add_joint_fixed(root, tip)])
         dt = 1 / 120
         count = 4
         h = dt / count
@@ -422,6 +431,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             with self.subTest(device=device):
                 m = b.finalize(device=device)
                 a, z = m.state(), m.state()
+                newton.eval_fk(m, m.joint_q, m.joint_qd, a)
                 pipe = newton.CollisionPipeline(m, contact_matching="sticky")
                 contacts = pipe.contacts()
                 pipe.collide(a, contacts)
@@ -430,17 +440,22 @@ class TestSteelLargeWorld(unittest.TestCase):
                     articulated_contact_response="propagation",
                     solve_mode="colored" if device.is_cuda else "serial",
                     temporal_iterations=True,
+                    propagation_same_articulation_rows=True,
                     contact_hertz=20.0,
                     iterations=count,
                     cfm=0.0,
                 )
                 obs = solver.observables({newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
                 solver.step(a, z, None, contacts, dt, observables=obs)
-                np.testing.assert_allclose(z.body_qd.numpy()[:, 2], [speed, -9.81 * dt], atol=2e-6)
+                pairs = [0, 1, 0, 0, 1, 1]
+                np.testing.assert_allclose(z.body_qd.numpy()[:, 2], np.array([speed, -9.81 * dt])[pairs], atol=2e-6)
                 free_height = 1.0 - 9.81 * h**2 * count * (count + 1) / 2
-                np.testing.assert_allclose(z.body_q.numpy()[:, 2], [0.1 + gap, free_height], atol=1e-7)
-                force = abs(float(obs.contact_f.numpy()[0, 2]))
-                self.assertAlmostEqual(force / m.body_mass.numpy()[0], speed / dt + 9.81, delta=0.001)
+                np.testing.assert_allclose(z.body_q.numpy()[:, 2], np.array([0.1 + gap, free_height])[pairs], atol=1e-7)
+                # The two supported spheres have different masses and may appear in either order.
+                force = np.sort(np.abs(obs.contact_f.numpy()[:2, 2]))
+                mass = m.body_mass.numpy()
+                expected = np.sort([mass[0], mass[2] + mass[3]]) * (speed / dt + 9.81)
+                np.testing.assert_allclose(force, expected, atol=0.001)
 
     def test_temporal_impact(self):
         """A speculative contact bounces only on the sweep that reaches the plane."""

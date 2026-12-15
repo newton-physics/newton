@@ -160,7 +160,8 @@ Temporal contact iterations
 For a tall stack, try ``temporal_iterations=True`` with ``contact_hertz``
 and ``articulated_contact_response="propagation"``. With four iterations
 each biased sweep advances contact separation by a quarter of the
-substep. Steel divides the free-body load across the sweeps, applies
+substep. Steel divides the free-body load across the sweeps, including
+for a free root whose descendants all have fixed joints. It applies
 the preceding contact impulses as a warm start, and integrates the mean
 velocity. The final velocity includes any velocity-only relaxation.
 Contact forces account for all sweeps of the last substep.
@@ -170,7 +171,7 @@ two biased iterations to enable a velocity-only pass. For example,
 times and then refine velocity without the penetration bias.
 
 The sweeps share collision geometry, joint factorization and Jacobians.
-Articulated loads and joint targets keep their substep timing. Keep enough
+Loads on trees with moving links and joint targets keep their substep timing. Keep enough
 substeps for moving mechanisms and check joint errors before reducing
 the count. Use ``contact_matching="sticky"`` on the collision pipeline
 and ``contact_warmstart=True`` on the solver to carry contact history

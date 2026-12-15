@@ -2844,7 +2844,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 This is a runtime solver setting.
             temporal_iterations: Experimental contact stepping for frequency-based propagation.
                 Divide the substep among biased sweeps, advancing contact gaps, distributing free-body
-                loads and integrating the mean velocity. Articulated dynamics keep their substep rate.
+                loads and integrating the mean velocity. Free bodies include floating trees with
+                only fixed descendants. Articulated dynamics keep their substep rate.
                 Requires all contacts on the propagation path, interleaved rows, friction in every
                 sweep and no torsion.
             contact_damping_ratio: Damping ratio of the frequency-based normal spring.
@@ -3737,8 +3738,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(np.max(ends[arts] - starts[arts]))
                 for arts in (group.articulations.numpy() for group in self._tree_plan.groups)
             )
-        self._setup_propagation(model)
         self._temporal_iterations = bool(temporal_iterations)
+        self._setup_propagation(model)
         if self._temporal_iterations and (
             self._row_schedule != "interleaved"
             or not self._propagation_active
@@ -12848,6 +12849,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_parent = model.joint_parent.numpy()
         joint_child = model.joint_child.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
+        rigid_links = []
+        joint_type = model.joint_type.numpy() if self._temporal_iterations and np.any(responding_non_free) else None
         for size in self._size_groups:
             arts = np.flatnonzero(responding_non_free & (plan.response_dof_count == size))
             if arts.size == 0:
@@ -12862,6 +12865,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 max_joints = max(max_joints, joint_end - joint_start)
                 dof_counts = np.diff(joint_qd_start[joint_start : joint_end + 1])
                 parents = joint_parent[joint_start:joint_end]
+                # A free root with only fixed descendants moves as a single rigid body.
+                if (
+                    joint_type is not None
+                    and joint_type[joint_start] == JointType.FREE
+                    and parents[0] < 0
+                    and np.all(parents[1:] >= 0)
+                    and not np.any(dof_counts[1:])
+                ):
+                    rigid_links.extend(joint_child[joint_start:joint_end])
                 if np.any(dof_counts > 1):
                     single_dof = False
                 # Free-root shape: the first joint is the only world-rooted joint (up to 6 DOFs),
@@ -12896,6 +12908,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_needs_body_map = True
             elif self._local_joints is None:
                 self._propagation_tree_arts[size] = self._world_group_to_art[size]
+
+        self._temporal_load_bodies = self._free_rigid_body_indices
+        if rigid_links:
+            bodies = np.concatenate((plan.response_free_rigid_body_indices, rigid_links))
+            self._temporal_load_bodies = wp.array(bodies, dtype=int, device=model.device)
 
         # Generic kernels read each tree's dimensions and can batch all DOF counts.
         if generic:
@@ -14325,15 +14342,21 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=model.device,
         )
-        if self._has_free_rigid_bodies:
+        if len(self._temporal_load_bodies):
             # The initial prediction already contains the full substep load.
             wp.launch(
                 distribute_free_load,
-                dim=self._free_rigid_body_count,
+                dim=len(self._temporal_load_bodies),
                 inputs=[
-                    self._free_rigid_body_indices,
+                    self._temporal_load_bodies,
                     self._body_to_articulation,
                     self._articulation_dof_start,
+                    self._free_rigid_body_count,
+                    model.articulation_start,
+                    model.joint_child,
+                    model.joint_X_p,
+                    self._dynamics_art_active,
+                    None if self._free_only_response else self._propagation_body_com_rel,
                     initial,
                     self._v_hat,
                     1.0 / self._temporal_steps - float(iteration == 0),

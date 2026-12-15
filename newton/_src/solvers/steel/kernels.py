@@ -9438,19 +9438,47 @@ def distribute_free_load(
     bodies: wp.array[int],
     owner: wp.array[int],
     starts: wp.array[int],
+    singles: int,
+    roots: wp.array[int],
+    children: wp.array[int],
+    anchors: wp.array[wp.transform],
+    active: wp.array[int],
+    offsets: wp.array2d[float],
     initial: wp.array[float],
     predicted: wp.array[float],
     fraction: float,
     twists: wp.array2d[float],
     velocity: wp.array[float],
 ):
-    """Divide the predicted free-body velocity increment among contact sweeps."""
-    body = bodies[wp.tid()]
-    start = starts[owner[body]]
+    """Divide the predicted velocity increment of a free rigid assembly among sweeps."""
+    i = wp.tid()
+    body = bodies[i]
+    art = owner[body]
+    if active[art] == 0:
+        return
+    start = starts[art]
+    delta = wp.spatial_vector()
     for k in range(6):
-        change = fraction * (predicted[start + k] - initial[start + k])
-        twists[body, k] += change
-        velocity[start + k] += change
+        delta[k] = fraction * (predicted[start + k] - initial[start + k])
+    if i < singles:
+        # Single bodies store their twist in generalized coordinates.
+        for k in range(6):
+            twists[body, k] += delta[k]
+            velocity[start + k] += delta[k]
+        return
+
+    # Fixed links store world-space twists at their own centers of mass.
+    # Only the root writes the shared generalized velocity.
+    root = roots[art]
+    if body == children[root]:
+        for k in range(6):
+            velocity[start + k] += delta[k]
+    linear = wp.transform_vector(anchors[root], wp.spatial_top(delta))
+    angular = wp.transform_vector(anchors[root], wp.spatial_bottom(delta))
+    change = linear + wp.cross(angular, _com_edge(offsets, body, children[root]))
+    for k in range(3):
+        twists[body, k] += change[k]
+        twists[body, k + 3] += angular[k]
 
 
 @wp.kernel(enable_backward=False)
