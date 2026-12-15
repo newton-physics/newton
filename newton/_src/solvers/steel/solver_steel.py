@@ -13399,10 +13399,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not self._propagation_active:
             return
         self._propagation_impulses.zero_()
-        self._propagation_J_a.zero_()
-        self._propagation_J_b.zero_()
-        self._propagation_MiJt_a.zero_()
-        self._propagation_MiJt_b.zero_()
         self._propagation_body_impulses.zero_()
         self._propagation_body_count.zero_()
         self._propagation_body_seen.zero_()
@@ -13539,6 +13535,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_body_b,
                 self._propagation_J_a,
                 self._propagation_J_b,
+                self._propagation_MiJt_a,
+                self._propagation_MiJt_b,
                 self._propagation_row_type,
                 self._propagation_row_parent,
                 self._propagation_row_mu,

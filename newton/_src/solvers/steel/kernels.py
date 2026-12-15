@@ -8975,6 +8975,8 @@ def build_propagation_contact_rows(
     propagation_body_b: wp.array2d[int],
     propagation_J_a: wp.array3d[float],
     propagation_J_b: wp.array3d[float],
+    propagation_MiJt_a: wp.array3d[float],
+    propagation_MiJt_b: wp.array3d[float],
     propagation_row_type: wp.array2d[int],
     propagation_row_parent: wp.array2d[int],
     propagation_row_mu: wp.array2d[float],
@@ -9058,8 +9060,12 @@ def build_propagation_contact_rows(
         )
         base_rows = contact_base_rows(contact_slots_needed[c])
         if contact_slots_needed[c] > base_rows:
-            # The step cleared its Jacobians.
             spare = slot + base_rows
+            for k in range(6):
+                propagation_J_a[world, spare, k] = 0.0
+                propagation_J_b[world, spare, k] = 0.0
+                propagation_MiJt_a[world, spare, k] = 0.0
+                propagation_MiJt_b[world, spare, k] = 0.0
             propagation_body_a[world, spare] = -1
             propagation_body_b[world, spare] = -1
             propagation_row_type[world, spare] = PGS_CONSTRAINT_TYPE_TORSION
@@ -9095,6 +9101,15 @@ def build_propagation_contact_rows(
                     propagation_J_b[world, row, k] = -d[k]
                     propagation_J_b[world, row, 3 + k] = -ang_b[k]
             if not reuse_rows:
+                # Responsive sides overwrite both vectors during setup. Clear only missing
+                # sides on slot assignment instead of clearing four full capacity buffers.
+                for k in range(6):
+                    if response_body_a < 0:
+                        propagation_J_a[world, row, k] = 0.0
+                        propagation_MiJt_a[world, row, k] = 0.0
+                    if response_body_b < 0:
+                        propagation_J_b[world, row, k] = 0.0
+                        propagation_MiJt_b[world, row, k] = 0.0
                 # Patch links and the friction budget divided among anchors
                 # belong to the collision sample. Only geometry changes within it.
                 propagation_body_a[world, row] = response_body_a
