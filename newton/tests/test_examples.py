@@ -1151,6 +1151,14 @@ add_example_test(
 )
 add_example_test(
     TestRobotExamples,
+    name="robot.example_robot_anymal_d",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd",), "num-frames": 100, "world-count": 1, "solver": "style3d"},
+    use_viewer=True,
+    test_suffix="style3d",
+)
+add_example_test(
+    TestRobotExamples,
     name="robot.example_robot_g1",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd", *MUJOCO_MODULES), "num-frames": 500},

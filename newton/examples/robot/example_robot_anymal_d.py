@@ -3,7 +3,7 @@
 
 """Example Robot Anymal D
 
-Shows how to simulate Anymal D with multiple worlds using MuJoCo or Kamino.
+Shows how to simulate ANYmal D in multiple worlds using MuJoCo, Kamino, or Style3D.
 
 Success criteria:
 - ANYmal D robots appear standing on the ground.
@@ -16,6 +16,7 @@ Runs:
 - `python -m newton.examples robot_anymal_d --world-count 16`
   - 16 ANYmal D robots appear.
 - `python -m newton.examples robot_anymal_d --solver kamino`
+- `python -m newton.examples robot_anymal_d --solver style3d`
 """
 
 import warp as wp
@@ -48,15 +49,20 @@ class Example:
         articulation_builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         if self.solver_type == "kamino":
             newton.solvers.SolverKamino.register_custom_attributes(articulation_builder)
-        else:
+        elif self.solver_type == "mujoco":
             newton.solvers.SolverMuJoCo.register_custom_attributes(articulation_builder)
         articulation_builder.default_joint_cfg = newton.ModelBuilder.JointDofConfig(
             limit_ke=1.0e3, limit_kd=1.0e1, friction=1e-5
         )
-        articulation_builder.default_shape_cfg.ke = 2.0e3
-        articulation_builder.default_shape_cfg.kd = 1.0e2
-        articulation_builder.default_shape_cfg.kf = 1.0e3
-        articulation_builder.default_shape_cfg.mu = 0.75
+        if self.solver_type == "style3d":
+            # Style3D averages the two shapes' gains. A high tangential gain limits creep under load.
+            ground_cfg = newton.ModelBuilder.ShapeConfig(ke=2.0e5, kd=1.0e3, kf=1.0e5, mu=1.2)
+            articulation_builder.default_shape_cfg = ground_cfg.copy()
+        else:
+            ground_cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e3, kd=1.0e2)
+            articulation_builder.default_shape_cfg = newton.ModelBuilder.ShapeConfig(
+                ke=2.0e3, kd=1.0e2, kf=1.0e3, mu=0.75
+            )
 
         asset_path = newton.utils.download_asset("anybotics_anymal_d")
         asset_file = str(asset_path / "usd" / "anymal_d.usda")
@@ -95,9 +101,7 @@ class Example:
             root_dof_end = builder.joint_qd_start[root_joint_id + 1]
             self.root_dof_indices.extend(range(root_dof_start, root_dof_end))
 
-        builder.default_shape_cfg.ke = 1.0e3
-        builder.default_shape_cfg.kd = 1.0e2
-        builder.add_ground_plane()
+        builder.add_ground_plane(cfg=ground_cfg)
 
         self.model = builder.finalize()
         use_mujoco_contacts = self.solver_type == "mujoco" and args.use_mujoco_contacts
@@ -110,6 +114,15 @@ class Example:
             solver_config.scc.use_schur_complement = True
             configure_ldl(solver_config, args)
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+        elif self.solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    augmented_lagrangian_rho_scale=1e3,
+                    linear_iterations=15,
+                ),
+            )
         else:
             self.solver = newton.solvers.SolverMuJoCo(
                 self.model,
@@ -217,7 +230,7 @@ class Example:
                 lambda q, qd: max(abs(qd)) < 0.25,
             )
 
-        if self.solver_type == "kamino":
+        if self.solver_type in ("kamino", "style3d"):
             body_q = self.state_0.body_q.numpy()
             base_heights = [body_q[i, 2] for i, label in enumerate(self.model.body_label) if label.endswith("/base")]
             foot_heights = [body_q[i, 2] for i, label in enumerate(self.model.body_label) if label.endswith("_FOOT")]
@@ -233,7 +246,7 @@ class Example:
         add_ldl_arguments(parser)
         newton.examples.add_world_count_arg(parser)
         newton.examples.add_mujoco_contacts_arg(parser)
-        parser.add_argument("--solver", choices=["mujoco", "kamino"], default="mujoco")
+        parser.add_argument("--solver", choices=["mujoco", "kamino", "style3d"], default="mujoco")
         parser.set_defaults(world_count=8)
         return parser
 
