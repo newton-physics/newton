@@ -121,9 +121,11 @@ corresponding model array supplies the default. Modes, gains, effort limits,
 and control array contents are read each step, including CUDA graph replay.
 
 ``model.joint_armature`` adds generalized inertia to PRISMATIC, REVOLUTE, and
-D6 coordinates. Its implicit predictor uses ``state_in.joint_qd``; keep that
-array synchronized with the input body's motion. Armature is independent of
-motor effort limits and ``Config.joint_stiffness_ratio``.
+D6 coordinates. Its implicit predictor projects the input body velocities
+onto the joint coordinates using the input poses. You can advance successive
+steps without calling ``newton.eval_ik()`` for armature. Call it when a
+controller or other consumer needs updated joint positions and velocities.
+Armature is independent of motor effort limits and ``Config.joint_stiffness_ratio``.
 
 Drives are evaluated in each nonlinear iteration. Velocity is the change in
 joint coordinate from the input pose divided by ``dt``. Its implicit tangent

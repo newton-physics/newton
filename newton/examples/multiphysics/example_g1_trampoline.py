@@ -416,9 +416,9 @@ class Example:
                 self.sim_dt,
                 observables=self.observables if substep == self.sim_substeps - 1 else None,
             )
-            # Style3D evolves maximal coordinates. Refresh joint velocities for armature.
-            newton.eval_ik(self.model, self.state_1, self.state_1.joint_q, self.state_1.joint_qd)
             self.state_0, self.state_1 = self.state_1, self.state_0
+        # The jump controller reads joint positions and velocities once per frame.
+        newton.eval_ik(self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd)
 
     def step(self):
         if self.graph is not None:

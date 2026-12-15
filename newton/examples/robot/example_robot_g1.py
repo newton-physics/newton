@@ -178,9 +178,6 @@ class Example:
                 self.sim_dt,
                 observables=self.solver_observables if substep == self.sim_substeps - 1 else None,
             )
-            if self.solver_type == "style3d":
-                # Style3D advances body poses and needs current joint velocities for armature.
-                newton.eval_ik(self.model, self.state_1, self.state_1.joint_q, self.state_1.joint_qd)
 
             # swap states
             self.state_0, self.state_1 = self.state_1, self.state_0

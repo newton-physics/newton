@@ -268,11 +268,6 @@ class Example:
 
             self.viewer.apply_forces(self.state_0)
 
-            if self.solver_type == "style3d":
-                # Style3D advances rigid-body states; refresh generalized
-                # velocities before they are used by the next substep.
-                newton.eval_ik(self.model, self.state_0, self.state_0.joint_q, self.state_0.joint_qd)
-
             if self.contacts is not None:
                 self.collision_pipeline.collide(self.state_0, self.contacts)
 

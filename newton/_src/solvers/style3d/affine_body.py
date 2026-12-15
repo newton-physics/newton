@@ -7,7 +7,7 @@ import warp as wp
 
 from ...core.types import MAXVAL
 from ...geometry import ParticleFlags
-from ...math import orthonormal_basis
+from ...math import orthonormal_basis, velocity_at_point
 from ...sim import BodyFlags, Control, JointTargetMode, JointType, Model, State
 from ...sim.articulation import eval_angular_coordinates, transform_2d_rotational_axes
 from ..solver import integrate_rigid_body
@@ -891,6 +891,7 @@ def eval_affine_joints_kernel(
     x: wp.array[wp.vec3],
     x_inertia: wp.array[wp.vec3],
     x_prev: wp.array[wp.vec3],
+    body_qd: wp.array[wp.spatial_vector],
     body_flags: wp.array[int],
     body_com: wp.array[wp.vec3],
     body_mass: wp.array[float],
@@ -898,7 +899,6 @@ def eval_affine_joints_kernel(
     joint_type: wp.array[int],
     joint_dof_dim: wp.array2d[int],
     joint_qd_start: wp.array[int],
-    joint_qd_prev: wp.array[float],
     joint_target_q_start: wp.array[int],
     joint_axis: wp.array[wp.vec3],
     joint_armature: wp.array[float],
@@ -951,7 +951,7 @@ def eval_affine_joints_kernel(
     receives rho based on its effective mass or inertia, even when the user ratio
     is zero. Effort and tangent are assembled independently.
     Prismatic, revolute, and D6 armature contributes generalized inertia using
-    the input joint velocity as its inertial predictor.
+    the relative motion of the input bodies as its inertial predictor.
     """
     joint = wp.tid()
     previous = tangents[joint]
@@ -1003,6 +1003,8 @@ def eval_affine_joints_kernel(
     angular_covectors = wp.mat33(0.0)
     previous_angles = wp.vec3(0.0)
     previous_linear = wp.vec3(0.0)
+    linear_velocity = wp.vec3(0.0)
+    angular_velocity = wp.vec3(0.0)
     inv_dt = wp.sqrt(inv_dt_sq)
     mass_body_a = tangent.body_a
     mass_body_b = tangent.body_b
@@ -1026,13 +1028,23 @@ def eval_affine_joints_kernel(
             inv_frame_b = wp.inverse(frame_b)
             prev_center_a, prev_frame_a = affine_body_frame(tangent.body_a, x_prev, x_prev, body_flags)
             prev_center_b, prev_frame_b = affine_body_frame(tangent.body_b, x_prev, x_prev, body_flags)
+            child_twist = body_qd[tangent.body_a]
+            parent_twist = wp.spatial_vector()
+            if tangent.body_b >= 0:
+                parent_twist = body_qd[tangent.body_b]
             if kind == JointType.D6 or kind == JointType.PRISMATIC:
                 parent_joint_frame = frame_b * wp.quat_to_matrix(wp.transform_get_rotation(joint_X_p[joint]))
                 linear_covectors = affine_linear_covectors(parent_joint_frame, joint_axis, axis_start, linear_count)
                 previous_joint_frame = prev_frame_b * wp.quat_to_matrix(wp.transform_get_rotation(joint_X_p[joint]))
                 previous_covectors = affine_linear_covectors(previous_joint_frame, joint_axis, axis_start, linear_count)
-                previous_delta = prev_center_a + prev_frame_a * origin_a - prev_center_b - prev_frame_b * origin_b
+                child_offset = prev_frame_a * origin_a
+                parent_offset = prev_center_a + child_offset - prev_center_b
+                previous_delta = parent_offset - prev_frame_b * origin_b
                 previous_linear = previous_covectors * previous_delta
+                # Evaluate both twists at the child anchor to account for rotation of the parent frame.
+                linear_velocity = previous_covectors * (
+                    velocity_at_point(child_twist, child_offset) - velocity_at_point(parent_twist, parent_offset)
+                )
             needs_angles = bool(False)
             if kind == JointType.D6 or kind == JointType.REVOLUTE:
                 for axis in range(angular_count):
@@ -1053,8 +1065,11 @@ def eval_affine_joints_kernel(
                 )
                 previous_q_p = affine_joint_rotation(prev_frame_b) * wp.transform_get_rotation(joint_X_p[joint])
                 previous_q_c = affine_joint_rotation(prev_frame_a) * wp.transform_get_rotation(joint_X_c[joint])
-                previous_angles, _previous_angular_covectors = affine_angular_coordinates(
+                previous_angles, previous_angular_covectors = affine_angular_coordinates(
                     joint_axis, axis_start + linear_count, angular_count, previous_q_p, previous_q_c
+                )
+                angular_velocity = previous_angular_covectors * (
+                    wp.spatial_bottom(child_twist) - wp.spatial_bottom(parent_twist)
                 )
     forces = _mat83f()
     diagonals = _mat243f()
@@ -1216,25 +1231,17 @@ def eval_affine_joints_kernel(
                     applied_effort,
                     inv_dt,
                 )
-            # Joint armature is generalized inertia. Its predictor uses the
-            # input joint velocity, and its tangent is independent of motor
-            # gains, effort limits, and joint_stiffness_ratio.
+            # Armature resists changes from the input speed. Style3D advances
+            # body twists, so the state's generalized velocities can be stale.
             if (kind == JointType.PRISMATIC or kind == JointType.REVOLUTE or kind == JointType.D6) and joint_armature[
                 dof
             ] > 0.0:
-                armature_error = float(0.0)
                 if axis < linear_count:
-                    armature_error = previous_linear[axis] + joint_qd_prev[dof] / inv_dt - coordinate
+                    input_velocity = linear_velocity[axis]
                 else:
-                    angular_axis = axis - linear_count
-                    angle_increment = wp.atan2(
-                        wp.sin(coordinate - previous_angles[angular_axis]),
-                        wp.cos(coordinate - previous_angles[angular_axis]),
-                    )
-                    armature_error = -angle_increment + joint_qd_prev[dof] / inv_dt
-                armature_tangent = joint_armature[dof] * inv_dt_sq
-                drive_effort += armature_tangent * armature_error
-                drive_tangent += armature_tangent
+                    input_velocity = angular_velocity[axis - linear_count]
+                drive_effort += joint_armature[dof] * inv_dt * (input_velocity - velocity)
+                drive_tangent += joint_armature[dof] * inv_dt_sq
             # Use the feasible projected anchors for the mass coefficient; ratio/dt^2
             # is applied here just as for structural rows, independently of joint_limit_ke.
             effective_mass = affine_point_pair_effective_mass(
@@ -1606,14 +1613,14 @@ class AffineBody:
         *,
         x_prev: wp.array[wp.vec3] | None = None,
         control: Control | None = None,
-        joint_qd: wp.array[float] | None = None,
+        body_qd: wp.array[wp.spatial_vector] | None = None,
         rho_scale: float = 0.0,
         assemble: bool = True,
     ) -> None:
         """Assemble one joint per thread and freeze its tangent for the next PCG solve.
 
-        ``joint_qd`` supplies the input generalized velocities for armature
-        prediction. It defaults to the model's joint velocities for direct use.
+        ``body_qd`` supplies the input body twists for armature prediction.
+        It defaults to the model's body velocities for direct use.
         Set ``assemble=False`` to refresh constraint residual caches without
         adding forces or diagonal blocks to the current linear system.
         """
@@ -1627,6 +1634,7 @@ class AffineBody:
                 x,
                 x_inertia,
                 x if x_prev is None else x_prev,
+                self.model.body_qd if body_qd is None else body_qd,
                 self.model.body_flags,
                 self.model.body_com,
                 self.model.body_mass,
@@ -1634,7 +1642,6 @@ class AffineBody:
                 self.model.joint_type,
                 self.model.joint_dof_dim,
                 self.model.joint_qd_start,
-                self.model.joint_qd if joint_qd is None else joint_qd,
                 self.model.joint_target_q_start,
                 self.model.joint_axis,
                 self.model.joint_armature,

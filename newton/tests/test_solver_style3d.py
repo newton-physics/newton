@@ -2585,6 +2585,18 @@ def test_affine_joint_drive_step(test, device):
         np.testing.assert_allclose(increment, dt * expected_v, atol=3e-5)
         np.testing.assert_allclose(state_out.joint_qd.numpy()[d_indices], expected_v, atol=2e-3)
 
+    # With no drives, armature must preserve motion across body-only steps.
+    # The second step deliberately receives stale generalized velocities.
+    model.joint_target_mode.fill_(int(newton.JointTargetMode.NONE))
+    reset(0.1, 0.2)
+    model.joint_qd.zero_()
+    state_out.joint_qd.zero_()
+    solver.step(state_in, state_out, control, None, dt)
+    state_out.clear_forces()
+    solver.step(state_out, state_in, control, None, dt)
+    newton.eval_ik(model, state_in, state_in.joint_q, state_in.joint_qd)
+    np.testing.assert_allclose(state_in.joint_qd.numpy()[d_indices], 0.2, atol=2e-3)
+
     # Allegro-scale inertia exposes opposite-branch oscillation when saturated
     # feedback is given a zero solve tangent. Reuse all three joint types with
     # small masses/inertias, rebuilding their reference mass coefficients.
