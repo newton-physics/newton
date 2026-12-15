@@ -6,11 +6,13 @@
 import math
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.sensors import sensor_tactile
 from newton.sensors import SensorTactile
 from newton.tests.unittest_utils import get_selected_cuda_test_devices
 
@@ -510,6 +512,34 @@ class TestSensorTactile(unittest.TestCase):
         pipeline = newton.CollisionPipeline(model)
         with self.assertRaisesRegex(ValueError, "hydroelastic"):
             SensorTactile(model, pipeline, "pad", self.points, self.normals)
+
+    def test_full_candidate_list(self):
+        """Give the same readings when the list of overlapped taxels holds only one of them."""
+        builder = newton.ModelBuilder()
+        builder.replicate(_scene(), copy_count=3)
+        model = builder.finalize(device=self.device)
+        pipeline = newton.CollisionPipeline(model)
+        state = model.state()
+        heights = [_object_height(o, 0.004) for o in (0.0005, 0.0012)] + [0.05]
+        _set_object_heights(model, state, heights)
+        sensor = SensorTactile(model, pipeline, "*pad", self.points, self.normals)
+        with (
+            mock.patch.object(sensor_tactile, "_CANDIDATE_FRACTION", 10**9),
+            mock.patch.object(sensor_tactile, "_CANDIDATE_MIN", 1),
+        ):
+            short = SensorTactile(model, pipeline, "*pad", self.points, self.normals)
+        self.assertEqual(sensor._candidates.shape[0], 3 * len(self.points))
+        self.assertEqual(short._candidates.shape[0], 1)
+        for _ in range(2):  # the second update starts from the first's outputs
+            sensor.update(state)
+            short.update(state)
+            self.assertEqual(int(short._candidate_count.numpy()[0]), 2 * int(self.inside.sum()))
+            np.testing.assert_array_equal(short.status.numpy(), sensor.status.numpy())
+            np.testing.assert_array_equal(
+                short.deformation.numpy().view(np.int32), sensor.deformation.numpy().view(np.int32)
+            )
+        np.testing.assert_array_equal(sensor.status.numpy()[:2, self.inside], SensorTactile.Status.HIT)
+        np.testing.assert_array_equal(sensor.status.numpy()[2], 0)
 
     def test_cuda_graph_capture(self):
         """Follow pose changes when a captured update is replayed."""

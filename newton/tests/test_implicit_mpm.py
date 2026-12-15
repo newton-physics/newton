@@ -1621,6 +1621,16 @@ def test_inactive_particles_keep_frames(test, device):
         state_1.mpm.particle_transform.numpy()[::2], np.broadcast_to(np.eye(3), (model.particle_count // 2, 3, 3))
     )
 
+    # With no active particles the dense grid still needs valid bounds.
+    model.particle_flags.zero_()
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+    solver.step(state_0, state_1, None, None, 0.1)
+    test.assertEqual(state_1.velocity_field.space.geometry.cell_count(), 1)
+    np.testing.assert_array_equal(state_1.particle_q.numpy(), state_0.particle_q.numpy())
+    if wp.get_device(device).is_cuda:
+        with test.assertRaisesRegex(ValueError, "initial bounds"):
+            SolverImplicitMPM(model, SolverImplicitMPM.Config(grid_type="fixed"))
+
 
 def test_capped_pic_strain_grid_types(test, device):
     """Run capped particle strain on dense and fixed grids, whose partitions omit capped nodes."""
@@ -1765,11 +1775,14 @@ def test_particle_force_input(test, device):
 
 
 def test_shape_adhesion_attribute(test, device):
-    """Verify per-shape ``mpm:collider_adhesion`` reaches the collider material table."""
+    """Verify per-shape ``mpm:collider_*`` attributes reach the collider material table."""
     builder = _make_mpm_particle_builder()
     shape_attributes = (
         (-1.0, {"mpm:collider_adhesion": 0.0}),
         (1.0, {"mpm:collider_adhesion": 250.0, "mpm:collider_projection_threshold": 0.02, "mpm:collider_margin": 0.03}),
+        # Zero is a value, any negative one selects the fallback.
+        (3.0, {"mpm:collider_margin": 0.0, "mpm:collider_friction": 0.0, "mpm:collider_projection_threshold": 0.0}),
+        (5.0, {"mpm:collider_margin": -2.0, "mpm:collider_friction": -2.0, "mpm:collider_projection_threshold": -2.0}),
     )
     for x, attributes in shape_attributes:
         builder.add_shape_box(
@@ -1778,24 +1791,26 @@ def test_shape_adhesion_attribute(test, device):
             hx=0.5,
             hy=0.5,
             hz=0.5,
-            cfg=newton.ModelBuilder.ShapeConfig(margin=0.011),
+            cfg=newton.ModelBuilder.ShapeConfig(margin=0.011, mu=0.7),
             custom_attributes=attributes,
         )
     model = builder.finalize(device=device)
     solver = SolverImplicitMPM(model, _make_mpm_config())
 
-    np.testing.assert_allclose(solver.collider_materials(0)["margin"].numpy(), [0.011, 0.03])
-    np.testing.assert_allclose(model.shape_margin.numpy(), [0.011, 0.011])
-    np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), [0.0, 250.0])
+    np.testing.assert_allclose(solver.collider_materials(0)["margin"].numpy(), [0.011, 0.03, 0.0, 0.011])
+    np.testing.assert_allclose(model.shape_margin.numpy(), [0.011] * 4)
+    np.testing.assert_allclose(solver.collider_materials(0)["friction"].numpy(), [0.7, 0.7, 0.0, 0.7], rtol=1.0e-6)
+    np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), [0.0, 250.0, 0.0, 0.0])
 
     # a negative (default) threshold keeps the solver default, a set one is used as is
     threshold = solver.collider_materials(0)["projection_threshold"].numpy()
-    np.testing.assert_allclose(threshold, [0.01 * solver.voxel_size, 0.02], rtol=1.0e-5)
+    default_threshold = 0.01 * solver.voxel_size
+    np.testing.assert_allclose(threshold, [default_threshold, 0.02, 0.0, default_threshold], rtol=1.0e-5)
 
     # Explicit per-collider values override shape attributes.
     solver.setup_collider(collider_adhesion=[10.0], collider_margins=[0.05], collider_body_ids=[-1])
-    np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), [10.0, 10.0])
-    np.testing.assert_allclose(solver.collider_materials(0)["margin"].numpy(), [0.05, 0.05])
+    np.testing.assert_allclose(solver.collider_materials(0)["adhesion"].numpy(), 10.0)
+    np.testing.assert_allclose(solver.collider_materials(0)["margin"].numpy(), 0.05)
 
     # particles hanging under a collider fall more slowly when it is adhesive;
     # the iteration budget covers a full batch of the non-graph solver loop
@@ -3597,6 +3612,8 @@ def test_inactive_viscous_particles(test, device):
 
     solver.step(state, state, None, None, 1.0 / 240.0)
     assert_finite()
+    binned = solver._scratchpad.density_pic.cell_particle_indices.numpy()
+    np.testing.assert_array_equal(np.sort(binned[binned >= 0]), np.arange(8))
     np.testing.assert_array_equal(state.particle_q.numpy()[-2:], initial[-2:])
     np.testing.assert_array_equal(state.particle_qd.numpy()[-2:], 0.0)
 

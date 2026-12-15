@@ -1650,8 +1650,11 @@ class MeshContactData:
 
     @property
     def edge_edge_parallel_epsilon(self) -> float:
-        """Angular tolerance for choosing an edge cross product as a reference normal."""
-        return self.detector.edge_edge_parallel_epsilon if self.detector is not None else 1.0e-5
+        """Keep the legacy sine threshold for a shared detector with an explicit positive cutoff."""
+        if self.detector is not None and self.detector.edge_edge_parallel_epsilon > 0.0:
+            return self.detector.edge_edge_parallel_epsilon
+        # A zero squared-length cutoff must not disable the angular guard.
+        return 1.0e-5
 
     def __init__(
         self,
