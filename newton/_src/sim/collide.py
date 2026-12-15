@@ -16,7 +16,7 @@ from ..core.reset import normalize_reset_world_mask
 from ..exceptions import NewtonWarning
 from ..geometry.broad_phase_nxn import BroadPhaseAllPairs, BroadPhaseExplicit
 from ..geometry.broad_phase_sap import BroadPhaseSAP
-from ..geometry.broad_phase_tree import BroadPhaseImplicitTree
+from ..geometry.broad_phase_tree import _BroadPhaseImplicitTree
 from ..geometry.collision_core import compute_tight_aabb_from_support
 from ..geometry.contact_data import (
     CONTACT_SORT_SUB_KEY_BITS,
@@ -1619,18 +1619,16 @@ def _normalize_broad_phase_mode(mode: str) -> str:
 
 
 def _infer_broad_phase_mode_from_instance(
-    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseImplicitTree | BroadPhaseExplicit,
+    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseExplicit,
 ) -> str:
     if isinstance(broad_phase, BroadPhaseAllPairs):
         return "nxn"
     if isinstance(broad_phase, BroadPhaseSAP):
         return "sap"
-    if isinstance(broad_phase, BroadPhaseImplicitTree):
-        return "tree"
     if isinstance(broad_phase, BroadPhaseExplicit):
         return "explicit"
     raise TypeError(
-        "broad_phase must be a BroadPhaseAllPairs, BroadPhaseSAP, BroadPhaseImplicitTree, or BroadPhaseExplicit "
+        "broad_phase must be a BroadPhaseAllPairs, BroadPhaseSAP, or BroadPhaseExplicit "
         "instance "
         f"(got {type(broad_phase)!r})"
     )
@@ -1867,7 +1865,7 @@ def _immovable_shape_pair_count(
     model: Model,
     immovable: np.ndarray,
     shape_pairs: np.ndarray | None,
-    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseImplicitTree | None,
+    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | _BroadPhaseImplicitTree | None,
 ) -> int:
     """Count the pairs of two ``immovable`` shapes in the host list ``shape_pairs``, or that NXN and SAP test."""
     if shape_pairs is None:
@@ -1993,7 +1991,6 @@ class CollisionPipeline:
         broad_phase: Literal["nxn", "sap", "tree", "explicit"]
         | BroadPhaseAllPairs
         | BroadPhaseSAP
-        | BroadPhaseImplicitTree
         | BroadPhaseExplicit
         | None = None,
         narrow_phase: NarrowPhase | None = None,
@@ -2094,7 +2091,7 @@ class CollisionPipeline:
             broad_phase:
                 Either a broad phase mode string ("explicit", "nxn", "sap", "tree") or
                 a prebuilt broad phase instance for expert usage. ``"tree"`` uses
-                :class:`~newton.geometry.BroadPhaseImplicitTree`, which can speed up
+                an implicit bounding volume hierarchy, which can speed up
                 broad-phase queries in large worlds with thousands of shapes.
 
                 .. experimental::
@@ -2258,9 +2255,7 @@ class CollisionPipeline:
         deterministic = deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED
 
         mode_from_broad_phase: str | None = None
-        broad_phase_instance: (
-            BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseImplicitTree | BroadPhaseExplicit | None
-        ) = None
+        broad_phase_instance: BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseExplicit | None = None
         if broad_phase is not None:
             if isinstance(broad_phase, str):
                 mode_from_broad_phase = _normalize_broad_phase_mode(broad_phase)
@@ -2429,7 +2424,7 @@ class CollisionPipeline:
                         shape_world, shape_flags=shape_flags, sort_type="auto", device=device
                     )
                 else:
-                    self.broad_phase = BroadPhaseImplicitTree(shape_world, shape_flags=shape_flags, device=device)
+                    self.broad_phase = _BroadPhaseImplicitTree(shape_world, shape_flags=shape_flags, device=device)
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max)
                 self.shape_pairs_excluded = self._build_excluded_pairs(model)
@@ -3600,8 +3595,8 @@ class CollisionPipeline:
 
         # Run broad phase (AABBs are already expanded by effective gaps, so pass None)
         broad_phase_speculative_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
-        if isinstance(self.broad_phase, BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseImplicitTree):
-            world_args = () if isinstance(self.broad_phase, BroadPhaseImplicitTree) else (model.shape_world,)
+        if isinstance(self.broad_phase, BroadPhaseAllPairs | BroadPhaseSAP | _BroadPhaseImplicitTree):
+            world_args = () if isinstance(self.broad_phase, _BroadPhaseImplicitTree) else (model.shape_world,)
             if speculative_active and isinstance(self.broad_phase, BroadPhaseSAP):
                 broad_phase_speculative_kwargs["sort_axis_displacement_limit"] = max_speculative_extension
             self.broad_phase.launch(

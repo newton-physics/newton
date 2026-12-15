@@ -4,7 +4,6 @@
 from ._src.geometry import (
     BroadPhaseAllPairs,
     BroadPhaseExplicit,
-    BroadPhaseImplicitTree,
     BroadPhaseSAP,
     TriMeshCollisionInfo,
     collide_box_box,
@@ -32,7 +31,6 @@ from ._src.geometry.sdf_utils import compute_offset_mesh, create_empty_sdf_data
 __all__ = [
     "BroadPhaseAllPairs",
     "BroadPhaseExplicit",
-    "BroadPhaseImplicitTree",
     "BroadPhaseSAP",
     "DeformableVisualMesh",
     "DeformableVisuals",

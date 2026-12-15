@@ -12,8 +12,9 @@ import warp as wp
 from newton import CollisionPipeline, ModelBuilder, NewtonWarning
 from newton._src.geometry import broad_phase_nxn
 from newton._src.geometry.broad_phase_sap import _advance_sap_chunk_base
+from newton._src.geometry.broad_phase_tree import _BroadPhaseImplicitTree
 from newton._src.geometry.flags import ShapeFlags
-from newton.geometry import BroadPhaseAllPairs, BroadPhaseExplicit, BroadPhaseImplicitTree, BroadPhaseSAP
+from newton.geometry import BroadPhaseAllPairs, BroadPhaseExplicit, BroadPhaseSAP
 from newton.tests.unittest_utils import get_test_devices
 
 # NOTE: The test_group_pair and test_world_and_group_pair functions below are copied
@@ -156,7 +157,7 @@ def find_overlapping_pairs_np(
 def _sorting_broad_phase(shape_world, sort_type, shape_flags=None):
     """Return the implicit tree for ``sort_type="tree"``, otherwise SAP with that sort mode."""
     if sort_type == "tree":
-        return BroadPhaseImplicitTree(shape_world, shape_flags)
+        return _BroadPhaseImplicitTree(shape_world, shape_flags)
     return BroadPhaseSAP(shape_world, shape_flags=shape_flags, sort_type=sort_type)
 
 
@@ -362,7 +363,7 @@ class TestBroadPhase(unittest.TestCase):
                 groups = wp.ones(5, dtype=wp.int32, device=device)
                 pairs = wp.empty(10, dtype=wp.vec2i, device=device)
                 count = wp.zeros(1, dtype=wp.int32, device=device)
-                tree = BroadPhaseImplicitTree(worlds)
+                tree = _BroadPhaseImplicitTree(worlds)
                 for active, expected in (
                     (2, {(0, 1)}),
                     (5, {(0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (3, 4)}),
@@ -383,7 +384,7 @@ class TestBroadPhase(unittest.TestCase):
         groups = wp.ones(4, dtype=wp.int32, device=device)
         pairs = wp.empty(6, dtype=wp.vec2i, device=device)
         count = wp.zeros(1, dtype=wp.int32, device=device)
-        BroadPhaseImplicitTree(worlds).launch(lower, upper, None, groups, 4, pairs, count)
+        _BroadPhaseImplicitTree(worlds).launch(lower, upper, None, groups, 4, pairs, count)
         actual = pairs.numpy()[: int(count.numpy()[0])]
         self.assertEqual(len(actual), 4)
         self.assertEqual({tuple(pair) for pair in actual}, {(0, 2), (1, 2), (1, 3), (2, 3)})
@@ -440,7 +441,7 @@ class TestBroadPhase(unittest.TestCase):
             "shape_displacement": wp.array(rng.normal(0.0, 0.1, (count, 3)), dtype=wp.vec3, device=device),
         }
         results = []
-        for broad_phase in (BroadPhaseSAP(shape_world), BroadPhaseImplicitTree(shape_world)):
+        for broad_phase in (BroadPhaseSAP(shape_world), _BroadPhaseImplicitTree(shape_world)):
             pairs = wp.zeros(count * count, dtype=wp.vec2i, device=device)
             pair_count = wp.zeros(1, dtype=wp.int32, device=device)
             world_args = (shape_world,) if isinstance(broad_phase, BroadPhaseSAP) else ()
@@ -465,7 +466,7 @@ class TestBroadPhase(unittest.TestCase):
         worlds = wp.zeros(count, dtype=wp.int32, device=device)
         pairs = wp.empty(count, dtype=wp.vec2i, device=device)
         pair_count = wp.zeros(1, dtype=wp.int32, device=device)
-        broad_phase = BroadPhaseImplicitTree(worlds)
+        broad_phase = _BroadPhaseImplicitTree(worlds)
         with wp.ScopedCapture(device=device) as capture:
             broad_phase.launch(lower, upper, None, groups, count, pairs, pair_count)
         for _ in range(2):
@@ -601,7 +602,7 @@ class TestBroadPhase(unittest.TestCase):
                     shape_displacement=displacement,
                 )
             else:
-                world_args = () if isinstance(broad_phase, BroadPhaseImplicitTree) else (shape_world,)
+                world_args = () if isinstance(broad_phase, _BroadPhaseImplicitTree) else (shape_world,)
                 broad_phase.launch(
                     lower,
                     upper,
@@ -634,7 +635,7 @@ class TestBroadPhase(unittest.TestCase):
         for broad_phase in (
             BroadPhaseAllPairs(shape_world, device=device),
             BroadPhaseSAP(shape_world, device=device),
-            BroadPhaseImplicitTree(shape_world, device=device),
+            _BroadPhaseImplicitTree(shape_world, device=device),
             BroadPhaseExplicit(),
         ):
             with self.subTest(broad_phase=type(broad_phase).__name__):

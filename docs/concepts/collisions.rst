@@ -3079,11 +3079,10 @@ All broad phase classes expose a ``launch`` method that writes candidate pairs
    * - :class:`~geometry.BroadPhaseSAP`
      - Sweep-and-prune. Same interface, with optional ``sweep_thread_count_multiplier``
        and ``sort_type`` tuning parameters.
-   * - :class:`~geometry.BroadPhaseImplicitTree`
-     - Bounding volume hierarchy rebuilt on every launch. Supply world IDs at
-       construction. Experimental.
    * - :class:`~geometry.BroadPhaseExplicit`
      - Tests precomputed ``shape_pairs`` against AABBs. No constructor arguments.
+
+The experimental ``"tree"`` pipeline mode rebuilds a bounding volume hierarchy on every collision update.
 
 With speculative contacts enabled, the implicit tree can report more candidate
 pairs than SAP. SAP limits the displacement projected onto its sort axis, while
@@ -3221,7 +3220,7 @@ See Also
 - :meth:`~ModelBuilder.approximate_meshes` - Replace mesh collision shapes with simpler geometry
 - :meth:`~ModelBuilder.replicate` - Stamp out multi-world copies of a template builder
 - :class:`~geometry.BroadPhaseAllPairs`, :class:`~geometry.BroadPhaseSAP`,
-  :class:`~geometry.BroadPhaseImplicitTree`, :class:`~geometry.BroadPhaseExplicit` - Broad phase implementations
+  :class:`~geometry.BroadPhaseExplicit` - Broad phase implementations
 - :class:`~geometry.NarrowPhase` - Narrow phase contact generation
 
 **Model attributes:**

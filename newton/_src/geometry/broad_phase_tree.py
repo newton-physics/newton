@@ -390,7 +390,7 @@ def _query(
                 node = _next_subtree(node)
 
 
-class BroadPhaseImplicitTree:
+class _BroadPhaseImplicitTree:
     """Bounding volume hierarchy broad phase, rebuilt on every launch.
 
     Uses the same pair filters as :class:`BroadPhaseSAP`. For swept AABBs, the
