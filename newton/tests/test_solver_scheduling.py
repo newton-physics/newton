@@ -196,22 +196,24 @@ class TestSolverScheduling(unittest.TestCase):
     def test_grid_schedule(self):
         device = wp.get_device("cuda:0")
         capacity = 4096
-        # Exercise both branches of the captured 64-round cutoff.
-        cap = 96
+        # A high-degree node forces both conditional ranges and overflow.
+        cap = 160
         rng = np.random.default_rng(713)
         ids = np.arange(capacity, dtype=np.int32)
         a = rng.integers(0, 512, capacity, dtype=np.int32)
         b = rng.integers(512, 1024, capacity, dtype=np.int32)
         b[::3] = -1
-        a[:100] = 42
+        a[:170] = 42
         widths = rng.integers(1, 7, capacity, dtype=np.int32)
         g = GridColoring(capacity, 1024, cap, device, longest_first=True)
         arrays = [wp.array(arr, dtype=int, device=device) for arr in ([capacity], ids, a, b, widths)]
         outputs = [wp.zeros(n, dtype=int, device=device) for n in [capacity, capacity, capacity, cap + 2, capacity]]
         g.build(*arrays, *outputs)
         original = outputs[-1].numpy().copy()
+        cutoff = wp.zeros(1, dtype=int, device=device)
         with wp.ScopedCapture(device=device) as capture:
             g.build(*arrays, *outputs)
+            g.schedule_tail(24, cutoff.fill_)
         for n in (capacity, 0, 119, capacity):
             perm = rng.permutation(capacity)
             arrays[0].fill_(n)
@@ -221,6 +223,8 @@ class TestSolverScheduling(unittest.TestCase):
             colors, slots, starts, offsets, order = [buf.numpy() for buf in outputs]
             self.assertEqual(offsets[0], 0)
             self.assertEqual(offsets[-1], n)
+            extended = wp.is_conditional_graph_supported() and n > offsets[64]
+            self.assertEqual(cutoff.numpy()[0], 128 if extended else 24)
             if n == capacity:
                 np.testing.assert_array_equal(order, original)
                 self.assertGreater(n - offsets[-2], 0)

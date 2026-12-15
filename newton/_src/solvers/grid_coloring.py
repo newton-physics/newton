@@ -254,6 +254,26 @@ class GridColoring:
         self.total = wp.empty(1, dtype=int, device=device)
         self.scratch = wp.zeros(_scan_scratch_size(capacity, device), dtype=wp.int64, device=device)
 
+    def _conditional(self):
+        device = self.counts.device
+        return device.is_cuda and device.captures.get(device.stream) is not None and wp.is_conditional_graph_supported()
+
+    def schedule_tail(self, first: int, launch) -> None:
+        """Choose the first single-block color on device during graph replay.
+
+        The caller has already processed colors before first. Its callback
+        launches any further grid passes up to the selected cutoff, then a
+        single block for the remaining colors and serial overflow.
+        """
+        if first < 64 < self.colors and self._conditional():
+            wp.capture_if(
+                self.counts[64:65],
+                on_true=lambda: launch(min(128, self.colors)),
+                on_false=lambda: launch(first),
+            )
+        else:
+            launch(first)
+
     def build(self, n, ids, left, right, widths, colors, slots, starts, offsets, ordered_ids):
         """Pack work and return the row offset for each original item in slots.
 
@@ -328,15 +348,12 @@ class GridColoring:
         # A small number of colors handles most pair graphs. Skip the remaining
         # launches on device when the queue empties. Outside a Warp capture,
         # capture_if would instead synchronize the host.
-        device = self.counts.device
-        if (
-            self.colors > 64
-            and device.is_cuda
-            and device.captures.get(device.stream) is not None
-            and wp.is_conditional_graph_supported()
-        ):
+        if self.colors > 64 and self._conditional():
             match_range(0, 64)
-            wp.capture_if(self.counts[64:65], on_true=lambda: match_range(64, self.colors))
+            middle = min(128, self.colors)
+            wp.capture_if(self.counts[64:65], on_true=lambda: match_range(64, middle))
+            if middle < self.colors:
+                wp.capture_if(self.counts[middle : middle + 1], on_true=lambda: match_range(middle, self.colors))
         else:
             match_range(0, self.colors)
         wp.launch(_boundaries, dim=self.colors + 2, inputs=[self.counts, offsets], device=self.device)

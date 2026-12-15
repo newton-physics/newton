@@ -13845,10 +13845,27 @@ class SolverSteel(SolverBase, CouplingInterface):
         outputs = [self._propagation_impulses, self._propagation_body_qd, self._propagation_body_impulses]
         if self._wide_color_passes:
             inputs.extend((self._relaxation, int(regularize), int(friction_start_iteration), int(global_iter)))
-            for color, (kernel, tiles) in enumerate(self._wide_color_passes):
+            wide, tail = self._wide_color_passes[0], self._wide_color_passes[-1]
+            head = len(self._wide_color_passes) - 1
+
+            def launch(entry, color):
+                kernel, tiles = entry
                 wp.launch_tiled(
                     kernel, dim=[tiles], inputs=[*inputs, color], outputs=outputs, block_dim=32, device=device
                 )
+
+            for color, entry in enumerate(self._wide_color_passes[:-1]):
+                launch(entry, color)
+            if self._grid_coloring is not None and self._grid_coloring.group_pairs:
+
+                def finish(stop):
+                    for color in range(head, stop):
+                        launch(wide, color)
+                    launch(tail, stop)
+
+                self._grid_coloring.schedule_tail(head, finish)
+            else:
+                launch(tail, head)
             return
         if self._pgs_solve_propagation_colored_warp_kernel is None:
             wp.launch_tiled(
