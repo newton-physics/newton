@@ -730,6 +730,34 @@ def mixed_tree_batch(trees, kinds, device):
     return {-1: wp.array(entries, dtype=wp.vec2i, device=device)}
 
 
+def _island_batches(groups, resources, reserved):
+    """Keep the first color wide, then serialize jobs only on shared links.
+
+    Leading closures can move together before independent attachments.
+    Stop at a payload reservation or a closure that needs an earlier load.
+    """
+    closures, ordinary = [], []
+    loaded = set()
+    stop = 0
+    for group in groups:
+        if any(i in reserved for i in group):
+            break
+        loops = [i for i in group if resources[i][0] == resources[i][1]]
+        if any(resources[i][0] in loaded for i in loops):
+            break
+        if loops:
+            closures.append(sorted(loops, key=lambda i: resources[i][0]))
+        jobs = [i for i in group if resources[i][0] != resources[i][1]]
+        if jobs:
+            ordinary.append(jobs)
+            loaded.update(node for i in jobs for node in resources[i])
+        stop += 1
+    if len(ordinary) < 3:
+        return groups
+    tail = [i for group in ordinary[1:] for i in group]
+    return [*closures, ordinary[0], tail, *groups[stop:]]
+
+
 class LocalD6:
     """Color authored joints once, preserving stable slots across enable/disable edits."""
 
@@ -778,6 +806,12 @@ class LocalD6:
         # sweep visits the spokes in the same order. Mirror the second half of
         # the iterations. Keep the forward order for chains and tree propagation.
         self.mirror = len(groups) > 2 and all(plan.is_free_rigid[art] for pair in resources for art in pair if art >= 0)
+        batch_links = False
+        if solver.local_d6 == "islands" and not self.mirror:
+            reserved = {i for i, joint in enumerate(indices) if targets and joint in targets}
+            batches = _island_batches(groups, resources, reserved)
+            batch_links = batches is not groups
+            groups = batches
         islands = constraint_islands(resources)
         ordered = []
         self.schedule = []
@@ -874,6 +908,9 @@ class LocalD6:
 
         self.reactions = wp.empty(len(indices), dtype=_AxisImpulses, device=m.device)
         self.motor = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
+        if batch_links:
+            self.runs = IslandRuns(len(indices), m.body_count, m.device)
+            self._build_runs(m)
 
     def batch_trees(self, keys: dict[int, int], device: wp.Device, kinds: dict[int, int]) -> None:
         """Propagate independent trees with compatible kernels together within a color."""
@@ -897,10 +934,11 @@ class LocalD6:
     def rebind(self, s, state, endpoints=None):
         """Edit endpoints or, without targets, detach joints incident to inactive bodies."""
         m = s.model
-        if endpoints is not None and self.runs is None:
+        if endpoints is not None and self.accepted is None:
             # Retargeting can move a dependency to a different lane.
             self.fused = None
-            self.runs = IslandRuns(len(self.joints), m.body_count, m.device)
+            if self.runs is None:
+                self.runs = IslandRuns(len(self.joints), m.body_count, m.device)
             self.accepted = wp.zeros(m.joint_count, dtype=bool, device=m.device)
         wp.launch(
             _rebind,
@@ -928,13 +966,16 @@ class LocalD6:
         )
         if endpoints is None:
             return None
+        self._build_runs(m)
+        return self.accepted
+
+    def _build_runs(self, m):
         self.runs.build(
             self.joints,
             m.joint_parent,
             m.joint_child,
             ((start, count * colors) for start, count, _, colors in self.schedule),
         )
-        return self.accepted
 
     def reset(self, model, world_mask):
         if world_mask is None:

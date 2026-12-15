@@ -224,6 +224,15 @@ For an enabled joint with one angular axis, initialize its coordinate in
 ``state.joint_q`` to select the turn count. Keep motion below half a turn per
 step. Multi-axis rotations follow the principal inverse-kinematics branch.
 
+For many attachments to articulated mechanisms, try ``local_d6="islands"``.
+Steel keeps the first color of attachments parallel. In later colors it
+groups joints that share links and propagates their combined impulses
+through each tree once per batch. A joint sees changes on its own link
+immediately. Changes on other links of the same tree arrive at the end
+of the batch. Check convergence on tightly coupled mechanisms and use
+``local_d6=True`` for propagation after each ordinary color.
+Pure free-body groups retain their existing schedule.
+
 For loaded chains, try ``local_d6_warmstart_decay=0.5`` with
 ``contact_warmstart=True``. This reuses half the previous reaction on
 locked axes, scaled for the timestep. The solver applies the impulse

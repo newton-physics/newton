@@ -573,6 +573,43 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertGreater(velocities[1, 5], 0.0)
         self.assertAlmostEqual(velocities[0, 5], 0.0)
 
+    def test_local_joint_islands(self):
+        """Joints sharing a link see prior impulses even when the tree walk is deferred."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        hub = b.add_link()
+        b.add_shape_sphere(hub, radius=0.1)
+        b.add_articulation([b.add_joint_revolute(-1, hub, axis=(0.0, 0.0, 1.0))])
+        loads = [b.add_body() for _ in range(4)]
+        for body in loads:
+            b.add_shape_sphere(body, radius=0.1)
+        for body in loads:
+            b.add_joint_d6(hub, body)
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                model = b.finalize(device=device)
+                state, out = model.state(), model.state()
+                force = np.zeros((model.body_count, 6), np.float32)
+                force[loads[1], 5] = 0.1
+                state.body_f.assign(force)
+                results = []
+                for mode in (True, "islands"):
+                    solver = SolverSteel(model, articulated_contact_response="propagation", local_d6=mode, iterations=2)
+                    solver.step(state, out, None, None, 0.01)
+                    results.append(out.body_qd.numpy().copy())
+                    self.assertEqual(len(solver._local_joints.schedule), 4 if mode is True else 2)
+                self.assertGreater(results[0][loads[-1], 5], 0.0)
+                np.testing.assert_allclose(*results, atol=1.0e-6)
+
+                # Rebuild runs when two attachments exchange their load.
+                pairs = np.column_stack((model.joint_parent.numpy(), model.joint_child.numpy()))
+                pairs[[-1, -2], 1] = pairs[[-2, -1], 1]
+                accepted = solver.set_local_joint_endpoints(state, wp.array(pairs, dtype=wp.vec2i, device=device))
+                self.assertTrue(accepted.numpy()[-4:].all())
+                solver.step(state, out, None, None, 0.01)
+                expected = results[-1].copy()
+                expected[[-1, -2]] = expected[[-2, -1]]
+                np.testing.assert_allclose(out.body_qd.numpy(), expected, atol=1.0e-6)
+
     def test_local_joint_parent_wrench(self):
         """An off-center standalone reaction is external to both owning FREE joints."""
 

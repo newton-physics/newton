@@ -2531,7 +2531,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         use_parallel_streams: bool = False,
         double_buffer: bool = False,
         friction_anchor_beta: float | None = None,
-        local_d6: bool = False,
+        local_d6: bool | Literal["islands"] = False,
         local_d6_warmstart_decay: float = 0.0,
         local_d6_child_trees: Mapping[int, Iterable[int]] | None = None,
         contact_hertz: float | None = None,
@@ -2851,6 +2851,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Includes unowned revolute joints and closures between links of the same tree.
                 Supports separate trees in a world, including free bodies and world anchors.
                 Tree-owned D6 joints retain their generalized coordinates.
+                With ``"islands"``, group later colors by shared links and defer tree propagation
+                until the batch ends. Different links of one tree may need more iterations.
             local_d6_warmstart_decay: Experimental fraction of the previous locked-axis impulse
                 to seed on standalone joints between different trees or against the world.
                 Zero starts cold. Requires local D6 and contact warm starting. Values near one
@@ -3687,7 +3689,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._warn_unsolvable_global_contacts(model)
         self._build_distance_limit_plan(model)
         self._build_mimic_plan(model)
-        self._local_d6 = bool(local_d6)
+        if isinstance(local_d6, str) and local_d6 != "islands":
+            raise ValueError("local_d6 must be False, True or 'islands'")
+        self._local_d6 = "islands" if local_d6 == "islands" else bool(local_d6)
         self._local_d6_warmstart_decay = _finite_non_negative("local_d6_warmstart_decay", local_d6_warmstart_decay)
         if self._local_d6_warmstart_decay > 1.0:
             raise ValueError("local_d6_warmstart_decay must be at most one")
