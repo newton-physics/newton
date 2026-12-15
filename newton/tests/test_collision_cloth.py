@@ -742,7 +742,7 @@ def test_edge_edge_collision(test, device):
     model, collision_detector = init_model(vertices, faces, device)
 
     rs = [1e-2, 2e-2, 5e-2, 1e-1]
-    edge_edge_parallel_epsilon = 1e-5
+    edge_edge_parallel_epsilon = collision_detector.edge_edge_parallel_epsilon
 
     for query_radius in rs:
         collision_detector.edge_edge_collision_detection(query_radius)
@@ -1018,6 +1018,7 @@ def test_vertex_triangle_collision_cross_world_rejected(test, device):
 
 
 def test_edge_edge_collision_same_world_detected(test, device):
+    """Detect the same crossing pairs at meter and millimeter scales."""
     vertices = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -1037,6 +1038,13 @@ def test_edge_edge_collision_same_world_detected(test, device):
     # both edges of each colliding pair).
     test.assertEqual(np.sum(collision_detector.edge_colliding_edges_count.numpy()), 6)
     test.assertEqual(model.world_count, 1)
+
+    # A millimeter-scale replica has the same crossing pairs. Both interior
+    # segments must participate, even when their endpoints lie outside the gap.
+    collision_detector.vertex_positions.assign((vertices * 0.01).astype(np.float32))
+    collision_detector.refit_edges()
+    collision_detector.edge_edge_collision_detection(0.0005)
+    test.assertEqual(np.sum(collision_detector.edge_colliding_edges_count.numpy()), 6)
 
 
 def test_edge_edge_collision_same_world_in_multiworld_detected(test, device):
@@ -1613,7 +1621,7 @@ def test_edge_topology_reciprocity(test, device):
                         0.1,
                         1.5,
                         0.001,
-                        1.0e-5,
+                        detector.edge_edge_parallel_epsilon,
                     ],
                     outputs=[forces, hessians],
                     device=device,

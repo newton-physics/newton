@@ -130,7 +130,6 @@ class Example:
 
         # Create the model from the builder
         self.model = builder.finalize(skip_validation_joints=True)
-        self.model.rigid_contact_max = 72 * self.world_count
 
         # Create the Kamino solver for the given model
         self.config = newton.solvers.SolverKamino.Config.from_model(
@@ -139,6 +138,7 @@ class Example:
             sparse_dynamics=self.dynamics_solver == "scc",
             sparse_jacobian=self.dynamics_solver in ("scc", "lox"),
         )
+        self.config.max_contacts_per_world = 72
         self.config.use_fk_solver = True
         self.config.integrator = self.integrator
         self.config.dynamics.linear_solver_type = self.linear_solver_type
