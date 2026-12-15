@@ -184,6 +184,12 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   buffers. Particle contacts and joints still use recorded atomics.
 - **Memory.** Record buffers are sized for the worst case and stay allocated for
   the lifetime of a captured graph.
+- **VBD self-contact.** In ``RUN_TO_RUN`` mode the solver orders the stored
+  edge and vertex candidate lists once per collision update. It builds the
+  reverse triangle index from the same vertex candidates and gathers each
+  particle's contributions in fixed order. Local compensated sums reduce
+  rounding error. The order can differ from older recordings. Size the
+  contact buffers to retain every required candidate.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
   MuJoCo Warp also sorts its contacts and constraint rows itself, but its

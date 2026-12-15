@@ -9124,6 +9124,87 @@ def test_soft_self_dat_truncates_complete_primitive_pairs(test, device):
         np.testing.assert_array_equal(actual, np.ones(4))
 
 
+def test_ordered_self_contact_assembly(test, device):
+    """Match scatter on the same stored pairs and ignore traversal order."""
+    builder = newton.ModelBuilder()
+    for layer in range(2):
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.012 * layer, 0.014 * layer, 0.005 * layer),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(),
+            dim_x=3,
+            dim_y=3,
+            cell_x=0.04,
+            cell_y=0.04,
+            mass=0.1,
+        )
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(
+        model,
+        particle_enable_self_contact=True,
+        particle_self_contact_margin=0.025,
+        particle_self_contact_gap=0.01,
+        particle_rest_shape_contact_exclusion_radius=0.0,
+        particle_topological_contact_filter_threshold=0,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
+    )
+    state = model.state()
+    solver._collision_detection_penetration_free(state)
+    info = solver.trimesh_collision_info
+    args = [
+        model.tri_indices,
+        model.edge_indices,
+        info,
+        solver.particle_self_contact_margin,
+        model.soft_contact_ke,
+        model.soft_contact_kd,
+        model.soft_contact_mu,
+        solver.friction_epsilon,
+        solver._self_contact_edge_edge_parallel_epsilon,
+    ]
+    pos = state.particle_q
+    outputs = [solver.particle_forces, solver.particle_hessians]
+
+    def assemble(gather):
+        for out in outputs:
+            out.zero_()
+        for color, group in enumerate(model.particle_color_groups):
+            if gather:
+                solver._self_contact_gather.accumulate(group, 0.001, pos, pos, solver.particle_adjacency, args, outputs)
+            else:
+                wp.launch(
+                    particle_vbd_kernels.accumulate_self_contact_force_and_hessian,
+                    dim=solver.particle_self_contact_evaluation_kernel_launch_size,
+                    inputs=[0.001, color, pos, pos, model.particle_colors, *args],
+                    outputs=outputs,
+                    device=device,
+                )
+        return [out.numpy().copy() for out in outputs]
+
+    reference = assemble(False)
+    ordered = assemble(True)
+    for actual, expected in zip(ordered, reference, strict=True):
+        scale = np.max(np.abs(expected))
+        test.assertGreater(scale, 0.0)
+        np.testing.assert_allclose(actual, expected, atol=2.0e-6 * scale, rtol=0.0)
+
+    # Reverse each detector row in place without changing the contact set.
+    for name in ("vertex_colliding_triangles", "edge_colliding_edges"):
+        pairs = getattr(info, name)
+        rows = pairs.numpy().reshape(-1, 2)
+        offsets = getattr(info, name + "_offsets").numpy()
+        counts = getattr(info, name + "_count").numpy()
+        sizes = getattr(info, name + "_buffer_sizes").numpy()
+        test.assertGreater(counts.max(), 1)
+        for base, count in zip(offsets[: len(counts)], np.minimum(counts, sizes), strict=True):
+            rows[base : base + count] = rows[base : base + count][::-1]
+        pairs.assign(rows.reshape(-1))
+    solver._self_contact_gather.refresh()
+    for actual, expected in zip(assemble(True), ordered, strict=True):
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
 def test_soft_self_dat_touching_pair_separates(test, device):
     """A patch whose edge starts exactly on another sheet lifts off instead of being pinned.
 
@@ -10285,6 +10366,12 @@ add_function_test(
     TestVBDRigidDAT,
     "test_soft_self_dat_truncates_complete_primitive_pairs",
     test_soft_self_dat_truncates_complete_primitive_pairs,
+    devices=devices,
+)
+add_function_test(
+    TestVBDRigidDAT,
+    "test_ordered_self_contact_assembly",
+    test_ordered_self_contact_assembly,
     devices=devices,
 )
 add_function_test(
