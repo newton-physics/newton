@@ -144,6 +144,7 @@ from .kernels import (
     compute_mf_effective_mass_and_rhs,
     compute_mf_velocity_rhs,
     compute_mf_world_dof_offsets,
+    compute_ordered_tree_response,
     compute_physx_pgs_drive_desc,
     compute_propagation_body_com_rel,
     compute_propagation_cache_world_flag,
@@ -12409,6 +12410,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_tree_D_inv = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
         self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         self._propagation_tree_u = wp.zeros((dofs,), dtype=wp.float32, device=device)
+        self._tree_basis = None
+        if self._generic_max_joints and not self._compact_free and self._local_joints is None:
+            self._tree_basis = wp.empty((dofs, 6), dtype=float, device=device)
         self._propagation_tree_body_delta = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         # Cached responses: per world and active-body slot, R (articulation DOFs x 6), the
         # pair blocks B and the twist before the sweep; the world flag selects the cache.
@@ -13080,9 +13084,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                     outputs=factor_outputs,
                     device=model.device,
                 )
+                ordered = self._tree_basis is not None
+                scratch = (
+                    [self._tree_basis, self._propagation_tree_u, self._propagation_tree_body_delta] if ordered else []
+                )
                 wp.launch(
-                    compute_propagation_tree_body_response_for_size,
-                    dim=(n_arts, self._generic_max_joints, 36),
+                    compute_ordered_tree_response if ordered else compute_propagation_tree_body_response_for_size,
+                    dim=n_arts if ordered else (n_arts, self._generic_max_joints, 36),
                     inputs=[
                         self._propagation_body_seen,
                         self._body_to_joint,
@@ -13094,6 +13102,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._propagation_tree_U,
                         self._propagation_tree_D_inv,
                         self._propagation_joint_split,
+                        *scratch,
                     ],
                     outputs=[
                         self._propagation_body_response,

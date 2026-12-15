@@ -10148,6 +10148,96 @@ def refine_same_articulation_propagation_rows(
 
 
 @wp.kernel
+def compute_ordered_tree_response(
+    body_seen: wp.array[int],
+    body_to_joint: wp.array[int],
+    group_to_art: wp.array[int],
+    articulation_active: wp.array[int],
+    articulation_start: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_S: wp.array2d[float],
+    body_com_rel: wp.array2d[float],
+    tree_U: wp.array2d[float],
+    tree_D_inv: wp.array3d[float],
+    joint_split: wp.array[int],
+    basis: wp.array2d[float],
+    u: wp.array[float],
+    delta: wp.array2d[float],
+    response: wp.array3d[float],
+    response_split: wp.array3d[float],
+):
+    """Preserve the original forward-solve rounding for existing multi-axis scenes."""
+    art = group_to_art[wp.tid()]
+    if articulation_active.shape[0] > 0 and articulation_active[art] == 0:
+        return
+    for link in range(articulation_start[art], articulation_start[art + 1]):
+        target = joint_child[link]
+        if body_seen[target] == 0:
+            continue
+        for c in range(6):
+            w = wp.spatial_vector()
+            w[c] = -1.0
+            j = link
+            depth = int(0)
+            while j >= 0:
+                depth += 1
+                first = joint_qd_start[j]
+                n = joint_qd_start[j + 1] - first
+                for a in range(n):
+                    v = float(0.0)
+                    for k in range(6):
+                        v -= joint_S[first + a, k] * w[k]
+                    basis[first + a, c] = v
+                    u[first + a] = v
+                parent = joint_parent[j]
+                if parent < 0:
+                    break
+                for a in range(n):
+                    coeff = float(0.0)
+                    for b in range(n):
+                        coeff += tree_D_inv[j, a, b] * u[first + b]
+                    w += _spatial_row(tree_U, first + a) * coeff
+                w = translate_wrench_between_parallel_frames(w, _com_edge(body_com_rel, joint_child[j], parent))
+                j = body_to_joint[parent]
+            for level in range(depth):
+                joint = link
+                for _k in range(depth - level - 1):
+                    joint = body_to_joint[joint_parent[joint]]
+                child = joint_child[joint]
+                start = joint_qd_start[joint]
+                count = joint_qd_start[joint + 1] - start
+                twist, qdd = _propagation_joint_qdd(
+                    joint, child, joint_parent[joint], start, count, body_com_rel, tree_U, tree_D_inv, u, delta
+                )
+                for a in range(count):
+                    twist += _spatial_row(joint_S, start + a) * qdd[a]
+                for r in range(6):
+                    delta[child, r] = twist[r]
+            for r in range(6):
+                response[target, r, c] = delta[target, r]
+        extra = wp.spatial_matrix()
+        walk = link
+        while walk >= 0:
+            scale = float(joint_split[walk] - 1)
+            if scale > 0.0:
+                dof = joint_qd_start[walk]
+                width = joint_qd_start[walk + 1] - dof
+                for a in range(width):
+                    weighted = wp.spatial_vector()
+                    for b in range(width):
+                        weighted += tree_D_inv[walk, a, b] * _spatial_row(basis, dof + b)
+                    extra += wp.outer(_spatial_row(basis, dof + a), scale * weighted)
+            if joint_parent[walk] < 0:
+                break
+            walk = body_to_joint[joint_parent[walk]]
+        for r in range(6):
+            for c in range(6):
+                response_split[target, r, c] = response[target, r, c] + extra[r, c]
+
+
+@wp.kernel
 def compute_propagation_tree_body_response_for_size(
     body_seen: wp.array[int],
     body_to_joint: wp.array[int],
