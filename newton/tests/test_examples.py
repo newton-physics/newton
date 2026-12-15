@@ -132,12 +132,6 @@ _ALLEGRO_BODY_DENSITY_WARNING_RE = (
 _KIT_ORTHOGRAPHIC_CAMERA_WARNING_RE = (
     r"^Warning: Orthographic camera /OmniverseKit_(?:Front|Top|Right) is not supported; skipping\.\n?"
 )
-_MULTICCD_UNSUPPORTED_PAIR_WARNING_RE = (
-    r"^.*mujoco_warp[/\\]_src[/\\]io\.py:\d+: UserWarning: MULTICCD is enabled, but the scene contains "
-    r"CCD pairs without multicontact support: \[\('CAPSULE', 'MESH'\)\]\. "
-    r"At most 1 contact will be generated for these pairs\.\n"
-    r"  warnings\.warn\(\n?"
-)
 _MUJOCO_SOLVER_LIMIT_OUTPUT_RE = (
     r"^solver iterations limit reached - please increase iterations beyond \d+\n"
     r"To disable the print warning: m\.opt\.warn_overflow &= ~mjw\.OverflowType\.ITERATIONS "
@@ -1232,7 +1226,6 @@ add_example_test(
     name="robot.example_robot_asroballet",
     devices=cuda_test_devices,
     test_options={"requires": ("onnx", "warp_nn", *MUJOCO_MODULES), "num-frames": 500},
-    allow_output_regexes=[(_MULTICCD_UNSUPPORTED_PAIR_WARNING_RE, "stderr")],
     use_viewer=True,
 )
 add_example_test(
@@ -1240,7 +1233,6 @@ add_example_test(
     name="robot.example_robot_asroballet",
     devices=cuda_test_devices,
     test_options={"requires": ("scipy", *MUJOCO_MODULES), "controller": "lqr", "num-frames": 500},
-    allow_output_regexes=[(_MULTICCD_UNSUPPORTED_PAIR_WARNING_RE, "stderr")],
     use_viewer=True,
     test_suffix="LQR",
 )
