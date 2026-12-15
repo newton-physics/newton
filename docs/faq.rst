@@ -154,8 +154,8 @@ differently. For example:
 - :class:`~newton.solvers.SolverXPBD` and :class:`~newton.solvers.SolverVBD`
   ignore passive :attr:`~newton.Model.joint_damping`, which the URDF importer
   fills from ``<dynamics damping>`` by default.
-- Joint armature, joint friction, effort limits, passive joint damping, and
-  ``restitution`` are read by some solvers only.
+- Joint armature, joint friction, effort limits, and ``restitution`` are read
+  by some solvers only.
 - Solvers combine the friction of two contacting shapes differently (see
   :ref:`faq-contact-params`).
 
@@ -169,9 +169,10 @@ Maximal-coordinate solvers such as :class:`~newton.solvers.SolverXPBD` and
 :class:`~newton.solvers.SolverVBD` integrate body poses and velocities. Call
 :func:`newton.eval_ik` to recover joint coordinates from ``body_q`` and
 ``body_qd``. :class:`~newton.solvers.SolverSemiImplicit` updates only the
-coordinates of revolute joints and of D6 joints with one angular DOF, and keeps
-their winding across steps; writing :func:`newton.eval_ik` output into them
-replaces the winding with wrapped angles. Conversely, call :func:`newton.eval_fk` after writing joint
+entries of revolute joints and the angular entry of D6 joints with exactly one
+angular DOF, and keeps their winding across steps; writing
+:func:`newton.eval_ik` output into them replaces the winding with wrapped
+angles. Conversely, call :func:`newton.eval_fk` after writing joint
 coordinates, before collision detection or stepping uses ``body_q``. See
 :ref:`Articulation parameterization` and :ref:`FK-IK`.
 
@@ -228,8 +229,8 @@ attached by fixed joints. In maximal-coordinate solvers such as
 body with zero mass is immovable, so it pins the bodies attached to it.
 Generalized-coordinate solvers are less affected because fixed joints add no
 degrees of freedom. Import with ``collapse_fixed_joints=True`` (or
-``collapse_massless_fixed_root=True`` for the massless chain below a free
-root only) in
+``collapse_massless_fixed_root=True`` for a massless free root and the
+massless fixed-joint chain attached to it) in
 :meth:`~newton.ModelBuilder.add_urdf`, or give every dynamic body positive mass.
 See :doc:`concepts/mass_inertia`.
 
@@ -329,8 +330,12 @@ solver:
 - :class:`~newton.solvers.SolverMuJoCo`: if one shape has a higher
   ``mujoco:geom_priority``, its friction, ``condim``, ``solref``, and ``solimp``
   define the contact alone. At equal priority, friction and ``condim`` take the
-  larger value of the two shapes, and ``solref``/``solimp`` are averaged. Lowering the smaller friction or stiffening the shape
-  that loses the priority comparison has no effect.
+  larger value of the two shapes. ``solref`` and ``solimp`` are averaged when
+  both shapes use the standard (time constant, damping ratio) ``solref``
+  format; if either uses the direct (negative) format, the stiffer reference
+  wins.
+  Lowering the smaller friction or stiffening the shape that loses the priority
+  comparison has no effect.
 - :class:`~newton.solvers.SolverVBD` uses the geometric mean of the two friction
   coefficients for rigid contacts, so zero friction on one shape removes
   friction for the pair.
@@ -340,8 +345,8 @@ Not every solver reads contact ``ke`` and ``kd``:
 :class:`~newton.solvers.SolverXPBD` ignores them, and
 :class:`~newton.solvers.SolverSteel` and :class:`~newton.solvers.SolverKamino`
 use them only with contact compliance enabled (see
-:ref:`Contact material support`). Edit the shape that decides the contact, and check that the edit reached the
-solver (see :ref:`faq-runtime-edits`).
+:ref:`Contact material support`). Edit the shape that decides the contact, and
+check that the edit reached the solver (see :ref:`faq-runtime-edits`).
 
 What do ``ke`` and ``kd`` mean for contacts, and why does stiffening stop helping?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -382,7 +387,8 @@ Most solvers use regularized friction, which allows a small slip velocity under
 load. With :class:`~newton.solvers.SolverMuJoCo`, use the elliptic friction
 cone with a higher ``impratio`` (see :ref:`friction-cone-choice`), or enable the
 noslip solver with ``noslip_iterations``. With
-:class:`~newton.solvers.SolverVBD`, see the ``friction_epsilon`` parameter in
+:class:`~newton.solvers.SolverVBD`, ``friction_epsilon`` regularizes particle
+and rigid-soft friction, but not rigid-rigid contacts; see
 :ref:`vbd-solver-parameters`.
 
 My gripper cannot lift or hold an object. What should I check?
@@ -487,7 +493,10 @@ Build one environment and replicate it with
 so that each environment is its own world. Worlds do not interact, so keep the
 default zero ``spacing`` and separate them only in the viewer with
 ``set_world_offsets()``: positions far from the origin lose floating-point
-precision. See :doc:`concepts/worlds` and :ref:`performance-multiple-worlds`.
+precision. The exception is :class:`~newton.solvers.SolverImplicitMPM`, which
+shares one grid across worlds unless
+:attr:`~newton.solvers.SolverImplicitMPM.Config.separate_worlds` is set (see
+:ref:`implicit-mpm-worlds`). See :doc:`concepts/worlds` and :ref:`performance-multiple-worlds`.
 
 My simulation is slow. Where do I start?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -508,4 +517,5 @@ Follow :ref:`vbd-explosion-checklist` and :ref:`Tuning VBD`. To move cloth or
 soft bodies, use attachments or kinematic particles (see
 :ref:`deformable-objects-kinematic-particles`). VBD damping coefficients are
 absolute, so damping values tuned for older releases, where damping scaled with
-stiffness, need to be converted: multiply the old value by the paired stiffness.
+stiffness, need to be converted: multiply the old value by the paired stiffness or
+penalty coefficient.
