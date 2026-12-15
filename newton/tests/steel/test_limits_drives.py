@@ -3493,6 +3493,30 @@ def test_contact_push_holds_max_distance(test, device):
             if name == "sideways":
                 test.assertGreater(sideways[0], 1.0)
 
+    if wp.get_device(device).is_cuda:
+        # With no velocity bias, the 100 µm move is a position correction. Anchors must see it next step.
+        builder = _tether_builder(start=(0.1001, 0.0, 1.0), upper=0.1)
+        builder.add_ground_plane(height=0.95)
+        builder.add_shape_box(0, hx=0.05, hy=0.05, hz=0.05, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+        model = builder.finalize(device=device)
+        solver = SolverSteel(
+            model, enable_joint_limits=True, contact_compliance=True, friction_anchor_beta=0.2, baumgarte=0.0
+        )
+        initial, output = model.state(), model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, initial)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=16)
+        contacts = pipeline.contacts()
+        pipeline.collide(initial, contacts)
+        contacts.rigid_contact_stiffness = wp.full(16, 3000.0, device=device)
+        contacts.rigid_contact_damping = wp.full(16, 20.0, device=device)
+        contacts.rigid_contact_friction = wp.ones(16, device=device)
+        solver.step(initial, output, model.control(), contacts, 0.005)
+        test.assertAlmostEqual(float(output.body_q.numpy()[0, 0]), 0.1, delta=1e-6)
+        frame = solver._friction_patches.current
+        active = frame.valid.numpy() != 0
+        test.assertTrue(active.any())
+        np.testing.assert_allclose(frame.displacement.numpy()[active], 0.0, atol=1.0e-6)
+
 
 def test_offset_com_holds_distance_bounds(test, device):
     """Hold a zero and a 5 mm ``max_distance`` for a body whose COM is 0.1 m from the anchor."""

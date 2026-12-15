@@ -1377,10 +1377,10 @@ def _pose_motion_probe(
     error: wp.array[wp.vec3],
 ):
     i = wp.tid()
-    result[i] = _pose_motion(after, before, i, point[i])
+    result[i] = _pose_motion(after, before, i, point[i], wp.vec3(0.0))
     lever = point[i] - wp.transform_point(after[i], com[i])
     v = wp.spatial_top(velocity[i]) + wp.cross(wp.spatial_bottom(velocity[i]), lever)
-    error[i] = _velocity_motion_error(before, after, v, i, point[i], dt[i])
+    error[i] = _velocity_motion_error(before, after, v, i, point[i], dt[i], wp.vec3(0.0))
 
 
 def _ground_box(device, **solver_kwargs):
@@ -1887,8 +1887,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
             mu,
             impulses,
             0.005,
-            False,
-            *([None] * 12),
+            *([None] * 14),
         ]
         impulses.zero_()
         wp.launch(finish_patch_impulses, dim=1, inputs=args, device=_DEVICE)
@@ -1921,7 +1920,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
         articulation.zero_()
         impulses.assign([[2, 0, 0]])
         velocity.assign([[0, 4e-9, 3e-9, 0, 0, 0], [0, 2e-9, 0, 0, 0, 0]])
-        args[18:] = [
+        args[19:] = [
             wp.array([0, 1], dtype=int, device=_DEVICE),
             wp.full(2, -1, dtype=int, device=_DEVICE),
             wp.full(2, int(newton.JointType.FREE), dtype=int, device=_DEVICE),
@@ -1935,16 +1934,16 @@ class TestFrictionPatchHistory(unittest.TestCase):
             wp.zeros(2, dtype=int, device=_DEVICE),
             wp.ones(2, dtype=int, device=_DEVICE),
         ]
-        for integrate_slip in (False, True):
-            with self.subTest(integrate_slip=integrate_slip):
-                args[17] = integrate_slip
+        for stiffness in (0.0, 3000.0):
+            with self.subTest(stiffness=stiffness):
+                args[17] = wp.full(1, stiffness, device=_DEVICE)
                 patches.previous.valid.zero_()
                 patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
                 for _ in range(16):
                     wp.launch(finish_patch_impulses, dim=1, inputs=args, device=_DEVICE)
                     patches.store(state)
                     patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
-                expected = 16 * 0.005 * 2e-9 if integrate_slip else 0.0
+                expected = 16 * 0.005 * 2e-9 if stiffness else 0.0
                 np.testing.assert_allclose(
                     patches.current.displacement.numpy()[0], [expected, 0, 0], rtol=1e-5, atol=1e-17
                 )
@@ -2225,8 +2224,7 @@ class TestFrictionPatchHistory(unittest.TestCase):
                         mu,
                         impulses,
                         0.005,
-                        False,
-                        *([None] * 12),
+                        *([None] * 14),
                     ],
                     device=_DEVICE,
                 )

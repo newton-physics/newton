@@ -320,7 +320,13 @@ def _geometry_adjacent(sa: int, sb: int, ta: int, tb: int, transforms: wp.array[
 
 
 @wp.func
-def _pose_motion(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], body: int, point: wp.vec3):
+def _pose_motion(
+    q: wp.array[wp.transform],
+    previous_q: wp.array[wp.transform],
+    body: int,
+    point: wp.vec3,
+    projection: wp.vec3,
+):
     """Evaluate the rigid pose increment's SE(3) logarithm at a world point.
 
     The midpoint form avoids subtracting large world-origin moments. It is
@@ -332,7 +338,7 @@ def _pose_motion(q: wp.array[wp.transform], previous_q: wp.array[wp.transform], 
         current = q[body]
         previous = previous_q[body]
         x0 = wp.transform_get_translation(previous)
-        x1 = wp.transform_get_translation(current)
+        x1 = wp.transform_get_translation(current) - projection
         r0 = wp.transform_get_rotation(previous)
         r1 = wp.transform_get_rotation(current)
         # An unchanged pose has no motion. The quaternion product below is not exactly the
@@ -441,9 +447,10 @@ def _velocity_motion_error(
     body: int,
     point: wp.vec3,
     dt: float,
+    projection: wp.vec3,
 ):
     """Recover integrated motion at a world point that the stored poses did not retain."""
-    return dt * velocity - _pose_motion(q_out, q, body, point)
+    return dt * velocity - _pose_motion(q_out, q, body, point, projection)
 
 
 _FLOOD_CUDA = """
@@ -1076,7 +1083,8 @@ def _build(
             nearest = float(1.0e30)
             motion = wp.vec3(0.0)
             if prev_start < prev_stop:
-                motion = _pose_motion(q, previous_q, a, location) - _pose_motion(q, previous_q, b, location)
+                motion = _pose_motion(q, previous_q, a, location, wp.vec3(0.0))
+                motion -= _pose_motion(q, previous_q, b, location, wp.vec3(0.0))
             for j in range(prev_start, prev_anchor_stop):
                 p = prev.members[j]
                 # Reduction can change the weight between steps without changing either material.
@@ -1999,7 +2007,8 @@ def finish_patch_impulses(
     mu: wp.array2d[float],
     impulses: wp.array2d[float],
     dt: float,
-    integrate_slip: bool,
+    contact_stiffness: wp.array[float],
+    distance_projection: wp.array[wp.vec3],
     body_to_joint: wp.array[int],
     joint_parent: wp.array[int],
     joint_type: wp.array[int],
@@ -2055,7 +2064,7 @@ def finish_patch_impulses(
     speed = _point_velocity(q_out, qd_out, com, body_to_articulation, a, frame.anchor_a[c]) - _point_velocity(
         q_out, qd_out, com, body_to_articulation, b, frame.anchor_b[c]
     )
-    if integrate_slip:
+    if contact_stiffness and contact_stiffness[c] > 0.0:
         # Use one world point: advected material anchors can mistake rolling for slip.
         center = 0.5 * (_world_point(q, a, frame.anchor_a[c]) + _world_point(q, b, frame.anchor_b[c]))
         error = wp.vec3(0.0)
@@ -2065,6 +2074,10 @@ def finish_patch_impulses(
             if side == 1:
                 body = b
                 sign = -1.0
+            # A distance limit translates the articulation after integration. Leave that move to pose history.
+            projection = wp.vec3(0.0)
+            if distance_projection and body >= 0 and body_to_articulation[body] >= 0:
+                projection = distance_projection[body_to_articulation[body]]
             velocity = _integrated_point_velocity(
                 q_out,
                 com,
@@ -2081,9 +2094,9 @@ def finish_patch_impulses(
                 kinematic_joint,
                 joint_active,
                 body,
-                center,
+                center + projection,
             )
-            error += sign * _velocity_motion_error(q, q_out, velocity, body, center, dt)
+            error += sign * _velocity_motion_error(q, q_out, velocity, body, center, dt, projection)
         error -= n * wp.dot(n, error)
         if a >= 0:
             local_normal = wp.transform_vector(wp.transform_inverse(q[a]), n)

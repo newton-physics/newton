@@ -5033,6 +5033,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Raises :class:`NotImplementedError` for a DISTANCE joint in a tree that does not root its articulation.
         """
+        self._distance_projection = None
         self._distance_limit_count = 0
         self._distance_limit_sizes = frozenset()
         if not self._enable_joint_limits or not model.articulation_count or not model.joint_count:
@@ -5058,6 +5059,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._distance_limit_joint = wp.array(joints, dtype=wp.int32, device=model.device)
         self._distance_limit_start = wp.array(start, dtype=wp.int32, device=model.device)
         self._distance_limit_count = int(joints.size)
+        if self._contact_compliance and self._friction_anchors_enabled:
+            self._distance_projection = wp.zeros(model.articulation_count, dtype=wp.vec3, device=model.device)
         self._distance_limit_sizes = frozenset(int(response[art]) for art in np.unique(owners))
 
     def _build_distance_limit_projection(self, model) -> None:
@@ -5102,8 +5105,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.joint_limit_lower,
                 model.joint_limit_upper,
                 joint_q_prev,
+                model.joint_X_p,
             ],
-            outputs=[state_out.joint_q],
+            outputs=[state_out.joint_q, self._distance_projection],
             device=model.device,
         )
 
@@ -8404,7 +8408,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                             mu,
                             impulses,
                             dt,
-                            self._contact_compliance,
+                            contacts.rigid_contact_stiffness if self._contact_compliance else None,
+                            self._distance_projection,
                             self._body_to_joint,
                             model.joint_parent,
                             model.joint_type,

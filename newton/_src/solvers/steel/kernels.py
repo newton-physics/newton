@@ -8735,8 +8735,10 @@ def project_distance_limits(
     joint_limit_lower: wp.array[float],
     joint_limit_upper: wp.array[float],
     joint_q_prev: wp.array[float],
+    joint_X_p: wp.array[wp.transform],
     # in/out
     joint_q: wp.array[float],
+    projection: wp.array[wp.vec3],
 ):
     """Translate the articulation of a root DISTANCE joint so that its integrated anchor is back on a bound it passed.
 
@@ -8745,7 +8747,10 @@ def project_distance_limits(
     """
     tid = wp.tid()
     joint = distance_joint[tid]
-    if articulation_active[joint_articulation[joint]] == 0 or kinematic_joint_mask[joint] != 0:
+    art = joint_articulation[joint]
+    if projection:
+        projection[art] = wp.vec3(0.0)
+    if articulation_active[art] == 0 or kinematic_joint_mask[joint] != 0:
         return
     for k in range(distance_closure_start[tid], distance_closure_start[tid + 1]):
         # The move would open an enabled closure to the world or a kinematic body.
@@ -8772,6 +8777,8 @@ def project_distance_limits(
         n = p / distance
     elif wp.length(p_prev) > 1.0e-9:
         n = wp.normalize(p_prev)
+    if projection:
+        projection[art] = wp.transform_vector(joint_X_p[joint], n * target - p)
     p = n * target
     for i in range(3):
         joint_q[q + i] = p[i]
