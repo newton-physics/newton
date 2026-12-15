@@ -943,17 +943,22 @@ class TestClothExamples(unittest.TestCase):
         np.testing.assert_allclose(span_x / span_y, args.width / args.height, rtol=1.0e-5)
         np.testing.assert_allclose(span_x / args.width, span_y / args.height, rtol=1.0e-5)
 
-    def test_cloth_hanging_defaults_reach_the_ground(self):
-        """Verify the default cloth_hanging cloth hangs low enough to reach the ground plane."""
+    def test_cloth_hanging_cloth_reaches_the_ground(self):
+        """Verify the cloth_hanging cloth hangs low enough to reach the ground plane."""
         from newton.examples.cloth.example_cloth_hanging import Example  # noqa: PLC0415
 
         args = Example.create_parser().parse_args([])
-        self.assertEqual((args.width, args.height), (32, 64))
 
         with wp.ScopedDevice("cpu"):
             example = Example(ViewerNull(num_frames=0), args)
             positions = example.state_0.particle_q.numpy()
             flags = example.model.particle_flags.numpy()
+            shape_type = example.model.shape_type.numpy()
+            shape_transform = example.model.shape_transform.numpy()
+
+        ground = shape_transform[shape_type == int(newton.GeoType.PLANE)]
+        self.assertGreater(len(ground), 0, "the example is expected to add a ground plane")
+        ground_z = float(ground[:, 2].min())
 
         pinned = positions[(flags & int(newton.ParticleFlags.ACTIVE)) == 0]
         self.assertGreater(len(pinned), 0, "the example is expected to pin one edge of the cloth")
@@ -965,7 +970,7 @@ class TestClothExamples(unittest.TestCase):
         pinned_height = float(pinned[:, 2].max())
         self.assertLessEqual(
             pinned_height - free_length,
-            0.0,
+            ground_z,
             "the cloth is shorter than the height it hangs from, so it cannot reach the ground plane",
         )
 
