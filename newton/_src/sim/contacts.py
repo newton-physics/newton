@@ -376,6 +376,7 @@ class Contacts:
             self.soft_contact_tids = wp.full(_tids_size, -1, dtype=int)
             self._soft_contact_stage = None
             self._soft_contact_offsets = None
+            self._soft_contact_scan_kwargs = None
 
             # Private capability flag: set by the collision pipeline when full-surface (edge/face)
             # soft contacts are enabled, so soft_contact_indices may hold edge/face records. Solvers

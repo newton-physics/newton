@@ -1953,7 +1953,7 @@ def _order_soft_contacts(source: Contacts, contacts: Contacts):
         device=source.device,
         record_tape=False,
     )
-    wp.utils.array_scan(offsets, offsets, inclusive=False)
+    wp.utils.array_scan(offsets, offsets, inclusive=False, **contacts._soft_contact_scan_kwargs)
     wp.launch(
         _gather_soft_contacts,
         dim=n,
@@ -2209,11 +2209,11 @@ class CollisionPipeline:
             deterministic: Run-to-run determinism of contact generation and
                 ordering. Pass a :class:`warp.DeterministicMode`, or ``None``
                 (default) to inherit ``wp.config.deterministic``, which defaults
-                to ``NOT_GUARANTEED``. With ``RUN_TO_RUN`` contacts are sorted
-                after the narrow phase so that results are independent of GPU
-                thread scheduling, and hydroelastic accumulation and contact
-                allocation become deterministic. Adds a radix sort + gather
-                pass. Limits the shape count; see :ref:`Deterministic Contacts`.
+                to ``NOT_GUARANTEED``. With ``RUN_TO_RUN`` the pipeline sorts
+                rigid contacts after the narrow phase, orders rigid-soft contacts
+                by candidate or mesh feature, and makes hydroelastic accumulation
+                deterministic. See :ref:`Deterministic Contacts` for storage,
+                capacity and conditional CUDA graph capture requirements.
                 ``GPU_TO_GPU`` is not supported: passing it raises
                 :class:`ValueError`, and an inherited one emits a
                 :class:`~newton.NewtonWarning` and runs ``RUN_TO_RUN``.
@@ -3227,8 +3227,16 @@ class CollisionPipeline:
         stage = contacts._soft_contact_stage
         if stage is None or stage.soft_contact_max != n:
             stage = Contacts(0, n, requires_grad=contacts.requires_grad, device=contacts.device)
+            offsets = wp.empty(n, dtype=int, device=contacts.device)
+            # Conditional CUDA graph bodies cannot allocate scan scratch. Warp
+            # 1.19 only supports the internally allocated scan.
+            scan_kwargs = {}
+            if contacts.device.is_cuda and hasattr(wp.utils, "array_scan_temp_storage_size"):
+                size = wp.utils.array_scan_temp_storage_size(n, offsets.dtype, contacts.device)
+                scan_kwargs["temp_storage"] = wp.empty(size, dtype=wp.uint8, device=contacts.device)
             contacts._soft_contact_stage = stage
-            contacts._soft_contact_offsets = wp.empty(n, dtype=int, device=contacts.device)
+            contacts._soft_contact_offsets = offsets
+            contacts._soft_contact_scan_kwargs = scan_kwargs
         return stage
 
     def contacts(self) -> Contacts:
