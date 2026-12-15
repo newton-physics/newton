@@ -9806,77 +9806,86 @@ def factor_propagation_tree_for_size(
                     value += propagation_tree_Ia[child, r, c] * propagation_joint_S_flat[gdof, c]
                 propagation_tree_U[gdof, r] = value
 
+        # Keep indices into the two local matrices constant after unrolling.
+        # Only the leading dof_count rows and columns participate in the solve.
         chol = wp.spatial_matrix()
         inverse = wp.spatial_matrix()
-        for a in range(dof_count):
-            gdof_a = dof_start + a
-            for b in range(dof_count):
-                gdof_b = dof_start + b
-                value = float(0.0)
-                for r in range(6):
-                    value += propagation_joint_S_flat[gdof_a, r] * propagation_tree_U[gdof_b, r]
-                if a == b:
-                    value += joint_armature[gdof_a]
-                    for aug_i in range(aug_row_counts[art]):
-                        row_index = art * max_dofs + aug_i
-                        if aug_row_dof_index[row_index] == gdof_a:
-                            K = aug_row_K[row_index]
-                            if K > 0.0:
-                                value += K
-                chol[a, b] = value
+        for a in range(6):
+            if a < dof_count:
+                gdof_a = dof_start + a
+                # Cholesky reads only the lower triangle.
+                for b in range(a + 1):
+                    gdof_b = dof_start + b
+                    value = float(0.0)
+                    for r in range(6):
+                        value += propagation_joint_S_flat[gdof_a, r] * propagation_tree_U[gdof_b, r]
+                    if a == b:
+                        value += joint_armature[gdof_a]
+                        for aug_i in range(aug_row_counts[art]):
+                            row_index = art * max_dofs + aug_i
+                            if aug_row_dof_index[row_index] == gdof_a:
+                                K = aug_row_K[row_index]
+                                if K > 0.0:
+                                    value += K
+                    chol[a, b] = value
 
         # Cholesky factorization of the joint-space block D.
-        for j in range(dof_count):
-            s = chol[j, j]
-            for k in range(j):
-                chol_jk = chol[j, k]
-                s -= chol_jk * chol_jk
-            if s <= 1.0e-12:
-                s = 1.0e-12
-            s = wp.sqrt(s)
-            chol[j, j] = s
-            inv_s = 1.0 / s
-            for i in range(j + 1, dof_count):
-                v = chol[i, j]
+        for j in range(6):
+            if j < dof_count:
+                s = chol[j, j]
                 for k in range(j):
-                    v -= chol[i, k] * chol[j, k]
-                chol[i, j] = v * inv_s
+                    chol_jk = chol[j, k]
+                    s -= chol_jk * chol_jk
+                if s <= 1.0e-12:
+                    s = 1.0e-12
+                s = wp.sqrt(s)
+                chol[j, j] = s
+                inv_s = 1.0 / s
+                for i in range(j + 1, 6):
+                    if i < dof_count:
+                        v = chol[i, j]
+                        for k in range(j):
+                            v -= chol[i, k] * chol[j, k]
+                        chol[i, j] = v * inv_s
 
         # Invert D one column at a time with forward and backward solves.
-        for col in range(dof_count):
-            for i in range(dof_count):
-                v = float(0.0)
-                if i == col:
-                    v = 1.0
-                for k in range(i):
-                    v -= chol[i, k] * inverse[k, col]
-                inverse[i, col] = v / chol[i, i]
-            for i_rev in range(dof_count):
-                i = dof_count - 1 - i_rev
-                v = inverse[i, col]
-                for k in range(i + 1, dof_count):
-                    v -= chol[k, i] * inverse[k, col]
-                inverse[i, col] = v / chol[i, i]
+        for col in range(6):
+            if col < dof_count:
+                for i in range(6):
+                    if i < dof_count:
+                        v = float(0.0)
+                        if i == col:
+                            v = 1.0
+                        for k in range(i):
+                            v -= chol[i, k] * inverse[k, col]
+                        inverse[i, col] = v / chol[i, i]
+                for i_rev in range(6):
+                    i = wp.static(5 - i_rev)
+                    if i < dof_count:
+                        v = inverse[i, col]
+                        for k in range(i + 1, 6):
+                            if k < dof_count:
+                                v -= chol[k, i] * inverse[k, col]
+                        inverse[i, col] = v / chol[i, i]
 
-        for a in range(dof_count):
-            for b in range(dof_count):
-                propagation_tree_D_inv[joint, a, b] = inverse[a, b]
-
-        # Subtract rank-one contributions in the same order for every entry.
-        I_child = wp.spatial_matrix()
-        for r in range(6):
-            for c in range(6):
-                I_child[r, c] = propagation_tree_Ia[child, r, c]
-        for a in range(dof_count):
-            U_a = _spatial_row(propagation_tree_U, dof_start + a)
-            for b in range(dof_count):
-                U_b = _spatial_row(propagation_tree_U, dof_start + b)
-                I_child -= wp.outer(U_a * inverse[a, b], U_b)
-        for r in range(6):
-            for c in range(6):
-                propagation_tree_Ia[child, r, c] = I_child[r, c]
+        for a in range(6):
+            if a < dof_count:
+                for b in range(6):
+                    if b < dof_count:
+                        propagation_tree_D_inv[joint, a, b] = inverse[a, b]
 
         if parent >= 0:
+            # Reduced inertia is needed only for the transfer to the parent.
+            # Subtract rank-one contributions in the same order for every entry.
+            I_child = wp.spatial_matrix()
+            for r in range(6):
+                for c in range(6):
+                    I_child[r, c] = propagation_tree_Ia[child, r, c]
+            for a in range(dof_count):
+                U_a = _spatial_row(propagation_tree_U, dof_start + a)
+                for b in range(dof_count):
+                    U_b = _spatial_row(propagation_tree_U, dof_start + b)
+                    I_child -= wp.outer(U_a * inverse[a, b], U_b)
             # Add the reduced child inertia to the parent, referenced at the parent's COM.
             edge = _com_edge(propagation_body_com_rel, child, parent)
             for c in range(6):
