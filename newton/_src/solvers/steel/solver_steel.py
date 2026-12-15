@@ -13028,6 +13028,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         packed = self._colored_prefetch and bool(overrides.get("colored_packed", self._world_count <= 16))
         self._colored_worlds_per_block = 1 if staged else _COLORED_WORLDS_PER_BLOCK
         if bodies * self._colored_worlds_per_block * 48 <= _COLORED_STAGING_BYTES:
+            # A single busy world can use several warps on the same color.
+            # Keep the staged payload ring and batched worlds warp-local.
+            self._colored_width = 32
+            if self._world_count == 1 and bodies >= 96 and not staged:
+                self._colored_worlds_per_block = 1
+                self._colored_width = min(128, 32 * ((bodies + 63) // 64))
             self._color_unit_payload = None
             if packed or staged:
                 self._check_index_range(model, colored_payload=True)
@@ -13042,6 +13048,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 bodies,
                 self._colored_worlds_per_block,
                 device_arch,
+                width=self._colored_width,
                 prefetch=self._colored_prefetch,
                 staged=staged,
                 packed=packed,
@@ -14331,7 +14338,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 int(global_iter),
             ],
             outputs=outputs,
-            block_dim=32 * wpb,
+            block_dim=self._colored_width * wpb,
             device=device,
         )
 
@@ -19703,11 +19710,12 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     contact_compliance: bool = False,
     friction_mode: str = "fixed_normal",
     contact_torsion: bool = False,
+    width: int = 32,
 ) -> "wp.Kernel":
-    """Build the warp-per-world colored sweep, one lane per contact unit.
+    """Build the shared-memory colored sweep, one lane per contact unit.
 
-    Each warp owns one world (``worlds_per_block`` warps per block), so the barrier between
-    colors is ``__syncwarp()``. The lanes solve the units of a color, which share no body;
+    A world occupies one warp or a whole block. Synchronize the participating lanes between
+    colors. The lanes solve the units of a color, which share no body;
     the world's twists and deferred impulses are staged in shared memory. Units past the
     color cap run in order on lane 0. ``prefetch`` loads each unit's rows in one batch from
     the step's unit records, ``packed`` from a packed payload, ``staged`` copies the next
@@ -19731,9 +19739,13 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     # Lanes per unit of the row loop below.
     R = 1
     W = int(worlds_per_block)
+    block = width > 32
+    if block and (W != 1 or staged):
+        raise ValueError("A multi-warp world requires a dedicated block without staged prefetch")
+    barrier = "__syncthreads()" if block else "__syncwarp()"
     contact_type = int(PGS_CONSTRAINT_TYPE_CONTACT)
     friction_type = int(PGS_CONSTRAINT_TYPE_FRICTION)
-    gmask = f"(1u << (grp * {R}))"
+    gmask = f"(1u << (grp * {R} & 31))"
     rhs_term = "__ldg(&propagation_rhs.data[off])"
     tail_rhs_term = "propagation_rhs.data[off]"
     if contact_compliance:
@@ -20133,8 +20145,8 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     const int t = threadIdx.x;
-    const int warp_id = t >> 5;
-    const int lane = t & 31;
+    const int warp_id = {0 if block else "t >> 5"};
+    const int lane = {"t" if block else "t & 31"};
     const int world = tile * {W} + warp_id;
     if (world >= world_count) return;
     int m = propagation_constraint_count.data[world];
@@ -20149,19 +20161,19 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     float* s_qd = s_qd_all + warp_id * {MB} * 6;
     float* s_imp = s_imp_all + warp_id * {MB} * 6;
     const int n_bodies = propagation_body_count.data[world];
-    for (int i = lane; i < n_bodies * 6; i += 32) {{
+    for (int i = lane; i < n_bodies * 6; i += {width}) {{
         const int g = propagation_body_list.data[world * {MB} + i / 6];
         s_qd[i] = propagation_body_qd.data[g * 6 + i % 6];
         s_imp[i] = propagation_body_impulses.data[g * 6 + i % 6];
     }}
-    __syncwarp();
+    {barrier};
 
     const int grp = lane / {R};
     const int gl = lane - grp * {R};
 
 {color_loop_head}
         if (c + 2 < {NE}) {{
-            for (int w = seg_start + grp; w < seg_end; w += (32 / {R})) {{
+            for (int w = seg_start + grp; w < seg_end; w += ({width} / {R})) {{
 {unit_head}
 {coop_body}
             }}
@@ -20171,13 +20183,13 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
 {tail_body}
             }}
         }}
-        __syncwarp();
+        {barrier};
         seg_start = seg_end;
 {color_loop_tail}
     }}
 
-    __syncwarp();
-    for (int i = lane; i < n_bodies * 6; i += 32) {{
+    {barrier};
+    for (int i = lane; i < n_bodies * 6; i += {width}) {{
         const int g = propagation_body_list.data[world * {MB} + i / 6];
         propagation_body_qd.data[g * 6 + i % 6] = s_qd[i];
         propagation_body_impulses.data[g * 6 + i % 6] = s_imp[i];
@@ -20306,7 +20318,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
         )
 
     name = (
-        f"pgs_solve_propagation_colored_warp_{M}_{NE}_r{R}_w{W}_mb{MB}_pf{int(_prefetch)}_st{int(staged)}"
+        f"pgs_solve_propagation_colored_warp_{M}_{NE}_r{R}_w{W}_l{width}_mb{MB}_pf{int(_prefetch)}_st{int(staged)}"
         f"_pk{int(bool(packed or staged))}_sl{int(bool(straight_line))}{'_cc' if contact_compliance else ''}"
         f"{'_tor' if contact_torsion else ''}"
         f"{'' if friction_mode == 'fixed_normal' else '_' + friction_mode}"
