@@ -24,7 +24,7 @@ from mujoco_warp._src.types import (
 )
 from mujoco_warp._src.warp_util import cache_kernel, event_scope
 
-from . import collision_primitive_bwd, math_bwd, smooth_bwd
+from . import collision_convex_bwd, collision_primitive_bwd, math_bwd, smooth_bwd
 from .types_bwd import BackwardContext, BackwardFields
 
 wp.set_module_options({"enable_backward": True})
@@ -819,7 +819,7 @@ def use_contact_projection(m: Model, d: Data) -> bool:
 
     Mocap bodies also need the contact point and frame cotangents for the pose VJP.
     """
-    return d.qpos.device.is_cuda and not m.nmocap
+    return d.qpos.device.is_cuda and not (m.nmocap or collision_convex_bwd.convex_pairs(m))
 
 
 @wp.func
@@ -1174,6 +1174,7 @@ def _contact_residual(
                         contact_geomcollisionid_in[contactid],
                         p,
                         contact_dist_in[contactid],
+                        frame,
                         contact_includemargin_in[contactid],
                         point_bar,
                         dist_bar,

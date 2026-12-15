@@ -194,6 +194,44 @@ class BackwardFields:
     )
 
 
+@dataclasses.dataclass
+class CollisionBackwardContext:
+    """Reusable collision feature-recovery and replay workspace.
+
+    EPA scratch is allocated only for pair types that require it.
+
+    Attributes:
+      normal: refined normal of a non-heightfield convex contact       (naconmax, 3)
+      contact_feature: support features; [2] < 0 marks probe failure    (naconmax, 4)
+                       capsule/cylinder clips use [2]=cap+1 and [3]=endpoint (-1/-2) or edge (0-15)
+      epa_vert: vertices in EPA polytope                              (nprobe, nepavert, 3)
+      epa_vert_index: vertex indices in EPA polytope                  (nprobe, nepavert)
+      epa_face: faces of polytope represented by three indices        (nprobe, nepaface)
+      epa_pr: projection of origin on polytope faces                  (nprobe, nepaface, 3)
+      epa_norm2: epa_pr * epa_pr                                      (nprobe, nepaface)
+      epa_horizon: index pair (i j) of edges on horizon               (nprobe, MJ_MAX_EPAHORIZON)
+      probe_count: number of claimed scratch rows                     (1,)
+      overflow: overflow bitmask (OverflowType)                       (nworld,)
+      gjk_iterations: GJK iteration limit, from opt.ccd_iterations
+      epa_iterations: EPA iteration limit, from opt.ccd_iterations
+    """
+
+    # Convex contact features.
+    normal: wp.array[wp.vec3]
+    contact_feature: wp.array[wp.vec4i]
+    # GJK/EPA probe scratch.
+    epa_vert: wp.array2d[wp.vec3]
+    epa_vert_index: wp.array2d[int]
+    epa_face: wp.array2d[int]
+    epa_pr: wp.array2d[wp.vec3]
+    epa_norm2: wp.array2d[float]
+    epa_horizon: wp.array2d[int]
+    probe_count: wp.array[int]
+    overflow: wp.array[int]
+    gjk_iterations: int
+    epa_iterations: int
+
+
 @dataclasses.dataclass(frozen=True)
 class ModelInfo:
     """Model indices shared by backward passes.
@@ -255,6 +293,7 @@ class BackwardContext:
       qLD: factor of the integration or mass matrix               (nworld, qld_total)
       qLDiagInv: reciprocal diagonal of the factor                (nworld, nv)
       solver_ctx: constraint row or Newton solver workspace
+      collision_ctx: feature recovery buffers for convex contacts
       lam: implicit multiplier from the Hessian solve             (nworld, nv)
       efc_force: constraint force at the recorded acceleration    (nworld, njmax)
       efc_state: constraint state at the recorded acceleration    (nworld, njmax_pad)
@@ -309,6 +348,7 @@ class BackwardContext:
     qLD: array("nworld", "qld_total", float) = None
     qLDiagInv: array("nworld", "nv", float) = None
     solver_ctx: SolverContext | InverseContext | None = None
+    collision_ctx: CollisionBackwardContext | None = None
     lam: array("nworld", "nv", float) = None
     efc_force: array("nworld", "njmax", float) = None
     efc_state: array("nworld", "njmax_pad", int) = None

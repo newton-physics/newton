@@ -16,7 +16,7 @@ from mujoco_warp._src import smooth, solver
 from mujoco_warp._src.types import Data, DisableBit, EnableBit, IntegratorType, Model
 
 from .. import diff
-from . import constraint_bwd, smooth_bwd, solver_bwd, util_bwd
+from . import collision_convex_bwd, constraint_bwd, smooth_bwd, solver_bwd, util_bwd
 from .types_bwd import BackwardContext, BackwardFields, ModelInfo, SavedFwdKinematics, SavedIntegration, SavedStep
 
 wp.set_module_options({"enable_backward": False})
@@ -147,7 +147,7 @@ def _step_overlap(d: Data, d_out: Data, protected) -> str | None:
 
 def _validate_step_output(d: Data, d_out: Data):
     """Check the output layout and storage before copying or recording a step."""
-    for name in ("nworld", "naconmax", "njmax", "njmax_nnz"):
+    for name in ("nworld", "naconmax", "naccdmax", "njmax", "njmax_nnz"):
         if vars(d)[name] != vars(d_out)[name]:
             raise ValueError(f"step requires matching {name}")
     for name in (*BackwardFields.STATE, "qacc", *BackwardFields.USER, *BackwardFields.POSE, "act_dot"):
@@ -251,6 +251,7 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
         bc.efc_force = _empty(d.efc.force)
         bc.efc_state = _empty(d.efc.state)
         if d.naconmax and not constraint_bwd.use_contact_projection(m, d):
+            bc.collision_ctx = collision_convex_bwd.create_collision_backward_context(m, d)
             bc.adj_contact_pos = _empty(d.contact.pos)
             bc.adj_contact_frame = _empty(d.contact.frame)
             bc.adj_efc_pos = _empty(d.efc.pos)
@@ -263,7 +264,7 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
 
     # The fused inverse dynamics VJP accumulates in joint coordinates. It and
     # the contact chain projection need none of the staged pose buffers.
-    if smooth_bwd.use_fused_rne(m, bc.model_info):
+    if smooth_bwd.use_fused_rne(m, bc.model_info) and bc.adj_contact_pos is None:
         return
     # Share pose projections between the contact and inverse dynamics reverses.
     bc.adj_cdof = _empty(d.cdof)
@@ -370,6 +371,7 @@ def _get_context(
         d.qpos.device.alias,
         d.nworld,
         d.naconmax,
+        d.naccdmax,
         d.njmax,
         d.njmax_pad,
         d.njmax_nnz,
@@ -381,6 +383,7 @@ def _get_context(
         m.opt.disableflags,
         m.opt.enableflags,
         m.opt.deterministic,
+        m.opt.ccd_iterations,
         tuple((a.shape, a.requires_grad) for a in smooth_bwd.inertial_parameters(m)),
     )
     for bc in previous:
@@ -403,7 +406,7 @@ def compact_fields(m: Model, info: ModelInfo) -> tuple[set[str], tuple[str, ...]
         fields.update(BackwardFields.TRANSMISSION)
     else:
         fields.remove("actuator_velocity")
-    if m.nmocap:
+    if m.nmocap or collision_convex_bwd.convex_pairs(m):
         fields.update(("geom_xpos", "geom_xquat"))
     fused = smooth_bwd.use_fused_rne(m, info)
     if not fused:

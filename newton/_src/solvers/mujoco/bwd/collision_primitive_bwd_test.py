@@ -3,7 +3,7 @@
 
 # ruff: noqa: TID253 - loaded only with the optional MuJoCo backend.
 
-"""Tests for primitive collision adjoints."""
+"""Tests for primitive contact-geometry adjoints."""
 
 import mujoco
 import numpy as np
@@ -13,6 +13,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import collision_primitive_core, math
 from mujoco_warp._src.types import GeomType, vec8i
 
+from .. import diff
 from . import collision_primitive_bwd, io_bwd, mjw
 
 
@@ -87,7 +88,7 @@ def _box_box_recover_witness(
     pos_out: wp.array[wp.vec3],
     normal_out: wp.array[wp.vec3],
 ):
-    feature = collision_primitive_bwd._primitive_witness(
+    _, feature = collision_primitive_bwd._primitive_witness(
         positions_in[0],
         quaternions_in[0],
         positions_in[1],
@@ -98,6 +99,7 @@ def _box_box_recover_witness(
         GeomType.BOX,
         reference_pos,
         reference_dist,
+        wp.mat33(),
         margin,
     )
     dist, pos, normal = collision_primitive_bwd._box_box_from_witness(
@@ -144,6 +146,11 @@ def _capsule_box_miss_replay(
 
 class CollisionAdjointTest(parameterized.TestCase):
     """Contact distance, position and frame gradients match native geometry."""
+
+    def setUp(self):
+        super().setUp()
+        saved_rules = diff.RULES.copy()
+        self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
 
     @parameterized.named_parameters(
         ("reference_corners", 1.0, False, [96, 160, 144, 80]),
@@ -343,7 +350,7 @@ class CollisionAdjointTest(parameterized.TestCase):
         ),
     )
     def test_contact_geometry(self, nworld, case):
-        """Primitive contact pose gradients match native finite differences."""
+        """Compare the contact pose gradient to native finite differences."""
         name, first, second, pos0, pos1, euler0, euler1, size0, size1 = case
         first_geom = f'<geom type="{first}" size="{size0}"/>'
         if first == "plane":
@@ -461,7 +468,7 @@ class CollisionAdjointTest(parameterized.TestCase):
 
     @parameterized.parameters("unsupported_pair", "nativeccd")
     def test_collision_support(self, case):
-        """Rejects unsupported primitive pairs and collision modes before recording."""
+        """Reject unsupported contact pairs before recording."""
         first = (
             '<geom type="capsule" size=".1 .2"/>'
             if case == "unsupported_pair"
@@ -472,7 +479,7 @@ class CollisionAdjointTest(parameterized.TestCase):
             if case == "unsupported_pair"
             else '<geom type="box" size=".1 .2 .3"/>'
         )
-        _, _, m, _ = test_data.fixture(
+        mjm, _, m, d = test_data.fixture(
             xml=f"""
       <mujoco>
         <asset><mesh name="tetrahedron" vertex="0 0 0 .2 0 0 0 .2 0 0 0 .2"/></asset>
@@ -482,9 +489,10 @@ class CollisionAdjointTest(parameterized.TestCase):
             nconmax=8,
             njmax=32,
         )
+        out = mjw.make_data(mjm, nconmax=8, njmax=32)
         message = "capsule-mesh" if case == "unsupported_pair" else "nativeccd disabled"
-        with self.assertRaisesRegex(NotImplementedError, message):
-            collision_primitive_bwd.assert_collision_supported(m)
+        with self.assertRaisesRegex(NotImplementedError, message), wp.Tape():
+            mjw.step(m, d, out)
 
 
 if __name__ == "__main__":
