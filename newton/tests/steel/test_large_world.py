@@ -537,6 +537,64 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertLess(np.max(np.linalg.norm(poses[:, :3] - anchors, axis=1)), 0.01)
         self.assertLess(poses[-1, 2], -0.9)
 
+    def test_retarget_carton(self):
+        """Two grippers can exchange articulated payloads and share one under graph replay."""
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                self._check_retarget_carton(device)
+
+    def _check_retarget_carton(self, device):
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(5):
+            link = b.add_link()
+            b.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+            b.add_articulation([b.add_joint_revolute(-1, link, axis=(0.0, 0.0, 1.0))])
+        j = b.add_joint_d6(0, 2, collision_filter_parent=False)
+        k = b.add_joint_d6(1, 3, collision_filter_parent=False)
+        m = b.finalize(device=device)
+        opts = {"local_d6": True, "articulated_contact_response": "propagation"}
+        for invalid in ({0: [2]}, {j: [0]}, {j: [-1]}, {k: [m.articulation_count]}):
+            with self.assertRaisesRegex(ValueError, "local_d6_child_trees"):
+                SolverSteel(m, local_d6_child_trees=invalid, **opts)
+        solver = SolverSteel(m, local_d6_child_trees={j: [3], k: [2]}, iterations=16, **opts)
+        state, out = m.state(), m.state()
+        control = m.control()
+        forces = np.zeros((5, 6), np.float32)
+        forces[0, 5] = m.body_inertia.numpy()[0, 2, 2]
+        state.body_f.assign(forces)
+        pairs = np.zeros((m.joint_count, 2), np.int32)
+        pairs[[j, k]] = [[0, 2], [1, 3]]
+        targets = wp.array(pairs, dtype=wp.vec2i, device=device)
+
+        def step():
+            status = solver.set_local_joint_endpoints(state, targets)
+            solver.step(state, out, control, None, 0.01)
+            return status
+
+        status = step()
+        if device.is_cuda:
+            with wp.ScopedCapture(device=device) as capture:
+                status = step()
+        for left, right in ((3, 2), (3, 3), (2, 3), (4, 2)):
+            pairs[[j, k], 1] = [left, right]
+            targets.assign(pairs)
+            if device.is_cuda:
+                wp.capture_launch(capture.graph)
+            else:
+                status = step()
+            np.testing.assert_array_equal(status.numpy()[[j, k]], [left != 4, True])
+            group = [0] if left == 4 else [0, left, 1] if left == right else [0, left]
+            expected = np.zeros(5)
+            expected[group] = 0.01 / len(group)
+            np.testing.assert_allclose(out.body_qd.numpy()[:, 5], expected, atol=2e-6)
+
+        # Even a reserved destination must be live before accepting its load.
+        active = wp.array([True, True, True, False, True], dtype=bool, device=device)
+        solver.set_articulation_activity(state, active)
+        pairs[j, 1] = 3
+        targets.assign(pairs)
+        self.assertFalse(solver.set_local_joint_endpoints(state, targets).numpy()[j])
+
     def test_retarget_gripper(self):
         """Reattach a robot to another product and discard hinge turns when the product is recycled."""
         for device in wp.get_devices():

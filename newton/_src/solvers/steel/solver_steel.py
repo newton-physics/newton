@@ -7,9 +7,10 @@ import os
 import re
 import warnings
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import cache
+from types import MappingProxyType
 from typing import Literal
 
 import numpy as np
@@ -2186,6 +2187,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     friction_anchor_beta = _ConstructionOption()
     reuse_kinematics = _ConstructionOption()
     local_d6 = _ConstructionOption()
+    local_d6_child_trees = _ConstructionOption()
     contact_hertz = _ConstructionOption()
     contact_damping_ratio = _ConstructionOption()
     contact_regularization = _ConstructionOption()
@@ -2399,6 +2401,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         double_buffer: bool = False,
         friction_anchor_beta: float | None = None,
         local_d6: bool = False,
+        local_d6_child_trees: Mapping[int, Iterable[int]] | None = None,
         contact_hertz: float | None = None,
         contact_damping_ratio: float = 1.0,
         contact_regularization: float = 0.0,
@@ -2685,6 +2688,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Includes unowned revolute joints and closures between links of the same tree.
                 Supports separate trees in a world, including free bodies and world anchors.
                 Tree-owned D6 joints retain their generalized coordinates.
+            local_d6_child_trees: Experimental mapping from standalone joint indices to additional
+                child articulation indices in the same world. Use with :meth:`set_local_joint_endpoints`
+                to move a grasp between articulated payloads. Each joint reserves its original
+                tree and all alternatives during coloring and impulse propagation. Keep candidate
+                lists small. Free bodies already support reassignment without reservations.
             contact_hertz: Experimental upper bound on contact frequency [Hz].
                 Applies to closed fixed-normal contacts. Caps frequency by the timestep and sweep count.
                 Keeps joint bias, rebound and speculative contacts independent. Requires positive iterations
@@ -3426,6 +3434,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_distance_limit_plan(model)
         self._build_mimic_plan(model)
         self._local_d6 = bool(local_d6)
+        self._local_d6_child_trees = (
+            MappingProxyType({j: tuple(trees) for j, trees in local_d6_child_trees.items()})
+            if local_d6_child_trees
+            else None
+        )
         self._local_joints = None
         self._slot_groups = None
         self._slot_arts = None
@@ -3433,6 +3446,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._local_d6 and articulated_contact_response != "propagation":
             raise ValueError("local_d6 requires propagation")
         self._build_connect_plan(model)
+        if self._local_d6_child_trees and self._local_joints is None:
+            raise ValueError("local_d6_child_trees requires standalone joints and local_d6=True")
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
             self._requested_dense_max_constraints = self._auto_articulation_constraint_max(model)
@@ -4316,7 +4331,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Call after applying membership and before collision. Each free endpoint
         may move to another active free body in the same world. A link may move
-        within its own tree. World anchors stay fixed. The original joint frames,
+        within its own tree. A child link may also move to a tree reserved
+        with ``local_d6_child_trees``. World anchors stay fixed. The original joint frames,
         drives, limits and collision exclusions remain in effect. Use a dedicated
         model and author movable attachments with ``collision_filter_parent=False``.
 

@@ -3,6 +3,7 @@
 
 """Standalone maximal D6 constraints for Steel's propagation sweep."""
 
+import operator
 from functools import cache
 
 import warp as wp
@@ -371,6 +372,8 @@ def _allowed(
 @wp.kernel
 def _rebind(
     joints: wp.array[int],
+    offsets: wp.array[int],
+    candidates: wp.array[int],
     endpoints: wp.array[wp.vec2i],
     owners: wp.array[int],
     free: wp.array[int],
@@ -391,11 +394,15 @@ def _rebind(
     if endpoints:
         new_a = endpoints[j][0]
         new_b = endpoints[j][1]
-        ok = (
-            new_a != new_b
-            and _allowed(a, new_a, owners, free, world, active)
-            and _allowed(b, new_b, owners, free, world, active)
-        )
+        child_ok = _allowed(b, new_b, owners, free, world, active)
+        if not child_ok and offsets and new_b >= 0 and new_b < owners.shape[0]:
+            if not active or active[new_b] != 0:
+                i = wp.tid()
+                for k in range(offsets[i], offsets[i + 1]):
+                    if owners[new_b] == candidates[k]:
+                        child_ok = True
+                        break
+        ok = new_a != new_b and child_ok and _allowed(a, new_a, owners, free, world, active)
         accepted[j] = ok
         if ok:
             if a == new_a and b == new_b:
@@ -651,6 +658,29 @@ class LocalD6:
         # Propagate a color before solving another joint on the same tree.
         # This serializes dependent links, including closures with shared ancestors.
         resources = [(int(owner[a]) if a >= 0 else -1, int(owner[b])) for a, b in pairs]
+        # Reserve the entire possible write set so payload changes cannot
+        # introduce a tree conflict or require rebuilding a captured schedule.
+        targets = solver.local_d6_child_trees
+        if targets:
+            positions = {j: i for i, j in enumerate(indices)}
+            for joint, trees in targets.items():
+                if joint not in positions:
+                    raise ValueError("local_d6_child_trees keys must be standalone joint indices")
+                i = positions[joint]
+                parent, child = resources[i]
+                choices = tuple(dict.fromkeys((child, *(operator.index(tree) for tree in trees))))
+                if any(
+                    art < 0
+                    or art >= m.articulation_count
+                    or art == parent
+                    or plan.is_free_rigid[art]
+                    or plan.articulation_world[art] != plan.articulation_world[child]
+                    for art in choices
+                ):
+                    raise ValueError(
+                        "local_d6_child_trees requires non-free child trees distinct from the parent in the same world"
+                    )
+                resources[i] = (parent, *choices)
         groups = color_constraints(resources)
         # A free hub with many offset loads can amplify position error if every
         # sweep visits the spokes in the same order. Mirror the second half of
@@ -668,6 +698,16 @@ class LocalD6:
                     trees.setdefault(int(plan.response_dof_count[art]), []).append(art)
             self.schedule.append((len(ordered), len(group), trees))
             ordered.extend(sorted(group, key=lambda i: islands[resources[i][1]]))
+        self.offsets = self.candidates = None
+        if targets:
+            offsets = [0]
+            candidates = []
+            for i in ordered:
+                if len(resources[i]) > 2:
+                    candidates.extend(resources[i][1:])
+                offsets.append(len(candidates))
+            self.offsets = wp.array(offsets, dtype=int, device=m.device)
+            self.candidates = wp.array(candidates, dtype=int, device=m.device)
         loops = {}
         for i, idx in enumerate(ordered):
             a, b = pairs[idx]
@@ -710,6 +750,8 @@ class LocalD6:
             dim=len(self.joints),
             inputs=[
                 self.joints,
+                self.offsets,
+                self.candidates,
                 endpoints,
                 s._body_to_articulation,
                 s._is_free_rigid,

@@ -115,6 +115,16 @@ in its world. A tree endpoint can move within that tree. World anchors stay
 fixed. A rejected assignment disables that joint. Enable it again only
 after checking the returned mask.
 
+If a gripper picks up articulated products, reserve their articulation
+indices at construction. For example, a grasp authored against the first
+carton can also pick up a carton with hinged flaps in articulation 7
+by passing ``local_d6_child_trees={grasp_joint: [7]}``. At runtime supply
+the desired child **body** index in the endpoint pair. The original child
+tree stays available. All choices must be in the same world and distinct
+from the parent tree. Use this option only for articulated children.
+The solver includes all reserved trees in coloring and propagation, so
+list only products the gripper can reach.
+
 Endpoint edits modify the model. Use a dedicated model, author these joints
 with ``collision_filter_parent=False``, and initialize the endpoint schedule
 before capturing the solve or include the edits in the graph. The scheduler
