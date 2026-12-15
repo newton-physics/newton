@@ -561,6 +561,25 @@ class TestSteelLargeWorld(unittest.TestCase):
             self.assertAlmostEqual(second.body_q.numpy()[:, 0].sum(), 0.0, places=6)
             first, second = second, first
 
+    def test_redundant_hinge(self):
+        # A float32 frame mismatch must not turn a duplicate planar hinge into a motor.
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        a, c = b.add_link(), b.add_link()
+        for body in (a, c):
+            b.add_shape_sphere(body, radius=0.1)
+        b.add_articulation(
+            [b.add_joint_revolute(-1, a, axis=newton.Axis.Z), b.add_joint_revolute(a, c, axis=newton.Axis.Z)]
+        )
+        tilt = wp.transform(wp.vec3(), wp.quat(1.0e-7, 1.0e-7, 0.0, 1.0))
+        b.add_joint_revolute(a, c, axis=newton.Axis.Z, parent_xform=tilt)
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                m = b.finalize(device=device)
+                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
+                first, second = m.state(), m.state()
+                solver.step(first, second, None, None, 1 / 480)
+                np.testing.assert_allclose(second.body_qd.numpy(), 0.0, atol=1.0e-5)
+
     def test_tree_closure(self):
         # Lock the inner rotation in a two-link chain. The joint reaction cannot
         # change the combined angular momentum about the common center.

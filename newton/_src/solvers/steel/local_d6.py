@@ -335,6 +335,19 @@ def _refine(
             for c in range(6):
                 b.ra[r, c] = propagation_tree_body_delta[b.parent, c]
                 b.rb[r, c] = propagation_tree_body_delta[b.child, c]
+        # On a planar linkage even the separate endpoint mobilities can be
+        # roundoff along a redundant axis. Use a relative floor within each
+        # physical unit so a tiny frame tilt cannot generate a huge impulse.
+        linear = float(0.0)
+        angular = float(0.0)
+        for r in range(6):
+            if wp.length_sq(wp.spatial_top(b.ja[r])) > 0.0:
+                linear = wp.max(linear, b.diagonal_scale[r])
+            else:
+                angular = wp.max(angular, b.diagonal_scale[r])
+        for r in range(6):
+            scale = wp.where(wp.length_sq(wp.spatial_top(b.ja[r])) > 0.0, linear, angular)
+            b.diagonal_scale[r] = wp.max(b.diagonal_scale[r], 0.01 * scale)
         blocks[i] = _factor(b)
 
 
