@@ -105,6 +105,34 @@ class TestSteelLargeWorld(unittest.TestCase):
                 self.assertEqual(a.body_qd.numpy()[1, 0], 0.0)
                 np.testing.assert_array_equal(solver._friction_patches.previous_q.numpy(), z.body_q.numpy())
 
+    def test_substep_patch_layout(self):
+        """Reuse the normal links and divided friction budget of a four-point patch."""
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.099), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                m = builder.finalize(device=device)
+                a, z = m.state(), m.state()
+                pipe = newton.CollisionPipeline(m)
+                contacts = pipe.contacts()
+                pipe.collide(a, contacts)
+                layouts = []
+                for steps in (1, 4):
+                    solver = SolverSteel(m, articulated_contact_response="propagation", substeps=steps)
+                    solver.step(a, z, None, contacts, steps / 480)
+                    count = int(solver._propagation_constraint_count.numpy()[0])
+                    self.assertGreater(count, 4)
+                    layouts.append(
+                        (
+                            solver._propagation_row_parent.numpy()[0, :count],
+                            solver._propagation_row_mu.numpy()[0, :count],
+                        )
+                    )
+                np.testing.assert_array_equal(layouts[0], layouts[1])
+                self.assertEqual([route for route, *_ in solver._patch_row_arrays()], [2])
+
     def test_substeps(self):
         """Prepared rows must follow separation and each substep must see the input forces."""
         for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):

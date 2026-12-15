@@ -10832,11 +10832,13 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _patch_row_arrays(self):
         """Yield ``(route, row_parent, row_mu, impulses)`` of each row family that can hold contact rows."""
-        yield 0, self._row_parent, self._row_mu, self._impulses
-        if self._has_free_rigid_bodies:
-            yield 1, self._mf_row_parent, self._mf_row_mu, self._mf_impulses
+        # Propagation takes all free pairs. Only same-tree contacts may stay dense.
+        if not self._propagation_active or self._has_dense_contact_candidates:
+            yield 0, self._row_parent, self._row_mu, self._impulses
         if self._propagation_active:
             yield 2, self._propagation_row_parent, self._propagation_row_mu, self._propagation_impulses
+        elif self._has_free_rigid_bodies:
+            yield 1, self._mf_row_parent, self._mf_row_mu, self._mf_impulses
 
     def _gather_warmstart(self, contacts: Contacts, route: int, dt: float) -> None:
         """Seed one row family's contact impulses (route 0 dense, 1 free-body, 2 propagation) from the previous step."""
@@ -11825,7 +11827,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if self._contact_warmstart:
                     self._gather_warmstart(contacts, route=2, dt=dt)
 
-            if mf_active:
+            if mf_active and not self._propagation_active:
                 wp.launch(
                     build_mf_contact_rows,
                     dim=contact_build_threads,
@@ -11882,7 +11884,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if self._contact_warmstart:
                     self._gather_warmstart(contacts, route=1, dt=dt)
 
-        if contacts is not None and contacts.rigid_contact_max > 0 and self._friction_anchors_enabled:
+        if (
+            not reuse_rows
+            and contacts is not None
+            and contacts.rigid_contact_max > 0
+            and self._friction_anchors_enabled
+        ):
             # Chain each region's normal rows and share the friction budget among the
             # anchors that received rows.
             for route, parents, mu, _impulses in self._patch_row_arrays():
@@ -13243,6 +13250,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._rebound_velocity_threshold,
                 recovery_phi,
                 self._rigid_body_max_depenetration_velocity,
+                reuse_rows,
             ],
             outputs=[
                 self._propagation_body_a,

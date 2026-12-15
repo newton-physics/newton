@@ -8735,6 +8735,7 @@ def build_propagation_contact_rows(
     restitution_velocity_threshold: float,
     recovery_phi: wp.array[float],
     rigid_body_max_depenetration_velocity: wp.array[float],
+    reuse_rows: bool,
     # outputs
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
@@ -8794,7 +8795,9 @@ def build_propagation_contact_rows(
         if recovery_phi and recovery_phi[c] <= 0.0:
             phi = recovery_phi[c]
             restitution = 0.0
-        mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode)
+        mu = float(0.0)
+        if not reuse_rows:
+            mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode)
         tangent0, tangent1 = contact_tangent_basis(normal)
         com_a = wp.vec3(0.0)
         com_b = wp.vec3(0.0)
@@ -8857,20 +8860,25 @@ def build_propagation_contact_rows(
                 for k in range(3):
                     propagation_J_b[world, row, k] = -d[k]
                     propagation_J_b[world, row, 3 + k] = -ang_b[k]
-            propagation_body_a[world, row] = response_body_a
-            propagation_body_b[world, row] = response_body_b
-            propagation_row_mu[world, row] = mu
+            if not reuse_rows:
+                # Patch links and the friction budget divided among anchors
+                # belong to the collision sample. Only geometry changes within it.
+                propagation_body_a[world, row] = response_body_a
+                propagation_body_b[world, row] = response_body_b
+                propagation_row_mu[world, row] = mu
+                if row_offset == 0:
+                    propagation_row_type[world, row] = PGS_CONSTRAINT_TYPE_CONTACT
+                    propagation_row_parent[world, row] = -1
+                else:
+                    propagation_row_type[world, row] = PGS_CONSTRAINT_TYPE_FRICTION
+                    propagation_row_parent[world, row] = slot
             if row_offset == 0:
-                propagation_row_type[world, row] = PGS_CONSTRAINT_TYPE_CONTACT
-                propagation_row_parent[world, row] = -1
                 propagation_phi[world, row] = phi
                 propagation_row_rebound_velocity[world, row] = rebound_velocity
                 propagation_row_max_depenetration_velocity[world, row] = contact_max_depenetration_velocity(
                     body_a, body_b, rigid_body_max_depenetration_velocity
                 )
             else:
-                propagation_row_type[world, row] = PGS_CONSTRAINT_TYPE_FRICTION
-                propagation_row_parent[world, row] = slot
                 propagation_phi[world, row] = friction_anchor_beta * friction_patches.phi[c][row_offset - 1]
                 propagation_row_rebound_velocity[world, row] = 0.0
             target = prescribed_relative_contact_target(
