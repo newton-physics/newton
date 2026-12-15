@@ -200,10 +200,9 @@ def test_compact_particle_quadrature(test, device):
     compact = _make_sparse_solver(model, 32, separate_worlds=separate, max_active_particle_count=3)
     reference, state = model.state(), model.state()
 
-    def advance():
-        for solver, current in ((full, reference), (compact, state)):
-            solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
-            solver.step(current, current, None, None, 0.001)
+    def advance(solver, current):
+        solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+        solver.step(current, current, None, None, 0.001)
 
     def fields(current):
         mpm = current.mpm
@@ -216,30 +215,36 @@ def test_compact_particle_quadrature(test, device):
             mpm.particle_Jp,
         )
 
-    advance()
+    advance(full, reference)
+    advance(compact, state)
     capture = None
     if wp.get_device(device).is_cuda and wp.is_mempool_enabled(device) and wp.is_conditional_graph_supported():
         with wp.ScopedCapture(device=device) as capture:
-            advance()
+            advance(compact, state)
 
     def replay(indices):
         activate(indices)
         if capture is None:
-            advance()
+            advance(compact, state)
         else:
             wp.capture_launch(capture.graph)
 
-    for indices in ([0, 6], [], [1, 4, 7]):
+    def compare_step(indices):
         replay(indices)
-        compact.check_sparse_grid_rebuild_status()
+        advance(full, reference)
         for actual, expected in zip(fields(state), fields(reference), strict=True):
             np.testing.assert_allclose(actual.numpy(), expected.numpy(), rtol=1e-6, atol=1e-6, equal_nan=False)
 
+    for indices in ([0, 6], [], [1, 4, 7]):
+        compare_step(indices)
+        compact.check_sparse_grid_rebuild_status()
+
+    # Skip the rejected step on the reference so the next comparison starts from the same state.
     before = [a.numpy().copy() for a in fields(state)]
     replay([0, 1, 4, 7])
     for actual, expected in zip(fields(state), before, strict=True):
         np.testing.assert_array_equal(actual.numpy(), expected)
-    replay([0, 6])
+    compare_step([0, 6])
     if separate:
         compact.reset(state, world_mask=wp.array([False, True, False], dtype=wp.bool, device=device), flags=0)
     with test.assertRaisesRegex(RuntimeError, "requires 4 slots"):

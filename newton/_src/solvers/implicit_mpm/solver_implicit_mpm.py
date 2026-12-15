@@ -2461,9 +2461,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         cleared for selected worlds. Grid-backed warm starts cannot be
         selectively cleared on a shared multi-world grid; use
         :attr:`Config.separate_worlds` or a full reset. A full reset clears
-        every warm-start field. Sparse-grid rebuild status is always cleared at
-        a valid reset boundary, and the previous-collider-pose cache is
-        refreshed from ``state``. When present, the final mask entry selects
+        every warm-start field. Each valid reset clears sparse-grid rebuild
+        status and refreshes the previous-collider-pose cache from ``state``.
+        Only a full reset (``world_mask=None``) clears particle capacity
+        overflow. Even a mask selecting every world preserves that error.
+        When present, the final mask entry selects
         global particle-backed history and collider poses whose world index is
         ``-1``.
 
