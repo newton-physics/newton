@@ -80,9 +80,7 @@ from .rigid_vbd_kernels import (
     RigidForceElementAdjacencyInfo,
     _count_body_particle_attachments_per_body,
     _fill_body_particle_attachments_per_body,
-    accumulate_body_body_contacts_per_body,
     accumulate_body_particle_attachments_per_body,
-    accumulate_body_particle_contacts_per_body,
     apply_body_truncation_ts,
     apply_rigid_soft_truncation,
     build_body_body_contact_lists,
@@ -709,7 +707,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 ``wp.config.deterministic`` mode. Body-particle contact forces
                 are accumulated per contact record with atomics in
                 ``NOT_GUARANTEED`` mode and gathered per particle without
-                atomics in every other mode.
+                atomics in every other mode. In ``RUN_TO_RUN`` mode, rigid
+                contact and particle reaction forces use fixed-order reductions
+                over the threads assigned to each body.
             enable_fast_math: Compile the particle kernels, the rigid body
                 solve, and the joint dual update with Warp's ``fast_math``
                 (approximate division and square root). Results change at the
@@ -1010,9 +1010,19 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         options = {"deterministic": effective_deterministic, "deterministic_max_records": 0}
         if integrates_rigid_bodies:
+            self._use_body_contact_partials = (
+                effective_deterministic == wp.DeterministicMode.RUN_TO_RUN and model.shape_count > 0
+            )
+            self._body_body_contact_kernel = rigid_vbd_kernels.create_accumulate_body_body_contacts_per_body(
+                partials=self._use_body_contact_partials
+            )
+            self._body_particle_contact_kernel = rigid_vbd_kernels.create_accumulate_body_particle_contacts_per_body(
+                partials=self._use_body_contact_partials
+            )
             rigid_modules = (
                 rigid_vbd_kernels,
-                accumulate_body_body_contacts_per_body.module,
+                self._body_body_contact_kernel.module,
+                self._body_particle_contact_kernel.module,
                 compute_rigid_contact_forces.module,
                 update_duals_body_body_contacts.module,
                 create_update_duals_body_body_contacts(False).module,
@@ -1423,6 +1433,21 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._body_particle_contact_threads = (
                 128 if self.device.is_cuda and model.particle_count // max(model.body_count, 1) >= 4096 else 4
             )
+            self._body_contact_outputs = [
+                self.body_forces,
+                self.body_torques,
+                self.body_hessian_ll,
+                self.body_hessian_al,
+                self.body_hessian_aa,
+            ]
+            self._body_contact_partials = None
+            if self._use_body_contact_partials:
+                # Both contact families reuse the largest color group's scratch.
+                largest = max((group.size for group in model.body_color_groups), default=0)
+                count = largest * max(self._body_particle_contact_threads, _NUM_CONTACT_THREADS_PER_BODY)
+                self._body_contact_partials = [
+                    wp.empty(count, dtype=field.dtype, device=self.device) for field in self._body_contact_outputs
+                ]
             self.body_particle_contact_counts = wp.zeros(model.body_count, dtype=wp.int32, device=self.device)
             self.body_particle_contact_indices = wp.zeros(
                 model.body_count * bp_pre_alloc, dtype=wp.int32, device=self.device
@@ -4594,7 +4619,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             # Accumulate body-particle contact forces/hessians for bodies in this color
             if model.particle_count > 0 and contacts is not None:
                 wp.launch(
-                    kernel=accumulate_body_particle_contacts_per_body,
+                    kernel=self._body_particle_contact_kernel,
                     dim=color_group.size * self._body_particle_contact_threads,
                     inputs=[
                         dt,
@@ -4627,21 +4652,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.body_particle_contact_indices,
                         contact_filter,
                     ],
-                    outputs=[
-                        self.body_forces,
-                        self.body_torques,
-                        self.body_hessian_ll,
-                        self.body_hessian_al,
-                        self.body_hessian_aa,
-                    ],
+                    outputs=self._body_contact_partials or self._body_contact_outputs,
                     block_dim=particle_contact_block_dim,
                     device=self.device,
                 )
+                if self._body_contact_partials is not None:
+                    self._combine_body_contact_partials(color_group, self._body_particle_contact_threads)
 
             # Accumulate body-body (rigid-rigid) contact forces and Hessians on bodies (per-body, per-color)
             if contacts is not None and model.shape_count > 0:
                 wp.launch(
-                    kernel=accumulate_body_body_contacts_per_body,
+                    kernel=self._body_body_contact_kernel,
                     dim=color_group.size * _NUM_CONTACT_THREADS_PER_BODY,
                     inputs=[
                         dt,
@@ -4678,16 +4699,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.body_body_contact_indices,
                         self.body_body_contact_bodies,
                     ],
-                    outputs=[
-                        self.body_forces,
-                        self.body_torques,
-                        self.body_hessian_ll,
-                        self.body_hessian_al,
-                        self.body_hessian_aa,
-                    ],
+                    outputs=self._body_contact_partials or self._body_contact_outputs,
                     block_dim=body_contact_block_dim,
                     device=self.device,
                 )
+                if self._body_contact_partials is not None:
+                    self._combine_body_contact_partials(color_group, _NUM_CONTACT_THREADS_PER_BODY)
 
             wp.launch(
                 kernel=self._solve_rigid_body_kernel,
@@ -4874,6 +4891,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 block_dim=self._rigid_joint_block_dim,
                 device=self.device,
             )
+
+    def _combine_body_contact_partials(self, group: wp.array[int], threads_per_body: int):
+        wp.launch(
+            rigid_vbd_kernels.combine_body_contact_partials,
+            dim=group.size,
+            inputs=[group, threads_per_body, *self._body_contact_partials],
+            outputs=self._body_contact_outputs,
+            device=self.device,
+        )
 
     def _export_contact_forces(
         self, state_in: State, state_out: State, contacts: Contacts, dt: float, contact_f: wp.array[wp.spatial_vector]

@@ -182,6 +182,11 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   contact order. The contacts are grouped by body with one integer sort per
   step, so the rigid-contact cost does not include sorting worst-case record
   buffers. Particle contacts and joints still use recorded atomics.
+- **VBD rigid contacts.** In ``RUN_TO_RUN`` mode each thread accumulates its
+  share of a body's contacts privately. One thread per body combines the partial
+  sums in lane order. Rigid contacts and particle reactions share storage sized
+  to the largest body color group. Replays made with a different summation
+  order can diverge over time.
 - **Memory.** Record buffers are sized for the worst case and stay allocated for
   the lifetime of a captured graph.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
