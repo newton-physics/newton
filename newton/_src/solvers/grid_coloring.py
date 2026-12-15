@@ -3,6 +3,8 @@
 
 """Deterministic grid-wide matchings for a single large, dynamic pair graph."""
 
+import functools
+
 import warp as wp
 
 from ..geometry.utils import WARP_DETERMINISM_OFF, _scan_scratch_size, scan_with_total
@@ -310,7 +312,10 @@ class GridColoring:
             self.groups.zero_()
             args = [n, ids, left, right, widths, self.stride, self.keys, self.values, slots]
             wp.launch(_encode_pairs, dim=self.capacity, inputs=args, device=self.device)
-            wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity)
+            # Include the exclusive upper bound so all-ones padding sorts last
+            # even when the pair key space is exactly a power of two.
+            pair_bits = (self.stride**2 * self.capacity).bit_length()
+            wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity, end_bit=pair_bits)
             wp.launch(_collect_pairs, dim=self.capacity, inputs=[*args, self.groups, self.members], device=self.device)
             n = self.groups
         a = self.queues[0]
@@ -381,19 +386,23 @@ class GridColoring:
         # A small number of colors handles most pair graphs. Skip the remaining
         # launches on device when the queue empties. Outside a Warp capture,
         # capture_if would instead synchronize the host.
-        if self.colors > 64 and self._conditional():
-            match_range(0, 64)
-            middle = min(128, self.colors)
-            wp.capture_if(self.counts[64:65], on_true=lambda: match_range(64, middle))
-            if middle < self.colors:
-                wp.capture_if(self.counts[middle : middle + 1], on_true=lambda: match_range(middle, self.colors))
+        if self.colors > 16 and self._conditional():
+            match_range(0, 16)
+            start = 16
+            while start < self.colors:
+                stop = min(2 * start, self.colors) if start < 128 else self.colors
+                wp.capture_if(self.counts[start : start + 1], on_true=functools.partial(match_range, start, stop))
+                start = stop
         else:
             match_range(0, self.colors)
         if compact:
             wp.utils.array_scan(self.histogram, offsets, inclusive=False)
         else:
             wp.launch(_boundaries, dim=self.colors + 2, inputs=[self.counts, offsets], device=self.device)
-        wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity)
+        # The 42 low bits hold width and ID. Include the overflow color
+        # and keep the all-ones sentinel strictly above it.
+        order_bits = 42 + (self.colors + 1).bit_length()
+        wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity, end_bit=order_bits)
         wp.launch(
             _widths,
             dim=self.capacity,
