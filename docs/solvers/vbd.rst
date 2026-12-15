@@ -187,14 +187,15 @@ and Dahl hysteresis act independently.
 
 Create a shared material with :meth:`~newton.ModelBuilder.add_rod_material`.
 Matching slots in ``relaxation_time`` [s] and the bend, twist and stretch
-coefficients define up to four branches. For each mode, give a stiffness ratio
-or an absolute branch rigidity (N·m² in bend and twist, N in stretch). A ratio
-multiplies the joint's equilibrium stiffness and can exceed one; for Prony
-coefficients :math:`g_i` given as fractions of the instantaneous stiffness,
-use :math:`g_i / (1 - \sum_j g_j)` when the equilibrium stiffness is positive.
-A rigidity is divided by the joint's dual rest length, like the section
-rigidities of :class:`~newton.Rod`, and also works when the equilibrium
-stiffness is zero.
+ratios define up to four branches. For each mode with positive equilibrium
+stiffness :math:`k`, set the ratio to :math:`k_b / k`. Ratios can exceed one.
+Changing :math:`k` scales the branch stiffness with it. For Prony coefficients
+:math:`g_i` given as fractions of the instantaneous stiffness, use
+:math:`g_i / (1 - \sum_j g_j)`.
+
+A mode with zero equilibrium stiffness has no relaxation. A weak equilibrium
+spring with a large ratio can approximate full relaxation over a short test,
+but the spring still resists deformation after a long hold.
 
 VBD requires equal X and Y bending stiffness and damping, including after edits to
 ``model.joint_target_ke`` and ``model.joint_target_kd``. The bending ratio scales
@@ -234,12 +235,6 @@ The flat arrays on the model store one row per material. For example,
 ``model.joint_rod_material_id`` selects a material for each joint (-1 for none).
 Joints that share a material keep independent histories.
 :meth:`~newton.ModelBuilder.add_joint_rod` also accepts ``rod_material_id``.
-Binding with :meth:`~newton.ModelBuilder.add_rod` records half the sum of the
-two adjacent segment rest lengths in ``model.joint_rod_dual_length``. For a manually
-assembled joint, pass ``dual_length`` to
-:meth:`~newton.ModelBuilder.add_joint_rod`; for a joint first bound after
-finalization, set its length before using Dahl curvature or an absolute branch
-rigidity.
 
 :meth:`~newton.ModelBuilder.add_usd` reads the same settings from the material
 bound with ``rel material:binding:physics = </CableMaterial>``, at USD default
@@ -256,34 +251,29 @@ time:
    }
 
 Apply both material APIs. Use ``newton:curvesTwistRelaxationRatio`` or
-``newton:curvesStretchRelaxationRatio`` for twist or axial stretch, and
-``newton:curvesBendRelaxationStiffness``, ``newton:curvesTwistRelaxationStiffness``
-or ``newton:curvesStretchRelaxationStiffness`` for a branch rigidity, in the
-units of the corresponding ``physics:curves*Stiffness`` property. For Dahl
-hysteresis, author ``newton:curvesDahlMaxPersistentCurvature`` and
-``newton:curvesDahlTransitionCurvature`` in radians per stage distance unit.
+``newton:curvesStretchRelaxationRatio`` for twist or axial stretch.
 With a ``newton-usd-schemas`` release that does not define these properties,
-declare the relaxation properties as ``custom float4`` and the two Dahl
-curvatures as ``custom float``. For welded cables, see
+declare the relaxation properties as ``custom float4``. For welded cables, see
 :ref:`how a welded cable selects its material and joint attributes
 <usd_cable_joint_attributes>`.
 
 **Live edits and CUDA graphs.** After editing an enabled model, call
 ``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
-outside CUDA graph capture. The flag covers shared coefficients, joint bindings
-and per-joint Dahl angles registered with ``SolverVBD.register_custom_attributes(builder)``.
-Existing graphs replay with the updated coefficients.
+outside CUDA graph capture. The flag covers shared relaxation coefficients
+and joint bindings. Existing graphs replay with the updated coefficients.
 To enable relaxation or Dahl friction that was inactive at solver construction,
 create a new :class:`~newton.solvers.SolverVBD` and recapture graphs. If no joint
 had an active relaxation branch at model finalization, also rebuild the model to
-allocate State history. When replaying a standalone CUDA graph with an odd number
+allocate State history. A solver constructed without active relaxation does
+not update reserved history. For a stress-free start, call
+``solver.reset_relaxation_history(state)`` on the new solver before stepping.
+When replaying a standalone CUDA graph with an odd number
 of substeps, use ``state_0.assign(state_1)`` instead of swapping the States after
 the final substep so the next replay reads the current history.
 
 **State history and restarts.** Register VBD attributes before finalizing the builder.
 A bound branch reserves the two experimental State attributes when it has a
-positive time and rigidity, or a positive time and ratio on a mode with
-positive equilibrium stiffness.
+positive relaxation time and a positive ratio on a mode with positive equilibrium stiffness.
 ``state.vbd.relaxation_history[joint][branch, component]`` (``wp.mat44d``) stores
 the viscous deformation of each branch: components 0 to 3 hold bend x and y
 [dimensionless], twist [rad] and axial extension [m].

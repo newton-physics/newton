@@ -124,12 +124,8 @@ rod joint properties that Kamino supports.
 Only :class:`~newton.solvers.SolverVBD` supports rod stress relaxation and Dahl
 hysteresis. VBD accepts :ref:`per-joint Dahl coefficients <vbd-cable-inputs>` in
 radians. The experimental :meth:`~newton.ModelBuilder.add_rod_material` method can
-share Dahl curvatures in rad/m and relaxation coefficients across rods.
-See :ref:`vbd-cable-relaxation`.
-
-Dahl curvature and absolute relaxation rigidity use the joint's *dual rest length*.
-For each generated joint, including at a fork, this is half the sum of its two
-segments' rest lengths. Relaxation ratios scale the joint's equilibrium stiffness directly.
+share relaxation coefficients across rods. Relaxation ratios scale each joint's
+equilibrium stiffness directly. See :ref:`vbd-cable-relaxation`.
 
 In :class:`newton.Rod`, ``points`` and ``quaternions`` define the initial
 centerline and segment orientations. Optional ``rest_points`` and

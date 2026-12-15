@@ -667,10 +667,10 @@ def test_affine_rod_material_support(test, device):
     rod = newton.Rod.create_straight(
         start=wp.vec3(0.0), direction=wp.vec3(1.0, 0.0, 0.0), length=0.2, segment_count=2, radius=0.01
     )
-    builder.add_rod(rod=rod, rod_material_id=material, stretch_stiffness=0.0)
+    builder.add_rod(rod=rod, rod_material_id=material, stretch_stiffness=1.0e3)
     model = builder.finalize(device=device)
     affine = solver_type(model, dynamics=solver_type.Dynamics.AFFINE_BODY)
-    model.rod_material_stretch_relaxation_rigidity.fill_(wp.vec4(2.0, 0.0, 0.0, 0.0))
+    model.rod_material_stretch_relaxation_ratio.fill_(wp.vec4(2.0, 0.0, 0.0, 0.0))
     flags = newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES
     with test.assertRaisesRegex(ValueError, "rod joints with stress relaxation"):
         affine.notify_model_changed(flags)

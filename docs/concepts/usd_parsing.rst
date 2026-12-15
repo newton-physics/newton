@@ -302,14 +302,12 @@ The first release deliberately supports a narrow, predictable set of inputs:
     force times time; bend and twist use force times distance squared and force times distance
     squared times time. Newton damping requires the base
     ``PhysicsCurvesDeformableMaterialAPI``; without it, the damping is ignored.
-    With both material APIs, cables also support :ref:`rod relaxation and Dahl hysteresis
-    <vbd-cable-relaxation>`, read at USD default time. With a ``newton-usd-schemas`` release that
-    does not define these properties, author relaxation properties as ``custom float4`` and Dahl
-    curvatures as ``custom float``. The importer logs and skips those coefficients if the base
-    API is missing. As for structural stiffness and damping, a malformed rod property is logged
-    and treated as unauthored. An invalid component drops the entire ``float4``. Other properties
-    still apply. Positive values for both ratio and absolute stiffness on the same branch and mode
-    raise ``ValueError``, as in :meth:`~newton.ModelBuilder.add_rod_material`.
+    With both material APIs, the importer reads :ref:`rod relaxation <vbd-cable-relaxation>`
+    at USD default time. If your ``newton-usd-schemas`` release lacks these properties, author
+    the relaxation times and the bend, twist and stretch ratios as ``custom float4`` values.
+    The importer logs and skips these properties if the base API is missing. An invalid
+    component causes the importer to log and skip the entire ``float4``. Other properties
+    still apply.
   * For surfaces, ``physics:surfaceStretchStiffness`` and
     ``physics:surfaceBendStiffness`` map directly to Newton's isotropic membrane and bending
     modes. An unauthored structural mode is derived independently from the shared isotropic
@@ -636,9 +634,9 @@ independent of any solver. Cable and cloth entries expose validated authored ``m
 and ``resolved_density``; valid geometry ``masses`` / ``thicknesses`` arrays are preserved under
 ``simulation`` with their element type. The volume entry exposes ``resolved_density`` and typed
 masses (a volume material's ``youngsModulus`` / ``poissonsRatio`` are applied to the built soft
-body and not repeated there). Each cable's ``material`` includes its authored stiffness, damping,
-relaxation and Dahl properties, even when another curve represents its welded graph. Keys omit
-the USD namespace; for example, ``curvesRelaxationTime`` holds a four-float tuple.
+body and not repeated there). Each cable's ``material`` includes its authored stiffness, damping
+and relaxation properties, even when another curve represents its welded graph. Keys omit
+the USD namespace. For example, ``curvesRelaxationTime`` holds a four-float tuple.
 A cloth entry also keeps moduli its isotropic membrane cannot express. This lets another solver
 rebuild the supported state without re-parsing the stage.
 A cable entry carries a ``graph_component`` identifier only when the curve was welded into a rod

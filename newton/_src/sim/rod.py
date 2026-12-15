@@ -28,12 +28,6 @@ ROD_MATERIAL_ATTRIBUTES = {
     "bend_relaxation_ratio": "newton:curvesBendRelaxationRatio",
     "twist_relaxation_ratio": "newton:curvesTwistRelaxationRatio",
     "stretch_relaxation_ratio": "newton:curvesStretchRelaxationRatio",
-    # USD calls a section rigidity a stiffness, as in physics:curvesBendStiffness.
-    "bend_relaxation_rigidity": "newton:curvesBendRelaxationStiffness",
-    "twist_relaxation_rigidity": "newton:curvesTwistRelaxationStiffness",
-    "stretch_relaxation_rigidity": "newton:curvesStretchRelaxationStiffness",
-    "dahl_max_persistent_curvature": "newton:curvesDahlMaxPersistentCurvature",
-    "dahl_transition_curvature": "newton:curvesDahlTransitionCurvature",
 }
 
 
@@ -42,28 +36,11 @@ def _rod_material_response_active(
     dofs: np.ndarray,
     mode: str,
     enabled: np.ndarray,
-    *,
-    relaxation: tuple[np.ndarray, np.ndarray] | None = None,
-    material_ids: np.ndarray | None = None,
 ) -> bool:
-    """Whether a bound material can produce a force or moment in the requested mode.
-
-    For Dahl, select joints with both curvatures positive. For relaxation, select branches with
-    positive time and supply their (ratio, rigidity), indexed by material when material_ids is given.
-    External integrators may distinguish bend X and Y.
-    """
-    if relaxation is not None:
-        ratio, rigidity = relaxation
-        absolute = np.any(enabled & (rigidity > 0.0), axis=1)
-        enabled = np.any(enabled & (ratio > 0.0), axis=1)
-        if material_ids is not None:
-            absolute = absolute[material_ids]
-            enabled = enabled[material_ids]
-        if np.any(absolute):
-            return True
+    """Only zero stiffness disables an enabled axis. External integrators may distinguish bend X and Y."""
     selected = dofs[enabled]
-    axes = {"stretch": (2,), "bend": (3, 4), "twist": (5,), "dahl": (3, 4, 5)}[mode]
-    return any(np.any(stiffness[selected + axis] > 0.0) for axis in axes)
+    axes = {"stretch": (2,), "bend": (3, 4), "twist": (5,)}[mode]
+    return any(np.any(stiffness[selected + axis] != 0.0) for axis in axes)
 
 
 def _rod_material_features(model: Model, rod_joints: np.ndarray, qd_start: np.ndarray | None = None) -> list[str]:
@@ -78,63 +55,42 @@ def _rod_material_features(model: Model, rod_joints: np.ndarray, qd_start: np.nd
         return []
 
     indices = indices[bound]
+    branches = model.rod_material_relaxation_time.numpy() > 0.0
+    if not branches.any(axis=1)[indices].any():
+        return []
     if qd_start is None:
         qd_start = model.joint_qd_start.numpy()
     dofs = qd_start[rod_joints[bound]]
     equilibrium = model.joint_target_ke.numpy()
-    features = []
-    dahl = (model.rod_material_dahl_max_persistent_curvature.numpy() > 0.0) & (
-        model.rod_material_dahl_transition_curvature.numpy() > 0.0
-    )
-    if _rod_material_response_active(equilibrium, dofs, "dahl", dahl[indices]):
-        features.append("rod joints with Dahl hysteresis")
-    branches = model.rod_material_relaxation_time.numpy() > 0.0
-    if np.any(np.any(branches, axis=1)[indices]):
-        for mode in ("stretch", "bend", "twist"):
-            ratio = getattr(model, f"rod_material_{mode}_relaxation_ratio").numpy()
-            rigidity = getattr(model, f"rod_material_{mode}_relaxation_rigidity").numpy()
-            if _rod_material_response_active(
-                equilibrium, dofs, mode, branches, relaxation=(ratio, rigidity), material_ids=indices
-            ):
-                features.append("rod joints with stress relaxation")
-                break
-    return features
+    for mode in ("stretch", "bend", "twist"):
+        ratio = getattr(model, f"rod_material_{mode}_relaxation_ratio").numpy()
+        enabled = np.any(branches & (ratio > 0.0), axis=1)
+        if _rod_material_response_active(equilibrium, dofs, mode, enabled[indices]):
+            return ["rod joints with stress relaxation"]
+    return []
 
 
 def _normalize_rod_material(values: dict) -> dict:
     """Validate a material before its table row or any rod joint is created."""
-    normalized = {
-        name: _normalize_rod_material_value(name, value) for name, value in values.items() if value is not None
-    }
-    _validate_rod_relaxation_branches(normalized)
-    return normalized
+    return {name: _normalize_rod_material_value(name, value) for name, value in values.items() if value is not None}
 
 
-def _normalize_rod_material_value(name: str, value) -> float | wp.vec4:
-    """Convert one authored coefficient to the scalar or four-branch material storage type."""
+def _normalize_rod_material_value(name: str, value) -> wp.vec4:
+    """Validate and convert the four branch values for one relaxation coefficient."""
     if name not in ROD_MATERIAL_ATTRIBUTES:
         raise ValueError(f"Unknown rod material coefficient {name!r}")
-    scalar = name.startswith("dahl_")
     try:
         array = np.asarray(value, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name} must contain finite, nonnegative float32 values") from exc
-    if array.shape != (() if scalar else (4,)):
-        raise ValueError(f"{name} must be a scalar" if scalar else f"{name} must contain four branch values")
+    if array.shape != (4,):
+        raise ValueError(f"{name} must contain four branch values")
     if not np.all(np.isfinite(array) & (array >= 0.0) & (array <= np.finfo(np.float32).max)):
         raise ValueError(f"{name} must contain finite, nonnegative float32 values")
-    return float(np.float32(array)) if scalar else wp.vec4(*array)
-
-
-def _validate_rod_relaxation_branches(values: dict, property_names: dict[str, str] | None = None) -> None:
-    """Reject two stiffness inputs for the same branch, naming them as the caller authored them."""
-    for mode in ("bend", "twist", "stretch"):
-        ratio_name, rigidity_name = f"{mode}_relaxation_ratio", f"{mode}_relaxation_rigidity"
-        ratio, rigidity = values.get(ratio_name), values.get(rigidity_name)
-        if ratio is not None and rigidity is not None and np.any((np.asarray(ratio) > 0) & (np.asarray(rigidity) > 0)):
-            if property_names is not None:
-                ratio_name, rigidity_name = property_names[ratio_name], property_names[rigidity_name]
-            raise ValueError(f"Use either {ratio_name} or {rigidity_name} for each branch.")
+    # Zero disables a branch, so a positive input must survive conversion.
+    if np.any((array > 0.0) & (array.astype(np.float32) == 0.0)):
+        raise ValueError(f"{name} must not round a positive branch value to zero in float32")
+    return wp.vec4(*array)
 
 
 def _validate_nonnegative_float(name: str, value: float) -> float:

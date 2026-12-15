@@ -351,18 +351,16 @@ class TestSolverKaminoRods(NewtonTestCase):
             SolverKamino(model, config=_make_config("lox"))
 
     def test_rod_material_compatibility(self):
-        """Reject active Dahl and relaxation response on a bound rod at construction and on reassignment."""
+        """Reject active rod relaxation at construction and after material reassignment."""
         builder = newton.ModelBuilder()
         branch = (1.0, 0.0, 0.0, 0.0)
         inactive = builder.add_rod_material(
             relaxation_time=branch,
             stretch_relaxation_ratio=(0.0, 1.0, 0.0, 0.0),
             twist_relaxation_ratio=branch,
-            dahl_max_persistent_curvature=1.0,
         )
-        dahl = builder.add_rod_material(dahl_max_persistent_curvature=1.0, dahl_transition_curvature=0.5)
+        bend = builder.add_rod_material(relaxation_time=branch, bend_relaxation_ratio=branch)
         ratio = builder.add_rod_material(relaxation_time=branch, stretch_relaxation_ratio=branch)
-        rigidity = builder.add_rod_material(relaxation_time=branch, twist_relaxation_rigidity=branch)
         rod = newton.Rod.create_straight(
             start=(0.0, 0.0, 0.0), direction=(0.0, 0.0, 1.0), length=1.0, segment_count=2, radius=0.01
         )
@@ -372,26 +370,18 @@ class TestSolverKaminoRods(NewtonTestCase):
         solver = SolverKamino(model, config=config)
 
         indices = model.joint_rod_material_id.numpy()
-        for material, feature in (
-            (dahl, "Dahl hysteresis"),
-            (ratio, "stress relaxation"),
-            (rigidity, "stress relaxation"),
-        ):
-            with self.subTest(feature=feature, material=material):
-                indices[joints] = material
-                model.joint_rod_material_id.assign(indices)
-                with self.assertRaisesRegex(ValueError, feature):
-                    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-                with self.assertRaisesRegex(ValueError, feature):
-                    SolverKamino(model, config=config)
+        indices[joints] = ratio
+        model.joint_rod_material_id.assign(indices)
+        with self.assertRaisesRegex(ValueError, "stress relaxation"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
-        # Kamino constrains bend X and Y separately: stiffness on Y alone keeps Dahl active.
-        indices[joints] = dahl
+        # Kamino constrains bend X and Y separately. Stiffness on Y alone enables the bend ratio.
+        indices[joints] = bend
         model.joint_rod_material_id.assign(indices)
         stiffness = model.joint_target_ke.numpy().copy()
         stiffness[model.joint_qd_start.numpy()[joints] + 3] = 0.0
         model.joint_target_ke.assign(stiffness)
-        with self.assertRaisesRegex(ValueError, "Dahl hysteresis"):
+        with self.assertRaisesRegex(ValueError, "stress relaxation"):
             SolverKamino(model, config=config)
 
     def test_twist_damping_crosses_both_principal_branches(self):

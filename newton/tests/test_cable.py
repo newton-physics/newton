@@ -6018,8 +6018,6 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
     test.assertEqual(len(joints), 2)
     model = builder.finalize(device="cpu")
     np.testing.assert_array_equal(model.joint_rod_material_id.numpy()[joints], 0)
-    # The two generated joints connect the first unit segment to the other two arms.
-    np.testing.assert_array_equal(model.joint_rod_dual_length.numpy()[joints], (1.0, 2.0))
     for joint in joints:
         dof_start = builder.joint_qd_start[joint]
         np.testing.assert_allclose(
@@ -6046,13 +6044,9 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
     )
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     with test.assertWarnsRegex(UserWarning, "retain every cycle adjacency joint") as caught:
-        bodies, joints = builder.add_rod(rod=cycle_graph, rod_material_id=builder.add_rod_material())
+        bodies, joints = builder.add_rod(rod=cycle_graph)
     test.assertEqual((len(bodies), len(joints)), (3, 2))
     test.assertEqual(caught.filename, __file__)
-    # Each joint that a wrapped cycle keeps pairs two segments uniquely.
-    np.testing.assert_allclose(
-        builder.finalize(device="cpu").joint_rod_dual_length.numpy()[joints], (1.0, 0.5 + 0.5**0.5), rtol=1.0e-6
-    )
 
 
 def _split_cable_twist_damping_is_continuous_across_branch_cut(test, device):
@@ -7080,8 +7074,10 @@ class TestCable(unittest.TestCase):
         """Share a material across rod joints, remap replica indices, and preserve unassigned roots."""
         builder = newton.ModelBuilder()
         tau = (0.5, 0.0, 0.0, 0.0)
-        with self.assertRaisesRegex(ValueError, "bend_relaxation_ratio or bend_relaxation_rigidity"):
-            builder.add_rod_material(bend_relaxation_ratio=tau, bend_relaxation_rigidity=tau)
+        with self.assertRaisesRegex(ValueError, "bend_relaxation_ratio must contain four branch values"):
+            builder.add_rod_material(relaxation_time=tau, bend_relaxation_ratio=(1.0,))
+        with self.assertRaisesRegex(ValueError, "relaxation_time.*round.*zero"):
+            builder.add_rod_material(relaxation_time=(1.0e-50, 0.0, 0.0, 0.0))
         material = builder.add_rod_material(relaxation_time=tau, bend_relaxation_ratio=(2.0, 0.0, 0.0, 0.0))
         self.assertEqual(material, 0)
         rod = newton.Rod.create_straight(
@@ -7097,7 +7093,7 @@ class TestCable(unittest.TestCase):
         plain.add_articulation([plain.add_joint_rod(-1, link)])
         plain_model = plain.finalize(device="cpu")
         self.assertEqual(plain_model.rod_material_count, 0)
-        for name in ("joint_rod_material_id", "joint_rod_dual_length", "rod_material_relaxation_time"):
+        for name in ("joint_rod_material_id", "rod_material_relaxation_time"):
             self.assertIsNone(getattr(plain_model, name))
         _, joints = builder.add_rod(rod=rod, rod_material_id=material, bend_stiffness=1.0)
         batch = newton.ModelBuilder()
@@ -7125,11 +7121,6 @@ class TestCable(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "shared rod materials"):
                 newton.solvers.experimental.coupled.SolverCoupled(candidate, entries=[entry])
-        # Three equal segments of a 0.5 m rod: every bound joint records its rest length.
-        np.testing.assert_allclose(
-            model.joint_rod_dual_length.numpy().reshape(2, -1)[:, joints], 0.5 / 3.0, rtol=1.0e-6
-        )
-        np.testing.assert_array_equal(model.joint_rod_dual_length.numpy().reshape(2, -1)[:, 0], 0.0)
 
         # This foreign default compares equal to VBD's scalar zero but builds a 2-D array.
         builder.add_custom_attribute(
@@ -7157,198 +7148,27 @@ class TestCable(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"model\.vbd\.relaxation_twist_reference"):
             batch.finalize(device="cpu")
 
-    def test_dahl_material_curvature_across_resolutions(self):
-        """Check loading and reversal across the old joint-angle deadband at two resolutions."""
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        material = builder.add_rod_material(dahl_max_persistent_curvature=0.8, dahl_transition_curvature=4.0e-5)
-        loads = []
-        for axis, rigidity in ((0, 2.0), (2, 3.0)):
-            for count in (4, 8):
-                rod = newton.Rod.create_straight(
-                    start=(0.0, float(len(loads)), 0.0),
-                    direction=(0.0, 0.0, 1.0),
-                    length=0.125,
-                    segment_count=count,
-                    radius=0.01,
-                    stretch_rigidity=1.0,
-                    shear_rigidity=1.0,
-                    bend_rigidity=2.0,
-                    twist_rigidity=3.0,
-                )
-                bodies, joints = builder.add_rod(rod=rod, rod_material_id=material)
-                for body in bodies:
-                    builder.body_flags[body] = int(newton.BodyFlags.KINEMATIC)
-                loads.append((axis, rigidity, bodies, joints))
-
-        builder.color()
-        model = builder.finalize(device="cpu")
-        solver = newton.solvers.SolverVBD(model, iterations=1)
-        first, second = model.state(), model.state()
-        solver.step(first, second, None, None, 0.01)
-        # Load by one transition curvature and reverse by that amount. The corresponding
-        # joint increments are 1.25e-6 and 6.25e-7, on opposite sides of the old deadband.
-        decay = np.exp(-1.0)
-        for curvature, fraction in ((4.0e-5, 1.0 - decay), (0.0, -1.0 + (2.0 - decay) * decay)):
-            pose = second.body_q.numpy()
-            for axis, _, bodies, _ in loads:
-                direction = wp.vec3(1, 0, 0) if axis == 0 else wp.vec3(0, 0, 1)
-                for i, body in enumerate(bodies):
-                    pose[body, 3:] = wp.quat_from_axis_angle(direction, curvature * 0.125 * i / len(bodies))
-            second.body_q.assign(pose)
-            first.body_q.assign(pose)
-            solver.step(second, first, None, None, 0.01)
-            moment = solver.joint_sigma_prev.numpy()
-            for axis, rigidity, _, joints in loads:
-                np.testing.assert_allclose(moment[joints, axis], rigidity * 0.8 * fraction, rtol=1.0e-5)
-            first, second = second, first
-
-        # Lowering the limit projects the stored moment. Raising it at the same pose adds no load.
-        for saturation in (0.1, 0.8):
-            model.rod_material_dahl_max_persistent_curvature.fill_(saturation)
-            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-            solver.step(second, first, None, None, 0.01)
-            moment = solver.joint_sigma_prev.numpy()
-            for axis, rigidity, _, joints in loads:
-                np.testing.assert_allclose(moment[joints, axis], -rigidity * 0.1, rtol=1.0e-5)
-            first, second = second, first
-
-    def test_dahl_enabled_after_collapse_and_replication(self):
-        """Enable Dahl on a material after fixed-joint collapse and replication."""
-        prototype = newton.ModelBuilder()
-        material = prototype.add_rod_material()
-        rod = newton.Rod([(0, 0, 10), (0, 0, 11), (0, 0, 13)], radius=0.01)
-        bodies, joints = prototype.add_rod(
-            rod=rod, rod_material_id=material, wrap_in_articulation=False, bend_stiffness=1.0
-        )
-        anchor = prototype.add_joint_fixed(-1, bodies[0], parent_xform=prototype.body_q[bodies[0]])
-        prototype.add_articulation([*joints, anchor])
-        prototype.collapse_fixed_joints()
-
-        builder = newton.ModelBuilder()
-        builder.replicate(prototype, 2)
-        builder.color()
-        model = builder.finalize(device="cpu")
-        model.rod_material_dahl_max_persistent_curvature.fill_(2.0)
-        model.rod_material_dahl_transition_curvature.fill_(0.5)
-        solver = newton.solvers.SolverVBD(model)
-        # The two rest lengths are 1 and 2 metres, even after the first link merges into the world.
-        np.testing.assert_array_equal(solver.joint_dahl_eps_max.numpy(), [3.0, 3.0])
-        np.testing.assert_array_equal(solver.joint_dahl_tau.numpy(), [0.75, 0.75])
-
-    def test_manual_dahl_material_dual_length(self):
-        """Verify a hand-built joint uses its supplied length independently of its world anchor."""
-        builder = newton.ModelBuilder()
-        material = builder.add_rod_material(dahl_max_persistent_curvature=2.0, dahl_transition_curvature=0.5)
-        for dual_length in (None, 0.25):
-            child = builder.add_link()
-            joint = builder.add_joint_rod(
-                -1, child, rod_material_id=material, dual_length=dual_length, bend_stiffness=1.0
-            )
-            builder.add_articulation([joint])
-        builder.color()
-        model = builder.finalize(device="cpu")
-        with self.assertRaisesRegex(ValueError, "Pass dual_length to add_joint_rod"):
-            newton.solvers.SolverVBD(model)
-        lengths = model.joint_rod_dual_length.numpy().copy()
-        lengths[0] = 0.5
-        model.joint_rod_dual_length.assign(lengths)
-        solver = newton.solvers.SolverVBD(model)
-        np.testing.assert_array_equal(solver.joint_dahl_eps_max.numpy(), (1.0, 0.5))
-        np.testing.assert_array_equal(solver.joint_dahl_tau.numpy(), (0.25, 0.125))
-        model.rod_material_dahl_transition_curvature.fill_(1.0)
-        solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        np.testing.assert_array_equal(solver.joint_dahl_tau.numpy(), (0.5, 0.25))
-        model.joint_rod_dual_length.fill_(np.inf)
-        with self.assertRaisesRegex(ValueError, "finite, positive model.joint_rod_dual_length"):
-            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        # One coefficient alone gives no friction, so its joint needs no length.
-        model.rod_material_dahl_transition_curvature.zero_()
-        with np.errstate(invalid="raise"):
-            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        np.testing.assert_array_equal(solver.joint_dahl_eps_max.numpy(), (0.0, 0.0))
-
-    def test_dahl_inputs_use_one_source_per_joint(self):
-        """Use per-joint Dahl coefficients on rods and reject conflicts with a bound rod material."""
-        builder = newton.ModelBuilder()
-        newton.solvers.SolverVBD.register_custom_attributes(builder)
-        material = builder.add_rod_material()
-        parent = builder.add_link()
-        fixed = builder.add_joint_fixed(-1, parent)
-        rod = builder.add_joint_rod(
-            parent, builder.add_link(), rod_material_id=material, dual_length=0.5, bend_stiffness=1.0
-        )
-        builder.add_articulation([fixed, rod])
-        builder.color()
-        model = builder.finalize(device="cpu")
-        flags = newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        solver = newton.solvers.SolverVBD(model)
-        self.assertIs(solver.joint_dahl_eps_max, model.vbd.dahl_eps_max)
-        self.assertIs(solver.joint_dahl_tau, model.vbd.dahl_tau)
-        # Both coefficients must be positive on the same rod joint to enable friction.
-        model.vbd.dahl_eps_max.assign([1.0, 0.0])
-        model.vbd.dahl_tau.assign([0.5, 0.0])
-        solver.notify_model_changed(flags)
-        self.assertFalse(newton.solvers.SolverVBD(model).enable_dahl_friction)
-        model.vbd.dahl_tau.fill_(0.5)
-        solver.notify_model_changed(flags)
-        self.assertFalse(newton.solvers.SolverVBD(model).enable_dahl_friction)
-        model.vbd.dahl_eps_max.fill_(1.0)
-        with self.assertRaisesRegex(ValueError, "requires a new SolverVBD"):
-            solver.notify_model_changed(flags)
-
-        # Active per-joint inputs remain supported at construction and on property edits.
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", NewtonDeprecationWarning)
-            solver = newton.solvers.SolverVBD(model)
-            model.vbd.dahl_tau.fill_(0.25)
-            solver.notify_model_changed(flags)
-        self.assertEqual(solver.joint_dahl_eps_max.numpy()[rod], 1.0)
-        self.assertEqual(solver.joint_dahl_tau.numpy()[rod], 0.25)
-
-        # A joint whose material authors either Dahl coefficient cannot also use the per-joint inputs.
-        model.rod_material_dahl_transition_curvature.fill_(0.5)
-        with self.assertRaisesRegex(ValueError, "Conflicting Dahl inputs"):
-            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        with self.assertRaisesRegex(ValueError, "Conflicting Dahl inputs"):
-            newton.solvers.SolverVBD(model)
-        model.vbd.dahl_eps_max.zero_()
-        model.vbd.dahl_tau.zero_()
-        model.rod_material_dahl_max_persistent_curvature.fill_(2.0)
-        solver = newton.solvers.SolverVBD(model)
-        self.assertEqual(solver.joint_dahl_eps_max.numpy()[rod], 1.0)
-        self.assertEqual(solver.joint_dahl_tau.numpy()[rod], 0.25)
-
-        # A view cut to its first joint keeps the parent's rows of the per-joint inputs and still constructs.
-        legacy = newton.ModelBuilder()
-        newton.solvers.SolverVBD.register_custom_attributes(legacy)
-        for _ in range(2):
-            legacy.add_articulation([legacy.add_joint_rod(-1, legacy.add_link(), bend_stiffness=1.0)])
-        legacy.color()
-        legacy_model = legacy.finalize(device="cpu")
-        legacy_model.vbd.dahl_eps_max.fill_(1.0)
-        legacy_model.vbd.dahl_tau.fill_(0.5)
-        prefix_view = newton.solvers.experimental.coupled.ModelView(legacy_model, "prefix")
-        prefix_view.body_count, prefix_view.joint_count = 1, 1
-        prefix_view.joint_coord_count, prefix_view.joint_dof_count = 7, 6
-        self.assertTrue(newton.solvers.SolverVBD(prefix_view).enable_dahl_friction)
-
     def test_rod_material_and_custom_namespace(self):
-        """A user-defined rod namespace can coexist with native rod material rows."""
+        """Collapsing a fixed joint remaps both a custom rod tag and the native material binding."""
         builder = newton.ModelBuilder()
         builder.add_custom_attribute(
             builder.CustomAttribute(
                 name="tag", namespace="rod", frequency=newton.Model.AttributeFrequency.JOINT, dtype=int
             )
         )
-        material = builder.add_rod_material(dahl_transition_curvature=0.25)
+        material = builder.add_rod_material(relaxation_time=(0.25, 0.0, 0.0, 0.0))
+        parent = builder.add_link()
+        fixed = builder.add_joint_fixed(-1, parent)
         joint = builder.add_joint_rod(
-            -1, builder.add_link(), rod_material_id=material, custom_attributes={"rod:tag": 17}
+            parent, builder.add_link(), rod_material_id=material, custom_attributes={"rod:tag": 17}
         )
-        builder.add_articulation([joint])
+        builder.add_articulation([fixed, joint])
+        builder.collapse_fixed_joints()
         model = builder.finalize(device="cpu")
-        self.assertEqual(model.rod.tag.numpy()[joint], 17)
-        self.assertEqual(model.joint_rod_material_id.numpy()[joint], material)
-        self.assertEqual(model.rod_material_dahl_transition_curvature.numpy()[material], 0.25)
+        self.assertEqual(model.joint_count, 1)
+        self.assertEqual(model.rod.tag.numpy()[0], 17)
+        self.assertEqual(model.joint_rod_material_id.numpy()[0], material)
+        self.assertEqual(model.rod_material_relaxation_time.numpy()[material, 0], 0.25)
 
     def test_rod_density_mass_under_refinement(self):
         """Preserve a straight rod's aggregate mass and inertia under subdivision."""

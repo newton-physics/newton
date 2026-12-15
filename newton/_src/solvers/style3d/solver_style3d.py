@@ -476,7 +476,7 @@ class SolverStyle3D(SolverBase):
             AttributeError: If deformable dynamics are selected for a model with
                 particles and the model is missing Style3D custom attributes.
             ValueError: If ``dynamics`` contains unsupported flags or an affine body belongs
-                to a rod joint with active stress relaxation or Dahl hysteresis.
+                to a rod joint with active stress relaxation.
         """
 
         legacy_options = {

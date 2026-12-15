@@ -1803,7 +1803,7 @@ class SolverKamino(SolverBase, CouplingInterface):
         - triangles, edges, tetrahedra
         - muscles
         - distance joints, and rod joints with the FK solver, or with armature, joint damping,
-          joint friction, finite limits, target modes, Dahl hysteresis, or stress relaxation
+          joint friction, finite limits, target modes, or stress relaxation
         - bodies with singular inertial properties that are attached to movable bodies for non-LOX backends
 
         Args:

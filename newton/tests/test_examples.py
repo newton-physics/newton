@@ -822,13 +822,9 @@ add_example_batch(
     TestCableExamples,
     name="cable.example_cable_bundle_hysteresis",
     variants=[
+        {"devices": test_devices, "test_options": {"num-frames": 20}},
         {
             "devices": test_devices,
-            "test_options": {"num-frames": 20, "max-persistent-curvature": 12.0, "transition-curvature": 2.5},
-        },
-        {
-            "devices": test_devices,
-            # The earlier per-joint options [rad] still run and convert to the material's curvatures.
             "test_options": {"num-frames": 150, "eps-max": 2.0, "tau": 0.1},
             "test_suffix": "dahl_retention",
         },

@@ -5,7 +5,9 @@
 
 Demonstrates Dahl friction model for cable bending hysteresis.
 Creates a bundle of 7 cables passing through moving obstacles that
-apply cyclic loading (load -> hold -> release). Dahl friction can hold a residual bend after the obstacles are removed.
+apply cyclic loading (load -> hold -> release). The Dahl model captures
+plastic deformation and hysteresis loops in cable bending behavior,
+showing realistic memory effects in cable dynamics.
 
 Success criteria:
 - Seven cables are bent by four vertical capsules into an S pattern.
@@ -18,9 +20,9 @@ Runs:
   - The cables keep a clear S shape.
 - `python -m newton.examples cable_bundle_hysteresis --segments 15`
   - The cables have a more irregular S shape with visibly coarser segmentation.
-- `python -m newton.examples cable_bundle_hysteresis --max-persistent-curvature 3.0`
+- `python -m newton.examples cable_bundle_hysteresis --eps-max 0.3`
   - The cables retain a less-pronounced S shape than the default run.
-- `python -m newton.examples cable_bundle_hysteresis --transition-curvature 100.0`
+- `python -m newton.examples cable_bundle_hysteresis --tau 10.0`
   - The cables become mostly straight.
 """
 
@@ -162,19 +164,9 @@ class Example:
 
         # CLI-driven configuration. Read here (not from the __main__ block)
         # so the example browser's reset/switch produces a faithful re-run.
-        cable_length = 4.0
-        # Per-joint options retain their angular defaults when the segment length changes.
-        if args.eps_max is not None or args.tau is not None:
-            inverse_segment_length = args.segments / cable_length
-            max_persistent_curvature = (2.0 if args.eps_max is None else args.eps_max) * inverse_segment_length
-            transition_curvature = (0.1 if args.tau is None else args.tau) * inverse_segment_length
-        else:
-            max_persistent_curvature, transition_curvature = 20.0, 1.0
-        if args.max_persistent_curvature is not None:
-            max_persistent_curvature = args.max_persistent_curvature
-        if args.transition_curvature is not None:
-            transition_curvature = args.transition_curvature
-        with_dahl = not args.no_dahl and max_persistent_curvature > 0.0 and transition_curvature > 0.0
+        eps_max = args.eps_max
+        tau = args.tau
+        with_dahl = not args.no_dahl and eps_max > 0.0 and tau > 0.0
         self.with_dahl = with_dahl
 
         # Simulation cadence
@@ -189,7 +181,7 @@ class Example:
         # Cable bundle parameters
         self.num_cables = 7
         self.num_elements = args.segments
-        self.cable_length = cable_length
+        self.cable_length = 4.0
         self.cable_radius = 0.02
         self.cable_gap_multiplier = 1.1
         bend_stiffness = 1.0e2
@@ -198,13 +190,9 @@ class Example:
         builder = newton.ModelBuilder()
         builder.rigid_gap = 0.05
 
-        # One rod material holds the Dahl friction coefficients [rad/m] for every cable in the bundle.
-        material = None
+        # Dahl plasticity parameters live on the Model as VBD custom attributes.
         if with_dahl:
-            material = builder.add_rod_material(
-                dahl_max_persistent_curvature=float(max_persistent_curvature),
-                dahl_transition_curvature=float(transition_curvature),
-            )
+            newton.solvers.SolverVBD.register_custom_attributes(builder)
         builder.gravity = (0.0, 0.0, -9.81)
 
         # Set default material properties for cables (cable-to-cable contact)
@@ -240,7 +228,6 @@ class Example:
 
             rod_bodies, _rod_joints = builder.add_rod(
                 rod=rod,
-                rod_material_id=material,
                 bend_stiffness=bend_stiffness,
                 bend_damping=bend_damping,
                 label=f"bundle_cable_{i}",
@@ -303,6 +290,11 @@ class Example:
 
         # Finalize model
         self.model = builder.finalize()
+
+        # Author positive per-joint Dahl parameters to enable Dahl friction.
+        if with_dahl and hasattr(self.model, "vbd"):
+            self.model.vbd.dahl_eps_max.fill_(float(eps_max))
+            self.model.vbd.dahl_tau.fill_(float(tau))
 
         self.collision_pipeline = newton.CollisionPipeline(self.model)
         self.solver = newton.solvers.SolverVBD(
@@ -423,11 +415,6 @@ class Example:
 
     def test_final(self):
         """Test cable bundle hysteresis simulation for stability and correctness (called after simulation)."""
-        if self.with_dahl:
-            for name in ("max_persistent_curvature", "transition_curvature"):
-                override = getattr(self.args, name)
-                if override is not None:
-                    np.testing.assert_allclose(getattr(self.model, f"rod_material_dahl_{name}").numpy(), [override])
         if self.sim_time < self.obstacle_release_time + 0.4:
             return
 
@@ -462,24 +449,8 @@ class Example:
         parser = newton.examples.create_parser()
         parser.add_argument("--segments", type=int, default=40, help="Number of cable segments")
         parser.add_argument("--no-dahl", action="store_true", help="Disable Dahl friction (purely elastic)")
-        persistent = parser.add_mutually_exclusive_group()
-        persistent.add_argument(
-            "--max-persistent-curvature",
-            type=float,
-            help="Override the largest bend or twist strain per length held without load [rad/m], normally 20",
-        )
-        persistent.add_argument(
-            "--eps-max", type=float, help="Per-joint maximum persistent strain [rad], 2 when only --tau is supplied"
-        )
-        transition = parser.add_mutually_exclusive_group()
-        transition.add_argument(
-            "--transition-curvature",
-            type=float,
-            help="Override the change of bend or twist strain per length for the Dahl transition [rad/m], normally 1",
-        )
-        transition.add_argument(
-            "--tau", type=float, help="Per-joint Dahl transition strain [rad], 0.1 when only --eps-max is supplied"
-        )
+        parser.add_argument("--eps-max", type=float, default=2.0, help="Maximum plastic strain [rad]")
+        parser.add_argument("--tau", type=float, default=0.1, help="Memory decay length [rad]")
         return parser
 
 

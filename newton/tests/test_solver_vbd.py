@@ -5344,14 +5344,37 @@ def _make_vbd_dahl_detection_model(device, *, dahl_eps_max=None, dahl_tau=None):
 
 
 def _vbd_dahl_detection_requires_positive_values(test, device):
-    """Enable Dahl friction only when both per-joint coefficients are positive."""
     model = _make_vbd_dahl_detection_model(device)
-    test.assertFalse(newton.solvers.SolverVBD(model).enable_dahl_friction)
-    for eps_max, tau, enabled in ((0.5, 0.0, False), (0.0, 1.0, False), (0.5, 1.0, True)):
-        with test.subTest(eps_max=eps_max, tau=tau):
-            model.vbd.dahl_eps_max.fill_(eps_max)
-            model.vbd.dahl_tau.fill_(tau)
-            test.assertEqual(newton.solvers.SolverVBD(model).enable_dahl_friction, enabled)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        solver = newton.solvers.SolverVBD(model)
+    test.assertFalse(solver.enable_dahl_friction)
+
+    model = _make_vbd_dahl_detection_model(device, dahl_eps_max=0.5)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        solver = newton.solvers.SolverVBD(model)
+    test.assertFalse(solver.enable_dahl_friction)
+
+    model = _make_vbd_dahl_detection_model(device, dahl_tau=1.0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        solver = newton.solvers.SolverVBD(model)
+    test.assertFalse(solver.enable_dahl_friction)
+
+    model = _make_vbd_dahl_detection_model(device, dahl_eps_max=0.5, dahl_tau=1.0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        solver = newton.solvers.SolverVBD(model)
+    test.assertTrue(solver.enable_dahl_friction)
+
+    model.vbd.dahl_eps_max.fill_(float("inf"))
+    with test.assertRaisesRegex(ValueError, "Dahl angles.*finite"):
+        newton.solvers.SolverVBD(model)
 
 
 def _rigid_reset_cable_history(test, device):

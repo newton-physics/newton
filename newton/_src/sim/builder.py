@@ -2506,18 +2506,8 @@ class ModelBuilder:
         """Twist stiffness ratios accumulated for :attr:`Model.rod_material_twist_relaxation_ratio`."""
         self.rod_material_stretch_relaxation_ratio: list[wp.vec4] = []
         """Axial stiffness ratios accumulated for :attr:`Model.rod_material_stretch_relaxation_ratio`."""
-        self.rod_material_bend_relaxation_rigidity: list[wp.vec4] = []
-        """Bending rigidities [N·m²] accumulated for :attr:`Model.rod_material_bend_relaxation_rigidity`."""
-        self.rod_material_twist_relaxation_rigidity: list[wp.vec4] = []
-        """Torsional rigidities [N·m²] accumulated for :attr:`Model.rod_material_twist_relaxation_rigidity`."""
-        self.rod_material_stretch_relaxation_rigidity: list[wp.vec4] = []
-        """Axial rigidities [N] accumulated for :attr:`Model.rod_material_stretch_relaxation_rigidity`."""
-        self.rod_material_dahl_max_persistent_curvature: list[float] = []
-        """Curvatures [rad/m] accumulated for :attr:`Model.rod_material_dahl_max_persistent_curvature`."""
-        self.rod_material_dahl_transition_curvature: list[float] = []
-        """Curvatures [rad/m] accumulated for :attr:`Model.rod_material_dahl_transition_curvature`."""
-        self._joint_rod_bindings: dict[int, tuple[int, float]] = {}
-        """Rod material index and dual rest length [m] of each bound joint, kept sparse until :meth:`finalize`."""
+        self._joint_rod_bindings: dict[int, int] = {}
+        """Rod material index of each bound joint, kept sparse until :meth:`finalize`."""
 
         # Custom attributes (user-defined per-frequency arrays)
         self.custom_attributes: dict[str, ModelBuilder.CustomAttribute] = {}
@@ -4395,8 +4385,7 @@ class ModelBuilder:
                 start_arrays["joint"].tolist(), start_arrays["rod_material"].tolist(), strict=True
             ):
                 self._joint_rod_bindings.update(
-                    (joint_start + joint, (material_start + material, length))
-                    for joint, (material, length) in bindings.items()
+                    (joint_start + joint, material_start + material) for joint, material in bindings.items()
                 )
 
         array_starts = {}
@@ -5716,7 +5705,7 @@ class ModelBuilder:
                 * - ``"path_deformable_visual_map"``
                   - Mapping from graphics Mesh prim path (str) to its index in :attr:`Model.deformable_visual_meshes`. Includes only successfully imported visual meshes. Present only with ``return_deformable_results=True``. The indices describe this import, not copies created by later builder composition or replication.
                 * - ``"path_cable_attrs"``
-                  - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. It also holds the authored rod relaxation and Dahl coefficients, keyed by USD property name without the namespace: four-float tuples for the relaxation properties and floats for the Dahl curvatures. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
+                  - Mapping from prim path (str) of a curve deformable (cable) to its validated, solver-neutral cable import metadata (``material``, ``resolved_density``, ``closed``). ``material`` contains supported per-mode structural values before per-joint discretization: stretch/shear stiffness [N] and damping [N·s]; bend/twist stiffness [N·m²] and damping [N·m²·s]. It also holds authored rod relaxation coefficients as four-float tuples keyed by USD property name without the namespace. ``graph_component`` is present only for curves successfully welded into the same rod graph; curves in one graph share the identifier. Present only with ``return_deformable_results=True``.
                 * - ``"path_cloth_attrs"``
                   - Mapping from prim path (str) of a surface deformable (cloth) to its as-authored, solver-neutral attributes (``material`` moduli, ``resolved_density``). Present only with ``return_deformable_results=True``.
                 * - ``"path_soft_attrs"``
@@ -8261,14 +8250,11 @@ class ModelBuilder:
             **kwargs,
         )
 
-    def _bind_rod_material(
-        self, material: int, bodies: list[int], joints: list[int], segment_rest_lengths: Sequence[float]
-    ) -> None:
-        """Bind a generated rod and record half the rest length of each joint's two segments."""
-        lengths = dict(zip(bodies, segment_rest_lengths, strict=True))
-        for j in joints:
-            dual_length = 0.5 * (lengths[self.joint_parent[j]] + lengths[self.joint_child[j]])
-            self._joint_rod_bindings[j] = (material, dual_length)
+    def _bind_rod_material(self, material: int, joints: list[int]) -> None:
+        """Assign a shared material to the generated rod joints."""
+        material = int(material)
+        for joint in joints:
+            self._joint_rod_bindings[joint] = material
 
     def _validate_rod_material_index(self, material: int) -> None:
         count = self.rod_material_count
@@ -8282,48 +8268,33 @@ class ModelBuilder:
         bend_relaxation_ratio: Vec4 | None = None,
         twist_relaxation_ratio: Vec4 | None = None,
         stretch_relaxation_ratio: Vec4 | None = None,
-        bend_relaxation_rigidity: Vec4 | None = None,
-        twist_relaxation_rigidity: Vec4 | None = None,
-        stretch_relaxation_rigidity: Vec4 | None = None,
-        dahl_max_persistent_curvature: float | None = None,
-        dahl_transition_curvature: float | None = None,
     ) -> int:
-        """Add shared constitutive coefficients for rods and return their material index.
+        """Add a shared rod material for stress relaxation and return its index.
 
         Pass the index as ``rod_material_id`` to :meth:`add_rod` or :meth:`add_joint_rod`. Coefficients
         reside in the model's ``rod_material_*`` arrays. Each joint stores its index in
-        :attr:`Model.joint_rod_material_id` (-1 for unassigned joints) and the rod rest length
-        it represents in :attr:`Model.joint_rod_dual_length` [m]. Multiply Dahl curvature by
-        this length to get the joint's integrated strain. Divide section rigidity by it to
-        get joint stiffness. :class:`~newton.solvers.SolverVBD` implements these material laws.
+        :attr:`Model.joint_rod_material_id` (-1 for unassigned joints). Each relaxation ratio
+        scales the equilibrium stiffness of its mode.
         Call :meth:`SolverVBD.register_custom_attributes() <newton.solvers.SolverVBD.register_custom_attributes>`
         before finalizing a model with active relaxation.
 
         .. experimental::
 
-            This method, the ``rod_material_*`` arrays, :attr:`Model.joint_rod_material_id` and
-            :attr:`Model.joint_rod_dual_length` may change without prior notice.
+            This method, the ``rod_material_*`` arrays, and :attr:`Model.joint_rod_material_id`
+            may change without prior notice.
 
         Args:
             relaxation_time: Relaxation time [s] per branch. Zero disables that branch.
             bend_relaxation_ratio: Branch stiffness divided by the joint equilibrium bending stiffness.
             twist_relaxation_ratio: Branch stiffness divided by the joint equilibrium torsional stiffness.
             stretch_relaxation_ratio: Branch stiffness divided by the joint equilibrium axial stiffness.
-            bend_relaxation_rigidity: Absolute bending rigidity [N·m²] per branch, divided by each
-                joint's dual rest length like the section rigidities of :class:`~newton.Rod`.
-            twist_relaxation_rigidity: Absolute torsional rigidity [N·m²] per branch.
-            stretch_relaxation_rigidity: Absolute axial rigidity [N] per branch.
-            dahl_max_persistent_curvature: Maximum bend or twist strain per rest length [rad/m]
-                that Dahl friction can sustain at zero applied moment.
-            dahl_transition_curvature: Change in bend or twist strain per rest length [rad/m]
-                that closes about 63% of the gap to saturation during monotonic loading.
 
         Returns:
             Index of this material in the builder. Omitted coefficients default to zero.
 
         Raises:
-            ValueError: For negative or non-finite coefficients, relaxation inputs with other than
-                four components, or both ratio and rigidity for the same branch and mode.
+            ValueError: If a coefficient is negative or non-finite, or a relaxation input
+                does not have four components.
         """
         coefficients = _normalize_rod_material(
             {
@@ -8331,18 +8302,13 @@ class ModelBuilder:
                 "bend_relaxation_ratio": bend_relaxation_ratio,
                 "twist_relaxation_ratio": twist_relaxation_ratio,
                 "stretch_relaxation_ratio": stretch_relaxation_ratio,
-                "bend_relaxation_rigidity": bend_relaxation_rigidity,
-                "twist_relaxation_rigidity": twist_relaxation_rigidity,
-                "stretch_relaxation_rigidity": stretch_relaxation_rigidity,
-                "dahl_max_persistent_curvature": dahl_max_persistent_curvature,
-                "dahl_transition_curvature": dahl_transition_curvature,
             }
         )
         material = self.rod_material_count
         for name in ROD_MATERIAL_ATTRIBUTES:
             value = coefficients.get(name)
             if value is None:
-                value = 0.0 if name.startswith("dahl_") else wp.vec4()
+                value = wp.vec4()
             getattr(self, f"rod_material_{name}").append(value)
         return material
 
@@ -8355,7 +8321,6 @@ class ModelBuilder:
         child_xform: Transform | None = None,
         rest_rotation: Quat | None = None,
         rod_material_id: int | None = None,
-        dual_length: float | None = None,
         stretch_stiffness: float | None = None,
         stretch_damping: float | None = None,
         shear_stiffness: float | None = None,
@@ -8416,14 +8381,6 @@ class ModelBuilder:
 
                     The ``rod_material_id`` argument may change without prior notice.
 
-            dual_length: Rest length represented by this joint [m], usually half the sum of its
-                adjacent segment lengths. Supply it for Dahl curvature or active absolute relaxation
-                rigidity. Stiffness ratios alone do not require it.
-
-                .. experimental::
-
-                    The ``dual_length`` argument may change without prior notice.
-
             stretch_stiffness: Rod stretch stiffness (stored as ``target_ke``) [N/m]. If None, defaults to 1.0e5.
             stretch_damping: Rod stretch damping [N·s/m] (stored as ``target_kd``). If None,
                 defaults to 0.0.
@@ -8450,20 +8407,11 @@ class ModelBuilder:
 
         Raises:
             ValueError: If ``rest_rotation`` contains non-finite values or has zero
-                norm, if any material stiffness is negative, if ``rod_material_id`` is not an
-                index returned by :meth:`add_rod_material`, or if ``dual_length`` is given
-                without a material or is not positive and finite.
-
+                norm, if any material stiffness is negative, or if ``rod_material_id`` is
+                not an index returned by :meth:`add_rod_material`.
         """
-        if dual_length is not None and rod_material_id is None:
-            raise ValueError("add_joint_rod: dual_length requires a rod material")
         if rod_material_id is not None:
             self._validate_rod_material_index(rod_material_id)
-            if dual_length is not None:
-                with np.errstate(over="ignore", under="ignore"):
-                    dual_length = float(np.float32(dual_length))
-                if not math.isfinite(dual_length) or dual_length <= 0.0:
-                    raise ValueError("add_joint_rod: dual_length must be positive and finite in float32")
         rest_rotation_value = None
         if rest_rotation is not None:
             components = tuple(float(value) for value in rest_rotation)
@@ -8533,7 +8481,7 @@ class ModelBuilder:
         self.joint_rest_q[q_start : q_start + 3] = [0.0, 0.0, 0.0]
         self.joint_rest_q[q_start + 3 : q_start + 7] = list(rest_rotation_value)
         if rod_material_id is not None:
-            self._joint_rod_bindings[joint_id] = (int(rod_material_id), dual_length or 0.0)
+            self._joint_rod_bindings[joint_id] = int(rod_material_id)
         return joint_id
 
     def add_tendon(
@@ -11939,7 +11887,7 @@ class ModelBuilder:
             twist_rigidity=twist_rigidity,
         )
         if rod_material_id is not None:
-            self._bind_rod_material(rod_material_id, link_bodies, link_joints, segment_lengths)
+            self._bind_rod_material(rod_material_id, link_joints)
         return link_bodies, link_joints
 
     def _add_rod_chain(
@@ -17720,12 +17668,9 @@ class ModelBuilder:
             if m.rod_material_count:
                 _set_arrays(Model.AttributeFrequency.ROD_MATERIAL)
                 material_ids = np.full(self.joint_count, -1, dtype=np.int32)
-                dual_lengths = np.zeros(self.joint_count, dtype=np.float32)
-                for joint, (material, length) in self._joint_rod_bindings.items():
+                for joint, material in self._joint_rod_bindings.items():
                     material_ids[joint] = material
-                    dual_lengths[joint] = length
                 m.joint_rod_material_id = wp.array(material_ids, dtype=wp.int32)
-                m.joint_rod_dual_length = wp.array(dual_lengths, dtype=wp.float32, requires_grad=requires_grad)
             m._has_rod_joints = JointType.ROD in self.joint_type  # pyright: ignore[reportPrivateUsage]
             joint_parent_np = np.asarray(self.joint_parent, dtype=np.int32)
             joint_child_np = np.asarray(self.joint_child, dtype=np.int32)
@@ -18473,11 +18418,6 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "rod_material_bend_relaxation_ratio": wp.vec4,
     "rod_material_twist_relaxation_ratio": wp.vec4,
     "rod_material_stretch_relaxation_ratio": wp.vec4,
-    "rod_material_bend_relaxation_rigidity": wp.vec4,
-    "rod_material_twist_relaxation_rigidity": wp.vec4,
-    "rod_material_stretch_relaxation_rigidity": wp.vec4,
-    "rod_material_dahl_max_persistent_curvature": wp.float32,
-    "rod_material_dahl_transition_curvature": wp.float32,
     "articulation_world": wp.int32,
 }
 """Builder attributes retained as NumPy arrays between replication and finalization, and the Warp dtypes

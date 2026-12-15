@@ -788,9 +788,6 @@ class Model:
             default=-1,
             notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
         ),
-        "joint_rod_dual_length": AttributeSpec(
-            AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
         "joint_label": AttributeSpec(AttributeFrequency.JOINT),
         "joint_world": AttributeSpec(AttributeFrequency.JOINT, references=AttributeFrequency.WORLD),
         "joint_q_start": AttributeSpec(
@@ -879,21 +876,6 @@ class Model:
             AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         "rod_material_stretch_relaxation_ratio": AttributeSpec(
-            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
-        "rod_material_bend_relaxation_rigidity": AttributeSpec(
-            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
-        "rod_material_twist_relaxation_rigidity": AttributeSpec(
-            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
-        "rod_material_stretch_relaxation_rigidity": AttributeSpec(
-            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
-        "rod_material_dahl_max_persistent_curvature": AttributeSpec(
-            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
-        ),
-        "rod_material_dahl_transition_curvature": AttributeSpec(
             AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         # articulations
@@ -1715,9 +1697,6 @@ class Model:
         self.joint_rod_material_id: wp.array[wp.int32] | None = None
         """Experimental rod material index of each joint (-1 for an unassigned joint), shape [joint_count], int.
         ``None`` when the model has no rod materials."""
-        self.joint_rod_dual_length: wp.array[wp.float32] | None = None
-        """Experimental rod rest length [m] represented by each joint, shape [joint_count], float.
-        ``None`` when the model has no rod materials."""
         self.joint_articulation: wp.array[wp.int32] | None = None
         """Joint articulation index (-1 if not in any articulation), shape [joint_count], int."""
         self.joint_mimic_joint: wp.array[wp.int32] | None = None
@@ -1869,8 +1848,7 @@ class Model:
         """Number of experimental rod material rows.
 
         :meth:`ModelBuilder.add_rod_material` creates a row, and each builder copy appends rows of its own.
-        Rows carry no world index. When zero, the material columns and both per-joint binding arrays
-        are ``None``.
+        Rows carry no world index. When zero, the material columns and ``joint_rod_material_id`` are ``None``.
         """
         self.rod_material_relaxation_time: wp.array[wp.vec4] | None = None
         """Experimental relaxation time [s] per branch, shape [rod_material_count, 4], float."""
@@ -1880,16 +1858,6 @@ class Model:
         """Experimental branch stiffness relative to equilibrium twist stiffness, shape [rod_material_count, 4], float."""
         self.rod_material_stretch_relaxation_ratio: wp.array[wp.vec4] | None = None
         """Experimental branch stiffness relative to equilibrium axial stiffness, shape [rod_material_count, 4], float."""
-        self.rod_material_bend_relaxation_rigidity: wp.array[wp.vec4] | None = None
-        """Experimental bending rigidity [N·m²] per relaxation branch, shape [rod_material_count, 4], float."""
-        self.rod_material_twist_relaxation_rigidity: wp.array[wp.vec4] | None = None
-        """Experimental torsional rigidity [N·m²] per relaxation branch, shape [rod_material_count, 4], float."""
-        self.rod_material_stretch_relaxation_rigidity: wp.array[wp.vec4] | None = None
-        """Experimental axial rigidity [N] per relaxation branch, shape [rod_material_count, 4], float."""
-        self.rod_material_dahl_max_persistent_curvature: wp.array[wp.float32] | None = None
-        """Experimental maximum bend or twist curvature [rad/m] sustained by Dahl friction, shape [rod_material_count], float."""
-        self.rod_material_dahl_transition_curvature: wp.array[wp.float32] | None = None
-        """Experimental curvature change [rad/m] that closes 63% of the remaining gap to Dahl saturation, shape [rod_material_count], float."""
 
         self.articulation_start: wp.array[wp.int32] | None = None
         """Articulation start index plus sentinel, shape [articulation_count + 1], int.

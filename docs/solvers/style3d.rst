@@ -84,8 +84,8 @@ zero-mass kinematic bodies. Other zero-mass body outputs remain caller-owned.
 Changes to model particle and body flags are read at the start of each step.
 
 With ``Dynamics.AFFINE_BODY`` or ``Dynamics.ALL``, the solver raises
-:class:`ValueError` for a rod body it advances whose joint material enables Dahl
-hysteresis or stress relaxation. After changing body flags, call
+:class:`ValueError` for a rod body it advances whose joint material enables stress
+relaxation. After changing body flags, call
 ``solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)`` to recheck
 material support. Use :class:`~newton.solvers.SolverVBD` for rods with these responses.
 
