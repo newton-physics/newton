@@ -255,7 +255,7 @@ def _parameter_attributes(actuator: MjsActuator) -> dict[str, str]:
 
 def validate_worlds(model: Model, rows: np.ndarray, *, dcmotor_type: int) -> None:
     """Require matching shortcut layouts and construction parameters across worlds."""
-    attributes = model.mujoco
+    attributes = getattr(model, "mujoco", None)
     type_attribute = getattr(attributes, "ctrl_type", None)
     if type_attribute is None:
         return
