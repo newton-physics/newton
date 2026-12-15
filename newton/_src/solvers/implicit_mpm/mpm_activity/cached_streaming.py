@@ -153,14 +153,14 @@ class CachedParticleStreaming:
         config: Configuration used to construct the implicit MPM solver.
         body_indices: Tracked bodies of each world, shape ``(world_count,)`` or ``(world_count, bodies)``. A world
             with fewer tracked bodies pads its row with -1 at the end.
-        patch_size: Width and depth of the simulated patch [m].
+        patch_size: Size of the simulated patch along X and Y [m].
         patch_margin: Width of the kinematic ring around the patch [m].
         tile_size: Side of a tile [m], at most the margin. The pool must be a whole number of tiles wide.
-        depth: Depth of the particle layer [m].
         surface_mesh: Static world-space surface for downward ray casts: one mesh, or one per world.
         world_origins: Origins from which each world's tile grid is measured [m], shape ``(world_count, 3)``.
         tile_template: Positions [m] of one tile's particles before settling, shape ``(count, 3)``, with X and Y
-            inside the tile and Z relative to the surface.
+            inside the tile and Z relative to the surface. The thickness of the particle layer follows from
+            them: the height between the lowest and the highest particle plus one particle diameter.
         tile_radius: Particle radius [m].
         max_cached_particles_per_world: Maximum saved particle records per world.
         max_visited_tiles_per_world: Maximum distinct tiles remembered per world, including empty tiles.
@@ -181,7 +181,6 @@ class CachedParticleStreaming:
         patch_size: Sequence[float],
         patch_margin: float,
         tile_size: float,
-        depth: float,
         surface_mesh: wp.Mesh | Sequence[wp.Mesh],
         world_origins: Sequence[Sequence[float]],
         tile_template: np.ndarray,
@@ -286,7 +285,6 @@ class CachedParticleStreaming:
                 f"choose from {sorted(CACHE_PROPERTIES)}."
             )
         self.cache_property = None if cache_property is None else tuple(cache_property)
-        self.depth = float(depth)
         if world_bounds is None:
             limits = np.concatenate((bounds[:, 0, :2], bounds[:, 1, :2]), axis=1)
         else:
@@ -300,9 +298,14 @@ class CachedParticleStreaming:
             raise ValueError("Settling time, speed limit and time step must be positive and finite.")
         self.tile_template = np.asarray(tile_template, dtype=np.float32)
         self.tile_radius = float(tile_radius)
+        if self.tile_template.ndim != 2 or self.tile_template.shape[1] != 3 or len(self.tile_template) == 0:
+            raise ValueError("The tile template needs particle positions of shape (count, 3).")
+        if not (math.isfinite(self.tile_radius) and self.tile_radius > 0.0):
+            raise ValueError("The tile radius must be positive and finite.")
+        self.layer_depth = float(np.ptp(self.tile_template[:, 2])) + 2.0 * self.tile_radius
         self.particle_cache = ParticleStateCache(
             self,
-            depth=self.depth,
+            layer_depth=self.layer_depth,
             max_cached_particles_per_world=max_cached_particles_per_world,
             max_visited_tiles_per_world=max_visited_tiles_per_world,
             settle_time_s=float(settle_time_s),
@@ -328,7 +331,7 @@ class CachedParticleStreaming:
         resting on it. Reads from the device.
         """
         heights = self.particle_cache.template.q.numpy()[:, 2]
-        layers = max(1, round(self.depth / (2.0 * self.tile_radius)))
+        layers = max(1, round(self.layer_depth / (2.0 * self.tile_radius)))
         top = max(1, round(len(heights) / layers))
         return float(np.partition(heights, -top)[-top:].mean()) + self.tile_radius
 

@@ -121,14 +121,13 @@ def clamp_particle_state(q: wp.array[wp.vec3], qd: wp.array[wp.vec3], size: floa
 
 
 def get_particle_settled_state(
-    positions, size, depth, material, mass, radius, plastic, voxel_size, settle_time_s, settle_speed, settle_dt, device
+    positions, size, material, mass, radius, plastic, voxel_size, settle_time_s, settle_speed, settle_dt, device
 ):
     """Relax a block of particles under gravity between frictionless mirror walls for a fixed duration.
 
     Args:
         positions: Particle positions [m], shape ``(count, 3)``, with X and Y inside ``[0, size]``.
         size: Side of the square box [m].
-        depth: Depth of the particle layer [m].
         material: MPM material parameters by name, the same for all particles.
         mass: Particle mass [kg].
         radius: Particle radius [m].
@@ -151,7 +150,10 @@ def get_particle_settled_state(
     SolverImplicitMPM.register_custom_attributes(builder)
     builder.add_ground_plane()
     wall = newton.ModelBuilder.ShapeConfig(mu=0.0)
-    t, hz = 0.1, depth + 0.2
+    # The floor of the box lies directly under the lowest particle.
+    base = float(positions[:, 2].min()) - radius
+    layer_depth = float(np.ptp(positions[:, 2])) + 2.0 * radius
+    t, hz = 0.1, layer_depth + 0.2
     for x in (-t, size + t):
         builder.add_shape_box(
             -1, xform=wp.transform((x, 0.5 * size, hz), wp.quat_identity()), hx=t, hy=size, hz=hz, cfg=wall
@@ -160,10 +162,8 @@ def get_particle_settled_state(
         builder.add_shape_box(
             -1, xform=wp.transform((0.5 * size, y, hz), wp.quat_identity()), hx=size, hy=t, hz=hz, cfg=wall
         )
-    # The layer hangs below the surface when the template lies below it, and rests on the surface otherwise.
-    base = -depth if positions[:, 2].mean() < 0.0 else 0.0
     points = positions.copy()
-    points[:, 2] = np.clip(points[:, 2] - base, 0.0, depth)
+    points[:, 2] -= base
     n = len(points)
     builder.add_particles(pos=points.tolist(), vel=[(0.0, 0.0, 0.0)] * n, mass=[mass] * n, radius=[radius] * n)
     model = builder.finalize(device=device)
@@ -191,7 +191,7 @@ def get_particle_settled_state(
             f"MPM template did not settle in {settle_time_s} s (max speed {speed:.6g} m/s, limit {settle_speed} m/s)"
         )
     q = state.particle_q.numpy()
-    if float(np.ptp(q[:, 2])) < 0.25 * depth:
+    if float(np.ptp(q[:, 2])) < 0.25 * layer_depth:
         raise RuntimeError("MPM template collapsed against the floor instead of supporting its material depth")
     q[:, 2] += base
     return {
@@ -219,7 +219,6 @@ class SettledParticleStateTemplate:
         positions: Positions [m] of one tile's particles, shape ``(count, 3)``; Z is relative to the surface.
         radius: Particle radius [m].
         tile_size: Side of a tile [m].
-        depth: Depth of the particle layer [m].
         voxel_size: Grid cell size of the settling solver [m].
         mass: Particle mass [kg].
         plastic: Initial plastic volume ratio of the particles.
@@ -235,7 +234,6 @@ class SettledParticleStateTemplate:
         radius,
         *,
         tile_size,
-        depth,
         voxel_size,
         mass,
         plastic,
@@ -258,7 +256,6 @@ class SettledParticleStateTemplate:
             result = get_particle_settled_state(
                 block,
                 3.0 * tile_size,
-                depth,
                 material,
                 mass,
                 radius,
@@ -294,7 +291,7 @@ class ParticleStateCache:
 
     Args:
         pool: The :class:`~newton.solvers.experimental.mpm_activity.CachedParticleStreaming` pool that owns the cache.
-        depth: Depth of the particle layer [m].
+        layer_depth: Thickness of the particle layer [m].
         max_cached_particles_per_world: Maximum saved particle records per world.
         max_visited_tiles_per_world: Maximum distinct tiles remembered per world, including empty tiles.
         settle_time_s: Duration of the one-time template settling run [s].
@@ -307,7 +304,7 @@ class ParticleStateCache:
         self,
         pool,
         *,
-        depth,
+        layer_depth,
         max_cached_particles_per_world,
         max_visited_tiles_per_world,
         settle_time_s,
@@ -321,7 +318,7 @@ class ParticleStateCache:
         # Keep reserve slots outside the surface, including the sparse grid's
         # boundary cells. Inactive flags alone do not exclude quadrature points.
         bounds = pool.surface_bounds  # (world_count, 2, 3)
-        self.inactive_position = wp.vec3(*(bounds[:, 0].min(axis=0) - max(pool.pool_size) - depth))
+        self.inactive_position = wp.vec3(*(bounds[:, 0].min(axis=0) - max(pool.pool_size) - layer_depth))
         self.worlds = pool.particle_world.numpy()
         self.world_count = pool.model.world_count
         # Simulation slots of each world, one row per world. Worlds without particles keep an empty row; they
@@ -400,7 +397,6 @@ class ParticleStateCache:
             pool.tile_template,
             self.radius,
             tile_size=self.tile_size,
-            depth=depth,
             voxel_size=pool.voxel_size,
             mass=float(pool.particle_dynamic_mass.numpy()[0]),
             plastic=float(pool.initial_particle_plastic_volume_ratio.numpy()[0]),

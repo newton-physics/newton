@@ -245,7 +245,6 @@ def test_cached_streaming_restores_left_sand(test, device):
             "patch_size": (0.4, 0.4),
             "patch_margin": 0.2,
             "tile_size": tile,
-            "depth": depth,
             "surface_mesh": surface,
             "world_origins": [(0.0, 0.0, 0.0)],
             "tile_template": template,
@@ -271,6 +270,8 @@ def test_cached_streaming_restores_left_sand(test, device):
             make_pool(body_indices=[[]])
         with test.assertRaisesRegex(ValueError, "Settling time"):
             make_pool(settle_dt=0.0)
+        with test.assertRaisesRegex(ValueError, "tile radius"):
+            make_pool(tile_radius=0.0)
 
     model, state, pool = make_pool()
     # no pool is placed before the first update
@@ -443,7 +444,6 @@ def test_streaming_places_sand_on_each_worlds_shapes(test, device):
         patch_size=(0.4, 0.4),
         patch_margin=0.2,
         tile_size=tile,
-        depth=0.1,
         surface_mesh=surface_meshes_from_shapes(model, beds),
         world_origins=origins,
         tile_template=template,
