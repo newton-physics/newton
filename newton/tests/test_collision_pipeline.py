@@ -1970,6 +1970,34 @@ add_function_test(
 )
 
 
+def test_bvh_exclusion_ranges(test, device):
+    """Keep the BVH's per-shape exclusion ranges safe when a captured filter list changes."""
+    builder = newton.ModelBuilder()
+    for _ in range(5):
+        builder.add_shape_sphere(builder.add_body(), radius=0.25)
+    for a, b in ((0, 1), (2, 3), (2, 4)):
+        builder.add_shape_collision_filter_pair(a, b)
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipe = newton.CollisionPipeline(model, broad_phase="bvh")
+    contacts = pipe.contacts()
+    np.testing.assert_array_equal(pipe.broad_phase.exclusion_offsets.numpy(), [0, 1, 1, 3, 3, 3])
+    pipe.collide(state, contacts)
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            pipe.collide(state, contacts)
+    all_pairs = {(i, j) for i in range(5) for j in range(i + 1, 5)}
+    for excluded in (((0, 1), (2, 3), (2, 4)), ((0, 3), (1, 4), (3, 4)), ((1, 2), (1, 3), (1, 4))):
+        pipe.shape_pairs_excluded.assign(np.asarray(excluded, dtype=np.int32))
+        if wp.get_device(device).is_cuda:
+            wp.capture_launch(capture.graph)
+        else:
+            pipe.collide(state, contacts)
+        n = int(pipe.broad_phase_pair_count.numpy()[0])
+        pairs = sorted(map(tuple, pipe.broad_phase_shape_pairs.numpy()[:n]))
+        test.assertEqual(pairs, sorted(all_pairs.difference(excluded)))
+
+
 def test_bvh_replay(test, device):
     """Match exhaustive pairs after moving shapes, disabling groups, and sweeping both endpoints."""
     b = newton.ModelBuilder()
@@ -2028,6 +2056,9 @@ def test_bvh_replay(test, device):
             test.assertEqual(streams[j].rigid_contact_count.numpy()[0], streams[j + 1].rigid_contact_count.numpy()[0])
 
 
+add_function_test(
+    TestCollisionPipelineFilterPairs, "test_bvh_exclusion_ranges", test_bvh_exclusion_ranges, devices=get_test_devices()
+)
 add_function_test(TestCollisionPipelineFilterPairs, "test_bvh_replay", test_bvh_replay, devices=get_test_devices())
 
 

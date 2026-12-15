@@ -3,6 +3,7 @@
 
 """Refitted shape hierarchy for large, spatially coherent worlds."""
 
+import numpy as np
 import warp as wp
 
 from .broad_phase_common import (
@@ -78,6 +79,7 @@ def _query(
     include_static_kinematic_pairs: bool,
     excluded: wp.array[wp.vec2i],
     num_excluded: int,
+    exclusion_offsets: wp.array[int],
     pairs: wp.array[wp.vec2i],
     count: wp.array[int],
 ):
@@ -101,8 +103,21 @@ def _query(
         if is_shape_pair_same_body_filtered(i, j, bodies):
             continue
         pair = wp.vec2i(wp.min(i, j), wp.max(i, j))
-        if num_excluded > 0 and is_pair_excluded(pair, excluded, num_excluded):
-            continue
+        if num_excluded > 0:
+            # Canonical pairs sort by first shape. Widen the search if a
+            # replacement list has moved that shape past either boundary.
+            low = int(0)
+            high = num_excluded
+            if exclusion_offsets:
+                a = pair[0]
+                low = wp.min(exclusion_offsets[a], num_excluded)
+                high = wp.min(exclusion_offsets[a + 1], num_excluded)
+                if low > 0 and excluded[low - 1][0] >= a:
+                    low = 0
+                if high < num_excluded and excluded[high][0] <= a:
+                    high = num_excluded
+            if low < high and is_pair_excluded(pair, excluded[low:high], high - low):
+                continue
         if check_aabb_overlap_moving(pair[0], pair[1], lower, upper, 0.0, 0.0, displacement):
             write_pair(pair, pairs, count, len(pairs))
 
@@ -112,6 +127,11 @@ class BroadPhaseBVH:
 
     def __init__(self, model):
         self.flags = model.shape_flags
+        self.exclusion_offsets = None
+        excluded = model.shape_collision_filter_pairs_array()
+        if len(excluded):
+            offsets = np.searchsorted(excluded[:, 0], np.arange(model.shape_count + 1, dtype=np.int32))
+            self.exclusion_offsets = wp.array(offsets, dtype=int, device=model.device)
         self.tree = None
         if model.shape_count:
             lo = wp.empty(model.shape_count, dtype=wp.vec3, device=model.device)
@@ -181,6 +201,7 @@ class BroadPhaseBVH:
                 include_static_kinematic_pairs,
                 filter_pairs,
                 num_filter_pairs,
+                self.exclusion_offsets,
             ],
             outputs=[pairs, count],
             device=device,
