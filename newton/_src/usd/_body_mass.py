@@ -281,7 +281,7 @@ class _MassApiResolver:
 
         diag = self._sized(values.diagonal_inertia, 3, label, "diagonalInertia")
         effective_diag = None
-        # The schema sentinel is exactly zero. OpenUSD's absolute 1e-5 test loses small links.
+        # Only exact zero is unspecified. An absolute tolerance loses small inertias (OpenUSD #4410).
         # Reject negative moments except for rounding noise on a rank-deficient tensor.
         if diag is not None and any(v != 0.0 for v in diag):
             tolerance = _INERTIA_RELATIVE_TOLERANCE * max(map(abs, diag))
@@ -534,13 +534,15 @@ def resolve_mass_properties(
     .. rubric:: Differences from OpenUSD
 
     - Newton honors tiny nonzero moments and normalizes finite nonzero quaternions.
-      The absolute threshold in `OpenUSD's mass parser
-      <https://github.com/PixarAnimationStudios/OpenUSD/blob/v26.11/pxr/usd/usdPhysics/rigidBodyAPI.cpp#L253-L302>`_
-      can discard valid small-link inertias. Newton rejects non-finite inputs and
+      OpenUSD's absolute threshold can discard valid inertias for small links
+      (`OpenUSD #4410 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4410>`_).
+      Newton rejects non-finite inputs and
       negative moments to protect the aggregate, clamping negative diagonal roundoff
       within ``1e-9`` of the largest absolute component to zero.
     - If no aggregate is needed or available, missing axes mean identity. OpenUSD
-      can leave these axes uninitialized. Blocked attributes mean unspecified
+      can leave these axes uninitialized
+      (`OpenUSD #4411 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4411>`_).
+      Blocked attributes mean unspecified
       (`OpenUSD #4155 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4155>`_).
     - Newton uses the imported colliders to avoid counting rejected shapes
       (`OpenUSD #4246 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4246>`_)
@@ -679,7 +681,7 @@ def _apply_body_values(
     if values.inertia is not None or (
         values.has_inertia and (complete or values.rotation is not None or derived_mass == 0.0)
     ):
-        # With no aggregate, missing axes default to identity. OpenUSD can leave them uninitialized.
+        # With no aggregate, use identity for missing axes to avoid an uninitialized rotation (OpenUSD #4411).
         return mass, com, values.inertia_tensor()
     if derived_mass == 0.0:
         radius = _NO_COLLIDER_SPHERE_RADIUS / meters_per_unit

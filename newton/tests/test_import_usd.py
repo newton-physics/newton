@@ -7612,8 +7612,8 @@ def Xform "Articulation" (
         # Rejected colliders: https://github.com/PixarAnimationStudios/OpenUSD/issues/4246
         # Instance proxies: https://github.com/PixarAnimationStudios/OpenUSD/issues/3845
         # Expected differences from OpenUSD. Assert Newton's result instead of skipping these cases.
-        # See _ParseMassApi and _MassApiData in
-        # https://github.com/PixarAnimationStudios/OpenUSD/blob/v26.11/pxr/usd/usdPhysics/rigidBodyAPI.cpp
+        # Tiny (discarded inertia): https://github.com/PixarAnimationStudios/OpenUSD/issues/4410
+        # Complete (uninitialized axes): https://github.com/PixarAnimationStudios/OpenUSD/issues/4411
         expected_diagonals = {
             "Tiny": (1e-6, 2e-6, 3e-6),  # Only exact zero is the schema sentinel, not a norm below 1e-5.
             "Roundoff": (0, 2, 2),  # Clamp negative roundoff on a rank-deficient tensor.

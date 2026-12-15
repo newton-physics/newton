@@ -898,14 +898,18 @@ Newton resolves the imported records directly instead of calling
 
 - **Small and invalid values.**  The `OpenUSD mass parser
   <https://github.com/PixarAnimationStudios/OpenUSD/blob/v26.11/pxr/usd/usdPhysics/rigidBodyAPI.cpp#L253-L302>`_
-  uses an absolute threshold of ``1e-5``.  Newton uses the schema's exact zero sentinel
-  so small links retain their inertia.  It normalizes finite nonzero principal axes
+  uses an absolute threshold of ``1e-5`` that can discard small inertias
+  (`OpenUSD #4410 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4410>`_).
+  Newton uses the schema's exact zero sentinel so small links retain their inertia.
+  It normalizes finite nonzero principal axes
   and treats non-finite values and negative moments as unspecified to keep invalid
   data out of the aggregate.  Negative diagonal components within ``1e-9`` of the
   largest absolute component are clamped to zero to preserve rank-deficient tensors.
 - **Missing values.**  When mass, diagonal inertia and center of mass are complete,
   or no collider contributes, missing axes default to identity.  OpenUSD can return
-  uninitialized axes in this case.  Newton treats blocked attributes as unspecified
+  uninitialized axes in this case
+  (`OpenUSD #4411 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4411>`_).
+  Newton treats blocked attributes as unspecified
   to avoid uninitialized reads
   (`OpenUSD #4155 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4155>`_).
 - **Collider selection.**  Newton uses the parser's enabled colliders so a rejected
