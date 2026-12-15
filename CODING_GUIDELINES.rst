@@ -122,9 +122,9 @@ during :meth:`~newton.ModelBuilder.add_builder`,
 :meth:`~newton.ModelBuilder.add_world`, :meth:`~newton.ModelBuilder.replicate`,
 :meth:`~newton.ModelBuilder.collapse_fixed_joints`, and
 :meth:`~newton.ModelBuilder.finalize` must be expressed through declarative
-metadata, such as ``references``, ``label_attribute``, or
-``world_attribute``, or through callbacks declared on the attribute or
-frequency, all implemented in the solver's own package.
+metadata, such as ``references`` or ``label_attribute``, or through callbacks
+declared on the attribute or frequency, such as
+``reference_value_transformer``, all implemented in the solver's own package.
 
 When the existing metadata or callbacks cannot express what a solver needs, or
 cannot express it efficiently, extend the generic mechanism instead of adding a
