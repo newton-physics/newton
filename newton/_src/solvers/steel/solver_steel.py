@@ -13867,7 +13867,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._propagation_propagate_impulses(flush_free=flush)
             else:
                 self._propagation_propagate_impulses(flush_free=False)
-                self._local_joints.solve(self, propagation_rhs is self._propagation_rhs, flush)
+                self._local_joints.solve(
+                    self,
+                    propagation_rhs is self._propagation_rhs,
+                    flush,
+                    reverse=iteration - iteration_offset >= (iterations + 1) // 2,
+                )
             if self._compact_velocity_limits and (not contact_then_internal or last):
                 # In the split schedule all speed projections follow the contact
                 # sweeps. Independent bodies can do these iterations in one launch.

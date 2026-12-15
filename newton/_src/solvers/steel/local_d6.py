@@ -640,6 +640,10 @@ class LocalD6:
         # This serializes dependent links, including closures with shared ancestors.
         resources = [(int(owner[a]) if a >= 0 else -1, int(owner[b])) for a, b in pairs]
         groups = color_constraints(resources)
+        # A free hub with many offset loads can amplify position error if every
+        # sweep visits the spokes in the same order. Mirror the second half of
+        # the iterations. Keep the forward order for chains and tree propagation.
+        self.mirror = len(groups) > 2 and all(plan.is_free_rigid[art] for pair in resources for art in pair if art >= 0)
         islands = constraint_islands(resources)
         ordered = []
         self.schedule = []
@@ -864,9 +868,10 @@ class LocalD6:
             device=m.device,
         )
 
-    def solve(self, s, biased, flush):
+    def solve(self, s, biased, flush, *, reverse):
         m = s.model
-        for start, count, trees in self.schedule:
+        schedule = reversed(self.schedule) if reverse and self.mirror else self.schedule
+        for index, (start, count, trees) in enumerate(schedule):
             wp.launch(
                 _solve,
                 dim=count,
@@ -896,7 +901,6 @@ class LocalD6:
                 ],
                 device=m.device,
             )
-            if trees or (flush and start + count == len(self.joints)):
-                s._propagation_propagate_impulses(
-                    tree_groups=trees, flush_free=flush and start + count == len(self.joints)
-                )
+            flush_free = flush and index + 1 == len(self.schedule)
+            if trees or flush_free:
+                s._propagation_propagate_impulses(tree_groups=trees, flush_free=flush_free)

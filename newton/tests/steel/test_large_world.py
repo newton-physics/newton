@@ -500,6 +500,43 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_array_equal(result.numpy()[-3:], False)
         np.testing.assert_array_equal(m.joint_enabled.numpy()[-3:], False)
 
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_local_hinge_fan(self):
+        """Keep a light hub and eleven offset loads together through a pendulum swing."""
+        b = newton.ModelBuilder()
+        frames = [wp.transform(wp.vec3(0.1 * i, 0.0, 0.0), wp.quat_identity()) for i in range(12)]
+        for frame in frames:
+            b.add_body(xform=frame, mass=0.4, inertia=wp.mat33(np.eye(3) * 0.001))
+        axis = b.JointDofConfig(axis=(0.0, 1.0, 0.0))
+        # The unowned world hinge constrains the hub's independent free root.
+        with self.assertWarnsRegex(newton.NewtonWarning, "FREE joint parallel"):
+            b.add_joint_d6(-1, 0, angular_axes=[axis])
+        for i, frame in enumerate(frames[1:], 1):
+            b.add_joint_d6(0, i, parent_xform=frame, angular_axes=[axis])
+        m = b.finalize(device="cuda:0")
+        solver = SolverSteel(
+            m, local_d6=True, articulated_contact_response="propagation", solve_mode="colored", iterations=12
+        )
+        a, z = m.state(), m.state()
+        newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+        control = m.control()
+
+        def pair():
+            solver.step(a, z, control, None, 1.0 / 480.0)
+            solver.step(z, a, control, None, 1.0 / 480.0)
+
+        pair()
+        with wp.ScopedCapture(device=m.device) as capture:
+            pair()
+        for _ in range(119):
+            wp.capture_launch(capture.graph)
+        poses = a.body_q.numpy()
+        hub = wp.transform(wp.vec3(*poses[0, :3]), wp.quat(*poses[0, 3:]))
+        anchors = np.array([wp.transform_point(hub, frame.p) for frame in frames])
+        self.assertLess(np.linalg.norm(poses[0, :3]), 0.001)
+        self.assertLess(np.max(np.linalg.norm(poses[:, :3] - anchors, axis=1)), 0.01)
+        self.assertLess(poses[-1, 2], -0.9)
+
     def test_retarget_gripper(self):
         """Reattach a robot to another product and discard hinge turns when the product is recycled."""
         for device in wp.get_devices():
