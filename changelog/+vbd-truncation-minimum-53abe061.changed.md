@@ -1,1 +1,1 @@
-Reduce VBD planar self-contact truncation fractions directly in ``RUN_TO_RUN`` mode to avoid recording and sorting each minimum.
+Reduce memory use in VBD by computing the minimum allowed particle motion for planar self-contact directly in `RUN_TO_RUN` mode. No caller changes are required.
