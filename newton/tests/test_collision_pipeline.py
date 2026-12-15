@@ -1970,11 +1970,62 @@ add_function_test(
 )
 
 
+def test_bvh_replay(test, device):
+    """Match exhaustive pairs after moving shapes, disabling groups, and sweeping both endpoints."""
+    b = newton.ModelBuilder()
+    b.add_ground_plane()
+    for _ in range(2):
+        b.begin_world()
+        for x in (0.0, 0.6, 1.2):
+            body = b.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.2), wp.quat_identity()))
+            b.add_shape_sphere(body, radius=0.25)
+        b.end_world()
+    m = b.finalize(device=device)
+    state = m.state()
+    pipelines = [
+        newton.CollisionPipeline(m, broad_phase=mode, speculative_contact_gap_max=0.5) for mode in ("nxn", "bvh")
+    ]
+    streams = [pipe.contacts() for pipe in pipelines]
+
+    def collide():
+        for pipe, contacts in zip(pipelines, streams, strict=True):
+            pipe.collide(state, contacts, dt=0.1)
+
+    def pairs(pipe):
+        n = int(pipe.broad_phase_pair_count.numpy()[0])
+        return sorted(map(tuple, pipe.broad_phase_shape_pairs.numpy()[:n]))
+
+    collide()
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            collide()
+    q = state.body_q.numpy()
+    v = state.body_qd.numpy()
+    groups = m.shape_collision_group.numpy()
+    for x, velocity, group in ((0.0, 0.0, 1), (0.0, 1.0, 1), (0.5, 0.0, 0), (0.5, 0.0, 1), (8.0, 0.0, 1)):
+        q[0, 0] = x
+        v[0, 0] = velocity
+        v[1, 0] = -velocity
+        groups[1] = group
+        state.body_q.assign(q)
+        state.body_qd.assign(v)
+        m.shape_collision_group.assign(groups)
+        if wp.get_device(device).is_cuda:
+            wp.capture_launch(capture.graph)
+        else:
+            collide()
+        test.assertEqual(pairs(pipelines[0]), pairs(pipelines[1]))
+        test.assertEqual(streams[0].rigid_contact_count.numpy()[0], streams[1].rigid_contact_count.numpy()[0])
+
+
+add_function_test(TestCollisionPipelineFilterPairs, "test_bvh_replay", test_bvh_replay, devices=get_test_devices())
+
+
 def test_collision_filter_consistent_across_broadphases(test, device):
     """Verify that all broad phase modes produce the same contact pairs when collision filtering is applied.
 
     Creates three overlapping spheres and excludes one pair, then checks that
-    EXPLICIT, NXN, and SAP all report exactly the same set of contacting shape pairs.
+    all broad phases report exactly the same set of contacting shape pairs.
     """
     with wp.ScopedDevice(device):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2012,12 +2063,13 @@ def test_collision_filter_consistent_across_broadphases(test, device):
         pairs_explicit = _contact_pairs("explicit")
         pairs_nxn = _contact_pairs("nxn")
         pairs_sap = _contact_pairs("sap")
+        test.assertEqual(pairs_explicit, _contact_pairs("bvh"))
 
         # The excluded pair must not appear in any broad phase result
         for name, pairs in [("EXPLICIT", pairs_explicit), ("NXN", pairs_nxn), ("SAP", pairs_sap)]:
             test.assertNotIn(excluded, pairs, f"Excluded pair {excluded} must not appear in {name} contacts")
 
-        # All three broad phases must report the same set of contacting pairs
+        # All broad phases must report the same set of contacting pairs
         test.assertEqual(pairs_explicit, pairs_nxn, "EXPLICIT and NXN should produce the same contact pairs")
         test.assertEqual(pairs_explicit, pairs_sap, "EXPLICIT and SAP should produce the same contact pairs")
 

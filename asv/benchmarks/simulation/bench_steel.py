@@ -127,10 +127,10 @@ class SteelFrictionPatches:
 
 
 class SteelLargeWorld:
-    """Twenty captured SAP and solve steps with one driven hinge and vertical sphere columns."""
+    """Twenty captured collision and solve steps with one driven hinge and vertical sphere columns."""
 
-    params = [[4096, 8192], [1, 4]]
-    param_names = ["bodies", "layers"]
+    params = [[4096, 8192], [1, 4], ["sap", "bvh"]]
+    param_names = ["bodies", "layers", "broad_phase"]
     number = 1
     rounds = 2
     repeat = 7
@@ -138,11 +138,11 @@ class SteelLargeWorld:
     timeout = 600
     graph = None
 
-    def setup(self, bodies, layers):
+    def setup(self, bodies, layers, broad_phase):
         import newton  # noqa: PLC0415
 
         _require_cuda_graphs()
-        if getattr(self, "_key", None) == (bodies, layers):
+        if getattr(self, "_key", None) == (bodies, layers, broad_phase):
             return
         builder = newton.ModelBuilder()
         anchor = wp.transform(wp.vec3(-1.0, 0.0, 1.0), wp.quat_identity())
@@ -168,7 +168,11 @@ class SteelLargeWorld:
             propagation_constraint_max=12 * bodies,
         )
         self.pipeline = newton.CollisionPipeline(
-            m, broad_phase="sap", contact_matching="latest", rigid_contact_max=2 * bodies
+            m,
+            broad_phase=broad_phase,
+            shape_pairs_max=4 * bodies,
+            contact_matching="latest",
+            rigid_contact_max=2 * bodies,
         )
         self.contacts = self.pipeline.contacts()
         self.control = m.control()
@@ -179,7 +183,7 @@ class SteelLargeWorld:
         self.graph = capture.graph
         wp.capture_launch(self.graph)
         wp.synchronize_device(m.device)
-        self._key = bodies, layers
+        self._key = bodies, layers, broad_phase
 
     def _step_pair(self):
         for a, b in (self.states, self.states[::-1]):
@@ -187,12 +191,12 @@ class SteelLargeWorld:
             self.solver.step(a, b, self.control, self.contacts, 1.0 / 240.0)
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
-    def time_simulate(self, bodies, layers):
+    def time_simulate(self, bodies, layers, broad_phase):
         for _ in range(10):
             wp.capture_launch(self.graph)
         wp.synchronize_device(self.solver.model.device)
 
-    def teardown(self, bodies, layers):
+    def teardown(self, bodies, layers, broad_phase):
         if self.graph is None:
             return
         self.solver.check_constraint_capacity()
@@ -428,6 +432,7 @@ if __name__ == "__main__":
     from newton.utils import run_benchmark
 
     benchmark_list = {
+        "SteelLargeWorld": SteelLargeWorld,
         "SteelFrictionPatches": SteelFrictionPatches,
         "SteelFrictionPatchBuild": SteelFrictionPatchBuild,
         "SteelFrictionPair": SteelFrictionPair,

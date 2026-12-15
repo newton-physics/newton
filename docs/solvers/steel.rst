@@ -128,7 +128,7 @@ Initialize the selected joint coordinates, velocities and controls. Keep
 the handle with its original pool. Check ``slots.is_live(pool, handle)``
 before using a retained row index. In a separate launch, remove an instance
 with ``slots.release(pool, handle)``. Duplicate and stale releases return
-false. Commit the pool and apply the activity mask before the next SAP or
+false. Commit the pool and apply the activity mask before the next SAP, BVH or
 all-pairs collision pass. Released rows are reusable after that boundary.
 Enable new attachments explicitly.
 

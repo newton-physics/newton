@@ -1,0 +1,177 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""Refitted shape hierarchy for large, spatially coherent worlds."""
+
+import warp as wp
+
+from .broad_phase_common import (
+    check_aabb_overlap_moving,
+    is_pair_excluded,
+    is_shape_pair_immovable_filtered,
+    is_shape_pair_same_body_filtered,
+    test_world_and_group_pair,
+    write_pair,
+)
+from .flags import ShapeFlags
+from .utils import WARP_DETERMINISM_OFF
+
+wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
+
+
+@wp.kernel
+def _seed(
+    poses: wp.array[wp.transform],
+    local: wp.array[wp.transform],
+    bodies: wp.array[int],
+    radius: wp.array[float],
+    lower: wp.array[wp.vec3],
+    upper: wp.array[wp.vec3],
+):
+    # Only topology depends on these estimates. Every query uses current bounds.
+    i = wp.tid()
+    center = wp.transform_get_translation(local[i])
+    if bodies[i] >= 0:
+        center = wp.transform_point(poses[bodies[i]], center)
+    lower[i] = center - wp.vec3(radius[i])
+    upper[i] = center + wp.vec3(radius[i])
+
+
+@wp.kernel
+def _update(
+    lower: wp.array[wp.vec3],
+    upper: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+    lo: wp.array[wp.vec3],
+    hi: wp.array[wp.vec3],
+):
+    i = wp.tid()
+    a = lower[i]
+    b = upper[i]
+    if displacement:
+        a = wp.min(a, a + displacement[i])
+        b = wp.max(b, b + displacement[i])
+    lo[i] = a
+    hi[i] = b
+
+
+@wp.kernel
+def _query(
+    tree: wp.uint64,
+    lo: wp.array[wp.vec3],
+    hi: wp.array[wp.vec3],
+    lower: wp.array[wp.vec3],
+    upper: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+    groups: wp.array[int],
+    worlds: wp.array[int],
+    flags: wp.array[int],
+    bodies: wp.array[int],
+    body_flags: wp.array[int],
+    include_static_kinematic_pairs: bool,
+    excluded: wp.array[wp.vec2i],
+    num_excluded: int,
+    pairs: wp.array[wp.vec2i],
+    count: wp.array[int],
+):
+    i = wp.tid()
+    if bodies[i] < 0 or groups[i] == 0 or flags[i] & int(ShapeFlags.COLLIDE_SHAPES) == 0:
+        return
+    query = wp.bvh_query_aabb(tree, lo[i], hi[i])
+    j = int(0)
+    while wp.bvh_query_next(query, j):
+        # Only body shapes query. This also avoids a serial walk for a ground plane.
+        if (j <= i and bodies[j] >= 0) or flags[j] & int(ShapeFlags.COLLIDE_SHAPES) == 0:
+            continue
+        if not test_world_and_group_pair(worlds[i], worlds[j], groups[i], groups[j]):
+            continue
+        if is_shape_pair_same_body_filtered(i, j, bodies) or is_shape_pair_immovable_filtered(
+            i, j, bodies, body_flags, include_static_kinematic_pairs
+        ):
+            continue
+        pair = wp.vec2i(wp.min(i, j), wp.max(i, j))
+        if num_excluded > 0 and is_pair_excluded(pair, excluded, num_excluded):
+            continue
+        if check_aabb_overlap_moving(pair[0], pair[1], lower, upper, 0.0, 0.0, displacement):
+            write_pair(pair, pairs, count, len(pairs))
+
+
+class BroadPhaseBVH:
+    """Build once outside graph capture and refit swept bounds before each query."""
+
+    def __init__(self, model):
+        self.flags = model.shape_flags
+        self.tree = None
+        if model.shape_count:
+            lo = wp.empty(model.shape_count, dtype=wp.vec3, device=model.device)
+            hi = wp.empty_like(lo)
+            wp.launch(
+                _seed,
+                model.shape_count,
+                inputs=[model.body_q, model.shape_transform, model.shape_body, model.shape_collision_radius],
+                outputs=[lo, hi],
+                device=model.device,
+                record_tape=False,
+            )
+            self.tree = wp.Bvh(lo, hi, constructor="sah")
+
+    def launch(
+        self,
+        lower,
+        upper,
+        shape_gap,
+        groups,
+        worlds,
+        num_shapes,
+        pairs,
+        count,
+        *,
+        shape_body,
+        body_flags,
+        include_static_kinematic_pairs,
+        device,
+        filter_pairs,
+        num_filter_pairs,
+        skip_count_zero,
+        shape_displacement=None,
+    ):
+        """Query the pipeline's pre-expanded bounds and emit canonical shape pairs."""
+        if not skip_count_zero:
+            count.zero_()
+        if self.tree is None:
+            return
+        if shape_gap is not None:
+            raise ValueError("BVH requires pre-expanded shape bounds")
+        lo, hi = self.tree.lowers, self.tree.uppers
+        wp.launch(
+            _update,
+            num_shapes,
+            inputs=[lower, upper, shape_displacement],
+            outputs=[lo, hi],
+            device=device,
+            record_tape=False,
+        )
+        self.tree.refit()
+        wp.launch(
+            _query,
+            num_shapes,
+            inputs=[
+                self.tree.id,
+                lo,
+                hi,
+                lower,
+                upper,
+                shape_displacement,
+                groups,
+                worlds,
+                self.flags,
+                shape_body,
+                body_flags,
+                include_static_kinematic_pairs,
+                filter_pairs,
+                num_filter_pairs,
+            ],
+            outputs=[pairs, count],
+            device=device,
+            record_tape=False,
+        )

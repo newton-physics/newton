@@ -4336,7 +4336,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     def set_articulation_activity(self, state: State, active: wp.array[wp.bool]) -> None:
         """Activate or remove prebuilt free bodies and complete articulation templates.
 
-        Call at an edit boundary before SAP or all-pairs collision. Populate the incoming
+        Call at an edit boundary before SAP, BVH or all-pairs collision. Populate the incoming
         joint coordinates and velocities for reused slots first. Forward kinematics
         publishes them for collision. The model's collision groups are reserved by this
         solver from the first call. Use a dedicated model and rebuild contacts after edits.

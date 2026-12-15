@@ -771,40 +771,48 @@ Broad Phase and Shape Compatibility
      - All-pairs AABB broad phase. O(N²), suited to small worlds (<100 shapes per world).
    * - **SAP**
      - Sweep-and-prune AABB broad phase. O(N log N), better for larger scenes with spatial coherence.
+   * - **BVH**
+     - Experimental. Build a bounding volume hierarchy once and refit it each step. Useful for large single worlds with many static fixtures.
    * - **EXPLICIT**
      - Uses precomputed shape pairs (default). Combines static pair efficiency with advanced contact algorithms.
 
 :meth:`ModelBuilder.finalize` computes :attr:`Model.shape_contact_pair_count`
 without enumerating pairs. The explicit pair array,
 :attr:`Model.shape_contact_pairs`, is constructed and cached on first
-access, normally when creating an explicit collision pipeline. SAP and NxN do
-not request this array. Hydroelastic setup uses the pipeline's explicit pairs
+access, normally when creating an explicit collision pipeline. SAP, BVH and NxN skip this allocation. Hydroelastic setup uses the pipeline's explicit pairs
 when supplied; otherwise, it constructs only the hydroelastic subset of the
-pairs SAP and NxN can emit.
+pairs SAP, BVH and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
 editing model arrays does not change them. Assigning ``None`` to
 ``model.shape_contact_pairs`` disables the model's shape-contact pairs for
 explicit pipelines.
 
-SAP and NxN pipelines do not read an assigned ``model.shape_contact_pairs``:
+SAP, BVH and NxN pipelines ignore an assigned ``model.shape_contact_pairs``:
 they still generate contacts, including hydroelastic contacts, for every pair
 that collision groups and filter pairs allow. Automatic ``rigid_contact_max``
 estimates do follow the assigned array, so pass ``rigid_contact_max`` explicitly
-when combining an assigned array with SAP or NxN.
+when combining an assigned array with SAP, BVH or NxN.
 When using the pair array directly in CUDA graph capture, access it once before
 capture to initialize its storage.
 
 Explicit construction uses bounded temporary buffers and reuses equivalent
 worlds. Its final storage still scales with the number of compatible pairs,
-which can be quadratic in shapes per world. For large scenes, SAP avoids that
-array; its runtime candidate buffer is controlled separately by
+which can be quadratic in shapes per world. For large scenes, SAP and BVH avoid that
+array. Set the runtime candidate buffer size with
 ``CollisionPipeline(shape_pairs_max=...)``. Choose that capacity to accommodate
 the scene's overlapping candidates.
 
 Explicit broad-phase setup warns when the configured list contains more than
 100 million pairs and the busiest world contributes at least 20,000 pairs,
 including shared global pairs. These pairs are tested on every collision update;
-consider SAP for large worlds.
+consider SAP or BVH for large worlds.
+
+BVH uses initial model poses to group nearby shapes. Each collision pass
+updates the tree bounds from the current state, including swept bounds
+for speculative contacts. It reads current collision groups, so prebuilt
+objects can be deactivated and reactivated. If many objects travel far
+from their initial regions, queries may visit more branches. Measure
+performance over a representative trajectory.
 
 .. testsetup:: broad-phase
 
@@ -830,6 +838,9 @@ consider SAP for large worlds.
 
     # SAP for larger scenes
     pipeline = CollisionPipeline(model, broad_phase="sap")
+
+    # Refit a hierarchy for a large scene with many static fixtures
+    pipeline = CollisionPipeline(model, broad_phase="bvh")
 
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
@@ -3186,7 +3197,7 @@ See Also
 - :meth:`~CollisionPipeline.contacts` - Create a compatible contacts buffer
 - :meth:`~CollisionPipeline.collide` - Run collision detection
 - :class:`~CollisionPipeline` - Collision pipeline with configurable broad phase
-- ``broad_phase`` - Broad phase algorithm: ``"nxn"``, ``"sap"``, or ``"explicit"``
+- ``broad_phase`` - Broad phase algorithm: ``"nxn"``, ``"sap"``, ``"bvh"``, or ``"explicit"``
 - :class:`~Contacts` - Contact data container
 - :class:`~GeoType` - Shape geometry types
 - :class:`~ModelBuilder.ShapeConfig` - Shape configuration options

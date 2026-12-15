@@ -196,7 +196,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             friction_anchor_beta=0.0,
         )
         a, z = m.state(), m.state()
-        pipe = newton.CollisionPipeline(m, rigid_contact_max=64)
+        pipe = newton.CollisionPipeline(m, broad_phase="bvh", rigid_contact_max=64)
         contacts = pipe.contacts()
         ctrl = m.control()
 
@@ -246,13 +246,27 @@ class TestSteelLargeWorld(unittest.TestCase):
         support = b.add_link()
         b.add_articulation([b.add_joint_fixed(-1, support)])
         b.add_shape_box(support, hx=0.1, hy=0.1, hz=0.1)
-        b.add_shape_sphere(b.add_body(), radius=0.1)
+        for z in (0.2, 0.4):
+            box = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, z), wp.quat_identity()))
+            b.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
         m = b.finalize(device="cpu")
-        solver = SolverSteel(m, enable_sleeping=True)
+        solver = SolverSteel(m, enable_sleeping=True, sleep_quiet_time=0.02)
         a, z = m.state(), m.state()
-        active = wp.array([False, True], dtype=bool, device=m.device)
+        active = wp.ones(3, dtype=bool, device=m.device)
         solver.set_articulation_activity(a, active)
-        solver.step(a, z, None, None, 0.005)
+        pipeline = newton.CollisionPipeline(m, broad_phase="bvh")
+        contacts = pipeline.contacts()
+        for _ in range(20):
+            pipeline.collide(a, contacts)
+            solver.step(a, z, None, contacts, 0.005)
+            a, z = z, a
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy()[1:], 0)
+        active.assign(np.array([False, True, True]))
+        solver.set_articulation_activity(a, active)
+        pipeline.collide(a, contacts)
+        solver.step(a, z, None, contacts, 0.005)
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy()[1:], 1)
+        np.testing.assert_array_less(z.body_qd.numpy()[1:, 2], -0.04)
         self.assertEqual(solver._dynamics_body_active.numpy()[support], 0)
         self.assertEqual(solver._dynamics_joint_active.numpy()[0], 0)
 
