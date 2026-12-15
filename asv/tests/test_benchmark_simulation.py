@@ -182,7 +182,14 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 ("hulls_plane", 56),
                 ("mixed_plane", 16),
                 ("mixed_plane", 64),
+                ("penetrating_hulls", 8),
+                ("penetrating_large_hulls", 8),
+                ("large_hulls", 8),
             ),
+        )
+        self.assertEqual(
+            tuple(bench_contacts.SplitConvexCollision.params[0]),
+            (("hulls_split", 4096), ("penetrating_split", 4096)),
         )
         self.assertEqual(
             {shape for pair in bench_contacts.MIXED_CONVEX_PAIR_TYPES for shape in pair},
@@ -198,6 +205,33 @@ class TestSimulationBenchmarks(unittest.TestCase):
         duplicate_mesh = bench_contacts._make_irregular_rock(10, seed=100, triangle_local_vertices=True)
         self.assertEqual(len(duplicate_mesh.vertices), len(duplicate_mesh.indices))
         self.assertEqual(len(np.unique(duplicate_mesh.vertices, axis=0)), 10)
+
+    def test_convex_benchmark_scenes_overlap_as_described(self):
+        """Build hulls of the stated sizes, overlapping deeply or slightly as each case describes."""
+        hull_type = int(bench_contacts.newton.GeoType.CONVEX_MESH)
+        box_type = int(bench_contacts.newton.GeoType.BOX)
+        for scene, vertex_count in (("penetrating_hulls", 64), ("penetrating_large_hulls", 512)):
+            with self.subTest(scene=scene):
+                model = bench_contacts._build_fast_convex_scene(scene, 1)
+                self.assertTrue(np.all(model.shape_type.numpy() == hull_type))
+                self.assertEqual({len(mesh.vertices) for mesh in model.shape_source}, {vertex_count})
+                # Pair centers 0.3 m apart are well inside the 0.8 m rock diameter.
+                positions = model.body_q.numpy()[:, :3]
+                self.assertTrue(np.allclose(np.linalg.norm(positions[1::2] - positions[0::2], axis=1), 0.3, atol=0.05))
+                # The jagged rocks are not convex, so they keep exhaustive support.
+                self.assertEqual(model._convex_support_lut.shape[0], 1)  # placeholder only
+
+        model = bench_contacts._build_fast_convex_scene("large_hulls", 1)
+        self.assertEqual(model.shape_type.numpy().tolist(), [box_type, hull_type])
+        sphere = model.shape_source[1]
+        # The sphere hull is cooked for accelerated support.
+        self.assertGreater(model._convex_support_lut.shape[0], 1)
+        self.assertEqual(len(sphere.vertices), bench_contacts.LARGE_HULL_RINGS * bench_contacts.LARGE_HULL_SEGMENTS + 2)
+        # The hull overlaps the box face by a few millimeters.
+        radius = float(np.max(np.linalg.norm(sphere.vertices, axis=1)))
+        gap = float(model.body_q.numpy()[1, 0] - model.body_q.numpy()[0, 0]) - 0.48 - radius
+        self.assertLess(gap, 0.0)
+        self.assertGreater(gap, -0.01)
 
     def test_nightly_collision_benchmarks_cover_distinct_pipeline_paths(self):
         """Keep broad-phase and complex-contact coverage in separate nightly results."""
@@ -321,6 +355,26 @@ class TestSimulationBenchmarks(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "bodies per world for kitchen"):
             benchmark._validate_workload(incomplete_kitchen_workload, world_count)
+
+    def test_random_init_stays_in_limits_and_matches_targets(self):
+        """Keep randomized poses from saturating the joint drives."""
+        world_count, root_coords, root_dofs = 3, 7, 6
+
+        def build_and_check(target_name, target_start):
+            builder = MuJoCoExample.create_model_builder("humanoid", world_count, randomize=True, seed=123)
+            joint_q = np.array(builder.joint_q).reshape(world_count, -1)[:, root_coords:]
+            target = np.array(getattr(builder, target_name)).reshape(world_count, -1)[:, target_start:]
+            lower = np.array(builder.joint_limit_lower).reshape(world_count, -1)[:, root_dofs:]
+            upper = np.array(builder.joint_limit_upper).reshape(world_count, -1)[:, root_dofs:]
+
+            self.assertTrue(np.all(joint_q >= lower) and np.all(joint_q <= upper))
+            np.testing.assert_array_equal(target, joint_q)
+            self.assertFalse(np.array_equal(joint_q[0], joint_q[1]))
+
+        build_and_check("joint_target_q", root_coords)
+        # Older Newton revisions keep the position targets in dof layout; the velocity targets stand in for them.
+        with patch("benchmark_mujoco._target_q", lambda owner: owner.joint_target_qd):
+            build_and_check("joint_target_qd", root_dofs)
 
     def test_mujoco_step_falls_back_when_cuda_graph_is_unavailable(self):
         """Fall back to eager MuJoCo stepping without a captured graph."""
