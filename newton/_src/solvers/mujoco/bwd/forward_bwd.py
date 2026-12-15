@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
 # ruff: noqa: TID253 - loaded only with the optional MuJoCo backend.
@@ -39,13 +39,21 @@ from mujoco_warp._src.types import (
 from mujoco_warp._src.warp_util import cache_kernel, event_scope, side_stream
 
 from .. import diff
-from . import collision_primitive_bwd, constraint_bwd, io_bwd, smooth_bwd, solver_bwd, util_bwd
+from . import (
+    collision_primitive_bwd,
+    constraint_bwd,
+    io_bwd,
+    smooth_bwd,
+    smooth_tendon_bwd,
+    solver_bwd,
+    util_bwd,
+)
 from .types_bwd import BackwardContext, BackwardFields, ModelInfo, SavedFwdKinematics, SavedIntegration, SavedStep
 
 wp.set_module_options({"enable_backward": True})
 
 # Differentiable fields registered with diff.py.
-FWDKINEMATICS_IN_FIELDS = ("qpos", "mocap_pos", "mocap_quat")
+FWDKINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
 FWDKINEMATICS_OUT_FIELDS = BackwardFields.POSE
 FWDKINEMATICS_MODEL_FIELDS = ("body_mass", "body_inertia", "body_ipos", "body_iquat")
 
@@ -58,6 +66,16 @@ STEP_MODEL_FIELDS = (
     "jnt_stiffness",
     "jnt_stiffnesspoly",
     "qpos_spring",
+    "tendon_stiffness",
+    "tendon_stiffnesspoly",
+    "tendon_damping",
+    "tendon_dampingpoly",
+    "tendon_lengthspring",
+    "tendon_solref_lim",
+    "tendon_solimp_lim",
+    "tendon_solref_fri",
+    "tendon_solimp_fri",
+    "tendon_frictionloss",
     *BackwardFields.CONSTRAINT_ROW,
     "geom_friction",
     "pair_friction",
@@ -516,6 +534,8 @@ def _model_info(m: Model) -> ModelInfo:
     reasons = []
     actuator = None
     unsupported_parameters = set()
+    if m.nflex:
+        reasons.append("deformable bodies")
     if (
         m.nu != m.nactuator
         or np.any(m.actuator_ctrlnum.numpy() != 1)
@@ -523,12 +543,19 @@ def _model_info(m: Model) -> ModelInfo:
     ):
         reasons.append("non-identity actuator/control mapping (requires one control per actuator in actuator order)")
     if m.ntendon:
-        # Only routing and constraint structure are fixed. Read the current
-        # coefficients during the reverse, including after CUDA graph capture.
-        if np.any(m.wrap_type.numpy() != WrapType.JOINT):
-            reasons.append("spatial tendons")
-        if m.eq_ten_adr.size or m.tendon_limited_adr.size or np.any(m.tendon_actfrclimited.numpy()):
-            reasons.append("tendon equality, length or force limits")
+        wrapping = m.wrap_type.numpy()
+        if np.any(wrapping == WrapType.SPOOL):
+            reasons.append("spool tendon wrapping")
+        wrapped = np.isin(wrapping, (WrapType.SPHERE, WrapType.CYLINDER))
+        if np.any(wrapped[:-1] & wrapped[1:]):
+            reasons.append("multi-geom tendon wrapping")
+        if np.any(m.tendon_armature.numpy() != 0.0):
+            reasons.append("tendon armature")
+        if np.any(m.tendon_actfrclimited.numpy()):
+            reasons.append("aggregate tendon actuator force limits")
+        tendon_actuators = m.actuator_trntype.numpy() == TrnType.TENDON
+        if np.any(m.actuator_armature.numpy()[:, tendon_actuators] != 0.0):
+            reasons.append("tendon actuator armature")
     if m.nplastic:
         reasons.append("plastic joint state")
     if m.has_fluid:
@@ -553,25 +580,31 @@ def _model_info(m: Model) -> ModelInfo:
         dyntype = m.actuator_dyntype.numpy()
         stateful = m.actuator_actadr.numpy() >= 0
         if not np.isin(trntype, (TrnType.JOINT, TrnType.TENDON)).all():
-            reasons.append("non-scalar actuator transmission (site/body/slider-crank/jointinparent)")
+            reasons.append("actuator transmission other than joint or tendon")
         if (
-            not ((gaintype == GainType.FIXED) | (gaintype == GainType.AFFINE)).all()
-            or not ((biastype == BiasType.NONE) | (biastype == BiasType.AFFINE)).all()
+            not np.isin(gaintype, (GainType.FIXED, GainType.AFFINE, GainType.MUSCLE)).all()
+            or not np.isin(biastype, (BiasType.NONE, BiasType.AFFINE, BiasType.MUSCLE)).all()
         ):
-            reasons.append("non-affine actuator gain/bias (muscle/DC-motor/user)")
+            reasons.append("unsupported actuator gain/bias (DC-motor/user)")
         jnt_ids = m.actuator_trnid.numpy()[:, 0][trntype == TrnType.JOINT]
         if jnt_ids.size and np.any((jnt_type[jnt_ids] == JointType.FREE) | (jnt_type[jnt_ids] == JointType.BALL)):
             reasons.append("actuator on a FREE/BALL joint (quaternion-dependent transmission length)")
 
-        # Cache only the transmission mapping. The joint kernel reads the current
-        # gain and bias types on every launch, including CUDA graph replay.
-        if m.na == 0 and np.all(trntype == TrnType.JOINT) and len(np.unique(jnt_ids)) == m.nu:
+        # Scalar transmissions read the live fixed or affine coefficients in the
+        # joint kernel. Muscle forces still need the general actuator derivative.
+        if (
+            m.na == 0
+            and np.all(trntype == TrnType.JOINT)
+            and np.all(gaintype != GainType.MUSCLE)
+            and np.all(biastype != BiasType.MUSCLE)
+            and len(np.unique(jnt_ids)) == m.nu
+        ):
             ids = np.full(m.njnt, -1, np.int32)
             ids[jnt_ids] = np.arange(m.nu)
             actuator = wp.array(ids, device=m.body_parentid.device)
-        scalar_dynamics = np.isin(dyntype, (DynType.INTEGRATOR, DynType.FILTER, DynType.FILTEREXACT))
+        scalar_dynamics = np.isin(dyntype, (DynType.INTEGRATOR, DynType.FILTER, DynType.FILTEREXACT, DynType.MUSCLE))
         if np.any(stateful & (~scalar_dynamics | (m.actuator_actnum.numpy() != 1))):
-            reasons.append("non-scalar or muscle/user/DC-motor activation dynamics")
+            reasons.append("non-scalar or user/DC-motor activation dynamics")
         if m.nhistory and np.any(m.actuator_history.numpy()[..., 0] > 0):
             reasons.append("actuator control history/delay")
     if reasons:
@@ -653,8 +686,6 @@ def _kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
 
 def _step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
     """Reject features whose contribution to the residual is not yet differentiated."""
-    if m.nflex:
-        return ("deformable bodies",)
     if d_out is None or d_out is d:
         return ("pass a separate d_out for each recorded step",)
     try:
@@ -715,6 +746,23 @@ def _write_inputs(m: Model, d_in: Data, d_out: Data, bc: BackwardContext):
     # Activation dynamics write their result into the activation seed.
     if m.na:
         io_bwd.accumulate_copies(d_in, d_out, ("act",))
+
+
+def _kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, bc: BackwardContext, *, step: bool = False):
+    """Map the recorded pose and tendon gradients to configuration and mocap inputs."""
+    smooth_bwd.kinematics_backward(m, d_in, d_out, d_bwd)
+    if m.ntendon:
+        if step:
+            # Combine output and constraint seeds in one tendon geometry reverse.
+            # The final writeback subtracts residual gradients.
+            for field, residual in ((d_out.ten_length, bc.res_ten_length), (d_out.ten_J, bc.res_ten_J)):
+                if field.grad is not None:
+                    wp.launch(util_bwd.sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
+        else:
+            smooth_tendon_bwd.kinematics_vjp(m, d_bwd, d_out.ten_length.grad, d_out.ten_J.grad, d_in.qpos.grad, bc)
+        for field in (d_out.ten_length, d_out.ten_J):
+            if field.grad is not None:
+                field.grad.zero_()
 
 
 def _uses_velocity_solve(m: Model) -> bool:
@@ -842,24 +890,39 @@ def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recordin
     supported=_kinematics_supported,
     record=_record_kinematics,
 )
+@event_scope
 def fwd_kinematics_backward(fk: SavedFwdKinematics):
-    """Project body and site seeds at the configuration used for forward kinematics."""
+    """Project body, site and tendon output gradients at the recorded configuration."""
+    m, d, bc = fk.m, fk.d_out, fk.context
     d_bwd = fk.d_bwd
     step = fk.previous_step
-    if step and d_bwd is fk.d_out and not step.shared_fields.isdisjoint(BackwardFields.KINEMATICS_SAVED):
-        # The pose VJP reads only body poses and joint frames.
-        d_bwd = io_bwd.kinematics_data(fk.m, fk.d_out, d_bwd, step.context)
-        smooth.kinematics1(fk.m, d_bwd)
-    smooth_bwd.kinematics_backward(fk.m, fk.d_out, fk.d_out, d_bwd)
+    if step and d_bwd is d and step.shared_fields:
+        if m.ntendon:
+            # Attachment buffers can be shared even when the joint frames are retained.
+            d_bwd = io_bwd.replay_kinematics(m, d, d_bwd, bc)
+        elif not step.shared_fields.isdisjoint(BackwardFields.KINEMATICS_SAVED):
+            # A rigid pose VJP reads only body poses and joint frames.
+            d_bwd = io_bwd.kinematics_data(m, d, d_bwd, bc)
+            smooth.kinematics1(m, d_bwd)
+    if not m.ntendon:
+        smooth_bwd.kinematics_backward(m, d, d, d_bwd)
+        return
+    io_bwd.prepare_kinematics(m, d, bc)
+    if m.nmocap:
+        bc.adj_mocap_pos.zero_()
+        bc.adj_mocap_quat.zero_()
+    _kinematics_backward(m, d, d, d_bwd, bc)
+    if m.nmocap:
+        wp.launch(util_bwd.accum_cols, dim=d.mocap_pos.shape, inputs=[bc.adj_mocap_pos], outputs=[d.mocap_pos.grad])
+        wp.launch(util_bwd.accum_cols, dim=d.mocap_quat.shape, inputs=[bc.adj_mocap_quat], outputs=[d.mocap_quat.grad])
 
 
 def _replay_dynamics(step: SavedStep) -> Data:
     """Reconstruct the inputs to the step VJP when steps share forward workspaces."""
     m, d, bc = step.m, step.d_bwd, step.context
     shared = step.shared_fields
-    if step.replay_poses or not shared.isdisjoint(BackwardFields.KINEMATICS_SCRATCH):
+    if step.replay_poses or not shared.isdisjoint(BackwardFields.KINEMATICS_SCRATCH) or m.ntendon:
         d = io_bwd.replay_kinematics(m, step.d_out, d, bc)
-    smooth.tendon(m, d)
 
     # Inertia and velocity depend on the poses, independently of contact detection
     # and row construction. Connect and weld constraints would also read cvel.
@@ -882,6 +945,13 @@ def _replay_dynamics(step: SavedStep) -> Data:
     # Independent joint actuators use the recorded forces and model coefficients directly.
     if bc.model_info.actuator is None:
         smooth.transmission(m, d)
+    if "ten_velocity" in shared:
+        wp.launch(
+            forward._tendon_velocity,
+            dim=(d.nworld, m.ntendon),
+            inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d.ten_J],
+            outputs=[d.ten_velocity],
+        )
     return d
 
 
@@ -893,6 +963,7 @@ def _replay_dynamics(step: SavedStep) -> Data:
     supported=_step_supported,
     record=_record_step,
 )
+@event_scope
 def step_backward(step: SavedStep):
     """Differentiate the step at its recorded solution without replaying Newton iterations.
 
@@ -921,7 +992,8 @@ def step_backward(step: SavedStep):
     d_bwd = io_bwd.solver_data(d_bwd, bc)
     uses_velocity_solve = integration.Q is not None
     stream = None
-    if bc.solver_ctx is not None and smooth_bwd.use_fused_rne(m, bc.model_info):
+    # Tendon residuals share scratch with their force derivatives.
+    if bc.solver_ctx is not None and not m.ntendon and smooth_bwd.use_fused_rne(m, bc.model_info):
         stream = side_stream(d_in.qpos.device)
 
     # Expand noncontact rows alongside integration. Both must finish before the Hessian solve.
@@ -939,12 +1011,16 @@ def step_backward(step: SavedStep):
             assemble_jacobian=compact,
         )
 
-    if step.poses_used:
-        smooth_bwd.kinematics_backward(m, d_in, d_out, d_bwd)
-    io_bwd.accumulate_copies(d_in, d_out, BackwardFields.USER)
     if m.nmocap:
         bc.adj_mocap_pos.zero_()
         bc.adj_mocap_quat.zero_()
+    if m.ntendon:
+        bc.res_ten_length.zero_()
+        bc.res_ten_J.zero_()
+    if step.poses_used:
+        _kinematics_backward(m, d_in, d_out, d_bwd, bc, step=True)
+    io_bwd.accumulate_copies(d_in, d_out, BackwardFields.USER)
+
     if stream is not None:
         wp.wait_stream(stream)
 
@@ -958,4 +1034,7 @@ def step_backward(step: SavedStep):
     )
     if stream is not None:
         wp.wait_stream(stream)
+    if m.ntendon:
+        smooth_tendon_bwd.forces_backward(m, d_bwd, integration.qacc_step, bc)
+        smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
     _write_inputs(m, d_in, d_out, bc)

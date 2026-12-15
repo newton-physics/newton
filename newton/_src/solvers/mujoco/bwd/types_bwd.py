@@ -49,6 +49,8 @@ class BackwardFields:
         "site_xpos",
         "xpos",
         "xquat",
+        "ten_length",
+        "ten_J",
     )
 
     # Retain the solved acceleration and actuator results for each step.
@@ -74,7 +76,6 @@ class BackwardFields:
         "cdof",
         "cvel",
         "M",
-        "ten_J",
         "ne",
         "nf",
         "nl",
@@ -148,6 +149,11 @@ class BackwardFields:
         "cinert",
         "cdof",
     )
+
+    # Tendon paths use additional attachment poses.
+    ATTACHMENT_SAVED = ("mocap_pos", "xipos", "xiquat", "subtree_com", "cdof")
+    TENDON_SAVED = ("site_xpos", "geom_xpos", "geom_xquat")
+    TENDON_SCRATCH = ("ten_length", "ten_J", "ten_wrapnum", "ten_wrapadr", "wrap_obj", "wrap_xpos")
 
     # When replaying dynamics, callers can retain these results independently.
     STEP_OPTIONAL = (
@@ -316,7 +322,6 @@ class BackwardContext:
       qLD: factor of the integration or mass matrix               (nworld, qld_total)
       qLDiagInv: reciprocal diagonal of the factor                (nworld, nv)
       solver_ctx: constraint row or Newton solver workspace
-      collision_ctx: feature recovery buffers for convex contacts
       lam: implicit multiplier from the Hessian solve             (nworld, nv)
       efc_force: constraint force at the recorded acceleration    (nworld, njmax)
       efc_state: constraint state at the recorded acceleration    (nworld, njmax_pad)
@@ -351,6 +356,15 @@ class BackwardContext:
       adj_efc_pos: constraint position cotangent                  (nworld, njmax)
       adj_cinert: spatial inertia cotangent from RNE              (nworld, nbody, 10)
       adj_cfrc_body: cotangent of the RNE force on each body      (nworld, nbody, 6)
+      ten_length: replayed tendon length                          (nworld, ntendon)
+      ten_J: replayed tendon Jacobian                             (nworld, nJten)
+      ten_wrapnum: replayed tendon wrap count                     (nworld, ntendon)
+      ten_wrapadr: replayed tendon wrap address                   (nworld, ntendon)
+      wrap_obj: replayed wrap object ids                          (nworld, nwrap, 2)
+      wrap_xpos: replayed wrap points                             (nworld, nwrap, 6)
+      res_ten_length: tendon length residual derivative           (nworld, ntendon)
+      res_ten_J: tendon Jacobian residual derivative              (nworld, nJten)
+      collision_ctx: convex contact feature recovery workspace
       layout: model and array layout used to identify compatible steps
       model_info: indices shared by steps of the same model
     """
@@ -371,7 +385,6 @@ class BackwardContext:
     qLD: array("nworld", "qld_total", float) = None
     qLDiagInv: array("nworld", "nv", float) = None
     solver_ctx: SolverContext | InverseContext | None = None
-    collision_ctx: CollisionBackwardContext | None = None
     lam: array("nworld", "nv", float) = None
     efc_force: array("nworld", "njmax", float) = None
     efc_state: array("nworld", "njmax_pad", int) = None
@@ -412,6 +425,16 @@ class BackwardContext:
     # Optional body cotangents are local to a world, even for shared parameters.
     adj_cinert: array("nworld", "nbody", vec10) = None
     adj_cfrc_body: array("nworld", "nbody", wp.spatial_vector) = None
+
+    ten_length: array("nworld", "ntendon", float) = None
+    ten_J: array("nworld", "nJten", float) = None
+    ten_wrapnum: array("nworld", "ntendon", int) = None
+    ten_wrapadr: array("nworld", "ntendon", int) = None
+    wrap_obj: array("nworld", "nwrap", wp.vec2i) = None
+    wrap_xpos: array("nworld", "nwrap", wp.spatial_vector) = None
+    res_ten_length: array("nworld", "ntendon", float) = None
+    res_ten_J: array("nworld", "nJten", float) = None
+    collision_ctx: CollisionBackwardContext | None = None
 
     layout: tuple = ()
     model_info: ModelInfo | None = None
@@ -496,6 +519,7 @@ class SavedFwdKinematics:
     Attributes:
       m: model and parameter bindings at the time of the call
       d_out: Data that receives the pose outputs and their gradients
+      context: shared scratch for tendon derivatives
       d_bwd: Data with the configuration and poses used by the kinematics adjoint
       previous_step: step whose pose outputs this call overwrites, if any
       adjacent: whether the step immediately precedes this call on the tape
@@ -503,6 +527,7 @@ class SavedFwdKinematics:
 
     m: Model
     d_out: Data
+    context: BackwardContext
     d_bwd: Data | None = None
     previous_step: SavedStep | None = None
     adjacent: bool = False

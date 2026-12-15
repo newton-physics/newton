@@ -12,7 +12,7 @@ from absl.testing import absltest, parameterized
 from mujoco_warp import test_data
 from mujoco_warp._src import math
 
-from . import io_bwd
+from . import mjw
 
 
 @wp.kernel(enable_backward=False)
@@ -57,7 +57,8 @@ class MathTest(parameterized.TestCase):
         """Initializing adjoints preserves Warp's native square-root overloads."""
         native_sqrt = wp.sqrt
         _, _, m, d = test_data.fixture(xml="<mujoco/>", nconmax=0, njmax=0)
-        io_bwd.create_context(m, d)
+        with wp.Tape():
+            mjw.fwd_kinematics(m, d)
         self.assertIs(wp.sqrt, native_sqrt)
         x = wp.array([0.0, 1.0, 4.0], dtype=wp.float16)
         out = wp.full(3, wp.inf, dtype=wp.float16)

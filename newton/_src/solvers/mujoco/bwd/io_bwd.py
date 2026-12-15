@@ -221,8 +221,6 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
     if bc.lam is not None:
         return
     bc.adj_qpos = _empty(d.qpos)
-    bc.adj_mocap_pos = _empty(d.mocap_pos)
-    bc.adj_mocap_quat = _empty(d.mocap_quat)
     bc.adj_qvel = _empty(d.qvel)
     bc.adj_qacc = _empty(d.qacc)
     bc.adj_efc_Ma = _empty(d.qvel)
@@ -262,22 +260,36 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
         bc.adj_cinert = _empty(d.cinert)
         bc.adj_cfrc_body = _empty(d.cfrc_int)
 
-    # The fused inverse dynamics VJP accumulates in joint coordinates. It and
-    # the contact chain projection need none of the staged pose buffers.
-    if smooth_bwd.use_fused_rne(m, bc.model_info) and bc.adj_contact_pos is None:
+    # Fused RNE writes into joint coordinates. Tendons and staged
+    # geometry replay can still need the pose projection buffers.
+    fused = smooth_bwd.use_fused_rne(m, bc.model_info)
+    if not fused or m.ntendon or bc.adj_contact_pos is not None:
+        prepare_kinematics(m, d, bc)
+    if bc.adj_contact_pos is not None or not fused:
+        bc.res_geom_xpos = _empty(d.geom_xpos)
+        bc.res_geom_xquat = _empty(d.geom_xquat)
+    if fused:
         return
-    # Share pose projections between the contact and inverse dynamics reverses.
-    bc.adj_cdof = _empty(d.cdof)
     bc.adj_cdof_dot = _empty(d.cdof_dot)
     bc.adj_cvel = _empty(d.cvel)
+    bc.smooth_children = _empty(d.cvel) if m.nbody > smooth.WORLD_SUM_BLOCK else None
+
+
+def prepare_kinematics(m: Model, d: Data, bc: BackwardContext):
+    """Share pose projection scratch between dynamics and tendons."""
+    if bc.adj_cdof is not None:
+        return
+    bc.adj_mocap_pos = _empty(d.mocap_pos)
+    bc.adj_mocap_quat = _empty(d.mocap_quat)
+    bc.adj_cdof = _empty(d.cdof)
     bc.adj_subtree_com = _empty(d.subtree_com)
     bc.adj_xipos = _empty(d.xipos)
     bc.adj_xiquat = _empty(d.xiquat)
     bc.ceff = _empty(d.subtree_com)
     bc.kinematic_res_dof = _empty(d.qvel)
-    bc.res_geom_xpos = _empty(d.geom_xpos)
-    bc.res_geom_xquat = _empty(d.geom_xquat)
-    bc.smooth_children = _empty(d.cvel) if m.nbody > smooth.WORLD_SUM_BLOCK else None
+    if m.ntendon:
+        bc.res_ten_length = _empty(d.ten_length)
+        bc.res_ten_J = _empty(d.ten_J)
 
 
 def reset(m: Model, bc: BackwardContext):
@@ -322,10 +334,13 @@ def _copy_retained_poses(
 
 def kinematics_data(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) -> Data:
     """Redirect pose writes to scratch so replay preserves inputs to other taped kernels."""
+    fields = BackwardFields.KINEMATICS_SCRATCH
+    if m.ntendon:
+        fields += BackwardFields.TENDON_SCRATCH
     if bc.xpos is None:
-        for name in BackwardFields.KINEMATICS_SCRATCH:
+        for name in fields:
             setattr(bc, name, _empty(getattr(d_in, name)))
-    scratch = {name: getattr(bc, name) for name in BackwardFields.KINEMATICS_SCRATCH}
+    scratch = {name: getattr(bc, name) for name in fields}
     # Only the world body and fixed geom poses need to be initialized.
     wp.launch(
         _copy_retained_poses,
@@ -347,6 +362,9 @@ def replay_kinematics(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) ->
     poses = kinematics_data(m, d_in, d_bwd, bc)
     smooth.kinematics(m, poses)
     smooth.com_pos(m, poses)
+    if m.ntendon:
+        # fwd_kinematics overwrites the path and moment arms but leaves ten_velocity intact.
+        smooth.tendon(m, poses)
     return poses
 
 
@@ -361,7 +379,7 @@ def solver_data(d: Data, bc: BackwardContext) -> Data:
 def _get_context(
     m: Model,
     d: Data,
-    model_info: ModelInfo,
+    model_info: ModelInfo | None,
     previous: Iterable[BackwardContext],
 ) -> BackwardContext:
     """Reuse scratch from an earlier step on this tape with the same layout."""
@@ -388,6 +406,8 @@ def _get_context(
     )
     for bc in previous:
         if bc.layout == key:
+            if model_info is not None:
+                bc.model_info = model_info
             return bc
     return BackwardContext(layout=key, model_info=model_info)
 
@@ -408,6 +428,10 @@ def compact_fields(m: Model, info: ModelInfo) -> tuple[set[str], tuple[str, ...]
         fields.remove("actuator_velocity")
     if m.nmocap or collision_convex_bwd.convex_pairs(m):
         fields.update(("geom_xpos", "geom_xquat"))
+    if m.ntendon:
+        fields.update(BackwardFields.ATTACHMENT_SAVED)
+        fields.update(BackwardFields.TENDON_SCRATCH)
+        fields.update(("geom_xpos", "geom_xquat", "ten_velocity"))
     fused = smooth_bwd.use_fused_rne(m, info)
     if not fused:
         fields.add("cdof_dot")
@@ -449,7 +473,12 @@ def _shared_workspace(
             common = workspace.intersection(step.out_buffers)
             if required <= common:
                 shared[step] = common
-            elif common and solver_bwd.use_tiled_solve(step.m, d_out):
+            elif (
+                common
+                and not (m.eq_ten_adr.size or m.tendon_limited_adr.size)
+                and solver_bwd.use_tiled_solve(step.m, d_out)
+            ):
+                # The tiled reconstruction handles rigid contacts, joint rows and tendon friction.
                 names = {buf[2] for buf in common}
                 if names.issuperset(BackwardFields.STEP_JACOBIAN) and names.isdisjoint(retained):
                     shared[step] = common
@@ -471,10 +500,10 @@ def save_step_inputs(
     tape: wp.Tape, m: Model, d: Data, d_out: Data, info: ModelInfo, model_fields: tuple[str, ...]
 ) -> SavedStep:
     """Check the output before promoting gradients and retain the input bindings."""
-    previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, SavedStep)]
-    context = _get_context(m, d, info, (step.context for step in previous))
+    previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, (SavedStep, SavedFwdKinematics))]
+    context = _get_context(m, d, info, (state.context for state in previous))
     _validate_step_output(d, d_out)
-    shared_fields = _shared_workspace(m, d, d_out, context, previous)
+    shared_fields = _shared_workspace(m, d, d_out, context, [s for s in previous if isinstance(s, SavedStep)])
 
     # The scratch layout depends on the parameters requested at record time.
     parameters = (vars(m)[name] for name in model_fields)
@@ -526,13 +555,20 @@ def step_replays(m: Model, d_out: Data | None, *, d_in: Data | None = None) -> t
 
 def _save_poses(fk: SavedFwdKinematics):
     fields = ("qpos", "mocap_quat", *BackwardFields.KINEMATICS_SAVED)
+    # A later FK call can overwrite these attachment poses before backward.
+    if fk.m.ntendon:
+        fields += BackwardFields.ATTACHMENT_SAVED
+    if fk.m.ntendon:
+        fields += BackwardFields.TENDON_SAVED
     saved = {name: wp.clone(a, requires_grad=False) for name in fields if (a := vars(fk.d_out)[name]).size}
     fk.d_bwd = dataclasses.replace(fk.d_out, **saved)
 
 
 def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data) -> SavedFwdKinematics:
     """Preserve earlier poses before a refresh overwrites them."""
-    fk = SavedFwdKinematics(m=diff.snapshot(m), d_out=diff.snapshot(d))
+    previous = (s.context for _, s in diff.recorded_states(tape) if isinstance(s, (SavedFwdKinematics, SavedStep)))
+    bc = _get_context(m, d, None, previous)
+    fk = SavedFwdKinematics(m=diff.snapshot(m), d_out=diff.snapshot(d), context=bc)
     for index, state in diff.recorded_states(tape):
         if not isinstance(state, (SavedFwdKinematics, SavedStep)):
             continue

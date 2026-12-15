@@ -121,6 +121,8 @@ class SolverTest(parameterized.TestCase):
             diagonal.append(1.2 + mjd.efc_D * quadratic)
         diagonal = np.stack(diagonal)
         bc = io_bwd.create_context(m, d)
+        if not solver_bwd.use_tiled_solve(m, d):
+            self.assertIs(bc.lam, bc.solver_ctx.search)
         replay = io_bwd.solver_data(d, bc)
         rhs = np.tile(np.linspace(-0.3, 0.7, nv, dtype=np.float32), (nworld, 1))
         if nworld == 2:

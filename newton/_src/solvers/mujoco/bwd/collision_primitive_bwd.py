@@ -726,4 +726,4 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
         outputs=[bc.res_geom_xpos, bc.res_geom_xquat, d.contact.includemargin.grad],
     )
     # For v + omega x (p - com), the COM derivative cancels the origin shift in cdof.
-    smooth_bwd.kinematics_qpos_vjp(m, d, bc, contact=True, with_com=False)
+    smooth_bwd.kinematics_qpos_vjp(m, d, bc, bc.res_qpos, contact=True, with_com=False)

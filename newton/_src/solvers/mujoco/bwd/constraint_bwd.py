@@ -6,7 +6,15 @@
 """Adjoints for contact and noncontact constraint residuals."""
 
 import warp as wp
-from mujoco_warp._src import collision_core, constraint, island, math, smooth, solver, util_misc
+from mujoco_warp._src import (
+    collision_core,
+    constraint,
+    island,
+    math,
+    smooth,
+    solver,
+    util_misc,
+)
 from mujoco_warp._src.types import (
     MJ_MINMU,
     MJ_MINVAL,
@@ -24,7 +32,12 @@ from mujoco_warp._src.types import (
 )
 from mujoco_warp._src.warp_util import cache_kernel, event_scope
 
-from . import collision_convex_bwd, collision_primitive_bwd, math_bwd, smooth_bwd
+from . import (
+    collision_convex_bwd,
+    collision_primitive_bwd,
+    math_bwd,
+    smooth_bwd,
+)
 from .types_bwd import BackwardContext, BackwardFields
 
 wp.set_module_options({"enable_backward": True})
@@ -161,7 +174,7 @@ def _row_dof(
 
 @cache_kernel
 def _constraint_residual(
-    is_sparse: bool, param_grad: bool, grouped: bool, has_tendon: bool, max_records: int, deterministic: bool = False
+    is_sparse: bool, param_grad: bool, grouped: bool, max_records: int, deterministic: bool = False
 ):
     module_options = {"enable_backward": False}
     if deterministic:
@@ -191,10 +204,6 @@ def _constraint_residual(
         eq_solref: wp.array2d[wp.vec2],
         eq_solimp: wp.array2d[vec5],
         eq_data: wp.array2d[vec12],
-        tendon_solref_fri: wp.array2d[wp.vec2],
-        tendon_solimp_fri: wp.array2d[vec5],
-        tendon_frictionloss: wp.array2d[float],
-        tendon_invweight0: wp.array2d[float],
         # Data in:
         ne_in: wp.array[int],
         nf_in: wp.array[int],
@@ -245,12 +254,10 @@ def _constraint_residual(
             row_type = efc_type_in[worldid, row]
             if row_type == ConstraintType.EQUALITY and eq_type[efc_id_in[worldid, row]] != EqType.JOINT:
                 continue
-            tendon = wp.static(has_tendon) and row_type == ConstraintType.FRICTION_TENDON
             if (
                 row_type != ConstraintType.EQUALITY
                 and row_type != ConstraintType.LIMIT_JOINT
                 and row_type != ConstraintType.FRICTION_DOF
-                and not tendon
             ):
                 continue
             state = efc_state_in[worldid, row]
@@ -283,11 +290,6 @@ def _constraint_residual(
                 solref = dof_solref[worldid % dof_solref.shape[0], objid]
                 solimp = dof_solimp[worldid % dof_solimp.shape[0], objid]
                 frictionloss = dof_frictionloss[worldid % dof_frictionloss.shape[0], objid]
-            elif tendon:
-                invweight = tendon_invweight0[worldid % tendon_invweight0.shape[0], objid]
-                solref = tendon_solref_fri[worldid % tendon_solref_fri.shape[0], objid]
-                solimp = tendon_solimp_fri[worldid % tendon_solimp_fri.shape[0], objid]
-                frictionloss = tendon_frictionloss[worldid % tendon_frictionloss.shape[0], objid]
             elif row_type == ConstraintType.LIMIT_JOINT:
                 invweight = dof_invweight0[model_worldid, jnt_dofadr[objid]]
                 solref = jnt_solref[worldid % jnt_solref.shape[0], objid]
@@ -399,6 +401,336 @@ def _constraint_residual(
                     wp.atomic_add(res_qpos_out, worldid, qadr + i, quat_grad[i])
 
     return kernel
+
+
+@cache_kernel
+def _tendon_constraint_residual(is_sparse: bool):
+    @wp.kernel(module="unique", enable_backward=False)
+    def kernel(
+        # Model:
+        nv: int,
+        opt_timestep: wp.array[float],
+        opt_disableflags: int,
+        eq_type: wp.array[int],
+        eq_obj1id: wp.array[int],
+        eq_obj2id: wp.array[int],
+        eq_solref: wp.array2d[wp.vec2],
+        eq_solimp: wp.array2d[vec5],
+        eq_data: wp.array2d[vec12],
+        ten_J_rownnz: wp.array[int],
+        ten_J_rowadr: wp.array[int],
+        ten_J_colind: wp.array[int],
+        tendon_solref_lim: wp.array2d[wp.vec2],
+        tendon_solimp_lim: wp.array2d[vec5],
+        tendon_solref_fri: wp.array2d[wp.vec2],
+        tendon_solimp_fri: wp.array2d[vec5],
+        tendon_range: wp.array2d[wp.vec2],
+        tendon_frictionloss: wp.array2d[float],
+        tendon_length0: wp.array2d[float],
+        tendon_invweight0: wp.array2d[float],
+        # Data in:
+        nefc_in: wp.array[int],
+        qvel_in: wp.array2d[float],
+        qacc_in: wp.array2d[float],
+        ten_J_in: wp.array2d[float],
+        ten_length_in: wp.array2d[float],
+        efc_type_in: wp.array2d[int],
+        efc_id_in: wp.array2d[int],
+        efc_J_rownnz_in: wp.array2d[int],
+        efc_J_rowadr_in: wp.array2d[int],
+        efc_J_colind_in: wp.array3d[int],
+        efc_J_in: wp.array3d[float],
+        efc_pos_in: wp.array2d[float],
+        efc_margin_in: wp.array2d[float],
+        efc_D_in: wp.array2d[float],
+        efc_vel_in: wp.array2d[float],
+        efc_aref_in: wp.array2d[float],
+        efc_force_in: wp.array2d[float],
+        efc_state_in: wp.array2d[int],
+        map_idof2dof_in: wp.array2d[int],
+        # In:
+        group_idofadr_in: wp.array2d[int],
+        group_dense_in: wp.array2d[wp.vec4i],
+        efc_group_in: wp.array2d[int],
+        lam: wp.array2d[float],
+        Jaref: wp.array2d[float],
+        # Out:
+        res_length_out: wp.array2d[float],
+        res_J_out: wp.array2d[float],
+        res_qvel_out: wp.array2d[float],
+        solref_lim_grad_out: wp.array2d[wp.vec2],
+        solimp_lim_grad_out: wp.array2d[vec5],
+        solref_fri_grad_out: wp.array2d[wp.vec2],
+        solimp_fri_grad_out: wp.array2d[vec5],
+        frictionloss_grad_out: wp.array2d[float],
+        eq_solref_grad_out: wp.array2d[wp.vec2],
+        eq_solimp_grad_out: wp.array2d[vec5],
+    ):
+        w, row = wp.tid()
+        if row >= nefc_in[w]:
+            return
+        kind = efc_type_in[w, row]
+        cid = efc_id_in[w, row]
+        equality = kind == ConstraintType.EQUALITY
+        if equality:
+            if eq_type[cid] != EqType.TENDON:
+                return
+        elif kind != ConstraintType.LIMIT_TENDON and kind != ConstraintType.FRICTION_TENDON:
+            return
+        state = efc_state_in[w, row]
+        if state == ConstraintState.SATISFIED:
+            return
+        count, start, idofadr = nv, int(0), int(-1)
+        if wp.static(is_sparse):
+            count, start, idofadr = _sparse_row(
+                efc_J_rownnz_in, efc_J_rowadr_in, group_idofadr_in, group_dense_in, efc_group_in, w, row
+            )
+        projected_adjoint = float(0.0)
+        for k in range(count):
+            if wp.static(is_sparse):
+                i = _row_dof(efc_J_colind_in, map_idof2dof_in, w, start, idofadr, k)
+                value = efc_J_in[w, 0, start + k]
+            else:
+                i = k
+                value = efc_J_in[w, row, k]
+            projected_adjoint += value * lam[w, i]
+        tendon1, tendon2 = cid, int(-1)
+        scale, slope, length_delta = float(1.0), float(0.0), float(0.0)
+        polynomial = vec12()
+        solref, solimp, frictionloss = wp.vec2(), vec5(), float(0.0)
+        if equality:
+            tendon1 = eq_obj1id[cid]
+            tendon2 = eq_obj2id[cid]
+            solref = eq_solref[w % eq_solref.shape[0], cid]
+            solimp = eq_solimp[w % eq_solimp.shape[0], cid]
+            if tendon2 >= 0:
+                length_delta = ten_length_in[w, tendon2] - tendon_length0[w % tendon_length0.shape[0], tendon2]
+                polynomial = eq_data[w % eq_data.shape[0], cid]
+                _, slope = util_misc.equality_polynomial(polynomial, length_delta)
+        elif kind == ConstraintType.LIMIT_TENDON:
+            bounds = tendon_range[w % tendon_range.shape[0], cid]
+            length = ten_length_in[w, cid]
+            scale = 1.0 if length - bounds[0] < bounds[1] - length else -1.0
+            solref = tendon_solref_lim[w % tendon_solref_lim.shape[0], cid]
+            solimp = tendon_solimp_lim[w % tendon_solimp_lim.shape[0], cid]
+        else:
+            solref = tendon_solref_fri[w % tendon_solref_fri.shape[0], cid]
+            solimp = tendon_solimp_fri[w % tendon_solimp_fri.shape[0], cid]
+            frictionloss = tendon_frictionloss[w % tendon_frictionloss.shape[0], cid]
+        invweight = tendon_invweight0[w % tendon_invweight0.shape[0], tendon1]
+        if tendon2 >= 0:
+            invweight += tendon_invweight0[w % tendon_invweight0.shape[0], tendon2]
+        grads = wp.grad(_constraint_contract)(
+            efc_pos_in[w, row] - efc_margin_in[w, row],
+            efc_vel_in[w, row],
+            projected_adjoint,
+            solref,
+            solimp,
+            frictionloss,
+            invweight,
+            opt_timestep[w % opt_timestep.shape[0]],
+            opt_disableflags,
+            kind,
+            state,
+            efc_aref_in[w, row],
+            efc_force_in[w, row],
+            efc_D_in[w, row],
+            Jaref[w, row],
+        )
+        position_grad, velocity_grad, projection_grad = grads[0], grads[1], grads[2]
+        solref_grad, solimp_grad, frictionloss_grad = grads[3], grads[4], grads[5]
+        acceleration_bar = projected_adjoint * efc_D_in[w, row] if state == ConstraintState.QUADRATIC else 0.0
+        for side in range(2):
+            tendon = tendon1 if side == 0 else tendon2
+            if tendon < 0:
+                continue
+            factor = scale if side == 0 else -slope
+            if kind != ConstraintType.FRICTION_TENDON:
+                wp.atomic_add(res_length_out, w, tendon, factor * position_grad)  # kernel_analyzer: ignore[atomic]
+            slope_bar = float(0.0)
+            first = ten_J_rowadr[tendon]
+            for k in range(first, first + ten_J_rownnz[tendon]):
+                dof = ten_J_colind[k]
+                J = ten_J_in[w, k]
+                J_bar = (
+                    projection_grad * lam[w, dof] + velocity_grad * qvel_in[w, dof] + acceleration_bar * qacc_in[w, dof]
+                )
+                wp.atomic_add(res_J_out, w, k, factor * J_bar)  # kernel_analyzer: ignore[atomic]
+                wp.atomic_add(res_qvel_out, w, dof, factor * J * velocity_grad)  # kernel_analyzer: ignore[atomic]
+                slope_bar -= J * J_bar
+            if side == 1:
+                curvature_bar = wp.grad(_joint_jacobian_contract)(length_delta, polynomial, -slope_bar)[0]
+                wp.atomic_add(res_length_out, w, tendon, curvature_bar)  # kernel_analyzer: ignore[atomic]
+        if equality:
+            if eq_solref_grad_out:
+                wp.atomic_sub(
+                    eq_solref_grad_out, w % eq_solref.shape[0], cid, solref_grad
+                )  # kernel_analyzer: ignore[atomic]
+            if eq_solimp_grad_out:
+                wp.atomic_sub(
+                    eq_solimp_grad_out, w % eq_solimp.shape[0], cid, solimp_grad
+                )  # kernel_analyzer: ignore[atomic]
+        elif kind == ConstraintType.LIMIT_TENDON:
+            if solref_lim_grad_out:
+                wp.atomic_sub(
+                    solref_lim_grad_out, w % tendon_solref_lim.shape[0], cid, solref_grad
+                )  # kernel_analyzer: ignore[atomic]
+            if solimp_lim_grad_out:
+                wp.atomic_sub(
+                    solimp_lim_grad_out, w % tendon_solimp_lim.shape[0], cid, solimp_grad
+                )  # kernel_analyzer: ignore[atomic]
+        else:
+            if solref_fri_grad_out:
+                wp.atomic_sub(
+                    solref_fri_grad_out, w % tendon_solref_fri.shape[0], cid, solref_grad
+                )  # kernel_analyzer: ignore[atomic]
+            if solimp_fri_grad_out:
+                wp.atomic_sub(
+                    solimp_fri_grad_out, w % tendon_solimp_fri.shape[0], cid, solimp_grad
+                )  # kernel_analyzer: ignore[atomic]
+            if frictionloss_grad_out:
+                wp.atomic_sub(
+                    frictionloss_grad_out, w % tendon_frictionloss.shape[0], cid, frictionloss_grad
+                )  # kernel_analyzer: ignore[atomic]
+
+    return kernel
+
+
+def _tendon_constraint_backward(m: Model, d: Data, bc: BackwardContext):
+    """Adds active tendon limit, friction and equality residuals, including moment-arm curvature."""
+    wp.launch(
+        _tendon_constraint_residual(m.is_sparse),
+        (d.nworld, d.njmax),
+        inputs=[
+            m.nv,
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.eq_type,
+            m.eq_obj1id,
+            m.eq_obj2id,
+            m.eq_solref,
+            m.eq_solimp,
+            m.eq_data,
+            m.ten_J_rownnz,
+            m.ten_J_rowadr,
+            m.ten_J_colind,
+            m.tendon_solref_lim,
+            m.tendon_solimp_lim,
+            m.tendon_solref_fri,
+            m.tendon_solimp_fri,
+            m.tendon_range,
+            m.tendon_frictionloss,
+            m.tendon_length0,
+            m.tendon_invweight0,
+            d.nefc,
+            d.qvel,
+            d.qacc,
+            d.ten_J,
+            d.ten_length,
+            d.efc.type,
+            d.efc.id,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.force,
+            d.efc.state,
+            d.map_idof2dof,
+            d.island_groups.group_idofadr,
+            d.island_groups.group_dense,
+            d.island_groups.efc_group if d.island_order else None,
+            bc.lam,
+            bc.solver_ctx.Jaref,
+        ],
+        outputs=[
+            bc.res_ten_length,
+            bc.res_ten_J,
+            bc.res_qvel,
+            m.tendon_solref_lim.grad,
+            m.tendon_solimp_lim.grad,
+            m.tendon_solref_fri.grad,
+            m.tendon_solimp_fri.grad,
+            m.tendon_frictionloss.grad,
+            m.eq_solref.grad,
+            m.eq_solimp.grad,
+        ],
+    )
+
+
+@event_scope
+def _noncontact_backward(m: Model, d: Data, bc: BackwardContext):
+    """Contract limits, joint equalities and friction rows with the implicit multiplier."""
+    # Accumulate -lambda^T dR/dp directly into each requested model gradient.
+    grads = [vars(m)[name].grad for name in BackwardFields.CONSTRAINT_ROW]
+    param_grad = any(grad is not None for grad in grads)
+
+    stride = min(d.njmax, max(1, (32768 + d.nworld - 1) // d.nworld))
+    det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+    # A ball limit writes four quaternion components.
+    rows_per_thread = (d.njmax + stride - 1) // stride if det_atomics else 0
+    max_records = 4 * rows_per_thread
+    kernel = _constraint_residual(m.is_sparse, param_grad, d.island_order, max_records, det_atomics)
+    wp.launch(
+        kernel,
+        dim=(d.nworld, stride),
+        inputs=[
+            m.nv,
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.qpos0,
+            m.jnt_type,
+            m.jnt_qposadr,
+            m.jnt_dofadr,
+            m.jnt_solref,
+            m.jnt_solimp,
+            m.dof_jntid,
+            m.dof_solref,
+            m.dof_solimp,
+            m.dof_frictionloss,
+            m.dof_invweight0,
+            m.eq_type,
+            m.eq_obj1id,
+            m.eq_obj2id,
+            m.eq_solref,
+            m.eq_solimp,
+            m.eq_data,
+            d.ne,
+            d.nf,
+            d.nl,
+            d.nefc,
+            d.qpos,
+            d.qvel,
+            d.qacc,
+            d.efc.type,
+            d.efc.id,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.force,
+            d.efc.state,
+            d.map_idof2dof,
+            d.island_groups.group_idofadr,
+            d.island_groups.group_dense,
+            d.island_groups.efc_group if d.island_order else None,
+            stride,
+            bc.lam,
+            bc.solver_ctx.Jaref,
+        ],
+        outputs=[bc.res_qvel, bc.res_qpos, *grads],
+    )
+    if m.ntendon:
+        _tendon_constraint_backward(m, d, bc)
 
 
 @wp.func
@@ -815,9 +1147,10 @@ def _contact_dof(
 
 
 def use_contact_projection(m: Model, d: Data) -> bool:
-    """Whether the contact kernel can project directly onto the two joint chains.
+    """Direct projection is available for rigid primitive pairs without mocap.
 
-    Mocap bodies also need the contact point and frame cotangents for the pose VJP.
+    Convex contacts recover additional witnesses before projecting poses.
+    Mocap bodies also need the contact point and frame cotangents for their VJP.
     """
     return d.qpos.device.is_cuda and not (m.nmocap or collision_convex_bwd.convex_pairs(m))
 
@@ -1265,78 +1598,6 @@ def _contact_residual(
         res_contact_pos_out[contactid] = offset0_bar + offset1_bar
 
     return kernel
-
-
-@event_scope
-def _noncontact_backward(m: Model, d: Data, bc: BackwardContext):
-    """Contract limits, joint equalities and friction rows with the implicit multiplier."""
-    # Accumulate -lambda^T dR/dp directly into each requested model gradient.
-    grads = [vars(m)[name].grad for name in BackwardFields.CONSTRAINT_ROW]
-    param_grad = any(grad is not None for grad in grads)
-    stride = min(d.njmax, max(1, (32768 + d.nworld - 1) // d.nworld))
-    det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-    # A ball limit writes four quaternion components. A fixed tendon can touch a longer row.
-    rows_per_thread = (d.njmax + stride - 1) // stride if det_atomics else 0
-    max_records = max(4, m.max_ten_J_rownnz) * rows_per_thread
-    kernel = _constraint_residual(m.is_sparse, param_grad, d.island_order, bool(m.ntendon), max_records, det_atomics)
-    wp.launch(
-        kernel,
-        dim=(d.nworld, stride),
-        inputs=[
-            m.nv,
-            m.opt.timestep,
-            m.opt.disableflags,
-            m.qpos0,
-            m.jnt_type,
-            m.jnt_qposadr,
-            m.jnt_dofadr,
-            m.jnt_solref,
-            m.jnt_solimp,
-            m.dof_jntid,
-            m.dof_solref,
-            m.dof_solimp,
-            m.dof_frictionloss,
-            m.dof_invweight0,
-            m.eq_type,
-            m.eq_obj1id,
-            m.eq_obj2id,
-            m.eq_solref,
-            m.eq_solimp,
-            m.eq_data,
-            m.tendon_solref_fri,
-            m.tendon_solimp_fri,
-            m.tendon_frictionloss,
-            m.tendon_invweight0,
-            d.ne,
-            d.nf,
-            d.nl,
-            d.nefc,
-            d.qpos,
-            d.qvel,
-            d.qacc,
-            d.efc.type,
-            d.efc.id,
-            d.efc.J_rownnz,
-            d.efc.J_rowadr,
-            d.efc.J_colind,
-            d.efc.J,
-            d.efc.pos,
-            d.efc.margin,
-            d.efc.D,
-            d.efc.vel,
-            d.efc.aref,
-            d.efc.force,
-            d.efc.state,
-            d.map_idof2dof,
-            d.island_groups.group_idofadr,
-            d.island_groups.group_dense,
-            d.island_groups.efc_group if d.island_order else None,
-            stride,
-            bc.lam,
-            bc.solver_ctx.Jaref,
-        ],
-        outputs=[bc.res_qvel, bc.res_qpos, *grads],
-    )
 
 
 @event_scope

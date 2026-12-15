@@ -6,6 +6,7 @@
 """Tests for backward workspace allocation and reuse."""
 
 import dataclasses
+import gc
 import weakref
 
 import mujoco
@@ -17,7 +18,15 @@ from mujoco_warp._src import smooth, warp_util
 
 from .. import diff
 from . import io_bwd, mjw
-from .types_bwd import BackwardContext, BackwardFields, ModelInfo, SavedFwdKinematics, SavedIntegration, SavedStep
+from .types_bwd import (
+    BackwardContext,
+    BackwardFields,
+    CollisionBackwardContext,
+    ModelInfo,
+    SavedFwdKinematics,
+    SavedIntegration,
+    SavedStep,
+)
 
 
 def _step_contexts(tape: wp.Tape) -> list[BackwardContext]:
@@ -27,7 +36,9 @@ def _step_contexts(tape: wp.Tape) -> list[BackwardContext]:
 
 
 class ContextTest(parameterized.TestCase):
-    @parameterized.parameters(ModelInfo, BackwardContext, SavedIntegration, SavedStep, SavedFwdKinematics)
+    @parameterized.parameters(
+        ModelInfo, CollisionBackwardContext, BackwardContext, SavedIntegration, SavedStep, SavedFwdKinematics
+    )
     def test_docstring_order(self, mjw_class):
         """Tests that docstring attribute order matches class attribute order."""
         attributes = mjw_class.__doc__.split("Attributes:")[1].splitlines()
@@ -338,12 +349,17 @@ class ContextTest(parameterized.TestCase):
                 if capture_forward:
                     mjw.fwd_kinematics(m, d)
                     _, fk = next(diff.recorded_states(tape))
-                    self.assertFalse(hasattr(fk, "context"))
+                    self.assertIsNone(fk.context.lam)
                 mjw.step(m, d, mid)
                 mjw.step(m, mid, out)
                 mjw.fwd_kinematics(m, out)
             first, second = _step_contexts(tape)
             self.assertIs(first, second)
+            self.assertIsNone(first.adj_qpos)
+            _, last = next(diff.recorded_states(tape))
+            self.assertIs(last.context, first)
+            if capture_forward:
+                self.assertIs(first, fk.context)
             return tape, first
 
         def reverse(tape):
@@ -378,6 +394,53 @@ class ContextTest(parameterized.TestCase):
             np.testing.assert_allclose(out.site_xpos.numpy()[w], native.site_xpos, rtol=1e-5, atol=1e-5)
         if nworld == 2:
             self.assertFalse(np.allclose(*out.qpos.numpy()))
+
+    def test_fk_only_recording(self):
+        """A tape containing only FK never allocates solver or dynamics buffers."""
+        _, m, d = self._slider(1)
+        with wp.Tape() as tape:
+            mjw.fwd_kinematics(m, d)
+        _, fk = next(diff.recorded_states(tape))
+        bc = fk.context
+        self.assertIsNone(bc.solver_ctx)
+        self.assertIsNone(bc.adj_qacc_step)
+        self.assertIsNone(bc.adj_contact_pos)
+        self.assertIsNone(bc.qpos)
+        self.assertIsNone(bc.xpos)
+        tape.backward(grads={d.site_xpos: wp.full_like(d.site_xpos, wp.vec3(1.0, 0.0, 0.0))})
+        np.testing.assert_allclose(d.qpos.grad.numpy(), 1.0, rtol=1e-5, atol=1e-5)
+
+    @parameterized.product(nworld=(1, 2), shared=(False, True))
+    def test_held_wrench(self, nworld, shared):
+        """A copied wrench contributes once per step and once through a direct output loss."""
+        mjm, m, d = self._slider(nworld)
+        mid, out = (mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2))
+        if shared:
+            mid.xfrc_applied = d.xfrc_applied
+        with wp.Tape() as tape:
+            mjw.step(m, d, mid)
+            mjw.step(m, mid, out)
+        v = np.array([[0.7], [-1.1]], np.float32)[:nworld]
+        # Include the world body, whose wrench cannot affect the velocity.
+        direct = np.random.default_rng(9).normal(size=(nworld, m.nbody, 6)).astype(np.float32)
+        grads = {out.qvel: wp.array(v), out.xfrc_applied: wp.array(direct, dtype=wp.spatial_vector)}
+
+        def backward():
+            tape.zero()
+            d.xfrc_applied.grad.fill_(wp.spatial_vector(0.25))
+            tape.backward(grads=grads)
+
+        backward()
+        if wp.get_device().is_cuda:
+            with wp.ScopedCapture() as capture:
+                backward()
+            wp.capture_launch(capture.graph)
+        expected = 0.25 + direct
+        expected[:, 1, 0] += 2 * 0.1 * v[:, 0] / 2.0
+        np.testing.assert_allclose(d.xfrc_applied.grad.numpy(), expected, rtol=1e-6, atol=1e-6)
+        np.testing.assert_array_equal(out.xfrc_applied.grad.numpy(), 0.0)
+        if nworld == 2:
+            self.assertFalse(np.allclose(*d.xfrc_applied.grad.numpy()))
 
     def test_interleaved_contexts(self):
         """Share scratch only when both model and batch layout agree."""
@@ -500,6 +563,148 @@ class ContextTest(parameterized.TestCase):
         self.assertIsNotNone(ref())
         tape.reset()
         self.assertIsNone(ref())
+
+    def test_recording_workspace_lifetime(self):
+        """Independent recordings own separate workspaces and reset releases their scratch."""
+        mjm, m, d = self._slider(1)
+        out = mjw.make_data(mjm, nconmax=0, njmax=0)
+        with wp.Tape() as first:
+            mjw.step(m, d, out)
+        (workspace,) = _step_contexts(first)
+        reference = weakref.ref(workspace)
+        with wp.Tape() as second:
+            mjw.step(m, d, out)
+        (other,) = _step_contexts(second)
+        self.assertIsNot(workspace, other)
+        first.reset()
+        del workspace
+        gc.collect()
+        self.assertIsNone(reference())
+        with first:
+            mjw.step(m, d, out)
+        (fresh,) = _step_contexts(first)
+        self.assertIsNot(fresh, other)
+
+    def _tendon_slider(self, nworld):
+        mjm, _, m, d = test_data.fixture(
+            xml="""
+      <mujoco>
+        <option timestep=".1" gravity="0 0 0"/>
+        <worldbody>
+          <site name="origin"/>
+          <body pos=".3 .4 0">
+            <joint type="slide" axis="1 0 0"/><geom size=".1"/><site name="tip"/>
+          </body>
+        </worldbody>
+        <tendon><spatial><site site="origin"/><site site="tip"/></spatial></tendon>
+      </mujoco>
+      """,
+            nworld=nworld,
+            nconmax=0,
+            njmax=0,
+        )
+        qpos = np.array([[0.1], [-0.2]], np.float32)[:nworld]
+        d.qpos.assign(qpos)
+        return mjm, m, d, qpos
+
+    @parameterized.parameters(1, 2)
+    def test_shared_tendon_poses(self, nworld):
+        """A later step can reuse tendon and site buffers while retaining the joint frames."""
+        mjm, m, d, qpos = self._tendon_slider(nworld)
+        qvel = np.array([[1.2], [-0.6]], np.float32)[:nworld]
+        d.qvel.assign(qvel)
+        first, second, third = (mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(3))
+        keep = BackwardFields.STEP_SAVED + BackwardFields.KINEMATICS_SAVED
+        third = dataclasses.replace(first, **{name: getattr(third, name) for name in keep})
+        with wp.Tape() as tape:
+            mjw.step(m, d, first)
+            mjw.fwd_kinematics(m, first)
+            loss = first.ten_length * first.ten_length
+            mjw.step(m, first, second)
+            mjw.step(m, second, third)
+        tape.backward(grads={loss: wp.ones_like(loss)})
+
+        # The squared distance to the anchor is x**2 + .4**2 at the first output.
+        x = 0.3 + qpos + mjm.opt.timestep * qvel
+        np.testing.assert_allclose(loss.numpy(), x**2 + 0.4**2, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(d.qpos.grad.numpy(), 2 * x, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(d.qvel.grad.numpy(), 2 * x * mjm.opt.timestep, rtol=1e-5, atol=1e-6)
+        if nworld == 2:
+            self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
+    @parameterized.parameters(1, 2)
+    def test_tendon_kinematics_context(self, nworld):
+        """FK alone can project tendon lengths without allocating a solver context."""
+        mjm, m, d, qpos = self._tendon_slider(nworld)
+        d.ten_length.fill_(wp.inf)
+        with wp.Tape() as tape:
+            mjw.fwd_kinematics(m, d)
+        _, fk = next(diff.recorded_states(tape))
+        bc = fk.context
+        self.assertIsNone(bc.solver_ctx)
+        self.assertIsNone(bc.adj_qacc_step)
+        self.assertIsNone(bc.kinematic_res_dof)
+        tape.backward(grads={d.ten_length: wp.ones_like(d.ten_length)})
+        tape.zero()
+        bc.kinematic_res_dof.fill_(wp.inf)
+        bc.ceff.fill_(wp.inf)
+        tape.backward(grads={d.ten_length: wp.ones_like(d.ten_length)})
+        for world in range(nworld):
+            native = mujoco.MjData(mjm)
+            native.qpos[:] = qpos[world]
+            mujoco.mj_forward(mjm, native)
+            np.testing.assert_allclose(d.ten_length.numpy()[world], native.ten_length, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(d.qpos.grad.numpy()[world], native.ten_J.ravel(), rtol=1e-5, atol=1e-5)
+        if nworld == 2:
+            self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
+    @parameterized.parameters(1, 2)
+    def test_step_reuses_only_unmodified_poses(self, nworld):
+        """Refresh one of two outputs and differentiate dynamics without seeding the poses."""
+        mjm, _, m, d = test_data.fixture(
+            xml="""
+      <mujoco>
+        <option timestep=".03" solver="Newton" integrator="implicitfast"/>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0" damping=".1"/>
+            <geom pos=".3 0 0" size=".05" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+            nworld=nworld,
+            nconmax=0,
+            njmax=0,
+        )
+        d.qpos.assign(np.array([[0.4], [-0.3]], np.float32)[:nworld])
+        d.qvel.assign(np.array([[1.2], [-0.7]], np.float32)[:nworld])
+        first, second = (mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2))
+        with wp.Tape() as tape:
+            mjw.step(m, d, first)
+            mjw.step(m, first, second)
+            mjw.fwd_kinematics(dataclasses.replace(m), second)
+        second_step, first_step = (state for _, state in diff.recorded_states(tape) if isinstance(state, SavedStep))
+        self.assertFalse(first_step.replay_poses)
+        self.assertTrue(second_step.replay_poses)
+        retained = first_step.d_bwd
+        replayed = io_bwd.replay_kinematics(m, first, second_step.d_bwd, second_step.context)
+        self.assertIs(retained.xipos, first.xipos)
+        self.assertIsNot(replayed.xipos, second.xipos)
+        self.assertFalse(np.allclose(replayed.xipos.numpy(), second.xipos.numpy()))
+        tape.backward(grads={second.qvel: wp.ones_like(second.qvel)})
+        for world in range(nworld):
+            velocities = []
+            for sign in (-1, 1):
+                native = mujoco.MjData(mjm)
+                native.qpos[:] = d.qpos.numpy()[world].astype(float) + sign * 1e-6
+                native.qvel[:] = d.qvel.numpy()[world]
+                mujoco.mj_step(mjm, native, 2)
+                velocities.append(native.qvel.copy())
+            expected = (velocities[1] - velocities[0]) / 2e-6
+            np.testing.assert_allclose(d.qpos.grad.numpy()[world], expected, rtol=1e-5, atol=1e-5)
+        if nworld == 2:
+            self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
 
 
 if __name__ == "__main__":
