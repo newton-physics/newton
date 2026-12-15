@@ -22726,6 +22726,8 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
     __syncwarp(mask);
 
     // Cyclic components of the cross products. Only lanes 0..5 contribute to the reductions.
+    // XOR exchanges at distances 4, 2 and 1 give all six lanes the same
+    // sum as lane zero's reduction without a separate broadcast.
     const int a = (lane + 1) % 3, b = (lane + 2) % 3;
     for (int offset = 0; offset < n_joints; ++offset) {{
         const int j = n_joints - 1 - offset;
@@ -22738,9 +22740,8 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
             u = -s_S[j * 6 + lane] * s_pA[j * 6 + lane];
         }}
         for (int shfl = 4; shfl > 0; shfl >>= 1) {{
-            u += __shfl_down_sync(mask, u, shfl);
+            u += __shfl_xor_sync(mask, u, shfl);
         }}
-        u = __shfl_sync(mask, u, 0);
         if (has_dof && lane == 0) {{
             s_u[j] = u;
         }}
@@ -22780,15 +22781,11 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
             float term = 0.0f;
             if (parent_slot >= 0 && lane < 6) term = s_U[j * 6 + lane] * parent_delta;
             for (int shfl = 4; shfl > 0; shfl >>= 1) {{
-                term += __shfl_down_sync(mask, term, shfl);
+                term += __shfl_xor_sync(mask, term, shfl);
             }}
-            if (lane == 0) {{
-                qdd = s_dinv[j] * (s_u[j] - term);
-                speed = s_bd[j * 6] + qdd;
-                v_out.data[gdof] = speed;
-            }}
-            qdd = __shfl_sync(mask, qdd, 0);
-            speed = __shfl_sync(mask, speed, 0);
+            qdd = s_dinv[j] * (s_u[j] - term);
+            speed = __shfl_sync(mask, lane == 0 ? s_bd[j * 6] : 0.0f, 0) + qdd;
+            if (lane == 0) v_out.data[gdof] = speed;
         }}
         if (lane < 6) {{
             const int idx = j * 6 + lane;
