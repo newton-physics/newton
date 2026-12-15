@@ -277,9 +277,11 @@ early, so read the count together with the residual when the solver provides one
    solver.step(state_in, state_out, control, contacts, dt, observables=observables)
    iterations = observables.solver_iterations.numpy()
 
-A step that receives the container overwrites the array on the device without
-host synchronization, including during graph replay on the GPU backend. Other
-steps and :meth:`~newton.solvers.SolverBase.reset` leave it unchanged.
+A step that receives the container overwrites the array. On MuJoCo Warp this
+happens on the device without host synchronization, including during graph
+replay; the C backend evaluates the count on the host and copies it to the
+array. Other steps and :meth:`~newton.solvers.SolverBase.reset` leave it
+unchanged.
 
 :class:`~newton.solvers.SolverMuJoCo` reports the iterations of MuJoCo's
 constraint solver, Newton or conjugate-gradient steps and not line-search
@@ -297,8 +299,8 @@ those, reports in the final (global) entry.
 
 :class:`~newton.solvers.SolverKamino` does not provide this observable yet. It
 keeps per-world iteration counts in :attr:`~newton.solvers.SolverKamino.status`,
-where one iteration is a PADMM iteration, an accepted APGD inner step for SCC, or
-a splitting iteration for LOX.
+where one iteration is a PADMM iteration, an accepted inner step for SCC with
+APGD, or a splitting iteration for LOX.
 
 .. _contact_force_observables:
 
