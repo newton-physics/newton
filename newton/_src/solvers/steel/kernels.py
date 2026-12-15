@@ -10175,6 +10175,8 @@ def _propagation_tree_backward(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_pA: wp.array2d[float],
     propagation_tree_u: wp.array[float],
+    body_offset: int = 0,
+    dof_offset: int = 0,
 ):
     """Leaf-to-root pass: articulated bias forces and joint terms ``u`` of the impulses in ``pA``."""
     for offset in range(joint_end - joint_start):
@@ -10189,12 +10191,12 @@ def _propagation_tree_backward(
             gdof = dof_start + a
             v = float(0.0)
             for r in range(6):
-                v -= propagation_joint_S_flat[gdof, r] * propagation_tree_pA[child, r]
+                v -= propagation_joint_S_flat[gdof, r] * propagation_tree_pA[child + body_offset, r]
             projected[a] = v
-            propagation_tree_u[gdof] = v
+            propagation_tree_u[gdof + dof_offset] = v
 
         if parent >= 0:
-            propagated_child = _spatial_row(propagation_tree_pA, child)
+            propagated_child = _spatial_row(propagation_tree_pA, child + body_offset)
             for a in range(dof_count):
                 coeff = float(0.0)
                 for b in range(dof_count):
@@ -10204,7 +10206,9 @@ def _propagation_tree_backward(
                 propagated_child, _com_edge(propagation_body_com_rel, child, parent)
             )
             for r in range(6):
-                propagation_tree_pA[parent, r] = propagation_tree_pA[parent, r] + propagated_parent[r]
+                propagation_tree_pA[parent + body_offset, r] = (
+                    propagation_tree_pA[parent + body_offset, r] + propagated_parent[r]
+                )
 
 
 @wp.func
@@ -10219,12 +10223,15 @@ def _propagation_joint_qdd(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_u: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
+    body_offset: int = 0,
+    dof_offset: int = 0,
 ):
     """Root-to-leaf step of one joint: store its ``qdd`` and return the parent's twist change at the child."""
     parent_delta_child = wp.spatial_vector()
     if parent >= 0:
         parent_delta_child = translate_twist_between_parallel_frames(
-            _spatial_row(propagation_tree_body_delta, parent), _com_edge(propagation_body_com_rel, child, parent)
+            _spatial_row(propagation_tree_body_delta, parent + body_offset),
+            _com_edge(propagation_body_com_rel, child, parent),
         )
     # The parent projection is common to all rows of this joint's inverse.
     rhs = wp.spatial_vector()
@@ -10233,7 +10240,7 @@ def _propagation_joint_qdd(
         parent_term = float(0.0)
         if parent >= 0:
             parent_term = wp.dot(_spatial_row(propagation_tree_U, gdof), parent_delta_child)
-        rhs[b] = propagation_tree_u[gdof] - parent_term
+        rhs[b] = propagation_tree_u[gdof + dof_offset] - parent_term
     delta = wp.spatial_vector()
     for a in range(dof_count):
         qdd = float(0.0)
@@ -10261,6 +10268,8 @@ def propagate_link_pair(
     propagation_tree_D_inv: wp.array3d[float],
     propagation_tree_u: wp.array[float],
     propagation_tree_body_delta: wp.array2d[float],
+    body_offset: int = 0,
+    dof_offset: int = 0,
 ):
     """Apply both link wrenches in one tree solve to retain the cross response."""
     # The backward pass leaves the projected forces in u. The forward pass
@@ -10268,10 +10277,10 @@ def propagate_link_pair(
     for joint in range(joint_start, joint_end):
         body = joint_child[joint]
         for r in range(6):
-            propagation_tree_body_delta[body, r] = 0.0
+            propagation_tree_body_delta[body + body_offset, r] = 0.0
     for r in range(6):
-        propagation_tree_body_delta[ba, r] = propagation_tree_body_delta[ba, r] - ja[r]
-        propagation_tree_body_delta[bb, r] = propagation_tree_body_delta[bb, r] - jb[r]
+        propagation_tree_body_delta[ba + body_offset, r] = propagation_tree_body_delta[ba + body_offset, r] - ja[r]
+        propagation_tree_body_delta[bb + body_offset, r] = propagation_tree_body_delta[bb + body_offset, r] - jb[r]
 
     _propagation_tree_backward(
         joint_start,
@@ -10286,6 +10295,8 @@ def propagate_link_pair(
         propagation_tree_D_inv,
         propagation_tree_body_delta,
         propagation_tree_u,
+        body_offset,
+        dof_offset,
     )
     for joint in range(joint_start, joint_end):
         child = joint_child[joint]
@@ -10302,11 +10313,13 @@ def propagate_link_pair(
             propagation_tree_D_inv,
             propagation_tree_u,
             propagation_tree_body_delta,
+            body_offset,
+            dof_offset,
         )
         for a in range(dof_count):
             value += _spatial_row(propagation_joint_S_flat, dof_start + a) * delta[a]
         for r in range(6):
-            propagation_tree_body_delta[child, r] = value[r]
+            propagation_tree_body_delta[child + body_offset, r] = value[r]
 
 
 @wp.kernel

@@ -331,8 +331,7 @@ def _reset_locked(
 
 @wp.kernel
 def _refine(
-    arts: wp.array[int],
-    offsets: wp.array[int],
+    jobs: wp.array[wp.vec4i],
     items: wp.array[int],
     starts: wp.array[int],
     joint_parent: wp.array[int],
@@ -350,11 +349,13 @@ def _refine(
     responses: wp.array3d[wp.spatial_vector],
     cross: wp.array3d[wp.spatial_vector],
 ):
-    # Each direction has its own workspace. Closures on the same tree
-    # share it in sequence, independent trees use disjoint indices.
+    # Independent closure responses can share the read-only factors.
+    # Each job owns a disjoint slice of the workspace for each direction.
     group, r = wp.tid()
-    art = arts[group]
-    for k in range(offsets[group], offsets[group + 1]):
+    job = jobs[group]
+    art = job[0]
+    body_offset = job[2]
+    for k in range(job[1], jobs[group + 1][1]):
         b = blocks[items[k]]
         if b.child < 0:
             continue
@@ -375,9 +376,11 @@ def _refine(
             propagation_tree_D_inv,
             projected[r],
             scratch[r],
+            body_offset,
+            job[3],
         )
-        responses[k, r, 0] = _spatial_row(scratch[r], b.parent)
-        responses[k, r, 1] = _spatial_row(scratch[r], b.child)
+        responses[k, r, 0] = _spatial_row(scratch[r], b.parent + body_offset)
+        responses[k, r, 1] = _spatial_row(scratch[r], b.child + body_offset)
         # The same tree pass also gives the motion at every subsequent closure.
         if runs:
             i = items[k]
@@ -385,8 +388,8 @@ def _refine(
             for h in range(1, runs[i][1]):
                 other = blocks[i + width * h]
                 if other.child >= 0:
-                    cross[runs[i][2] + h - 1, 0, r] = _spatial_row(scratch[r], other.parent)
-                    cross[runs[i][2] + h - 1, 1, r] = _spatial_row(scratch[r], other.child)
+                    cross[runs[i][2] + h - 1, 0, r] = _spatial_row(scratch[r], other.parent + body_offset)
+                    cross[runs[i][2] + h - 1, 1, r] = _spatial_row(scratch[r], other.child + body_offset)
 
 
 @wp.kernel
@@ -888,19 +891,39 @@ class LocalD6:
                 offsets.append(len(candidates))
             self.offsets = wp.array(offsets, dtype=int, device=m.device)
             self.candidates = wp.array(candidates, dtype=int, device=m.device)
-        self.loop_count = len(loops)
+        self.loop_count = 0
         if loops:
-            offsets = [0]
+            # Pack only the body and DOF ranges used by each closure. Interleaved
+            # body IDs or many closures on a long chain can make packing costly.
+            # In that case reuse one global workspace and walk each tree serially.
+            jobs = []
             items = []
-            for members in loops.values():
-                items.extend(members)
-                offsets.append(len(items))
-            self.scratch = wp.empty((6, m.body_count, 6), dtype=float, device=m.device)
-            self.projected = wp.empty((6, m.joint_dof_count), dtype=float, device=m.device)
+            bodies = dofs = 0
+            if solver.local_d6 == "islands":
+                starts = m.articulation_start.numpy()
+                child = m.joint_child.numpy()
+                for art, members in loops.items():
+                    links = child[starts[art] : plan.articulation_joint_end[art]]
+                    first = int(links.min())
+                    span = int(links.max()) - first + 1
+                    for i in members:
+                        jobs.append((art, len(items), bodies - first, dofs - int(plan.articulation_dof_start[art])))
+                        items.append(i)
+                        bodies += span
+                        dofs += int(plan.articulation_dof_count[art])
+            if not jobs or 6 * bodies + dofs > 6 * m.body_count + m.joint_dof_count:
+                bodies, dofs = m.body_count, m.joint_dof_count
+                jobs, items = [], []
+                for art, members in loops.items():
+                    jobs.append((art, len(items), 0, 0))
+                    items.extend(members)
+            self.loop_count = len(jobs)
+            jobs.append((0, len(items), 0, 0))
+            self.scratch = wp.empty((6, bodies, 6), dtype=float, device=m.device)
+            self.projected = wp.empty((6, dofs), dtype=float, device=m.device)
             self.responses = wp.empty((len(items), 6, 2), dtype=wp.spatial_vector, device=m.device)
-            self.loop_offsets = wp.array(offsets, dtype=int, device=m.device)
+            self.loop_jobs = wp.array(jobs, dtype=wp.vec4i, device=m.device)
             self.loop_items = wp.array(items, dtype=int, device=m.device)
-            self.loop_arts = wp.array(list(loops), dtype=int, device=m.device)
         self.joints = wp.array(indices[ordered], dtype=int, device=m.device)
         self.ends = wp.array(indices[ordered] + 1, dtype=int, device=m.device)
         self.blocks = wp.empty(len(indices), dtype=_Block, device=m.device)
@@ -1039,9 +1062,9 @@ class LocalD6:
             wp.launch(
                 _refine,
                 dim=(self.loop_count, 6),
+                block_dim=32,
                 inputs=[
-                    self.loop_arts,
-                    self.loop_offsets,
+                    self.loop_jobs,
                     self.loop_items,
                     s._propagation_starts,
                     m.joint_parent,

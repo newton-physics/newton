@@ -1378,6 +1378,9 @@ class TestSteelLargeWorld(unittest.TestCase):
     def test_batched_tree_closures(self):
         """Preserve ordered reactions through shared ancestors, including a disabled closure."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        # Unrelated bodies should not consume closure workspaces.
+        for _ in range(24):
+            b.add_shape_sphere(b.add_body(), radius=0.1)
         closures = []
         for _ in range(2):
             links = [b.add_link() for _ in range(6)]
@@ -1395,19 +1398,24 @@ class TestSteelLargeWorld(unittest.TestCase):
         for device in wp.get_devices():
             with self.subTest(device=device):
                 m = b.finalize(device=device)
-                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True, iterations=2)
+                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6="islands", iterations=2)
                 first, batched, serial = m.state(), m.state(), m.state()
                 load = np.zeros((m.body_count, 6), dtype=np.float32)
                 load[:, 5] = np.arange(m.body_count)
                 first.body_f.assign(load)
                 solver.step(first, batched, None, None, 1 / 480)
                 local = solver._local_joints
+                self.assertEqual(local.loop_count, len(closures))
+                self.assertEqual(local.scratch.shape[1], 6 * len(closures))
+                self.assertEqual(local.projected.shape[1], 11 * len(closures))
                 self.assertEqual(len(local.schedule), 1)
                 start, width, trees, colors = local.schedule[0]
                 self.assertEqual((width, colors), (2, 4))
                 # Propagate each color separately as the numerical reference.
-                local.schedule = [(start + i * width, width, trees, 1) for i in range(colors)]
-                solver.step(first, serial, None, None, 1 / 480)
+                reference = SolverSteel(m, articulated_contact_response="propagation", local_d6=True, iterations=2)
+                self.assertEqual(reference._local_joints.loop_count, 2)
+                reference._local_joints.schedule = [(start + i * width, width, trees, 1) for i in range(colors)]
+                reference.step(first, serial, None, None, 1 / 480)
                 for field in ("body_q", "body_qd", "joint_q", "joint_qd"):
                     np.testing.assert_allclose(
                         getattr(batched, field).numpy(), getattr(serial, field).numpy(), atol=2e-6, rtol=1e-5
