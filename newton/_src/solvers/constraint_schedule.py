@@ -6,6 +6,7 @@
 from collections.abc import Iterable
 from functools import cache
 
+import numpy as np
 import warp as wp
 
 from ..geometry.utils import WARP_DETERMINISM_OFF
@@ -568,3 +569,149 @@ def get_constraint_coloring_kernel(
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
         color_constraints_cuda_template
     )
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+    __shared__ int warp_totals[32];
+    const int lane = thread & 31;
+    const int warp = thread >> 5;
+    const int warp_count = blockDim.x >> 5;
+    const int start = world_element_start.data[world];
+    const int end = world_element_start.data[world + 1];
+    int slot = world_slot_counter.data[world];
+    for (int base = start; base < end; base += blockDim.x) {
+        const int i = base + thread;
+        int element = -1;
+        int count = 0;
+        if (i < end) {
+            element = world_elements.data[i];
+            count = element_row_cursor.data[element];
+        }
+        int inclusive = count;
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const int below = __shfl_up_sync(0xFFFFFFFF, inclusive, offset);
+            if (lane >= offset) inclusive += below;
+        }
+        if (warp_count == 1) {
+            // One warp: the shuffle total carries the chunk, with no shared totals or barriers.
+            if (i < end) element_row_cursor.data[element] = slot + inclusive - count;
+            slot += __shfl_sync(0xFFFFFFFF, inclusive, 31);
+            continue;
+        }
+        if (lane == 31) warp_totals[warp] = inclusive;
+        __syncthreads();
+        if (warp == 0) {
+            int total = lane < warp_count ? warp_totals[lane] : 0;
+            for (int offset = 1; offset < 32; offset <<= 1) {
+                const int below = __shfl_up_sync(0xFFFFFFFF, total, offset);
+                if (lane >= offset) total += below;
+            }
+            warp_totals[lane] = total;
+        }
+        __syncthreads();
+        const int warp_offset = warp > 0 ? warp_totals[warp - 1] : 0;
+        if (i < end) element_row_cursor.data[element] = slot + warp_offset + inclusive - count;
+        slot += warp_totals[warp_count - 1];
+        // Every thread reads the totals before the next chunk overwrites them.
+        __syncthreads();
+    }
+    if (thread == 0) world_slot_counter.data[world] = slot;
+#endif
+""")
+def _reserve_world_row_slots(
+    world: int,
+    thread: int,
+    world_element_start: wp.array[int],
+    world_elements: wp.array[int],
+    world_slot_counter: wp.array[int],
+    element_row_cursor: wp.array[int],
+):
+    """Scan one world's element row counts into first slots with one block, a block's width at a time."""
+
+
+# Its own module: each launch block size compiles this kernel alone, independent of the caller.
+@wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
+def reserve_world_row_slots(
+    worlds: wp.array[int],
+    world_element_start: wp.array[int],
+    world_elements: wp.array[int],
+    # in/out
+    world_slot_counter: wp.array[int],
+    element_row_cursor: wp.array[int],
+):
+    """Turn a COUNT pass's row counts into first slots in world-element order and advance the world counters.
+
+    Launch tiled with one block per entry of ``worlds`` and a multiple of 32 threads, at most 1024 (CUDA only).
+    """
+    block, thread = wp.tid()
+    _reserve_world_row_slots(
+        worlds[block], thread, world_element_start, world_elements, world_slot_counter, element_row_cursor
+    )
+
+
+@wp.kernel(enable_backward=False)
+def reserve_world_row_slots_serial(
+    world_element_start: wp.array[int],
+    world_elements: wp.array[int],
+    # in/out
+    world_slot_counter: wp.array[int],
+    element_row_cursor: wp.array[int],
+):
+    """The one-thread-per-world form of :func:`reserve_world_row_slots`, for CPU."""
+    world = wp.tid()
+    slot = world_slot_counter[world]
+    for i in range(world_element_start[world], world_element_start[world + 1]):
+        element = world_elements[i]
+        count = element_row_cursor[element]
+        element_row_cursor[element] = slot
+        slot += count
+    world_slot_counter[world] = slot
+
+
+class WorldRowSchedule:
+    """Group fixed elements by world and scan their changing row counts in input order.
+
+    Negative world indices are excluded. Each CUDA launch groups worlds
+    needing the same block width. Large worlds scan in chunks of 1024.
+    """
+
+    def __init__(self, element_world: np.ndarray, world_count: int, device):
+        self.device = wp.get_device(device)
+        self.world_count = world_count
+        worlds = np.asarray(element_world, dtype=np.int64)
+        listed = np.flatnonzero(worlds >= 0)
+        elements = listed[np.argsort(worlds[listed], kind="stable")]
+        counts = np.bincount(worlds[listed], minlength=world_count)
+        if len(counts) > world_count:
+            raise ValueError("Element world index exceeds world count")
+        self.starts = wp.array(np.concatenate(([0], np.cumsum(counts))), dtype=int, device=device)
+        self.elements = wp.array(elements, dtype=int, device=device)
+        active = np.flatnonzero(counts)
+        widths = np.clip(1 << np.ceil(np.log2(counts[active])).astype(np.int64), 32, 1024)
+        self.launches = (
+            [(int(width), wp.array(active[widths == width], dtype=int, device=device)) for width in np.unique(widths)]
+            if self.device.is_cuda
+            else []
+        )
+
+    def reserve(self, counters: wp.array, cursor: wp.array) -> None:
+        """Replace counts with exclusive offsets and advance per-world counters in place."""
+        if self.device.is_cuda:
+            for width, worlds in self.launches:
+                wp.launch_tiled(
+                    reserve_world_row_slots,
+                    dim=[len(worlds)],
+                    inputs=[worlds, self.starts, self.elements],
+                    outputs=[counters, cursor],
+                    block_dim=width,
+                    device=self.device,
+                )
+        else:
+            wp.launch(
+                reserve_world_row_slots_serial,
+                dim=self.world_count,
+                inputs=[self.starts, self.elements],
+                outputs=[counters, cursor],
+                device=self.device,
+            )

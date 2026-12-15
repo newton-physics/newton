@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 from newton._src.solvers.constraint_schedule import (
+    WorldRowSchedule,
     color_constraints,
     get_constraint_coloring_kernel,
 )
@@ -40,6 +41,34 @@ def _claim_pairs(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], ok: 
 
 
 class TestSolverScheduling(unittest.TestCase):
+    def test_world_row_schedule(self):
+        """Replay with changing counts, unassigned elements and empty worlds."""
+        worlds = np.tile([2, 0, 2, -1], 540)
+        worlds[0] = 3
+        for device in wp.get_devices():
+            plan = WorldRowSchedule(worlds, 4, device)
+            counters = wp.zeros(4, dtype=int, device=device)
+            cursor = wp.zeros(len(worlds), dtype=int, device=device)
+            if device.is_cuda:
+                with wp.ScopedCapture(device=device) as capture:
+                    plan.reserve(counters, cursor)
+            for n in (3, 5):
+                expected = np.arange(len(worlds), dtype=np.int32) % n
+                total = np.arange(4, dtype=np.int32)
+                counters.assign(total)
+                cursor.assign(expected)
+                for i, world in enumerate(worlds):
+                    if world >= 0:
+                        count = expected[i]
+                        expected[i] = total[world]
+                        total[world] += count
+                if device.is_cuda:
+                    wp.capture_launch(capture.graph)
+                else:
+                    plan.reserve(counters, cursor)
+                np.testing.assert_array_equal(cursor.numpy(), expected)
+                np.testing.assert_array_equal(counters.numpy(), total)
+
     def test_multibody_resources(self):
         # Independent writes can belong to the same physical component.
         resources = [(1, 2, 3), (-1, 4), (3, 4, 5), (-1, 6), (5, 6, 7, 8)]

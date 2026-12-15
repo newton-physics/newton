@@ -33,7 +33,7 @@ from ...sim import (
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
-from ..constraint_schedule import get_constraint_coloring_kernel, wide_color_blocks
+from ..constraint_schedule import WorldRowSchedule, get_constraint_coloring_kernel, wide_color_blocks
 from ..coupled.interface import CouplingInterface
 from ..grid_coloring import GridColoring
 from ..solver import SolverBase
@@ -218,8 +218,6 @@ from .kernels import (
     refresh_propagation_free_body_qd_from_vout,
     refresh_propagation_tree_body_qd_for_size,
     remove_free_root_transport_from_qdd,
-    reserve_world_row_slots,
-    reserve_world_row_slots_serial,
     reset_row_warmstart,
     restore_body_velocities,
     rotate_mf_body_Hinv_to_free_root_anchor,
@@ -10683,25 +10681,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._art_to_world is None:
             return
 
-        def world_index(element_world):
-            element_world = np.asarray(element_world, dtype=np.int64)
-            listed = np.flatnonzero(element_world >= 0)
-            elements = listed[np.argsort(element_world[listed], kind="stable")]
-            counts = np.bincount(element_world[listed], minlength=self._world_count)
-            start = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
-            # CUDA reservation launches: the worlds with elements, grouped by the power of two of 32 to 1024
-            # threads that covers each world's element count.
-            listed_worlds = np.flatnonzero(counts).astype(np.int32)
-            block_dims = np.clip(1 << np.ceil(np.log2(counts[listed_worlds])).astype(np.int64), 32, 1024)
-            launches = [
-                (int(block_dim), wp.array(listed_worlds[block_dims == block_dim], dtype=wp.int32, device=device))
-                for block_dim in np.unique(block_dims)
-            ]
-            return (
-                wp.array(start, dtype=wp.int32, device=device),
-                wp.array(elements.astype(np.int32), dtype=wp.int32, device=device),
-                launches,
-            )
+        world_index = functools.partial(WorldRowSchedule, world_count=self._world_count, device=device)
 
         # A serial sweep visits a world's rows in slot order, and the mimic and closure rows of one
         # articulation are coupled, so an atomic reservation would reorder their sweep every step.
@@ -10764,28 +10744,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not (self._ordered_rows or ordered):
             launch(ROW_SLOTS_ATOMIC)
             return
-        device = self.model.device
-        world_element_start, world_elements, launches = world_index
         self._row_cursor.zero_()
         launch(ROW_SLOTS_COUNT)
-        if device.is_cuda:
-            for block_dim, worlds in launches:
-                wp.launch_tiled(
-                    reserve_world_row_slots,
-                    dim=[worlds.shape[0]],
-                    inputs=[worlds, world_element_start, world_elements],
-                    outputs=[world_slot_counter, self._row_cursor],
-                    block_dim=block_dim,
-                    device=device,
-                )
-        else:
-            wp.launch(
-                reserve_world_row_slots_serial,
-                dim=self._world_count,
-                inputs=[world_element_start, world_elements],
-                outputs=[world_slot_counter, self._row_cursor],
-                device=device,
-            )
+        world_index.reserve(world_slot_counter, self._row_cursor)
         launch(ROW_SLOTS_WRITE)
 
     def _assign_contact_slots_by_world(
@@ -13686,7 +13647,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         wpb = _PROPAGATION_WORLDS_PER_BLOCK
         for iteration in range(iteration_offset, iteration_offset + iterations):
             if self._limit_ends is not None:
-                arts = self._articulation_world_index[1]
+                arts = self._articulation_world_index.elements
                 wp.launch(
                     _sweep_articulation_limits,
                     dim=len(arts),

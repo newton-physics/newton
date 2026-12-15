@@ -13,6 +13,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers import constraint_schedule
 from newton._src.solvers.steel import kernels as steel_kernels
 from newton._src.solvers.steel import solver_steel
 from newton._src.solvers.steel._testing import kernel_overrides
@@ -2327,7 +2328,7 @@ def test_world_row_slot_reservation_matches_prefix_sums(test, device):
         world_counters = wp.array(counters, dtype=int, device=device)
         if block_dim is None:
             wp.launch(
-                steel_kernels.reserve_world_row_slots_serial,
+                constraint_schedule.reserve_world_row_slots_serial,
                 dim=len(sizes),
                 inputs=inputs,
                 outputs=[world_counters, cursor],
@@ -2335,7 +2336,7 @@ def test_world_row_slot_reservation_matches_prefix_sums(test, device):
             )
         else:
             wp.launch_tiled(
-                steel_kernels.reserve_world_row_slots,
+                constraint_schedule.reserve_world_row_slots,
                 dim=[listed_worlds.shape[0]],
                 inputs=[listed_worlds, *inputs],
                 outputs=[world_counters, cursor],
