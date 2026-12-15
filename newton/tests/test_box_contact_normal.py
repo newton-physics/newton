@@ -877,6 +877,14 @@ def test_crossed_cylinders_of_unequal_radii_keep_witnesses_on_surfaces(test, dev
         bodies = ((thin_body, thin), (thick_body, thick)) if thin_first else ((thick_body, thick), (thin_body, thin))
         shapes = [builder.add_shape_cylinder(body, radius=r, half_height=half_height, cfg=cfg) for body, r in bodies]
         thin_shapes.append(shapes[0] if thin_first else shapes[1])
+    # A short tilted side can project past the rim of its wider neighbor.
+    short_height = 0.003
+    wide_body = builder.add_body(xform=wp.transform((0.0, 8.0, 0.0)))
+    tilted_body = builder.add_body(
+        xform=wp.transform((0.3300916, 8.0, 0.001691345), wp.quat_rpy(0.03251672, -0.01040992, 0.0))
+    )
+    wide = builder.add_shape_cylinder(wide_body, radius=0.3, half_height=short_height, cfg=cfg)
+    builder.add_shape_cylinder(tilted_body, radius=0.03, half_height=short_height, cfg=cfg)
     model = builder.finalize(device)
     pipeline = newton.CollisionPipeline(model)
     state, contacts = model.state(), pipeline.contacts()
@@ -893,6 +901,10 @@ def test_crossed_cylinders_of_unequal_radii_keep_witnesses_on_surfaces(test, dev
             # Witnesses are in the body frame, which is the thin cylinder's frame.
             witnesses = np.where((shape0[rows] == thin_shape)[:, None], point0[rows], point1[rows])
             np.testing.assert_array_less(np.hypot(witnesses[:, 0], witnesses[:, 1]), thin + 2.0e-5)
+    rows = np.flatnonzero((shape0 == wide) | (shape1 == wide))
+    test.assertGreater(len(rows), 0)
+    wide_points = np.where((shape0[rows] == wide)[:, None], point0[rows], point1[rows])
+    np.testing.assert_array_less(np.abs(wide_points[:, 2]), short_height + 1.0e-5)
 
 
 add_function_test(
@@ -912,6 +924,7 @@ def test_squat_cylinder_side_contact(test, device, *, split=False):
     """
     radius, half_height = 0.0305, 0.008
     poses = []
+    parallel = set()
     for i, (gap, yaw, heading, tilt) in enumerate(
         product((-1.0e-4, 0.0, 1.0e-3), np.radians((0.0, 20.65, 45.0)), np.radians((0.0, 32.0, 60.0)), (0.0, 0.0035))
     ):
@@ -921,6 +934,8 @@ def test_squat_cylinder_side_contact(test, device, *, split=False):
             wp.vec3(1.0, 0.0, 0.0), float(tilt)
         )
         poses.append((wp.transform(origin), wp.transform(origin + offset, rotation)))
+        if tilt == 0.0:
+            parallel.add(i)
     poses.append(
         (
             wp.transform((9.600569, -0.0588529, 0.9499933), (-1.4556537e-05, -1.9978555e-05, -0.05258074, 0.9986168)),
@@ -964,11 +979,13 @@ def test_squat_cylinder_side_contact(test, device, *, split=False):
             lateral = (centers[1] - centers[0])[:2]
             expected = np.append(lateral / np.linalg.norm(lateral), 0.0)
             gap = np.linalg.norm(lateral) - 2.0 * radius
+            if i in parallel:
+                test.assertEqual(len(rows), 2)
             for k in rows:
                 other = a + b - shape0[k]
                 sign = 1.0 if shape0[k] == a else -1.0
-                # Curved sides converge slowly in the normal, but not in depth.
-                np.testing.assert_allclose(sign * normals[k], expected, atol=0.02)
+                # Parallel sides have an analytic normal. Tilted sides use iterative refinement.
+                np.testing.assert_allclose(sign * normals[k], expected, atol=1.0e-6 if i in parallel else 0.02)
                 distance = np.dot(to_world(other, points[1][k]) - to_world(shape0[k], points[0][k]), normals[k])
                 test.assertAlmostEqual(float(distance), gap, delta=5.0e-5)
 

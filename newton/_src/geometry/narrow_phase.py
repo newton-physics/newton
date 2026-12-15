@@ -940,7 +940,7 @@ def create_narrow_phase_primitive_kernel(
             # Route pairs without an analytical path before allocating contact
             # storage and walking the primitive dispatch chain.
             if (
-                type_a >= GeoType.ELLIPSOID
+                (type_a >= GeoType.ELLIPSOID and not (type_a == GeoType.CYLINDER and type_b == GeoType.CYLINDER))
                 or type_b == GeoType.CONE
                 or (type_a == GeoType.CAPSULE and type_b > GeoType.CAPSULE and type_b != GeoType.CYLINDER)
             ):
@@ -1171,6 +1171,31 @@ def create_narrow_phase_primitive_kernel(
                     contact_dist_0 = barrel_dist
                     contact_pos_0 = barrel_pos
                     contact_normal = barrel_normal
+
+            # -----------------------------------------------------------------
+            # Parallel straight cylinders have a shared axial interval.
+            # Leave cap, rim, tilted and coaxial cases to GJK/MPR.
+            # -----------------------------------------------------------------
+            elif type_a == GeoType.CYLINDER and is_cylinder_b and scale_a[2] == 0.0 and scale_b[2] == 0.0:
+                axis_a = wp.quat_rotate(quat_a, wp.vec3(0.0, 0.0, 1.0))
+                axis_b = wp.quat_rotate(quat_b, wp.vec3(0.0, 0.0, 1.0))
+                if wp.length_sq(wp.cross(axis_a, axis_b)) == 0.0:
+                    axis = wp.normalize(axis_a)
+                    delta = pos_b - pos_a
+                    height = wp.dot(delta, axis)
+                    radial = wp.cross(axis, wp.cross(delta, axis))
+                    separation = wp.length(radial)
+                    side_gap = separation - (scale_a[0] + scale_b[0])
+                    cap_gap = wp.abs(height) - (scale_a[1] + scale_b[1])
+                    if separation > 1.0e-6 * wp.abs(height) and cap_gap < wp.min(0.0, side_gap):
+                        lo = wp.max(-scale_a[1], height - scale_b[1])
+                        hi = wp.min(scale_a[1], height + scale_b[1])
+                        contact_normal = radial / separation
+                        center = pos_a + (scale_a[0] + 0.5 * side_gap) * contact_normal
+                        contact_pos_0 = center + lo * axis
+                        contact_pos_1 = center + hi * axis
+                        contact_dist_0 = side_gap
+                        contact_dist_1 = side_gap
 
             # -----------------------------------------------------------------
             # Sphere-Box collision (type_a=SPHERE=2, type_b=BOX=6)

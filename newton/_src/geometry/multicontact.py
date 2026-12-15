@@ -517,6 +517,15 @@ def trim_all_in_place(
             other_length_sq = wp.length_sq(other_direction)
             cross = direction[0] * other_direction[1] - direction[1] * other_direction[0]
             if other_length_sq > 0.0 and wp.abs(cross) > 1.0e-6 * wp.sqrt(length_sq * other_length_sq):
+                # A skew segment can project past the other barrel's rim.
+                # Bound the witnesses along that axis as well.
+                along = wp.dot(direction, other_direction)
+                if other_radius > 0.0 and along != 0.0:
+                    projection = wp.dot(other_start - start, other_direction)
+                    lower = projection / along
+                    upper = (projection + other_length_sq) / along
+                    lo = wp.max(lo, wp.min(lower, upper))
+                    hi = wp.min(hi, wp.max(lower, upper))
                 # Keep separation within EPS of its closest value so normal
                 # error does not drop nearly parallel contacts.
                 inv_other_length = 1.0 / wp.sqrt(other_length_sq)
