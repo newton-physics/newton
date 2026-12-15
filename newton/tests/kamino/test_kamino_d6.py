@@ -478,10 +478,11 @@ class TestKaminoD6(unittest.TestCase):
                     self.assertGreater(follower_axis[2], -0.9999)
 
     def test_fk_tie_rod_axis_requires_passive_nonfree_ends(self):
-        """Add a twist constraint only to tie rods with two eligible passive ends."""
+        """Constrain eligible passive tie rods around their initial twist."""
         builder = newton.ModelBuilder()
         cfg = builder.JointDofConfig
         fk_flags = {}
+        rotation = wp.quat_from_axis_angle(wp.vec3f(1.0, 0.0, 0.0), 0.3)
         for linear_count, driven, ball_driven in (
             (1, False, False),
             (1, True, False),
@@ -489,7 +490,9 @@ class TestKaminoD6(unittest.TestCase):
             (1, False, True),
         ):
             builder.begin_world()
-            rod = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+            rod = builder.add_link(
+                xform=wp.transform(wp.vec3f(0.0), rotation), mass=1.0, inertia=_INERTIA, lock_inertia=True
+            )
             end = wp.transform(wp.vec3(1.0, 0.0, 0.0), wp.quat_identity())
             support = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
             ball = builder.add_joint_ball(-1, rod)
@@ -513,7 +516,10 @@ class TestKaminoD6(unittest.TestCase):
         self.assertEqual(len(axis_ids), 1)
         np.testing.assert_array_equal(fk.data.joints.axis_body_id.numpy(), [0])
         frame = fk.data.joints.X_Bj.numpy()[axis_ids[0]]
+        follower_frame = fk.data.joints.X_Fj.numpy()[axis_ids[0]]
+        world_rotation = np.array(wp.quat_to_matrix(rotation)).reshape(3, 3)
         np.testing.assert_allclose(frame[:, 0], (1.0, 0.0, 0.0), atol=1.0e-6, rtol=0.0)
+        np.testing.assert_allclose(world_rotation @ follower_frame, frame, atol=1.0e-6, rtol=0.0)
 
     def test_fk_passive_two_axis_d6_jacobian(self):
         """Evaluate the locked angular row of a passive D6 joint at a rotated pose."""

@@ -1043,7 +1043,9 @@ class SolverKamino(SolverBase, CouplingInterface):
         self._validate_model_compatibility(model, self._config)
         joint_types = model.joint_type.numpy() if model.joint_count > 0 else np.empty(0, int)
         self._rod_joints = np.flatnonzero(joint_types == JointType.ROD)
-        self._has_d6_joints = bool(np.any(joint_types == JointType.D6))
+        self._has_validated_joint_axes = bool(
+            np.any(np.isin(joint_types, (JointType.D6, JointType.REVOLUTE, JointType.PRISMATIC)))
+        )
 
         # Create a Kamino model from the Newton model
         # LOX simulates massless bodies, so only kinematic bodies are immovable for it
@@ -1630,7 +1632,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             | ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES
             | ModelFlags.ACTUATOR_PROPERTIES
         )
-        if self._has_d6_joints:
+        if self._has_validated_joint_axes:
             flags |= ModelFlags.JOINT_PROPERTIES
         if self._solver_kamino._detects_redundant_kinematics_once():
             # Detecting the redundant kinematic joint constraints again allocates and reads results on the host.
@@ -1999,7 +2001,8 @@ class SolverKamino(SolverBase, CouplingInterface):
         )
         # JOINT_PROPERTIES includes axis edits. Only D6 layouts need this host check.
         check_axes = bool(
-            flags & ModelFlags.JOINT_DOF_PROPERTIES or (self._has_d6_joints and flags & ModelFlags.JOINT_PROPERTIES)
+            flags & ModelFlags.JOINT_DOF_PROPERTIES
+            or (self._has_validated_joint_axes and flags & ModelFlags.JOINT_PROPERTIES)
         )
         check_body_immovability = bool(flags & (ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES))
         if not (check_dof or check_actuation or check_axes or check_body_immovability):

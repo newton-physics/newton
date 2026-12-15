@@ -374,7 +374,7 @@ def _compute_fk_axis_joint_frames(
     X_Bj = wp.matrix_from_cols(a_x, a_y, a_z)
     fk_X_Bj[joint_id] = X_Bj
     # Match the follower frame to the base frame in the initial pose.
-    fk_X_Fj[joint_id] = wp.quat_to_matrix(wp.transform_get_rotation(body_q)) * X_Bj
+    fk_X_Fj[joint_id] = wp.transpose(wp.quat_to_matrix(wp.transform_get_rotation(body_q))) * X_Bj
 
 
 @wp.kernel

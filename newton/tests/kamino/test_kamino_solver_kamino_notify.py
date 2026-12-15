@@ -169,7 +169,11 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         if not wp.get_cuda_device_count():
             self.skipTest("CUDA capture requires a CUDA device")
         with wp.ScopedDevice("cuda:0"):
-            model = _build_revolute()
+            builder = newton.ModelBuilder()
+            body = builder.add_link(mass=1.0, inertia=[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], lock_inertia=True)
+            joint = builder.add_joint_ball(-1, body)
+            builder.add_articulation([joint])
+            model = builder.finalize()
             solver = SolverKamino(model)
             body_com = model.body_com.numpy()[0]
             model.joint_X_c.assign([wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity())])
@@ -303,6 +307,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         child_rotation = wp.quat_from_axis_angle(wp.vec3f(1.0, 0.0, 0.0), -0.35)
         model.joint_X_p.assign([wp.transformf(wp.vec3f(*parent_position), parent_rotation)])
         model.joint_X_c.assign([wp.transformf(wp.vec3f(*child_position), child_rotation)])
+        model.joint_axis.assign([wp.vec3f(0.0, 0.0, 1.0)])
 
         solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
 
@@ -328,6 +333,10 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
             atol=1e-6,
             err_msg="Child-side hinge axis must equal R(q_cj) * joint axis",
         )
+        model.joint_axis.assign([wp.vec3f(0.0, 0.0, 2.0)])
+        with self.assertRaisesRegex(ValueError, "Revolute axes must be unit length"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+        self.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_PROPERTIES))
 
     def test_joint_transform_update_redetects_redundant_kinematics(self):
         """Joint-property notifications detect again the redundant kinematic joint rows detected once."""

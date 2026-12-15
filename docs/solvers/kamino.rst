@@ -497,8 +497,9 @@ is allowed. Omitted degrees of freedom are locked.
 All rigid joint types except free, spherical, and rod joints use the same
 internal D6 layout. The coordinates, rates, and efforts remain in the authored
 axis order.
-On models with D6 joints, issue ``ModelFlags.JOINT_PROPERTIES`` notifications
-outside CUDA graph capture so Kamino can validate axis updates.
+On models with D6, revolute, or prismatic joints, issue
+``ModelFlags.JOINT_PROPERTIES`` notifications outside CUDA graph capture so
+Kamino can validate axis updates.
 
 Coordinates and rates follow the authored order, with linear components
 first (meters and meters per second), then angular components (radians and
