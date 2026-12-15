@@ -12522,20 +12522,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._generic_max_joints = max(self._generic_max_joints, max_joints)
                 generic.append(arts)
                 self._propagation_needs_body_map = True
-            else:
+            elif self._local_joints is None:
                 self._propagation_tree_arts[size] = self._world_group_to_art[size]
 
         # Generic kernels read each tree's dimensions and can batch all DOF counts.
         if generic:
             self._propagation_native_tree[0] = False
-            self._propagation_tree_arts[0] = wp.array(np.concatenate(generic), dtype=int, device=model.device)
+            if self._local_joints is None:
+                self._propagation_tree_arts[0] = wp.array(np.concatenate(generic), dtype=int, device=model.device)
 
         self._mixed_tree_caps = ()
-        self._sweep_tree_arts = self._propagation_tree_arts
         if self._local_joints is not None:
-            # The sweep kernels walk actual joint ranges. Share the largest
-            # specialization within each arithmetic path, retaining the scalar
-            # warp reductions and the distinct multi-DOF root treatment.
+            # Factor, response and sweep kernels read each tree's joint range.
+            # Use one batch per arithmetic path with room for its longest tree.
+            # Cached responses require size-specific batches and exclude local D6.
             batches = {}
             for size in sorted(self._propagation_tree_sizes, key=self._propagation_max_joints.get, reverse=True):
                 if self._propagation_native_tree[size]:
@@ -12547,7 +12547,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             trees = {}
             for art in np.flatnonzero(responding_non_free):
                 trees.setdefault(keys[plan.response_dof_count[art]], []).append(art)
-            self._sweep_tree_arts = {k: wp.array(v, dtype=int, device=model.device) for k, v in trees.items()}
+            self._propagation_tree_arts = {k: wp.array(v, dtype=int, device=model.device) for k, v in trees.items()}
             # Independent tree types in one color can run concurrently. Keep
             # the separate kernels when their combined warp scratch is large.
             scalar, floating = (self._propagation_max_joints.get(batches.get(k), 0) for k in (False, True))
@@ -12785,7 +12785,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not self._propagation_active:
             return
         device_arch = model.device.arch
-        for size in self._propagation_tree_sizes:
+        for size in self._propagation_tree_arts:
             if not self._propagation_native_tree[size]:
                 continue
             free_root = self._propagation_free_root_tree[size]
@@ -12796,8 +12796,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_response_kernels[size] = _get_propagation_tree_body_response_revolute_kernel(
                 size, device_arch, has_free_root=free_root
             )
-            if size not in self._sweep_tree_arts:
-                continue
             self._propagation_propagate_kernels[size] = _get_propagate_tree_impulses_kernel(
                 size, max_joints, device_arch, has_free_root=free_root
             )
@@ -13563,7 +13561,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         twists are always copied.
         """
         model = self.model
-        for size, arts in self._sweep_tree_arts.items():
+        for size, arts in self._propagation_tree_arts.items():
             n_arts = len(arts)
             if self._propagation_native_tree[size]:
                 wp.launch_tiled(
@@ -13651,7 +13649,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 block_dim=32 * wpb,
                 device=model.device,
             )
-        for size, arts in (self._sweep_tree_arts if tree_groups is None else tree_groups).items():
+        for size, arts in (self._propagation_tree_arts if tree_groups is None else tree_groups).items():
             n_arts = len(arts)
             tree_inputs = [
                 self._propagation_starts,

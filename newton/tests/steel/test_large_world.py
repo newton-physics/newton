@@ -1043,6 +1043,9 @@ class TestSteelLargeWorld(unittest.TestCase):
             with kernel_overrides({"propagation_tree_kernel": kind}):
                 solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True)
             self.assertEqual(12 in solver._propagation_propagate_kernels, kind == "auto")
+            # One native batch each for scalar and floating-root trees, regardless of DOF count.
+            for kernels in (solver._propagation_factor_kernels, solver._propagation_response_kernels):
+                self.assertEqual(len(kernels), 2 if kind == "auto" else 0)
             a, z = m.state(), m.state()
             newton.eval_fk(m, a.joint_q, a.joint_qd, a)
             first_color = solver._local_joints.schedule[0][2]
