@@ -12465,8 +12465,17 @@ class SolverSteel(SolverBase, CouplingInterface):
         bodies = max(model.body_count, 1)
         joints = max(model.joint_count, 1)
         dofs = max(model.joint_dof_count, 1)
+        # Same-tree D6 loops also use the tree scratch during refinement.
+        self._free_only_response = not self._propagation_tree_arts and not (
+            self._local_joints is not None and self._local_joints.loop_count
+        )
         # A dense robot scene would otherwise walk every contact for every tree.
-        indexed = self._propagation_same_articulation_rows and rows >= 16384 and model.articulation_count >= 64
+        indexed = (
+            self._propagation_same_articulation_rows
+            and not self._free_only_response
+            and rows >= 16384
+            and model.articulation_count >= 64
+        )
         self._same_tree_head = wp.zeros(model.articulation_count if indexed else 0, dtype=int, device=device)
         self._same_tree_next = wp.empty((worlds, rows) if indexed else (0, 0), dtype=int, device=device)
         self._propagation_body_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
@@ -12499,28 +12508,34 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ws_prev_propagation_row_type = wp.full((worlds, rows), -1, dtype=wp.int32, device=device)
             self._ws_prev_propagation_row_parent = wp.full((worlds, rows), -1, dtype=wp.int32, device=device)
         # Per body: exact and split 6x6 center-of-mass responses, live twist and the impulse accumulated in a sweep.
-        self._propagation_body_response = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
-        self._propagation_body_response_split = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
         self._propagation_body_qd = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         self._propagation_body_impulses = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
-        self._propagation_body_com_rel = wp.zeros((bodies, 3), dtype=wp.float32, device=device)
         self._propagation_body_seen = wp.zeros((bodies,), dtype=wp.int32, device=device)
         self._propagation_body_local_slot = wp.zeros((bodies,), dtype=wp.int32, device=device)
-        # Mass split: the row-bearing bodies whose root path contains each joint.
-        self._propagation_body_split_seen = wp.zeros((bodies,), dtype=wp.int32, device=device)
-        self._propagation_joint_split = wp.zeros((joints,), dtype=wp.int32, device=device)
-        self._propagation_split_max_depth = max(int(np.diff(self._propagation_starts.numpy()).max(initial=1)), 1)
-        # Articulated-body factorization and scratch of the tree passes.
-        self._propagation_joint_S_flat = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_Ia = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_U = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_D_inv = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
-        self._propagation_tree_u = wp.zeros((dofs,), dtype=wp.float32, device=device)
-        self._tree_basis = None
-        if self._generic_max_joints and not self._compact_free and self._local_joints is None:
-            self._tree_basis = wp.empty((dofs, 6), dtype=float, device=device)
-        self._propagation_tree_body_delta = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
+        if self._free_only_response:
+            # Each free body owns its joint. Both responses are the same inverse
+            # inertia, already expressed in the free root's anchor frame.
+            self._propagation_body_response = self._mf_body_Hinv.view(wp.float32).reshape((bodies, 6, 6))
+            self._propagation_body_response_split = self._propagation_body_response
+        else:
+            self._propagation_body_response = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
+            self._propagation_body_response_split = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
+            self._propagation_body_com_rel = wp.zeros((bodies, 3), dtype=wp.float32, device=device)
+            # Mass split: the row-bearing bodies whose root path contains each joint.
+            self._propagation_body_split_seen = wp.zeros((bodies,), dtype=wp.int32, device=device)
+            self._propagation_joint_split = wp.zeros((joints,), dtype=wp.int32, device=device)
+            self._propagation_split_max_depth = max(int(np.diff(self._propagation_starts.numpy()).max(initial=1)), 1)
+            # Articulated-body factorization and scratch of the tree passes.
+            self._propagation_joint_S_flat = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
+            self._propagation_tree_Ia = wp.zeros((bodies, 6, 6), dtype=wp.float32, device=device)
+            self._propagation_tree_U = wp.zeros((dofs, 6), dtype=wp.float32, device=device)
+            self._propagation_tree_D_inv = wp.zeros((joints, 6, 6), dtype=wp.float32, device=device)
+            self._propagation_tree_pA = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
+            self._propagation_tree_u = wp.zeros((dofs,), dtype=wp.float32, device=device)
+            self._tree_basis = None
+            if self._generic_max_joints and not self._compact_free and self._local_joints is None:
+                self._tree_basis = wp.empty((dofs, 6), dtype=float, device=device)
+            self._propagation_tree_body_delta = wp.zeros((bodies, 6), dtype=wp.float32, device=device)
         # Cached responses: per world and active-body slot, R (articulation DOFs x 6), the
         # pair blocks B and the twist before the sweep; the world flag selects the cache.
         cache = max(self._propagation_cache_max_bodies, 1)
@@ -12560,20 +12575,14 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_world_bodies = wp.array(
                 np.concatenate([*world_bodies, np.zeros(1, dtype=np.int32)]), dtype=wp.int32, device=device
             )
-        if self._propagation_colored:
-            self._allocate_colored_buffers(model, rows)
 
     def _allocate_colored_buffers(self, model, rows: int) -> None:
         """Allocate the unit lists, the coloring scratch and the unit records of the colored sweep."""
         device = model.device
         worlds = max(self._world_count, 1)
-        units = worlds * rows
-        self._color_body_used_mask = wp.zeros(
-            (max(model.body_count, 1) * ((PROPAGATION_COLOR_TAIL + 31) // 32),), dtype=wp.int32, device=device
-        )
-        # The coloring sorts each world's units over a power-of-two stride.
-        self._color_order_stride = 1 << max(rows - 1, 0).bit_length()
-        self._color_unit_order = wp.zeros((worlds * self._color_order_stride,), dtype=wp.int32, device=device)
+        # A grid colors one world with at most one unit per reported contact.
+        # Other kernels index each world's list with the row capacity as stride.
+        units = self._grid_coloring.capacity if self._grid_coloring is not None else worlds * rows
         self._color_unit_color = wp.zeros((units,), dtype=wp.int32, device=device)
         self._color_world_offsets = wp.zeros((worlds * (PROPAGATION_COLOR_TAIL + 2),), dtype=wp.int32, device=device)
         self._color_world_row_order = wp.zeros((units,), dtype=wp.int32, device=device)
@@ -12583,6 +12592,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_unit_len = wp.zeros((units,), dtype=wp.int32, device=device)
         self._color_unit_sorted = wp.zeros((units,), dtype=wp.int32, device=device)
         self._color_world_unit_cursor = wp.zeros((worlds,), dtype=wp.int32, device=device)
+        if self._pgs_solve_propagation_colored_warp_kernel is None:
+            return
         self._color_unit_meta = wp.zeros((units * PROPAGATION_UNIT_META,), dtype=wp.int32, device=device)
         self._color_ring_overflow = wp.zeros((units,), dtype=wp.int32, device=device)
         self._color_ring_overflow_count = wp.zeros((units,), dtype=wp.int32, device=device)
@@ -12593,8 +12604,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._color_unit_friction_setup = wp.zeros(
             (units * PROPAGATION_UNIT_FRICTION_SETUP,), dtype=wp.float32, device=device
         )
-        # Allocated with the packed sweep.
-        self._color_unit_payload = None
         self._color_unit_meta_stale = True
 
     def _init_propagation_kernels(self, model) -> None:
@@ -12695,12 +12704,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         # A few large worlds are latency-bound and gain from the packed records; many worlds lose to their traffic.
         packed = self._colored_prefetch and bool(overrides.get("colored_packed", self._world_count <= 16))
         self._colored_worlds_per_block = 1 if staged else _COLORED_WORLDS_PER_BLOCK
-        if packed or staged:
-            self._check_index_range(model, colored_payload=True)
-            self._color_unit_payload = wp.zeros(
-                (max(self._world_count, 1) * rows * PROPAGATION_UNIT_PAYLOAD,), dtype=wp.float32, device=model.device
-            )
         if bodies * self._colored_worlds_per_block * 48 <= _COLORED_STAGING_BYTES:
+            self._color_unit_payload = None
+            if packed or staged:
+                self._check_index_range(model, colored_payload=True)
+                self._color_unit_payload = wp.zeros(
+                    (max(self._world_count, 1) * rows * PROPAGATION_UNIT_PAYLOAD,),
+                    dtype=wp.float32,
+                    device=model.device,
+                )
             self._pgs_solve_propagation_colored_warp_kernel = _get_pgs_solve_propagation_colored_warp_kernel(
                 rows,
                 entries,
@@ -12769,6 +12781,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                     )
                     for width in passes
                 )
+        self._allocate_colored_buffers(model, rows)
+        if self._grid_coloring is not None:
+            return
+
+        device = model.device
+        worlds = max(self._world_count, 1)
+        self._color_body_used_mask = wp.zeros(
+            (max(model.body_count, 1) * ((PROPAGATION_COLOR_TAIL + 31) // 32),), dtype=wp.int32, device=device
+        )
+        # The coloring sorts each world's units over a power-of-two stride.
+        self._color_order_stride = 1 << max(rows - 1, 0).bit_length()
+        self._color_unit_order = wp.zeros((worlds * self._color_order_stride,), dtype=wp.int32, device=device)
         # The coloring keeps a world's used-color masks in shared memory when its unit bodies
         # span few enough indices: the bodies of one world plus the global ones.
         color_words = (PROPAGATION_COLOR_TAIL + 31) // 32
@@ -13086,39 +13110,40 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._propagation_J_a, self._propagation_J_b],
                 device=model.device,
             )
-        wp.launch(
-            compute_propagation_body_com_rel,
-            dim=model.body_count,
-            inputs=[self._body_to_articulation, state_in.body_q, model.body_com, self._articulation_origin],
-            outputs=[self._propagation_body_com_rel],
-            device=model.device,
-        )
-        wp.launch(
-            flatten_propagation_joint_S,
-            dim=model.joint_count,
-            inputs=[model.joint_child, model.joint_qd_start, state_aug._joint_S_s, self._propagation_body_com_rel],
-            outputs=[self._propagation_joint_S_flat],
-            device=model.device,
-        )
         if self._local_joints is not None and self._propagation_needs_body_map:
             self._local_joints.mark_endpoints(self)
-        self._propagation_body_split_seen.zero_()
-        self._propagation_joint_split.zero_()
-        wp.launch(
-            count_propagation_joint_split,
-            dim=self._world_count * self._propagation_max_constraints,
-            inputs=[
-                self._propagation_constraint_count,
-                self._propagation_body_a,
-                self._propagation_body_b,
-                self._propagation_max_constraints,
-                self._body_to_joint,
-                model.joint_parent,
-                self._propagation_split_max_depth,
-            ],
-            outputs=[self._propagation_body_split_seen, self._propagation_joint_split],
-            device=model.device,
-        )
+        if not self._free_only_response:
+            wp.launch(
+                compute_propagation_body_com_rel,
+                dim=model.body_count,
+                inputs=[self._body_to_articulation, state_in.body_q, model.body_com, self._articulation_origin],
+                outputs=[self._propagation_body_com_rel],
+                device=model.device,
+            )
+            wp.launch(
+                flatten_propagation_joint_S,
+                dim=model.joint_count,
+                inputs=[model.joint_child, model.joint_qd_start, state_aug._joint_S_s, self._propagation_body_com_rel],
+                outputs=[self._propagation_joint_S_flat],
+                device=model.device,
+            )
+            self._propagation_body_split_seen.zero_()
+            self._propagation_joint_split.zero_()
+            wp.launch(
+                count_propagation_joint_split,
+                dim=self._world_count * self._propagation_max_constraints,
+                inputs=[
+                    self._propagation_constraint_count,
+                    self._propagation_body_a,
+                    self._propagation_body_b,
+                    self._propagation_max_constraints,
+                    self._body_to_joint,
+                    model.joint_parent,
+                    self._propagation_split_max_depth,
+                ],
+                outputs=[self._propagation_body_split_seen, self._propagation_joint_split],
+                device=model.device,
+            )
         for size, arts in self._propagation_tree_arts.items():
             n_arts = len(arts)
             factor_inputs = [
@@ -13232,7 +13257,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
-        if self._has_free_rigid_bodies:
+        if self._has_free_rigid_bodies and not self._free_only_response:
             wp.launch(
                 copy_free_rigid_propagation_body_response,
                 dim=self._free_rigid_body_count,
@@ -13275,7 +13300,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=model.device,
         )
-        if self._propagation_same_articulation_rows:
+        if not self._free_only_response and self._propagation_same_articulation_rows:
             if self._same_tree_head.size:
                 self._same_tree_head.zero_()
                 wp.launch(

@@ -832,6 +832,13 @@ class TestSteelLargeWorld(unittest.TestCase):
             iterations=2,
             contact_hertz=20.0,
         )
+        # Grid sweeps read rows directly and collect at most one unit per contact.
+        self.assertIsNone(getattr(s, "_color_unit_payload", None))
+        self.assertIsNone(getattr(s, "_color_unit_meta", None))
+        self.assertEqual(s._color_world_row_order.size, m.rigid_contact_max)
+        self.assertEqual(s._propagation_body_response.ptr, s._mf_body_Hinv.ptr)
+        self.assertEqual(s._propagation_body_response_split.ptr, s._mf_body_Hinv.ptr)
+        self.assertIsNone(getattr(s, "_propagation_tree_U", None))
         a, z = m.state(), m.state()
         ctrl = m.control()
         contacts = pipeline.contacts()
