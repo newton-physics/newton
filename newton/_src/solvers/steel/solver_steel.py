@@ -3166,7 +3166,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             parallel_contact_rows: Experimental CUDA optimization for large single worlds with
                 frequency-based contacts and patch friction. Solve up to eight rows per
                 pair in parallel from the same velocities for pairs with at least 64 rows
-                in the first two colors and islands with at least 32 remaining pairs.
+                in the first two colors and islands with at least 16 remaining pairs.
                 This changes convergence at a fixed iteration count. Smaller scenes
                 without grouped CUDA scheduling retain the ordinary colored sweep.
             propagation_color_order: Order in which ``solve_mode="colored"`` colors a world's
@@ -21231,10 +21231,11 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         select = ""
         if parallel_pairs:
             assert grouped and friction_patches
-            # Preserve sequential row updates for small contact islands.
+            # Sixteen pairs can already span sixteen colors on a common support.
+            # Share their rows across lanes while keeping smaller islands sequential.
             select = """
-        const bool large = start + 31 < schedule.ends.shape[0] &&
-            (schedule.keys.data[start] >> 32) == (schedule.keys.data[start + 31] >> 32);
+        const bool large = start + 15 < schedule.ends.shape[0] &&
+            (schedule.keys.data[start] >> 32) == (schedule.keys.data[start + 15] >> 32);
 """
             parallel = solve_jobs(8, pair_load + _parallel_pair_rows(8, pair_projection) + pair_store)
             jobs = f"if (large) {{{parallel}}} else {{{jobs}}}"

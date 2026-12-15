@@ -1504,9 +1504,10 @@ class TestSteelLargeWorld(unittest.TestCase):
             x = 16.0 * island
             pose = wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity())
             b.add_shape_box(b.add_body(xform=pose), hx=6.75, hy=0.3, hz=0.1)
+            # After the two global colors, islands 2 and 4 straddle the 16-pair cutoff.
+            touching = {2: 18, 4: 17}.get(island, 35 if island % 2 else 7)
             for j in range(-17, 18):
-                # Alternate short and long islands in one captured launch.
-                height = 0.199 if island % 2 or j < -10 else 1.0
+                height = 0.199 if j + 17 < touching else 1.0
                 pose = wp.transform(wp.vec3(x + 0.375 * j, 0.0, height), wp.quat_identity())
                 body = b.add_body(xform=pose)
                 # A long pair in the first color of the first short island.
@@ -1549,7 +1550,8 @@ class TestSteelLargeWorld(unittest.TestCase):
         SolverSteel(m, **options).step(a, reference, ctrl, contacts, 1.0 / 240)
         expected = reference.body_qd.numpy().reshape(32, 36, 6)
         actual = z.body_qd.numpy().reshape(32, 36, 6)
-        np.testing.assert_allclose(actual[2::2], expected[2::2], atol=1.0e-6)
+        np.testing.assert_allclose(actual[4::2], expected[4::2], atol=1.0e-6)
+        self.assertGreater(np.max(np.abs(actual[2] - expected[2])), 1.0e-5)
         self.assertGreater(np.max(np.abs(actual[0] - expected[0])), 1.0e-5)
         self.assertGreater(delta[0, 1, 2], 0.0)
         self.assertLess(delta[0, 1, 0], 0.0)
