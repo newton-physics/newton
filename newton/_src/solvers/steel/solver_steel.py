@@ -2266,6 +2266,18 @@ class SolverSteel(SolverBase, CouplingInterface):
         }
     )
 
+    @property
+    def collision_pipeline(self) -> CollisionPipeline | None:
+        """Pipeline bound to the solver's contact buffers at construction, or None for external detection."""
+        return self._collision_pipeline
+
+    @collision_pipeline.setter
+    def collision_pipeline(self, pipeline: CollisionPipeline | None) -> None:
+        # SolverBase initializes the public attribute alongside its contact buffers.
+        if hasattr(self, "_collision_pipeline"):
+            raise AttributeError("collision_pipeline is set at construction; construct a new solver to change it")
+        self._collision_pipeline = pipeline
+
     # Constructor options. Most are fixed at construction; the _StepOption ones are read at every step.
     solve_mode = _ConstructionOption()
     iterations = _ConstructionOption()
@@ -8531,7 +8543,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_compliance:
             # Reject unsupported state before any stage can launch work.
             _contact_compliance.validate_step(self)
-        if self.collision_pipeline is not None:
+        if self._collision_pipeline is not None:
             contacts = self._resolve_step_contacts(contacts)
         self.validate_observables(observables, contacts)
         if contacts is not None and contacts.rigid_contact_max > self._max_contacts_alloc:
@@ -8545,7 +8557,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "contact_warmstart=True matches contacts across steps and requires a Contacts buffer created "
                 'with contact matching; create the CollisionPipeline with contact_matching="latest".'
             )
-        if self.collision_pipeline is not None:
+        if self._collision_pipeline is not None:
             frequency = self._resolved_collision_frequency_type(SolverBase.CollisionSlot.RIGID)
             if frequency == SolverBase.CollisionFrequencyType.PRE_INIT:
                 self._run_rigid_collision(state_in, dt)

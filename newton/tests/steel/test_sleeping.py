@@ -208,6 +208,12 @@ def test_owned_pipeline(test, device):
     other = [model.state(), model.state()]
     owned = SolverSteel(model, collision_pipeline=pipeline, substeps=2)
     external = SolverSteel(model, substeps=2)
+    test.assertIs(owned.collision_pipeline, pipeline)
+    test.assertIsNone(external.collision_pipeline)
+    with test.assertRaises(AttributeError):
+        owned.collision_pipeline = None
+    with test.assertRaises(AttributeError):
+        external.collision_pipeline = pipeline
     contacts = pipeline.contacts()
     with test.assertRaisesRegex(ValueError, "must be None"):
         owned.step(*other, control, contacts, DT)
