@@ -80,7 +80,7 @@ Collision pipeline
 contacts into a canonical order after the narrow phase, breaks
 contact-reduction ties with geometry-derived fingerprints, and accumulates
 hydroelastic aggregates in fixed point; see :ref:`Deterministic Contacts`.
-Contact matching (``contact_matching`` other than ``"disabled"``) implies
+Contact matching or ``reuse_stationary_contacts=True`` implies
 ``RUN_TO_RUN``. Deterministic mode disables hydroelastic pre-pruning, so its
 contact set differs from the default. The pipeline does not support
 ``GPU_TO_GPU``: passing it raises :class:`ValueError`, and inheriting it from

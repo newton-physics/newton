@@ -2146,6 +2146,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
             shape_collision_aabb_lower: wp.array[wp.vec3],
             shape_collision_aabb_upper: wp.array[wp.vec3],
             total_num_threads: int,
+            shared_limit: int,
             query_results: wp.array[ConvexQueryResult],
             gjk_work_items: wp.array[int],
             gjk_work_count: wp.array[int],
@@ -2197,9 +2198,7 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                 num_work_items = wp.min(gjk_work_items.shape[0] - num_distance, gjk_work_count[1])
                 lane = tid % _WARP_PAIR_BLOCK_DIM
                 num_warps = total_num_threads / _WARP_PAIR_BLOCK_DIM
-                shared = wp.static(warp_shared) and (
-                    num_work_items <= wp.static(_REFINE_SHARED_PAIRS_PER_WARP) * num_warps
-                )
+                shared = wp.static(warp_shared) and num_work_items <= shared_limit
                 group_size = _WARP_PAIR_BLOCK_DIM
                 if shared:
                     group_size = wp.clamp((num_work_items + num_warps - 1) / num_warps, 1, _WARP_PAIR_BLOCK_DIM)
@@ -3881,6 +3880,9 @@ class NarrowPhase:
             )
         else:
             self._split_refine_total_num_threads = self.split_convex_total_num_threads
+        self._refine_shared_limit = _REFINE_SHARED_PAIRS_PER_WARP * (
+            self._split_refine_total_num_threads // _WARP_PAIR_BLOCK_DIM
+        )
         # One warp per candidate pair, up to 64 warps per SM, the most any
         # architecture keeps resident; the block scheduler then balances the
         # uneven pair costs, and further pairs grid-stride.
@@ -3997,8 +3999,14 @@ class NarrowPhase:
                     self.split_manifold_work_items,
                     self.split_manifold_work_count,
                 ]
-                distance_inputs = [convex_pairs, *common_inputs, self.split_convex_total_num_threads, *queue_inputs]
-                refine_inputs = [convex_pairs, *common_inputs, self._split_refine_total_num_threads, *queue_inputs]
+                distance_inputs = [convex_pairs, *common_inputs, self.split_convex_total_num_threads, 0, *queue_inputs]
+                refine_inputs = [
+                    convex_pairs,
+                    *common_inputs,
+                    self._split_refine_total_num_threads,
+                    self._refine_shared_limit,
+                    *queue_inputs,
+                ]
                 # Refinements and separated queries use disjoint queue segments
                 # and results, so their latency tails overlap on two streams.
                 main_stream = wp.get_stream(device)

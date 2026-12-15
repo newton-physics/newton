@@ -101,6 +101,73 @@ def test_first_frame_all_not_found(test, device):
         )
 
 
+def test_stationary_contact_reuse(test, device):
+    """Replay raw manifolds before matching, including after an edit or a buffer swap."""
+    with wp.ScopedDevice(device):
+        model, state = _build_simple_scene(device)
+        opts = {"broad_phase": "tree", "contact_matching": "sticky", "contact_report": True, "rigid_contact_max": 32}
+        with test.assertRaisesRegex(ValueError, "fixed geometry"):
+            newton.CollisionPipeline(model, reuse_stationary_contacts=True, dynamic_shape_scale=True, **opts)
+        fresh = newton.CollisionPipeline(model, **opts)
+        cached = newton.CollisionPipeline(model, reuse_stationary_contacts=True, **opts)
+        ref = fresh.contacts()
+        buffers = [cached.contacts(), cached.contacts()]
+        pose = state.body_q.numpy().copy()
+        velocity = state.body_qd.numpy().copy()
+        for step, expected in enumerate((0, 3, 2, 2, 3, 0, 2, 2, 3)):
+            if step == 5:
+                for pipeline in (fresh, cached):
+                    pipeline.reset_contact_matching()
+            pose[0, 2] = 0.5 if step == 2 else 0.1
+            velocity[1, 0] = float(step == 6)
+            state.body_q.assign(pose)
+            state.body_qd.assign(velocity)
+            out = buffers[step % 2]
+            n = _collide_once(fresh, state, ref)
+            test.assertEqual(_collide_once(cached, state, out), n)
+            count = int(cached.broad_phase_pair_count.numpy()[0])
+            test.assertEqual(int(np.sum(cached._stationary_contacts.pairs.numpy()[:count, 0] < 0)), expected)
+            for name in ("shape0", "shape1", "point0", "point1", "offset0", "offset1", "normal", "match_index"):
+                key = "rigid_contact_" + name
+                np.testing.assert_array_equal(getattr(out, key).numpy()[:n], getattr(ref, key).numpy()[:n])
+            for name in ("new", "broken"):
+                key = "rigid_contact_" + name + "_count"
+                np.testing.assert_array_equal(getattr(out, key).numpy(), getattr(ref, key).numpy())
+
+
+def test_stationary_contact_filtering(test, device):
+    """A filtered multi-point manifold disappears immediately, even inside a captured graph."""
+    with wp.ScopedDevice(device):
+        model, state = _build_multi_contact_scene(device)
+        pipeline = newton.CollisionPipeline(
+            model, broad_phase="nxn", reuse_stationary_contacts=True, rigid_contact_max=32
+        )
+        contacts = pipeline.contacts()
+        n = _collide_once(pipeline, state, contacts)
+        test.assertGreater(n, 4)
+        original = contacts.rigid_contact_point0.numpy()[:n].copy()
+        groups = model.shape_collision_group.numpy().copy()
+        enabled = groups[1]
+        if device.is_cuda:
+            with wp.ScopedCapture(device) as capture:
+                pipeline.collide(state, contacts)
+        for active in (True, False, True):
+            groups[1] = enabled if active else 0
+            model.shape_collision_group.assign(groups)
+            if device.is_cuda:
+                wp.capture_launch(capture.graph)
+            else:
+                pipeline.collide(state, contacts)
+            total = int(contacts.rigid_contact_count.numpy()[0])
+            if active:
+                test.assertEqual(total, n)
+                np.testing.assert_array_equal(contacts.rigid_contact_point0.numpy()[:n], original)
+            else:
+                test.assertLess(total, n - 1)
+                for shapes in (contacts.rigid_contact_shape0, contacts.rigid_contact_shape1):
+                    test.assertNotIn(1, shapes.numpy()[:total])
+
+
 def test_stable_scene_identity_match(test, device):
     """Stable scene: deterministic sort + identical state means match_index[i] == i.
 
@@ -887,7 +954,11 @@ def test_prev_count_clamped_on_overflow(test, device):
 
         capacity = 8
         pipeline = newton.CollisionPipeline(
-            model, broad_phase="nxn", contact_matching="latest", rigid_contact_max=capacity
+            model,
+            broad_phase="nxn",
+            contact_matching="latest",
+            rigid_contact_max=capacity,
+            reuse_stationary_contacts=True,
         )
         contacts = pipeline.contacts()
         test.assertEqual(contacts.rigid_contact_max, capacity)
@@ -895,6 +966,8 @@ def test_prev_count_clamped_on_overflow(test, device):
         for _ in range(2):
             raw_count = _collide_once(pipeline, state, contacts)
             test.assertGreater(raw_count, capacity, "Scene must overflow the contact buffer")
+            count = int(pipeline.broad_phase_pair_count.numpy()[0])
+            test.assertTrue(np.all(pipeline._stationary_contacts.pairs.numpy()[:count] >= 0))
             test.assertEqual(pipeline._contact_matcher.prev_contact_count.numpy()[0], capacity)
 
         match_idx = contacts.rigid_contact_match_index.numpy()
@@ -1558,6 +1631,11 @@ def test_sticky_disabled_no_sticky_buffers(test, device):
 
 devices = get_test_devices()
 cuda_devices = get_cuda_test_devices()
+
+add_function_test(
+    TestContactMatching, "test_stationary_contact_filtering", test_stationary_contact_filtering, devices=devices
+)
+add_function_test(TestContactMatching, "test_stationary_contact_reuse", test_stationary_contact_reuse, devices=devices)
 
 add_function_test(
     TestContactMatching, "test_first_frame_all_not_found", test_first_frame_all_not_found, devices=devices

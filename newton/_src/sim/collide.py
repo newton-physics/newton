@@ -35,7 +35,7 @@ from ..geometry.contact_reduction_body_pairs import (
     build_reduction_groups,
 )
 from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
-from ..geometry.contact_sort import ContactSorter
+from ..geometry.contact_sort import ContactSorter, StationaryContacts
 from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
@@ -1999,6 +1999,7 @@ class CollisionPipeline:
         shape_pairs_max: int | None = None,
         deterministic: wp.DeterministicMode | None = None,
         contact_matching: Literal["disabled", "latest", "sticky"] = "disabled",
+        reuse_stationary_contacts: bool = False,
         contact_matching_pos_threshold: float = 0.0005,
         contact_matching_normal_dot_threshold: float = 0.995,
         contact_report: bool = False,
@@ -2159,6 +2160,12 @@ class CollisionPipeline:
                 .. experimental::
 
                     The ``"sticky"`` mode may change without prior notice.
+            reuse_stationary_contacts: Experimental reuse of primitive and convex contacts between
+                stationary bodies. Enables deterministic sorting and retains one additional candidate
+                pair buffer. Use with generated broad-phase pairs and fixed geometry. Call
+                :meth:`reset_contact_matching` after editing geometry, margins or gaps. The pipeline
+                still checks the current candidate pairs, matches contacts and reports events.
+                Split convex queries use per-thread refinement even for short queues.
             contact_matching_pos_threshold: World-space distance threshold [m].
                 In latest mode, compare the previous and current contact midpoints
                 ``0.5 * (world(point0) + world(point1))``; movement beyond the
@@ -2249,8 +2256,8 @@ class CollisionPipeline:
             )
 
         deterministic_mode = resolve_deterministic_mode(deterministic, "CollisionPipeline")
-        # Any non-disabled matching mode implies deterministic sorting.
-        if matching_enabled:
+        # Both matching and stationary replay use the sorted contact stream.
+        if matching_enabled or reuse_stationary_contacts:
             deterministic_mode = wp.DeterministicMode.RUN_TO_RUN
         deterministic = deterministic_mode != wp.DeterministicMode.NOT_GUARANTEED
 
@@ -3014,6 +3021,21 @@ class CollisionPipeline:
             self._sort_key_array = wp.zeros(0, dtype=wp.int64, device=device)
             self._contact_sorter = None
 
+        self._stationary_contacts = None
+        if reuse_stationary_contacts:
+            if using_expert_components or self.broad_phase_mode == "explicit" or body_pair_reduction is not None:
+                raise ValueError(
+                    "reuse_stationary_contacts requires generated pairs and the standard per-shape pipeline"
+                )
+            if per_contact_props or self._contact_sort_split_pair_key or model._has_variant_rows or dynamic_shape_scale:
+                raise ValueError(
+                    "reuse_stationary_contacts requires packed keys, fixed geometry and no hydroelastic contacts"
+                )
+            self._stationary_contacts = StationaryContacts(model, self.broad_phase_shape_pairs)
+            # Reuse shortens the refinement queue. Keep moving hulls on the same
+            # long-queue algorithm even when nearby objects come to rest.
+            self.narrow_phase._refine_shared_limit = 0
+
         self.contact_matching = contact_matching
         self._matching_enabled = matching_enabled
         self._matching_sticky = matching_sticky
@@ -3421,6 +3443,7 @@ class CollisionPipeline:
                 model device with shape ``(model.world_count + 1,)``. The final
                 entry selects global entities whose world index is ``-1``. If
                 ``None``, clear all previous-frame contact history immediately.
+                Stationary geometry is always invalidated in all worlds.
         """
         world_mask = normalize_reset_world_mask(
             world_mask,
@@ -3429,6 +3452,8 @@ class CollisionPipeline:
         )
         if self._contact_matcher is not None:
             self._contact_matcher.reset(world_mask)
+        if self._stationary_contacts is not None:
+            self._stationary_contacts.count.zero_()
 
     @staticmethod
     def _build_excluded_pairs(model: Model) -> wp.array[wp.vec2i] | None:
@@ -3735,8 +3760,14 @@ class CollisionPipeline:
             )
         if self._reduces_body_pairs:
             narrow_phase_extension_kwargs.update(body_q=state.body_q, shape_body=model.shape_body)
+        pairs = self.broad_phase_shape_pairs
+        if self._stationary_contacts is not None:
+            self._stationary_contacts.prepare(
+                self._contact_sorter, state, model.shape_type, pairs, self.broad_phase_pair_count, writer_data
+            )
+            pairs = self._stationary_contacts.pairs
         launch_narrow_phase(
-            candidate_pair=self.broad_phase_shape_pairs,
+            candidate_pair=pairs,
             candidate_pair_count=self.broad_phase_pair_count,
             shape_types=model.shape_type,
             shape_data=self.geom_data,
@@ -3811,6 +3842,9 @@ class CollisionPipeline:
                 friction=contacts.rigid_contact_friction,
                 device=self.device,
             )
+
+        if self._stationary_contacts is not None:
+            wp.copy(self._stationary_contacts.count, contacts.rigid_contact_count)
 
         # Match the sorted stream against the previous frame: entry i belongs to
         # final row i, and its value is a row of the previous sorted stream.
