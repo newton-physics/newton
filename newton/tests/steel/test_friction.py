@@ -1170,6 +1170,11 @@ def _first_load_reference(block, desaxce):
     return np.array([normal, *tangent])
 
 
+def _singular_tangent_block(block):
+    """Whether the colored sweep treats ``block``'s tangent block as singular and keeps its contact row's load."""
+    return block[6] * block[8] - block[7] ** 2 <= 1.0e-6 * (block[6] + block[8]) ** 2
+
+
 def _with_normal_impulse(block, normal):
     """``block`` with the normal impulse ``normal`` already applied, as the colored sweep's contact row leaves it."""
     velocity = np.array(block[:3], dtype=np.float64) + np.array(block[3:6], dtype=np.float64) * normal
@@ -1241,19 +1246,21 @@ _JAMMED_BLOCKS = {
 def test_bisection_keeps_a_jammed_contact_near_the_frictionless_load(test, device):
     """Keep the frictionless load and its disk pair on a block that has no root.
 
-    The colored route keeps the load its contact row solved on a singular tangent block, so that route starts there.
+    On a singular tangent block the colored route keeps the load its contact row solved, which carries no de Saxce
+    bias, so that route starts from the unbiased frictionless load and expects that load's disk pair.
     """
     for mode in ("bisection", "bisection_desaxce"):
         for name, block in _JAMMED_BLOCKS.items():
             expected = _first_load_reference(block, mode == "bisection_desaxce")
-            singular = block[6] * block[8] - block[7] ** 2 <= 1.0e-6 * (block[6] + block[8]) ** 2
-            for route, solve, start in (
-                ("colored", _colored_block, _with_normal_impulse(block, expected[0]) if singular else block),
-                ("serial", _mf_block, block),
+            singular = _singular_tangent_block(block)
+            colored = _first_load_reference(block, False) if singular else expected
+            for route, solve, start, reference in (
+                ("colored", _colored_block, _with_normal_impulse(block, colored[0]) if singular else block, colored),
+                ("serial", _mf_block, block, expected),
             ):
                 with test.subTest(mode=mode, block=name, route=route):
                     result = solve(device, np.array(start, dtype=np.float32), mode)
-                    np.testing.assert_allclose(result, expected, rtol=1.0e-4, atol=1.0e-5 * expected[0])
+                    np.testing.assert_allclose(result, reference, rtol=1.0e-4, atol=1.0e-5 * reference[0])
 
 
 # The slipping jam with a positive normal complement s has a root near 0.95 / s times its first load. Roots up to
@@ -1332,12 +1339,13 @@ def test_bisection_finds_the_root_of_a_jam_whose_slip_turns(test, device):
             test.assertLessEqual(abs(block[0] + normal + tangent1), 1.0e-5 * normal)
 
 
-# Blocks whose second tangent direction barely responds but slips at 1 m/s: friction must still oppose that slip,
-# alone and alongside slip on the first direction.
+# Blocks whose second tangent direction barely responds but slips, at 1 m/s or through its coupling to the normal
+# load: friction must still oppose that slip, alone and alongside slip on the first direction.
 # Values: u_n, u_t1, u_t2, G_nn, G_nt1, G_nt2, G_t1t1, G_t1t2, G_t2t2, mu.
 _STIFF_SLIPPING_BLOCKS = {
     "along_the_stiff_direction": (-1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0e-7, 0.5),
     "oblique": (-1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0e-7, 0.5),
+    "slipping_with_the_load": (-1.0, 0.0, 0.0, 1.0, 0.0, 2.0**-15, 1.0, 0.0, 2.0**-22, 0.5),
 }
 
 
@@ -1388,13 +1396,15 @@ def test_bisection_reaches_the_root_of_a_slowly_rising_residual(test, device):
 def test_bisection_bounds_the_load_of_a_block_without_a_root(test, device):
     """Keep the first load of a block with no root within the search bound.
 
-    One block's normal moves with a weak tangent, so no load zeroes u_n. The other's root, near 54300, lies between
-    the bound, 2^15 times its slip load of 1.4, and the next doubling of its first load.
+    One block's normal moves with a weak tangent, so no load zeroes u_n. Another's root, near 54300, lies between
+    the bound, 2^15 times its slip load of 1.4, and the next doubling of its first load. The last has no root, and
+    its first load is so far below its slip load of 0.5 that its probes run out before the bound.
     """
     weak = 2.0**-22
     blocks = {
         "normal_moves_with_a_weak_tangent": (-weak, 0.0, 2.0**-10, weak, 0.0, weak, 1.0, 0.0, weak, 2.0),
         "root_past_the_bound": (-1.0, 2.8, 0.0, 1.00007, 1.0, 0.0, 1.0, 0.0, 0.0, 2.0),
+        "probes_run_out_below_the_bound": (-(2.0**-55), 1.0, 0.001, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 2.0),
     }
     for name, values in blocks.items():
         with test.subTest(block=name):
@@ -1403,31 +1413,34 @@ def test_bisection_bounds_the_load_of_a_block_without_a_root(test, device):
             np.testing.assert_allclose(result, _first_load_reference(block, False), rtol=1.0e-4, atol=1.0e-5)
 
 
-# Blocks whose tangent directions barely respond but slip well above rounding: a heavy or nearly locked link pressed
-# on a moving surface. Friction must oppose the slip on both routes. Values as in _STIFF_SLIPPING_BLOCKS.
+# Blocks whose tangent directions barely respond, or not at all, but slip well above rounding: a heavy or locked link
+# pressed on a moving surface. Friction must oppose the slip on both routes. Values as in _STIFF_SLIPPING_BLOCKS.
 _WEAK_TANGENT_BLOCKS = {
     "both_directions_weak": (-1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0e-7, 0.0, 1.0e-7, 0.5),
     "both_directions_at_float32_rounding": (-1.0, 0.0, 0.01, 1.0, 0.0, 0.0, 2.0**-22, 0.0, 2.0**-22, 1.0),
     "one_direction_at_float32_rounding": (-1.0, 0.0, 2.0**-15, 1.0, 0.0, 0.0, 1.0, 0.0, 2.0**-22, 1.0),
     "one_locked_one_weak": (-1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 2.5e-7, 0.0, 0.0, 0.5),
+    "both_directions_locked": (-1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5),
 }
 
 
 def test_bisection_keeps_friction_on_weak_tangent_slip(test, device):
     """Oppose slip above rounding however weakly the tangent directions respond, on both routes.
 
-    The colored route keeps the load its contact row solved, so it starts from the root load.
+    The colored route starts from the load its contact row solves. On a singular tangent block it keeps that load,
+    which carries no de Saxce bias, and takes that load's disk pair.
     """
     for mode in ("bisection", "bisection_desaxce"):
         for name, block in _WEAK_TANGENT_BLOCKS.items():
             expected = _bisection_reference(block, mode == "bisection_desaxce")
-            for route, solve, seeded in (
-                ("serial", _mf_block, block),
-                ("colored", _colored_block, _with_normal_impulse(block, expected[0])),
+            colored = _bisection_reference(block, False) if _singular_tangent_block(block) else expected
+            for route, solve, seeded, reference in (
+                ("serial", _mf_block, block, expected),
+                ("colored", _colored_block, _with_normal_impulse(block, colored[0]), colored),
             ):
                 with test.subTest(mode=mode, block=name, route=route):
                     result = solve(device, np.array(seeded, dtype=np.float32), mode)
-                    np.testing.assert_allclose(result, expected, rtol=1.0e-4, atol=1.0e-5)
+                    np.testing.assert_allclose(result, reference, rtol=1.0e-4, atol=1.0e-5)
 
 
 def test_coulomb_newton_keeps_friction_on_weak_tangent_slip(test, device):
@@ -1439,7 +1452,7 @@ def test_coulomb_newton_keeps_friction_on_weak_tangent_slip(test, device):
 
 
 def _one_dof_contact_force(model, mode, joint_f=None, steps=120, **solver_kwargs):
-    """Step ``model`` and return its reported contact force [N], averaged over the last quarter of the steps."""
+    """Step ``model`` and return the reported contact force on body 0 [N], averaged over the last quarter of the steps."""
     solver = SolverSteel(model, friction_mode=mode, friction_anchor_beta=0.0, **solver_kwargs)
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
@@ -1454,9 +1467,16 @@ def _one_dof_contact_force(model, mode, joint_f=None, steps=120, **solver_kwargs
         pipeline.collide(state_0, contacts)
         solver.step(state_0, state_1, control, contacts, DT, observables=observables)
         state_0, state_1 = state_1, state_0
-        count = int(contacts.rigid_contact_count.numpy()[0])
-        forces.append(observables.contact_f.numpy()[:count, :3].sum(axis=0))
+        forces.append(_force_on_body(model, contacts, observables.contact_f, 0))
     return np.mean(forces[-steps // 4 :], axis=0)
+
+
+def _force_on_body(model, contacts, contact_f, body):
+    """Sum the reported contact forces on ``body`` [N]; ``CONTACT_F`` holds the force on each contact's shape 0."""
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    shape0 = contacts.rigid_contact_shape0.numpy()[:count]
+    sign = np.where(model.shape_body.numpy()[shape0] == body, 1.0, -1.0)
+    return (sign[:, None] * contact_f.numpy()[:count, :3]).sum(axis=0)
 
 
 def _hinged_rod(device, mu, interference, yaw):
@@ -1483,24 +1503,26 @@ def test_bisection_bounds_the_normal_force_on_a_hinged_rod(test, device):
     The rod's tangent block has rank one, and its coupled sticking solution leaves the contact approaching at
     every load: the search must not raise the load toward the stop tolerance, and the reported friction must
     balance the rod's statics. A self-locked load grows with every sweep in each mode, so it is compared on plain
-    sweeps.
+    sweeps. Torque balance about the pivot gives the rod a friction force of (W - N) / 3 along its heading.
     """
     plain = {"nesterov_momentum": False}
     for yaw in (0.0, 1.0):
+        heading = np.array([np.cos(yaw), np.sin(yaw), 0.0])
         locked = _hinged_rod(device, mu=1.0, interference=0.002, yaw=yaw)
         weight = float(locked.body_mass.numpy()[0]) * G
-        reference = abs(_one_dof_contact_force(locked, "fixed_normal", **plain)[2]) / weight
+        reference = _one_dof_contact_force(locked, "fixed_normal", **plain)[2] / weight
         test.assertGreater(reference, 100.0)
         resting = _hinged_rod(device, mu=0.5, interference=0.0, yaw=yaw)
         for mode in ("bisection", "bisection_desaxce"):
             for case, model in (("locked with interference", locked), ("resting", resting)):
                 with test.subTest(yaw=yaw, mode=mode, case=case):
                     force = _one_dof_contact_force(model, mode, **(plain if model is locked else {})) / weight
-                    normal, friction = abs(force[2]), float(np.linalg.norm(force[:2]))
+                    normal, friction = float(force[2]), float(np.linalg.norm(force[:2]))
                     if model is locked:
                         test.assertAlmostEqual(normal, reference, delta=0.05 * reference)
                     else:
                         test.assertAlmostEqual(normal, 1.0, delta=0.05)
+                    test.assertAlmostEqual(float(force @ heading), (1.0 - normal) / 3.0, delta=0.01 * normal)
                     test.assertAlmostEqual(friction, abs(normal - 1.0) / 3.0, delta=0.01 * normal)
 
 
@@ -1526,14 +1548,15 @@ def test_bisection_reports_no_friction_without_tangential_mobility(test, device)
         with test.subTest(response=response):
             force = _one_dof_contact_force(model, "bisection", joint_f=1.0, **_response_options(response))
             pressed = float(force @ normal)
-            test.assertAlmostEqual(abs(pressed), 1.0, delta=1.0e-3)
+            test.assertAlmostEqual(pressed, -1.0, delta=1.0e-3)
             test.assertLess(float(np.linalg.norm(force - pressed * normal)), 1.0e-3)
 
 
 def test_coupled_modes_report_friction_from_a_sliding_wall(test, device):
     """Report sliding friction on a slider pressed into a wall that slides past it, its axis nearly along the normal.
 
-    The slider barely moves along the wall, but the wall slides at 1 m/s, so friction saturates at mu times the load.
+    The slider barely moves along the wall, but the wall slides at 1 m/s along +y, so friction drags the slider along
+    +y at mu times the load.
     """
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     builder.default_shape_cfg.mu = 0.5
@@ -1570,10 +1593,10 @@ def test_coupled_modes_report_friction_from_a_sliding_wall(test, device):
                     pipeline.collide(state_0, contacts)
                     solver.step(state_0, state_1, control, contacts, DT, observables=observables)
                     state_0, state_1 = state_1, state_0
-                    count = int(contacts.rigid_contact_count.numpy()[0])
-                    forces.append(observables.contact_f.numpy()[:count, :3].sum(axis=0))
+                    forces.append(_force_on_body(model, contacts, observables.contact_f, link))
                 force = np.mean(forces[-30:], axis=0)
-                test.assertAlmostEqual(abs(float(force[0])), 1.0, delta=1.0e-2)
+                test.assertAlmostEqual(float(force[0]), -1.0, delta=1.0e-2)
+                test.assertAlmostEqual(float(force[1]), 0.5, delta=1.0e-2)
                 test.assertAlmostEqual(float(np.linalg.norm(force[1:])), 0.5, delta=1.0e-2)
 
 

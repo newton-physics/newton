@@ -269,7 +269,8 @@ _COUPLED_CONTACT_SINGULAR = """
 """
 
 # The bisection modes' coupled update of one contact on its 3x3 Delassus block G, from the velocities u (impulses old
-# included), the normal target velocity, and the coefficient mu. The dense, free-body and colored sweeps all call it.
+# included), the normal target velocity, and the coefficient mu. The dense and free-body sweeps call it, and so does
+# the colored sweep, except on a singular tangent block, which takes the fixed_normal pair at its contact row's load.
 BISECTION_BLOCK_CUDA = """
     // A contact whose tangent response and slip are both at rounding level has no tangential mobility for friction to
     // act on. Slip above rounding keeps its friction, however weak the response.
@@ -342,13 +343,13 @@ BISECTION_BLOCK_CUDA = """
                 G_t1t1, G_t1t2, G_t2t2, pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy);
             // A rank-one tangent block (a one-DoF link) moves only along its axis. While its slip off the axis stays at
             // rounding level at every load, the pair is the clamped axis impulse, since the disk solve would spend the
-            // budget on that slip.
-            const bool rank_one = !tangent_free && pair_smallest <= 1.0e-6f * pair_largest;
+            // budget on that slip. A zero block has no axis; the disk solve sets its pair against the slip.
+            const bool rank_one = !tangent_free && pair_largest > 0.0f && pair_smallest <= 1.0e-6f * pair_largest;
             const float axis_nt = pair_vx * G_nt1 + pair_vy * G_nt2;
             const float axis_tt = pair_scale * pair_largest;
             const float load_scale = fmaxf(old_lambda_n, (target_vel_n - u_n_at_zero) / G_nn);
             const bool clamp_axis = rank_one
-                && fabsf(pair_vx * G_nt2 - pair_vy * G_nt1) <= 1.0e-4f * (fabsf(axis_nt) + mu * axis_tt)
+                && fabsf(pair_vx * G_nt2 - pair_vy * G_nt1) <= 1.0e-5f * (fabsf(axis_nt) + mu * axis_tt)
                 && fabsf(pair_vx * u_t2 - pair_vy * u_t1)
                     <= 1.0e-5f * (fabsf(pair_vx * u_t1 + pair_vy * u_t2) + mu * axis_tt * load_scale);
             const auto probe = [&](float lambda_n, float& tangent1, float& tangent2) {
@@ -392,7 +393,8 @@ BISECTION_BLOCK_CUDA = """
             // A rank-one jam whose normal complement is above float32 rounding keeps searching past a sticking probe.
             const bool flat_jam = !rank_one || G_nn * axis_tt - axis_nt * axis_nt <= 1.0e-6f * G_nn * axis_tt;
             // The search pursues a root up to 2^15 times the larger of its first load and the load whose friction disk
-            // could stop the slip, its last doubling clamped to that bound; without one it keeps the first load.
+            // could stop the slip, its last doubling clamped to that bound. Without a root there, or when its probes
+            // run out before it brackets one, it keeps the first load.
             const float x_first = x, gap = fabsf(f_lo);
             const float slip_load = mu * axis_tt > 0.0f ? sqrtf(u_t1 * u_t1 + u_t2 * u_t2) / (mu * axis_tt) : 0.0f;
             const float x_cap = 32768.0f * fmaxf(x_first, slip_load);
@@ -439,7 +441,8 @@ BISECTION_BLOCK_CUDA = """
                 // Until a jammed search brackets a root, a residual within four float32 epsilons of its terms certifies
                 // neither a root nor a sign change, so it bounds neither side.
                 if (f_x >= 0.0f && f_x < noise) {
-                    x = fminf(2.0f * x, x_cap);
+                    last_probe = _it >= 62;
+                    x = last_probe ? x_first : fminf(2.0f * x, x_cap);
                     continue;
                 }
                 if (f_x < 0.0f) {
@@ -455,7 +458,8 @@ BISECTION_BLOCK_CUDA = """
                     last_side = 1;
                 }
                 if (!bracketed) {
-                    x = fminf(2.0f * x, x_cap);
+                    last_probe = _it >= 62;
+                    x = last_probe ? x_first : fminf(2.0f * x, x_cap);
                 } else if (hi - lo <= 1.0e-5f * hi || _it >= 62) {
                     x = lo - f_lo * (hi - lo) / (f_hi - f_lo);
                     last_probe = true;

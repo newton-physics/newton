@@ -2653,8 +2653,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 together. The search doubles a bracket from its first load (the larger of the
                 current and the frictionless load) and narrows it by Illinois regula falsi. It
                 is bounded: a contact whose residual has no sign change below 2^15 times the
-                larger of its first load and the load whose friction disk could stop its slip,
-                or a jammed contact that sticks where its normal response is at float32
+                larger of its first load and the load whose friction disk could stop its slip
+                or within 64 probes, or a jammed contact that sticks where its normal response is at float32
                 rounding, keeps its first load and that load's disk pair, which can leave it
                 approaching. A non-monotone residual can hide a root between probes, and a
                 one-DoF link that friction does not lock can report a normal load above its
@@ -2674,8 +2674,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``"fixed_normal"``. The free-body and articulated rules above apply to
                 ``articulated_contact_response="immediate"``. ``solve_mode="colored"`` solves every
                 contact on a propagation row, articulated ones included, with the free-body update of
-                the selected mode; contacts between two links of one articulation stay on dense rows
-                and keep the articulated update. This option may change without the
+                the selected mode, except that a contact whose tangent block is singular (a link with
+                fewer than two tangential mobilities) keeps the normal impulse its contact row solved and
+                takes the ``"fixed_normal"`` pair on that load's disk; contacts between two links of one
+                articulation stay on dense rows and keep the articulated update. This option may change without the
                 normal deprecation period.
             row_schedule: Row order of the matrix-free sweeps.
                 ``"interleaved"`` sweeps every row family in each iteration: the dense rows,
