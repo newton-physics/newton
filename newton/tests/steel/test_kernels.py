@@ -2662,6 +2662,12 @@ add_function_test(
     test_momentum_chain_keeps_accuracy_at_intermediate_budgets,
     devices=get_cuda_test_devices(),
 )
+add_function_test(
+    TestSteelMatrixFreeMomentumExit,
+    "test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve",
+    test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve,
+    devices=get_cuda_test_devices(),
+)
 
 
 def test_world_row_slot_reservation_matches_prefix_sums(test, device):
