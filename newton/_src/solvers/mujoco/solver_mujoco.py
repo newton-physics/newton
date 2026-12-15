@@ -13,9 +13,10 @@ import warnings
 from array import array
 from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import IntEnum, IntFlag
 from typing import TYPE_CHECKING, Any, Literal
+from weakref import WeakKeyDictionary
 
 import numpy as np
 import warp as wp
@@ -47,7 +48,7 @@ from ...utils.benchmark import event_scope
 from ...utils.import_utils import string_to_warp
 from ..coupled.interface import CouplingEndpointKind, CouplingInterface
 from ..solver import SolverBase
-from . import dcmotor, flex, kernels, speculative
+from . import _step_buffers, dcmotor, flex, kernels, speculative
 from .collision_masks import (
     MUJOCO_COLLISION_MASK_DOMAIN_UNSET,
     MUJOCO_COLLISION_MASK_UNSET,
@@ -584,6 +585,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         See :ref:`Joint feature support` for the full comparison across solvers.
 
+    .. experimental::
+
+        To differentiate a rigid-body rollout on ``wp.Tape``, finalize the model
+        with ``requires_grad=True``. Use native MuJoCo contacts, the Newton solver,
+        and Euler or implicitfast integration. Keep distinct states and controls
+        for each step until backward. Only joint and body state outputs are
+        supported. Update model constants outside the tape and run both passes
+        once before CUDA graph capture.
+
     Example
     -------
 
@@ -766,6 +776,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     @update_data_interval.setter
     def update_data_interval(self, value: int) -> None:
         warnings.warn(_UPDATE_DATA_INTERVAL_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
+        if self._diff is not None and value != 1:
+            raise ValueError("Differentiable SolverMuJoCo requires updating state on every step.")
         self._update_data_interval = value
 
     @property
@@ -948,7 +960,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
     @classmethod
     def import_mujoco(cls):
-        """Import the MuJoCo Warp dependencies and cache them as class variables."""
+        """Return MuJoCo and Newton's locally differentiable MuJoCo Warp bindings."""
         if cls._mujoco is None or cls._mujoco_warp is None:
             try:
                 with warnings.catch_warnings():
@@ -971,14 +983,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             f"(mask {overflow_bits:#x}). Newton's overflow bit layout must be updated "
                             "before using this backend."
                         )
-
-                    cls._mujoco = mujoco
-                    cls._mujoco_warp = mujoco_warp
-                    cls._constraint_contact_type = int(ContactType.CONSTRAINT)
             except ImportError as e:
                 raise ImportError(
                     "MuJoCo backend not installed. Please refer to https://github.com/google-deepmind/mujoco_warp for installation instructions."
                 ) from e
+
+            from .bwd import mjw  # noqa: PLC0415
+
+            cls._mujoco = mujoco
+            cls._mujoco_warp = mjw
+            cls._constraint_contact_type = int(ContactType.CONSTRAINT)
         if not cls._versions_checked:
             try:
                 _warn_if_mujoco_versions_mismatch(cls._mujoco, cls._mujoco_warp)
@@ -4817,7 +4831,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         skip_visual_only_geoms: bool = True,
         deterministic: wp.DeterministicMode | None = None,
         strict_capacity: bool = False,
-        kinematic_switchable_roots: bool = True,
+        kinematic_switchable_roots: bool | None = None,
         kinematic_root_mode: Literal["weld", "mocap"] = "weld",
         run_qacc_smooth: bool = False,
     ):
@@ -4937,7 +4951,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 weld so it can be switched to kinematic at runtime. If ``False``, only roots
                 that are kinematic in some world at construction get one, which keeps the
                 compiled MuJoCo model free of unused welds. Roots exported as mocap bodies
-                have no weld and stay kinematic.
+                have no weld and stay kinematic. Defaults to ``False`` for differentiable
+                models and ``True`` otherwise.
             kinematic_root_mode: How kinematic roots that are not fixed to the world are exported.
 
                 - ``"weld"`` (default): a kinematic root keeps its MuJoCo degrees of freedom and a
@@ -4970,6 +4985,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             warnings.warn(_SEPARATE_WORLDS_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
         super().__init__(model)
         self._raise_if_kinematic_particles()
+        if kinematic_switchable_roots is None:
+            kinematic_switchable_roots = not model.requires_grad
         self._kinematic_switchable_roots = kinematic_switchable_roots
         if kinematic_root_mode not in ("weld", "mocap"):
             raise ValueError(f"kinematic_root_mode must be 'weld' or 'mocap', got {kinematic_root_mode!r}.")
@@ -4980,6 +4997,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         # Import and cache MuJoCo modules (only happens once per class)
         mujoco, _ = self.import_mujoco()
+        self._diff = None
+        if model.requires_grad:
+            if use_mujoco_cpu or not use_mujoco_contacts or use_speculative_contacts:
+                raise ValueError("Differentiable SolverMuJoCo requires MuJoCo Warp with native MuJoCo contacts.")
+            if update_data_interval not in (None, 1):
+                raise ValueError("Differentiable SolverMuJoCo requires updating state on every step.")
         mujoco_attrs = getattr(model, "mujoco", None)
         if enable_sleeping is None:
             if mujoco_attrs is not None and hasattr(mujoco_attrs, "enable_sleeping"):
@@ -5446,6 +5469,49 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 stacklevel=2,
             )
 
+        if model.requires_grad:
+            with wp.ScopedDevice(model.device):
+                self._init_diff()
+
+    def _init_diff(self):
+        mjw, model = self._mujoco_warp, self.mjw_model
+        if model.opt.solver != mjw.SolverType.NEWTON:
+            raise ValueError("Differentiable SolverMuJoCo requires solver='newton'.")
+        if model.opt.integrator not in (mjw.IntegratorType.EULER, mjw.IntegratorType.IMPLICITFAST):
+            raise ValueError("Differentiable SolverMuJoCo requires Euler or implicitfast integration.")
+        if self.enable_sleeping or model.neq or model.ntendon or model.nflex or model.na or model.nmocap:
+            raise ValueError(
+                "Differentiable SolverMuJoCo does not support sleeping, equality constraints, tendons, flex, "
+                "actuator activation state, or mocap bodies. Use kinematic_switchable_roots=False."
+            )
+        self._diff = WeakKeyDictionary()
+        self._diff_template = self.mjw_data
+        self._diff_template.qacc_warmstart.zero_()
+        self._diff_model = replace(model, opt=replace(model.opt))
+
+    def _prepare_diff_step(self, state_in: State, state_out: State, dt: float) -> tuple[MjWarpData, MjWarpData]:
+        if state_in is state_out:
+            raise ValueError("Differentiable SolverMuJoCo requires distinct input and output states.")
+        if not state_in.requires_grad or not state_out.requires_grad:
+            raise ValueError("Differentiable SolverMuJoCo requires states allocated with requires_grad=True.")
+        if state_out not in self._diff:
+            if self.device.is_capturing:
+                raise RuntimeError("Warm up the differentiable rollout once before capturing a CUDA graph.")
+            self._diff[state_out] = _step_buffers.make_step_buffers(self.mjw_model, self._diff_template)
+        data_in, data_out, parameters = self._diff[state_out]
+
+        # MuJoCo Warp records array bindings on the tape. Rebind the per-step
+        # arrays on one model so all steps can share its backward workspace.
+        m = self._diff_model
+        m.opt.timestep, m.body_mass, m.dof_armature, m.dof_damping = parameters
+        m.opt.timestep.fill_(dt)
+        _step_buffers.update_parameters(self.model, m, self.mjc_body_to_newton, self.mjc_dof_to_newton_dof)
+        data_in.ctrl.zero_()
+        data_in.qfrc_applied.zero_()
+        data_in.xfrc_applied.zero_()
+        data_out.overflow.zero_()
+        return data_in, data_out
+
     def _init_mocap_geom_surfacevel(self):
         """Let MuJoCo's own contacts take the twist of kinematic mocap roots from ``geom_surfacevel``."""
         m = self.mj_model
@@ -5617,6 +5683,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 "ObservableKind.QACC_SMOOTH requires synchronizing MuJoCo data from the input state on every step; "
                 "do not pass the deprecated update_data_interval."
             )
+        if self._diff is not None and observables is not None:
+            raise ValueError("Differentiable SolverMuJoCo currently supports joint and body state outputs only.")
         if self._use_speculative_contacts and (not math.isfinite(dt) or dt <= 0.0):
             raise ValueError("use_speculative_contacts=True requires a finite positive timestep.")
         if self.use_mujoco_cpu:
@@ -5647,6 +5715,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._update_newton_state(self.model, state_out, self.mj_data, state_prev=state_in, observables=observables)
         else:
             with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
+                if self._diff is not None:
+                    self.mjw_data, data_out = self._prepare_diff_step(state_in, state_out, dt)
                 self._enable_rne_postconstraint(observables)
                 # Clearing d.overflow before the step makes observables.overflow reflect only
                 # the current step (d.overflow uses |= accumulation).
@@ -5664,7 +5734,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             "(MuJoCo Warp does not run its own collision detection)."
                         )
                     self._convert_contacts_to_mjwarp(self.model, state_in, contacts)
-                self._mujoco_warp_step()
+                if self._diff is not None:
+                    self._mujoco_warp.step(self._diff_model, self.mjw_data, data_out)
+                    self.mjw_data = data_out
+                else:
+                    self._mujoco_warp_step()
                 if observables is not None and observables.is_requested(self.ObservableKind.OVERFLOW):
                     # Pipeline overflow is relevant only when Newton supplies collision input.
                     newton_contacts = int(not self.mjw_model.opt.run_collision_detection and contacts is not None)
@@ -10705,7 +10779,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     njmax_nnz=njmax_nnz,
                     nvmax=nvmax,
                 )
-            self.nvmax = self.mjw_data.nvmax
+            self.nvmax = self.mj_model.nv
             if self.enable_sleeping:
                 self._capture_initial_sleeping_state()
                 self._sleep_qpos = wp.empty_like(self.mjw_data.qpos)

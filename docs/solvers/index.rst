@@ -120,7 +120,7 @@ Supported Features
      - 🟨 element vertices only :sup:`4`
      - ✅ :sup:`4`
      - ✅ :sup:`4`
-     - ❌
+     - 🟨 :ref:`rigid bodies <mujoco-differentiation>`
      - 🟨 CPU; partial on GPU
    * - :class:`~newton.solvers.SolverSemiImplicit`
      - Semi-implicit

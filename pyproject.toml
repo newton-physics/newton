@@ -41,7 +41,7 @@ optix = [
 sim = [
     # MuJoCo simulation
     "mujoco-warp~=4.1.0; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo, warp-accelerated
-    "mujoco-core~=4.1.0; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo physics engine
+    "mujoco-core==4.1.1.dev1039187886; (sys_platform != 'win32' or platform_machine != 'ARM64')",  # MuJoCo physics engine
 ]
 
 # Optional ONNX policy inference for neural actuators and RL policy examples.
@@ -160,6 +160,11 @@ name = "nvidia"
 url = "https://pypi.nvidia.com/"
 explicit = true
 
+[[tool.uv.index]]
+name = "mujoco"
+url = "https://py.mujoco.org/"
+explicit = true
+
 [tool.uv]
 conflicts = [
     [
@@ -170,6 +175,9 @@ conflicts = [
 
 [tool.uv.sources]
 warp-lang = { index = "nvidia" }
+# Use the MuJoCo core build that matches the forward kernels.
+mujoco-warp = { git = "https://github.com/google-deepmind/mujoco_warp.git", rev = "b7d726795d615d44dd6dc32b1baf95338cdd05f7" }
+mujoco-core = { index = "mujoco" }
 torch = [
     { index = "pytorch-cu128", extra = "torch-cu12" },
     { index = "pytorch-cu130", extra = "torch-cu13" },

@@ -8,9 +8,8 @@ MuJoCo Solver
 
 :class:`~newton.solvers.SolverMuJoCo` wraps `mujoco_warp
 <https://github.com/google-deepmind/mujoco_warp>`_ behind Newton's standard
-solver interface. Newton uses compatible-release pins (``~=``) on both ``mujoco-core``
-and ``mujoco-warp`` to keep the two version-aligned; see
-:github:`pyproject.toml` for the current pins.
+solver interface. The MuJoCo Warp revision and matching MuJoCo core build
+are specified in :github:`pyproject.toml`.
 
 Because MuJoCo has its own modeling conventions, many Newton properties
 are mapped differently or not at all. The sections below describe which
@@ -31,6 +30,46 @@ section at the bottom collects the most useful anchor points.
    <https://mujoco.readthedocs.io/en/stable/APIreference/APItypes.html#mjdata>`_
    reference. ``mujoco_warp`` exposes the same fields on its
    GPU-resident analogues.
+
+
+.. _mujoco-differentiation:
+
+Differentiable rollouts
+-----------------------
+
+.. experimental::
+
+   :class:`~newton.solvers.SolverMuJoCo` supports reverse-mode differentiation
+   of rigid-body steps with native MuJoCo contacts. Use the Newton solver
+   with Euler or implicitfast integration. Contact derivatives assume a
+   converged solve and a fixed set of active contact features.
+
+Finalize the model with ``requires_grad=True`` and allocate a separate output
+state for each step. Keep the states and the controls used at each step
+alive through the backward pass. For example, to compute the gradient of
+the sum of the final joint velocities for a model built by ``builder``:
+
+.. code-block:: python
+
+   import warp as wp
+   from newton.solvers import SolverMuJoCo
+
+   model = builder.finalize(requires_grad=True)
+   solver = SolverMuJoCo(model, solver="newton", integrator="euler")
+   states = [model.state() for _ in range(3)]
+   controls = [model.control() for _ in range(2)]
+   with wp.Tape() as tape:
+       for i, control in enumerate(controls):
+           solver.step(states[i], states[i + 1], control, None, 0.002)
+   qd = states[-1].joint_qd
+   tape.backward(grads={qd: wp.ones_like(qd)})
+   initial_velocity_gradient = states[0].joint_qd.grad
+
+The backward pass propagates joint and body state gradients to the initial
+state, controls, applied forces, body masses, joint armatures and damping.
+The Newton state mapping does not support sleeping, equality constraints,
+tendons, flexes, actuator activation state, mocap bodies or observables
+during differentiation. Warm up both passes before CUDA graph capture.
 
 
 .. _mujoco-determinism:
