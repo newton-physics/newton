@@ -5647,7 +5647,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._update_newton_state(self.model, state_out, self.mj_data, state_prev=state_in, observables=observables)
         else:
             with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
-                self._enable_rne_postconstraint(observables)
+                self._update_rne_postconstraint(observables)
                 # Clearing d.overflow before the step makes observables.overflow reflect only
                 # the current step (d.overflow uses |= accumulation).
                 if not self._push_inputs_to_mjwarp(state_in, control, dt):
@@ -5989,20 +5989,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _enable_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
-        """Request computation of RNE forces for solver observables."""
-        m = self.mjw_model
-        if m.opt.run_rne_postconstraint:
-            return
-        if observables is not None and (
+    def _update_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
+        """Run the post-constraint RNE pass only on steps whose observables need it."""
+        # Required for cacc and cfrc_int. Unlike sensor_rne_postconstraint,
+        # this option also runs when sensors are disabled.
+        self.mjw_model.opt.run_rne_postconstraint = observables is not None and (
             observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
             or observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
-        ):
-            # Required for cacc and cfrc_int. Unlike sensor_rne_postconstraint,
-            # this option also runs when sensors are disabled.
-            if wp.config.log_level <= wp.LOG_DEBUG:
-                logger.info("Setting model.opt.run_rne_postconstraint True")
-            m.opt.run_rne_postconstraint = True
+        )
 
     def _init_hydroelastic_patch_response(self, map_size: int):
         """Allocate the contact row state of the hydroelastic patch response if the model selects it.
