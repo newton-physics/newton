@@ -104,7 +104,7 @@ def _parse_colliders(
     _UNMATERIALED_VISUAL_COLOR: tuple[float, float, float],
 ) -> None:
     """Add colliders in descriptor order using the importer's shared maps and helpers."""
-    from pxr import UsdPhysics
+    from pxr import UsdPhysics, UsdShade
 
     def _get_physics_material(material_path: str) -> _PhysicsMaterial:
         """Resolve and cache bound materials outside the selected import range."""
@@ -158,6 +158,10 @@ def _parse_colliders(
     # their authored topology as a visual shape. See the approximation pass below.
     approximated_viewport_shapes: set[int] = set()
 
+    # Native shape descriptors can omit inherited materials (OpenUSD #4309).
+    # Keep the prim and mass record index for one batched binding lookup below.
+    missing_material_prims: list[Usd.Prim] = []
+    missing_material_indices: list[int] = []
     body_rotations = None
     for key, value in ret_dict.items():
         if key in {
@@ -532,6 +536,9 @@ def _parse_colliders(
                             body_rotations.get(body_path),
                             shape_spec.localRot,
                         )
+                    if not has_shape_material:
+                        missing_material_prims.append(prim)
+                        missing_material_indices.append(len(collider_masses))
                     # Captured before mesh approximation replaces the shape source.
                     collider_masses.append(
                         MassInputCollider.from_shape(
@@ -547,6 +554,16 @@ def _parse_colliders(
                     )
 
                 _collect_filtered_pairs(prim, authored_filtered_path_pairs)
+
+    # Match ComputeMassProperties for density while leaving contact properties as parsed.
+    # UsdShade resolves ancestor and collection bindings and their relative strengths.
+    if missing_material_prims:
+        materials, _ = UsdShade.MaterialBindingAPI.ComputeBoundMaterials(missing_material_prims, "physics")
+        for index, bound in zip(missing_material_indices, materials, strict=True):
+            if bound and bound.GetPrim().HasAPI(UsdPhysics.MaterialAPI):
+                density = _get_physics_material(str(bound.GetPath())).density
+                if density != default_shape_density:
+                    collider_masses[index] = replace(collider_masses[index], density=density)
 
     # All visual and collider meshes are known. Share each atlas before approximation copies visual meshes.
     visuals.resolve_udim_textures(builder)

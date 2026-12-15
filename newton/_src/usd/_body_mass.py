@@ -548,6 +548,10 @@ def resolve_mass_properties(
       (`OpenUSD #4246 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4246>`_)
       or missing instance children on older releases
       (`OpenUSD #3845 <https://github.com/PixarAnimationStudios/OpenUSD/issues/3845>`_).
+    - When the physics parser omits an inherited material
+      (`OpenUSD #4309 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4309>`_),
+      the USD importer resolves its density through UsdShade. Other readers should
+      include inherited bindings in :attr:`MassInputCollider.density`.
     - Newton supports explicit full tensors (``newton:inertia``, highest priority),
       shell geometry and a configurable default density. Supply densities in stage
       units. See :ref:`usd-mass-differences` for the importer's unit defaults.

@@ -7629,6 +7629,11 @@ def Xform "Articulation" (
                 bind(add_box(add_body("NoDensity")), "Empty")
 
             if meters_per_unit == 1.0:
+                # The native shape descriptor can omit a material inherited from the body (OpenUSD #4309).
+                for body in (add_body("Inherited"), add_body("InheritedWithCOM", centerOfMass=offset)):
+                    bind(body, "Dense", 250.0)
+                    add_box(body)
+
                 # Two offset cubes give a non-diagonal aggregate. Each partial override must keep
                 # the missing quantity from the aggregate, including the order of principal moments.
                 for name, values in (

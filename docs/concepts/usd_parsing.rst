@@ -916,6 +916,11 @@ Newton resolves the imported records directly instead of calling
   collider cannot add mass (`OpenUSD #4246 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4246>`_)
   and instance children contribute even on older releases
   (`OpenUSD #3845 <https://github.com/PixarAnimationStudios/OpenUSD/issues/3845>`_).
+- **Inherited materials.**  The physics parser can omit materials bound on an ancestor
+  (`OpenUSD #4309 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4309>`_).
+  For colliders with no reported material, Newton resolves the physics binding through
+  UsdShade to obtain the same density as ``ComputeMassProperties``.  Friction and
+  restitution still use the parser's material information.
 - **Defaults and extensions.**  Newton uses the builder's configurable density
   and assumes meters and kilograms for omitted unit metadata, consistent with
   rigid-body import.  OpenUSD defaults to centimeters when length metadata is absent.
