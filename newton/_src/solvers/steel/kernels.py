@@ -4665,6 +4665,44 @@ def _has_torsion_radius(shape_a: int, shape_b: int, shape_torsion_radius: wp.arr
     return radius > 0.0
 
 
+@wp.kernel(enable_backward=False, module="unique")
+def adaptive_contact_reach(
+    shape_body: wp.array[int],
+    shape_transform: wp.array[wp.transform],
+    shape_radius: wp.array[float],
+    body_com: wp.array[wp.vec3],
+    body_to_art: wp.array[int],
+    art_to_world: wp.array[int],
+    dof_start: wp.array[int],
+    body_qd: wp.array[wp.spatial_vector],
+    v_hat: wp.array[float],
+    horizon: float,
+    reach: wp.array[float],
+):
+    """Store per-shape travel after the per-world allowance for secondary impacts."""
+    shape = wp.tid()
+    worlds = reach.shape[0] - shape_body.shape[0]
+    body = shape_body[shape]
+    if body < 0:
+        reach[worlds + shape] = 0.0
+        return
+    art = body_to_art[body]
+    d = dof_start[art]
+    # Norms are invariant under the free root's parent-anchor rotation.
+    linear = wp.vec3(v_hat[d], v_hat[d + 1], v_hat[d + 2])
+    angular = wp.vec3(v_hat[d + 3], v_hat[d + 4], v_hat[d + 5])
+    radius = shape_radius[shape] + wp.length(wp.transform_get_translation(shape_transform[shape]) - body_com[body])
+    current = body_qd[body]
+    speed = wp.max(
+        wp.length(wp.spatial_top(current)) + radius * wp.length(wp.spatial_bottom(current)),
+        wp.length(linear) + radius * wp.length(angular),
+    )
+    reach[worlds + shape] = horizon * speed
+    # Allow both bodies to pick up the world's fastest translation from another impact.
+    fastest = wp.max(wp.length(wp.spatial_top(current)), wp.length(linear))
+    wp.atomic_max(reach, art_to_world[art], 2.0 * horizon * fastest)
+
+
 @wp.func
 def _allocate_world_contact_slot(
     c: int,
@@ -4692,6 +4730,7 @@ def _allocate_world_contact_slot(
     propagation_max_constraints: int,
     art_model_world: wp.array[int],
     contact_gap_limit: float,
+    contact_reach: wp.array[float],
     contact_friction_gap_limit: float,
     friction_patches: FrictionPatches,
     free_rigid_angular: int,
@@ -4829,6 +4868,13 @@ def _allocate_world_contact_slot(
         contact_slot[c] = -1
         contact_path[c] = -1
         return
+    if contact_reach and world >= 0 and shape_a >= 0 and shape_b >= 0:
+        worlds = contact_reach.shape[0] - shape_body.shape[0]
+        reach = contact_reach[world] + contact_reach[worlds + shape_a] + contact_reach[worlds + shape_b]
+        if phi > reach:
+            contact_slot[c] = -1
+            contact_path[c] = -1
+            return
     if world < 0:
         contact_slot[c] = -1
         contact_path[c] = -1
@@ -4960,6 +5006,7 @@ def allocate_world_contact_slots(
     propagation_max_constraints: int,
     art_model_world: wp.array[int],
     contact_gap_limit: float,
+    contact_reach: wp.array[float],
     contact_friction_gap_limit: float,
     friction_patches: FrictionPatches,
     free_rigid_angular: int,
@@ -5036,6 +5083,7 @@ def allocate_world_contact_slots(
             propagation_max_constraints,
             art_model_world,
             contact_gap_limit,
+            contact_reach,
             contact_friction_gap_limit,
             friction_patches,
             free_rigid_angular,

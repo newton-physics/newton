@@ -25,6 +25,57 @@ def _toggle(pool: slots.SlotPool, saved: wp.array[slots.SlotHandle], requested: 
 
 class TestSteelLargeWorld(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_adaptive_gap_replay(self):
+        """Recompute the speculative reach per world after external forces on replay."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(2):
+            b.begin_world()
+            for x in (0.0, 0.25):
+                body = b.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
+                b.add_shape_sphere(body, radius=0.1)
+            b.end_world()
+        m = b.finalize(device="cuda:0")
+        a, z = m.state(), m.state()
+        newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+        pipeline = newton.CollisionPipeline(m)
+        contacts = pipeline.contacts()
+        pipeline.collide(a, contacts)
+        self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 2)
+        solver = SolverSteel(m, friction_anchor_beta=0.0, articulated_contact_response="propagation")
+        dt = 0.01
+        solver.step(a, z, None, contacts, dt)
+        self.assertTrue(np.all(solver._contact_slot.numpy()[:2] >= 0))
+        solver.contact_gap_gate = "adaptive"
+        solver.step(a, z, None, contacts, dt)
+        with wp.ScopedCapture(device=m.device) as capture:
+            solver.step(a, z, None, contacts, dt)
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(solver._contact_slot.numpy()[:2], -1)
+        forces = a.body_f.numpy()
+        forces[0, 0] = m.body_mass.numpy()[0] * 10.0 / dt
+        a.body_f.assign(forces)
+        wp.capture_launch(capture.graph)
+        self.assertEqual(np.count_nonzero(solver._contact_slot.numpy()[:2] >= 0), 1)
+        impact = z.body_qd.numpy()
+        self.assertGreater(impact[1, 0], 0.0)
+        solver.contact_gap_gate = None
+        solver.step(a, z, None, contacts, dt)
+        np.testing.assert_array_equal(impact, z.body_qd.numpy())
+        forces.fill(0.0)
+        forces[2, 5] = m.body_inertia.numpy()[2, 2, 2] * 50.0 / dt
+        a.body_f.assign(forces)
+        wp.capture_launch(capture.graph)
+        self.assertEqual(np.count_nonzero(solver._contact_slot.numpy()[:2] >= 0), 1)
+        a.body_f.zero_()
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(solver._contact_slot.numpy()[:2], -1)
+        self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 2)
+        solver.contact_gap_gate = "adaptive"
+        solver.contact_speculative_scale = 0.0
+        solver.step(a, z, None, contacts, dt)
+        self.assertTrue(np.all(solver._contact_slot.numpy()[:2] >= 0))
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_compact_velocity_limits(self):
         """Match signed rows on an asymmetric box with a rotated parent anchor."""
 

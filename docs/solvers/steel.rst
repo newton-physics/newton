@@ -68,6 +68,20 @@ the expected compression under gravity is approximately
 keeping the requested frequency fixed. The default ``None`` preserves Steel's
 existing contact law.
 
+For large piles of free bodies with point friction (``friction_anchor_beta=0.0``),
+``contact_gap_gate="adaptive"`` can reduce work when collision detection reports
+many separated pairs. Each step Steel estimates surface travel from current
+and force-predicted linear and angular velocities. It doubles the sum of both
+shapes' travel and an allowance of twice the fastest translation in their
+world. Smaller positive speculative scales increase this distance. Contacts
+outside it reserve no solver rows. Sensors still see every reported contact.
+
+This estimate can miss secondary impacts, particularly with large mass ratios.
+Filtering can also change row ordering. Leave the default ``None`` to retain
+all contacts. The adaptive mode retains all contacts for mixed articulations,
+standalone joints, prescribed motion, surface velocities, warm starts, friction
+patches, compliance, mesh recovery or a zero speculative scale.
+
 Temporary joints
 ~~~~~~~~~~~~~~~~
 
