@@ -719,6 +719,9 @@ python -m newton.examples --describe robot_omniwheel
       </a>
     </td>
     <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/mpm/example_mpm_excavation.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_mpm_excavation.jpg" alt="MPM Heightfield Excavation">
+      </a>
     </td>
     <td align="center" width="33%">
     </td>
@@ -728,6 +731,7 @@ python -m newton.examples --describe robot_omniwheel
       <code>python -m newton.examples mpm_pinch_carry</code>
     </td>
     <td align="center" width="33%">
+      <code>python -m newton.examples mpm_excavation</code>
     </td>
     <td align="center" width="33%">
     </td>
