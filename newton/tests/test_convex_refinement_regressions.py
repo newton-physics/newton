@@ -402,6 +402,25 @@ def test_refinement_sphere_on_scaled_mesh_crease(test, device):
                 np.any(((shape0 == mesh_shape) & (shape1 == sphere)) | ((shape1 == mesh_shape) & (shape0 == sphere)))
             )
 
+    # Changing scale and local bounds after finalize must give the same
+    # contact as the second instance, which started at that scale.
+    original, scaled = pairs[0][0], pairs[1][0]
+    for array in (
+        model.shape_scale,
+        model.shape_collision_radius,
+        model.shape_collision_aabb_lower,
+        model.shape_collision_aabb_upper,
+    ):
+        data = array.numpy().copy()
+        data[original] = data[scaled]
+        array.assign(data)
+    pipeline.collide(model.state(), contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertIn(
+        original,
+        np.concatenate((contacts.rigid_contact_shape0.numpy()[:count], contacts.rigid_contact_shape1.numpy()[:count])),
+    )
+
 
 def _bottle_heel_hull():
     """Return the beveled bottle-heel hull of the bottling-plant products."""

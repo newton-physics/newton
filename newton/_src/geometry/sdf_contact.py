@@ -300,25 +300,70 @@ def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
     Returns:
         Per-face boundary bits, shape [face_count], uint8.
     """
-    faces = mesh.indices.numpy().reshape(-1, 3)
+    flags, _ = _compute_mesh_edge_flags(mesh.points.numpy(), mesh.indices.numpy(), mesh, compute_seams=False)
+    return flags
+
+
+def _compute_mesh_edge_flags(
+    vertices: np.ndarray, indices: np.ndarray, mesh: wp.Mesh | None, *, compute_seams: bool
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Share the exact edge grouping between boundary and coplanar seam detection.
+
+    Closed meshes omit the boundary sweep by passing no Warp mesh.
+    """
+    faces = indices.reshape(-1, 3)
+    masks = np.zeros(len(faces), dtype=np.int32) if compute_seams else None
     if len(faces) == 0:
-        return np.zeros(0, dtype=np.uint8)
+        return np.zeros(0, dtype=np.uint8), masks
     # Adding zero folds -0 into +0, matching the kernels' exact position test.
-    points = np.ascontiguousarray(mesh.points.numpy() + np.float32(0.0))
+    points = np.ascontiguousarray(vertices + np.float32(0.0))
     _, position_id = np.unique(points.view(np.dtype((np.void, points.strides[0]))).ravel(), return_inverse=True)
     position_count = int(position_id.max()) + 1
     corners = position_id.reshape(-1)[faces].astype(np.int64)
-    opposite = np.array([[1, 2], [0, 2], [0, 1]])
-    slot_edges = np.sort(corners[:, opposite], axis=2).reshape(-1, 2)
-    _, first_slot, slot_edge = np.unique(
-        slot_edges[:, 0] * position_count + slot_edges[:, 1], return_index=True, return_inverse=True
-    )
-    edges = slot_edges[first_slot]
-    # Edges shared by two faces are closed. The rest, including degenerate
-    # edges, take the coverage sweep that also resolves split seams.
-    slot_face = np.repeat(np.arange(len(faces), dtype=np.int64), 3)
-    edge_faces = np.unique(slot_edge * len(faces) + slot_face) // len(faces)
-    face_count = np.bincount(edge_faces, minlength=len(edges))
+    # Slot i is the directed edge opposite vertex i.
+    opposite = np.array([[1, 2], [2, 0], [0, 1]])
+    start = corners[:, opposite[:, 0]].ravel()
+    end = corners[:, opposite[:, 1]].ravel()
+    keys = np.minimum(start, end) * position_count + np.maximum(start, end)
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
+    counts = np.diff(np.r_[starts, len(order)])
+    first_slot = order[starts]
+
+    if compute_seams:
+        # Even a shallow crease can become sharp after a runtime scale change.
+        # Only suppress consistently wound faces whose fourth vertex lies
+        # in the same plane, a property preserved by every invertible scale.
+        pairs = starts[counts == 2]
+        first, second = order[pairs], order[pairs + 1]
+        a, b = first // 3, second // 3
+        v = points.astype(np.float64)
+        origin = v[faces[:, 0]]
+        normals = np.cross(v[faces[:, 1]] - origin, v[faces[:, 2]] - origin)
+        offset = v[indices.ravel()[second]] - origin[a]
+        flat = (
+            (start[first] == end[second])
+            & (np.einsum("ij,ij->i", normals[a], normals[b]) > 0.0)
+            & (np.einsum("ij,ij->i", normals[a], offset) == 0.0)
+        )
+        for slots in (first[flat], second[flat]):
+            # Seam bits index the edge starting at each vertex.
+            np.bitwise_or.at(masks, slots // 3, 1 << ((slots + 1) % 3))
+    if mesh is None:
+        return None, masks
+
+    slot_edge = np.empty_like(order)
+    slot_edge[order] = np.repeat(np.arange(len(starts)), counts)
+    edges = np.column_stack((start[first_slot], end[first_slot]))
+    # Slots of the same degenerate triangle are consecutive in a stable sort.
+    # Count each face once even when two of its edges coincide.
+    face_count = counts
+    if np.any(start == end):
+        sorted_faces = order // 3
+        unique_face = np.r_[True, sorted_faces[1:] != sorted_faces[:-1]]
+        unique_face[starts] = True
+        face_count = np.add.reduceat(unique_face, starts)
     candidates = np.flatnonzero((face_count < 2) | (edges[:, 0] == edges[:, 1]))
     open_edge = np.zeros(len(edges), dtype=bool)
     if len(candidates) > 0:
@@ -336,7 +381,7 @@ def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
     open_vertex = np.zeros(position_count, dtype=bool)
     open_vertex[edges[open_edge].reshape(-1)] = True
     flags = open_edge[slot_edge].reshape(-1, 3) @ np.array([1, 2, 4]) + open_vertex[corners] @ np.array([8, 16, 32])
-    return flags.astype(np.uint8)
+    return flags.astype(np.uint8), masks
 
 
 @wp.func

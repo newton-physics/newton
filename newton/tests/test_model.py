@@ -829,6 +829,11 @@ class TestModelMesh(unittest.TestCase):
                     upper.append(vertices.max(axis=0))
                 np.testing.assert_allclose(model.shape_collision_aabb_lower.numpy(), lower, atol=1e-6)
                 np.testing.assert_allclose(model.shape_collision_aabb_upper.numpy(), upper, atol=1e-6)
+                # Scaling a box preserves both its flat face diagonals and sharp edges.
+                # All instances should reference a single triangle mask in device storage.
+                offsets = model._shape_support_data.numpy()[: len(scales), 2]
+                self.assertGreaterEqual(offsets[0], 0)
+                np.testing.assert_array_equal(offsets, offsets[0])
                 center = mesh.vertices.mean(axis=0)
                 np.testing.assert_allclose(
                     model._shape_interior_point.numpy()[len(scales) :],
@@ -1692,6 +1697,7 @@ class TestModelMesh(unittest.TestCase):
 
     @requires("scipy")
     def test_mesh_approximation_convex_hull_failure_falls_back_to_bounding_box(self):
+        """Fall back to a bounding box when convex hull construction fails."""
         builder = ModelBuilder()
         box = newton.Mesh.create_box(
             1.0, 1.0, 1.0, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False

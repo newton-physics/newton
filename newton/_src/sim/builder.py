@@ -388,37 +388,6 @@ _CONVEX_SUPPORT_MIN_VERTICES = 256
 _CONVEX_SUPPORT_LUT_RESOLUTION = 32
 
 
-def _coplanar_triangle_edges(source: Mesh, scale: tuple[float, float, float]) -> np.ndarray:
-    """Mark manifold interior edges shared by consistently wound faces after scaling."""
-    vertices, remap = np.unique(np.asarray(source.vertices, dtype=np.float64), axis=0, return_inverse=True)
-    triangles = remap[np.asarray(source.indices).reshape(-1, 3)]
-    masks = np.zeros(len(triangles), dtype=np.int32)
-    if len(triangles) < 2:
-        return masks
-    points = vertices[triangles]
-    normals = np.cross((points[:, 1] - points[:, 0]) * scale, (points[:, 2] - points[:, 0]) * scale)
-    lengths = np.linalg.norm(normals, axis=1)
-    normals /= np.maximum(lengths[:, None], np.finfo(np.float64).tiny)
-    edges = np.stack((triangles, np.roll(triangles, -1, axis=1)), axis=-1).reshape(-1, 2)
-    keys = np.sort(edges, axis=1)
-    order = np.lexsort((keys[:, 1], keys[:, 0]))
-    sorted_keys = keys[order]
-    starts = np.r_[0, np.flatnonzero(np.any(sorted_keys[1:] != sorted_keys[:-1], axis=1)) + 1]
-    counts = np.diff(np.r_[starts, len(order)])
-    starts = starts[counts == 2]
-    first, second = order[starts], order[starts + 1]
-    a, b = first // 3, second // 3
-    valid = (
-        (lengths[a] > 0.0)
-        & (lengths[b] > 0.0)
-        & np.all(edges[first] == edges[second, ::-1], axis=1)
-        & (np.sum(normals[a] * normals[b], axis=1) > 1.0 - 1.0e-12)
-    )
-    np.bitwise_or.at(masks, a[valid], 1 << (first[valid] % 3))
-    np.bitwise_or.at(masks, b[valid], 1 << (second[valid] % 3))
-    return masks
-
-
 def _convex_hull_adjacency(source: Mesh, *, certify: bool = True) -> tuple[list[set[int]], np.ndarray] | None:
     """Validate hull adjacency, using strict geometry checks for depth certification.
 
@@ -16677,29 +16646,37 @@ class ModelBuilder:
 
             # Open-boundary bits for collision meshes queried with pseudo-normal
             # signs, packed once per unique finalized mesh.
-            from ..geometry.sdf_contact import compute_mesh_boundary_flags  # noqa: PLC0415
+            from ..geometry.sdf_contact import _compute_mesh_edge_flags  # noqa: PLC0415
 
             finalized_meshes = {mesh.id: mesh for mesh in mesh_keep_alive}
             boundary_chunks = []
             boundary_offset = 0
             boundary_starts = {}
             shape_mesh_boundary_start = np.full(max(n_shapes, 1), -1, dtype=np.int32)
-            if finalized_meshes and n_shapes > 0:
-                open_mesh_indices = np.flatnonzero(
-                    (shape_type_arr == GeoType.MESH)
-                    & ((shape_flags_arr & ShapeFlags.COLLIDE_SHAPES) != 0)
-                    & ((shape_mesh_properties & int(MeshProperties.WATERTIGHT)) == 0)
-                )
-                for shape_idx in open_mesh_indices.tolist():
-                    source = int(geo_sources[shape_idx])
-                    if source in finalized_meshes:
-                        start = boundary_starts.get(source)
-                        if start is None:
-                            flags = compute_mesh_boundary_flags(finalized_meshes[source])
-                            start = boundary_starts[source] = boundary_offset
+            colliding_mesh_indices = np.flatnonzero(
+                (shape_type_arr == GeoType.MESH) & ((shape_flags_arr & ShapeFlags.COLLIDE_SHAPES) != 0)
+            )
+            for shape_idx in colliding_mesh_indices.tolist():
+                source = generated_shape_sources[shape_idx]
+                if not isinstance(source, Mesh):
+                    continue
+                mesh_id = int(geo_sources[shape_idx])
+                if mesh_id not in boundary_starts:
+                    closed = shape_mesh_properties[shape_idx] & int(MeshProperties.WATERTIGHT)
+                    mesh = None if closed else finalized_meshes.get(mesh_id)
+                    start = -1
+                    if mesh is not None or source._coplanar_edge_masks is None:
+                        flags, masks = _compute_mesh_edge_flags(
+                            source.vertices, source.indices, mesh, compute_seams=source._coplanar_edge_masks is None
+                        )
+                        if masks is not None:
+                            source._coplanar_edge_masks = masks
+                        if flags is not None:
+                            start = boundary_offset
                             boundary_chunks.append(flags)
                             boundary_offset += len(flags)
-                        shape_mesh_boundary_start[shape_idx] = start
+                    boundary_starts[mesh_id] = start
+                shape_mesh_boundary_start[shape_idx] = boundary_starts[mesh_id]
             m._mesh_boundary_flags = wp.array(
                 np.concatenate(boundary_chunks) if boundary_offset > 0 else np.zeros(1, dtype=np.uint8),
                 dtype=wp.uint8,
@@ -16753,24 +16730,12 @@ class ModelBuilder:
 
             # Triangle meshes store per-triangle coplanar-edge masks in the
             # neighbor storage so contacts can skip artificial seam features.
-            colliding_mesh_indices = np.flatnonzero(
-                (shape_type_arr == GeoType.MESH) & ((shape_flags_arr & ShapeFlags.COLLIDE_SHAPES) != 0)
-            )
             for shape_idx in colliding_mesh_indices.tolist():
                 source = generated_shape_sources[shape_idx]
                 if isinstance(source, Mesh):
-                    # Reflections and uniform scale preserve angles between face normals.
-                    sx, sy, sz = map(abs, shape_scale_arr[shape_idx].tolist())
-                    uniform = sx == sy == sz and sx > 0.0
-                    scale = (1.0, 1.0, 1.0) if uniform else (sx, sy, sz)
-                    source_key = (hash(source), scale)
+                    source_key = hash(source)
                     if source_key not in triangle_cache:
-                        owner = self.shape_source[shape_idx]
-                        masks = owner._coplanar_edge_masks if uniform else None
-                        if masks is None:
-                            masks = _coplanar_triangle_edges(source, scale)
-                            if uniform:
-                                owner._coplanar_edge_masks = masks
+                        masks = source._coplanar_edge_masks
                         packed = (-1, -1, -1, 0)
                         if np.any(masks):
                             packed = (-1, -1, neighbor_offset, _MESH_COPLANAR_EDGES)
