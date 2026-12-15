@@ -209,16 +209,23 @@ class TestSimulationBenchmarks(unittest.TestCase):
         self.assertFalse(bench_contacts.ComplexContactCollision.__name__.startswith("Fast"))
         self.assertEqual(tuple(bench_contacts.ComplexContactCollision.params[0]), ("mesh_convex", "mesh_sdf"))
 
+        robot_benchmark = "simulation.bench_robot_collision.MuJoCoWarpSceneCollision.time_collide"
         benchmark_names = (
             "simulation.bench_contacts.BroadPhaseCollision.time_collide",
             "simulation.bench_contacts.ComplexContactCollision.time_collide",
-            "simulation.bench_robot_collision.MuJoCoWarpSceneCollision.time_collide",
+            robot_benchmark,
         )
-        inventory = {entry["name"] for entry in self._discover_benchmarks(pr_gate=False)}
+        inventory = {entry["name"]: entry["params"] for entry in self._discover_benchmarks(pr_gate=False)}
+        self.assertIn(robot_benchmark, inventory)
+        self.assertEqual(inventory[robot_benchmark], [["'aloha_pot'", "'unitree_g1_flat'"]])
         patterns = tuple(re.compile(selection) for selection in load_benchmark_patterns())
         for benchmark_name in benchmark_names:
             self.assertIn(benchmark_name, inventory)
-            self.assertFalse(any(pattern.search(benchmark_name) for pattern in patterns), benchmark_name)
+            names = [benchmark_name] + [
+                f"{benchmark_name}({', '.join(case)})" for case in itertools.product(*inventory[benchmark_name])
+            ]
+            for name in names:
+                self.assertFalse(any(pattern.search(name) for pattern in patterns), name)
 
     def test_steel_benchmarks_stay_out_of_pr_gate(self):
         """Discover every Steel benchmark and keep them all out of the PR gate."""
