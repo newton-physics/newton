@@ -13175,7 +13175,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 size, device_arch, has_free_root=free_root
             )
             self._propagation_propagate_kernels[size] = _get_propagate_tree_impulses_kernel(
-                size, max_joints, device_arch, has_free_root=free_root
+                size, max_joints, device_arch, has_free_root=free_root, unroll=bool(self._mixed_tree_caps)
             )
             if size in self._propagation_refresh_arts:
                 self._propagation_refresh_kernels[size] = _get_refresh_propagation_tree_body_qd_warp_kernel(
@@ -22457,7 +22457,7 @@ def _get_propagation_tree_body_response_revolute_kernel(
     )
 
 
-def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -> str:
+def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool, unroll: bool) -> str:
     """Emit the warp-local tree walk, preserving each joint layout's reduction order.
 
     With multi_axis, use the same warp launch and argument layout for
@@ -22667,6 +22667,19 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
     }}
 """
     else:
+        # Constant joint slots shorten the dependent walks in mixed D6
+        # sweeps. Keep long trees dynamic to bound generated code size.
+        if unroll and joints_cap <= 16:
+            backward = f"""#pragma unroll
+    for (int j = {joints_cap} - 1; j >= 0; --j) {{
+        if (j >= n_joints) continue;"""
+            forward = f"""#pragma unroll
+    for (int j = 0; j < {joints_cap}; ++j) {{
+        if (j >= n_joints) break;"""
+        else:
+            backward = """for (int offset = 0; offset < n_joints; ++offset) {
+        const int j = n_joints - 1 - offset;"""
+            forward = "for (int j = 0; j < n_joints; ++j) {"
         return f"""
     __shared__ float s_pA[{joints_cap} * 6];
     __shared__ float s_bd[{joints_cap} * 6];
@@ -22729,8 +22742,7 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
     // XOR exchanges at distances 4, 2 and 1 give all six lanes the same
     // sum as lane zero's reduction without a separate broadcast.
     const int a = (lane + 1) % 3, b = (lane + 2) % 3;
-    for (int offset = 0; offset < n_joints; ++offset) {{
-        const int j = n_joints - 1 - offset;
+    {backward}
 {root_backward}
         const int parent_slot = s_pslot[j];
         const int has_dof = (s_gdof[j] >= 0);
@@ -22761,7 +22773,7 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
 
     // Carry both the velocity increment and the full twist down the tree.
     // The backward pass is done with s_pA, so reuse it for the full twists.
-    for (int j = 0; j < n_joints; ++j) {{
+    {forward}
 {root_forward}
         const int parent_slot = s_pslot[j];
         const int gdof = s_gdof[j];
@@ -22810,6 +22822,7 @@ def _get_propagate_tree_impulses_kernel(
     has_free_root: bool = False,
     multi_axis: bool = False,
     mixed: tuple[int, ...] = (),
+    unroll: bool = False,
 ) -> "wp.Kernel":
     """Build a one-warp impulse propagation kernel for articulated trees.
 
@@ -22837,10 +22850,10 @@ def _get_propagate_tree_impulses_kernel(
         for kind, count in enumerate(mixed):
             if count:
                 snippet += f"if (group_to_art.data[group_idx][1] == {kind}) {{\n"
-                snippet += _tree_impulse_body(count, kind == 1, kind == 2)
+                snippet += _tree_impulse_body(count, kind == 1, kind == 2, unroll=True)
                 snippet += "}\n"
     else:
-        snippet += _tree_impulse_body(joints_cap, has_free_root, multi_axis)
+        snippet += _tree_impulse_body(joints_cap, has_free_root, multi_axis, unroll)
     snippet += "#endif\n"
 
     @wp.func_native(snippet)

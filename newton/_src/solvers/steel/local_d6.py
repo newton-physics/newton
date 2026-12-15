@@ -948,6 +948,22 @@ class LocalD6:
                 return mixed_tree_batch(trees, kinds, device)
             return {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()}
 
+        if kinds and self.runs is not None:
+            # Independent colors can share a tree walk. Stop before the
+            # payload tail, which has its own conditional schedule.
+            stop = self.payload_split if self.payload_batch is not None else len(self.schedule)
+            for i in range(stop - 1):
+                current = self.schedule[i][2]
+                following = self.schedule[i + 1][2]
+                if (
+                    current
+                    and following
+                    and all(set(arts).isdisjoint(following.get(size, ())) for size, arts in current.items())
+                ):
+                    for size, arts in current.items():
+                        following.setdefault(size, []).extend(arts)
+                    current.clear()
+
         if self.payload_batch is not None:
             combined = {}
             for _, _, by_size, _ in self.schedule[self.payload_split :]:
