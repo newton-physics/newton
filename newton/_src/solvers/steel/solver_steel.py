@@ -22658,14 +22658,19 @@ def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -
     for (int idx = lane; idx < n_joints * 6; idx += 32) {{
         const int j = idx / 6;
         const int comp = idx - j * 6;
-        const int gdof = s_gdof[j];
-        s_U[idx] = (gdof >= 0) ? propagation_tree_U.data[gdof * 6 + comp] : 0.0f;
-        s_S[idx] = (gdof >= 0) ? propagation_joint_S_flat.data[gdof * 6 + comp] : 0.0f;
         const float imp = propagation_body_impulses.data[s_child[j] * 6 + comp];
         s_pA[idx] = -imp;
         if (imp != 0.0f) any_impulse = 1;
     }}
     if (!__any_sync(mask, any_impulse != 0)) return;
+    // A reserved D6 endpoint may be idle. Fetch tree factors only for loaded trees.
+    for (int idx = lane; idx < n_joints * 6; idx += 32) {{
+        const int j = idx / 6;
+        const int comp = idx - j * 6;
+        const int gdof = s_gdof[j];
+        s_U[idx] = (gdof >= 0) ? propagation_tree_U.data[gdof * 6 + comp] : 0.0f;
+        s_S[idx] = (gdof >= 0) ? propagation_joint_S_flat.data[gdof * 6 + comp] : 0.0f;
+    }}
     for (int idx = lane; idx < n_joints * 3; idx += 32) {{
         const int j = idx / 3;
         const int comp = idx - j * 3;
