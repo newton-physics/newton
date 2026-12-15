@@ -115,6 +115,15 @@ class TestApi(unittest.TestCase):
         self.assertEqual(model.control().joint_target_q.shape, (7,))
         self.assertIs(model.joint_target_q_start, model.joint_q_start)
 
+    def test_collision_pipeline_keeps_implicit_tree_private(self):
+        """Expose the tree mode without exporting its implementation class."""
+        import newton  # noqa: PLC0415
+
+        self.assertFalse(hasattr(newton.geometry, "BroadPhaseImplicitTree"))
+        self.assertNotIn("BroadPhaseImplicitTree", newton.geometry.__all__)
+        annotation = inspect.signature(newton.CollisionPipeline).parameters["broad_phase"].annotation
+        self.assertNotIn("BroadPhaseImplicitTree", str(annotation))
+
     def test_collision_pipeline_flattens_speculative_contact_config(self):
         """Configure speculative contacts without a single-field wrapper."""
         import newton  # noqa: PLC0415

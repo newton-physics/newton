@@ -1,0 +1,1 @@
+Fix the body orientations of `SolverKamino` drifting off unit norm over long simulations; the Euler and Moreau-Jean integrators now renormalize the body quaternions at each pose update, which also lowers the joint constraint drift.
