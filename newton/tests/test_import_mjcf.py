@@ -2382,12 +2382,14 @@ class TestMjcfFrameJointInertial(unittest.TestCase):
         return builder
 
     def test_hinge_in_frame_is_transformed(self):
+        """Rotate and offset a hinge by its enclosing frame."""
         builder = self._build('<frame euler="90 0 0" pos="0.2 0 0"><joint name="h" type="hinge" axis="0 1 0"/></frame>')
         self.assertEqual(builder.joint_dof_count, 1)
         np.testing.assert_allclose(np.array(builder.joint_axis[0]), [0.0, 0.0, 1.0], atol=1e-6)
         np.testing.assert_allclose(np.array(builder.joint_X_c[0].p), [0.2, 0.0, 0.0], atol=1e-6)
 
     def test_nested_frames_compose(self):
+        """Compose the transforms of nested frames for a joint."""
         builder = self._build(
             '<frame pos="0.1 0 0" euler="0 0 90"><frame pos="0.2 0 0">'
             '<joint type="hinge" axis="1 0 0" pos="0 0.05 0"/></frame></frame>'
@@ -2399,6 +2401,7 @@ class TestMjcfFrameJointInertial(unittest.TestCase):
         np.testing.assert_allclose(np.array(builder.joint_X_c[0].p), [0.05, 0.2, 0.0], atol=1e-6)
 
     def test_joint_order_follows_document_order(self):
+        """Keep joints in document order across frames and the body."""
         builder = self._build(
             '<frame><joint name="x" axis="1 0 0"/></frame><joint name="y" axis="0 1 0"/>'
             '<frame><joint name="z" axis="0 0 1"/></frame>'
@@ -2408,15 +2411,18 @@ class TestMjcfFrameJointInertial(unittest.TestCase):
         )
 
     def test_deeply_nested_frames(self):
+        """Parse a joint under deeply nested frames without recursion errors."""
         depth = 1500
         builder = self._build("<frame>" * depth + '<joint type="hinge" axis="0 1 0"/>' + "</frame>" * depth)
         self.assertEqual(builder.joint_dof_count, 1)
 
     def test_freejoint_in_frame(self):
+        """Attach a freejoint inside a frame to the enclosing body."""
         builder = self._build("<frame><freejoint/></frame>")
         self.assertEqual(builder.joint_dof_count, 6)
 
     def test_inertial_in_frame(self):
+        """Transform an inertial's position and principal axes by its frame."""
         builder = self._build(
             '<joint type="hinge" axis="0 1 0"/>'
             '<frame pos="0.5 0 0" euler="0 0 90"><inertial pos="0.1 0 0" mass="3" diaginertia="0.1 0.2 0.3"/></frame>'
