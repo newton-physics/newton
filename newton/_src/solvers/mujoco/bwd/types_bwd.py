@@ -198,12 +198,25 @@ class BackwardFields:
 class CollisionBackwardContext:
     """Reusable collision feature-recovery and replay workspace.
 
+    Feature and heightfield arrays are empty when their corresponding pair types are absent.
     EPA scratch is allocated only for pair types that require it.
+
+    For analytic heightfield replay, feature[0:2] are support IDs, feature[2] is the shared
+    tangent dimension, and feature[3] packs three sampled cylinder IDs in two bits each.
 
     Attributes:
       normal: refined normal of a non-heightfield convex contact       (naconmax, 3)
       contact_feature: support features; [2] < 0 marks probe failure    (naconmax, 4)
                        capsule/cylinder clips use [2]=cap+1 and [3]=endpoint (-1/-2) or edge (0-15)
+      case: packed replay tag, GJK dimension, and sign bits           (naconmax,)
+      prism: heightfield simplex points or frozen witnesses, as rows  (naconmax, 3, 3)
+      top: top vertices of the contact's heightfield prism, as rows   (naconmax, 3, 3)
+      feature: simplex IDs or analytic support metadata               (naconmax, 4)
+      direction: convex geom support directions per simplex vertex    (naconmax, 3, 3)
+      reference: separation, penetration, or side-case witness vector (naconmax, 3)
+      closest_prism: prism vertices of a distinct closest EPA face    (naconmax, 3, 3)
+      closest_direction: corresponding convex geom support directions (naconmax, 3, 3)
+      closest_feature: corresponding convex geom features             (naconmax, 4)
       epa_vert: vertices in EPA polytope                              (nprobe, nepavert, 3)
       epa_vert_index: vertex indices in EPA polytope                  (nprobe, nepavert)
       epa_face: faces of polytope represented by three indices        (nprobe, nepaface)
@@ -216,9 +229,19 @@ class CollisionBackwardContext:
       epa_iterations: EPA iteration limit, from opt.ccd_iterations
     """
 
-    # Convex contact features.
+    # Non-heightfield convex contact features.
     normal: wp.array[wp.vec3]
     contact_feature: wp.array[wp.vec4i]
+    # Heightfield replay features.
+    case: wp.array[int]
+    prism: wp.array[wp.mat33]
+    top: wp.array[wp.mat33]
+    feature: wp.array[wp.vec4i]
+    direction: wp.array[wp.mat33]
+    reference: wp.array[wp.vec3]
+    closest_prism: wp.array[wp.mat33]
+    closest_direction: wp.array[wp.mat33]
+    closest_feature: wp.array[wp.vec4i]
     # GJK/EPA probe scratch.
     epa_vert: wp.array2d[wp.vec3]
     epa_vert_index: wp.array2d[int]

@@ -26,6 +26,12 @@ _SUPPORTED_PAIRS = {
     (GeomType.PLANE, GeomType.CYLINDER),
     (GeomType.PLANE, GeomType.BOX),
     (GeomType.PLANE, GeomType.MESH),
+    (GeomType.HFIELD, GeomType.SPHERE),
+    (GeomType.HFIELD, GeomType.CAPSULE),
+    (GeomType.HFIELD, GeomType.ELLIPSOID),
+    (GeomType.HFIELD, GeomType.CYLINDER),
+    (GeomType.HFIELD, GeomType.BOX),
+    # (GeomType.HFIELD, GeomType.MESH),
     (GeomType.SPHERE, GeomType.SPHERE),
     (GeomType.SPHERE, GeomType.CAPSULE),
     (GeomType.SPHERE, GeomType.ELLIPSOID),
@@ -458,8 +464,9 @@ def primitive_vjp(
 @cache_kernel
 def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
     """Gather contact cotangents and differentiate the model's collision paths in one launch."""
-    pairs = tuple(pair for pair, _ in collision_types)
-    kinds = tuple(kind for _, kind in collision_types)
+    hfield_types = tuple(pair[1] for pair, _ in collision_types if pair[0] == GeomType.HFIELD)
+    pairs = tuple(pair for pair, _ in collision_types if pair[0] != GeomType.HFIELD)
+    kinds = tuple(kind for pair, kind in collision_types if pair[0] != GeomType.HFIELD)
     contracts = tuple(
         collision_convex_bwd.convex_contract if kind == CollisionType.CONVEX else _primitive_contract for kind in kinds
     )
@@ -474,7 +481,10 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
     def kernel(
         # Model:
         geom_type: wp.array[int],
+        geom_dataid: wp.array2d[int],
         geom_size: wp.array2d[wp.vec3],
+        mesh_vertadr: wp.array[int],
+        mesh_vert: wp.array[wp.vec3],
         # Data in:
         geom_xpos_in: wp.array2d[wp.vec3],
         geom_xquat_in: wp.array2d[wp.quat],
@@ -490,6 +500,15 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
         # In:
         convex_normal: wp.array[wp.vec3],
         convex_feature: wp.array[wp.vec4i],
+        hf_case: wp.array[int],
+        hf_prism: wp.array[wp.mat33],
+        hf_top: wp.array[wp.mat33],
+        hf_feature: wp.array[wp.vec4i],
+        hf_direction: wp.array[wp.mat33],
+        hf_reference: wp.array[wp.vec3],
+        hf_closest_prism: wp.array[wp.mat33],
+        hf_closest_direction: wp.array[wp.mat33],
+        hf_closest_feature: wp.array[wp.vec4i],
         adj_contact_pos: wp.array[wp.vec3],
         adj_contact_frame: wp.array[wp.mat33],
         res_efc_pos: wp.array2d[float],
@@ -518,6 +537,49 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
         p0, p1 = geom_xpos_in[worldid, g0], geom_xpos_in[worldid, g1]
         q0, q1 = geom_xquat_in[worldid, g0], geom_xquat_in[worldid, g1]
         s0, s1 = geom_size[gw, g0], geom_size[gw, g1]
+
+        if wp.static(len(hfield_types) > 0):
+            if type0 == GeomType.HFIELD:
+                replay = collision_convex_bwd.HfieldReplay()
+                replay.contact_case = hf_case[cid]
+                if (replay.contact_case & collision_convex_bwd.CASE_TAG_MASK) == collision_convex_bwd.CASE_DEAD:
+                    return
+                replay.prism = hf_prism[cid]
+                replay.top = hf_top[cid]
+                replay.feature = hf_feature[cid]
+                replay.direction = hf_direction[cid]
+                replay.reference = hf_reference[cid]
+                if replay.contact_case & collision_convex_bwd.CASE_EPA_RAY_BIT:
+                    replay.closest_prism = hf_closest_prism[cid]
+                    replay.closest_direction = hf_closest_direction[cid]
+                    replay.closest_feature = hf_closest_feature[cid]
+                geom1 = Geom()
+                geom1.pos = p1
+                geom1.size = s1
+                geom1.margin = contact_includemargin_in[cid]
+                geom1.vert = mesh_vert
+                if type1 == GeomType.MESH:
+                    dataid = geom_dataid[worldid % geom_dataid.shape[0], g1]
+                    if dataid >= 0:
+                        geom1.vertadr = mesh_vertadr[dataid]
+                for i in range(wp.static(len(hfield_types))):
+                    if type1 == wp.static(hfield_types[i]):
+                        offset = wp.vec3()
+                        if wp.static(hfield_types[i] == GeomType.CYLINDER):
+                            offset = collision_convex_bwd.hfield_interpolation_offset(
+                                p0, q0, geom1, q1, replay, contact_pos_in[cid]
+                            )
+                        # Unpack because each static type gets a distinct wp.grad tuple type.
+                        dp0, dq0, dgeom1, dq1, _dtype, _dreplay, _dpbar, _ddbar, _dfbar, _doffset = wp.grad(
+                            collision_convex_bwd.hfield_contract
+                        )(p0, q0, geom1, q1, wp.static(hfield_types[i]), replay, pos_bar, dist_bar, frame_bar, offset)
+                        wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)  # kernel_analyzer: ignore[atomic]
+                        wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)  # kernel_analyzer: ignore[atomic]
+                        wp.atomic_add(adj_geom_xpos_out, worldid, g1, dgeom1.pos)  # kernel_analyzer: ignore[atomic]
+                        wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)  # kernel_analyzer: ignore[atomic]
+                        if adj_contact_includemargin_out:
+                            adj_contact_includemargin_out[cid] += dgeom1.margin
+                return
 
         for i in range(wp.static(len(pairs))):
             if type0 == wp.static(pairs[i][0]) and type1 == wp.static(pairs[i][1]):
@@ -622,14 +684,19 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
     if ctx is not None:
         ctx.overflow.zero_()
         for (type0, type1), kind in collision_types:
-            if kind == CollisionType.CONVEX:
+            if type0 == GeomType.HFIELD:
+                collision_convex_bwd.hfield_contact_witness(m, d, ctx, type1)
+            elif kind == CollisionType.CONVEX:
                 collision_convex_bwd.convex_contact_witness(m, d, ctx, type0, type1)
     wp.launch(
         _narrowphase_vjp(collision_types, bool(m.opt.deterministic & DeterminismType.ATOMICS)),
         dim=d.contact.pos.shape[0],
         inputs=[
             m.geom_type,
+            m.geom_dataid,
             m.geom_size,
+            m.mesh_vertadr,
+            m.mesh_vert,
             d.geom_xpos,
             d.geom_xquat,
             d.contact.dist,
@@ -643,6 +710,15 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
             d.nacon,
             ctx.normal if ctx else None,
             ctx.contact_feature if ctx else None,
+            ctx.case if ctx else None,
+            ctx.prism if ctx else None,
+            ctx.top if ctx else None,
+            ctx.feature if ctx else None,
+            ctx.direction if ctx else None,
+            ctx.reference if ctx else None,
+            ctx.closest_prism if ctx else None,
+            ctx.closest_direction if ctx else None,
+            ctx.closest_feature if ctx else None,
             bc.adj_contact_pos,
             bc.adj_contact_frame,
             bc.adj_efc_pos,
