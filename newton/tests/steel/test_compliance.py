@@ -38,6 +38,7 @@ from newton.tests.steel._fixtures import (
     select_colored_variant,
     set_torsion_radius,
 )
+from newton.tests.steel.test_friction import _ground_box
 from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -274,6 +275,7 @@ def test_compliant_friction_patches(test, device):
                 test.assertGreater(solver.compliance_contact_count, 0)
                 test.assertAlmostEqual(trace[-1, 2], 0.05 - mass * 9.81 / 3000, delta=2e-6)
                 if sticking:
+                    test.assertEqual(solver._friction_patches.current.source.numpy()[0], 0)
                     test.assertLess(abs(trace[-1, 0]), 1e-5)
                 else:
                     test.assertGreater(trace[-1, 0], 0.005)
@@ -543,6 +545,15 @@ def test_patch_groups_respect_compliant_friction_weight(test, device):
             np.testing.assert_array_equal(owners[:, 3:], owners[0, 3])
             test.assertNotEqual(owners[0, 0], owners[0, 3])
 
+            # Moment matching can change the weight without changing the material or the contact.
+            patches.current.displacement.fill_(wp.vec3(1.0e-6, 0.0, 0.0))
+            patches.store(state)
+            contacts.rigid_contact_friction.assign([0, 1, 2, 0.50000006, 0.50000006] * repeats)
+            patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu, contact_compliance=True)
+            active = patches.current.valid.numpy() != 0
+            test.assertEqual(active.sum(), 4)
+            np.testing.assert_allclose(patches.current.displacement.numpy()[active, 0], 1.0e-6)
+
 
 def test_filtered_speculative_contacts_are_skipped(test, device):
     """Honor the normal allocator's positive-gap exclusion for compliant contacts."""
@@ -668,6 +679,20 @@ def test_weighted_friction_overflow_rejected(test, device):
                         friction_scale=20.0,
                         solver_options=options,
                     )
+
+    # Two anchors halve the coefficient on each tangent row, but the full pair product still overflows.
+    model, solver, contacts, _ = _ground_box(
+        device, contact_compliance=True, friction_anchor_beta=0.2, contact_friction_scale=6.0e37
+    )
+    initial, output, control = model.state(), model.state(), model.control()
+    newton.CollisionPipeline(model, rigid_contact_max=64).collide(initial, contacts)
+    contacts.rigid_contact_stiffness = wp.full(64, 3000.0, device=device)
+    contacts.rigid_contact_damping = wp.full(64, 20.0, device=device)
+    contacts.rigid_contact_friction = wp.ones(64, device=device)
+    solver.step(initial, output, control, contacts, 0.005)
+    contacts.rigid_contact_friction.fill_(20.0)
+    with test.assertRaisesRegex(ValueError, "Weighted contact friction coefficient exceeds float32 range"):
+        solver.step(initial, output, control, contacts, 0.005)
 
 
 def test_reset_and_open_gap_release(test, device):

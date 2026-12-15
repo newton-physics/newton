@@ -1079,7 +1079,13 @@ def _build(
                 motion = _pose_motion(q, previous_q, a, location) - _pose_motion(q, previous_q, b, location)
             for j in range(prev_start, prev_anchor_stop):
                 p = prev.members[j]
-                if prev.valid[p] == 0 or prev.used[p] != 0 or not (prev.mu[p] == frame.mu[c]):
+                # Reduction can change the weight between steps without changing either material.
+                if (
+                    prev.valid[p] == 0
+                    or prev.used[p] != 0
+                    or prev.mu[p][0] != frame.mu[c][0]
+                    or prev.mu[p][1] != frame.mu[c][1]
+                ):
                     continue
                 old_n = prev.normal[p]
                 if a >= 0:

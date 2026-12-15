@@ -542,8 +542,8 @@ def _weight_friction_rows(
     if parent < 0 or parent >= gamma.shape[1] or gamma[world, parent] == 0.0:
         return
     mu = row_mu[world, row] * weight[world, parent]
-    # A rejected row keeps its unweighted, finite coefficient.
-    if not wp.isfinite(mu):
+    # The normal row keeps the full pair coefficient even when two anchors split the friction budget.
+    if not wp.isfinite(mu) or not wp.isfinite(row_mu[world, parent] * weight[world, parent]):
         _latch(status, _FRICTION_RANGE, -1)
         return
     row_mu[world, row] = mu
