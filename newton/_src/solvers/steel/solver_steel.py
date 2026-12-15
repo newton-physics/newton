@@ -12923,6 +12923,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         self._mixed_tree_caps = ()
         self._mixed_impulse_arts = None
+        refresh_arts = None
         if self._local_joints is not None:
             # Factor, response and sweep kernels read each tree's joint range.
             # Use one batch per arithmetic path with room for its longest tree.
@@ -12954,6 +12955,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # Factor and response kernels still require separate batches.
                 self._mixed_impulse_arts = mixed_tree_batch(trees, kinds, model.device)
             self._local_joints.batch_trees(keys, model.device, kinds)
+
+            if len(batches) > 1:
+                # The twist refresh reads actual DOF ranges. Both native groups
+                # can share the kernel sized for the longer tree.
+                longer, shorter = sorted(batches.values(), key=self._propagation_max_joints.get, reverse=True)
+                refresh_arts = self._propagation_tree_arts.copy()
+                del refresh_arts[shorter]
+                refresh_arts[longer] = wp.array(trees[longer] + trees[shorter], dtype=int, device=model.device)
+        self._propagation_refresh_arts = refresh_arts or self._propagation_tree_arts
 
         if self._solve_mode == "colored" and model.device.is_cuda:
             # The colored sweep stages each world's twists by the bodies' local slots. The colored
@@ -13196,9 +13206,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_propagate_kernels[size] = _get_propagate_tree_impulses_kernel(
                 size, max_joints, device_arch, has_free_root=free_root
             )
-            self._propagation_refresh_kernels[size] = _get_refresh_propagation_tree_body_qd_warp_kernel(
-                size, max_joints, device_arch
-            )
+            if size in self._propagation_refresh_arts:
+                self._propagation_refresh_kernels[size] = _get_refresh_propagation_tree_body_qd_warp_kernel(
+                    size, max_joints, device_arch
+                )
         # Local sweeps revisit small multi-axis trees after each dependent color.
         # Bound shared storage to 64 * 144 + 13 words, below 48 KiB per block.
         if (
@@ -13987,7 +13998,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         twists are always copied.
         """
         model = self.model
-        for size, arts in self._propagation_tree_arts.items():
+        for size, arts in self._propagation_refresh_arts.items():
             n_arts = len(arts)
             if self._propagation_native_tree[size]:
                 wp.launch_tiled(

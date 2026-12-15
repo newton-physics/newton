@@ -1308,6 +1308,10 @@ class TestSteelLargeWorld(unittest.TestCase):
                 with patch.object(wp, "launch_tiled", wraps=wp.launch_tiled) as launch:
                     solver._propagation_propagate_impulses()
                 self.assertEqual(launch.call_count, 1)
+                # Scalar and floating trees share a refresh kernel, with multi-axis trees handled separately.
+                with patch.object(wp, "launch_tiled", wraps=wp.launch_tiled) as refresh:
+                    solver._propagation_refresh_twists(force=True)
+                self.assertEqual(refresh.call_count, 1)
         self.assertGreater(np.linalg.norm(results[0]), 1e-5)
         np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-5)
 
