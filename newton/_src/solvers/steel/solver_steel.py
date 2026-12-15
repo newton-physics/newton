@@ -11355,6 +11355,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     recovery_phi=recovery_phi,
                     dt=dt,
                 )
+            reach = self._adaptive_contact_reach(state_in, dt) if recovery is None else None
+            self._compact_grid_colors = (
+                reach is not None and self._grid_coloring is not None and self._grid_coloring.group_pairs
+            )
             wp.launch(
                 allocate_world_contact_slots,
                 dim=contact_build_threads,
@@ -11385,7 +11389,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._propagation_max_constraints,
                     self._articulation_model_world,
                     self._contact_gap_limit,
-                    self._adaptive_contact_reach(state_in, dt) if recovery is None else None,
+                    reach,
                     self._friction_gap,
                     self._friction_patches.view,
                     int(self._free_rigid_angular_rows),
@@ -12603,6 +12607,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_cached_kernels: dict[int, wp.Kernel] = {}
         self._propagation_cached_gemv_kernel = None
         self._grid_coloring = None
+        self._compact_grid_colors = False
         self._wide_color_passes = ()
         self._pgs_solve_propagation_colored_warp_kernel = None
         self._pgs_solve_propagation_colored_block_kernel = None
@@ -12864,6 +12869,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._color_world_row_order,
                     self._color_world_offsets,
                     self._color_unit_sorted,
+                    compact=self._compact_grid_colors,
                 )
             else:
                 wp.launch_tiled(
@@ -13905,8 +13911,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                     kernel, dim=[tiles], inputs=[*inputs, color], outputs=outputs, block_dim=32, device=device
                 )
 
-            for color, entry in enumerate(self._wide_color_passes[:-1]):
-                launch(entry, color)
+            # Compact contact graphs usually finish within a dozen colors.
+            # The ordered tail and the dense graph extension still cover every color.
+            if self._compact_grid_colors:
+                head = min(head, 12)
+            for color in range(head):
+                launch(wide, color)
             if self._grid_coloring is not None and self._grid_coloring.group_pairs:
 
                 def finish(stop):

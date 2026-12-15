@@ -60,6 +60,8 @@ def _begin(
 @wp.kernel
 def _match(
     grouped: bool,
+    masks: wp.array[int],
+    histogram: wp.array[int],
     c: int,
     cap: int,
     ids: wp.array[int],
@@ -85,6 +87,25 @@ def _match(
     win = (a < 0 or best[a] == ticket) and (b < 0 or best[b] == ticket)
     if win or c == cap - 1:
         color = wp.where(win, c, cap)
+        if masks:
+            # Only winners access masks. They have disjoint writable endpoints,
+            # so both the read and the update are race-free within this round.
+            if win:
+                taken = int(0)
+                if a >= 0:
+                    taken = masks[a]
+                if b >= 0:
+                    taken = taken | masks[b]
+                # Saturated pairs retain the unique round color (at least 31).
+                if taken != 2147483647:
+                    color = int(0)
+                    while (taken & (1 << color)) != 0:
+                        color += 1
+                    if a >= 0:
+                        masks[a] = masks[a] | (1 << color)
+                    if b >= 0:
+                        masks[b] = masks[b] | (1 << color)
+            wp.atomic_add(histogram, color, 1)
         colors[u] = color
         # Within a parallel color, put similar amounts of work in the same warp.
         rank = wp.where(longest or (grouped and win), 2047 - wp.min(2047, widths[u]), 0)
@@ -228,7 +249,7 @@ def _scatter(
 class GridColoring:
     """Elect one edge per writable endpoint per round, then pack by color and stable ID.
 
-    All arrays are caller-owned or allocated at construction. Negative endpoints
+    Only optional compaction scratch is allocated on first use. Negative endpoints
     are read-only. Every work item has a unique nonnegative int32 ID. The final
     segment is serial overflow. A new round has strictly smaller tickets, so
     stale bids need no per-round clearing. Queue order has no effect on winners.
@@ -247,6 +268,8 @@ class GridColoring:
         self.device = device
         self.queues = tuple(wp.empty(capacity, dtype=int, device=device) for _ in range(2))
         self.counts = wp.zeros(colors + 2, dtype=int, device=device)
+        self.masks = None
+        self.histogram = None
         self.tickets = wp.empty(capacity, dtype=wp.int64, device=device)
         self.best = wp.empty(nodes, dtype=wp.int64, device=device)
         self.keys = wp.empty(2 * capacity, dtype=wp.int64, device=device)
@@ -274,12 +297,14 @@ class GridColoring:
         else:
             launch(first)
 
-    def build(self, n, ids, left, right, widths, colors, slots, starts, offsets, ordered_ids):
+    def build(self, n, ids, left, right, widths, colors, slots, starts, offsets, ordered_ids, *, compact=False):
         """Pack work and return the row offset for each original item in slots.
 
         Pair grouping consumes the input arrays. It requires IDs below capacity,
         positive widths and -1 for read-only endpoints. The packed schedule then
         indexes pairs, with members ordered by their original ID within a pair.
+        With compact=True, winners reuse the lowest available color among
+        the first 31. This can reorder dependent work across rounds.
         """
         if self.group_pairs:
             self.groups.zero_()
@@ -290,6 +315,12 @@ class GridColoring:
             n = self.groups
         a = self.queues[0]
         self.counts.zero_()
+        if compact:
+            if self.masks is None:
+                self.masks = wp.empty(self.best.shape, dtype=int, device=self.device)
+                self.histogram = wp.empty_like(self.counts)
+            self.histogram.zero_()
+            self.masks.zero_()
         self.best.fill_(9223372036854775807)
         wp.launch(
             _begin,
@@ -327,6 +358,8 @@ class GridColoring:
                     dim=self.capacity,
                     inputs=[
                         self.group_pairs,
+                        self.masks if compact else None,
+                        self.histogram if compact else None,
                         c,
                         self.colors,
                         ids,
@@ -356,7 +389,10 @@ class GridColoring:
                 wp.capture_if(self.counts[middle : middle + 1], on_true=lambda: match_range(middle, self.colors))
         else:
             match_range(0, self.colors)
-        wp.launch(_boundaries, dim=self.colors + 2, inputs=[self.counts, offsets], device=self.device)
+        if compact:
+            wp.utils.array_scan(self.histogram, offsets, inclusive=False)
+        else:
+            wp.launch(_boundaries, dim=self.colors + 2, inputs=[self.counts, offsets], device=self.device)
         wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity)
         wp.launch(
             _widths,

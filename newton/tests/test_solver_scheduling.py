@@ -239,6 +239,42 @@ class TestSolverScheduling(unittest.TestCase):
                 self.assertEqual(len(np.unique(writable)), len(writable))
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_compact_grid_schedule(self):
+        """A priority-ordered path needs two colors even when bids serialize."""
+        device = wp.get_device("cuda:0")
+        n = 40
+        ids = np.arange(n, dtype=np.int32)
+        g = GridColoring(n, n + 1, n, device, longest_first=True)
+        arrays = [wp.array(arr, dtype=int, device=device) for arr in ([n], ids, ids, ids + 1, n - ids)]
+        outputs = [wp.zeros(size, dtype=int, device=device) for size in (n, n, n, n + 2, n)]
+        g.build(*arrays, *outputs, compact=True)
+        with wp.ScopedCapture(device=device) as capture:
+            g.build(*arrays, *outputs, compact=True)
+        for left, expected in ((ids, ids % 2), (np.zeros_like(ids), ids), (ids, ids % 2)):
+            arrays[2].assign(left)
+            wp.capture_launch(capture.graph)
+            colors, _, _, offsets, order = [a.numpy() for a in outputs]
+            np.testing.assert_array_equal(colors, expected)
+            np.testing.assert_array_equal(order, np.argsort(expected, kind="stable"))
+            np.testing.assert_array_equal(np.diff(offsets), np.bincount(expected, minlength=n + 1))
+
+        # Both endpoints can contribute different forbidden colors. Check a
+        # graph with a read-only endpoint and more than one simultaneous winner.
+        rng = np.random.default_rng(7)
+        left = rng.integers(-1, 6, n, dtype=np.int32)
+        right = rng.integers(6, 12, n, dtype=np.int32)
+        arrays[2].assign(left)
+        arrays[3].assign(right)
+        wp.capture_launch(capture.graph)
+        offsets, order = [a.numpy() for a in outputs[-2:]]
+        np.testing.assert_array_equal(np.sort(order), ids)
+        for start, end in itertools.pairwise(offsets):
+            group = order[start:end]
+            nodes = np.concatenate((left[group], right[group]))
+            writable = nodes[nodes >= 0]
+            self.assertEqual(len(np.unique(writable)), len(writable))
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_grouped_schedule(self):
         """Check variable widths, reversed pairs, read-only endpoints, replay and serial overflow."""
         device = wp.get_device("cuda:0")
