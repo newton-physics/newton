@@ -91,8 +91,11 @@ jobs:
       !endsWith(github.actor, '[bot]') &&
       (needs.throttle.outputs.review == 'true' ||
        (github.event.action != 'synchronize' && needs.throttle.result == 'skipped'))
-    # codex-action's drop-sudo fails on ubuntu-26.04 (openai/codex-action#188).
-    runs-on: ubuntu-24.04
+    # The runner image stays on ubuntu-24.04: codex-action's drop-sudo fails
+    # on ubuntu-26.04 (openai/codex-action#188).
+    runs-on:
+      group: newton-inference
+      labels: newton-review-ubuntu-24.04
     timeout-minutes: 60
     # Never cancel a review in progress; a newer run waits for it, and GitHub
     # keeps only the latest pending run.

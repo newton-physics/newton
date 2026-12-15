@@ -14,9 +14,12 @@ from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...sim import Contacts, Control, Model, ModelBuilder, State
 from ..solver import SolverBase
+from . import contact as contact_kernels
+from . import kernels as style3d_kernels
 from .affine_body import AffineBody
 from .builder import PDMatrixBuilder, _compute_max_neighbors
 from .collision import Collision
+from .collision import kernels as collision_kernels
 from .contact import Contact
 from .kernels import (
     accept_friction_correction,
@@ -440,6 +443,7 @@ class SolverStyle3D(SolverBase):
         linear_iterations: int = _LEGACY_UNSET,
         drag_spring_stiff: float = _LEGACY_UNSET,
         enable_mouse_dragging: bool = _LEGACY_UNSET,
+        deterministic: wp.DeterministicMode | None = None,
         dynamics: Dynamics = Dynamics.DEFORMABLE,
     ):
         """Initialize the Style3D solver.
@@ -461,6 +465,10 @@ class SolverStyle3D(SolverBase):
             linear_iterations: Deprecated keyword option for :attr:`Config.linear_iterations`.
             drag_spring_stiff: Deprecated keyword option for :attr:`Config.drag_spring_stiff`.
             enable_mouse_dragging: Deprecated keyword option for :attr:`Config.enable_mouse_dragging`.
+            deterministic: Opt-in determinism for cloth, affine-body, and contact
+                accumulation. Pass a :class:`warp.DeterministicMode`, or
+                ``None`` (default) to inherit the current
+                ``wp.config.deterministic`` mode.
             dynamics: Dynamics to advance, selected with :class:`Dynamics` flags.
                 Combine flags with bitwise OR (``|``). Defaults to
                 :attr:`Dynamics.DEFORMABLE` for deformable particles, including cloth.
@@ -509,6 +517,7 @@ class SolverStyle3D(SolverBase):
         enable_affine_body = bool(dynamics & SolverStyle3D.Dynamics.AFFINE_BODY)
 
         super().__init__(model)
+        self._configure_determinism(deterministic)
         self._raise_if_kinematic_particles()
         self._style3d_attr = getattr(model, "style3d", None)
         self.dynamics = dynamics
@@ -604,6 +613,7 @@ class SolverStyle3D(SolverBase):
             ValueError: If :attr:`Config.iterations` is less than 1. Neither
                 input nor output state is modified in this case.
         """
+        self._apply_module_options()
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
 
@@ -1011,6 +1021,32 @@ class SolverStyle3D(SolverBase):
         if self._affine_body_count > 0:
             self._affine_body.from_internal_state(
                 state_in, state_out, self._x[self._particle_count :], self._v[self._particle_count :], dt
+            )
+
+    def _configure_determinism(self, deterministic: wp.DeterministicMode | None) -> None:
+        """Configure deterministic accumulation and record bounds for the solver kernels."""
+        effective_deterministic = deterministic if deterministic is not None else wp.config.deterministic
+        for module in (style3d_kernels, collision_kernels, contact_kernels):
+            self._set_module_options(
+                {"deterministic": effective_deterministic, "deterministic_max_records": 0}, module=module
+            )
+        # Only the dynamic candidate loops need an explicit bound. Keeping them
+        # in unique modules avoids inflating the body-contact scatter buffers.
+        for kernel in (
+            collision_kernels.handle_vertex_triangle_contacts_kernel,
+            collision_kernels.handle_edge_edge_contacts_kernel,
+            collision_kernels.solve_untangling_kernel,
+        ):
+            self._set_module_options(
+                {
+                    "deterministic": effective_deterministic,
+                    # Untangling emits three face updates per candidate and two final
+                    # edge updates per output array; buffer row zero stores the count.
+                    "deterministic_max_records": 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
+                    if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
+                    else 0,
+                },
+                module=kernel.module,
             )
 
     def _update_drag_info(self, index: int, pos: wp.vec3, bary_coord: wp.vec3):
