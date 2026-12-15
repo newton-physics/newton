@@ -733,7 +733,14 @@ def _flood_regions(
 def _get_build_kernel(reduce_normals: bool):
     """Compile out support selection and its register cost for the default solver."""
 
-    @wp.kernel(enable_backward=False, cuda_max_registers=96, module="unique", module_options=WARP_DETERMINISM_OFF)
+    # Support selection keeps directional extrema live during the footprint scan.
+    # Give it more registers and use smaller blocks to distribute uneven pairs.
+    @wp.kernel(
+        enable_backward=False,
+        cuda_max_registers=128 if reduce_normals else 96,
+        module="unique",
+        module_options=WARP_DETERMINISM_OFF,
+    )
     def _build(
         count: wp.array[int],
         q: wp.array[wp.transform],
@@ -1543,6 +1550,7 @@ class _FrictionPatchState:
         device = model.device
         n = capacity if enabled else 0
         self._build_kernel = _get_build_kernel(reduce_normals)
+        self._build_block_dim = 128 if reduce_normals else None
         self.view.omit_normal = wp.zeros(n, dtype=bool, device=device) if reduce_normals else None
         self.view.weight = wp.zeros(n, dtype=float, device=device)
         self.view.next_contact = wp.full(n, -1, dtype=int, device=device)
@@ -1749,6 +1757,7 @@ class _FrictionPatchState:
             )
         wp.launch(
             self._build_kernel,
+            block_dim=self._build_block_dim,
             dim=self.capacity,
             inputs=[
                 contacts.rigid_contact_count,
