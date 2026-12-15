@@ -7913,6 +7913,83 @@ def finalize_world_diag_cfm(
 # much better GPU utilization than the single-thread-per-articulation versions.
 
 
+@wp.func
+def _solve_factor_row(
+    L_group: wp.array3d[float],
+    idx: int,
+    J_group: wp.array3d[float],
+    Y_group: wp.array3d[float],
+    owner: int,
+    c: int,
+    n_dofs: int,
+):
+    """Solve one row using the articulation's Cholesky factor and the given row storage."""
+    # ----------------------------------------------------------------
+    # Forward substitution: L * z = j
+    # L is lower triangular, so solve from top to bottom
+    # ----------------------------------------------------------------
+    for i in range(n_dofs):
+        # z[i] = (j[i] - sum_{k<i} L[i,k] * z[k]) / L[i,i]
+        val = J_group[owner, c, i]
+
+        for k in range(i):
+            # z[k] is stored in Y_group temporarily
+            val -= L_group[idx, i, k] * Y_group[owner, c, k]
+
+        L_ii = L_group[idx, i, i]
+        if L_ii != 0.0:
+            Y_group[owner, c, i] = val / L_ii
+        else:
+            Y_group[owner, c, i] = 0.0
+
+    # ----------------------------------------------------------------
+    # Backward substitution: L^T * y = z
+    # L^T is upper triangular, so solve from bottom to top
+    # z is currently stored in Y_group, we overwrite with y
+    # ----------------------------------------------------------------
+    for i_rev in range(n_dofs):
+        i = n_dofs - 1 - i_rev
+
+        # y[i] = (z[i] - sum_{k>i} L[k,i] * y[k]) / L[i,i]
+        # Note: L^T[i,k] = L[k,i], so we read L[k,i] for k > i
+        val = Y_group[owner, c, i]  # This is z[i] from forward pass
+
+        for k in range(i + 1, n_dofs):
+            val -= L_group[idx, k, i] * Y_group[owner, c, k]
+
+        L_ii = L_group[idx, i, i]
+        if L_ii != 0.0:
+            Y_group[owner, c, i] = val / L_ii
+        else:
+            Y_group[owner, c, i] = 0.0
+
+
+@wp.kernel
+def solve_limit_rows(
+    factors: wp.array3d[float],
+    arts: wp.array[int],
+    worlds: wp.array[int],
+    starts: wp.array[int],
+    ends: wp.array[int],
+    jacobian: wp.array3d[float],
+    response: wp.array3d[float],
+    diagonal: wp.array2d[float],
+):
+    """Solve only the owning tree's active rows, at most two per DOF."""
+    idx, lane = wp.tid()
+    art = arts[idx]
+    row = starts[art] + lane
+    if row >= ends[art] or row >= jacobian.shape[1]:
+        return
+    world = worlds[art]
+    size = factors.shape[1]
+    _solve_factor_row(factors, idx, jacobian, response, world, row, size)
+    value = float(0.0)
+    for k in range(size):
+        value += jacobian[world, row, k] * response[world, row, k]
+    diagonal[world, row] = value
+
+
 @wp.kernel
 def hinv_jt_par_row(
     # Grouped Cholesky factor storage [n_arts, n_dofs, n_dofs]
@@ -7968,44 +8045,7 @@ def hinv_jt_par_row(
     if c >= n_constraints:
         return
 
-    # ----------------------------------------------------------------
-    # Forward substitution: L * z = j
-    # L is lower triangular, so solve from top to bottom
-    # ----------------------------------------------------------------
-    for i in range(n_dofs):
-        # z[i] = (j[i] - sum_{k<i} L[i,k] * z[k]) / L[i,i]
-        val = J_group[idx, c, i]
-
-        for k in range(i):
-            # z[k] is stored in Y_group temporarily
-            val -= L_group[idx, i, k] * Y_group[idx, c, k]
-
-        L_ii = L_group[idx, i, i]
-        if L_ii != 0.0:
-            Y_group[idx, c, i] = val / L_ii
-        else:
-            Y_group[idx, c, i] = 0.0
-
-    # ----------------------------------------------------------------
-    # Backward substitution: L^T * y = z
-    # L^T is upper triangular, so solve from bottom to top
-    # z is currently stored in Y_group, we overwrite with y
-    # ----------------------------------------------------------------
-    for i_rev in range(n_dofs):
-        i = n_dofs - 1 - i_rev
-
-        # y[i] = (z[i] - sum_{k>i} L[k,i] * y[k]) / L[i,i]
-        # Note: L^T[i,k] = L[k,i], so we read L[k,i] for k > i
-        val = Y_group[idx, c, i]  # This is z[i] from forward pass
-
-        for k in range(i + 1, n_dofs):
-            val -= L_group[idx, k, i] * Y_group[idx, c, k]
-
-        L_ii = L_group[idx, i, i]
-        if L_ii != 0.0:
-            Y_group[idx, c, i] = val / L_ii
-        else:
-            Y_group[idx, c, i] = 0.0
+    _solve_factor_row(L_group, idx, J_group, Y_group, idx, c, n_dofs)
 
     if write_world != 0:
         dof_offset = articulation_world_dof_offset[art]

@@ -254,6 +254,9 @@ class TestSteelLargeWorld(unittest.TestCase):
             cfm=0.0,
         )
         self.assertIsNotNone(solver._limit_ends)
+        # A limit touches one tree even when all trees occupy the same world.
+        self.assertEqual(solver._Y_world.shape, (2, 128, 1))
+        self.assertEqual(solver._Y_by_size[1].size, 1)
         a, z = m.state(), m.state()
         q = a.joint_q.numpy()
         qd = a.joint_qd.numpy()
@@ -272,6 +275,49 @@ class TestSteelLargeWorld(unittest.TestCase):
             wp.capture_launch(cap.graph)
             solver.check_constraint_capacity()
             np.testing.assert_allclose(z.joint_qd.numpy()[vel], np.where(sign == 0, 0.25, 0.0), atol=2e-5)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_coupled_limit_response(self):
+        """An active stop changes both velocities of a coupled two-link tree."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(64):
+            parent = b.add_link()
+            child = b.add_link()
+            b.add_shape_sphere(parent, radius=0.1)
+            b.add_shape_sphere(child, radius=0.1)
+            b.add_articulation(
+                [
+                    b.add_joint_prismatic(-1, parent, axis=newton.Axis.X, limit_upper=0.1),
+                    b.add_joint_prismatic(parent, child, axis=newton.Axis.X, limit_lower=-0.1),
+                ]
+            )
+        for _ in range(64):
+            b.add_shape_sphere(b.add_body(), radius=0.1)
+        m = b.finalize(device="cuda:0")
+        a, z = m.state(), m.state()
+        q, qd = a.joint_q.numpy(), a.joint_qd.numpy()
+        q[:128:2] = 0.1
+        qd[:128:2] = 1.0
+        a.joint_q.assign(q)
+        a.joint_qd.assign(qd)
+        results = []
+        for propagate in (False, True):
+            solver = SolverSteel(
+                m,
+                solve_mode="colored",
+                articulated_contact_response="propagation",
+                propagation_same_articulation_rows=propagate,
+                articulation_constraint_max=128,
+                enable_joint_limits=True,
+                joint_limit_activation_gap=0.01,
+                contact_warmstart=True,
+                cfm=0.0,
+            )
+            self.assertEqual(solver._Y_world.shape[2], 2 if propagate else 128)
+            solver.step(a, z, None, None, 0.01)
+            results.append(z.joint_qd.numpy()[:128].copy())
+        np.testing.assert_allclose(results[1], results[0], atol=2e-5)
+        np.testing.assert_allclose(results[1][1::2], 1.0, atol=2e-5)
 
     def test_frequency_response(self):
         """Match the unsplit frequency law across different masses and timesteps."""
