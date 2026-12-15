@@ -3417,8 +3417,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._local_d6 = bool(local_d6)
         self._local_joints = None
         self._slot_groups = None
-        if self._local_d6 and (articulated_contact_response != "propagation" or enable_sleeping):
-            raise ValueError("local_d6 requires propagation without sleeping")
+        self._slot_arts = None
+        self._slot_bodies = None
+        if self._local_d6 and articulated_contact_response != "propagation":
+            raise ValueError("local_d6 requires propagation")
         self._build_connect_plan(model)
         self._build_distance_limit_projection(model)
         if self._requested_dense_max_constraints is None:
@@ -4342,7 +4344,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         mass factors. Removed bodies lose their anchors and warm starts. Detached
         local D6 joints require explicit re-enabling. Call before capturing the
         step, or include this operation in the captured graph.
-        This experimental operation excludes sleeping, connect and mimic constraints.
+        This experimental operation excludes connect and mimic constraints.
 
         Args:
             state: Next input state, including initialized coordinates for newly active slots.

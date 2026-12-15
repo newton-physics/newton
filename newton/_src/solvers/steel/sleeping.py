@@ -109,24 +109,17 @@ class _SleepState:
         # Articulations without response DOFs are prescribed; their kinematics always run.
         skippable = response_counts > 0
         self.art_skippable = wp.array(skippable.astype(np.int32), dtype=int, device=device)
-        self.joint_skip_art = wp.array(
-            np.where(np.isin(joint_art, np.flatnonzero(skippable)), joint_art, -1).astype(np.int32),
-            dtype=int,
-            device=device,
-        )
-        self.dof_skip_art = wp.array(
-            np.where(np.isin(dof_art, np.flatnonzero(skippable)), dof_art, -1).astype(np.int32),
-            dtype=int,
-            device=device,
-        )
         self.dof_art = wp.array(dof_art, dtype=int, device=device)
         starts = model.articulation_start.numpy()[:-1]
         root_types = model.joint_type.numpy()[starts]
         root_parents = model.joint_parent.numpy()[starts]
         fixed = (root_types == int(JointType.FIXED)) & (root_parents < 0)
         self.anchored = wp.array(fixed.astype(np.int32), dtype=int, device=device)
+        self.local_joints = solver._local_joints.joints if solver._local_joints is not None else None
         self.pinned = wp.array(
-            _pinned_articulations(model, solver._body_to_articulation.numpy()), dtype=int, device=device
+            _pinned_articulations(model, solver._body_to_articulation.numpy(), self.local_joints),
+            dtype=int,
+            device=device,
         )
         self.changed = wp.zeros(count, dtype=int, device=device)
         self.asleep_steps = wp.zeros(count, dtype=int, device=device)
@@ -382,6 +375,21 @@ class _SleepState:
             ],
             device=device,
         )
+        if self.local_joints is not None:
+            wp.launch(
+                _veto_local_endpoints,
+                len(self.local_joints),
+                [
+                    self.local_joints,
+                    model.joint_enabled,
+                    model.joint_parent,
+                    model.joint_child,
+                    self.body_nodes,
+                    self.parent,
+                    self.root_veto,
+                ],
+                device=device,
+            )
         wp.launch(_veto_pinned, self.parent.size, [self.parent, self.pinned, self.root_veto], device=device)
         wp.launch(_veto_pinned, self.parent.size, [self.parent, self.changed, self.root_veto], device=device)
         self.changed.zero_()
@@ -467,6 +475,7 @@ class _SleepState:
             [
                 self.art_awake,
                 self.art_skippable,
+                solver._slot_arts,
                 int(self.skip_constraints),
                 skip,
                 self.step_asleep,
@@ -480,19 +489,19 @@ class _SleepState:
         wp.launch(
             _entity_activity,
             model.joint_dof_count,
-            [self.dof_skip_art, skip, self.art_awake, solver._dynamics_dof_active],
+            [self.dof_art, solver._dynamics_art_active, solver._dynamics_dof_active],
             device=device,
         )
         wp.launch(
             _entity_activity,
             model.joint_count,
-            [self.joint_skip_art, skip, self.art_awake, solver._dynamics_joint_active],
+            [model.joint_articulation, solver._dynamics_art_active, solver._dynamics_joint_active],
             device=device,
         )
         wp.launch(
             _entity_activity,
             model.body_count,
-            [self.body_nodes, skip, self.art_awake, solver._dynamics_body_active],
+            [solver._body_to_articulation, solver._dynamics_art_active, solver._dynamics_body_active],
             device=device,
         )
         if self.skip_constraints:
@@ -970,6 +979,27 @@ def _input_dofs(
 
 
 @wp.kernel(enable_backward=False)
+def _veto_local_endpoints(
+    joints: wp.array[int],
+    enabled: wp.array[bool],
+    parents: wp.array[int],
+    children: wp.array[int],
+    nodes: wp.array[int],
+    root: wp.array[int],
+    veto: wp.array[int],
+):
+    """Wake the contact islands at both ends before skipping any dynamics."""
+    j = joints[wp.tid()]
+    if enabled[j]:
+        a = parents[j]
+        b = children[j]
+        if a >= 0 and nodes[a] >= 0:
+            wp.atomic_max(veto, root[nodes[a]], 1)
+        if b >= 0 and nodes[b] >= 0:
+            wp.atomic_max(veto, root[nodes[b]], 1)
+
+
+@wp.kernel(enable_backward=False)
 def _veto_pinned(parent: wp.array[int], pinned: wp.array[int], veto: wp.array[int]):
     i = wp.tid()
     if pinned[i] != 0:
@@ -1091,6 +1121,7 @@ def _wake_components(
 def _articulation_activity(
     awake: wp.array[int],
     skippable: wp.array[int],
+    member: wp.array[int],
     skip_constraints: int,
     skip: int,
     step_asleep: wp.array[int],
@@ -1110,17 +1141,23 @@ def _articulation_activity(
         if awake[i] == 0 and skippable[i] != 0:
             active[i] = 0
             active_mask[i] = False
+    if member and member[i] == 0:
+        active[i] = 0
+        active_mask[i] = False
+        rows_active[i] = 0
     # Prescribed articulations never sleep and own no propagation rows, so they leave the flag unset.
     if active[i] != 0 and skippable[i] != 0:
         wp.atomic_max(any_sleepable_active, 0, 1)
 
 
 @wp.kernel(enable_backward=False)
-def _entity_activity(nodes: wp.array[int], skip: int, awake: wp.array[int], active: wp.array[int]):
+def _entity_activity(nodes: wp.array[int], art_active: wp.array[int], active: wp.array[int]):
+    """Apply the combined sleep and membership decision to each tree entity."""
     i = wp.tid()
+    node = nodes[i]
     active[i] = 1
-    if skip != 0 and nodes[i] >= 0 and awake[nodes[i]] == 0:
-        active[i] = 0
+    if node >= 0:
+        active[i] = art_active[node]
 
 
 @wp.kernel(enable_backward=False)
@@ -1444,7 +1481,7 @@ def _limit_coordinates(nodes: wp.array[int], awake: wp.array[int], source: wp.ar
         target[i] = -1
 
 
-def _pinned_articulations(model, body_art):
+def _pinned_articulations(model, body_art, local_joints):
     """Articulations coupled to another articulation or to themselves by mimic or loop-closing rows.
 
     Those rows are built every step, so their owners never sleep.
@@ -1463,6 +1500,9 @@ def _pinned_articulations(model, body_art):
         pinned[arts[arts >= 0]] = 1
 
     loops = np.flatnonzero(joint_art < 0)
+    if local_joints is not None:
+        # Standalone joints can change endpoints or detach on every step.
+        loops = np.setdiff1d(loops, local_joints.numpy())
     pin_bodies(model.joint_parent.numpy()[loops])
     pin_bodies(model.joint_child.numpy()[loops])
     if model.joint_mimic_joint is not None:

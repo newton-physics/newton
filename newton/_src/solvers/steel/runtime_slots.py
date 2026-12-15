@@ -26,12 +26,15 @@ def _activate(
     inserted: wp.array[bool],
     refresh: wp.array[int],
     fk_valid: wp.array[int],
+    changed: wp.array[int],
 ):
     art = wp.tid()
     value = int(active[art])
     inserted[art] = active[art] and arts[art] == 0
     if arts[art] == value:
         return
+    if changed:
+        changed[art] = 1
     refresh[art] = 1
     fk_valid[art] = 0
     arts[art] = value
@@ -105,13 +108,21 @@ def apply_membership(solver, state, active):
     m = solver.model
     if active.dtype != wp.bool or active.shape != (m.articulation_count,) or active.device != m.device:
         raise ValueError("Expected one boolean per articulation on the model device")
-    if solver._enable_sleeping or solver._connect_count or solver._mimic_count:
-        raise ValueError("Runtime slots require sleeping, connect and mimic constraints to be disabled")
+    if solver._connect_count or solver._mimic_count:
+        raise ValueError("Runtime slots require connect and mimic constraints to be disabled")
     if m.articulation_count == 0:
         return active
     if solver._slot_groups is None:
         solver._slot_groups = wp.empty_like(m.shape_collision_group)
         solver._slot_inserted = wp.empty_like(active)
+        # Sleeping rewrites dynamics flags every step. Reuse them for
+        # membership only when they persist between edits.
+        if solver._sleeping is None:
+            solver._slot_arts = solver._dynamics_art_active
+            solver._slot_bodies = solver._dynamics_body_active
+        else:
+            solver._slot_arts = wp.ones(m.articulation_count, dtype=int, device=m.device)
+            solver._slot_bodies = wp.ones(m.body_count, dtype=int, device=m.device)
     if m.shape_count:
         wp.launch(
             _filter,
@@ -119,7 +130,7 @@ def apply_membership(solver, state, active):
             inputs=[
                 m.shape_body,
                 solver._body_to_articulation,
-                solver._dynamics_art_active,
+                solver._slot_arts,
                 active,
                 solver._slot_groups,
                 m.shape_collision_group,
@@ -136,14 +147,15 @@ def apply_membership(solver, state, active):
             m.joint_child,
             m.joint_qd_start,
             state.body_f,
-            solver._dynamics_art_active,
+            solver._slot_arts,
             solver._constraint_art_active,
             solver._dynamics_joint_active,
-            solver._dynamics_body_active,
+            solver._slot_bodies,
             solver._dynamics_dof_active,
             solver._slot_inserted,
             solver._mass_update_requested,
             solver._fk_id_valid,
+            solver._sleeping.changed if solver._sleeping is not None else None,
         ],
         device=m.device,
     )
@@ -154,13 +166,13 @@ def apply_membership(solver, state, active):
             _discard_contacts,
             dim=solver._max_contacts_alloc,
             inputs=[
-                solver._dynamics_art_active,
+                solver._slot_arts,
                 solver._contact_art_a,
                 solver._contact_art_b,
                 solver._ws_prev_dense_slot if warm else None,
                 solver._ws_prev_mf_slot if warm else None,
                 solver._ws_prev_propagation_slot if warm else None,
-                solver._dynamics_body_active,
+                solver._slot_bodies,
                 patches.body_a if patches is not None else None,
                 patches.body_b if patches is not None else None,
                 patches.valid if patches is not None else None,

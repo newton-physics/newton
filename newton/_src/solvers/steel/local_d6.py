@@ -357,7 +357,7 @@ def _allowed(
 ):
     if old < 0:
         return new == old
-    if new < 0 or new >= owners.shape[0] or active[new] == 0:
+    if new < 0 or new >= owners.shape[0] or (active and active[new] == 0):
         return False
     a = owners[old]
     b = owners[new]
@@ -649,7 +649,7 @@ class LocalD6:
                 s._body_to_articulation,
                 s._is_free_rigid,
                 s._articulation_model_world,
-                s._dynamics_body_active,
+                s._slot_bodies,
                 m.joint_q_start,
                 m.joint_qd_start,
                 m.joint_parent,

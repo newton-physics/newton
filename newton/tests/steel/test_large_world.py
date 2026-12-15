@@ -170,6 +170,92 @@ class TestSteelLargeWorld(unittest.TestCase):
         s.step(a, z, ctrl, None, 0.01)
         np.testing.assert_allclose(z.body_qd.numpy(), 0.0, atol=1e-7)
 
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_retarget_sleeping(self):
+        """Attaching wakes both current endpoints. Detached bodies may sleep again."""
+        b = newton.ModelBuilder()
+        b.add_ground_plane()
+        for i in range(3):
+            body = b.add_body(xform=wp.transform(wp.vec3(float(i), 0.0, 0.1), wp.quat_identity()))
+            b.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        b.add_joint_d6(
+            0,
+            1,
+            parent_xform=wp.transform(wp.vec3(2.0, 0.0, 0.0), wp.quat_identity()),
+            enabled=False,
+            collision_filter_parent=False,
+        )
+        m = b.finalize(device="cuda:0")
+        solver = SolverSteel(
+            m,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            local_d6=True,
+            enable_sleeping=True,
+            sleep_quiet_time=0.02,
+            friction_anchor_beta=0.0,
+        )
+        a, z = m.state(), m.state()
+        pipe = newton.CollisionPipeline(m, rigid_contact_max=64)
+        contacts = pipe.contacts()
+        ctrl = m.control()
+
+        def pair():
+            for x, y in ((a, z), (z, a)):
+                pipe.collide(x, contacts)
+                solver.step(x, y, ctrl, contacts, 0.005)
+
+        active = wp.ones(m.articulation_count, dtype=bool, device=m.device)
+        solver.set_articulation_activity(a, active)
+        pair()
+        with wp.ScopedCapture() as capture:
+            pair()
+        for _ in range(15):
+            wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), 0)
+        endpoints = np.zeros((m.joint_count, 2), np.int32)
+        endpoints[-1] = [0, 2]
+        m.joint_enabled.fill_(True)
+        status = solver.set_local_joint_endpoints(a, wp.array(endpoints, dtype=wp.vec2i, device=m.device))
+        self.assertTrue(status.numpy()[-1])
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0, 1])
+        active.assign(np.array([True, True, False]))
+        solver.set_articulation_activity(a, active)
+        self.assertFalse(m.joint_enabled.numpy()[-1])
+        saved = a.body_q.numpy()[2].copy()
+        for _ in range(8):
+            wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(a.body_q.numpy()[2], saved)
+        self.assertEqual(m.shape_collision_group.numpy()[-1], 0)
+        self.assertFalse(
+            solver.set_local_joint_endpoints(a, wp.array(endpoints, dtype=wp.vec2i, device=m.device)).numpy()[-1]
+        )
+        active.fill_(True)
+        solver.set_articulation_activity(a, active)
+        self.assertNotEqual(m.shape_collision_group.numpy()[-1], 0)
+        wp.capture_launch(capture.graph)
+        self.assertTrue(solver._sleeping.body_awake.numpy()[2])
+        for _ in range(20):
+            wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), 0)
+
+    def test_removed_prescribed_body(self):
+        """A prescribed support is normally awake, but removal must still mask it."""
+        b = newton.ModelBuilder()
+        support = b.add_link()
+        b.add_articulation([b.add_joint_fixed(-1, support)])
+        b.add_shape_box(support, hx=0.1, hy=0.1, hz=0.1)
+        b.add_shape_sphere(b.add_body(), radius=0.1)
+        m = b.finalize(device="cpu")
+        solver = SolverSteel(m, enable_sleeping=True)
+        a, z = m.state(), m.state()
+        active = wp.array([False, True], dtype=bool, device=m.device)
+        solver.set_articulation_activity(a, active)
+        solver.step(a, z, None, None, 0.005)
+        self.assertEqual(solver._dynamics_body_active.numpy()[support], 0)
+        self.assertEqual(solver._dynamics_joint_active.numpy()[0], 0)
+
     def test_retarget(self):
         """Rewire independent welds into a chain. Only the linked bodies should share the applied force."""
         for device in wp.get_devices():

@@ -70,8 +70,8 @@ Temporary joints
 ~~~~~~~~~~~~~~~~
 
 Author a D6 joint after the owning trees. Leave it out of
-``add_articulation`` and pass ``local_d6=True`` with propagation enabled and sleeping
-disabled. Empty axis lists lock both frames. Add an angular axis for a hinge
+``add_articulation`` and pass ``local_d6=True`` with propagation enabled.
+Empty axis lists lock both frames. Add an angular axis for a hinge
 or a linear axis for a slider. Set the joint's entry in ``model.joint_enabled``
 on the device before stepping to attach or release it during graph replay.
 Use ``collision_filter_parent=False`` if the bodies must collide after release.
@@ -137,8 +137,16 @@ first mask before capturing a solver step or include the edit in the graph.
 On removal Steel saves each shape's collision group and discards the body's
 contact warm starts and friction anchors. Reinsertion restores the group and
 publishes the new pose. Other articulations retain their history, even in the
-same world. Inactive slots retain their allocated storage. Sleeping, connect
-and mimic constraints are excluded.
+same world. Inactive slots retain their allocated storage. Connect and mimic constraints
+are excluded.
+
+With experimental sleeping enabled, attaching a local joint wakes both
+endpoint islands before the dynamics solve. Enabled local joints keep
+their endpoints awake. Detached objects may sleep after the usual quiet
+interval. Removing a sleeping object disables its local joints. Inserting
+a slot wakes its articulation even when its initial pose is unchanged.
+Sleeping still requires distinct input and output states and contact warm
+starting disabled.
 
 External resources
 ------------------
