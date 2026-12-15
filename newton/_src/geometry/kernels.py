@@ -1369,7 +1369,7 @@ def edge_colliding_edges_detection_kernel(
     edge_indices: vertex index buffer for each edge
     edge_colliding_edges_offsets: where each edge's collision buffer starts
     edge_colliding_edges_buffer_sizes: size of each edge's collision buffer, will be modified if resizing is needed
-    edge_edge_parallel_epsilon: threshold for treating edge directions as parallel
+    edge_edge_parallel_epsilon: squared length threshold [m²] for treating an edge as a point
     edge_filtering_list: edge indices to exclude from collision checks
     edge_filtering_list_offsets: offsets into the edge filtering list
     min_distance_filtering_ref_pos: reference positions used for minimum-distance filtering
