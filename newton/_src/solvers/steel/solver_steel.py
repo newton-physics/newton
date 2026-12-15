@@ -2234,6 +2234,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     propagation_cached_response = _ConstructionOption()
     propagation_cached_response_body_max = _ConstructionOption()
     propagation_color_order = _ConstructionOption()
+    parallel_contact_rows = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
 
@@ -2452,6 +2453,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_color_order: Literal["contact", "longest_first"] = "contact",
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
+        parallel_contact_rows: bool = False,
     ):
         """Create a Steel solver for a finalized model.
 
@@ -3029,6 +3031,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             propagation_cached_response_body_max: Capacity of the cached responses in
                 contact-active bodies of cache-eligible articulations per world; free bodies
                 do not count. At least 1.
+            parallel_contact_rows: Experimental CUDA optimization for large single worlds with
+                frequency-based contacts and patch friction. Keep the first two colors in
+                Gauss-Seidel order. Within each later body pair, solve batches of up to
+                eight rows in parallel using the same initial velocities. This changes
+                convergence at a fixed iteration count. Smaller scenes without grouped
+                CUDA scheduling retain the ordinary colored sweep.
             propagation_color_order: Order in which ``solve_mode="colored"`` colors a world's
                 contacts and runs those left without a batch: ``"contact"`` (default) by contact
                 index, or ``"longest_first"`` by row count, longest first, then contact index. A batch takes as long as its longest
@@ -3338,6 +3346,18 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"propagation_color_order must be 'contact' or 'longest_first', got {propagation_color_order!r}"
             )
         self._propagation_color_order = propagation_color_order
+        self._parallel_contact_rows = bool(parallel_contact_rows)
+        if self._parallel_contact_rows and (
+            solve_mode != "colored"
+            or self._contact_hertz is None
+            or not self._friction_anchors_enabled
+            or self._contact_friction_position_iterations != -1
+            or self._contact_torsion_enabled
+        ):
+            raise ValueError(
+                "parallel_contact_rows requires colored frequency contacts with patch friction "
+                "in every iteration and without contact torsion"
+            )
         if self._propagation_same_articulation_rows and articulated_contact_response != "propagation":
             raise ValueError(
                 "propagation_same_articulation_rows requires articulated_contact_response='propagation', "
@@ -12987,7 +13007,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                     )
                     # Solve the two widest colors globally. The remaining contacts
                     # can separate into islands until the next tree or D6 update.
-                    if grouped and self._local_joints is not None and self._friction_anchors_enabled:
+                    if (
+                        grouped
+                        and self._friction_anchors_enabled
+                        and (self._parallel_contact_rows or self._local_joints is not None)
+                    ):
                         island_start = 2
                     self._grid_coloring = GridColoring(
                         min(self._max_contacts_alloc, rows),
@@ -13021,6 +13045,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         contact_torsion=self._propagation_torsion_rows,
                         blocks_per_world=width,
                         island_tail=islands is not None,
+                        parallel_pairs=islands is not None and self._parallel_contact_rows,
                         grouped=grouped,
                         friction_patches=self._friction_anchors_enabled,
                     )
@@ -20213,6 +20238,103 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     )
 
 
+def _parallel_pair_rows(lanes: int, pair_projection: str) -> str:
+    """Solve a group of rows simultaneously within one ordered body pair.
+
+    Colors and successive batches remain Gauss-Seidel. Inside each batch,
+    share a velocity snapshot and divide the correction among active normals
+    or tangent pairs. Accumulate velocity changes before the next batch and
+    reduce the deferred tree impulse just once on exit.
+    """
+    return f"""
+        constexpr int width = {lanes};
+        const int lane = t % width;
+        const unsigned mask = ((1u << width) - 1u) << (t & (32 - width));
+        const auto sum = [&](float value) {{
+            #pragma unroll
+            for (int stride = width / 2; stride; stride /= 2)
+                value += __shfl_xor_sync(mask, value, stride, width);
+            return value;
+        }};
+        float da[6] = {{}}, db[6] = {{}};
+        for (int cursor = start_slot; cursor < pair_end; cursor += width) {{
+            // Inactive lanes still participate in the reductions.
+            const int slot = cursor + lane;
+            const int off = min(pair_end - 1, slot);
+            const int type = propagation_row_type.data[off];
+            const int parent_idx = propagation_row_parent.data[off];
+            const bool normal = slot < pair_end && type == {int(PGS_CONSTRAINT_TYPE_CONTACT)};
+            const bool friction = slot < pair_end && type == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && slot == parent_idx + 1;
+            float residual = propagation_rhs.data[off];
+            float ja[6], jb[6], ma[6], mb[6];
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {{
+                const int i = off * 6 + k;
+                ja[k] = ba >= 0 ? __ldg(propagation_J_a.data + i) : 0.f;
+                jb[k] = bb >= 0 ? __ldg(propagation_J_b.data + i) : 0.f;
+                ma[k] = ba >= 0 ? __ldg(propagation_MiJt_a.data + i) : 0.f;
+                mb[k] = bb >= 0 ? __ldg(propagation_MiJt_b.data + i) : 0.f;
+                if (ba >= 0) residual += ja[k] * va[k];
+                if (bb >= 0) residual += jb[k] * vb[k];
+            }}
+            const float eff_inv = propagation_eff_mass_inv.data[off];
+            const float old_impulse = normal || friction ? propagation_impulses.data[off] : 0.f;
+            const float weight = regularize ? propagation_row_w.data[off] : 1.f;
+            const bool active = normal && (residual < 0.f || old_impulse > 0.f);
+            const float normals = max(1, __popc(mask & __ballot_sync(mask, active)));
+            const float tangents = max(1, __popc(mask & __ballot_sync(mask, friction)));
+            float new_impulse = 0.f, delta = 0.f, sib_delta = 0.f;
+            if (normal && eff_inv > 0.f) {{
+                new_impulse = fmaxf(0.f, old_impulse + omega / normals *
+                    (-residual * eff_inv * weight - (1.f - weight) * old_impulse));
+                propagation_impulses.data[off] = new_impulse;
+                delta = new_impulse - old_impulse;
+            }}
+            // Project against the updated load of the complete friction patch.
+            __syncwarp(mask);
+            if (friction) {{
+                float lambda_n = propagation_impulses.data[parent_idx];
+                for (int p = propagation_row_parent.data[parent_idx]; p >= 0 && p != parent_idx; p = propagation_row_parent.data[p])
+                    lambda_n += propagation_impulses.data[p];
+                const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.f);
+                const float friction_omega = omega / tangents;
+                {pair_projection}
+                delta = new_impulse - old_impulse;
+                propagation_impulses.data[off] = new_impulse;
+            }}
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) {{
+                float qa = ma[k] * delta, qb = mb[k] * delta;
+                float ia = ja[k] * delta, ib = jb[k] * delta;
+                if (friction) {{
+                    const int i = (off + 1) * 6 + k;
+                    if (ba >= 0) {{
+                        qa += propagation_MiJt_a.data[i] * sib_delta;
+                        ia += propagation_J_a.data[i] * sib_delta;
+                    }}
+                    if (bb >= 0) {{
+                        qb += propagation_MiJt_b.data[i] * sib_delta;
+                        ib += propagation_J_b.data[i] * sib_delta;
+                    }}
+                }}
+                qa = sum(qa);
+                qb = sum(qb);
+                if (ba >= 0) va[k] += qa;
+                if (bb >= 0) vb[k] += qb;
+                da[k] += ia;
+                db[k] += ib;
+            }}
+        }}
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {{
+            const float ia = sum(da[k]), ib = sum(db[k]);
+            if (ba >= 0) pa[k] += ia;
+            if (bb >= 0) pb[k] += ib;
+        }}
+        if (lane) continue;
+    """
+
+
 @cache
 def _get_pgs_solve_propagation_colored_block_kernel(
     propagation_max_constraints: int,
@@ -20227,11 +20349,12 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     grouped: bool = False,
     friction_patches: bool = False,
     island_tail: bool = False,
+    parallel_pairs: bool = False,
 ) -> "wp.Kernel":
-    """Build the colored sweep, one thread per contact unit.
+    """Build a colored sweep with scalar or cooperative contact units.
 
     For grouped pairs the first colors can use a grid each, followed by
-    one block per independent island. Both schedules use the same row loop.
+    one block per independent island. The island tail can cooperate on batches of eight rows.
 
     Colors run in sequence with ``__syncthreads()`` between them; units past the color cap run
     in order on thread 0. Used when the warp sweep's per-world staging does not fit.
@@ -20259,7 +20382,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     if contact_compliance:
         rhs_term = f"({rhs_term} + compliance_gamma.data[off] * propagation_impulses.data[off])"
 
-    global_pair = """                        int sib = parent_idx + 2;
+    pair_projection = """                        int sib = parent_idx + 2;
                         const int sib_off = world_base + sib;
                         const float other = propagation_impulses.data[sib_off];
                         float sibling_residual = propagation_rhs.data[sib_off];
@@ -20272,15 +20395,20 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                         }
                         const float inv_sib = propagation_eff_mass_inv.data[sib_off];
                         float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
-                            residual, sibling_residual, old_impulse, other, radius, omega);
+                            residual, sibling_residual, old_impulse, other, radius, friction_omega);
                         new_impulse = pair.x;
                         const float trial_sib = pair.y;
                         const float mag = sqrtf(new_impulse * new_impulse + trial_sib * trial_sib);
                         const float scale = mag > radius ? radius / mag : 1.0f;
                         new_impulse *= scale;
                         const float sib_new = trial_sib * scale;
-                        const float sib_delta = sib_new - other;
+                        sib_delta = sib_new - other;
                         propagation_impulses.data[sib_off] = sib_new;
+"""
+    global_pair = (
+        "float sib_delta; const float friction_omega = omega;\n"
+        + pair_projection
+        + """
                         if (ba >= 0) {
                             for (int k = 0; k < 6; ++k) {
                                 va[k] += propagation_MiJt_a.data[sib_off * 6 + k] * sib_delta;
@@ -20294,6 +20422,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                             }
                         }
 """
+    )
     staged_pair = """                        int sib = parent_idx + 2;
                         const int sib_off = world_base + sib;
                         const float other = propagation_impulses.data[sib_off];
@@ -20571,6 +20700,11 @@ def _get_pgs_solve_propagation_colored_block_kernel(
             }}{rest}
 """
 
+    lanes = 8 if parallel_pairs else 1
+    if parallel_pairs:
+        assert island_tail and grouped and friction_patches
+        unit_solve_body = pair_load + _parallel_pair_rows(lanes, pair_projection) + pair_store
+
     body = unit_solve_body_staged if use_staging else unit_solve_body
     # Grouped colors are sorted longest first. Give each block one of the
     # longest pairs before assigning a second lane in any block. Retain
@@ -20649,7 +20783,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         int start = schedule.starts.data[tile + 1];
         while (true) {{
             const int stop = schedule.ends.data[start];
-            for (int j = start + t; j < abs(stop); j += {B}) {{
+            for (int j = start + t / {lanes}; j < abs(stop); j += {B // lanes}) {{
                 const int w = schedule.jobs.data[j];
                 const int start_slot = world_row_order.data[w];
 {body}
@@ -20783,6 +20917,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         name += "_islands"
     if grouped:
         name += "_pairs"
+        if parallel_pairs:
+            name += "_parallel"
         if friction_patches and blocks_per_world > 1:
             name += "_patches"
     pgs_solve_propagation_colored_block_template.__name__ = name

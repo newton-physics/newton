@@ -57,6 +57,22 @@ contact islands. Each island visits its colors in order within one block.
 The islands apply only during a contact sweep. Tree propagation and joint
 updates can couple them again before the next sweep.
 
+For a large stack of compound bodies, try the experimental
+``parallel_contact_rows=True`` with ``solve_mode="colored"``,
+``articulated_contact_response="propagation"`` and ``contact_hertz``.
+Keep patch friction enabled in every sweep and disable contact torsion.
+This selects the island schedule for grouped pairs even without standalone
+joints. The first two colors retain the usual sequential updates within
+each pair. In later colors eight CUDA lanes share a pair, computing row
+updates from a common velocity and combining them before the next batch.
+The number of active normals sets the normal update weight. Each tangent
+pair uses the updated normal load of its patch.
+
+This changes convergence at a fixed iteration count. Check object drift
+under load and sliding speeds on moving surfaces before enabling it in
+production. Smaller scenes and schedules without grouped pairs retain
+their ordinary sweep.
+
 The schedule can be reused when the same contact IDs, endpoints and uniform
 row widths recur. Contact geometry and response are rebuilt every step.
 
@@ -72,7 +88,9 @@ forces are those of the final substep. The default is one substep.
 When all contacts use propagation, Steel can keep the row slots, graph
 colors, body maps and joint sharing counts for the duration of the
 step. It updates geometry, articulation responses, drives and limits at
-each substep.
+each substep. When substeps share rows, friction anchors track motion
+over the whole collision interval. Each substep starts with the preceding
+substep's solved impulses when warm starting is enabled.
 For articulated self-contact use ``propagation_same_articulation_rows=True``.
 Mixed dense contacts, compliance, torsion, cached tree responses, double
 buffering and mesh recovery use the regular preparation on every substep.
