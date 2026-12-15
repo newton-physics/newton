@@ -9803,7 +9803,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._local_joints.prepare(self, state_in, control, dt, reuse_rows)
                 if self._contact_warmstart and self._temporal_steps == 1:
                     self._apply_propagation_warmstart_velocity()
-                self._launch_propagation_solve(
+                launch = functools.partial(
+                    self._launch_propagation_solve,
                     self._rhs,
                     self._propagation_rhs,
                     self._iterations,
@@ -9812,6 +9813,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     temporal_input=state_in.joint_qd if self._temporal_steps > 1 else None,
                     contact_dt=dt / self._temporal_steps,
                 )
+                if self._local_joints is None:
+                    launch()
+                else:
+                    self._local_joints.launch_sweeps(self, launch)
 
             self._run_propagation(solve_propagation)
         else:
@@ -14439,6 +14444,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         iteration_offset: int = 0,
         temporal_input: wp.array | None = None,
         contact_dt: float = 0.0,
+        merge_payloads: bool = False,
     ) -> None:
         """Run the projected Gauss-Seidel iterations of the propagation response.
 
@@ -14590,6 +14596,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     propagation_rhs is self._propagation_rhs,
                     flush,
                     reverse=iteration - iteration_offset >= (iterations + 1) // 2,
+                    merge_payloads=merge_payloads,
                 )
             if self._compact_velocity_limits and (not contact_then_internal or last):
                 # In the split schedule all speed projections follow the contact

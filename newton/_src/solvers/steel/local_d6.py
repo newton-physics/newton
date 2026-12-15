@@ -12,7 +12,7 @@ from ...geometry.utils import WARP_DETERMINISM_OFF
 from ...math import orthonormal_basis
 from ...sim import BodyFlags
 from ...sim.articulation import eval_angular_coordinates, eval_articulation_ik
-from ..constraint_schedule import color_constraints, island_color_runs
+from ..constraint_schedule import color_constraints, island_color_runs, mark_endpoint_conflicts
 from ..islands import IslandRuns, constraint_islands, island_run_end
 from .friction_patches import warmstart_dt_scale
 from .kernels import _spatial_row, propagate_link_pair
@@ -829,8 +829,23 @@ class LocalD6:
                 self.loop_runs = wp.array(runs, dtype=wp.vec3i, device=m.device)
                 self.cross = wp.empty((pair_count, 2, 6), dtype=wp.spatial_vector, device=m.device)
                 self.changes = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
+        self.payload_batch = None
         self.offsets = self.candidates = None
         if targets:
+            # Retargetable attachments reserve every candidate tree. Their last
+            # colors can share a solve if the live endpoints use distinct trees.
+            split = len(self.schedule)
+            for start, count, _, colors in reversed(self.schedule):
+                if colors != 1 or any(indices[i] not in targets for i in ordered[start : start + count]):
+                    break
+                split -= 1
+            if len(self.schedule) - split >= 2 and m.device.is_cuda and wp.is_conditional_graph_supported():
+                self.payload_split = split
+                first = self.schedule[split][0]
+                self.payload_batch = (first, len(ordered) - first)
+                self.claimed = wp.empty(m.articulation_count, dtype=int, device=m.device)
+                self.conflict = wp.empty(1, dtype=int, device=m.device)
+
             offsets = [0]
             candidates = []
             for i in ordered:
@@ -862,15 +877,22 @@ class LocalD6:
 
     def batch_trees(self, keys: dict[int, int], device: wp.Device, kinds: dict[int, int]) -> None:
         """Propagate independent trees with compatible kernels together within a color."""
-        for i, (start, count, by_size, colors) in enumerate(self.schedule):
+
+        def pack(by_size):
             trees = {}
             for size, arts in by_size.items():
                 trees.setdefault(keys[size], []).extend(arts)
             if kinds and len(trees) > 1:
-                groups = mixed_tree_batch(trees, kinds, device)
-            else:
-                groups = {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()}
-            self.schedule[i] = (start, count, groups, colors)
+                return mixed_tree_batch(trees, kinds, device)
+            return {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()}
+
+        if self.payload_batch is not None:
+            combined = {}
+            for _, _, by_size, _ in self.schedule[self.payload_split :]:
+                for size, arts in by_size.items():
+                    combined.setdefault(size, set()).update(arts)
+            self.payload_batch = (*self.payload_batch, pack({k: sorted(v) for k, v in combined.items()}), 1)
+        self.schedule = [(start, count, pack(trees), colors) for start, count, trees, colors in self.schedule]
 
     def rebind(self, s, state, endpoints=None):
         """Edit endpoints or, without targets, detach joints incident to inactive bodies."""
@@ -1084,9 +1106,29 @@ class LocalD6:
             device=m.device,
         )
 
-    def solve(self, s, biased, flush, *, reverse):
+    def launch_sweeps(self, solver, launch):
+        """Choose one schedule for the entire sweep loop during CUDA graph replay."""
+        m = solver.model
+        if self.payload_batch is None or m.device.captures.get(m.device.stream) is None:
+            launch()
+            return
+        start, count, _, _ = self.payload_batch
+        self.claimed.zero_()
+        self.conflict.zero_()
+        wp.launch(
+            mark_endpoint_conflicts,
+            dim=count,
+            inputs=[start, self.joints, m.joint_parent, m.joint_child, solver._body_to_articulation, m.joint_enabled],
+            outputs=[self.claimed, self.conflict],
+            device=m.device,
+        )
+        wp.capture_if(self.conflict, on_true=launch, on_false=lambda: launch(merge_payloads=True))
+
+    def solve(self, s, biased, flush, *, reverse, merge_payloads=False):
         m = s.model
         schedule = self.fused or self.schedule
+        if merge_payloads:
+            schedule = [*schedule[: self.payload_split], self.payload_batch]
         backward = reverse and self.mirror
         for index, (offset, count, trees, colors) in enumerate(reversed(schedule) if backward else schedule):
             closures = colors > 1 and self.cross is not None

@@ -970,6 +970,10 @@ class TestSteelLargeWorld(unittest.TestCase):
             else:
                 status = step()
             np.testing.assert_array_equal(status.numpy()[[j, k]], [left != 4, True])
+            if device.is_cuda and wp.is_conditional_graph_supported():
+                # The same graph batches disjoint payloads but preserves color
+                # order when both grippers reach into a single articulation.
+                self.assertEqual(int(solver._local_joints.conflict.numpy()[0]), int(left == right))
             group = [0] if left == 4 else [0, left, 1] if left == right else [0, left]
             expected = np.zeros(5)
             expected[group] = 0.01 / len(group)

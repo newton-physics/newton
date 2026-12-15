@@ -12,6 +12,26 @@ import warp as wp
 from ..geometry.utils import WARP_DETERMINISM_OFF
 
 
+@wp.kernel(enable_backward=False)
+def mark_endpoint_conflicts(
+    start: int,
+    jobs: wp.array[int],
+    left: wp.array[int],
+    right: wp.array[int],
+    owner: wp.array[int],
+    enabled: wp.array[bool],
+    claimed: wp.array[int],
+    conflict: wp.array[int],
+):
+    """Flag resource conflicts between active jobs. Clear both outputs before each launch."""
+    job = jobs[start + wp.tid()]
+    if enabled[job]:
+        for side in range(2):
+            node = wp.where(side == 0, left[job], right[job])
+            if node >= 0 and owner[node] >= 0 and wp.atomic_exch(claimed, owner[node], 1) != 0:
+                wp.atomic_max(conflict, 0, 1)
+
+
 def color_constraints(resources: Iterable[Iterable[int]]) -> list[list[int]]:
     """Partition work in input order, ignoring negative (read-only) resources."""
     used = {}
