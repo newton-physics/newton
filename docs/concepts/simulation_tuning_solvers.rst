@@ -255,7 +255,7 @@ repository examples spend tuning effort, not a shared solver API.
        ``contact_torsion_device``,
        ``contact_compliance``, ``parallel_tree``, ``enable_sleeping``,
        ``sleep_linear_threshold``, ``sleep_angular_threshold``,
-       ``sleep_quiet_time``, ``sleep_skip_constraints``,
+       ``sleep_motion_threshold``, ``sleep_quiet_time``, ``sleep_skip_constraints``,
        ``articulated_contact_response``, ``propagation_same_articulation_rows``,
        ``propagation_cached_response``, ``propagation_cached_response_body_max``,
        ``propagation_color_order``,
@@ -405,7 +405,7 @@ repository examples spend tuning effort, not a shared solver API.
        change, contact with a moving body or a tangentially moving mesh
        surface, reset or model notification wakes them; it saves work on
        scenes where many objects rest, and costs a few extra launches per
-       step when nothing sleeps. An island sleeps once its bodies' speeds, checked
+       step when nothing sleeps. By default an island sleeps once its bodies' speeds, checked
        at the end of each step, stay within both thresholds for
        ``sleep_quiet_time``. Articulations with nonzero drive gains or passive
        springs (nonzero ``joint_stiffness`` on a PRISMATIC, REVOLUTE or D6 tree
@@ -418,7 +418,19 @@ repository examples spend tuning effort, not a shared solver API.
        more residual motion. It also puts to sleep bodies that genuinely turn
        slower than the threshold, such as a slowly spinning ball or a box
        turning on a slippery floor, so raise it only where such motion does not
-       matter. ``articulated_contact_response``
+       matter.
+
+       For vibrating stacks, try ``sleep_motion_threshold=0.0002`` with
+       ``sleep_quiet_time=0.2``. For bodies with positive inverse mass this
+       replaces the speed test with a displacement test. At each step the
+       solver measures how far the material of each body has moved from its
+       pose at the start of the quiet interval. Translation and rotation
+       contribute to a single mass-weighted root-mean-square distance.
+       Reaching 0.2 mm anywhere in the interval restarts the island's timer.
+       Smaller oscillations can settle while a slow, steady drift that covers
+       0.2 mm within the interval keeps the island awake.
+
+       ``articulated_contact_response``
        selects how contacts of articulated bodies are solved: ``"immediate"`` rows of
        the generalized coordinates, or the ``"propagation"`` response,
        which solves them as body-space rows and propagates their impulses through each

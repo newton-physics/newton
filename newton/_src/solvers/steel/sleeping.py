@@ -10,6 +10,7 @@ import numpy as np
 import warp as wp
 
 from ...core.reset import reset_world_selected
+from ...math.spatial import material_displacement_sq
 from ...sim import Model
 from ...sim.enums import BodyFlags, JointType, ModelFlags
 from ..islands import compress_islands as _compress
@@ -69,6 +70,9 @@ class _SleepState:
         self.art_awake = wp.ones(count, dtype=int, device=device)
         self.step_asleep = wp.zeros(count, dtype=int, device=device)
         self.quiet_age = wp.zeros(count, dtype=float, device=device)
+        self.quiet_pose = (
+            wp.empty(model.body_count, dtype=wp.transform, device=device) if solver.sleep_motion_threshold else None
+        )
         self.root_awake = wp.zeros(count, dtype=int, device=device)
         self.root_veto = wp.zeros(count, dtype=int, device=device)
         self.root_supported = wp.zeros(count, dtype=int, device=device)
@@ -604,6 +608,13 @@ class _SleepState:
                 state_out.body_qd,
                 self.linear_threshold,
                 self.angular_threshold,
+                self.solver.sleep_motion_threshold**2,
+                self.quiet_age,
+                self.quiet_pose,
+                state_in.body_q,
+                model.body_com,
+                model.body_inertia,
+                model.body_inv_mass,
                 self.root_veto,
             ],
             device=device,
@@ -1171,6 +1182,13 @@ def _output_motion(
     qd: wp.array[wp.spatial_vector],
     linear: float,
     angular: float,
+    threshold_sq: float,
+    age: wp.array[float],
+    reference: wp.array[wp.transform],
+    initial: wp.array[wp.transform],
+    com: wp.array[wp.vec3],
+    inertia: wp.array[wp.mat33],
+    inv_mass: wp.array[float],
     veto: wp.array[int],
 ):
     i = wp.tid()
@@ -1181,10 +1199,18 @@ def _output_motion(
             if not wp.isfinite(pose[j]):
                 wp.atomic_max(veto, parent[nodes[i]], 1)
         velocity = qd[i]
-        if not wp.isfinite(wp.length(velocity)) or (
-            (skip_constraints == 0 or awake[nodes[i]] != 0)
-            and (wp.length(wp.spatial_top(velocity)) > linear or wp.length(wp.spatial_bottom(velocity)) > angular)
-        ):
+        moving = False
+        if skip_constraints == 0 or awake[nodes[i]] != 0:
+            if reference and inv_mass[i] > 0.0:
+                if age[nodes[i]] == 0.0:
+                    reference[i] = initial[i]
+                displacement = material_displacement_sq(reference[i], pose, com[i], inertia[i], inv_mass[i])
+                moving = not wp.isfinite(displacement) or displacement >= threshold_sq
+            else:
+                moving = (
+                    wp.length(wp.spatial_top(velocity)) > linear or wp.length(wp.spatial_bottom(velocity)) > angular
+                )
+        if not wp.isfinite(wp.length(velocity)) or moving:
             wp.atomic_max(veto, parent[nodes[i]], 1)
 
 

@@ -77,6 +77,35 @@ def test_disabled_allocates_no_state(test, device):
         solver.observables({SolverSteel.ObservableKind.BODY_AWAKE})
 
 
+def test_motion_sleep(test, device):
+    """Distinguish slow travel and spin from small settling motion over the quiet interval."""
+    builder = newton.ModelBuilder()
+    builder.default_shape_cfg.mu = 0.0
+    builder.add_ground_plane()
+    for i in range(3):
+        body = builder.add_body(xform=wp.transform((i * 0.5, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    pipe = newton.CollisionPipeline(model, rigid_contact_max=64)
+    states = [model.state(), model.state()]
+    ctrl = model.control()
+    velocities = np.zeros((3, 6), dtype=np.float32)
+    velocities[0, 0] = 0.02
+    velocities[1, 5] = 0.12
+    velocities[2, 0] = 0.001
+    states[0].body_qd.assign(velocities)
+    newton.eval_ik(model, states[0], states[0].joint_q, states[0].joint_qd)
+    solver = SolverSteel(model, enable_sleeping=True, sleep_quiet_time=0.05, sleep_motion_threshold=0.0002)
+    _advance_boxes(pipe, solver, states, ctrl, 16)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1, 0])
+
+    force = np.zeros((3, 6), dtype=np.float32)
+    force[2, 0] = 100.0
+    states[0].body_f.assign(force)
+    _advance_boxes(pipe, solver, states, ctrl, 1, clear=False)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1, 1])
+
+
 def test_separated_boxes_sleep_and_force_wakes_one(test, device):
     """Sleep independent boxes, wake only the forced island, and report both through ``BODY_AWAKE``."""
     _model, pipeline, solver, states, control = _scene(device)
@@ -148,7 +177,11 @@ def test_invalid_options(test, device):
     ):
         with test.subTest(kwargs=kwargs), test.assertRaisesRegex(ValueError, message):
             SolverSteel(model, enable_sleeping=True, friction_anchor_beta=0.0, **kwargs)
-    # The same options are valid without sleeping, so the errors above come from the sleep guard.
+    with test.assertRaisesRegex(ValueError, "requires enable_sleeping"):
+        SolverSteel(model, sleep_motion_threshold=0.001)
+    for threshold in (-1.0, np.nan, np.inf):
+        with test.assertRaisesRegex(ValueError, "sleep_motion_threshold"):
+            SolverSteel(model, enable_sleeping=True, sleep_motion_threshold=threshold)
     SolverSteel(model, velocity_iterations=1, friction_anchor_beta=0.0)
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
@@ -456,6 +489,7 @@ class TestSteelSleeping(unittest.TestCase):
     pass
 
 
+add_function_test(TestSteelSleeping, "test_motion_sleep", test_motion_sleep, devices=get_test_devices())
 add_function_test(
     TestSteelSleeping, "test_warmstart_sleep_and_wake", test_warmstart_sleep_and_wake, devices=get_test_devices()
 )

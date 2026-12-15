@@ -2227,6 +2227,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     enable_sleeping = _ConstructionOption()
     sleep_linear_threshold = _ConstructionOption()
     sleep_angular_threshold = _ConstructionOption()
+    sleep_motion_threshold = _ConstructionOption()
     sleep_quiet_time = _ConstructionOption()
     sleep_skip_constraints = _ConstructionOption()
     articulated_contact_response = _ConstructionOption()
@@ -2444,6 +2445,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         enable_sleeping: bool = False,
         sleep_linear_threshold: float = 0.05,
         sleep_angular_threshold: float = 0.15,
+        sleep_motion_threshold: float = 0.0,
         sleep_quiet_time: float = 0.5,
         sleep_skip_constraints: bool = True,
         articulated_contact_response: Literal["immediate", "propagation"] = "immediate",
@@ -2979,6 +2981,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 [m/s], finite and positive.
             sleep_angular_threshold: Body angular speed below which a body is quiet [rad/s],
                 finite and positive.
+            sleep_motion_threshold: Optional settling test for sleeping islands. A positive
+                value sets the maximum root-mean-square displacement [m] of each body's
+                material from its pose at the start of the quiet interval. This replaces
+                the instantaneous speed tests for bodies with positive inverse mass.
+                Zero keeps the speed tests. Requires ``enable_sleeping`` when positive.
             sleep_quiet_time: Quiet, supported interval after which an island sleeps [s],
                 finite and positive.
             sleep_skip_constraints: Skip the work of sleeping islands: their contact and
@@ -3762,6 +3769,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._enable_sleeping = bool(enable_sleeping)
         self._sleep_linear_threshold = float(sleep_linear_threshold)
         self._sleep_angular_threshold = float(sleep_angular_threshold)
+        self._sleep_motion_threshold = _finite_non_negative("sleep_motion_threshold", sleep_motion_threshold)
+        if self._sleep_motion_threshold and not self._enable_sleeping:
+            raise ValueError("sleep_motion_threshold requires enable_sleeping")
         self._sleep_quiet_time = float(sleep_quiet_time)
         self._sleep_skip_constraints = bool(sleep_skip_constraints)
         self._sleeping = (
