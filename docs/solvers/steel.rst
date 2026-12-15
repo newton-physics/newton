@@ -49,7 +49,9 @@ row widths recur. Contact geometry and response are rebuilt every step.
 Contact frequency
 ~~~~~~~~~~~~~~~~~
 
-``contact_hertz`` requests a critically damped response for closed normals.
+``contact_hertz`` sets the target frequency for closed contact normals.
+The default ``contact_damping_ratio=1.0`` gives critical damping. Lower
+values allow oscillation. Higher values slow the return to equilibrium.
 Use the default fixed-normal friction and leave explicit regularization and
 compliance off. The solver limits the requested frequency for the timestep
 and sweep count. For a single supported body well below the frequency cap,

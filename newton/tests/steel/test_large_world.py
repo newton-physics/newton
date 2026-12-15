@@ -84,14 +84,28 @@ class TestSteelLargeWorld(unittest.TestCase):
         pipe = newton.CollisionPipeline(m)
         contacts = pipe.contacts()
         pipe.collide(a, contacts)
+        for ratio in (-0.1, np.inf, np.nan):
+            with self.assertRaisesRegex(ValueError, "contact_damping_ratio"):
+                SolverSteel(m, contact_hertz=20.0, contact_damping_ratio=ratio)
+        with self.assertRaisesRegex(ValueError, "contact_hertz"):
+            SolverSteel(m, contact_damping_ratio=0.5)
         for response in ("immediate", "propagation"):
-            solver = SolverSteel(m, contact_hertz=20.0, articulated_contact_response=response, cfm=0.0)
-            for dt in (1 / 120, 1 / 240):
-                solver.step(a, z, None, contacts, dt)
-                x = 2 * np.pi * 20 * dt
-                weight = x * (2 + x) / (1 + x * (2 + x))
-                expected = -9.81 * dt * (1 - weight) + weight * 0.001 * x / ((2 + x) * dt)
-                np.testing.assert_allclose(z.body_qd.numpy()[:, 2], expected, atol=2e-6)
+            for ratio in (0.0, 0.5, 1.0, 2.0):
+                options = {} if ratio == 1.0 else {"contact_damping_ratio": ratio}
+                solver = SolverSteel(m, contact_hertz=20.0, articulated_contact_response=response, cfm=0.0, **options)
+                for dt in (1 / 120, 1 / 240):
+                    solver.step(a, z, None, contacts, dt)
+                    omega = 2 * np.pi * 20
+                    expected = dt * (omega**2 * 0.001 - 9.81) / (1 + 2 * ratio * omega * dt + (omega * dt) ** 2)
+                    np.testing.assert_allclose(z.body_qd.numpy()[:, 2], expected, atol=2e-6)
+
+        # For a single biased sweep without relaxation the stability bound
+        # reduces to omega * dt <= 1, independent of the damping ratio.
+        dt = 1 / 120
+        solver = SolverSteel(m, contact_hertz=1000.0, contact_damping_ratio=2.0, iterations=1, cfm=0.0)
+        solver.step(a, z, None, contacts, dt)
+        expected = (0.001 / dt - 9.81 * dt) / 6
+        np.testing.assert_allclose(z.body_qd.numpy()[:, 2], expected, atol=2e-6)
 
     def test_local_joint(self):
         """Transfer a load through a standalone D6 hinge without changing free-body ownership."""

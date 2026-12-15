@@ -354,24 +354,30 @@ _SUPPORTED_JOINT_TYPES = (
 
 
 @functools.lru_cache(maxsize=128)
-def _frequency_weights(hertz: float, dt: float, iterations: int, relax: int) -> tuple[float, float]:
-    """Limit the bias retained across sweeps using the critically damped slow-mode bound."""
+def _frequency_weights(
+    hertz: float, dt: float, iterations: int, relax: int, damping_ratio: float
+) -> tuple[float, float]:
+    """Limit the bias retained across sweeps using the slow-mode stability bound."""
     if not math.isfinite(dt) or dt <= 0.0:
         raise ValueError("contact_hertz requires a finite positive timestep")
     lo, hi = 0.0, min(math.pi, 2.0 * math.pi * hertz * dt)
+    damping = 2.0 * damping_ratio
     x = hi
     for _ in range(55):
-        a = x * (2.0 + x)
+        a = x * (damping + x)
         retained = (a / (1.0 + a)) ** iterations
-        if a * (x / (2.0 + x) * retained - (1.0 - retained)) <= relax:
+        # Multiply the slow-mode bound by a to avoid division for zero damping.
+        if x * x * retained <= a * (1.0 - retained) + relax:
             lo = x
             if lo == hi:
                 break
         else:
             hi = x
         x = 0.5 * (lo + hi)
-    a = lo * (2.0 + lo)
-    return lo / (2.0 + lo), a / (1.0 + a)
+    if lo == 0.0:
+        return 0.0, 0.0
+    a = lo * (damping + lo)
+    return lo / (damping + lo), a / (1.0 + a)
 
 
 @wp.kernel
@@ -2131,6 +2137,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     reuse_kinematics = _ConstructionOption()
     local_d6 = _ConstructionOption()
     contact_hertz = _ConstructionOption()
+    contact_damping_ratio = _ConstructionOption()
     contact_regularization = _ConstructionOption()
     velocity_iterations = _ConstructionOption()
     velocity_drive_mode = _StepOption(_velocity_drive_mode)
@@ -2343,6 +2350,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         friction_anchor_beta: float | None = None,
         local_d6: bool = False,
         contact_hertz: float | None = None,
+        contact_damping_ratio: float = 1.0,
         contact_regularization: float = 0.0,
         velocity_iterations: int = 0,
         velocity_drive_mode: Literal["freeze", "active"] = "freeze",
@@ -2627,11 +2635,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Includes unowned revolute joints and closures between links of the same tree.
                 Supports separate trees in a world, including free bodies and world anchors.
                 Tree-owned D6 joints retain their generalized coordinates.
-            contact_hertz: Experimental upper bound on critically damped contact frequency [Hz].
+            contact_hertz: Experimental upper bound on contact frequency [Hz].
                 Applies to closed fixed-normal contacts. Caps frequency by the timestep and sweep count.
                 Keeps joint bias, rebound and speculative contacts independent. Requires positive iterations
                 and excludes explicit regularization and compliance. None keeps the existing contact law.
                 This is a runtime solver setting.
+            contact_damping_ratio: Damping ratio of the frequency-based normal spring.
+                Zero gives an undamped spring and one gives critical damping.
+                Non-default values require contact_hertz. This is a runtime solver setting.
             contact_regularization: Dimensionless regularization ``g`` of penetrating
                 contact rows (``friction_mode="fixed_normal"`` only).
                 Each iteration moves a row's impulse toward the rigid solution
@@ -3117,6 +3128,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         # are the exact rigid update.
         self._contact_w = float(np.float32(1.0 / (1.0 + self._contact_regularization)))
         self._contact_hertz = _optional_finite_non_negative("contact_hertz", contact_hertz)
+        self._contact_damping_ratio = _finite_non_negative("contact_damping_ratio", contact_damping_ratio)
+        if self._contact_hertz is None and self._contact_damping_ratio != 1.0:
+            raise ValueError("contact_damping_ratio requires contact_hertz")
         if self._contact_hertz is not None:
             if not self._contact_hertz or not self._iterations:
                 raise ValueError("contact_hertz and iterations must be positive for frequency-based contacts")
@@ -8140,7 +8154,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Run the stages of :meth:`step` after its input checks."""
         if self._contact_hertz is not None:
             self._contact_beta, self._contact_w = _frequency_weights(
-                self._contact_hertz, dt, self._iterations, self._velocity_iterations
+                self._contact_hertz, dt, self._iterations, self._velocity_iterations, self._contact_damping_ratio
             )
         if self._coupling_patch_history_restore_pending:
             self._friction_patches.restore_history()
