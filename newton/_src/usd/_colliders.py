@@ -158,12 +158,7 @@ def _parse_colliders(
     # their authored topology as a visual shape. See the approximation pass below.
     approximated_viewport_shapes: set[int] = set()
 
-    # Body rotations of the parser's descriptors, which shape descriptors are relative to.
-    body_rotations: dict[str, Any] = {}
-    if UsdPhysics.ObjectType.RigidBody in ret_dict:
-        for body_path, body_desc in zip(*ret_dict[UsdPhysics.ObjectType.RigidBody], strict=False):
-            body_rotations[str(body_path)] = body_desc.rotation
-
+    body_rotations = None
     for key, value in ret_dict.items():
         if key in {
             UsdPhysics.ObjectType.CubeShape,
@@ -276,15 +271,6 @@ def _parse_colliders(
                         instance_properties[cache_key] = (path, collider_properties)
                 collider_is_enabled = collider_properties.enabled
 
-                # Non-MassAPI body mass accumulation in ModelBuilder uses shape cfg density.
-                # Use per-shape physics material density when present; otherwise use default density.
-                if not collider_is_enabled:
-                    # Retain the disabled shape, but exclude it from builder mass aggregation.
-                    shape_density = 0.0
-                elif has_shape_material:
-                    shape_density = material.density
-                else:
-                    shape_density = default_shape_density
                 local_xform = wp.transform(shape_spec.localPos, usd.value_to_warp(shape_spec.localRot))
                 if body_id == -1:
                     shape_xform = incoming_world_xform * local_xform
@@ -529,22 +515,34 @@ def _parse_colliders(
                     builder.shape_margin[shape_id] = margin_val
 
                 if collider_is_enabled and body_id >= 0:
+                    # Only an authored center needs signed world scale. A collider on the body
+                    # prim shares the body's MassAPI, which is applied once to the aggregate.
+                    mass_api = None if path == body_path else _read_mass_api(prim)
+                    prim_scale = (1.0, 1.0, 1.0)
+                    if (
+                        mass_api is not None
+                        and mass_api.center_of_mass is not None
+                        and all(map(math.isfinite, mass_api.center_of_mass))
+                    ):
+                        if body_rotations is None:
+                            paths, descs = ret_dict[UsdPhysics.ObjectType.RigidBody]
+                            body_rotations = {str(p): d.rotation for p, d in zip(paths, descs, strict=False)}
+                        prim_scale = _collider_prim_scale(
+                            xform_cache.GetLocalToWorldTransform(prim),
+                            body_rotations.get(body_path),
+                            shape_spec.localRot,
+                        )
                     # Captured before mesh approximation replaces the shape source.
                     collider_masses.append(
                         MassInputCollider.from_shape(
                             builder,
                             shape_id,
                             label=path,
-                            density=shape_density,
+                            density=material.density if has_shape_material else default_shape_density,
                             thickness=inertia_margin,
-                            # A collider on the body prim shares the body's MassAPI.
-                            mass_api=None if path == body_path else _read_mass_api(prim),
-                            prim_xform=local_xform,
-                            prim_scale=_collider_prim_scale(
-                                xform_cache.GetLocalToWorldTransform(prim),
-                                body_rotations.get(body_path),
-                                shape_spec.localRot,
-                            ),
+                            mass_api=mass_api,
+                            prim_xform=local_xform if mass_api is not None else None,
+                            prim_scale=prim_scale,
                         )
                     )
 

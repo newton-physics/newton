@@ -841,13 +841,15 @@ authoring a schema fallback value is equivalent to leaving the attribute unautho
 Each enabled collider contributes mass to its body:
 
 1. Its mass comes from its effective ``physics:mass``, else its effective ``physics:density``,
-   else the body's effective ``physics:density`` when the body has no effective mass, else
-   the density of its bound ``UsdPhysics.MaterialAPI``, else the builder's default shape
-   density.  Densities are in stage units.
+   else its body's density, else the density of its bound ``UsdPhysics.MaterialAPI``,
+   else the builder's default shape density.  An authored body mass fixes the total.
+   The body density still affects how that mass is distributed among colliders.
 2. Its inertia is its effective ``newton:inertia``, else its effective
    ``physics:diagonalInertia`` rotated by ``physics:principalAxes``, in the collider prim's
    frame, independently of where its mass comes from.
-3. Otherwise its inertia is derived from its geometry and scaled to its mass.  When
+3. Otherwise its inertia is derived from its geometry and scaled to its mass.
+   Effective ``physics:principalAxes`` rotate this geometric tensor in the prim frame
+   before the center of mass is shifted.  When
    ``NewtonMassAPI`` is applied to the collider, ``newton:massModel`` controls whether
    inertia is derived from the full volume (``"solid"``, default) or a thin shell at the
    surface (``"shell"``).  For shell shapes, ``newton:shellThickness`` sets the wall
@@ -866,23 +868,57 @@ The body's own ``UsdPhysics.MassAPI`` then takes precedence over the collider ag
 1. ``newton:inertia`` (from ``NewtonMassAPI``) is a compact 6-element symmetric tensor
    ``[Ixx, Iyy, Izz, Ixy, Ixz, Iyz]`` already in the body frame.  When authored, it
    overrides ``physics:diagonalInertia`` and ``physics:principalAxes``.
-2. Effective ``physics:mass``, ``physics:diagonalInertia``, and ``physics:centerOfMass`` are
-   applied directly.  If ``physics:principalAxes`` is not effective, identity rotation is
-   used.
-3. When ``physics:mass`` is effective but inertia is not, the collider inertia is scaled by
-   ``authored_mass / collider_mass``.  Without collider mass, the body gets the inertia of a
-   solid sphere of radius 0.1 [m] with the authored mass.
-4. When ``physics:centerOfMass`` is effective but inertia is not, the collider inertia is
-   expressed about the authored center of mass.
+2. The aggregate inertia is scaled by ``authored_mass / collider_mass`` if mass is
+   authored, then shifted to the authored center of mass if present.  With authored mass
+   but no contributing colliders or authored inertia, Newton uses a solid sphere of
+   radius ``0.1 / metersPerUnit`` in stage lengths.
+3. ``physics:diagonalInertia`` replaces the aggregate principal moments and
+   ``physics:principalAxes`` replaces the aggregate axes independently.  If only one is
+   specified, the other comes from the aggregate in OpenUSD's unsorted axis order.
 
-A body with mass but no inertia gets the inertia of a sphere of the builder's default shape
-density.  If resolved mass is non-positive, inverse mass is set to ``0``.
+Authored quantities stay in stage units.  The importer converts the builder's default
+density from SI to stage units by multiplying by ``metersPerUnit**3 / kilogramsPerUnit``.
+For example, on a centimeter/kilogram stage, a cube of side 10 at the default density
+of 1000 kg/m³ weighs 1 kg.  Rigid-body import still expects meter/kilogram stages for
+simulation and warns on non-unit metadata.
 
 .. tip::
 
    For the most predictable results, fully author ``physics:mass``, ``physics:diagonalInertia``,
    ``physics:principalAxes``, and ``physics:centerOfMass`` on each rigid body.  The colliders
    then do not contribute to the body's mass properties.
+
+.. _usd-mass-differences:
+
+Differences from OpenUSD
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Newton resolves the imported records directly instead of calling
+``UsdPhysics.RigidBodyAPI.ComputeMassProperties`` for every body.
+
+- **Small and invalid values.**  The `OpenUSD mass parser
+  <https://github.com/PixarAnimationStudios/OpenUSD/blob/v26.11/pxr/usd/usdPhysics/rigidBodyAPI.cpp#L253-L302>`_
+  uses an absolute threshold of ``1e-5``.  Newton uses the schema's exact zero sentinel
+  so small links retain their inertia.  It normalizes finite nonzero principal axes
+  and treats non-finite values and negative moments as unspecified to keep invalid
+  data out of the aggregate.  Negative diagonal components within ``1e-9`` of the
+  largest absolute component are clamped to zero to preserve rank-deficient tensors.
+- **Missing values.**  When mass, diagonal inertia and center of mass are complete,
+  or no collider contributes, missing axes default to identity.  OpenUSD can return
+  uninitialized axes in this case.  Newton treats blocked attributes as unspecified
+  to avoid uninitialized reads
+  (`OpenUSD #4155 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4155>`_).
+- **Collider selection.**  Newton uses the parser's enabled colliders so a rejected
+  collider cannot add mass (`OpenUSD #4246 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4246>`_)
+  and instance children contribute even on older releases
+  (`OpenUSD #3845 <https://github.com/PixarAnimationStudios/OpenUSD/issues/3845>`_).
+- **Defaults and extensions.**  Newton uses the builder's configurable density
+  and assumes meters and kilograms for omitted unit metadata, consistent with
+  rigid-body import.  OpenUSD defaults to centimeters when length metadata is absent.
+  Newton also supports full tensors and shells.  A shell with authored mass but zero
+  volume uses its solid geometry for missing properties.  If a body using mass schemas
+  still has positive mass and zero inertia, a sphere at the default density gives it
+  usable inertia.  Non-positive mass gives zero inverse mass.
 
 .. _usd-mass-api:
 

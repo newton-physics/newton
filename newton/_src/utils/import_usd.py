@@ -733,9 +733,6 @@ def parse_usd(
     default_joint_armature = builder.default_joint_cfg.armature
     default_joint_velocity_limit = builder.default_joint_cfg.velocity_limit
 
-    # load shape defaults
-    default_shape_density = builder.default_shape_cfg.density
-
     if ignore_paths is None:
         ignore_paths = []
 
@@ -768,6 +765,11 @@ def parse_usd(
     except Exception as e:
         if verbose:
             logger.warning("Failed to get linear unit: %s", e)
+    # Authored densities already use stage units. Convert only the builder's SI default,
+    # just as the no-collider sphere radius is converted from meters to stage lengths.
+    if not math.isfinite(mass_unit) or mass_unit <= 0.0:
+        raise ValueError(f"kilogramsPerUnit must be finite and positive (got {mass_unit}).")
+    default_shape_density = builder.default_shape_cfg.density * linear_unit**3 / mass_unit
     has_nonunit_linear_units = not math.isclose(linear_unit, 1.0)
     has_nonunit_mass_units = not math.isclose(mass_unit, 1.0)
     non_regex_ignore_paths = [path for path in ignore_paths if ".*" not in path]

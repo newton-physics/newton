@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 # OpenUSD gives a body with authored mass and no collider a solid sphere of this radius [m].
 _NO_COLLIDER_SPHERE_RADIUS = 0.1
 
+# Match newton-usd-schemas' InertiaValidator for both tensor representations.
+_INERTIA_RELATIVE_TOLERANCE = 1e-9
+
 
 @dataclass(frozen=True, kw_only=True)
 class MassAPIValues:
@@ -47,7 +50,7 @@ class MassAPIValues:
     center of mass, also mean "unspecified", so a reader may pass populated fallbacks
     through unchanged without knowing whether they were authored.
 
-    Values are in stage units; the importer does not convert units.
+    Authored values are in stage units. The SI units below assume a meter/kilogram stage.
     """
 
     mass: float | None = None
@@ -111,7 +114,7 @@ class MassInputCollider:
     src: Mesh | Heightfield | None = None
     """Source geometry of mesh-like shapes, or ``None`` for analytic shapes."""
     density: float
-    """Material or default density, used when neither the collider nor its body authors one [kg/m^3]."""
+    """Material or default density in stage units [kg/m^3 on a meter/kilogram stage]."""
     is_solid: bool = True
     """Whether the geometry is solid. Hollow geometry uses :attr:`thickness`."""
     thickness: float = 0.0
@@ -199,8 +202,9 @@ class _Effective:
         """Return the authored inertia tensor; requires :attr:`has_inertia`."""
         if self.inertia is not None:
             return self.inertia
-        rotation = np.eye(3) if self.rotation is None else self.rotation
-        return rotation @ np.diag(self.diagonal_inertia) @ rotation.T
+        if self.rotation is None:
+            return np.diag(self.diagonal_inertia)
+        return (self.rotation * self.diagonal_inertia) @ self.rotation.T
 
 
 _NOT_APPLIED = _Effective(False, None, None, None, None, None, None, None)
@@ -208,10 +212,12 @@ _NOT_APPLIED = _Effective(False, None, None, None, None, None, None, None)
 
 def _quat_matrix(q: Sequence[float]) -> np.ndarray:
     """Return the rotation matrix of a finite, nonzero ``(x, y, z, w)`` quaternion of any magnitude."""
-    values = np.asarray(q, dtype=np.float64).reshape(4)
-    # Scale by the largest component first so the norm neither overflows nor underflows.
-    values = values / np.max(np.abs(values))
-    x, y, z, w = (float(v) for v in values / np.linalg.norm(values))
+    x, y, z, w = map(float, q)
+    # Scale first so even the square of a subnormal or near-maximal quaternion is safe.
+    scale = max(abs(x), abs(y), abs(z), abs(w))
+    x, y, z, w = x / scale, y / scale, z / scale, w / scale
+    norm = math.sqrt(x * x + y * y + z * z + w * w)
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
     return np.array(
         [
             [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
@@ -258,6 +264,7 @@ class _MassApiResolver:
         if values is None:
             return _NOT_APPLIED
 
+        # OpenUSD accepts positive infinity. A non-finite mass would poison the entire aggregate.
         mass = values.mass
         effective_mass = float(mass) if mass is not None and math.isfinite(mass) and mass > 0.0 else None
 
@@ -274,9 +281,12 @@ class _MassApiResolver:
 
         diag = self._sized(values.diagonal_inertia, 3, label, "diagonalInertia")
         effective_diag = None
+        # The schema sentinel is exactly zero. OpenUSD's absolute 1e-5 test loses small links.
+        # Reject negative moments except for rounding noise on a rank-deficient tensor.
         if diag is not None and any(v != 0.0 for v in diag):
-            if all(math.isfinite(v) and v >= 0.0 for v in diag):
-                effective_diag = np.array(diag, dtype=np.float64)
+            tolerance = _INERTIA_RELATIVE_TOLERANCE * max(map(abs, diag))
+            if all(math.isfinite(v) and v >= -tolerance for v in diag):
+                effective_diag = np.maximum(np.asarray(diag, dtype=np.float64), 0.0)
             else:
                 self.warn_once(
                     label,
@@ -311,9 +321,7 @@ class _MassApiResolver:
         if values is None or len(values) == 0:
             return None
         problem = None
-        # Same tolerance as newton-usd-schemas' InertiaValidator: 1e-9 relative to the largest
-        # element, so rounding noise on a rank-deficient tensor is not rejected as negative.
-        tolerance = 1e-9 * max((abs(float(v)) for v in values), default=0.0)
+        tolerance = _INERTIA_RELATIVE_TOLERANCE * max(map(abs, values))
         if len(values) != 6:
             problem = f"has {len(values)} elements, expected 6"
         elif not all(math.isfinite(v) for v in values):
@@ -398,38 +406,19 @@ def _resolve_colliders(
             body = body_values[row]
             if values.density is not None:
                 density = values.density
-            elif body.density is not None and body.mass is None:
+            elif body.density is not None:
                 density = body.density
             else:
                 density = collider.density
             if density <= 0.0:
                 continue
 
-        geometry_volume, geometry_com, geometry_inertia = 0.0, None, None
-        if values.mass is not None and values.has_inertia:
-            if values.center_of_mass is None:
-                # Only the center of mass is needed. A zero-thickness shell has no shell volume,
-                # so it uses the center of mass of the solid geometry.
-                volume = 0.0
-                if collider.is_solid or collider.thickness > 0.0:
-                    volume, geometry_com, _ = geometry.get(collider)
-                if volume <= 0.0:
-                    volume, geometry_com, _ = geometry.get(collider, solid=True)
-                if volume <= 0.0:
-                    if strict:
-                        warnings.warn(
-                            f"Skipping collider {collider.label}: unable to derive positive collider volume "
-                            "from authored shape parameters.",
-                            NewtonWarning,
-                            stacklevel=_external_warning_stacklevel(),
-                        )
-                    continue
-        else:
-            zero_thickness_shell = not collider.is_solid and collider.thickness == 0.0
-            if values.mass is None or not zero_thickness_shell:
-                geometry_volume, geometry_com, geometry_inertia = geometry.get(collider)
-            if geometry_volume <= 0.0 and values.mass is not None:
-                # An authored mass still contributes; a shell without volume uses its solid geometry.
+        # Only a fully specified collider can bypass geometry. A shell with authored mass
+        # but no volume uses the solid geometry for whichever quantities are missing.
+        if values.mass is None or not values.has_inertia or values.center_of_mass is None:
+            use_solid = values.mass is not None and not collider.is_solid and collider.thickness == 0.0
+            geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, solid=use_solid)
+            if geometry_volume <= 0.0 and values.mass is not None and not collider.is_solid and not use_solid:
                 geometry_volume, geometry_com, geometry_inertia = geometry.get(collider, solid=True)
             if geometry_volume <= 0.0:
                 if strict:
@@ -443,7 +432,7 @@ def _resolve_colliders(
 
         mass = values.mass if values.mass is not None else density * geometry_volume
         shape_position, shape_rotation = _transform_arrays(collider.xform)
-        if collider.prim_xform is None:
+        if collider.prim_xform is None or collider.prim_xform is collider.xform:
             prim_position, prim_rotation = shape_position, shape_rotation
         else:
             prim_position, prim_rotation = _transform_arrays(collider.prim_xform)
@@ -458,7 +447,12 @@ def _resolve_colliders(
             # Authored inertia is about the collider's center of mass, in its prim frame.
             inertia = prim_rotation @ values.inertia_tensor() @ prim_rotation.T
         else:
-            inertia = shape_rotation @ (geometry_inertia * (mass / geometry_volume)) @ shape_rotation.T
+            rotation = shape_rotation
+            if values.rotation is not None:
+                # Rotate the geometric tensor in the prim frame before shifting its center.
+                # The shape frame can include an extra axis correction (e.g. an X capsule).
+                rotation = prim_rotation @ values.rotation @ prim_rotation.T @ shape_rotation
+            inertia = rotation @ (geometry_inertia * (mass / geometry_volume)) @ rotation.T
             if values.center_of_mass is not None:
                 # An authored center of mass moves the geometric mass; express its inertia about it.
                 offset = center - (shape_position + shape_rotation @ geometry_com)
@@ -521,37 +515,48 @@ def resolve_mass_properties(
     representation of the stage share the same rules. :meth:`~newton.ModelBuilder.add_usd`
     uses this function for every rigid body it imports.
 
-    The rules follow ``UsdPhysicsRigidBodyAPI::ComputeMassProperties``:
+    For each collider, mass takes precedence over density. Density comes from the
+    collider, then the body, then :attr:`~MassInputCollider.density` (material or
+    default). The body density still distributes mass when the body sets the total.
+    Collider principal axes rotate the authored diagonal or, if absent, the geometric
+    inertia in the prim frame. A center override shifts geometric inertia to that point.
 
-    - A collider's mass comes from its authored mass, else its authored density, else the
-      density of its body when the body authors no mass, else its
-      :attr:`~MassInputCollider.density`.
-    - A collider's mass, inertia, and center of mass are resolved independently. Its
-      authored values are in its prim frame; ``newton:inertia`` takes precedence over its
-      diagonal inertia and principal axes. Without authored inertia, the inertia comes from
-      the collider geometry scaled to its mass, expressed about the authored center of mass
-      when there is one. Without an authored center of mass, the geometric one is used.
-    - A body's ``newton:inertia`` takes precedence over its diagonal inertia and principal
-      axes, which take precedence over the collider aggregate. An authored body mass
-      without authored inertia rescales the collider aggregate, or uses a solid sphere of
-      radius 0.1 [m] when no collider contributes mass. An authored body center of mass
-      replaces the aggregate one, and the aggregate inertia is expressed about it.
-    - A body with mass but no inertia gets the inertia of a sphere of ``default_density``
-      when its body or one of its colliders applies ``MassAPI``.
+    An authored body mass rescales the aggregate, and an authored center of mass
+    shifts its inertia. The body's diagonal inertia and principal axes independently
+    replace the corresponding principal moments and axes of that tensor. With mass
+    but no collider contribution or authored inertia, the fallback is a solid sphere
+    of radius ``0.1 / meters_per_unit`` in stage lengths.
 
-    Mass already on a body when this function is called counts as one more contribution,
-    so shapes added with a nonzero density are kept.
+    Mass already on a body counts as one more contribution. If a body with
+    ``MassAPI`` on it or a collider still has mass and zero inertia, Newton
+    estimates inertia from a sphere of ``default_density`` to keep it simulatable.
 
-    Invalid authored values are treated as unspecified and reported with a
-    :class:`~newton.NewtonWarning`.
+    .. rubric:: Differences from OpenUSD
+
+    - Newton honors tiny nonzero moments and normalizes finite nonzero quaternions.
+      The absolute threshold in `OpenUSD's mass parser
+      <https://github.com/PixarAnimationStudios/OpenUSD/blob/v26.11/pxr/usd/usdPhysics/rigidBodyAPI.cpp#L253-L302>`_
+      can discard valid small-link inertias. Newton rejects non-finite inputs and
+      negative moments to protect the aggregate, clamping negative diagonal roundoff
+      within ``1e-9`` of the largest absolute component to zero.
+    - If no aggregate is needed or available, missing axes mean identity. OpenUSD
+      can leave these axes uninitialized. Blocked attributes mean unspecified
+      (`OpenUSD #4155 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4155>`_).
+    - Newton uses the imported colliders to avoid counting rejected shapes
+      (`OpenUSD #4246 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4246>`_)
+      or missing instance children on older releases
+      (`OpenUSD #3845 <https://github.com/PixarAnimationStudios/OpenUSD/issues/3845>`_).
+    - Newton supports explicit full tensors (``newton:inertia``, highest priority),
+      shell geometry and a configurable default density. Supply densities in stage
+      units. See :ref:`usd-mass-differences` for the importer's unit defaults.
 
     Args:
         builder: The builder that owns the bodies.
         bodies: The bodies to resolve. Other bodies are not modified.
         colliders: The colliders that contribute mass to these bodies, normally the
             enabled ones. Colliders of other bodies are ignored.
-        default_density: Density of the sphere given to a body with mass but no
-            inertia [kg/m^3]. It must be positive when such a body exists.
+        default_density: Fallback sphere density in stage units [kg/m^3 on a
+            meter/kilogram stage]. It must be positive when needed.
         meters_per_unit: Stage length unit [m], used to size the inertia of a body with
             authored mass and no collider mass.
 
@@ -626,6 +631,32 @@ def resolve_mass_properties(
         _write_body(builder, body, mass, com, inertia)
 
 
+def _principal_frame(inertia: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return moments and axes in OpenUSD's unsorted order for a partial body override.
+
+    A sorted eigensolver can pair the wrong moment with an authored axis. Use the
+    largest-pivot Jacobi convention of UsdPhysicsDiagonalize in usdPhysics/massProperties.h,
+    including its pivot tie order and positive 45-degree rotation for equal diagonals.
+    """
+    axes = np.eye(3)
+    for _ in range(24):
+        # Prefer XY, then ZX, then YZ on equal magnitudes. The cyclic order fixes the
+        # orientation of the rotation when the two diagonal entries are equal.
+        i, j = max(((0, 1), (2, 0), (1, 2)), key=lambda pair: abs(inertia[pair]))
+        cross = 2.0 * inertia[i, j]
+        difference = inertia[i, i] - inertia[j, j]
+        if cross == 0.0 or abs(difference) > 2e6 * abs(cross):
+            break
+        angle = 0.5 * math.atan(cross / difference) if difference else math.pi / 4
+        c, s = math.cos(angle), math.sin(angle)
+        rotation = np.eye(3)
+        rotation[i, i] = rotation[j, j] = c
+        rotation[i, j], rotation[j, i] = -s, s
+        axes = axes @ rotation
+        inertia = rotation.T @ inertia @ rotation
+    return inertia.diagonal(), axes
+
+
 def _apply_body_values(
     body: MassInputBody,
     values: _Effective,
@@ -635,42 +666,41 @@ def _apply_body_values(
     meters_per_unit: float,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Apply the body's authored mass properties over the collider aggregate."""
-    if values.has_inertia:
-        inertia = values.inertia_tensor()
-    elif values.mass is None:
-        inertia = derived_inertia
-    elif derived_mass == 0.0:
+    if values.mass is None and values.raw_mass is not None and values.raw_mass != 0.0:
+        warnings.warn(
+            f"Body {body.label}: authored mass is not positive and finite. Falling back to mass-computer result.",
+            NewtonWarning,
+            stacklevel=_external_warning_stacklevel(),
+        )
+    mass = values.mass if values.mass is not None else derived_mass
+    com = derived_com if values.center_of_mass is None else values.center_of_mass * np.asarray(body.scale)
+
+    complete = values.mass is not None and values.center_of_mass is not None
+    if values.inertia is not None or (
+        values.has_inertia and (complete or values.rotation is not None or derived_mass == 0.0)
+    ):
+        # With no aggregate, missing axes default to identity. OpenUSD can leave them uninitialized.
+        return mass, com, values.inertia_tensor()
+    if derived_mass == 0.0:
         radius = _NO_COLLIDER_SPHERE_RADIUS / meters_per_unit
-        inertia = np.eye(3) * (0.4 * values.mass * radius**2)
-    else:
-        inertia = derived_inertia * (values.mass / derived_mass)
+        return mass, com, np.eye(3) * (0.4 * mass * radius**2)
 
+    inertia = derived_inertia
     if values.mass is not None:
-        mass = values.mass
-        if not values.has_inertia and values.density is not None:
-            warnings.warn(
-                f"Body {body.label}: authored mass and density without authored diagonalInertia. "
-                "Ignoring body-level density.",
-                NewtonWarning,
-                stacklevel=_external_warning_stacklevel(),
-            )
-    else:
-        if values.raw_mass is not None and values.raw_mass != 0.0:
-            warnings.warn(
-                f"Body {body.label}: authored mass is not positive and finite. Falling back to mass-computer result.",
-                NewtonWarning,
-                stacklevel=_external_warning_stacklevel(),
-            )
-        mass = derived_mass
-
+        inertia = inertia * (mass / derived_mass)
     if values.center_of_mass is not None:
-        com = values.center_of_mass * np.asarray(body.scale, dtype=np.float64)
-        if not values.has_inertia and derived_mass > 0.0:
-            # The collider inertia is about the collider center of mass; express it about the authored one.
-            offset = com - derived_com
-            inertia = inertia + mass * (np.dot(offset, offset) * np.eye(3) - np.outer(offset, offset))
-    else:
-        com = derived_com
+        offset = com - derived_com
+        inertia = inertia + mass * (np.dot(offset, offset) * np.eye(3) - np.outer(offset, offset))
+
+    # The total mass and COM must be applied before extracting the missing moments or axes.
+    # No decomposition is necessary when the whole tensor comes from the colliders.
+    if values.diagonal_inertia is not None or values.rotation is not None:
+        moments, axes = _principal_frame(inertia)
+        if values.diagonal_inertia is not None:
+            moments = values.diagonal_inertia
+        else:
+            axes = values.rotation
+        inertia = (axes * moments) @ axes.T
     return mass, com, inertia
 
 
