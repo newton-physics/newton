@@ -1120,12 +1120,17 @@ class TestSteelLargeWorld(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_captured_membership(self):
         """Capture the first edit and repeatedly reuse slots without losing the collision group."""
+        for mode in ("sap", "bvh", "tree"):
+            with self.subTest(broad_phase=mode):
+                self._check_captured_membership(mode)
+
+    def _check_captured_membership(self, mode):
         b = newton.ModelBuilder()
         body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.099), wp.quat_identity()))
         b.add_shape_sphere(body, radius=0.1, cfg=b.ShapeConfig(collision_group=7))
         b.add_ground_plane(cfg=b.ShapeConfig(collision_group=7))
         m = b.finalize(device="cuda:0")
-        pipe = newton.CollisionPipeline(m, broad_phase="sap", contact_matching="latest")
+        pipe = newton.CollisionPipeline(m, broad_phase=mode, contact_matching="latest")
         contacts = pipe.contacts()
         solver = SolverSteel(
             m, articulated_contact_response="propagation", solve_mode="colored", contact_warmstart=True

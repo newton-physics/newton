@@ -41,6 +41,13 @@ Choose a gap that covers the fastest joint travel in one step, in radians
 or metres as appropriate. Joint velocity limits are a separate option
 (``enable_joint_velocity_limits``).
 
+For a large single world with objects travelling across the scene, try
+``CollisionPipeline(model, broad_phase="tree")``. It rebuilds the spatial
+hierarchy on each collision pass. For objects that stay near their initial
+positions, ``broad_phase="bvh"`` can cost less because it refits the existing
+hierarchy. Measure collision and solver time together at representative
+loads. Both modes respect collision group changes when reusing body slots.
+
 A world with at least 64 free bodies can keep their velocities outside the
 dense response. The propagation solver projects rigid-body speed limits
 per body in world axes, including for rotated free roots. These limits

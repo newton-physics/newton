@@ -131,7 +131,7 @@ class SteelFrictionPatches:
 class SteelLargeWorld:
     """Twenty captured collision and solve steps with one driven hinge and vertical sphere columns."""
 
-    params = [[4096, 8192], [1, 4], ["sap", "bvh"]]
+    params = [[4096, 8192], [1, 4], ["sap", "bvh", "tree"]]
     param_names = ["bodies", "layers", "broad_phase"]
     number = 1
     rounds = 2
