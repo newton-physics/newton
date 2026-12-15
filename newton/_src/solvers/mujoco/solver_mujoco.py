@@ -9983,8 +9983,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             add_geoms(child)
 
         def get_body_name(body_idx: int) -> str:
-            """Get body name, handling world body (-1) correctly."""
-            if body_idx == -1:
+            """Get body name; every negative index is the world, as in the pose kernels."""
+            if body_idx < 0:
                 return "world"
             target_name = body_name_mapping.get(body_idx)
             if target_name is None:

@@ -44,6 +44,24 @@ class TestEqualityConstraints(unittest.TestCase):
         model = builder.finalize()
         np.testing.assert_array_equal(model.mujoco.equality_constraint_world.numpy(), [0, 1])
 
+    @requires(*MUJOCO_MODULES)
+    def test_negative_body_sentinels_attach_to_world(self):
+        """Treat every negative equality body index as the world, like the pose kernels do."""
+        builder = newton.ModelBuilder()
+        bodies = [builder.add_body(label=label, mass=1.0) for label in ("a", "b", "c")]
+        for body1 in (-1, -2):
+            _add_equality_constraint(
+                builder,
+                constraint_type=newton.solvers.SolverMuJoCo.EqType.CONNECT,
+                body1=bodies[0],
+                body2=bodies[1],
+            )
+            builder.custom_attributes["mujoco:equality_constraint_body1"].values[-1] = body1
+        model = builder.finalize()
+        solver = newton.solvers.SolverMuJoCo(model)
+        # MuJoCo's world body has id 0; ``-2`` must not wrap to body "b" through negative indexing.
+        np.testing.assert_array_equal(solver.mj_model.eq_obj1id[:2], [0, 0])
+
     def test_equality_constraint_references_use_namespaced_frequency(self):
         def make_builder(references):
             builder = newton.ModelBuilder()

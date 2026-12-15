@@ -15268,6 +15268,7 @@ class ModelBuilder:
         Values that are not integers yet, such as unresolved names, are skipped.
         """
         stored, blocks = attribute._value_state()
+        is_world = attribute.frequency == Model.AttributeFrequency.WORLD
         rows: list[int] = []
         values: list[Any] = []
         if isinstance(stored, list):
@@ -15277,7 +15278,7 @@ class ModelBuilder:
                     values.append(value)
             explicit_rows = rows
         else:
-            min_row = -1 if attribute.frequency == Model.AttributeFrequency.WORLD else 0
+            min_row = -1 if is_world else 0
             for row, value in (stored or {}).items():
                 if min_row <= row < row_count:
                     rows.append(row)
@@ -15301,11 +15302,18 @@ class ModelBuilder:
             missing = np.setdiff1d(np.arange(min(row_count, len(filled) + 1)), filled, assume_unique=True)
             rows.append(int(missing[0]))
             values.append(attribute.default)
+        if is_world and -1 not in (stored or {}):
+            # The global row of a WORLD attribute uses the default unless it is set explicitly.
+            rows.append(-1)
+            values.append(attribute.default)
         if not values:
             return None
+        scalar_dtype = getattr(attribute.dtype, "_wp_scalar_type_", attribute.dtype)
+        # Keep unsigned values unsigned, so large references do not wrap to negative sentinels.
+        unsigned = scalar_dtype in (wp.uint8, wp.uint16, wp.uint32, wp.uint64)
         try:
-            array = np.asarray(values, dtype=np.int64).reshape(len(values), -1)
-        except (TypeError, ValueError):
+            array = np.asarray(values, dtype=np.uint64 if unsigned else np.int64).reshape(len(values), -1)
+        except (TypeError, ValueError, OverflowError):
             # Unresolved values (e.g. not yet converted to indices) are not validated here.
             return None
         invalid = np.flatnonzero(np.any(array >= entity_count, axis=1))

@@ -3119,6 +3119,43 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
                 builder.custom_attributes["test:anchor_body"].values = {0: 0, -1: -1}
                 builder.finalize(device=self.device)
 
+        with self.subTest("WORLD global default"):
+            builder = ModelBuilder()
+            builder.add_body(mass=1.0)
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="anchor_body",
+                    frequency=AttributeFrequency.WORLD,
+                    namespace="test",
+                    dtype=wp.int32,
+                    default=1,
+                    references="body",
+                    values={0: 0},
+                )
+            )
+            with self.assertRaisesRegex(ValueError, r"row -1 \('global'\) references body 1"):
+                builder.finalize(device=self.device)
+            builder.custom_attributes["test:anchor_body"].values[-1] = -1
+            builder.finalize(device=self.device)
+
+        with self.subTest("unsigned vector reference"):
+            builder = ModelBuilder()
+            builder.add_body(mass=1.0)
+            builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="pair", namespace="test"))
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="pair_body",
+                    frequency="test:pair",
+                    namespace="test",
+                    dtype=wp.types.vector(2, wp.uint64),
+                    references="body",
+                )
+            )
+            # A large unsigned index must not wrap to a negative sentinel.
+            builder.add_custom_values(**{"test:pair_body": np.array([0, 2**63], dtype=np.uint64)})
+            with self.assertRaisesRegex(ValueError, f"references body {2**63}"):
+                builder.finalize(device=self.device)
+
         with self.subTest("vector reference on built-in frequency"):
             builder = make_builder()
             builder.custom_attributes["test:shape_pair"].values = {0: wp.vec2i(0, 3)}
