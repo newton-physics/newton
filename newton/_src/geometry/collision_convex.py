@@ -253,6 +253,8 @@ def create_solve_convex_multi_contact(
         post_process_contact: Function that post-processes generated contacts.
         use_precomputed_center: Whether the geometry data supplies a cached center.
         penetration_refiner: Optional physical-proxy result refinement function.
+            Only mesh-triangle solvers pass one, and only those also resolve
+            contacts at coplanar mesh seams.
 
     Returns:
         The specialized contact solver.
@@ -349,19 +351,22 @@ def create_solve_convex_multi_contact(
                 if triangle_prism_witness_on_proxy_face(geom_a, point_a):
                     return 0
 
-        keep, point_a, point_b, normal, signed_distance = triangle_seam_contact(
-            geom_a,
-            geom_b,
-            relative_orientation_b,
-            relative_position_b,
-            data_provider,
-            point_a,
-            point_b,
-            normal,
-            signed_distance,
-        )
-        if not keep:
-            return 0
+        if wp.static(has_penetration_refiner):
+            # Only mesh-triangle solvers carry a refiner and seam flags; keep
+            # the seam resolution out of every other convex kernel.
+            keep, point_a, point_b, normal, signed_distance = triangle_seam_contact(
+                geom_a,
+                geom_b,
+                relative_orientation_b,
+                relative_position_b,
+                data_provider,
+                point_a,
+                point_b,
+                normal,
+                signed_distance,
+            )
+            if not keep:
+                return 0
 
         if skip_multi_contact or signed_distance > contact_threshold:
             # Transform to world space only for the single-contact early-out.
@@ -419,6 +424,8 @@ def create_solve_convex_single_contact(
         post_process_contact: Function that post-processes generated contacts.
         use_precomputed_center: Whether the geometry data supplies a cached center.
         penetration_refiner: Optional physical-proxy result refinement function.
+            Only mesh-triangle solvers pass one, and only those also resolve
+            contacts at coplanar mesh seams.
 
     Returns:
         The specialized contact solver.
@@ -506,19 +513,22 @@ def create_solve_convex_single_contact(
                 if triangle_prism_witness_on_proxy_face(geom_a, point_a):
                     return 0
 
-        keep, point_a, point_b, normal, signed_distance = triangle_seam_contact(
-            geom_a,
-            geom_b,
-            relative_orientation_b,
-            relative_position_b,
-            data_provider,
-            point_a,
-            point_b,
-            normal,
-            signed_distance,
-        )
-        if not keep:
-            return 0
+        if wp.static(has_penetration_refiner):
+            # Only mesh-triangle solvers carry a refiner and seam flags; keep
+            # the seam resolution out of every other convex kernel.
+            keep, point_a, point_b, normal, signed_distance = triangle_seam_contact(
+                geom_a,
+                geom_b,
+                relative_orientation_b,
+                relative_position_b,
+                data_provider,
+                point_a,
+                point_b,
+                normal,
+                signed_distance,
+            )
+            if not keep:
+                return 0
 
         # Transform results back to world space (once).
         point = 0.5 * (point_a + point_b)
