@@ -77,6 +77,7 @@ def _match(
     counts: wp.array[int],
     tickets: wp.array[wp.int64],
     best: wp.array[wp.int64],
+    next_best: wp.array[wp.int64],
     colors: wp.array[int],
     keys: wp.array[wp.int64],
 ):
@@ -118,27 +119,13 @@ def _match(
     else:
         pos = wp.atomic_add(counts, c + 1, 1)
         following[pos] = u
-
-
-@wp.kernel
-def _bid(
-    c: int,
-    left: wp.array[int],
-    right: wp.array[int],
-    pending: wp.array[int],
-    counts: wp.array[int],
-    tickets: wp.array[wp.int64],
-    best: wp.array[wp.int64],
-):
-    i = wp.tid()
-    if i >= counts[c]:
-        return
-    u = pending[i]
-    ticket = tickets[u] - (wp.int64(c) << wp.int64(43))
-    if left[u] >= 0:
-        wp.atomic_min(best, left[u], ticket)
-    if right[u] >= 0:
-        wp.atomic_min(best, right[u], ticket)
+        # Bid while the losing edge is still in registers. The next round
+        # reads a separate buffer, so current winners remain unchanged.
+        bid = ticket - (wp.int64(1) << wp.int64(43))
+        if a >= 0:
+            wp.atomic_min(next_best, a, bid)
+        if b >= 0:
+            wp.atomic_min(next_best, b, bid)
 
 
 @wp.kernel
@@ -348,7 +335,7 @@ class GridColoring:
         self.masks = None
         self.histogram = None
         self.tickets = wp.empty(capacity, dtype=wp.int64, device=device)
-        self.best = wp.empty(nodes, dtype=wp.int64, device=device)
+        self.best = wp.empty((2, nodes), dtype=wp.int64, device=device)
         self.keys = wp.empty(2 * capacity, dtype=wp.int64, device=device)
         self.values = wp.empty(2 * capacity, dtype=int, device=device)
         self.total = wp.empty(1, dtype=int, device=device)
@@ -409,11 +396,12 @@ class GridColoring:
         self.counts.zero_()
         if compact:
             if self.masks is None:
-                self.masks = wp.empty(self.best.shape, dtype=int, device=self.device)
+                self.masks = wp.empty(self.best.shape[1], dtype=int, device=self.device)
                 self.histogram = wp.empty_like(self.counts)
             self.histogram.zero_()
             self.masks.zero_()
         self.best.fill_(9223372036854775807)
+        bids = self.best[0], self.best[1]
         wp.launch(
             _begin,
             dim=self.capacity,
@@ -428,7 +416,7 @@ class GridColoring:
                 self.counts,
                 a,
                 self.tickets,
-                self.best,
+                bids[0],
                 self.keys,
                 self.values,
             ],
@@ -438,13 +426,6 @@ class GridColoring:
         def match_range(start, stop):
             for c in range(start, stop):
                 a, b = self.queues[c % 2], self.queues[1 - c % 2]
-                if c:
-                    wp.launch(
-                        _bid,
-                        dim=self.capacity,
-                        inputs=[c, left, right, a, self.counts, self.tickets, self.best],
-                        device=self.device,
-                    )
                 wp.launch(
                     _match,
                     dim=self.capacity,
@@ -463,7 +444,8 @@ class GridColoring:
                         b,
                         self.counts,
                         self.tickets,
-                        self.best,
+                        bids[c % 2],
+                        bids[1 - c % 2],
                         colors,
                         self.keys,
                     ],
