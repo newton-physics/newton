@@ -2298,6 +2298,9 @@ def parse_usd(
             )
             has_inertia_tensor = inertia_tensor_val is not None and len(inertia_tensor_val) > 0
             if has_inertia_tensor:
+                # Same tolerance as newton-usd-schemas' InertiaValidator: 1e-9 relative to the largest
+                # element, so rounding noise on a rank-deficient tensor is not rejected as negative.
+                inertia_tolerance = 1e-9 * max((abs(v) for v in inertia_tensor_val), default=0.0)
                 if len(inertia_tensor_val) != 6:
                     warnings.warn(
                         f"Body {body_path}: newton:inertia has {len(inertia_tensor_val)} elements, expected 6. Ignoring.",
@@ -2312,7 +2315,7 @@ def parse_usd(
                         stacklevel=2,
                     )
                     has_inertia_tensor = False
-                elif any(v < 0.0 for v in inertia_tensor_val[:3]):
+                elif any(v < -inertia_tolerance for v in inertia_tensor_val[:3]):
                     warnings.warn(
                         f"Body {body_path}: newton:inertia has negative diagonal elements. Ignoring.",
                         NewtonWarning,
@@ -2322,7 +2325,7 @@ def parse_usd(
                 else:
                     ixx, iyy, izz, ixy, ixz, iyz = inertia_tensor_val
                     inertia_np = np.array([[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]], dtype=np.float64)
-                    if np.any(np.linalg.eigvalsh(inertia_np) < 0.0):
+                    if np.any(np.linalg.eigvalsh(inertia_np) < -inertia_tolerance):
                         warnings.warn(
                             f"Body {body_path}: newton:inertia is not positive semidefinite. Ignoring.",
                             NewtonWarning,
@@ -2758,6 +2761,8 @@ def parse_usd(
             joint_path: str,
             enabled: bool,
             custom_attrs: dict[str, Any],
+            joint_prim: Usd.Prim,
+            joint_desc: UsdPhysics.JointDesc,
         ) -> None:
             try:
                 # A world-side weld anchor or relpose is in stage coordinates, which incoming_world_xform places.
@@ -2773,6 +2778,11 @@ def parse_usd(
                     enabled,
                     custom_attrs,
                     world_xform=incoming_world_xform,
+                    collision_filter_parent=body1 != -1
+                    and body2 != -1
+                    and _joints._joint_filters_parent(
+                        joint_prim, joint_desc, eq_type == EqType.WELD and torquescale != 0.0, scene_filter_parent
+                    ),
                 )
             except ValueError:
                 warnings.warn(
@@ -2839,6 +2849,8 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            joint_prim,
+                            joint_desc,
                         )
                     else:
                         _add_equality_constraint(
@@ -2883,6 +2895,8 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            joint_prim,
+                            joint_desc,
                         )
                     else:
                         _add_equality_constraint(

@@ -59,6 +59,7 @@ from newton._src.sim.collide import (
     _compute_per_world_shape_pairs_max,
     _count_soft_particle_rigid_contact_pairs,
     _estimate_rigid_contact_max,
+    _estimate_rigid_contact_upper_bound_per_world,
     write_contact,
 )
 from newton._src.solvers.coupled.model_view import ModelView
@@ -989,7 +990,7 @@ add_function_test(
 
 @wp.kernel
 def _query_mesh_signs(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     max_dist: float,
     parity_sign: wp.array[float],
@@ -1007,7 +1008,7 @@ def _query_mesh_signs(
 
 @wp.kernel(enable_backward=False)
 def _sample_bounded_mesh_sdf(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     sign_method: int,
     boundary_flags: wp.array[wp.uint8],
@@ -1024,7 +1025,7 @@ def _sample_bounded_mesh_sdf(
 
 @wp.kernel
 def _query_mesh_sdf(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     points: wp.array[wp.vec3],
     max_dist: float,
     distances: wp.array[float],
@@ -1412,7 +1413,7 @@ def test_mixed_winding_convex_pile_contact_normal(test, device):
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([int(GeoType.CONVEX_MESH)], dtype=wp.int32, device=device),
             wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
-            wp.array([mesh.id], dtype=wp.uint64, device=device),
+            wp.array([mesh.id], dtype=wp.handle, device=device),
             # Tagged watertight so the sign method resolves to parity.
             wp.array([int(MeshProperties.WATERTIGHT)], dtype=wp.int32, device=device),
             wp.array([-1], dtype=wp.int32, device=device),
@@ -1642,7 +1643,7 @@ def _launch_open_box_soft_contact(test, device, mesh_id, points, mesh_properties
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([int(GeoType.MESH)], dtype=wp.int32, device=device),
             wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
-            wp.array([mesh_id], dtype=wp.uint64, device=device),
+            wp.array([mesh_id], dtype=wp.handle, device=device),
             wp.array([mesh_properties], dtype=wp.int32, device=device),
             wp.array([-1], dtype=wp.int32, device=device),
             wp.array([wp.vec3(-1.0)], dtype=wp.vec3, device=device),
@@ -3011,6 +3012,47 @@ class TestContactCountEstimator(unittest.TestCase):
         # 2 boxes + plane: 3 pairs * 5 = 15 -> floored to 1000.
         self.assertEqual(_estimate_rigid_contact_max(model), 1000)
 
+    def test_upper_bound_per_world(self):
+        """The per-world bound applies the pair caps and the locality cap to each world."""
+        builder = newton.ModelBuilder()
+        for num_boxes in (25, 2):
+            builder.begin_world()
+            for i in range(num_boxes):
+                b = builder.add_body(xform=wp.transform(wp.vec3(0.5 * float(i), 0.0, 0.5), wp.quat_identity()))
+                builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+            builder.end_world()
+        builder.add_ground_plane()
+        model = builder.finalize(device="cpu")
+
+        # World 0 is capped by locality as in the single-world case; world 1 keeps its 3 pair caps.
+        dense = 25 * _CONVEX_PAIR_MAX_CONTACTS + 25 * _CONVEX_PAIR_MAX_CONTACTS * 20 // 2
+        sparse = 3 * _CONVEX_PAIR_MAX_CONTACTS
+        bound = _estimate_rigid_contact_upper_bound_per_world(model)
+        np.testing.assert_array_equal(bound, [0, dense, sparse])
+
+        # The global minimum of the pipeline estimate is at least the sum of the per-world minima.
+        self.assertLessEqual(int(bound.sum()), _estimate_rigid_contact_max(model))
+
+    def test_upper_bound_per_world_folds_globals(self):
+        """Folding the global shapes into each world keeps their locality budget for the world's pairs."""
+        builder = newton.ModelBuilder()
+        for i in range(13):
+            xform = wp.transform(wp.vec3(0.3 * float(i), 0.0, 0.0), wp.quat_identity())
+            builder.add_shape_box(body=-1, xform=xform, hx=0.1, hy=0.1, hz=0.1)
+        builder.begin_world()
+        b = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity()))
+        builder.add_shape_box(body=b, hx=0.1, hy=0.1, hz=0.1)
+        builder.end_world()
+        model = builder.finalize(device="cpu")
+
+        # The local box's 13 pairs with the global boxes exceed its own locality budget of 20 // 2 neighbors.
+        pair_caps = 13 * _CONVEX_PAIR_MAX_CONTACTS
+        local_budget = _CONVEX_PAIR_MAX_CONTACTS * 20 // 2
+        np.testing.assert_array_equal(_estimate_rigid_contact_upper_bound_per_world(model), [0, local_budget])
+        np.testing.assert_array_equal(
+            _estimate_rigid_contact_upper_bound_per_world(model, fold_globals=True), [pair_caps]
+        )
+
 
 def _flat_mesh(cells: int = 2) -> newton.Mesh:
     xs, ys = np.meshgrid(np.linspace(-1.0, 1.0, cells + 1), np.linspace(-1.0, 1.0, cells + 1))
@@ -3115,8 +3157,10 @@ class TestTrianglePairCapacityEstimator(unittest.TestCase):
         self.assertEqual(CollisionPipeline(model, max_triangle_pairs=4096).narrow_phase.max_triangle_pairs, 4096)
         self.assertEqual(CollisionPipeline(model).narrow_phase.max_triangle_pairs, _TRIANGLE_PAIRS_MIN_CAPACITY)
         with mock.patch("newton._src.sim.collide._TRIANGLE_PAIRS_PER_MESH_PAIR", 1 << 20):
-            with self.assertWarnsRegex(newton.NewtonWarning, "deterministic contact reduction"):
-                pipeline = CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+            # Lower the packing limit (16,777,215) to keep the allocation small.
+            with mock.patch("newton._src.sim.collide.MAX_DETERMINISTIC_CONTACTS", (1 << 20) - 1):
+                with self.assertWarnsRegex(newton.NewtonWarning, "deterministic contact reduction"):
+                    pipeline = CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             self.assertEqual(pipeline.narrow_phase.max_triangle_pairs, (1 << 20) - 1)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", newton.NewtonWarning)

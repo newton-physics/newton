@@ -507,6 +507,7 @@ def _eval_compliant_sliding_contact_metric_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0, 0.0, 1.0),
         0.01,
+        0.01,
         100.0,
         1000.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -828,6 +829,7 @@ def _eval_contact_damping_kernel(
     body_q: wp.array[wp.transform],
     body_q_prev: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
+    rigid_depth: float,
     damping_forces: wp.array[wp.vec3],
     damping_hessians: wp.array[wp.mat33],
 ):
@@ -868,10 +870,10 @@ def _eval_contact_damping_kernel(
     # Rigid-soft: use the same relative motion as the body-body row.
     relative_translation = wp.transform_get_translation(body_q[0]) - wp.transform_get_translation(body_q_prev[0])
     body_particle_force_damped, body_particle_hessian_damped = _compute_body_particle_contact_force(
-        0.05, 0.1, normal, relative_translation, 100.0, 20.0, 0.0, 0.01, dt, False
+        0.0, rigid_depth, normal, relative_translation, 100.0, 20.0, 0.0, 0.01, dt, False
     )
     body_particle_force_undamped, body_particle_hessian_undamped = _compute_body_particle_contact_force(
-        0.05, 0.1, normal, relative_translation, 100.0, 0.0, 0.0, 0.01, dt, False
+        0.0, rigid_depth, normal, relative_translation, 100.0, 0.0, 0.0, 0.01, dt, False
     )
     damping_forces[1] = body_particle_force_damped - body_particle_force_undamped
     damping_hessians[1] = body_particle_hessian_damped - body_particle_hessian_undamped
@@ -900,7 +902,8 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         normal,
-        0.06,
+        rigid_depth,
+        rigid_depth,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -933,7 +936,8 @@ def _eval_contact_damping_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         normal,
-        0.06,
+        rigid_depth,
+        rigid_depth,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -1209,6 +1213,7 @@ def _eval_rigid_contact_rigid_motion_kernel(
         wp.vec3(0.0),
         contact_normal[sample],
         0.06,
+        0.06,
         100.0,
         100.0,
         wp.mat22(100.0, 100.0, 1.0, 0.0),
@@ -1241,6 +1246,7 @@ def _eval_rigid_contact_rigid_motion_kernel(
         wp.vec3(0.0),
         wp.vec3(0.0),
         contact_normal[sample],
+        0.06,
         0.06,
         100.0,
         100.0,
@@ -3467,6 +3473,97 @@ def _body_body_contact_damping_ignores_rho(test, device):
         np.testing.assert_allclose(damping_low_rho, [0.0, 0.0, 2.0], rtol=1.0e-6, atol=1.0e-6)
 
 
+def _body_body_contact_damping_stops_thin_plate(test, device):
+    """Stop a fast thin plate on a thin support with damped contacts.
+
+    The plate starts each impact step separated and moves twice its thickness per step. If the
+    damper strokes over the free flight before touching, it alone exceeds the stopping force,
+    the iterates alternate between bouncing clear and free flight, and an even iteration count
+    ends below the support.
+    """
+    half_thickness = 0.001
+    support_top = 0.1
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    cfg = newton.ModelBuilder.ShapeConfig(ke=1.0e5, kd=100.0, mu=0.4, density=2700.0)
+    builder.add_shape_box(
+        -1,
+        xform=wp.transform(wp.vec3(0.0, 0.0, support_top - half_thickness), wp.quat_identity()),
+        hx=0.075,
+        hy=0.015,
+        hz=half_thickness,
+        cfg=cfg,
+    )
+    body = builder.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, support_top + 0.005 + half_thickness), wp.quat_identity())
+    )
+    builder.add_shape_box(body, hx=0.015, hy=0.075, hz=half_thickness, cfg=cfg)
+    builder.color()
+    model = builder.finalize(device=device)
+
+    # The stabilized contact (deprecated ``rigid_avbd_contact_alpha``) offsets the constraint value,
+    # so it checks that damping starts at geometric touch, not at the offset value.
+    for alpha, iterations in ((None, 10), (1.0, 2)):
+        with test.subTest(alpha=alpha, iterations=iterations):
+            if alpha is None:
+                solver = newton.solvers.SolverVBD(model, iterations=iterations)
+            else:
+                with test.assertWarns(newton.NewtonDeprecationWarning):
+                    solver = newton.solvers.SolverVBD(model, iterations=iterations, rigid_avbd_contact_alpha=alpha)
+            pipeline = newton.CollisionPipeline(model)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            body_qd = state_0.body_qd.numpy()
+            body_qd[body, 2] = -5.0
+            state_0.body_qd.assign(body_qd)
+
+            lowest = np.inf
+            for _ in range(25):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, 0.002)
+                state_0, state_1 = state_1, state_0
+                lowest = min(lowest, float(state_0.body_q.numpy()[body, 2]))
+
+            # Penetration stays far below the plate thickness, and the plate comes to rest on top.
+            test.assertGreater(lowest, support_top + half_thickness - 0.5e-3)
+            test.assertLess(abs(float(state_0.body_qd.numpy()[body, 2])), 0.05)
+            if alpha is None:
+                # Full stabilization keeps the step-start penetration, so only the default resolves it.
+                test.assertAlmostEqual(
+                    float(state_0.body_q.numpy()[body, 2]), support_top + half_thickness, delta=0.1e-3
+                )
+
+
+def _body_particle_contact_damping_lands_particle(test, device):
+    """Land a light particle with the default contact damping at any iteration count.
+
+    The damper must stroke only over the penetration gained after touching. Stroking over the free
+    flight that closes a step-start gap makes it exceed the stopping force, and an even iteration
+    count then ends the step deep in the ground, from where the particle is ejected.
+    """
+    radius = 0.001
+    for iterations in (1, 2):
+        with test.subTest(iterations=iterations):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+            builder.add_ground_plane()
+            builder.add_particle(pos=wp.vec3(0.0, 0.0, 0.006), vel=wp.vec3(0.0, 0.0, -1.0), mass=5.0e-6, radius=radius)
+            builder.color()
+            model = builder.finalize(device=device)
+            solver = newton.solvers.SolverVBD(model, iterations=iterations, particle_enable_self_contact=False)
+            pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.005)
+            contacts = pipeline.contacts()
+            state_0, state_1 = model.state(), model.state()
+            control = model.control()
+            heights = []
+            for _ in range(8):
+                pipeline.collide(state_0, contacts)
+                solver.step(state_0, state_1, control, contacts, 0.002)
+                state_0, state_1 = state_1, state_0
+                heights.append(float(state_0.particle_q.numpy()[0, 2]))
+            test.assertGreater(min(heights), 0.5 * radius)
+            test.assertAlmostEqual(heights[-1], radius, delta=0.05 * radius)
+
+
 def _spring_damping_is_axial(test, device):
     """Spring damping damps length change, not tangential rigid rotation."""
     with wp.ScopedDevice(device):
@@ -3898,27 +3995,34 @@ def _contact_damping_direction(test, device):
         damping_forces = wp.zeros(3, dtype=wp.vec3, device=device)
         damping_hessians = wp.zeros(3, dtype=wp.mat33, device=device)
 
-        # Normal motion over 0.1 s: 3 cm for vertex-triangle, 1 cm for each rigid row.
+        # The vertex moves 3 cm over 0.1 s. Both rigid rows use kd / dt = 200 N/m.
         normal = np.array([0.0, 0.0, 1.0])
-        magnitudes = np.array([15.0, 2.0, 2.0])[:, None] * normal
         normal_hessians = np.array([500.0, 200.0, 200.0])[:, None, None] * np.outer(normal, normal)
-        for direction in (-1, 0, 1):
-            with test.subTest(direction=direction):
+        # Above the rigid row's 1 nm cutoff but below half a float32 ULP at 4 cm of travel.
+        tiny_depth = 1.5e-9
+        for direction, travel, depth, expected in (
+            (-1, 0.01, 0.05, 2.0),
+            (0, 0.01, 0.05, 0.0),
+            (1, 0.01, 0.05, 0.0),
+            (-1, 0.04, tiny_depth, 200.0 * tiny_depth),
+        ):
+            with test.subTest(direction=direction, depth=depth):
                 soft_pos_prev_np[3, 2] = 0.05 - direction * 0.03
                 # Rotate the previous triangle into the yz plane. Closure must still use the
                 # change in distance even though the previous and current normals are orthogonal.
                 soft_pos_prev.assign(soft_pos_prev_np[:, [2, 0, 1]])
-                body_q_prev.assign([wp.transform(wp.vec3(0.0, 0.0, 0.05 - direction * 0.01), wp.quat_identity())])
+                body_q_prev.assign([wp.transform(wp.vec3(0.0, 0.0, 0.05 - direction * travel), wp.quat_identity())])
                 wp.launch(
                     _eval_contact_damping_kernel,
                     dim=1,
-                    inputs=[soft_pos, soft_pos_prev, tri_indices, body_q, body_q_prev, body_com],
+                    inputs=[soft_pos, soft_pos_prev, tri_indices, body_q, body_q_prev, body_com, depth],
                     outputs=[damping_forces, damping_hessians],
                     device=device,
                 )
                 forces = damping_forces.numpy()
                 hessians = damping_hessians.numpy()
-                np.testing.assert_allclose(forces, magnitudes if direction < 0 else 0.0, atol=1.0e-5)
+                np.testing.assert_allclose(forces[0], 15.0 * normal if direction < 0 else 0.0, atol=1.0e-5)
+                np.testing.assert_allclose(forces[1:], np.array([expected, expected])[:, None] * normal, rtol=1.0e-5)
                 np.testing.assert_allclose(hessians, normal_hessians if direction < 0 else 0.0, atol=1.0e-5)
 
 
@@ -7931,6 +8035,18 @@ add_function_test(
 )
 add_function_test(
     TestSolverVBD,
+    "test_body_body_contact_damping_stops_thin_plate",
+    _body_body_contact_damping_stops_thin_plate,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
+    "test_body_particle_contact_damping_lands_particle",
+    _body_particle_contact_damping_lands_particle,
+    devices=devices,
+)
+add_function_test(
+    TestSolverVBD,
     "test_spring_damping_is_axial",
     _spring_damping_is_axial,
     devices=devices,
@@ -9966,7 +10082,7 @@ def _run_vt_dat_row(
                 device=device,
             ),
             wp.array([[1.0, 1.0, 1.0]], dtype=wp.vec3, device=device),
-            wp.array([rigid_mesh.id], dtype=wp.uint64, device=device),
+            wp.array([rigid_mesh.id], dtype=wp.handle, device=device),
             wp.array(
                 [[world_origin, world_origin, world_origin + particle_z]],
                 dtype=wp.vec3,
@@ -10023,7 +10139,7 @@ def test_bvh_dat_uses_geometric_separator_for_back_facing_ee(test, device):
                 wp.array([-1], dtype=wp.int32, device=device),
                 wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
                 wp.array([[1.0, 1.0, 1.0]], dtype=wp.vec3, device=device),
-                wp.array([rigid_mesh.id], dtype=wp.uint64, device=device),
+                wp.array([rigid_mesh.id], dtype=wp.handle, device=device),
                 wp.array([pair_delta, pair_delta + np.array([0.0, 0.002, 0.0])], dtype=wp.vec3, device=device),
                 wp.array([displacement, displacement], dtype=wp.vec3, device=device),
                 wp.empty(0, dtype=wp.transform, device=device),
