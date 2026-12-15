@@ -354,26 +354,32 @@ class TestSteelLargeWorld(unittest.TestCase):
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_coupled_limit_response(self):
-        """An active stop changes both velocities of a coupled two-link tree."""
+        """An active stop redistributes motion along a coupled chain."""
+        for width in (2, 4):
+            with self.subTest(width=width):
+                self._check_coupled_limits(width)
+
+    def _check_coupled_limits(self, width):
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        for _ in range(64):
-            parent = b.add_link()
-            child = b.add_link()
-            b.add_shape_sphere(parent, radius=0.1)
-            b.add_shape_sphere(child, radius=0.1)
-            b.add_articulation(
-                [
-                    b.add_joint_prismatic(-1, parent, axis=newton.Axis.X, limit_upper=0.1),
-                    b.add_joint_prismatic(parent, child, axis=newton.Axis.X, limit_lower=-0.1),
-                ]
-            )
+        trees = 128 // width
+        for _ in range(trees):
+            parent = -1
+            joints = []
+            for _ in range(width):
+                child = b.add_link()
+                b.add_shape_sphere(child, radius=0.1)
+                joints.append(
+                    b.add_joint_prismatic(parent, child, axis=newton.Axis.X, limit_lower=-0.1, limit_upper=0.1)
+                )
+                parent = child
+            b.add_articulation(joints)
         for _ in range(64):
             b.add_shape_sphere(b.add_body(), radius=0.1)
         m = b.finalize(device="cuda:0")
         a, z = m.state(), m.state()
         q, qd = a.joint_q.numpy(), a.joint_qd.numpy()
-        q[:128:2] = 0.1
-        qd[:128:2] = 1.0
+        q[:128:width] = 0.1
+        qd[:128:width] = 1.0
         a.joint_q.assign(q)
         a.joint_qd.assign(qd)
         results = []
@@ -389,11 +395,13 @@ class TestSteelLargeWorld(unittest.TestCase):
                 contact_warmstart=True,
                 cfm=0.0,
             )
-            self.assertEqual(solver._Y_world.shape[2], 2 if propagate else 128)
+            self.assertEqual(solver._Y_world.shape[2], width if propagate else 128)
+            if propagate:
+                self.assertEqual(len(solver._articulation_world_index.elements), trees)
             solver.step(a, z, None, None, 0.01)
             results.append(z.joint_qd.numpy()[:128].copy())
         np.testing.assert_allclose(results[1], results[0], atol=2e-5)
-        np.testing.assert_allclose(results[1][1::2], 1.0, atol=2e-5)
+        np.testing.assert_allclose(results[1][1::width], 1.0, atol=2e-5)
 
     def test_frequency_response(self):
         """Match the unsplit frequency law across different masses and timesteps."""
