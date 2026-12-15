@@ -13032,7 +13032,11 @@ class SolverSteel(SolverBase, CouplingInterface):
 
                 def make_pass(width):
                     islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
-                    threads = 128 if islands is not None else 32
+                    parallel_pairs = islands is not None and self._parallel_contact_rows
+                    # Cover 24 pairs per block at eight lanes each without crowding out smaller islands.
+                    threads = 32
+                    if islands is not None:
+                        threads = 192 if parallel_pairs else 128
                     tiles = model.body_count if islands is not None else width * self._world_count
                     kernel = _get_pgs_solve_propagation_colored_block_kernel(
                         rows,
@@ -13045,7 +13049,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         contact_torsion=self._propagation_torsion_rows,
                         blocks_per_world=width,
                         island_tail=islands is not None,
-                        parallel_pairs=islands is not None and self._parallel_contact_rows,
+                        parallel_pairs=parallel_pairs,
                         grouped=grouped,
                         friction_patches=self._friction_anchors_enabled,
                     )
