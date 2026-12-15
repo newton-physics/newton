@@ -244,6 +244,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
     This unified solver supports:
         - Particle simulation (cloth, soft bodies) using the VBD algorithm
+        - Optional, state-local, perfectly plastic shell bending
         - Rigid body simulation (joints, contacts) using compliant ALM
         - Coupled particle-rigid body systems
         - Compliant and hard rigid-body-to-particle attachments
@@ -475,6 +476,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         particle_collision_detection_interval: int | None = None,
         particle_edge_parallel_epsilon: float = 1e-5,
         particle_enable_tile_solve: bool = True,
+        particle_enable_bending_plasticity: bool = False,
         particle_topological_contact_filter_threshold: int = 2,
         particle_rest_shape_contact_exclusion_radius: float = 0.0,
         particle_external_vertex_contact_filtering_map: dict | None = None,
@@ -559,6 +561,17 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 The tiled kernel is specialized once at construction from the model's element
                 materials (e.g. a tetrahedra-only model compiles without triangle/edge code paths);
                 rebuild the solver after changing triangle or edge stiffness.
+            particle_enable_bending_plasticity: Enable rate-independent, perfectly plastic
+                dihedral bending. Disabled by default. Register attributes with
+                :meth:`register_custom_attributes` before finalizing the model, then author
+                ``model.vbd.edge_bending_yield_angle`` [rad] per edge. Infinity keeps an edge
+                elastic; zero allows bending without elastic springback. Plastic offsets live
+                in ``state.vbd.edge_plastic_angle`` [rad], leaving ``model.edge_rest_angle``
+                unchanged. The return map runs once after each solved timestep. Yield angles
+                must be scaled with the rest mesh's dual widths to represent a fixed yield
+                curvature. This mode wraps dihedral residuals across the angle branch cut
+                and can be used with or without membrane plasticity. It does not support
+                automatic differentiation. Rebuild the solver to change this mode.
             particle_topological_contact_filter_threshold: Maximum topological distance (measured in rings) under which candidate
                 self-contacts are discarded. Set to a higher value to tolerate contacts between more closely connected mesh
                 elements. Only used when `particle_enable_self_contact` is `True`. Note that setting this to a value larger than 3 will
@@ -1047,6 +1060,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._recovery_body = wp.zeros(model.body_count, dtype=int, device=model.device)
 
         self._init_membrane_plasticity()
+        self._init_bending_plasticity(particle_enable_bending_plasticity)
         # Initialize particle system
         self._init_particle_system(
             model,
@@ -1222,7 +1236,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             include_triangles = not _is_tet_only_elasticity_model(model)
             two_particles_per_warp = not include_tets
             self._tiled_elasticity_kernel = make_solve_elasticity_tile(
-                include_triangles, include_tets, two_particles_per_warp
+                include_triangles,
+                include_tets,
+                two_particles_per_warp,
+                wrap_bending_angles=self._bending_plasticity_enabled,
             )
             self._set_module_options({"fast_math": enable_fast_math}, module=self._tiled_elasticity_kernel.module)
             self._tiled_elasticity_particles_per_block = 2 if two_particles_per_warp else 1
@@ -2424,7 +2441,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
     @override
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
-        """Register SolverVBD custom Model attributes.
+        """Register SolverVBD custom Model and State attributes.
 
         Currently registers:
           - ``vbd:max_solver_iterations`` for ``NewtonSceneAPI.newton:maxSolverIterations``.
@@ -2442,6 +2459,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             per triangle (dimensionless, default ``(0, +inf)``). Bounds must contain unit stretch.
           - ``vbd:tri_membrane_plastic_metric`` on State, storing ``(Cxx, Cxy, Cyy)`` in the initial
             material frame. Initialized to identity and updated only after the vertex solve.
+          - ``vbd:edge_bending_yield_angle`` [rad] on Model, default infinity
+          - ``vbd:edge_plastic_angle`` [rad] on State, default zero
 
         .. experimental::
             Membrane plasticity attributes may change. Rebuild the solver after changing the yield
@@ -2456,6 +2475,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         positive; the attributes default to zero. The solver skips Dahl friction
         entirely when no joint enables it at construction, so reconstruct the
         solver after making them positive.
+
+        Edge yield angles are material inputs indexed by generated bending hinges.
+        USD deformable cloth accepts a uniform ``newton:vbd:bendingYieldAngle``
+        in radians on the simulation mesh. Plastic offsets are runtime State
+        history. These attributes are used with ``particle_enable_bending_plasticity=True``.
+        Registering them does not enable plasticity or change elastic defaults.
 
         Args:
             builder: Model builder to register attributes on.
@@ -2485,6 +2510,27 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
             )
 
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="edge_bending_yield_angle",
+                frequency=Model.AttributeFrequency.EDGE,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=float("inf"),
+                namespace="vbd",
+                usd_attribute_name="newton:vbd:bendingYieldAngle",
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="edge_plastic_angle",
+                frequency=Model.AttributeFrequency.EDGE,
+                assignment=Model.AttributeAssignment.STATE,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="vbd",
+            )
+        )
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="dahl_eps_max",
@@ -2569,10 +2615,33 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._effective_tri_poses = wp.empty_like(model.tri_poses)
         self._membrane_plasticity_status = wp.empty(model.tri_count, dtype=int, device=self.device)
 
+    def _init_bending_plasticity(self, enabled: bool) -> None:
+        model = self.model
+        self._bending_plasticity_enabled = enabled and model.edge_count > 0
+        self._edge_rest_angles = model.edge_rest_angle
+        if not self._bending_plasticity_enabled:
+            return
+        angles = getattr(getattr(model, "vbd", None), "edge_bending_yield_angle", None)
+        if angles is None:
+            raise ValueError(
+                "Bending plasticity requires SolverVBD.register_custom_attributes(builder) before finalizing the model."
+            )
+        if not np.all(angles.numpy() >= 0.0):
+            raise ValueError("model.vbd.edge_bending_yield_angle must contain nonnegative angles or infinity")
+        if model.requires_grad:
+            raise ValueError("VBD bending plasticity does not support automatic differentiation")
+        self._edge_rest_angles = wp.empty_like(model.edge_rest_angle)
+        self._bending_owned = getattr(model, "_edge_state_owned", None)
+
     @property
-    def _coupling_triangle_state_attributes(self) -> tuple[str, ...]:
-        """Identify triangle history read and written by the enabled membrane update."""
-        return ("vbd:tri_membrane_plastic_metric",) if self._effective_tri_poses is not None else ()
+    def _coupling_mesh_state_attributes(self) -> tuple[str, ...]:
+        """Identify the element history this solver reads and updates."""
+        names = []
+        if self._effective_tri_poses is not None:
+            names.append("vbd:tri_membrane_plastic_metric")
+        if self._bending_plasticity_enabled:
+            names.append("vbd:edge_plastic_angle")
+        return tuple(names)
 
     @property
     def _particle_tri_poses(self) -> wp.array:
@@ -2715,6 +2784,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             inputs=[
                 dt,
                 self.rigid_avbd_gamma,
+                self._bending_plasticity_enabled,
                 model.attachment_particle_body_body,
                 model.attachment_particle_body_particle,
                 model.attachment_particle_body_stiffness,
@@ -2730,7 +2800,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 model.tri_areas,
                 model.tri_materials,
                 model.edge_indices,
-                model.edge_rest_angle,
+                self._edge_rest_angles,
                 model.edge_rest_length,
                 model.edge_bending_properties,
                 model.tet_indices,
@@ -2783,7 +2853,20 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         """
         self._update_rigid_history = update
 
-    @override
+    def _get_edge_plastic_angle(self, state: State) -> wp.array[float]:
+        """Validate state-local bending history without device synchronization."""
+        angles = getattr(getattr(state, "vbd", None), "edge_plastic_angle", None)
+        if (
+            angles is None
+            or angles.shape != (self.model.edge_count,)
+            or angles.dtype != wp.float32
+            or angles.device != self.device
+        ):
+            raise ValueError("state.vbd.edge_plastic_angle must be a float32 edge array on the solver device")
+        if angles.requires_grad or (state.particle_q is not None and state.particle_q.requires_grad):
+            raise ValueError("VBD bending plasticity does not support automatic differentiation")
+        return angles
+
     @override
     def _observable_shape(self, kind: str, rows: int) -> tuple[int, ...]:
         """Give the residual history one row per iteration."""
@@ -2806,7 +2889,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         The solver follows a 3-phase structure:
         1. Initialize: Forward integrate particles and rigid bodies, detect collisions, initialize contact state
         2. Iterate: Interleave particle and rigid-body VBD iterations
-        3. Finalize: Update velocities and persistent state (Dahl friction)
+        3. Finalize: Update velocities, Dahl friction, and enabled membrane and bending plastic history
 
         To control rigid body substepping behavior, call set_rigid_history_update().
         When True (default), the step rebuilds rigid contact lists, re-initializes
@@ -2855,17 +2938,27 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
         self._require_unreduced_contacts(contacts)
         self._validate_tendon_material_states(state_in, state_out)
+        self._apply_module_options()
         if self._effective_tri_poses is not None:
-            plastic_in = self._membrane_metric(state_in)
-            plastic_out = self._membrane_metric(state_out)
+            metric_in = self._membrane_metric(state_in)
+            metric_out = self._membrane_metric(state_out)
             wp.launch(
                 membrane_plasticity.prepare_reference,
                 dim=self.model.tri_count,
-                inputs=[self.model.tri_poses, self._membrane_thresholds, plastic_in],
+                inputs=[self.model.tri_poses, self._membrane_thresholds, metric_in],
                 outputs=[self._effective_tri_poses, self._membrane_plasticity_status],
                 device=self.device,
             )
-        self._apply_module_options()
+        if self._bending_plasticity_enabled:
+            angle_in = self._get_edge_plastic_angle(state_in)
+            angle_out = self._get_edge_plastic_angle(state_out)
+            wp.launch(
+                particle_vbd_kernels.prepare_bending_rest_angles,
+                dim=self.model.edge_count,
+                inputs=[self.model.edge_rest_angle, angle_in],
+                outputs=[self._edge_rest_angles],
+                device=self.device,
+            )
         update_rigid = self._update_rigid_history
         self._update_rigid_history = True
 
@@ -2998,8 +3091,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._finalize_particles(state_out, dt)
         if self._effective_tri_poses is not None:
             if self.iterations == 0:
-                if plastic_in.ptr != plastic_out.ptr:
-                    wp.copy(plastic_out, plastic_in)
+                if metric_in.ptr != metric_out.ptr:
+                    wp.copy(metric_out, metric_in)
             else:
                 wp.launch(
                     membrane_plasticity.update_metric,
@@ -3013,9 +3106,29 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self._membrane_thresholds,
                         self._membrane_bounds,
                         self._membrane_owned,
-                        plastic_in,
+                        metric_in,
                     ],
-                    outputs=[plastic_out, self._membrane_plasticity_status],
+                    outputs=[metric_out, self._membrane_plasticity_status],
+                    device=self.device,
+                )
+        if self._bending_plasticity_enabled:
+            if self.iterations == 0:
+                if angle_in.ptr != angle_out.ptr:
+                    wp.copy(angle_out, angle_in)
+            else:
+                wp.launch(
+                    particle_vbd_kernels.update_bending_plasticity,
+                    dim=self.model.edge_count,
+                    inputs=[
+                        state_out.particle_q,
+                        self.model.edge_indices,
+                        self.model.edge_bending_properties,
+                        self.model.vbd.edge_bending_yield_angle,
+                        self._edge_rest_angles,
+                        self._bending_owned,
+                        angle_in,
+                    ],
+                    outputs=[angle_out],
                     device=self.device,
                 )
         self._save_tendon_history(state_out)
@@ -3065,13 +3178,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         volumetric (tet) soft bodies, and it runs even when an external solver
         integrates the bodies or the model has none. A requested particle field is
         skipped if its *state* array is ``None``. Particle and body-particle solver
-        history is intentionally left untouched except for retained attachment
-        multipliers, which are cleared in selected worlds.
-        ``particle_q_prev`` is rebaselined
-        from the incoming state at the start of the next :meth:`step`, self-contact
-        and body-particle contacts rebuild per step. A ``PARTICLE_Q`` reset also
-        restores the membrane plastic metric to identity in the selected worlds.
-        Reset does not
+        contact history is rebuilt per step. Attachment multipliers are cleared
+        in selected worlds and particle history is rebaselined at the next step.
+        A ``PARTICLE_Q`` reset also restores the membrane metric to identity and
+        zeros the bending plastic angles in the selected worlds when enabled.
+        Velocity-only resets and ``flags=0`` preserve both plastic histories. Reset does not
         refresh the particle self-contact BVH; the next :meth:`step` refits it from
         the incoming positions. After a large reset displacement, call
         :meth:`rebuild_bvh` to restore acceleration-structure quality. Both reset
@@ -3115,6 +3226,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         world_mask = self._normalize_reset_world_mask(world_mask)
 
         flags_value = int(StateFlags.ALL if flags is None else flags)
+        plastic_reset = None
+        if self._bending_plasticity_enabled and flags_value & int(StateFlags.PARTICLE_Q):
+            plastic_reset = self._get_edge_plastic_angle(state)
 
         # Only requested BODY flags reach the launch as actionable arrays; everything
         # else stays None so an unrequested (possibly wrong-device) State array never
@@ -3178,6 +3292,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 dim=model.tri_count,
                 inputs=[model.tri_indices, model.particle_world, world_mask, model.world_count],
                 outputs=[self._membrane_metric(state)],
+                device=self.device,
+            )
+
+        if plastic_reset is not None:
+            wp.launch(
+                particle_vbd_kernels.reset_bending_plasticity,
+                dim=model.edge_count,
+                inputs=[world_mask, world_mask is None, model.world_count, model.particle_world, model.edge_indices],
+                outputs=[plastic_reset],
                 device=self.device,
             )
 
@@ -4502,7 +4625,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.model.tri_materials,
                         self.model.tri_areas,
                         self.model.edge_indices,
-                        self.model.edge_rest_angle,
+                        self._edge_rest_angles,
                         self.model.edge_rest_length,
                         self.model.edge_bending_properties,
                         self.model.tet_indices,
@@ -4525,6 +4648,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     dim=self.model.particle_color_groups[color].size,
                     inputs=[
                         dt,
+                        self._bending_plasticity_enabled,
                         self.model.particle_color_groups[color],
                         self.particle_q_prev,
                         state_in.particle_q,
@@ -4536,7 +4660,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.model.tri_materials,
                         self.model.tri_areas,
                         self.model.edge_indices,
-                        self.model.edge_rest_angle,
+                        self._edge_rest_angles,
                         self.model.edge_rest_length,
                         self.model.edge_bending_properties,
                         self.model.tet_indices,

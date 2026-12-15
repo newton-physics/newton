@@ -422,7 +422,7 @@ class SolverEntry:
     attribute_local_to_global: dict[Model.AttributeFrequency | str, wp.array]
     attribute_owned_rows: dict[Model.AttributeFrequency | str, tuple[wp.array[int], wp.array[int]]]
     in_place: bool
-    triangle_state_attributes: tuple[str, ...] = ()
+    mesh_state_attributes: tuple[str, ...] = ()
     state_0: State | None = None
     state_1: State | None = None
     state_tmp: State | None = None
@@ -456,6 +456,7 @@ _RESET_RECONCILABLE_FREQUENCIES = frozenset(
         Model.AttributeFrequency.BODY,
         Model.AttributeFrequency.PARTICLE,
         Model.AttributeFrequency.TRIANGLE,
+        Model.AttributeFrequency.EDGE,
         Model.AttributeFrequency.JOINT,
         Model.AttributeFrequency.SHAPE,
         Model.AttributeFrequency.JOINT_COORD,
@@ -601,11 +602,11 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._attribute_projections = self._build_attribute_projections()
         self._joint_constraint_starts = self._build_joint_constraint_starts()
         self._reset_state_attributes = self._build_reset_state_attributes()
-        self._triangle_state_attributes = tuple(
-            name
+        self._mesh_state_attributes = {
+            name: frequency
             for name, (frequency, _) in self._reset_state_attributes.items()
-            if frequency == model.AttributeFrequency.TRIANGLE
-        )
+            if frequency in (model.AttributeFrequency.TRIANGLE, model.AttributeFrequency.EDGE)
+        }
         self._reset_input_attributes = self._build_reset_input_attributes()
         self._reset_row_world = self._build_reset_row_world_maps()
         self._full_reset_world_mask = wp.ones(model.world_count + 1, dtype=wp.bool, device=model.device)
@@ -632,9 +633,6 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._shape_owner = self._build_owner_map(model.shape_count, [e.shapes for e in self._entry_configs])
 
         self._build_entries()
-        self._coupling_triangle_state_attributes = tuple(
-            dict.fromkeys(name for entry in self._entries.values() for name in entry.triangle_state_attributes)
-        )
 
     # ------------------------------------------------------------------
     # Construction helpers
@@ -708,7 +706,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             name: frequency for name, (frequency, flag) in self._reset_state_attributes.items() if flag is not None
         }
         attributes.update(_RESET_FORCE_INPUT_FREQUENCIES)
-        attributes.update(dict.fromkeys(self._triangle_state_attributes, Model.AttributeFrequency.TRIANGLE))
+        attributes.update(self._mesh_state_attributes)
         return attributes
 
     @staticmethod
@@ -742,8 +740,17 @@ class SolverCoupled(SolverBase, CouplingInterface):
         result = {}
         for item_frequency in required:
             count = int(model._attribute_frequency_count(item_frequency))
-            if item_frequency == frequency.TRIANGLE:
-                worlds = model.particle_world.numpy()[model.tri_indices.numpy()[:, 0]] if count else []
+            if item_frequency in (frequency.TRIANGLE, frequency.EDGE):
+                # Triangle corner zero and hinge endpoint two are always real particles.
+                if count:
+                    particles = (
+                        model.tri_indices.numpy()[:, 0]
+                        if item_frequency == frequency.TRIANGLE
+                        else model.edge_indices.numpy()[:, 2]
+                    )
+                    worlds = model.particle_world.numpy()[particles]
+                else:
+                    worlds = []
                 result[item_frequency] = wp.array(worlds, dtype=wp.int32, device=model.device)
                 continue
             row_world = direct.get(item_frequency)
@@ -910,10 +917,17 @@ class SolverCoupled(SolverBase, CouplingInterface):
                         local_id = projection.global_to_local[global_id]
                         if local_id >= 0:
                             owned_pairs.append((local_id, global_id))
-                if frequency == model.AttributeFrequency.TRIANGLE and view.tri_count:
-                    owned = np.zeros(view.tri_count, dtype=bool)
-                    owned[[local_id for local_id, _ in owned_pairs]] = True
-                    object.__setattr__(view, "_triangle_state_owned", wp.array(owned, dtype=wp.bool, device=device))
+                if frequency in (model.AttributeFrequency.TRIANGLE, model.AttributeFrequency.EDGE):
+                    local_count = len(projection.local_to_global)
+                    if local_count:
+                        owned = np.zeros(local_count, dtype=bool)
+                        owned[[local_id for local_id, _ in owned_pairs]] = True
+                        attr = (
+                            "_triangle_state_owned"
+                            if frequency == model.AttributeFrequency.TRIANGLE
+                            else "_edge_state_owned"
+                        )
+                        object.__setattr__(view, attr, wp.array(owned, dtype=wp.bool, device=device))
                 if not owned_pairs:
                     continue
                 attribute_owned_rows[frequency] = (
@@ -963,7 +977,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 attribute_local_to_global=attribute_local_to_global,
                 attribute_owned_rows=attribute_owned_rows,
                 in_place=bool(cfg.in_place),
-                triangle_state_attributes=getattr(solver, "_coupling_triangle_state_attributes", ()),
+                mesh_state_attributes=getattr(solver, "_coupling_mesh_state_attributes", ()),
                 free_root_joints=None if index_lists is None else index_lists.free_root_joints,
             )
 
@@ -1026,6 +1040,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
             owned = np.zeros(self.model.particle_count, dtype=bool)
             owned[list(cfg.particles)] = True
             return np.flatnonzero(owned[self.model.tri_indices.numpy()].all(axis=1)).tolist()
+        if frequency == model_frequency.EDGE:
+            if len(cfg.particles) == 0 or self.model.edge_count == 0:
+                return []
+            edges = self.model.edge_indices.numpy()
+            owned = np.zeros(self.model.particle_count, dtype=bool)
+            owned[list(cfg.particles)] = True
+            return np.flatnonzero(((edges < 0) | owned[np.maximum(edges, 0)]).all(axis=1)).tolist()
         if frequency == model_frequency.JOINT:
             return [int(index) for index in cfg.joints]
         if frequency == model_frequency.SHAPE:
@@ -2990,7 +3011,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """Reset coupled sub-solvers and clear coupled-solver transient state.
 
         Generic reconciliation of registered ``STATE`` attributes is limited
-        to body, particle, joint, shape, joint-coordinate, joint-DOF, and
+        to body, particle, triangle, edge, joint, shape, joint-coordinate, joint-DOF, and
         joint-constraint frequencies, whose rows have explicit entry
         ownership. Other frequencies require coupler-specific parent
         reconciliation.
@@ -3055,7 +3076,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
         # External force inputs are never written to the output state.
         _copy_state(state_in, state_out, copy_forces=False)
         if state_in is not state_out:
-            for name in self._triangle_state_attributes:
+            for name in self._mesh_state_attributes:
                 src = _nested_attribute_value(state_in, name)
                 dst = _nested_attribute_value(state_out, name)
                 if isinstance(src, wp.array) and isinstance(dst, wp.array):
@@ -3292,14 +3313,14 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             flags = self._input_state_copy_flags(state_in, entry.state_0)
             flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
-            for name in entry.triangle_state_attributes:
+            for name in entry.mesh_state_attributes:
                 src = _nested_attribute_value(state_in, name)
                 dst = _nested_attribute_value(entry.state_0, name)
                 if isinstance(src, wp.array) and isinstance(dst, wp.array):
                     self._launch_reset_view_kernel(
                         _copy_reset_view_rows_kernel,
                         entry,
-                        Model.AttributeFrequency.TRIANGLE,
+                        self._mesh_state_attributes[name],
                         self._full_reset_world_mask,
                         True,
                         src,
@@ -3312,12 +3333,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             if entry.state_1 is None:
                 continue
-            for name in entry.triangle_state_attributes:
+            for name in entry.mesh_state_attributes:
                 src = _nested_attribute_value(entry.state_1, name)
                 dst = _nested_attribute_value(state_out, name)
                 if isinstance(src, wp.array) and isinstance(dst, wp.array):
                     self._launch_reset_owned_scatter(
-                        entry, Model.AttributeFrequency.TRIANGLE, self._full_reset_world_mask, src, dst
+                        entry, self._mesh_state_attributes[name], self._full_reset_world_mask, src, dst
                     )
             if entry.body_indices.shape[0] > 0 and entry.state_1.body_q is not None and state_out.body_q is not None:
                 wp.launch(

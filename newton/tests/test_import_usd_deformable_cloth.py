@@ -37,7 +37,7 @@ class TestUSDDeformableCloth(unittest.TestCase):
     """Surface-deformable (cloth) parsing into particles, triangle elements, and bending edges."""
 
     def test_vbd_membrane_plasticity_mesh_attributes(self):
-        """Apply mesh-authored VBD membrane settings to each generated triangle."""
+        """Match builder and USD membrane and bending plasticity on the same shell."""
         from pxr import Sdf
 
         stage = _deformable_stage()
@@ -48,6 +48,7 @@ class TestUSDDeformableCloth(unittest.TestCase):
         prim.CreateAttribute("newton:vbd:membranePlasticStretchBounds", Sdf.ValueTypeNames.Float2, custom=True).Set(
             (0.8, 1.1)
         )
+        prim.CreateAttribute("newton:vbd:bendingYieldAngle", Sdf.ValueTypeNames.Float, custom=True).Set(0.15)
         imported = newton.ModelBuilder()
         newton.solvers.SolverVBD.register_custom_attributes(imported)
         imported.add_usd(stage)
@@ -67,23 +68,39 @@ class TestUSDDeformableCloth(unittest.TestCase):
                     "vbd:tri_membrane_plastic_stretch_bounds": wp.vec2(0.8, 1.1),
                 },
             )
+        for edge, rest, material in zip(
+            imported.edge_indices, imported.edge_rest_angle, imported.edge_bending_properties, strict=True
+        ):
+            authored.add_edge(
+                *edge,
+                rest=rest,
+                edge_ke=material[0],
+                edge_kd=material[1],
+                custom_attributes={"vbd:edge_bending_yield_angle": 0.15},
+            )
         imported.particle_mass[:] = [0.0] * imported.particle_count
         histories = []
+        creases = []
         for builder in (imported, authored):
             builder.color()
             model = builder.finalize(device="cpu")
             np.testing.assert_allclose(model.vbd.tri_membrane_yield_strain.numpy(), 0.02)
             np.testing.assert_allclose(model.vbd.tri_membrane_plastic_stretch_bounds.numpy(), [(0.8, 1.1)] * 2)
-            solver = newton.solvers.SolverVBD(model, iterations=2)
+            np.testing.assert_allclose(model.vbd.edge_bending_yield_angle.numpy(), 0.15)
+            solver = newton.solvers.SolverVBD(model, iterations=2, particle_enable_bending_plasticity=True)
             state, other = model.state(), model.state()
             positions = state.particle_q.numpy()
             positions[:, 0] *= 1.2
+            positions[1, 2] += 0.5
             state.particle_q.assign(positions)
             solver.step(state, other, None, None, 0.1)
             histories.append(other.vbd.tri_membrane_plastic_metric.numpy())
+            creases.append(other.vbd.edge_plastic_angle.numpy())
 
         np.testing.assert_allclose(histories[0], histories[1], atol=2.0e-6)
         self.assertGreater(float(np.linalg.norm(histories[0] - (1.0, 0.0, 1.0))), 0.1)
+        np.testing.assert_allclose(creases[0], creases[1], atol=2.0e-6)
+        self.assertEqual(np.count_nonzero(np.abs(creases[0]) > 0.1), 1)
 
     def test_cloth_quad_mesh_is_triangulated(self):
         """Verify that import fan-triangulates quad faces to support n-gons."""
