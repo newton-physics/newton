@@ -44,3 +44,69 @@ def reset_islands(parent: wp.array[int]):
 def compress_islands(parent: wp.array[int]):
     i = wp.tid()
     parent[i] = island_root(parent, i)
+
+
+@wp.kernel
+def _connect_jobs(
+    start: int,
+    ids: wp.array[int],
+    left: wp.array[int],
+    right: wp.array[int],
+    last: wp.array[int],
+    parent: wp.array[int],
+):
+    i = start + wp.tid()
+    item = ids[i]
+    for side in range(2):
+        node = wp.where(side == 0, left[item], right[item])
+        if node >= 0:
+            previous = wp.atomic_exch(last, node, i)
+            if previous >= start:
+                union_islands(parent, previous, i)
+
+
+@wp.kernel
+def _job_keys(parent: wp.array[int], keys: wp.array[wp.int64], order: wp.array[int]):
+    i = wp.tid()
+    keys[i] = (wp.int64(island_root(parent, i)) << wp.int64(32)) | wp.int64(i)
+    order[i] = i
+
+
+@wp.func
+def island_run_end(keys: wp.array[wp.int64], i: int, stop: int):
+    """Return an exclusive end for the leader and empty ranges for its followers."""
+    if not keys:
+        return i + 1
+    root = keys[i] >> wp.int64(32)
+    if i > 0 and keys[i - 1] >> wp.int64(32) == root:
+        return i
+    end = i + 1
+    while end < stop and keys[end] >> wp.int64(32) == root:
+        end += 1
+    return end
+
+
+class IslandRuns:
+    """Group dependent pair jobs within each consecutive batch after endpoint edits.
+
+    Each component's smallest job ID lies in its own batch. Sorting by that
+    root and then job index keeps batch boundaries and execution order stable,
+    independent of which thread claimed an endpoint first.
+    """
+
+    def __init__(self, jobs, nodes, device):
+        self.last = wp.empty(nodes, dtype=int, device=device)
+        self.parent = wp.empty(jobs, dtype=int, device=device)
+        self.keys = wp.empty(2 * jobs, dtype=wp.int64, device=device)
+        self.order = wp.empty(2 * jobs, dtype=int, device=device)
+
+    def build(self, ids, left, right, batches):
+        """Build runs in place. Batches partition IDs in ascending (start, count) ranges."""
+        device = self.parent.device
+        n = len(self.parent)
+        self.last.fill_(-1)
+        wp.launch(reset_islands, dim=n, inputs=[self.parent], device=device)
+        for start, count in batches:
+            wp.launch(_connect_jobs, dim=count, inputs=[start, ids, left, right, self.last, self.parent], device=device)
+        wp.launch(_job_keys, dim=n, inputs=[self.parent, self.keys, self.order], device=device)
+        wp.utils.radix_sort_pairs(self.keys, self.order, n)

@@ -100,20 +100,6 @@ def _discard_contacts(
             valid[i] = 0
 
 
-@wp.kernel
-def _detach(
-    joints: wp.array[int],
-    parents: wp.array[int],
-    children: wp.array[int],
-    active: wp.array[int],
-    enabled: wp.array[bool],
-):
-    j = joints[wp.tid()]
-    a = parents[j]
-    if active[children[j]] == 0 or (a >= 0 and active[a] == 0):
-        enabled[j] = False
-
-
 def apply_membership(solver, state, active):
     """Update activity masks shared by the dynamics and constraint stages."""
     m = solver.model
@@ -182,13 +168,7 @@ def apply_membership(solver, state, active):
             device=m.device,
         )
     if solver._local_joints is not None:
-        joints = solver._local_joints.joints
-        wp.launch(
-            _detach,
-            dim=len(joints),
-            inputs=[joints, m.joint_parent, m.joint_child, solver._dynamics_body_active, m.joint_enabled],
-            device=m.device,
-        )
+        solver._local_joints.rebind(solver, state)
     return solver._slot_inserted
 
 

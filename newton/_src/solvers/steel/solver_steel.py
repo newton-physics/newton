@@ -4242,6 +4242,39 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
+    def set_local_joint_endpoints(self, state: State, endpoints: wp.array[wp.vec2i]) -> wp.array[wp.bool]:
+        """Reassign standalone D6 and revolute endpoints on the model device.
+
+        Call after applying membership and before collision. Each free endpoint
+        may move to another active free body in the same world. A link may move
+        within its own tree. World anchors stay fixed. The original joint frames,
+        drives, limits and collision exclusions remain in effect. Use a dedicated
+        model and author movable attachments with ``collision_filter_parent=False``.
+
+        Call once before capturing the solve or include the edits in the graph.
+        Invalid requests disable the joint and leave its previous endpoints in
+        place. Successful changes reset the joint coordinates and speeds. Set
+        ``model.joint_enabled`` explicitly to reattach a disabled joint.
+
+        Args:
+            state: Next input state.
+            endpoints: Parent and child body IDs per model joint. Only standalone
+                rows are read. Use -1 for a world anchor.
+
+        Returns:
+            Solver-owned success mask per model joint, overwritten by the next
+            call. Entries for tree joints are false.
+        """
+        if self._local_joints is None:
+            raise ValueError("Endpoint edits require standalone joints and local_d6=True")
+        if (
+            endpoints.dtype != wp.vec2i
+            or endpoints.shape != (self.model.joint_count,)
+            or endpoints.device != self.model.device
+        ):
+            raise ValueError("Expected one parent-child pair per joint on the model device")
+        return self._local_joints.rebind(self, state, endpoints)
+
     def set_articulation_activity(self, state: State, active: wp.array[wp.bool]) -> None:
         """Activate or remove prebuilt free bodies and complete articulation templates.
 

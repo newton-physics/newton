@@ -77,6 +77,22 @@ For an enabled joint with one angular axis, initialize its coordinate in
 ``state.joint_q`` to select the turn count. Keep motion below half a turn per
 step. Multi-axis rotations follow the principal inverse-kinematics branch.
 
+To reuse a gripper with a different product, call
+:meth:`~newton.solvers.SolverSteel.set_local_joint_endpoints` after membership
+edits and before collision. Supply a device array of parent and child pairs
+(``wp.vec2i``) indexed by model joint. The returned mask identifies accepted
+standalone joints. A free endpoint can switch to another active free body
+in its world. A tree endpoint can move within that tree. World anchors stay
+fixed. A rejected assignment disables that joint. Enable it again only
+after checking the returned mask.
+
+Endpoint edits modify the model. Use a dedicated model, author these joints
+with ``collision_filter_parent=False``, and initialize the endpoint schedule
+before capturing the solve or include the edits in the graph. The scheduler
+groups newly dependent joints within each existing color. Independent groups
+run in parallel. A long chain created within one color runs sequentially,
+so author permanent chains with their intended connections.
+
 Template activation
 ~~~~~~~~~~~~~~~~~~~
 

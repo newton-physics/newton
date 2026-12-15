@@ -10,6 +10,7 @@ from ...math import orthonormal_basis
 from ...sim import BodyFlags
 from ...sim.articulation import eval_angular_coordinates, eval_articulation_ik
 from ..constraint_schedule import color_constraints, constraint_islands
+from ..islands import IslandRuns, island_run_end
 from .kernels import propagate_link_pair
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -337,6 +338,68 @@ def _refine(
         blocks[i] = _factor(b)
 
 
+@wp.func
+def _allowed(
+    old: int, new: int, owners: wp.array[int], free: wp.array[int], world: wp.array[int], active: wp.array[int]
+):
+    if old < 0:
+        return new == old
+    if new < 0 or new >= owners.shape[0] or active[new] == 0:
+        return False
+    a = owners[old]
+    b = owners[new]
+    # The tree propagation plan and the same-tree closure classification
+    # remain valid when only independent free bodies change owners.
+    return b >= 0 and (a == b or (free[a] != 0 and free[b] != 0 and world[a] == world[b]))
+
+
+@wp.kernel
+def _rebind(
+    joints: wp.array[int],
+    endpoints: wp.array[wp.vec2i],
+    owners: wp.array[int],
+    free: wp.array[int],
+    world: wp.array[int],
+    active: wp.array[int],
+    starts: wp.array[int],
+    dofs: wp.array[int],
+    parents: wp.array[int],
+    children: wp.array[int],
+    enabled: wp.array[bool],
+    q: wp.array[float],
+    qd: wp.array[float],
+    accepted: wp.array[bool],
+):
+    j = joints[wp.tid()]
+    a = parents[j]
+    b = children[j]
+    if endpoints:
+        new_a = endpoints[j][0]
+        new_b = endpoints[j][1]
+        ok = (
+            new_a != new_b
+            and _allowed(a, new_a, owners, free, world, active)
+            and _allowed(b, new_b, owners, free, world, active)
+        )
+        accepted[j] = ok
+        if ok:
+            if a == new_a and b == new_b:
+                return
+            parents[j] = new_a
+            children[j] = new_b
+        else:
+            enabled[j] = False
+    elif active[b] == 0 or (a >= 0 and active[a] == 0):
+        enabled[j] = False
+    else:
+        return
+    # A new occupant must not inherit the last attachment's turn count.
+    for k in range(starts[j], starts[j + 1]):
+        q[k] = 0.0
+    for k in range(dofs[j], dofs[j + 1]):
+        qd[k] = 0.0
+
+
 @wp.kernel
 def _mark_endpoints(
     joints: wp.array[int],
@@ -388,6 +451,9 @@ def _apply(
 @wp.kernel
 def _solve(
     start: int,
+    stop: int,
+    keys: wp.array[wp.int64],
+    order: wp.array[int],
     blocks: wp.array[_Block],
     lower: wp.array[float],
     upper: wp.array[float],
@@ -406,89 +472,97 @@ def _solve(
     impulses: wp.array2d[float],
     accumulated: wp.array[wp.spatial_vector],
 ):
-    i = start + wp.tid()
-    b = blocks[i]
-    if b.child < 0:
-        return
-    va = _load(b.parent, velocity)
-    vb = _load(b.child, velocity)
-    delta = wp.spatial_vector()
-    previous = accumulated[i]
-    # Scalar stops on the free axes. The locked block corrects their coupled motion.
-    applied = motor[i]
-    reaction = reactions[i]
-    for r in range(b.locked, 6):
-        axis = b.first + r - b.locked
-        speed = wp.dot(b.ja[r], va) + wp.dot(b.jb[r], vb)
-        inv = b.factor[r, r]
-        if biased and inv > 0.0:
-            # Backward Euler at the velocity after the incremental motor impulse.
-            change = (b.drive[r] - b.softness[r] * speed - applied[r]) * inv / (inv + b.softness[r])
-            cap = effort[axis] * dt
-            total = wp.clamp(applied[r] + change, -cap, cap)
-            step = total - applied[r]
-            applied[r] = total
-            va += b.ra[r] * step
-            vb += b.rb[r] * step
-            speed += step / inv
-            delta[r] = step
-            # Passive impedance and feed-forward loads are independent of drive saturation.
-            force_step = (b.preload[r] - b.resistance[r] * speed - reaction.passive[r]) * inv / (inv + b.resistance[r])
-            reaction.passive[r] += force_step
-            va += b.ra[r] * force_step
-            vb += b.rb[r] * force_step
-            speed += force_step / inv
-            delta[r] += force_step
-        if use_friction and inv > 0.0:
-            bound = dt * wp.max(friction[axis], 0.0)
-            drag = wp.clamp(reaction.friction[r] - speed * inv, -bound, bound)
-            change_drag = drag - reaction.friction[r]
-            reaction.friction[r] = drag
-            va += b.ra[r] * change_drag
-            vb += b.rb[r] * change_drag
-            speed += change_drag / inv
-            delta[r] += change_drag
-        if use_speed_limit and inv > 0.0:
-            bound = wp.max(speed_limit[axis], 0.0)
-            unconstrained = speed - reaction.speed[r] / inv
-            correction = (wp.clamp(unconstrained, -bound, bound) - speed) * inv
-            reaction.speed[r] += correction
-            va += b.ra[r] * correction
-            vb += b.rb[r] * correction
-            speed += correction / inv
-            delta[r] += correction
-        if limits:
-            lo = lower[axis] - b.coord[r]
-            hi = upper[axis] - b.coord[r]
-            gain = wp.where(biased, beta, 0.0)
-            vmin = wp.where(lo > 0.0, lo * gain, lo) / dt
-            vmax = wp.where(hi < 0.0, hi * gain, hi) / dt
-            updated = wp.max(0.0, previous[r] + (vmin - speed) * inv) + wp.min(0.0, previous[r] + (vmax - speed) * inv)
-            step = updated - previous[r]
-            previous[r] = updated
-            va += b.ra[r] * step
-            vb += b.rb[r] * step
-            delta[r] += step
-    reactions[i] = reaction
-    motor[i] = applied
-    for r in range(b.locked):
-        val = -wp.dot(b.ja[r], va) - wp.dot(b.jb[r], vb)
-        if biased:
-            val -= b.bias[r]
-        for c in range(r):
-            val -= b.factor[r, c] * delta[c]
-        delta[r] = val
-    for k in range(b.locked):
-        r = b.locked - 1 - k
-        val = delta[r] * b.factor[r, r]
-        for c in range(r + 1, b.locked):
-            val -= b.factor[c, r] * delta[c]
-        delta[r] = val
-        va += b.ra[r] * val
-        vb += b.rb[r] * val
-    accumulated[i] = previous
-    _apply(b.parent, va, wp.transpose(b.ja) * delta, velocity, impulses)
-    _apply(b.child, vb, wp.transpose(b.jb) * delta, velocity, impulses)
+    first = start + wp.tid()
+    for cursor in range(first, island_run_end(keys, first, stop)):
+        i = cursor
+        if order:
+            i = order[cursor]
+        b = blocks[i]
+        if b.child < 0:
+            continue
+        va = _load(b.parent, velocity)
+        vb = _load(b.child, velocity)
+        delta = wp.spatial_vector()
+        previous = accumulated[i]
+        # Scalar stops on the free axes. The locked block corrects their coupled motion.
+        applied = motor[i]
+        reaction = reactions[i]
+        for r in range(b.locked, 6):
+            axis = b.first + r - b.locked
+            speed = wp.dot(b.ja[r], va) + wp.dot(b.jb[r], vb)
+            inv = b.factor[r, r]
+            if biased and inv > 0.0:
+                # Backward Euler at the velocity after the incremental motor impulse.
+                change = (b.drive[r] - b.softness[r] * speed - applied[r]) * inv / (inv + b.softness[r])
+                cap = effort[axis] * dt
+                total = wp.clamp(applied[r] + change, -cap, cap)
+                step = total - applied[r]
+                applied[r] = total
+                va += b.ra[r] * step
+                vb += b.rb[r] * step
+                speed += step / inv
+                delta[r] = step
+                # Passive impedance and feed-forward loads are independent of drive saturation.
+                force_step = (
+                    (b.preload[r] - b.resistance[r] * speed - reaction.passive[r]) * inv / (inv + b.resistance[r])
+                )
+                reaction.passive[r] += force_step
+                va += b.ra[r] * force_step
+                vb += b.rb[r] * force_step
+                speed += force_step / inv
+                delta[r] += force_step
+            if use_friction and inv > 0.0:
+                bound = dt * wp.max(friction[axis], 0.0)
+                drag = wp.clamp(reaction.friction[r] - speed * inv, -bound, bound)
+                change_drag = drag - reaction.friction[r]
+                reaction.friction[r] = drag
+                va += b.ra[r] * change_drag
+                vb += b.rb[r] * change_drag
+                speed += change_drag / inv
+                delta[r] += change_drag
+            if use_speed_limit and inv > 0.0:
+                bound = wp.max(speed_limit[axis], 0.0)
+                unconstrained = speed - reaction.speed[r] / inv
+                correction = (wp.clamp(unconstrained, -bound, bound) - speed) * inv
+                reaction.speed[r] += correction
+                va += b.ra[r] * correction
+                vb += b.rb[r] * correction
+                speed += correction / inv
+                delta[r] += correction
+            if limits:
+                lo = lower[axis] - b.coord[r]
+                hi = upper[axis] - b.coord[r]
+                gain = wp.where(biased, beta, 0.0)
+                vmin = wp.where(lo > 0.0, lo * gain, lo) / dt
+                vmax = wp.where(hi < 0.0, hi * gain, hi) / dt
+                updated = wp.max(0.0, previous[r] + (vmin - speed) * inv) + wp.min(
+                    0.0, previous[r] + (vmax - speed) * inv
+                )
+                step = updated - previous[r]
+                previous[r] = updated
+                va += b.ra[r] * step
+                vb += b.rb[r] * step
+                delta[r] += step
+        reactions[i] = reaction
+        motor[i] = applied
+        for r in range(b.locked):
+            val = -wp.dot(b.ja[r], va) - wp.dot(b.jb[r], vb)
+            if biased:
+                val -= b.bias[r]
+            for c in range(r):
+                val -= b.factor[r, c] * delta[c]
+            delta[r] = val
+        for k in range(b.locked):
+            r = b.locked - 1 - k
+            val = delta[r] * b.factor[r, r]
+            for c in range(r + 1, b.locked):
+                val -= b.factor[c, r] * delta[c]
+            delta[r] = val
+            va += b.ra[r] * val
+            vb += b.rb[r] * val
+        accumulated[i] = previous
+        _apply(b.parent, va, wp.transpose(b.ja) * delta, velocity, impulses)
+        _apply(b.child, vb, wp.transpose(b.jb) * delta, velocity, impulses)
 
 
 class LocalD6:
@@ -513,6 +587,8 @@ class LocalD6:
         islands = constraint_islands(resources)
         ordered = []
         self.schedule = []
+        self.runs = None
+        self.accepted = None
         for group in groups:
             trees = {}
             for art in sorted({art for i in group for art in resources[i] if art >= 0}):
@@ -544,6 +620,40 @@ class LocalD6:
 
         self.reactions = wp.empty(len(indices), dtype=_AxisImpulses, device=m.device)
         self.motor = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
+
+    def rebind(self, s, state, endpoints=None):
+        """Edit endpoints or, without targets, detach joints incident to inactive bodies."""
+        m = s.model
+        if endpoints is not None and self.runs is None:
+            self.runs = IslandRuns(len(self.joints), m.body_count, m.device)
+            self.accepted = wp.zeros(m.joint_count, dtype=bool, device=m.device)
+        wp.launch(
+            _rebind,
+            dim=len(self.joints),
+            inputs=[
+                self.joints,
+                endpoints,
+                s._body_to_articulation,
+                s._is_free_rigid,
+                s._articulation_model_world,
+                s._dynamics_body_active,
+                m.joint_q_start,
+                m.joint_qd_start,
+                m.joint_parent,
+                m.joint_child,
+                m.joint_enabled,
+                state.joint_q,
+                state.joint_qd,
+                self.accepted,
+            ],
+            device=m.device,
+        )
+        if endpoints is None:
+            return None
+        self.runs.build(
+            self.joints, m.joint_parent, m.joint_child, ((start, count) for start, count, _ in self.schedule)
+        )
+        return self.accepted
 
     def prepare(self, s, state, control, dt):
         m = s.model
@@ -678,6 +788,9 @@ class LocalD6:
                 dim=count,
                 inputs=[
                     start,
+                    start + count,
+                    self.runs.keys if self.runs is not None else None,
+                    self.runs.order if self.runs is not None else None,
                     self.blocks,
                     m.joint_limit_lower,
                     m.joint_limit_upper,

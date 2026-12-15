@@ -10,8 +10,13 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.constraint_schedule import color_constraints, get_constraint_coloring_kernel
+from newton._src.solvers.constraint_schedule import (
+    color_constraints,
+    constraint_islands,
+    get_constraint_coloring_kernel,
+)
 from newton._src.solvers.grid_coloring import GridColoring
+from newton._src.solvers.islands import IslandRuns
 from newton.solvers import SolverSteel
 from newton.solvers.experimental import slots
 
@@ -134,6 +139,127 @@ class TestSteelLargeWorld(unittest.TestCase):
         m.joint_enabled.assign(enabled)
         s.step(a, z, ctrl, None, 0.01)
         np.testing.assert_allclose(z.body_qd.numpy(), 0.0, atol=1e-7)
+
+    def test_endpoint_islands(self):
+        """Components must remain deterministic and separate across color boundaries."""
+        rng = np.random.default_rng(365)
+        sizes = (1536, 1024, 512)
+        count = sum(sizes)
+        nodes = 2048
+        ids = rng.permutation(count).astype(np.int32)
+        edges = rng.integers(0, nodes, (count, 2), dtype=np.int32)
+        edges[::4, 0] = -1
+        edges[1::5, 0] = 0
+        batches = []
+        expected = []
+        start = 0
+        for n in sizes:
+            batches.append((start, n))
+            pairs = edges[ids[start : start + n]]
+            roots = constraint_islands(pairs)
+            groups = {}
+            for i, (_, right) in enumerate(pairs, start):
+                groups.setdefault(roots[right], []).append(i)
+            expected.extend((group[0], job) for group in groups.values() for job in group)
+            start += n
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                schedule = IslandRuns(count, nodes, device)
+                inputs = [wp.array(a, dtype=int, device=device) for a in (ids, edges[:, 0], edges[:, 1])]
+                schedule.build(*inputs, batches)
+                keys = schedule.keys.numpy()[:count]
+                order = schedule.order.numpy()[:count]
+                np.testing.assert_array_equal(np.column_stack((keys >> 32, order)), expected)
+
+    def test_retarget(self):
+        """Rewire independent welds into a chain. Only the linked bodies should share the applied force."""
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                self._check_retarget(device)
+
+    def _check_retarget(self, device):
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(6):
+            b.add_shape_sphere(b.add_body(), radius=0.1)
+        for i in (0, 2, 4):
+            b.add_joint_d6(i, i + 1, linear_axes=[], angular_axes=[], collision_filter_parent=False)
+        m = b.finalize(device=device)
+        solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True, iterations=32)
+        state, out = m.state(), m.state()
+        f = np.zeros((6, 6), np.float32)
+        f[0, 0] = m.body_mass.numpy()[0]
+        state.body_f.assign(f)
+        pairs = wp.zeros(m.joint_count, dtype=wp.vec2i, device=device)
+        control = m.control()
+        data = np.zeros((m.joint_count, 2), dtype=np.int32)
+        data[-3:] = [[0, 1], [2, 3], [4, 5]]
+        pairs.assign(data)
+
+        def step():
+            status = solver.set_local_joint_endpoints(state, pairs)
+            solver.step(state, out, control, None, 0.01)
+            return status
+
+        result = step()
+        if device.is_cuda:
+            with wp.ScopedCapture(device=device) as graph:
+                result = step()
+        for chain in (True, False, True):
+            data[-3:] = [[0, 1], [2, 3], [1, 2]] if chain else [[0, 1], [2, 3], [4, 5]]
+            pairs.assign(data)
+            if device.is_cuda:
+                wp.capture_launch(graph.graph)
+            else:
+                result = step()
+            np.testing.assert_array_equal(result.numpy()[-3:], True)
+            count = 4 if chain else 2
+            expected = np.zeros(6)
+            expected[:count] = 0.01 / count
+            np.testing.assert_allclose(out.body_qd.numpy()[:, 0], expected, atol=2e-6)
+        data[-3:] = [[1, 1], [2, 6], [-1, 3]]
+        pairs.assign(data)
+        result = step()
+        np.testing.assert_array_equal(result.numpy()[-3:], False)
+        np.testing.assert_array_equal(m.joint_enabled.numpy()[-3:], False)
+
+    def test_retarget_gripper(self):
+        """Reattach a robot to another product and discard hinge turns when the product is recycled."""
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                link = b.add_link()
+                b.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+                b.add_articulation([b.add_joint_revolute(-1, link, axis=(0.0, 0.0, 1.0))])
+                for _ in range(2):
+                    b.add_shape_sphere(b.add_body(), radius=0.1)
+                j = b.add_joint_d6(
+                    link, 1, angular_axes=[b.JointDofConfig(axis=(1.0, 0.0, 0.0))], collision_filter_parent=False
+                )
+                m = b.finalize(device=device)
+                solver = SolverSteel(m, local_d6=True, articulated_contact_response="propagation")
+                state, out = m.state(), m.state()
+                forces = np.zeros((3, 6), np.float32)
+                forces[2, 5] = 1.0
+                state.body_f.assign(forces)
+                targets = wp.full(m.joint_count, wp.vec2i(link, 2), dtype=wp.vec2i, device=device)
+                status = solver.set_local_joint_endpoints(state, targets)
+                self.assertTrue(status.numpy()[j])
+                solver.step(state, out, None, None, 0.01)
+                speed = 0.01 / m.body_inertia.numpy()[[link, 2], 2, 2].sum()
+                np.testing.assert_allclose(out.body_qd.numpy()[:, 5], [speed, 0.0, speed], rtol=1e-3)
+                angle = state.joint_q.numpy().copy()
+                angle[-1] = 4.0 * np.pi
+                state.joint_q.assign(angle)
+                mask = wp.array([True, True, False], dtype=bool, device=device)
+                solver.set_articulation_activity(state, mask)
+                self.assertFalse(m.joint_enabled.numpy()[j])
+                self.assertEqual(state.joint_q.numpy()[-1], 0.0)
+                self.assertFalse(solver.set_local_joint_endpoints(state, targets).numpy()[j])
+                targets.fill_(wp.vec2i(1, 2))
+                mask.fill_(True)
+                solver.set_articulation_activity(state, mask)
+                self.assertFalse(solver.set_local_joint_endpoints(state, targets).numpy()[j])
+                self.assertEqual(m.joint_parent.numpy()[j], link)
 
     def test_hinge_turns(self):
         """A full revolution at the drive target should produce no restoring torque."""
