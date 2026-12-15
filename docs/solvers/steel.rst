@@ -35,6 +35,12 @@ Budget contacts separately from joint rows. Call
 :meth:`~newton.solvers.SolverSteel.check_constraint_capacity` after a trial
 run. A full contact buffer can also indicate truncation in collision detection.
 
+Enable ``enable_joint_limits=True`` for mechanical stops. A finite
+``joint_limit_activation_gap`` avoids reserving rows for distant stops.
+Choose a gap that covers the fastest joint travel in one step, in radians
+or metres as appropriate. Joint velocity limits are a separate option
+(``enable_joint_velocity_limits``).
+
 A world with at least 64 free bodies can keep their velocities outside the
 dense response when rigid-body velocity limits are absent. Wide colors use
 multiple CUDA blocks in large worlds. A serial tail handles excess colors.

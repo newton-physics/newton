@@ -44,6 +44,50 @@ class TestSteelLargeWorld(unittest.TestCase):
         solver.step(a, z, None, None, 0.01)
         np.testing.assert_allclose(z.body_qd.numpy()[1:, 2], -0.0981, atol=1e-5)
 
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_compact_limit_sweeps(self):
+        """Each world's tree ranges follow the current rows across replays."""
+        scene = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(128):
+            body = scene.add_link()
+            scene.add_shape_sphere(body, radius=0.1)
+            scene.add_articulation(
+                [scene.add_joint_prismatic(-1, body, axis=newton.Axis.X, limit_lower=-0.1, limit_upper=0.1)]
+            )
+        for _ in range(64):
+            scene.add_shape_sphere(scene.add_body(), radius=0.1)
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.replicate(scene, 2)
+        m = builder.finalize(device="cuda:0")
+        solver = SolverSteel(
+            m,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            articulation_constraint_max=128,
+            enable_joint_limits=True,
+            joint_limit_activation_gap=0.01,
+            cfm=0.0,
+        )
+        self.assertIsNotNone(solver._limit_ends)
+        a, z = m.state(), m.state()
+        q = a.joint_q.numpy()
+        qd = a.joint_qd.numpy()
+        rows = np.flatnonzero(m.joint_type.numpy() == int(newton.JointType.PRISMATIC))
+        pos = m.joint_q_start.numpy()[rows]
+        vel = m.joint_qd_start.numpy()[rows]
+        solver.step(a, z, None, None, 0.01)
+        with wp.ScopedCapture() as cap:
+            solver.step(a, z, None, None, 0.01)
+        for shift in (0, 1, 2):
+            sign = (np.arange(len(rows)) + shift) % 3 - 1
+            q[pos] = 0.1 * sign
+            qd[vel] = np.where(sign == 0, 0.25, sign)
+            a.joint_q.assign(q)
+            a.joint_qd.assign(qd)
+            wp.capture_launch(cap.graph)
+            solver.check_constraint_capacity()
+            np.testing.assert_allclose(z.joint_qd.numpy()[vel], np.where(sign == 0, 0.25, 0.0), atol=2e-5)
+
     def test_frequency_response(self):
         """Match the unsplit frequency law across different masses and timesteps."""
         b = newton.ModelBuilder()

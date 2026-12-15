@@ -381,6 +381,49 @@ def _frequency_weights(
     return lo / (damping + lo), a / (1.0 + a)
 
 
+@wp.kernel(enable_backward=False)
+def _sweep_articulation_limits(
+    arts: wp.array[int],
+    worlds: wp.array[int],
+    offsets: wp.array[int],
+    dofs: wp.array[int],
+    starts: wp.array[int],
+    ends: wp.array[int],
+    jacobian: wp.array3d[float],
+    response: wp.array3d[float],
+    rhs: wp.array2d[float],
+    diagonal: wp.array2d[float],
+    relaxation: float,
+    impulses: wp.array2d[float],
+    velocity: wp.array[float],
+):
+    """Sweep ordered unilateral rows on disjoint articulation velocity ranges."""
+    i = wp.tid()
+    art = arts[i]
+    world = worlds[art]
+    offset = offsets[art]
+    start = starts[art]
+    if offset < 0:
+        return
+    first = int(0)
+    if i > 0 and worlds[arts[i - 1]] == world:
+        first = ends[arts[i - 1]]
+    stop = wp.min(ends[art], rhs.shape[1])
+    for row in range(first, stop):
+        denom = diagonal[world, row]
+        if denom <= 0.0:
+            continue
+        jv = float(0.0)
+        for k in range(dofs[art]):
+            jv += jacobian[world, row, offset + k] * velocity[start + k]
+        old = impulses[world, row]
+        updated = wp.max(0.0, old + relaxation * (-(jv + rhs[world, row]) / denom))
+        if updated != old:
+            impulses[world, row] = updated
+            for k in range(dofs[art]):
+                velocity[start + k] = velocity[start + k] + response[world, row, offset + k] * (updated - old)
+
+
 @wp.kernel
 def _set_frequency_bias(
     counts: wp.array[int],
@@ -10627,12 +10670,13 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _init_ordered_rows(self, model: Model) -> None:
         """Build the per-world element lists that order row reservations.
 
-        Mimic and loop-closure rows are always reserved in element order; the other families only with
-        ``deterministic=RUN_TO_RUN``.
+        Mimic and loop-closure rows always use element order, as do position limits
+        swept per articulation. Other families use it with ``deterministic=RUN_TO_RUN``.
         """
         device = model.device
         self._row_cursor = wp.zeros(1, dtype=wp.int32, device=device)
         self._articulation_world_index = None
+        self._limit_ends = None
         self._mimic_world_index = None
         self._connect_world_index = None
         self._rigid_velocity_limit_world_index = None
@@ -10666,12 +10710,32 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._mimic_world_index = world_index(self._mimic_world.numpy())
         if self._connect_count:
             self._connect_world_index = world_index(self._connect_world.numpy())
+        # With only position limits in the internal phase, articulation
+        # ranges are independent. Reserve in tree order once per step.
+        parallel_limits = (
+            self._compact_free
+            and device.is_cuda
+            and self._enable_joint_limits
+            and self._joint_limit_sizes
+            and self._max_world_dofs >= 128
+            and not (
+                self._connect_count
+                or self._mimic_count
+                or self._has_drive_rows
+                or self._joint_friction_warp_kernels
+                or self._distance_limit_count
+            )
+            and self._row_schedule == "interleaved"
+        )
+        if self._ordered_rows or parallel_limits:
+            art_world = self._art_to_world.numpy()
+            self._articulation_world_index = world_index(art_world)
+            cursor_size = max(len(art_world), cursor_size)
+            if parallel_limits:
+                self._limit_ends = wp.empty(len(art_world), dtype=int, device=device)
         if not self._ordered_rows:
             self._row_cursor = wp.zeros(cursor_size, dtype=wp.int32, device=device)
             return
-        art_world = self._art_to_world.numpy()
-        self._articulation_world_index = world_index(art_world)
-        cursor_size = max(len(art_world), cursor_size)
         if self._free_rigid_body_count:
             body_art = self._body_to_articulation.numpy()[self._free_rigid_body_indices.numpy()]
             self._rigid_velocity_limit_world_index = world_index(
@@ -11112,7 +11176,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         if sleeping is not None and sleeping.skip_constraints:
             distance_active = sleeping.art_awake
         if limit_sizes or self._distance_limit_count:
-            self._reserve_rows(self._articulation_world_index, self._slot_counter, launch_limits)
+            self._reserve_rows(
+                self._articulation_world_index, self._slot_counter, launch_limits, ordered=self._limit_ends is not None
+            )
+            if self._limit_ends is not None:
+                wp.copy(self._limit_ends, self._row_cursor, count=len(self._limit_ends))
 
         joint_friction = self._joint_friction_total if self._joint_friction_load_active else model.joint_friction
 
@@ -13619,7 +13687,28 @@ class SolverSteel(SolverBase, CouplingInterface):
         )
         wpb = _PROPAGATION_WORLDS_PER_BLOCK
         for iteration in range(iteration_offset, iteration_offset + iterations):
-            if has_internal_rows and not contact_then_internal:
+            if self._limit_ends is not None:
+                arts = self._articulation_world_index[1]
+                wp.launch(
+                    _sweep_articulation_limits,
+                    dim=len(arts),
+                    inputs=[
+                        arts,
+                        self._art_to_world,
+                        self._articulation_world_dof_offset,
+                        self._articulation_response_dof_count,
+                        self._articulation_dof_start,
+                        self._limit_ends,
+                        self._J_world,
+                        self._Y_world,
+                        rhs,
+                        self._diag,
+                        self._relaxation,
+                    ],
+                    outputs=[self._impulses, self._v_out],
+                    device=model.device,
+                )
+            elif has_internal_rows and not contact_then_internal:
                 phase(3, iteration_offset=iteration)
             if not self._propagation_only_sizes or self._has_dense_contact_candidates:
                 phase(4, iteration_offset=iteration)
