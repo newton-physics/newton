@@ -14,7 +14,6 @@ import warp as wp
 
 from ...geometry import ParticleFlags
 from ...sim import BodyFlags, JointType, Model
-from ...utils.deprecation import warn_deprecation
 
 if TYPE_CHECKING:
     from ...sim import Control, State
@@ -29,6 +28,8 @@ def _types_compatible(current, value) -> bool:
             and value.ndim == current.ndim
             and value.device == current.device
         )
+    if isinstance(current, Model.AttributeNamespace):
+        return isinstance(value, Model.AttributeNamespace)
     if isinstance(current, np.ndarray):
         return isinstance(value, np.ndarray) and value.dtype == current.dtype and value.ndim == current.ndim
     if isinstance(current, float) and isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -61,26 +62,55 @@ def _type_summary(value) -> str:
 class _AttributeNamespaceView(Model.AttributeNamespace):
     """Copy-on-write namespace overlay used by model views."""
 
-    def __init__(self, parent: Model.AttributeNamespace, view: ModelView) -> None:
-        super().__init__(object.__getattribute__(parent, "_name"))
+    _INTERNAL = frozenset({"_name", "_deprecated_aliases", "_parent_namespace", "_view_ref", "_raw_value"})
+
+    def __init__(self, parent: Model.AttributeNamespace, view: ModelView, name: str) -> None:
+        super().__init__(name)
         object.__setattr__(self, "_parent_namespace", parent)
         object.__setattr__(self, "_view_ref", weakref.ref(view))
         for name, (getter, message) in parent._deprecated_aliases.items():
             spec = view.parent._attribute_spec(f"{self._name}:{name}")
             view_getter = (
-                partial(getattr, view, spec.alias_of) if spec is not None and spec.alias_of is not None else getter
+                partial(getattr, weakref.proxy(view), spec.alias_of)
+                if spec is not None and spec.alias_of is not None
+                else getter
             )
             self._add_deprecated_alias(name, view_getter, message)
 
-    def __getattr__(self, name: str):
-        if name in self._deprecated_aliases:
-            getter, message = self._deprecated_aliases[name]
-            warn_deprecation(message)
-            return getter()
-        try:
+    def _raw_value(self, name: str):
+        """Read a member in the projection's source row order."""
+        members = vars(self)
+        if name in members:
+            return members[name]
+        if name in members["_deprecated_aliases"]:
             return super().__getattr__(name)
-        except AttributeError:
-            return getattr(object.__getattribute__(self, "_parent_namespace"), name)
+        return getattr(members["_parent_namespace"], name)
+
+    def __getattribute__(self, name: str):
+        if name in _AttributeNamespaceView._INTERNAL or name in Model.AttributeNamespace.__dict__:
+            return object.__getattribute__(self, name)
+        view = self._view_ref()
+        full_name = f"{self._name}:{name}"
+        spec = view.parent._attribute_spec(full_name) if view is not None else None
+        # Registered attributes may start with an underscore. Keep other private members local.
+        if name.startswith("_") and spec is None:
+            return object.__getattribute__(self, name)
+        value = self._raw_value(name)
+        if isinstance(value, (wp.array, np.ndarray, list)):
+            if view is None:
+                raise ReferenceError("Keep the ModelView alive while using its namespace arrays.")
+            return view._count_limited_attribute(full_name, value, spec)
+        return value
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in _AttributeNamespaceView._INTERNAL:
+            raise AttributeError(f"Cannot override namespace member {name!r}")
+        super().__setattr__(name, value)
+        view = self._view_ref()
+        if view is not None and view._namespaces.get(self._name) is self:
+            if name.startswith("_") and view.parent._attribute_spec(f"{self._name}:{name}") is None:
+                return
+            view._overrides[self._name] = view._namespaces.pop(self._name)
 
 
 class ModelView:
@@ -89,7 +119,7 @@ class ModelView:
     Attribute access falls back to the parent Model for anything not explicitly
     overridden on this view.  This allows coupled solvers to present a per-solver
     "model" (e.g. with zeroed masses for non-owned bodies) without duplicating
-    the full Model.
+    the full Model. Keep the view alive while using its namespace arrays or aliases.
 
     Default shape contact pairs and their summaries use the parent Model's
     finalized collision topology. To change the view's pairs, assign
@@ -111,28 +141,28 @@ class ModelView:
         object.__setattr__(self, "_name", name)
         object.__setattr__(self, "_overrides", {})
         object.__setattr__(self, "_cache", {})
+        object.__setattr__(self, "_namespaces", {})
 
     # ------------------------------------------------------------------
     # Attribute delegation
     # ------------------------------------------------------------------
 
     def __getattr__(self, name: str):
-        parent = object.__getattribute__(self, "_parent")
+        parent = self._parent
+        overrides = self._overrides
+        value = overrides[name] if name in overrides else getattr(parent, name)
+        if isinstance(value, Model.AttributeNamespace):
+            if name in overrides:
+                return value
+            namespaces = self._namespaces
+            if name not in namespaces or namespaces[name]._parent_namespace is not value:
+                namespaces[name] = _AttributeNamespaceView(value, self, name)
+            return namespaces[name]
+
         spec = parent._attribute_spec(name)
         if spec is not None and spec.alias_of is not None:
-            getattr(parent, name)  # Validate availability and emit the deprecation warning.
             return getattr(self, spec.alias_of)
-
-        overrides = object.__getattribute__(self, "_overrides")
-        if name in overrides:
-            return self._count_limited_attribute(name, overrides[name])
-        value = getattr(parent, name)
-        if isinstance(value, Model.AttributeNamespace) and value._deprecated_aliases:
-            cache = object.__getattribute__(self, "_cache")
-            if name not in cache:
-                cache[name] = _AttributeNamespaceView(value, self)
-            return cache[name]
-        return self._count_limited_attribute(name, value)
+        return self._count_limited_attribute(name, value, spec)
 
     def __setattr__(self, name: str, value) -> None:
         if name == "shape_contact_pair_count":
@@ -169,6 +199,12 @@ class ModelView:
                     f"ModelView {self.name!r} override for {name!r}: expected "
                     f"{_type_summary(current)}, got {_type_summary(value)}"
                 )
+        if isinstance(value, Model.AttributeNamespace) and (
+            not isinstance(value, _AttributeNamespaceView) or value._view_ref() is not self
+        ):
+            value = _AttributeNamespaceView(value, self, name)
+        if isinstance(value, Model.AttributeNamespace):
+            self._namespaces.pop(name, None)
         if name.endswith("_count") or name == "shape_contact_pairs":
             object.__getattribute__(self, "_cache").clear()
         object.__getattribute__(self, "_overrides")[name] = value
@@ -177,6 +213,8 @@ class ModelView:
         overrides = object.__getattribute__(self, "_overrides")
         if name in overrides:
             del overrides[name]
+            self._namespaces.pop(name, None)
+            self._cache.clear()
         else:
             raise AttributeError(f"ModelView '{self._name}' has no override '{name}'")
 
@@ -218,10 +256,8 @@ class ModelView:
         attrs = list(overrides.keys())
         return f"ModelView('{self.name}', overrides={attrs})"
 
-    def _count_limited_attribute(self, name: str, value):
+    def _count_limited_attribute(self, name: str, value, spec):
         """Return *value* sliced to the view-local frequency count when needed."""
-        parent = object.__getattribute__(self, "_parent")
-        spec = parent._attribute_spec(name)
         if spec is None or spec.compaction_policy == "passthrough":
             return value
 
@@ -233,7 +269,11 @@ class ModelView:
                 self._attribute_frequency_count(spec.frequency),
             )
 
-        if not isinstance(value, (wp.array, np.ndarray)):
+        if not isinstance(value, (wp.array, np.ndarray)) and not (
+            isinstance(value, list)
+            and spec.compaction_policy == "generic"
+            and (":" in name or spec.assignment in (Model.AttributeAssignment.STATE, Model.AttributeAssignment.CONTROL))
+        ):
             return value
 
         if spec.compaction_policy == "start":
@@ -253,24 +293,22 @@ class ModelView:
                 self._attribute_frequency_count(spec.frequency),
             )
 
-        count = self._frequency_count_for_attribute(name)
-        if count is None or value.shape[0] == count:
-            return value
-        if value.shape[0] < count:
-            raise ValueError(f"ModelView '{self.name}' has {name} with length {value.shape[0]}, below count {count}")
-        return value[:count]
-
-    def _frequency_count_for_attribute(self, name: str) -> int | None:
-        """Return the view-local count associated with a model attribute."""
-        parent = object.__getattribute__(self, "_parent")
-        spec = parent._attribute_spec(name)
-        if spec is None or spec.compaction_policy not in {"generic", "end", "range_start"}:
-            return None
         try:
-            count = self._attribute_frequency_count(spec.frequency)
+            count = self._attribute_frequency_count(spec.frequency) * spec.row_width
         except KeyError:
-            return None
-        return count * spec.row_width
+            return value
+        if len(value) == count:
+            return value
+        if len(value) < count:
+            raise ValueError(f"ModelView '{self.name}' has {name} with length {len(value)}, below count {count}")
+        if isinstance(value, list):
+            return value[:count]
+        cache_key = ("prefix", name)
+        cached = self._cache.get(cache_key)
+        if cached is None or cached[0] is not value or cached[1] != count:
+            cached = (value, count, value[:count])
+            self._cache[cache_key] = cached
+        return cached[2]
 
     def _count_limited_world_start(self, name: str, value, count: int):
         """Return a world-start array whose offsets do not exceed *count*."""
@@ -393,15 +431,7 @@ class ModelView:
         """Delegate custom attribute creation with this view as the model."""
         from ...sim import Model  # noqa: PLC0415
 
-        # State and Control templates may still have rows from a more distant ancestor view.
-        Model._add_custom_attributes(
-            self,
-            destination,
-            assignment,
-            requires_grad,
-            clone_arrays,
-            frequency_limits={Model.AttributeFrequency.JOINT: self.joint_count},
-        )
+        Model._add_custom_attributes(self, destination, assignment, requires_grad, clone_arrays)
 
     # ------------------------------------------------------------------
     # Helpers for common overrides
@@ -421,17 +451,23 @@ class ModelView:
         if ":" in name:
             namespace_name, name = name.split(":", 1)
             parent = getattr(parent, namespace_name)
-            namespace = overrides.get(namespace_name) or self._cache.pop(namespace_name, None) or parent
-            if not isinstance(namespace, _AttributeNamespaceView) or namespace._view_ref() is not self:
-                namespace = _AttributeNamespaceView(namespace, self)
+            namespace = getattr(self, namespace_name)
             overrides[namespace_name] = namespace
             source = namespace
             overrides = vars(namespace)
 
         array = overrides.get(name)
-        if array is None or _arrays_overlap(array, getattr(parent, name)):
-            array = wp.clone(getattr(source, name) if array is None else array)
+        if array is None:
+            value = source._raw_value(name) if isinstance(source, _AttributeNamespaceView) else getattr(source, name)
+            array = wp.clone(value)
             overrides[name] = array
+        else:
+            parent_array = (
+                parent._raw_value(name) if isinstance(parent, _AttributeNamespaceView) else getattr(parent, name)
+            )
+            if _arrays_overlap(array, parent_array):
+                array = wp.clone(array)
+                overrides[name] = array
         return array
 
     def _refresh_body_inertial_properties(self, body_local_to_global: wp.array[int]) -> None:
@@ -747,7 +783,7 @@ class ModelView:
         """Disable the given joints in this view.
 
         Creates view-local copies of ``joint_enabled``, ``joint_type``, and
-        ``rod.material_index`` (when rod materials are present) on first write.
+        ``joint_rod_material_id`` (when rod materials are present) on first write.
         The parent model is never mutated.
 
         Args:
@@ -771,11 +807,11 @@ class ModelView:
             inputs=[joint_indices, joint_type, int(JointType.ROD), int(JointType.FREE)],
             device=parent.device,
         )
-        if parent._has_rod_materials:  # pyright: ignore[reportPrivateUsage]
+        if self.joint_rod_material_id is not None:
             wp.launch(
                 _fill_indexed_int_kernel,
                 dim=joint_indices.shape[0],
-                inputs=[joint_indices, -1, self._cow_array("rod:material_index")],
+                inputs=[joint_indices, -1, self._cow_array("joint_rod_material_id")],
                 device=parent.device,
             )
         if parent._has_rod_joints:  # pyright: ignore[reportPrivateUsage]

@@ -444,6 +444,9 @@ class Model:
         POINT_SET = 28
         """Experimental frequency for recorded deformable point sets (see :attr:`~newton.Model.point_set_count`)."""
 
+        ROD_MATERIAL = 29
+        """Experimental frequency for rod material rows (see :attr:`~newton.Model.rod_material_count`)."""
+
     @dataclass(frozen=True)
     class AttributeSpec:
         """Semantic metadata for an indexed model attribute.
@@ -781,6 +784,15 @@ class Model:
         "joint_X_c": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
         "joint_dof_dim": AttributeSpec(AttributeFrequency.JOINT),
         "joint_enabled": AttributeSpec(AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_PROPERTIES),
+        "joint_rod_material_id": AttributeSpec(
+            AttributeFrequency.JOINT,
+            references=AttributeFrequency.ROD_MATERIAL,
+            default=-1,
+            notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+        ),
+        "joint_rod_dual_length": AttributeSpec(
+            AttributeFrequency.JOINT, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
         "joint_label": AttributeSpec(AttributeFrequency.JOINT),
         "joint_world": AttributeSpec(AttributeFrequency.JOINT, references=AttributeFrequency.WORLD),
         "joint_q_start": AttributeSpec(
@@ -857,6 +869,34 @@ class Model:
         ),
         "joint_velocity_limit": AttributeSpec(
             AttributeFrequency.JOINT_DOF, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
+        # rod materials
+        "rod_material_relaxation_time": AttributeSpec(
+            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
+        "rod_material_bend_relaxation_ratio": AttributeSpec(
+            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
+        "rod_material_twist_relaxation_ratio": AttributeSpec(
+            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
+        "rod_material_stretch_relaxation_ratio": AttributeSpec(
+            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
+        "rod_material_bend_relaxation_rigidity": AttributeSpec(
+            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
+        "rod_material_twist_relaxation_rigidity": AttributeSpec(
+            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
+        "rod_material_stretch_relaxation_rigidity": AttributeSpec(
+            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
+        "rod_material_dahl_max_persistent_curvature": AttributeSpec(
+            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        ),
+        "rod_material_dahl_transition_curvature": AttributeSpec(
+            AttributeFrequency.ROD_MATERIAL, notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES
         ),
         # articulations
         "articulation_start": AttributeSpec(
@@ -950,6 +990,7 @@ class Model:
         AttributeFrequency.TRIANGLE: "tri_count",
         AttributeFrequency.TETRAHEDRON: "tet_count",
         AttributeFrequency.SPRING: "spring_count",
+        AttributeFrequency.ROD_MATERIAL: "rod_material_count",
         AttributeFrequency.TENDON: "tendon_count",
         AttributeFrequency.CAMERA: "camera_count",
         AttributeFrequency.TENDON_GUIDE: "tendon_guide_count",
@@ -1661,7 +1702,12 @@ class Model:
         self.joint_type: wp.array[wp.int32] | None = None
         """Joint type, shape [joint_count], int."""
         self._has_rod_joints: bool = False
-        self._has_rod_materials: bool = False
+        self.joint_rod_material_id: wp.array[wp.int32] | None = None
+        """Experimental rod material index of each joint (-1 for an unassigned joint), shape [joint_count], int.
+        ``None`` when the model has no rod materials."""
+        self.joint_rod_dual_length: wp.array[wp.float32] | None = None
+        """Experimental rod rest length [m] represented by each joint, shape [joint_count], float.
+        ``None`` when the model has no rod materials."""
         self.joint_articulation: wp.array[wp.int32] | None = None
         """Joint articulation index (-1 if not in any articulation), shape [joint_count], int."""
         self.joint_mimic_joint: wp.array[wp.int32] | None = None
@@ -1807,6 +1853,33 @@ class Model:
 
             num_global_joint_constraints = joint_constraint_world_start[-1] - joint_constraint_world_start[-2] + joint_constraint_world_start[0]
         """
+
+        # rod materials
+        self.rod_material_count: int = 0
+        """Number of experimental rod material rows.
+
+        :meth:`ModelBuilder.add_rod_material` creates a row, and each builder copy appends rows of its own.
+        Rows carry no world index. When zero, the material columns and both per-joint binding arrays
+        are ``None``.
+        """
+        self.rod_material_relaxation_time: wp.array[wp.vec4] | None = None
+        """Experimental relaxation time [s] per branch, shape [rod_material_count, 4], float."""
+        self.rod_material_bend_relaxation_ratio: wp.array[wp.vec4] | None = None
+        """Experimental branch stiffness relative to equilibrium bend stiffness, shape [rod_material_count, 4], float."""
+        self.rod_material_twist_relaxation_ratio: wp.array[wp.vec4] | None = None
+        """Experimental branch stiffness relative to equilibrium twist stiffness, shape [rod_material_count, 4], float."""
+        self.rod_material_stretch_relaxation_ratio: wp.array[wp.vec4] | None = None
+        """Experimental branch stiffness relative to equilibrium axial stiffness, shape [rod_material_count, 4], float."""
+        self.rod_material_bend_relaxation_rigidity: wp.array[wp.vec4] | None = None
+        """Experimental bending rigidity [N·m²] per relaxation branch, shape [rod_material_count, 4], float."""
+        self.rod_material_twist_relaxation_rigidity: wp.array[wp.vec4] | None = None
+        """Experimental torsional rigidity [N·m²] per relaxation branch, shape [rod_material_count, 4], float."""
+        self.rod_material_stretch_relaxation_rigidity: wp.array[wp.vec4] | None = None
+        """Experimental axial rigidity [N] per relaxation branch, shape [rod_material_count, 4], float."""
+        self.rod_material_dahl_max_persistent_curvature: wp.array[wp.float32] | None = None
+        """Experimental maximum bend or twist curvature [rad/m] sustained by Dahl friction, shape [rod_material_count], float."""
+        self.rod_material_dahl_transition_curvature: wp.array[wp.float32] | None = None
+        """Experimental curvature change [rad/m] that closes 63% of the remaining gap to Dahl saturation, shape [rod_material_count], float."""
 
         self.articulation_start: wp.array[wp.int32] | None = None
         """Articulation start index plus sentinel, shape [articulation_count + 1], int.
@@ -3296,8 +3369,6 @@ class Model:
         assignment: Model.AttributeAssignment,
         requires_grad: bool = False,
         clone_arrays: bool = True,
-        *,
-        frequency_limits: dict[Model.AttributeFrequency | str, int] | None = None,
     ) -> None:
         """
         Add custom attributes of a specific assignment type to a destination object.
@@ -3307,7 +3378,6 @@ class Model:
             assignment: The assignment type to filter attributes by
             requires_grad: Whether cloned arrays should have requires_grad enabled
             clone_arrays: Whether to clone wp.arrays (True) or use references (False)
-            frequency_limits: Optional view-local counts for frequencies with a leading row subset.
         """
         for full_name, spec in self._iter_attribute_specs():
             attribute_assignment = Model.AttributeAssignment.MODEL if spec.assignment is None else spec.assignment
@@ -3339,13 +3409,6 @@ class Model:
                         f"Attribute '{attr_name}' is registered in attribute_frequency but does not exist on the model"
                     )
                 dest = destination
-
-            if frequency_limits is not None and spec.frequency in frequency_limits:
-                rows = frequency_limits[spec.frequency] * spec.row_width
-                if len(src) < rows:
-                    raise ValueError(f"Custom attribute '{full_name}' has {len(src)} rows, expected at least {rows}.")
-                if len(src) > rows:
-                    src = src[:rows]
 
             # Add attribute to the determined destination (either destination or dest_ns)
             if isinstance(src, wp.array):

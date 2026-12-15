@@ -17,6 +17,7 @@ from ...core.reset import reset_world_selected
 from ...sim import JointType, ModelFlags, StateFlags
 from .interface import (
     CouplingEndpointKind,
+    _array_checkpoint,
 )
 from .proxy_utils import (
     blend_proxy_forces_kernel,
@@ -25,7 +26,7 @@ from .proxy_utils import (
     sync_proxy_particles_kernel,
     sync_proxy_states_kernel,
 )
-from .solver_coupled import SolverCoupled
+from .solver_coupled import SolverCoupled, _copy_state_to_entry
 
 if TYPE_CHECKING:
     from ...sim import Contacts, Control, Model, State
@@ -90,6 +91,9 @@ class _ProxyCollisionConfig:
     pipeline: object | None = None
     contacts: Contacts | None = None
     collide_counter: int = 0
+
+    def reuse_contacts(self, iteration_restart: bool) -> bool:
+        return iteration_restart or self.collide_counter % self.collide_interval != 0
 
 
 class _ProxyMode(IntEnum):
@@ -774,17 +778,17 @@ class SolverCoupledProxy(SolverCoupled):
         return proxy_keep
 
     def _iteration_restarts_possible(self) -> bool:
-        return int(self._coupling.iterations) > 1
+        return int(self._coupling.iterations) > 1 or len(self._proxy_groups) > 1
+
+    def _local_interval_checkpoint(self, *, multiple_substeps: bool = False) -> Callable[[bool], None] | None:
+        # Over several substeps of a nested entry, an owned collision pipeline keeps its cadence as it does
+        # without a parent checkpoint.
+        del multiple_substeps
+        return _array_checkpoint(
+            mapping.coupling_forces for mapping in (*self._proxy_mappings, *self._proxy_particle_mappings)
+        )
 
     def _after_entries_constructed(self) -> None:
-        # With at most two entries, separate directed groups advance both over the same interval twice.
-        if len(self._proxy_groups) > 1:
-            for entry in self._entries.values():
-                if self._has_vbd_rod_history(entry.solver):
-                    raise ValueError(
-                        f"Rod relaxation or Dahl history in entry {entry.name!r} would advance twice per interval "
-                        "with bidirectional proxy groups; use a proxy in one direction."
-                    )
         self._refresh_proxy_view_maps()
         self._validate_in_place_proxy_entries()
         self._apply_proxy_effective_masses()
@@ -1032,13 +1036,11 @@ class SolverCoupledProxy(SolverCoupled):
         # Inner proxy iterations reuse the contacts detected at iteration 0.
         # Detection margin/gap handles small proxy motion between relaxation
         # passes, so the collision cadence remains an outer-step policy.
-        if iteration_restart:
-            return config.contacts, False
-
-        contacts_freshly_detected = config.collide_counter % config.collide_interval == 0
+        contacts_freshly_detected = not config.reuse_contacts(iteration_restart)
         if contacts_freshly_detected:
             config.pipeline.collide(state, config.contacts)
-        config.collide_counter += 1
+        if not iteration_restart:
+            config.collide_counter += 1
         return config.contacts, contacts_freshly_detected
 
     def get_proxy_contacts(self, source: str, destination: str) -> Contacts | None:
@@ -1064,6 +1066,42 @@ class SolverCoupledProxy(SolverCoupled):
             self._initialize_proxy_feedback_state(mapping, model.body_count, wp.spatial_vector)
         for mapping in self._proxy_particle_mappings:
             self._initialize_proxy_feedback_state(mapping, model.particle_count, wp.vec3)
+
+        self._reverse_proxy_inputs = {}
+        if len(self._proxy_groups) > 1:
+            (src_name, dst_name), group = next(iter(self._proxy_groups.items()))
+            src = self._entries[src_name]
+            dst = self._entries[dst_name]
+            src_rows, dst_rows = [], []
+            for entity, mappings, global_to_local in (
+                ("body", group["bodies"], src.body_global_to_local),
+                ("particle", group["particles"], src.particle_global_to_local),
+            ):
+                for mapping in mappings:
+                    if getattr(src.state_0, f"{entity}_f") is not None:
+                        src_rows.append((f"{entity}_f", global_to_local[mapping.src_ids].contiguous()))
+                    # Rewind hooks can compensate through velocity or force.
+                    for name in (f"{entity}_q", f"{entity}_qd", f"{entity}_f"):
+                        if getattr(dst.state_0, name) is not None:
+                            dst_rows.append((name, mapping.proxy_ids_local))
+            for entry, rows in ((src, src_rows), (dst, dst_rows)):
+                if rows:
+                    self._reverse_proxy_inputs[entry.name] = self._proxy_input_checkpoint(entry.state_0, rows)
+
+    @staticmethod
+    def _proxy_input_checkpoint(state: State, rows: list[tuple[str, wp.array]]) -> Callable[[bool], None]:
+        buffers = [(name, ids, wp.empty_like(getattr(state, name)[ids])) for name, ids in rows]
+
+        def checkpoint(restore: bool) -> None:
+            for name, ids, saved in buffers:
+                # In-place solvers may replace arrays on their State.
+                current = getattr(state, name)[ids]
+                if restore:
+                    wp.copy(current, saved)
+                else:
+                    wp.copy(saved, current)
+
+        return checkpoint
 
     def _initialize_proxy_feedback_state(
         self,
@@ -1368,7 +1406,7 @@ class SolverCoupledProxy(SolverCoupled):
             # input state and only carry harvested feedback buffers forward.
             if k > 0:
                 self._distribute_state(state_in, dt=dt, iteration_restart=True)
-            self._step_proxy(state_in, control, contacts, dt, iteration_restart=k > 0)
+            self._step_proxy(state_in, control, contacts, dt, iteration_restart=k > 0 or self._replaying_parent_step)
 
     def _reset_aitken_iteration_state(self) -> None:
         for proxy in [*self._proxy_mappings, *self._proxy_particle_mappings]:
@@ -1411,7 +1449,19 @@ class SolverCoupledProxy(SolverCoupled):
         iteration_restart: bool = False,
     ) -> None:
         """Run one lagged-impulse proxy coupling pass."""
-        for (src_name, dst_name), group in self._proxy_groups.items():
+        src_contacts = contacts
+        filter_src_contacts = True
+        src_control_callback = None
+        for group_index, ((src_name, dst_name), group) in enumerate(self._proxy_groups.items()):
+            # A proxy couples at most two entries. Both directed groups solve those same entries
+            # over the same interval, including when a solver mutates its input in place.
+            if group_index:
+                for entry in self._entries.values():
+                    flags = self._input_state_copy_flags(state_in, entry.state_0)
+                    flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
+                    if entry.name in self._reverse_proxy_inputs:
+                        self._reverse_proxy_inputs[entry.name](True)
+                    self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=True)
             body_proxies = group["bodies"]
             particle_proxies = group["particles"]
             joint_proxies = group["joints"]
@@ -1423,9 +1473,9 @@ class SolverCoupledProxy(SolverCoupled):
             for proxy in particle_proxies:
                 self._stash_proxy_feedback(proxy)
 
-            if src.has_body_force_input and (src.body_indices.shape[0] > 0 or body_proxies):
-                self._clear_body_force_input(src)
-                self._add_body_force_input(src, src.body_local_to_global, state_in.body_f)
+            # State distribution already copied the external forces. Add feedback only
+            # to owned rows so the reverse source keeps its rewound proxy forces.
+            if src.has_body_force_input and body_proxies:
                 for proxy in body_proxies:
                     self._add_body_force_input(
                         src,
@@ -1434,9 +1484,7 @@ class SolverCoupledProxy(SolverCoupled):
                     )
                 self._notify_input_state_update(src, StateFlags.BODY_F, dt=dt)
 
-            if src.has_particle_force_input and (src.particle_indices.shape[0] > 0 or particle_proxies):
-                self._clear_particle_force_input(src)
-                self._add_particle_force_input(src, src.particle_local_to_global, state_in.particle_f)
+            if src.has_particle_force_input and particle_proxies:
                 for proxy in particle_proxies:
                     self._add_particle_force_input(
                         src,
@@ -1445,7 +1493,23 @@ class SolverCoupledProxy(SolverCoupled):
                     )
                 self._notify_input_state_update(src, StateFlags.PARTICLE_F, dt=dt)
 
-            self._step_entry(src, control, contacts, dt)
+            if not group_index:
+                if src_name in self._reverse_proxy_inputs:
+                    # The reverse destination needs the feedback just applied to these source force rows.
+                    self._reverse_proxy_inputs[src_name](False)
+                # Keep the same contact buffer when the reverse destination will reuse its contact lists.
+                reverse_collision = self._proxy_collision_configs.get((dst_name, src_name))
+                if reverse_collision is not None and reverse_collision.reuse_contacts(iteration_restart):
+                    src_contacts = reverse_collision.contacts
+                    filter_src_contacts = False
+            self._step_entry(
+                src,
+                control,
+                src_contacts,
+                dt,
+                filter_contacts=filter_src_contacts,
+                control_callback=src_control_callback,
+            )
 
             for proxy in body_proxies:
                 is_staggered = int(proxy.mode) == int(_ProxyMode.STAGGERED)
@@ -1546,17 +1610,26 @@ class SolverCoupledProxy(SolverCoupled):
                 )
                 if (
                     collision_config is None
+                    and dst.solver._coupling_filters_proxy_contacts
                     and contacts_before_prepare is contacts
                     and contacts_before_prepare is not None
                     and contacts_before_prepare.rigid_contact_count is not None
                 ):
                     restore_external_contacts = contacts_before_prepare
+                    if group_index and contacts_freshly_detected:
+                        # Refilter the first source's cached rows after masking proxy contacts.
+                        # Retries must keep the same row order and contact history.
+                        self._entry_contact_sources.pop(dst_name, None)
 
             control_callback = None
             if joint_proxies:
 
                 def control_callback(dst_control, joint_proxies=joint_proxies, source_control=control):
                     self._sync_proxy_joint_targets(joint_proxies, source_control, dst_control)
+
+            if not group_index and dst_name in self._reverse_proxy_inputs:
+                # The reverse source needs these synchronized, rewound rows even if its solve mutates them.
+                self._reverse_proxy_inputs[dst_name](False)
 
             try:
                 dst_contacts_used = self._step_entry(
@@ -1579,6 +1652,11 @@ class SolverCoupledProxy(SolverCoupled):
                         ],
                         device=self.model.device,
                     )
+
+            # The reverse source reuses this entry's prepared contacts and mapped targets.
+            src_contacts = dst_contacts_used
+            filter_src_contacts = False
+            src_control_callback = control_callback
 
             for proxy in body_proxies:
                 dst.solver.coupling_harvest_proxy_wrenches(

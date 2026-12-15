@@ -45,6 +45,9 @@ Supported hook signatures are:
     def coupling_notify_iteration_restarts(enabled) -> None: ...
 
 
+    def coupling_create_interval_checkpoint() -> Callable[[bool], None] | None: ...
+
+
     def coupling_effective_mass_refresh_flags() -> int: ...
 
 
@@ -93,6 +96,7 @@ Supported hook signatures are:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
@@ -114,6 +118,21 @@ if TYPE_CHECKING:
 __all__ = ["CouplingInterface"]
 
 
+def _array_checkpoint(arrays: Iterable[wp.array | None]) -> Callable[[bool], None] | None:
+    pairs = [(value, wp.empty_like(value)) for value in arrays if value is not None]
+    if not pairs:
+        return None
+
+    def checkpoint(restore: bool) -> None:
+        for value, saved in pairs:
+            if restore:
+                wp.copy(value, saved)
+            else:
+                wp.copy(saved, value)
+
+    return checkpoint
+
+
 class CouplingInterface:
     """Marker mixin for solvers that participate in coupled simulations.
 
@@ -129,6 +148,9 @@ class CouplingInterface:
     ``EndpointKind`` stays nested because it is coupling-specific. Input update
     notifications reuse :class:`newton.StateFlags`.
     """
+
+    # Contact preparation masks proxy rows in place unless the destination opts out.
+    _coupling_filters_proxy_contacts = True
 
     class EndpointKind(IntEnum):
         """Kinds of model endpoints addressed by coupling hooks."""
@@ -255,8 +277,8 @@ class CouplingInterface:
     def coupling_notify_iteration_restarts(self, enabled: bool) -> None:
         """Declare whether the coupler may restart a step's solve.
 
-        Called once after the entry solvers are constructed, before any other hook, so it is also where a
-        solver rejects coupled options it does not support. With ``enabled`` false, ``iteration_restart``
+        Called at construction, and again if nesting changes whether a restart can follow. A solver
+        can reject unsupported restarts here. With ``enabled`` false, ``iteration_restart``
         is only passed with ``dt=0`` during a reset, so a solver can skip saving the state a restart restores.
 
         Args:
@@ -264,6 +286,26 @@ class CouplingInterface:
                 between steps.
         """
         del enabled
+
+    def _coupling_configure_iteration_restarts(self, enabled: bool, substeps: int) -> None:
+        """Receive the parent's restart capability and the substeps it runs this entry with.
+
+        Couplers override this to checkpoint an interval of several substeps; other solvers only
+        need :meth:`coupling_notify_iteration_restarts`.
+        """
+        del substeps
+        self.coupling_notify_iteration_restarts(enabled)
+
+    def coupling_create_interval_checkpoint(self) -> Callable[[bool], None] | None:
+        """Reserve an independent checkpoint for replay of multiple nested substeps.
+
+        The returned callback saves the solver's carried history when passed False and restores it
+        when passed True. Each call to this factory reserves a separate checkpoint before stepping.
+
+        The default returns ``None``. When a parent repeats several nested substeps, private history
+        that the solver does not checkpoint can advance again.
+        """
+        return None
 
     def coupling_effective_mass_refresh_flags(self) -> int:
         """Return the :class:`~newton.ModelFlags` after which this solver's effective masses need refreshing.

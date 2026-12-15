@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import warnings
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,9 +37,10 @@ from ...sim import (
 )
 from ...sim.collide import _count_soft_particle_rigid_contact_pairs
 from ...sim.joint_mimic import has_supported_joint_mimics
+from ...sim.rod import _rod_material_response_active
 from ...utils import is_graph_capture_allocation_enabled
 from ...utils.mesh import build_vertex_adjacency_with_warp
-from ..coupled.interface import CouplingInterface
+from ..coupled.interface import CouplingInterface, _array_checkpoint
 from ..solver import SolverBase
 from ..tendon_state import TendonStateMixin
 from ..xpbd import kernels as xpbd_kernels
@@ -162,12 +163,68 @@ _ROD_MATERIAL_RELAXATION_FIELDS = (
 
 
 _ROD_HISTORY_NOT_RESERVED = (
-    "Rod relaxation needs State history, which is reserved at finalization: rebuild the model with a "
-    "relaxation field authored on a rod material that a joint references."
+    "Rod relaxation needs State history. Call SolverVBD.register_custom_attributes(builder) before finalizing "
+    "with an active relaxation branch on a bound rod material."
 )
 
-# ``NewtonVbdSceneAPI`` settings: constructor argument -> (dtype, default, USD attribute name).
-# Read by both ``register_custom_attributes`` and ``SolverVBD.__init__``.
+
+def _ignore_imported_rod_history(_value, _context) -> None:
+    """VBD initializes rod State history from its rest state or a user-supplied pose."""
+    return None
+
+
+class _RodHistoryAttribute(ModelBuilder.CustomAttribute):
+    """VBD's own declaration of rod State history; it keeps imported values out."""
+
+
+class _RodHistorySpec(Model.AttributeSpec):
+    """Joint history allocated by VBD for an active material."""
+
+
+def _rod_relaxation_needs_history(builder: ModelBuilder) -> bool:
+    """Check bound branches on the CPU before allocating either State template."""
+    bindings = builder._joint_rod_bindings  # pyright: ignore[reportPrivateUsage]
+    if not bindings:
+        return False
+    branches = np.asarray(builder.rod_material_relaxation_time) > 0.0
+    if not np.any(branches):
+        return False
+    material_ids = np.fromiter((material for material, _ in bindings.values()), dtype=np.intp, count=len(bindings))
+    dofs = np.fromiter((builder.joint_qd_start[joint] for joint in bindings), dtype=np.intp, count=len(bindings))
+    equilibrium = np.asarray(builder.joint_target_ke, dtype=np.float32)
+    for mode in ("bend", "twist", "stretch"):
+        ratio = np.asarray(getattr(builder, f"rod_material_{mode}_relaxation_ratio"))
+        rigidity = np.asarray(getattr(builder, f"rod_material_{mode}_relaxation_rigidity"))
+        if _rod_material_response_active(
+            equilibrium, dofs, mode, branches, relaxation=(ratio, rigidity), material_ids=material_ids
+        ):
+            return True
+    return False
+
+
+def _finalize_rod_history(builder: ModelBuilder, model: Model, attribute: ModelBuilder.CustomAttribute) -> None:
+    """Allocate both VBD State templates only for a bound rod with an active relaxation branch."""
+    if attribute.name != "relaxation_history":
+        return
+    fields = (attribute, builder.custom_attributes["vbd:relaxation_twist_reference"])
+    for spec in fields:
+        # A merged builder can carry file-authored rows from before VBD registration.
+        if any(spec._value_state()):  # pyright: ignore[reportPrivateUsage]
+            raise ValueError(
+                f"Remove per-joint builder values for '{spec.key}'. Register VBD on the importing builder before "
+                f"loading a file, or set model.vbd.{spec.name} after finalize() for an active relaxation material."
+            )
+    if not _rod_relaxation_needs_history(builder):
+        return
+    for spec in fields:
+        if not isinstance(spec, _RodHistoryAttribute):
+            raise ValueError(f"Custom attribute '{spec.key}' is reserved for VBD rod history.")
+        array = spec.build_array(model.joint_count, model.device, model.requires_grad)
+        model.add_attribute(spec.name, array, spec.frequency, spec.assignment, spec.namespace)
+        model._set_attribute_spec(spec.key, _RodHistorySpec(spec.frequency, spec.assignment, default=spec.default))
+
+
+# ``NewtonVbdSceneAPI`` settings shared by registration and the solver constructor.
 _SCENE_ATTRIBUTES = {
     "rigid_contact_history": (wp.bool, False, "newton:vbd:rigid:contactHistory"),
     "rigid_joint_linear_ke": (wp.float32, 1.0e5, "newton:vbd:rigid:jointLinearStiffness"),
@@ -434,6 +491,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
     """
 
     supports_collision_pipeline = True
+    _coupling_filters_proxy_contacts = False  # VBD filters during wrench harvest.
 
     class ObservableKind(SolverBase.ObservableKind):
         """Standard and VBD-specific observable kinds.
@@ -782,11 +840,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
               contacts). Body-particle list overflow uses the complete stored soft-contact buffer as
               a fallback; it cannot recover records lost to overflow of that collision buffer itself.
               Setting them excessively large may increase memory usage and degrade performance.
-            - :meth:`~newton.ModelBuilder.add_rod_material` configures Dahl friction and experimental
-              relaxation of rod bending, twist and stretch. Relaxation supports up to four Maxwell
-              branches. Both require VBD to integrate the rigid bodies. The per-joint Dahl attributes
-              ``model.vbd.dahl_eps_max`` and ``model.vbd.dahl_tau`` are deprecated; they are still
-              applied and emit a :class:`~newton.NewtonDeprecationWarning` when they enable Dahl friction.
+            - Rod Dahl friction accepts per-joint angles [rad] in ``model.vbd.dahl_eps_max`` and
+              ``model.vbd.dahl_tau``. The experimental :meth:`~newton.ModelBuilder.add_rod_material`
+              accepts Dahl curvatures [rad/m] and up to four Maxwell branches for bend, twist and
+              stretch relaxation. These material responses require VBD to integrate the rigid bodies.
 
         """
         integrates_rigid_bodies = model.body_count > 0 and not integrate_with_external_rigid_solver
@@ -1110,15 +1167,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         )
 
         # Pack relaxation only after canonical rod DOF and material validation in _init_rigid_system.
-        relaxation = self._rod_relaxation_values()
+        bindings = self._rod_material_bindings()
+        relaxation = self._rod_relaxation_values(bindings)
         self._enable_rod_visco: bool = relaxation is not None
         self._has_rod_visco_history = (
             integrates_rigid_bodies
             and model.joint_count > 0
             and model._has_rod_joints  # pyright: ignore[reportPrivateUsage]
-            and model._has_rod_materials  # pyright: ignore[reportPrivateUsage]
-            and "vbd:visco_history" in model.attribute_specs
-            and "vbd:visco_twist_reference" in model.attribute_specs
+            and model.rod_material_count > 0
+            and isinstance(model.attribute_specs.get("vbd:relaxation_history"), _RodHistorySpec)
         )
         if self._enable_rod_visco and not self._has_rod_visco_history:
             raise ValueError(_ROD_HISTORY_NOT_RESERVED)
@@ -1134,10 +1191,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._joint_visco_center = wp.zeros(self._joint_visco.shape[0], dtype=wp.vec4, device=self.device)
         self._joint_visco_center_force = wp.zeros(self._joint_visco.shape[0], dtype=wp.vec4, device=self.device)
         # Set while a SolverCoupled entry: current history and its interval-start snapshot.
-        self._coupling_visco_history: wp.array | None = None
-        self._coupling_visco_history_snapshot: wp.array | None = None
-        self._coupling_visco_twist_reference: wp.array | None = None
-        self._coupling_visco_twist_snapshot: wp.array | None = None
+        self._coupling_relaxation_history: wp.array | None = None
+        self._coupling_relaxation_history_snapshot: wp.array | None = None
+        self._coupling_relaxation_twist_reference: wp.array | None = None
+        self._coupling_relaxation_twist_snapshot: wp.array | None = None
         self._coupling_dahl_snapshots: tuple[tuple[wp.array, wp.array], ...] = ()
 
         self._solve_rigid_body_kernel = create_solve_rigid_body(
@@ -1193,12 +1250,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Contact-frame setup requests one joint-aware angular-conditioning refresh.
         self._refresh_contact_angular_conditioning = False
 
+        self._init_rod_dahl_material(bindings)
+
         # Warn after validation so warnings-as-errors do not mask invalid inputs.
-        if self._integrates_rigid_bodies:
-            self._init_rod_dahl_material()
-        elif self.model._has_rod_joints and self.model._has_rod_materials:  # pyright: ignore[reportPrivateUsage]
-            # An external integrator cannot apply a rod material's Dahl friction.
-            self._rod_dahl_values()
         if rigid_compliant_alm is not _DEPRECATED_RIGID_COMPLIANT_ALM_UNSET:
             warnings.warn(
                 "SolverVBD(rigid_compliant_alm=True) is deprecated as of Newton 1.9 and has no effect; "
@@ -1622,33 +1676,18 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         :attr:`~newton.ModelFlags.JOINT_PROPERTIES` in VBD. This flag refreshes
         their array bindings and clears their multipliers.
 
-        CUDA graph capture skips host validation of shape materials, and of rod
-        materials when another solver integrates the rigid bodies. Validate edits outside
-        capture. Captured updates must preserve finite, nonnegative coefficients and keep
-        externally integrated rod relaxation and rod material Dahl friction inactive.
+        CUDA graph capture skips host validation of shape materials and the refresh of
+        rod materials. Notify rod material edits outside capture. Captured updates must
+        preserve finite, nonnegative coefficients and keep externally integrated rod
+        responses inactive.
 
         Args:
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits
                 indicating which model properties changed.
         """
         self._apply_module_options()
-        uses_legacy_dahl = False
-        dof_changed = flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        legacy_dahl_changed = (
-            flags & ModelFlags.JOINT_PROPERTIES
-            and self.model._has_rod_joints  # pyright: ignore[reportPrivateUsage]
-            and hasattr(getattr(self.model, "vbd", None), "dahl_eps_max")
-        )
-        if (
-            not self._integrates_rigid_bodies
-            and self.model._has_rod_joints  # pyright: ignore[reportPrivateUsage]
-            and not self.device.is_capturing
-        ):
-            # An external integrator cannot apply newly authored branches or material Dahl friction either.
-            if dof_changed:
-                self._rod_relaxation_values()
-            if (dof_changed or legacy_dahl_changed) and self.model._has_rod_materials:  # pyright: ignore[reportPrivateUsage]
-                self._rod_dahl_values()
+        dof_changed = bool(flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES))
+        joints_changed = bool(flags & ModelFlags.JOINT_PROPERTIES)
         if flags & ModelFlags.SHAPE_PROPERTIES:
             self._validate_contact_materials()
         if flags & ModelFlags.TENDON_PROPERTIES:
@@ -1657,30 +1696,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._refresh_kinematic_state()
         if flags & ModelFlags.SHAPE_TYPE_AND_SOURCE:
             self._select_rigid_dat_variant_radius()
-        if (
-            self._integrates_rigid_bodies
-            and self.model.joint_count
-            and (dof_changed or flags & ModelFlags.JOINT_PROPERTIES)
-        ):
-            if dof_changed:
-                self._validate_rod_material_axes()
-                self._validate_compliant_joint_dof_materials()
-            # Validate the new branch coefficients before replacing the cached material.
-            dahl = None
-            refresh_dahl = self._uses_indexed_dahl and (dof_changed or legacy_dahl_changed)
-            if refresh_dahl:
-                dahl, active, uses_legacy_dahl = self._rod_dahl_values()
-                if active and not self.enable_dahl_friction:
-                    raise ValueError("Enabling rod Dahl friction requires a new SolverVBD.")
-            if dof_changed:
-                self._refresh_rod_relaxation()
-            if refresh_dahl and self.enable_dahl_friction:
-                if dahl is None:
-                    self.joint_dahl_eps_max.zero_()
-                    self.joint_dahl_tau.zero_()
-                else:
-                    self.joint_dahl_eps_max.assign(np.ascontiguousarray(dahl[:, 0]))
-                    self.joint_dahl_tau.assign(np.ascontiguousarray(dahl[:, 1]))
+        if self._integrates_rigid_bodies and self.model.joint_count and dof_changed:
+            self._validate_rod_material_axes()
+            self._validate_compliant_joint_dof_materials()
+        if self.model.rod_material_count and dof_changed and not self.device.is_capturing:
+            self._refresh_rod_materials()
+        if self._integrates_rigid_bodies and self.model.joint_count and (dof_changed or joints_changed):
             # Must run before _refresh_structural_k() below: that summary reads
             # joint_material_k as an input, so a stale material_k here would
             # produce a stale body_structural_k that is harder to spot.
@@ -1705,8 +1726,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self._joint_mimics.joint_axis = self.model.joint_axis
             if flags & ModelFlags.BODY_INERTIAL_PROPERTIES:
                 self._joint_mimics.body_com = self.model.body_com
-        if uses_legacy_dahl:
-            self._warn_deprecated_joint_dahl()
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -1746,10 +1765,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if self._enable_rod_visco:
             # A ModelView can share its parent's templates while integrating fewer joints.
             count = self.model.joint_count
-            self._coupling_visco_history = wp.clone(self.model.vbd.visco_history[:count])
-            self._coupling_visco_history_snapshot = wp.clone(self._coupling_visco_history) if enabled else None
-            self._coupling_visco_twist_reference = wp.clone(self.model.vbd.visco_twist_reference[:count])
-            self._coupling_visco_twist_snapshot = wp.clone(self._coupling_visco_twist_reference) if enabled else None
+            if self._coupling_relaxation_history is None:
+                self._coupling_relaxation_history = wp.clone(self.model.vbd.relaxation_history[:count])
+                self._coupling_relaxation_twist_reference = wp.clone(self.model.vbd.relaxation_twist_reference[:count])
+            self._coupling_relaxation_history_snapshot = (
+                wp.clone(self._coupling_relaxation_history) if enabled else None
+            )
+            self._coupling_relaxation_twist_snapshot = (
+                wp.clone(self._coupling_relaxation_twist_reference) if enabled else None
+            )
         self._coupling_dahl_snapshots = ()
         if enabled and self._integrates_rigid_bodies and self.enable_dahl_friction:
             self._coupling_dahl_snapshots = tuple(
@@ -1761,6 +1785,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     self._rigid_pose_rebaseline_mask,
                 )
             )
+
+    @override
+    def coupling_create_interval_checkpoint(self) -> Callable[[bool], None] | None:
+        arrays = [self._coupling_relaxation_history, self._coupling_relaxation_twist_reference]
+        if self._integrates_rigid_bodies and self.model.body_count:
+            arrays.append(self.body_q_prev)
+            arrays.append(self._rigid_pose_rebaseline_mask)
+            if self.enable_dahl_friction:
+                arrays.extend((self.joint_sigma_prev, self.joint_kappa_prev, self.joint_dkappa_prev))
+        return _array_checkpoint(arrays)
 
     def coupling_notify_input_state_update(
         self,
@@ -1785,14 +1819,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 else:
                     wp.copy(dest=snapshot, src=history)
 
-        if dt > 0.0 and self._coupling_visco_history_snapshot is not None:
+        if dt > 0.0 and self._coupling_relaxation_history_snapshot is not None:
             # Replay the interval-start history on restart; snapshot it only on new pose updates.
             if iteration_restart:
-                wp.copy(dest=self._coupling_visco_history, src=self._coupling_visco_history_snapshot)
-                wp.copy(dest=self._coupling_visco_twist_reference, src=self._coupling_visco_twist_snapshot)
+                wp.copy(dest=self._coupling_relaxation_history, src=self._coupling_relaxation_history_snapshot)
+                wp.copy(dest=self._coupling_relaxation_twist_reference, src=self._coupling_relaxation_twist_snapshot)
             elif flags & StateFlags.BODY_Q:
-                wp.copy(dest=self._coupling_visco_history_snapshot, src=self._coupling_visco_history)
-                wp.copy(dest=self._coupling_visco_twist_snapshot, src=self._coupling_visco_twist_reference)
+                wp.copy(dest=self._coupling_relaxation_history_snapshot, src=self._coupling_relaxation_history)
+                wp.copy(dest=self._coupling_relaxation_twist_snapshot, src=self._coupling_relaxation_twist_reference)
 
         if (
             flags & StateFlags.PARTICLE_Q
@@ -2239,135 +2273,145 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         result = cpu.numpy() if hasattr(cpu, "numpy") else np.asarray(cpu)
         return result if dtype is None else result.astype(dtype, copy=False)
 
-    def _joint_rows(self, arr, dtype=None) -> np.ndarray:
-        """Return a per-joint custom attribute on the host, cut to this model's joints.
-
-        A model view with fewer joints than its parent still exposes the parent's rows of a namespaced attribute.
-        """
-        return self._to_numpy(arr, dtype)[: self.model.joint_count]
-
-    def _indexed_rod_material(self, fields: tuple[str, ...]) -> np.ndarray | None:
-        """Expand shared material rows at setup or notification, outside the stepping kernels."""
+    def _rod_material_bindings(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Read the bound joint indices and their material IDs once per material update."""
         model = self.model
-        if not model._has_rod_materials or not model.joint_count:  # pyright: ignore[reportPrivateUsage]
+        if not model.rod_material_count or not model.joint_count:
             return None
-        indices = self._joint_rows(model.rod.material_index)
-        if np.any(indices < -1) or np.any(indices >= model.custom_frequency_counts["rod:material"]):
-            raise ValueError("rod:material_index must be -1 or refer to an existing rod material.")
-        bound = indices >= 0
-        if not np.any(bound):
+        indices = self._to_numpy(model.joint_rod_material_id)
+        if np.any(indices < -1) or np.any(indices >= model.rod_material_count):
+            raise ValueError("joint_rod_material_id must be -1 or refer to an existing rod material.")
+        joints = np.flatnonzero(indices >= 0)
+        if not joints.size:
             return None
-        if np.any(bound & (self._to_numpy(model.joint_type) != JointType.ROD)):
+        if np.any(self._to_numpy(model.joint_type)[joints] != JointType.ROD):
             raise ValueError("Only rod joints can reference a rod material.")
-        table = np.stack([self._to_numpy(getattr(model.rod, name)) for name in fields], axis=1)
+        return joints, indices[joints]
+
+    def _indexed_rod_material(self, indices: np.ndarray, fields: tuple[str, ...]) -> np.ndarray | None:
+        """Gather only bound rows, skipping a table with no values on the selected materials."""
+        table = np.stack([self._to_numpy(getattr(self.model, f"rod_material_{name}")) for name in fields], axis=1)
         for column, name in enumerate(fields):
             if not np.all(np.isfinite(table[:, column])) or np.any(table[:, column] < 0.0):
-                raise ValueError(f"model.rod.{name} values must be finite and >= 0.")
-        bound_indices = indices[bound]
-        material_has_values = table.reshape(len(table), -1).any(axis=1)
-        if not material_has_values[bound_indices].any():
+                raise ValueError(f"model.rod_material_{name} values must be finite and >= 0.")
+        if not table.reshape(len(table), -1).any(axis=1)[indices].any():
             return None
-        selected = table[bound_indices]
-        if len(selected) == model.joint_count:
-            return selected
-        values = np.zeros((model.joint_count, *table.shape[1:]), dtype=table.dtype)
-        values[bound] = selected
-        return values
+        return table[indices]
 
-    def _warn_deprecated_joint_dahl(self) -> None:
-        """Warn once per solver when the deprecated per-joint attributes enable Dahl friction."""
-        if self._joint_dahl_deprecation_warned:
-            return
-        warnings.warn(
-            "model.vbd.dahl_eps_max and model.vbd.dahl_tau are deprecated as of Newton 1.10. Divide each value by "
-            "the joint's dual rest length and pass the results to "
-            "ModelBuilder.add_rod_material() as dahl_max_persistent_curvature and dahl_transition_curvature.",
-            NewtonDeprecationWarning,
-            stacklevel=_external_warning_stacklevel(),
-        )
-        self._joint_dahl_deprecation_warned = True
-
-    def _has_active_joint_dahl(self, candidates: np.ndarray) -> bool:
-        """Legacy inputs can be set on any joint; only rod joints use them."""
-        return bool(candidates.any() and np.any(self._to_numpy(self.model.joint_type)[candidates] == JointType.ROD))
-
-    def _rod_dahl_values(self) -> tuple[np.ndarray | None, bool, bool]:
-        """Resolve joint values, whether Dahl is active, and whether it uses a legacy coefficient."""
-        shared = self._indexed_rod_material(("dahl_max_persistent_curvature", "dahl_transition_curvature"))
-        legacy = getattr(self.model, "vbd", None)
-        local = None
-        if self.model._has_rod_joints and hasattr(legacy, "dahl_eps_max") and hasattr(legacy, "dahl_tau"):  # pyright: ignore[reportPrivateUsage]
-            local = np.stack((self._joint_rows(legacy.dahl_eps_max), self._joint_rows(legacy.dahl_tau)), axis=1)
-            bound_values = local[self._joint_rows(self.model.rod.material_index) >= 0]
-            if not np.all(np.isfinite(bound_values)) or np.any(bound_values < 0.0):
-                raise ValueError(
-                    "model.vbd.dahl_eps_max and model.vbd.dahl_tau must be finite and nonnegative on joints "
-                    "with a rod material."
-                )
+    def _material_dahl_angles(
+        self, bindings: tuple[np.ndarray, np.ndarray] | None
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return the joints with authored Dahl curvature and their effective angle pairs."""
+        if bindings is None:
+            return None
+        joints, indices = bindings
+        shared = self._indexed_rod_material(indices, ("dahl_max_persistent_curvature", "dahl_transition_curvature"))
         if shared is None:
-            uses_legacy = local is not None and self._has_active_joint_dahl((local[:, 0] > 0.0) & (local[:, 1] > 0.0))
-            return local, uses_legacy, uses_legacy
-        # One source per joint: mixing them would pair a curvature with a joint-scale value.
-        active = np.any(shared > 0.0, axis=1)
-        if local is not None and np.any(active & np.any(local > 0.0, axis=1)):
-            raise ValueError(
-                "Conflicting Dahl inputs: a joint takes its coefficients from its rod material or from the "
-                "deprecated per-joint attributes, not from both."
-            )
-
-        # One coefficient alone gives no friction, so its joint needs no length.
-        paired = np.all(shared > 0.0, axis=1)
-        lengths = self._joint_rows(self.model.rod.dual_length)[paired]
+            return None
+        authored = np.any(shared > 0.0, axis=1)
+        joints, angles = joints[authored], shared[authored]
+        # One coefficient reserves the source but gives no friction and requires no length.
+        paired = np.all(angles > 0.0, axis=1)
+        angles[~paired] = 0.0
+        if not paired.any():
+            return joints, angles
+        active = joints[paired]
+        lengths = self._to_numpy(self.model.joint_rod_dual_length)[active]
         if not np.all(np.isfinite(lengths) & (lengths > 0.0)):
             raise ValueError(
-                "Dahl curvature requires a finite, positive model.rod.dual_length on each joint using it. "
-                "Pass dual_length to add_joint_rod or set the length when binding the joint."
+                "Dahl curvature requires a finite, positive model.joint_rod_dual_length on each joint using it. "
+                "Pass dual_length to add_joint_rod(), use add_rod(..., rod_material_id=...) to derive it, "
+                "or set the joint's length in model.joint_rod_dual_length when binding after finalization."
             )
         with np.errstate(over="ignore", under="ignore"):
-            joint_values = shared[paired] * lengths[:, None]
-        if not np.all(np.isfinite(joint_values)) or np.any(joint_values == 0.0):
+            values = angles[paired] * lengths[:, None]
+        if not np.all(np.isfinite(values)) or np.any(values == 0.0):
             raise ValueError("Dahl curvature times dual length is outside the positive float32 range.")
-        shared[~paired] = 0.0
-        shared[paired] = joint_values
-        material_active = bool(np.any(paired))
-        if material_active and not self._integrates_rigid_bodies:
+        if not self._integrates_rigid_bodies:
             # An external integrator only misses a moment when an angular mode has stiffness.
-            dof = self._to_numpy(self.model.joint_qd_start)[: self.model.joint_count][paired]
+            dof = self._to_numpy(self.model.joint_qd_start)[joints]
             ke = self._to_numpy(self.model.joint_target_ke)
-            if np.any((ke[dof + 3] > 0.0) | (ke[dof + 4] > 0.0) | (ke[dof + 5] > 0.0)):
+            if _rod_material_response_active(ke, dof, "dahl", paired):
                 raise ValueError("Rod Dahl friction requires SolverVBD to integrate the rigid bodies.")
-        if local is None or not local.any():
-            return shared, material_active, False
-        values = np.where(active[:, None], shared, local)
-        uses_legacy = self._has_active_joint_dahl((local[:, 0] > 0.0) & (local[:, 1] > 0.0))
-        return values, material_active or uses_legacy, uses_legacy
+        angles[paired] = values
+        return joints, angles
 
-    def _init_rod_dahl_material(self) -> None:
+    def _joint_dahl_angles(self) -> np.ndarray | None:
+        """Read the per-joint angles on models that declare them."""
+        vbd = getattr(self.model, "vbd", None)
+        if not self.model._has_rod_joints or not hasattr(vbd, "dahl_eps_max") or not hasattr(vbd, "dahl_tau"):  # pyright: ignore[reportPrivateUsage]
+            return None
+        local = np.stack((self._to_numpy(vbd.dahl_eps_max), self._to_numpy(vbd.dahl_tau)), axis=1)
+        if not local.any():
+            return None
+        local[self._to_numpy(self.model.joint_type) != JointType.ROD] = 0.0
+        if not np.all(np.isfinite(local)) or np.any(local < 0.0):
+            raise ValueError("model.vbd.dahl_eps_max and model.vbd.dahl_tau must be finite and nonnegative on rods.")
+        return local
+
+    def _resolve_rod_dahl(self, bindings: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray | None:
+        """Combine disjoint sources, returning no buffer when friction is inactive."""
+        shared = self._material_dahl_angles(bindings)
+        local = self._joint_dahl_angles()
+        joint_values = local if local is not None and np.all(local > 0.0, axis=1).any() else None
+        if shared is None:
+            return joint_values
+        joints, angles = shared
+        if local is not None and local[joints].any():
+            raise ValueError(
+                "Conflicting Dahl inputs: choose either the rod material or the per-joint Dahl attributes for this joint."
+            )
+        if not angles.any():
+            return joint_values
+        if len(joints) == self.model.joint_count:
+            return angles
+        result = local if local is not None else np.zeros((self.model.joint_count, 2), dtype=np.float32)
+        result[joints] = angles
+        return result
+
+    def _init_rod_dahl_material(self, bindings: tuple[np.ndarray, np.ndarray] | None) -> None:
         model = self.model
-        legacy = getattr(model, "vbd", None)
-        self._joint_dahl_deprecation_warned = False
-        self._uses_indexed_dahl = model._has_rod_materials and model.joint_count > 0  # pyright: ignore[reportPrivateUsage]
-        if self._uses_indexed_dahl:
-            values, self.enable_dahl_friction, uses_legacy = self._rod_dahl_values()
-        else:
-            values, self.enable_dahl_friction, uses_legacy = None, False, False
+        vbd = getattr(model, "vbd", None)
+        indexed = model.rod_material_count > 0 and model.joint_count > 0
+        values = self._resolve_rod_dahl(bindings) if indexed else None
+        if not self._integrates_rigid_bodies:
+            return
+        self.enable_dahl_friction = values is not None
+        self._has_indexed_dahl_cache = self.enable_dahl_friction
         if values is not None:
             self.joint_dahl_eps_max = wp.array(np.ascontiguousarray(values[:, 0]), dtype=float, device=self.device)
             self.joint_dahl_tau = wp.array(np.ascontiguousarray(values[:, 1]), dtype=float, device=self.device)
-        elif model.joint_count and hasattr(legacy, "dahl_eps_max") and hasattr(legacy, "dahl_tau"):
-            self.joint_dahl_eps_max = legacy.dahl_eps_max
-            self.joint_dahl_tau = legacy.dahl_tau
-            if model._has_rod_joints:  # pyright: ignore[reportPrivateUsage]
-                eps_max, tau = self._joint_rows(legacy.dahl_eps_max), self._joint_rows(legacy.dahl_tau)
-                uses_legacy = self._has_active_joint_dahl((eps_max > 0.0) & (tau > 0.0))
-                self.enable_dahl_friction = uses_legacy
+        elif model.joint_count and hasattr(vbd, "dahl_eps_max") and hasattr(vbd, "dahl_tau"):
+            self.joint_dahl_eps_max = vbd.dahl_eps_max
+            self.joint_dahl_tau = vbd.dahl_tau
+            if not indexed and model._has_rod_joints:  # pyright: ignore[reportPrivateUsage]
+                eps_max, tau = self._to_numpy(vbd.dahl_eps_max), self._to_numpy(vbd.dahl_tau)
+                active = (eps_max > 0.0) & (tau > 0.0)
+                self.enable_dahl_friction = bool(
+                    active.any() and np.any(self._to_numpy(model.joint_type)[active] == JointType.ROD)
+                )
         else:
             self.joint_dahl_eps_max = wp.zeros(model.joint_count, dtype=float, device=self.device)
             self.joint_dahl_tau = wp.zeros(model.joint_count, dtype=float, device=self.device)
-        if uses_legacy:
-            self._warn_deprecated_joint_dahl()
 
-    def _rod_relaxation_values(self) -> np.ndarray | None:
+    def _refresh_rod_materials(self) -> None:
+        """Validate relaxation and both Dahl sources of the current bindings before publishing either."""
+        if not self.model.joint_count:
+            return
+        bindings = self._rod_material_bindings()
+        dahl = self._resolve_rod_dahl(bindings)
+        if self._integrates_rigid_bodies and dahl is not None and not self._has_indexed_dahl_cache:
+            raise ValueError("Enabling rod Dahl friction requires a new SolverVBD.")
+        self._refresh_rod_relaxation(bindings)
+        if self._integrates_rigid_bodies and self._has_indexed_dahl_cache:
+            if dahl is None:
+                self.joint_dahl_eps_max.zero_()
+                self.joint_dahl_tau.zero_()
+            else:
+                self.joint_dahl_eps_max.assign(np.ascontiguousarray(dahl[:, 0]))
+                self.joint_dahl_tau.assign(np.ascontiguousarray(dahl[:, 1]))
+
+    def _rod_relaxation_values(self, bindings: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray | None:
         """Return each joint's validated branch rows ``(tau, bend, twist, stretch stiffness)``.
 
         A branch's stiffness on a row is either its ratio times the row's authored equilibrium
@@ -2377,43 +2421,49 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         An active branch is an error when an external solver integrates the rigid bodies.
         """
         model = self.model
-        if not model._has_rod_joints:  # pyright: ignore[reportPrivateUsage]
+        if bindings is None:
             return None
-        material = self._indexed_rod_material(_ROD_MATERIAL_RELAXATION_FIELDS)
+        bound, indices = bindings
+        material = self._indexed_rod_material(indices, _ROD_MATERIAL_RELAXATION_FIELDS)
         if material is None or not np.any(material[:, 1:]):
             return None
-        # The material lookup validated that every bound joint is a rod.
-        bound = self._joint_rows(model.rod.material_index) >= 0
-        material = material[bound].astype(np.float64)
+        material = material.astype(np.float64)
         tau = material[:, 0]
         ratios = material[:, 1:4]
         rigidity = material[:, 4:7]
         for row, mode in enumerate(("bend", "twist", "stretch")):
             if np.any((ratios[:, row] > 0.0) & (rigidity[:, row] > 0.0)):
                 raise ValueError(
-                    f"model.rod.{mode}_relaxation_ratio and model.rod.{mode}_relaxation_rigidity cannot both "
+                    f"model.rod_material_{mode}_relaxation_ratio and model.rod_material_{mode}_relaxation_rigidity cannot both "
                     "be positive on the same material and branch."
                 )
         # A branch rigidity is a section value: divide it by the rod rest length each joint represents.
         stiffness = np.zeros_like(rigidity)
-        absolute = np.any((rigidity > 0.0) & (tau[:, None, :] > 0.0), axis=(1, 2))
+        branches = tau > 0.0
+        absolute = np.any((rigidity > 0.0) & branches[:, None, :], axis=(1, 2))
         if np.any(absolute):
-            lengths = self._joint_rows(model.rod.dual_length, dtype=np.float64)[bound][absolute]
+            lengths = self._to_numpy(model.joint_rod_dual_length, dtype=np.float64)[bound][absolute]
             if not np.all(np.isfinite(lengths) & (lengths > 0.0)):
                 raise ValueError(
-                    "Rod relaxation rigidity requires a finite, positive model.rod.dual_length on each joint "
-                    "using it. Pass dual_length to add_joint_rod or set the length when binding the joint."
+                    "Rod relaxation rigidity requires a finite, positive model.joint_rod_dual_length on each joint "
+                    "using it. Pass dual_length to add_joint_rod(), use add_rod(..., rod_material_id=...) to derive it, "
+                    "or set the joint's length in model.joint_rod_dual_length when binding after finalization."
                 )
             with np.errstate(over="ignore"):
                 stiffness[absolute] = rigidity[absolute] / lengths[:, None, None]
         dof = self._to_numpy(model.joint_qd_start)[: model.joint_count][bound]
-        authored = self._to_numpy(model.joint_target_ke, dtype=np.float64)
-        # Rod rows read the canonical DOFs: bend = angular X, twist = angular Z, stretch = linear Z.
-        authored = np.stack([authored[dof + 3], authored[dof + 5], authored[dof + 2]], axis=1)
+        equilibrium = self._to_numpy(model.joint_target_ke, dtype=np.float64)
+        # VBD requires isotropic bending when it integrates the rod, so X represents both bend axes.
+        authored = np.stack([equilibrium[dof + 3], equilibrium[dof + 5], equilibrium[dof + 2]], axis=1)
         np.multiply(ratios, authored[:, :, None], out=stiffness, where=ratios > 0.0)
-        stiffness = np.where(tau[:, None, :] > 0.0, stiffness, 0.0)
+        stiffness = np.where(branches[:, None, :], stiffness, 0.0)
         if not self._integrates_rigid_bodies:
-            if np.any(~np.isfinite(stiffness) | (stiffness > 0.0)):
+            if np.any(~np.isfinite(stiffness)) or any(
+                _rod_material_response_active(
+                    equilibrium, dof, mode, branches, relaxation=(ratios[:, i], rigidity[:, i])
+                )
+                for i, mode in enumerate(("bend", "twist", "stretch"))
+            ):
                 raise ValueError("Rod relaxation requires SolverVBD to integrate the rigid bodies.")
             _validate_compliant_alm_material_coefficient(stiffness, "Rod relaxation branch stiffness")
             return None
@@ -2435,9 +2485,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         values[bound, :, 1:] = stiffness.transpose(0, 2, 1)
         return values
 
-    def _refresh_rod_relaxation(self) -> None:
+    def _refresh_rod_relaxation(self, bindings: tuple[np.ndarray, np.ndarray] | None) -> None:
         """Copy edited relaxation parameters into the existing buffer so captured graphs stay valid."""
-        relaxation = self._rod_relaxation_values()
+        relaxation = self._rod_relaxation_values(bindings)
         if self._enable_rod_visco:
             # No active branch keeps the buffer, with zero gains.
             if relaxation is None:
@@ -2449,10 +2499,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 raise ValueError(_ROD_HISTORY_NOT_RESERVED)
             raise ValueError(
                 "Enabling rod relaxation requires a new SolverVBD. To start relaxed, call "
-                "relax_rod_history(state, world_mask=...) for the newly active worlds."
+                "reset_relaxation_history(state, world_mask=...) for the newly active worlds."
             )
 
-    def _rod_visco_history(self, state: State, name: str = "visco_history") -> wp.array:
+    def _rod_visco_history(self, state: State, name: str = "relaxation_history") -> wp.array:
         """Return a rod material State array, or its solver-owned counterpart when coupled."""
         coupled = getattr(self, f"_coupling_{name}")
         if coupled is not None:
@@ -2465,8 +2515,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
     def _validate_rod_visco_pair(self, history: wp.array, reference: wp.array) -> None:
         """Verify that paired rod relaxation State arrays match this model and device."""
         for name, array, dtype in (
-            ("visco_history", history, wp.mat44d),
-            ("visco_twist_reference", reference, wp.float32),
+            ("relaxation_history", history, wp.mat44d),
+            ("relaxation_twist_reference", reference, wp.float32),
         ):
             if (
                 not isinstance(array, wp.array)
@@ -2483,12 +2533,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         """Return the paired history/reference buffers modified by reset and pose initialization."""
         if not self._has_rod_visco_history:
             return ()
-        targets = [(self._rod_visco_history(state), self._rod_visco_history(state, "visco_twist_reference"))]
-        if self._coupling_visco_history is not None:
+        targets = [(self._rod_visco_history(state), self._rod_visco_history(state, "relaxation_twist_reference"))]
+        if self._coupling_relaxation_history is not None:
             namespace = getattr(state, "vbd", None)
             for history, reference in (
-                (self._coupling_visco_history_snapshot, self._coupling_visco_twist_snapshot),
-                (getattr(namespace, "visco_history", None), getattr(namespace, "visco_twist_reference", None)),
+                (self._coupling_relaxation_history_snapshot, self._coupling_relaxation_twist_snapshot),
+                (
+                    getattr(namespace, "relaxation_history", None),
+                    getattr(namespace, "relaxation_twist_reference", None),
+                ),
             ):
                 if history is None and reference is None:
                     continue
@@ -2800,7 +2853,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
     @override
     @classmethod
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
-        """Register SolverVBD custom Model attributes.
+        """Register SolverVBD custom Model and State attributes.
 
         Currently registers:
           - ``vbd:max_solver_iterations`` for ``NewtonSceneAPI.newton:maxSolverIterations``.
@@ -2811,41 +2864,49 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             ``...jointLinearDamping`` and ``...jointAngularDamping``. ``SolverVBD`` uses them as
             defaults: explicit constructor argument > ``model.vbd.*`` > built-in default. Scene-authored
             stiffness and damping must be finite and non-negative.
-          - ``vbd:dahl_eps_max`` and ``vbd:dahl_tau``, the deprecated per-joint inputs for rod
-            angular Dahl friction [rad]
+          - ``vbd:dahl_eps_max`` and ``vbd:dahl_tau``, the per-joint inputs for rod
+            angular Dahl friction [rad], authored in USD as ``newton:vbd:<attr>``.
+          - ``vbd:relaxation_history`` and ``vbd:relaxation_twist_reference``, per-joint
+            State allocated when a bound rod material enables a relaxation branch.
+            Register before importing to ignore authored history. Set per-joint initial values
+            on the finalized model's history templates before creating States.
 
-        Attributes are declared in the ``vbd`` namespace so they can be authored
-        in scenes. The Dahl attributes are authored in USD as
-        ``newton:vbd:<attr>``; the solver settings above use the names listed there.
+        Choose one source of Dahl coefficients per joint. Both per-joint angles or both
+        material curvatures must be positive to enable friction. VBD multiplies the curvatures
+        [rad/m] by the joint's dual rest length [m] to obtain the angles [rad]. Reconstruct
+        the solver to enable Dahl friction if it was inactive at construction.
 
-        Dahl rod friction is enabled per joint only where both
-        ``model.vbd.dahl_eps_max`` and ``model.vbd.dahl_tau`` are authored
-        positive; the attributes default to zero. The solver skips Dahl friction
-        entirely when no joint enables it at construction, so reconstruct the
-        solver after making them positive. Announce edits to active per-joint Dahl values with
-        ``notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)``.
-
-        .. deprecated:: 1.10
-            ``vbd:dahl_eps_max`` and ``vbd:dahl_tau``. They are still registered and applied; a
-            solver that finds both positive on a joint emits a
-            :class:`~newton.NewtonDeprecationWarning`. Author Dahl friction on a rod material
-            instead: divide each value by the joint's dual rest length [m] and pass the results
-            to :meth:`~newton.ModelBuilder.add_rod_material` as ``dahl_max_persistent_curvature``
-            and ``dahl_transition_curvature`` [rad/m]. With stiffness derived from section
-            rigidity, one material then gives the same friction limit on any segment length.
-
-        Rod relaxation and Dahl coefficients are authored with
+        Experimental rod material coefficients are authored with
         :meth:`~newton.ModelBuilder.add_rod_material` or on a cable's bound USD material and need
-        no registration here. The builder also reserves the State attributes that hold the
-        relaxation history. To enable relaxation, bind a material with a positive time and
-        stiffness on at least one branch before constructing the solver; apply later material
-        edits with ``notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``.
+        no registration here. Call this method before finalizing a model that will use VBD
+        stress relaxation. Apply later edits of material coefficients, joint bindings and
+        per-joint Dahl inputs with
+        ``notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``.
         See :ref:`vbd-cable-relaxation` for the history layout and initialization, twist limits,
         and coupled solvers.
 
         Args:
             builder: Model builder to register attributes on.
         """
+        history_fields = (("relaxation_history", wp.mat44d), ("relaxation_twist_reference", wp.float32))
+        for name, _ in history_fields:
+            existing = builder.custom_attributes.get(f"vbd:{name}")
+            if existing is not None and not isinstance(existing, _RodHistoryAttribute):
+                raise ValueError(f"Custom attribute '{existing.key}' is reserved for VBD rod history.")
+        for name, dtype in history_fields:
+            attribute = _RodHistoryAttribute(
+                name=name,
+                namespace="vbd",
+                dtype=dtype,
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.STATE,
+                usd_value_transformer=_ignore_imported_rod_history,
+                urdf_value_transformer=_ignore_imported_rod_history,
+                mjcf_value_transformer=_ignore_imported_rod_history,
+            )
+            builder.add_custom_attribute(attribute)
+            builder._add_custom_attribute_model_finalizer(attribute.key, _finalize_rod_history)
+
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="max_solver_iterations",
@@ -2879,7 +2940,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 dtype=wp.float32,
                 default=0.0,
                 namespace="vbd",
-                notify_flags=ModelFlags.JOINT_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
             )
         )
         builder.add_custom_attribute(
@@ -2890,7 +2951,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 dtype=wp.float32,
                 default=0.0,
                 namespace="vbd",
-                notify_flags=ModelFlags.JOINT_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
             )
         )
 
@@ -3148,7 +3209,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             for state in (state_in, state_out):
                 self._validate_rod_visco_pair(
                     self._rod_visco_history(state),
-                    self._rod_visco_history(state, "visco_twist_reference"),
+                    self._rod_visco_history(state, "relaxation_twist_reference"),
                 )
 
         if self.tendon_material_direct and (self.iterations < 1 or self.integrate_with_external_rigid_solver):
@@ -3318,8 +3379,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         stress, and increment) are rebaselined together from the next :meth:`step`
         input pose, after any intervening state edits or forward kinematics.
         Mutable tendon material and routing state is restored to its initialized
-        values regardless of *flags*, as is the rod relaxation history (``state.vbd.visco_history``
-        and ``state.vbd.visco_twist_reference``).
+        values regardless of *flags*, as is the rod relaxation history (``state.vbd.relaxation_history``
+        and ``state.vbd.relaxation_twist_reference``).
         REVOLUTE and one-axis-D6 winding re-anchors to the pose-equivalent angle
         nearest the authored rest coordinate or, when positive-stiffness limits
         span less than a full turn (beyond float32 rounding), to the one with the least limit violation
@@ -3472,7 +3533,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             return
 
         # Rod relaxation history restarts from the model default (zero: relaxed at rest).
-        for visco_history, twist_reference in visco_targets:
+        for relaxation_history, twist_reference in visco_targets:
             wp.launch(
                 kernel=reset_rod_visco_history,
                 dim=model.joint_count,
@@ -3481,10 +3542,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     world_mask is None,
                     model.world_count,
                     model.joint_world,
-                    model.vbd.visco_history,
-                    model.vbd.visco_twist_reference,
+                    model.vbd.relaxation_history,
+                    model.vbd.relaxation_twist_reference,
                 ],
-                outputs=[visco_history, twist_reference],
+                outputs=[relaxation_history, twist_reference],
                 device=self.device,
             )
 
@@ -3526,13 +3587,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             device=self.device,
         )
 
-    def relax_rod_history(self, state: State, *, world_mask: wp.array[wp.bool] | None = None) -> None:
+    def reset_relaxation_history(self, state: State, *, world_mask: wp.array[wp.bool] | None = None) -> None:
         """Set the rod relaxation history of selected worlds to the deformation of ``state.body_q``.
 
         The rods then start as a material fully relaxed in their current pose, for example a cable
         held in a measured shape long enough for its transient branches to decay. A new
-        :class:`~newton.State` instead starts with the model default history (zero: relaxed in the
-        rest configuration), which a deformed pose loads at its instantaneous stiffness. Call this
+        :class:`~newton.State` starts with the model's initial history. Its default is zero
+        (relaxed in the rest configuration), so a deformed pose initially loads the branches
+        at their instantaneous stiffness. Call this
         after authoring the pose (or :func:`~newton.eval_fk`) and before the next :meth:`step`;
         :meth:`reset` restores the model default. When VBD integrates the rod bodies, this also
         initializes reserved history while all branches are inactive. It is graph-capturable.
@@ -3543,11 +3605,11 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         .. experimental::
 
-           This initializer and the ``vbd:visco_*`` attributes may change without prior notice.
+           This method and the ``vbd:relaxation_*`` attributes may change without prior notice.
 
         Args:
             state: State whose pose defines the relaxed configuration; its
-                ``vbd.visco_history`` and ``vbd.visco_twist_reference`` are modified in place.
+                ``vbd.relaxation_history`` and ``vbd.relaxation_twist_reference`` are modified in place.
             world_mask: One-dimensional Warp boolean mask on the solver device, with shape
                 ``(world_count + 1,)``. The final entry selects global world ``-1``;
                 ``None`` selects all local and global worlds, as in :meth:`reset`.
@@ -4485,7 +4547,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         state_in.body_q,
                         self._joint_visco,
                         self._rod_visco_history(state_in),
-                        self._rod_visco_history(state_in, "visco_twist_reference"),
+                        self._rod_visco_history(state_in, "relaxation_twist_reference"),
                     ],
                     outputs=[self._joint_visco_step, self._joint_visco_center, self._joint_visco_center_force],
                     dim=model.joint_count,
@@ -5744,12 +5806,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     state_out.body_q,
                     self._joint_visco,
                     self._rod_visco_history(state_in),
-                    self._rod_visco_history(state_in, "visco_twist_reference"),
+                    self._rod_visco_history(state_in, "relaxation_twist_reference"),
                     self._joint_visco_step,
                 ],
                 outputs=[
                     self._rod_visco_history(state_out),
-                    self._rod_visco_history(state_out, "visco_twist_reference"),
+                    self._rod_visco_history(state_out, "relaxation_twist_reference"),
                 ],
                 dim=model.joint_count,
                 block_dim=self._rigid_joint_block_dim,

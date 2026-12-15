@@ -130,9 +130,21 @@ The protocol currently covers these concepts:
   argument uses :class:`newton.StateFlags`. VBD uses this to realign private
   previous-pose state after proxy synchronization or ADMM iteration restarts.
   MPM uses it to keep collider caches consistent.
-- ``coupling_notify_iteration_restarts()`` tells a solver once after
-  construction whether the coupler may restart a step's solve, so a solver that
-  saves state for a restart can skip the save when none can follow.
+- ``coupling_notify_iteration_restarts()`` tells an entry when its coupler or an
+  enclosing coupler may repeat an interval. The entry's restart restrictions
+  also apply when nested. For example, Steel requires
+  ``update_mass_matrix_interval=1`` when the parent can restart it.
+- A repeated single step receives
+  ``coupling_notify_input_state_update(..., iteration_restart=True)``.
+  The second direction of a bidirectional proxy also repeats the interval.
+- For a nested entry with several substeps, the parent restores a separate
+  checkpoint and the entry starts its substeps again. A solver can implement
+  ``coupling_create_interval_checkpoint()`` to include its private history.
+  The returned callback saves on ``False`` and restores on ``True``.
+  VBD checkpoints rod and pose history, ADMM checkpoints attachment multipliers and
+  particle-particle contacts, and proxy couplers checkpoint feedback forces.
+  Other private history can advance again during a parent retry. This includes
+  collision-detected rigid ADMM contacts and owned proxy collision pipelines.
 - ``coupling_eval_gravity_acceleration()`` lets a solver report the body and
   particle acceleration that it applies internally for gravity-like forces.
   Proxy and ADMM couplers pass these acceleration arrays explicitly to rewind

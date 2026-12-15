@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
 import warp as wp
 
 from ..core.types import Quat, Vec3, axis_to_vec3
 from ..math import quat_between_vectors_robust
+
+if TYPE_CHECKING:
+    from .model import Model
 
 # Follow OpenUSD's solid-circular-section fallback: shear rigidity = kGA,
 # where k ~= 0.9. Newton uses k = 0.9.
@@ -33,9 +37,68 @@ ROD_MATERIAL_ATTRIBUTES = {
 }
 
 
-def _ignore_imported_rod_field(_value, _context) -> None:
-    """Material bindings and initial rod history are supplied by Newton."""
-    return None
+def _rod_material_response_active(
+    stiffness: np.ndarray,
+    dofs: np.ndarray,
+    mode: str,
+    enabled: np.ndarray,
+    *,
+    relaxation: tuple[np.ndarray, np.ndarray] | None = None,
+    material_ids: np.ndarray | None = None,
+) -> bool:
+    """Whether a bound material can produce a force or moment in the requested mode.
+
+    For Dahl, select joints with both curvatures positive. For relaxation, select branches with
+    positive time and supply their (ratio, rigidity), indexed by material when material_ids is given.
+    External integrators may distinguish bend X and Y.
+    """
+    if relaxation is not None:
+        ratio, rigidity = relaxation
+        absolute = np.any(enabled & (rigidity > 0.0), axis=1)
+        enabled = np.any(enabled & (ratio > 0.0), axis=1)
+        if material_ids is not None:
+            absolute = absolute[material_ids]
+            enabled = enabled[material_ids]
+        if np.any(absolute):
+            return True
+    selected = dofs[enabled]
+    axes = {"stretch": (2,), "bend": (3, 4), "twist": (5,), "dahl": (3, 4, 5)}[mode]
+    return any(np.any(stiffness[selected + axis] > 0.0) for axis in axes)
+
+
+def _rod_material_features(model: Model, rod_joints: np.ndarray, qd_start: np.ndarray | None = None) -> list[str]:
+    """Describe the material responses an integrator would need for these rod joints."""
+    if not model.rod_material_count or not rod_joints.size:
+        return []
+    indices = model.joint_rod_material_id.numpy()[rod_joints]
+    if np.any((indices < -1) | (indices >= model.rod_material_count)):
+        return ["rod joints with an invalid material index"]
+    bound = indices >= 0
+    if not bound.any():
+        return []
+
+    indices = indices[bound]
+    if qd_start is None:
+        qd_start = model.joint_qd_start.numpy()
+    dofs = qd_start[rod_joints[bound]]
+    equilibrium = model.joint_target_ke.numpy()
+    features = []
+    dahl = (model.rod_material_dahl_max_persistent_curvature.numpy() > 0.0) & (
+        model.rod_material_dahl_transition_curvature.numpy() > 0.0
+    )
+    if _rod_material_response_active(equilibrium, dofs, "dahl", dahl[indices]):
+        features.append("rod joints with Dahl hysteresis")
+    branches = model.rod_material_relaxation_time.numpy() > 0.0
+    if np.any(np.any(branches, axis=1)[indices]):
+        for mode in ("stretch", "bend", "twist"):
+            ratio = getattr(model, f"rod_material_{mode}_relaxation_ratio").numpy()
+            rigidity = getattr(model, f"rod_material_{mode}_relaxation_rigidity").numpy()
+            if _rod_material_response_active(
+                equilibrium, dofs, mode, branches, relaxation=(ratio, rigidity), material_ids=indices
+            ):
+                features.append("rod joints with stress relaxation")
+                break
+    return features
 
 
 def _normalize_rod_material(values: dict) -> dict:

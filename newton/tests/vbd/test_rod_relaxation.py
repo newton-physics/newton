@@ -77,7 +77,7 @@ def _axial_rod(
     joint = builder.add_joint_rod(
         parent,
         link,
-        material=material,
+        rod_material_id=material,
         dual_length=1.0,  # a rigidity of X N or N*m^2 then gives a joint stiffness of X
         parent_xform=wp.transform_identity() if parent_body else origin,
         child_xform=wp.transform_identity(),
@@ -211,14 +211,14 @@ def test_visco_primitives(test, device):
 
 def test_relaxation_parameters_enable_and_validate(test, device):
     """Activate only branches with positive time and stiffness, enforce mutual exclusion, and reject invalid inputs."""
-    model, _ = _axial_rod(device, stiffness=1.0e3, damping=0.0, mass=1.0, ratio=0.0, tau=0.0, gravity=0.0)
+    model, _ = _axial_rod(device, stiffness=1.0e3, damping=0.0, mass=1.0, ratio=2.0, tau=0.5, gravity=0.0)
     for ratio, tau in (((0.0,), (0.5,)), ((2.0,), (0.0,)), ((0.0, 2.0), (0.5, 0.0))):
-        model.rod.stretch_relaxation_ratio.fill_(_branches(*ratio))
-        model.rod.relaxation_time.fill_(_branches(*tau))
+        model.rod_material_stretch_relaxation_ratio.fill_(_branches(*ratio))
+        model.rod_material_relaxation_time.fill_(_branches(*tau))
         test.assertEqual(newton.solvers.SolverVBD(model)._joint_visco.shape[0], 0)
 
-    model.rod.stretch_relaxation_ratio.fill_(_branches(0.0, 2.0))
-    model.rod.relaxation_time.fill_(_branches(0.5, 0.5))
+    model.rod_material_stretch_relaxation_ratio.fill_(_branches(0.0, 2.0))
+    model.rod_material_relaxation_time.fill_(_branches(0.5, 0.5))
     solver = newton.solvers.SolverVBD(model, iterations=4)
     test.assertGreater(solver._joint_visco.shape[0], 0)
 
@@ -231,12 +231,14 @@ def test_relaxation_parameters_enable_and_validate(test, device):
         "twist_relaxation_rigidity",
         "stretch_relaxation_rigidity",
     ):
-        test.assertEqual(model.get_attribute_notify_flags(f"rod:{name}"), newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        array = getattr(model.rod, name)
+        test.assertEqual(
+            model.get_attribute_notify_flags(f"rod_material_{name}"), newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        )
+        array = getattr(model, f"rod_material_{name}")
         saved = array.numpy().copy()
         for invalid in (-1.0, float("nan"), float("inf")):
             array.fill_(_branches(0.0, 0.0, 0.0, invalid))
-            with test.assertRaisesRegex(ValueError, rf"model\.rod\.{name} "):
+            with test.assertRaisesRegex(ValueError, rf"model\.rod_material_{name} "):
                 solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
         array.assign(saved)
 
@@ -255,41 +257,41 @@ def test_relaxation_parameters_enable_and_validate(test, device):
     ):
         edited[2] = equilibrium
         model.joint_target_ke.assign(edited)
-        model.rod.stretch_relaxation_ratio.fill_(_branches(*ratio))
-        model.rod.stretch_relaxation_rigidity.fill_(_branches(*absolute))
-        model.rod.relaxation_time.fill_(wp.vec4(0.4))
+        model.rod_material_stretch_relaxation_ratio.fill_(_branches(*ratio))
+        model.rod_material_stretch_relaxation_rigidity.fill_(_branches(*absolute))
+        model.rod_material_relaxation_time.fill_(wp.vec4(0.4))
         with test.assertRaisesRegex(ValueError, f"{message} must not exceed the float32 maximum"):
             solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
     np.testing.assert_array_equal(solver._joint_visco.numpy(), packed)
     np.testing.assert_array_equal(solver.joint_material_k.numpy(), material)
 
     # A zero-time coefficient contributes no stiffness, even when an adjacent branch uses rigidity.
-    model.rod.dual_length.fill_(0.5)
-    model.rod.relaxation_time.fill_(_branches(0.4))
+    model.joint_rod_dual_length.fill_(0.5)
+    model.rod_material_relaxation_time.fill_(_branches(0.4))
     for ratio, rigidity in (((0.0, largest), (1.0,)), ((), (1.0, largest))):
-        model.rod.stretch_relaxation_ratio.fill_(_branches(*ratio))
-        model.rod.stretch_relaxation_rigidity.fill_(_branches(*rigidity))
+        model.rod_material_stretch_relaxation_ratio.fill_(_branches(*ratio))
+        model.rod_material_stretch_relaxation_rigidity.fill_(_branches(*rigidity))
         solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
         np.testing.assert_array_equal(solver._joint_visco.numpy()[0, :, 3], (2.0, 0.0, 0.0, 0.0))
-    model.rod.dual_length.fill_(1.0)
+    model.joint_rod_dual_length.fill_(1.0)
 
     # Rounding the branch sum once, as the kernel does, keeps this neighboring tangent finite.
     safe = _branches(half, gap / 4, 1.5 * gap)
-    model.rod.stretch_relaxation_rigidity.fill_(safe)
-    model.rod.stretch_relaxation_ratio.zero_()
-    model.rod.relaxation_time.fill_(wp.vec4(0.4))
+    model.rod_material_stretch_relaxation_rigidity.fill_(safe)
+    model.rod_material_stretch_relaxation_ratio.zero_()
+    model.rod_material_relaxation_time.fill_(wp.vec4(0.4))
     solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
     np.testing.assert_array_equal(solver._joint_visco.numpy()[0, :, 3], np.asarray(safe))
     model.joint_target_ke.assign(authored)
-    model.rod.stretch_relaxation_ratio.fill_(_branches(0.0, 2.0))
-    model.rod.stretch_relaxation_rigidity.zero_()
-    model.rod.relaxation_time.fill_(_branches(0.5, 0.5))
+    model.rod_material_stretch_relaxation_ratio.fill_(_branches(0.0, 2.0))
+    model.rod_material_stretch_relaxation_rigidity.zero_()
+    model.rod_material_relaxation_time.fill_(_branches(0.5, 0.5))
     solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
     # Mutual exclusion per (material, mode, branch), while mixing across branches/modes is valid.
     for mode in ("bend", "twist", "stretch"):
-        ratio_arr = getattr(model.rod, f"{mode}_relaxation_ratio")
-        ke_arr = getattr(model.rod, f"{mode}_relaxation_rigidity")
+        ratio_arr = getattr(model, f"rod_material_{mode}_relaxation_ratio")
+        ke_arr = getattr(model, f"rod_material_{mode}_relaxation_rigidity")
         saved_r, saved_k = ratio_arr.numpy().copy(), ke_arr.numpy().copy()
         ratio_arr.fill_(_branches(1.0))
         ke_arr.fill_(_branches(1.0))
@@ -301,11 +303,16 @@ def test_relaxation_parameters_enable_and_validate(test, device):
     # Invalid output State must fail before forward prediction mutates input State.
     state_in = model.state()
     state_in.body_qd.fill_(wp.spatial_vector(0, 0, 0.1, 0, 0, 0.2))
-    solver.relax_rod_history(state_in)
-    inputs = (state_in.body_q, state_in.body_qd, state_in.vbd.visco_history, state_in.vbd.visco_twist_reference)
+    solver.reset_relaxation_history(state_in)
+    inputs = (
+        state_in.body_q,
+        state_in.body_qd,
+        state_in.vbd.relaxation_history,
+        state_in.vbd.relaxation_twist_reference,
+    )
     saved_inputs = [arr.numpy().copy() for arr in inputs]
     indices = wp.array([0], dtype=wp.int32, device=device)
-    for name in ("visco_history", "visco_twist_reference"):
+    for name in ("relaxation_history", "relaxation_twist_reference"):
         array = getattr(state_in.vbd, name)
         for invalid in (None, wp.zeros(model.joint_count + 1, dtype=array.dtype, device=device), array[indices]):
             state_out = model.state()
@@ -318,15 +325,15 @@ def test_relaxation_parameters_enable_and_validate(test, device):
     # External rigid solver: active relaxation or Dahl fails; inactive values permit infinite external rod stiffness.
     with test.assertRaisesRegex(ValueError, "integrate the rigid bodies"):
         newton.solvers.SolverVBD(model, integrate_with_external_rigid_solver=True)
-    model.rod.relaxation_time.zero_()
-    model.rod.stretch_relaxation_ratio.zero_()
+    model.rod_material_relaxation_time.zero_()
+    model.rod_material_stretch_relaxation_ratio.zero_()
     external_ke = model.joint_target_ke.numpy().copy()
     external_ke[2] = float("inf")
     model.joint_target_ke.assign(external_ke)
-    model.rod.dahl_transition_curvature.fill_(0.5)
+    model.rod_material_dahl_transition_curvature.fill_(0.5)
     external_solver = newton.solvers.SolverVBD(model, integrate_with_external_rigid_solver=True)
     test.assertTrue(external_solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES))
-    model.rod.dahl_max_persistent_curvature.fill_(1.0)
+    model.rod_material_dahl_max_persistent_curvature.fill_(1.0)
     with test.assertRaisesRegex(ValueError, "integrate the rigid bodies"):
         newton.solvers.SolverVBD(model, integrate_with_external_rigid_solver=True)
     with test.assertRaisesRegex(ValueError, "integrate the rigid bodies"):
@@ -335,10 +342,26 @@ def test_relaxation_parameters_enable_and_validate(test, device):
     external_ke[3:6] = 0.0
     model.joint_target_ke.assign(external_ke)
     external_solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-    model.rod.dahl_max_persistent_curvature.zero_()
-    model.rod.dahl_transition_curvature.zero_()
-    model.rod.relaxation_time.fill_(_branches(0.5))
-    model.rod.stretch_relaxation_rigidity.fill_(_branches(2.0))
+    model.rod_material_dahl_max_persistent_curvature.zero_()
+    model.rod_material_dahl_transition_curvature.zero_()
+    model.rod_material_relaxation_time.fill_(_branches(0.5))
+    model.rod_material_stretch_relaxation_rigidity.fill_(_branches(2.0))
+    with test.assertRaisesRegex(ValueError, "integrate the rigid bodies"):
+        external_solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+
+    # The external integrator can have Y stiffness alone. Only a matching live ratio needs VBD.
+    model.rod_material_stretch_relaxation_rigidity.zero_()
+    external_ke[2:6] = (0.0, 0.0, 3.0, 0.0)
+    model.joint_target_ke.assign(external_ke)
+    model.rod_material_bend_relaxation_ratio.fill_(_branches(0.0, 2.0))
+    external_solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+    model.rod_material_bend_relaxation_ratio.fill_(_branches(2.0))
+    with test.assertRaisesRegex(ValueError, "requires isotropic ROD shear and bend"):
+        newton.solvers.SolverVBD(model)
+    with test.assertRaisesRegex(ValueError, "requires isotropic ROD shear and bend"):
+        solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+    with test.assertRaisesRegex(ValueError, "integrate the rigid bodies"):
+        newton.solvers.SolverVBD(model, integrate_with_external_rigid_solver=True)
     with test.assertRaisesRegex(ValueError, "integrate the rigid bodies"):
         external_solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
@@ -347,27 +370,25 @@ def test_relaxation_parameters_enable_and_validate(test, device):
     newton.solvers.SolverVBD.register_custom_attributes(mixed_builder)
     mixed_builder.add_particle(pos=wp.vec3(0.0, 0.0, 1.0), vel=wp.vec3(0.0), mass=1.0)
     mixed_link = mixed_builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
-    mixed_joint = mixed_builder.add_joint_rod(-1, mixed_link, stretch_stiffness=1.0e3)
+    mixed_material = mixed_builder.add_rod_material(
+        relaxation_time=_branches(0.5), stretch_relaxation_ratio=_branches(2.0)
+    )
+    test.assertNotIn("vbd:relaxation_history", mixed_builder.finalize(device=device).attribute_specs)
+    mixed_joint = mixed_builder.add_joint_rod(-1, mixed_link, stretch_stiffness=1.0e3, rod_material_id=mixed_material)
     mixed_builder.add_articulation([mixed_joint])
     mixed_builder.color()
-    untouched = mixed_builder.finalize(device=device)
-    test.assertNotIn("rod:relaxation_time", untouched.attribute_specs)
-    test.assertNotIn("vbd:visco_history", untouched.attribute_specs)
-    # An unbound material reserves no history. A bound explicit zero reserves it without enabling a branch.
-    mixed_material = mixed_builder.add_rod_material(relaxation_time=_branches(0.0))
-    test.assertNotIn("vbd:visco_history", mixed_builder.finalize(device=device).attribute_specs)
-    mixed_builder.custom_attributes["rod:material_index"].values[mixed_joint] = mixed_material
     mixed_model = mixed_builder.finalize(device=device)
+    mixed_model.rod_material_relaxation_time.zero_()
     inactive_solver = newton.solvers.SolverVBD(mixed_model)
     test.assertFalse(inactive_solver._enable_rod_visco)
-    mixed_model.rod.relaxation_time.fill_(_branches(0.5))
-    mixed_model.rod.stretch_relaxation_ratio.fill_(_branches(2.0))
+    mixed_model.rod_material_relaxation_time.fill_(_branches(0.5))
+    mixed_model.rod_material_stretch_relaxation_ratio.fill_(_branches(2.0))
     mixed_solver = newton.solvers.SolverVBD(mixed_model)
     bad_state = mixed_model.state()
     bad_state.particle_q.fill_(wp.vec3(3.0, 4.0, 5.0))
-    bad_state.vbd.visco_history = None
+    bad_state.vbd.relaxation_history = None
     for reset_solver in (inactive_solver, mixed_solver):
-        with test.assertRaisesRegex(ValueError, "visco_history"):
+        with test.assertRaisesRegex(ValueError, "relaxation_history"):
             reset_solver.reset(bad_state)
         np.testing.assert_array_equal(bad_state.particle_q.numpy(), [[3.0, 4.0, 5.0]])
 
@@ -425,14 +446,14 @@ def test_rod_relaxation_after_load_reversal(test, device):
         solver = newton.solvers.SolverVBD(model, iterations=1)
         state_0, state_1 = model.state(), model.state()
         state_0.body_q.fill_(wp.transform((0.0, 0.0, preload), wp.quat_identity()))
-        solver.relax_rod_history(state_0)
+        solver.reset_relaxation_history(state_0)
         state_0.body_q.fill_(wp.transform((0.0, 0.0, -preload), wp.quat_identity()))
         decay = tau / (tau + hold_dt)
         hold_force = -2.0 * preload * np.sum(stiffness * decay)
         state_0.body_f.fill_(wp.spatial_vector(0.0, 0.0, hold_force, 0.0, 0.0, 0.0))
         solver.step(state_0, state_1, None, None, hold_dt)
         accepted = float(state_1.body_q.numpy()[link, 2])
-        history = state_1.vbd.visco_history.numpy()[0, :2, _AXIAL]
+        history = state_1.vbd.relaxation_history.numpy()[0, :2, _AXIAL]
         np.testing.assert_allclose(history - accepted, (preload - accepted) * decay, rtol=1.0e-9, atol=0.0)
 
         displacement = 1.0e-9
@@ -468,7 +489,7 @@ def test_relaxation_restarts_from_a_state_copy(test, device):
     pose = initial.body_q.numpy().copy()
     pose[link, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 3.13))
     initial.body_q.assign(pose)
-    solver.relax_rod_history(initial)
+    solver.reset_relaxation_history(initial)
 
     def advance(active_solver, state_0, steps):
         state_1 = model.state()
@@ -489,9 +510,9 @@ def test_relaxation_restarts_from_a_state_copy(test, device):
     cross_boundary(middle)
     solver.coupling_notify_input_state_update(middle, newton.StateFlags.BODY_Q | newton.StateFlags.BODY_QD)
     reference = advance(solver, middle, 10)
-    test.assertLess(reference.vbd.visco_twist_reference.numpy()[0], -3.0)
+    test.assertLess(reference.vbd.relaxation_twist_reference.numpy()[0], -3.0)
 
-    for omitted in (None, "visco_history", "visco_twist_reference"):
+    for omitted in (None, "relaxation_history", "relaxation_twist_reference"):
         restart = model.state()
         restart.assign(checkpoint)
         if omitted is not None:
@@ -501,7 +522,7 @@ def test_relaxation_restarts_from_a_state_copy(test, device):
         if omitted is None:
             np.testing.assert_allclose(continued.body_q.numpy(), reference.body_q.numpy(), atol=1.0e-6)
             np.testing.assert_allclose(
-                continued.vbd.visco_history.numpy(), reference.vbd.visco_history.numpy(), atol=1.0e-6
+                continued.vbd.relaxation_history.numpy(), reference.vbd.relaxation_history.numpy(), atol=1.0e-6
             )
         else:
             test.assertGreater(
@@ -524,8 +545,8 @@ def test_relaxation_as_coupled_entry(test, device):
         coupled = SolverCoupled(model, entries=[entry])
         _creep(model, link, coupled, 15, 0.01, load=9.81, **params)
         edited = dict(params, ratio=(0.5, 0.25), tau=(0.1, 0.5))
-        model.rod.stretch_relaxation_ratio.fill_(_branches(*edited["ratio"]))
-        model.rod.relaxation_time.fill_(_branches(*edited["tau"]))
+        model.rod_material_stretch_relaxation_ratio.fill_(_branches(*edited["ratio"]))
+        model.rod_material_relaxation_time.fill_(_branches(*edited["tau"]))
         coupled.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
         coupled.reset(model.state())
         _creep(model, link, coupled, 8, 0.01, load=9.81, **edited)
@@ -540,10 +561,10 @@ def test_relaxation_as_coupled_entry(test, device):
         q[link, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 3.13))
         qd[link, 5] = 1.0
         states[0].body_q.assign(q)
-        solver.relax_rod_history(states[0])
+        solver.reset_relaxation_history(states[0])
         for _ in range(3):
             history_start = solver._rod_visco_history(states[0]).numpy().copy()
-            reference_start = solver._rod_visco_history(states[0], "visco_twist_reference").numpy().copy()
+            reference_start = solver._rod_visco_history(states[0], "relaxation_twist_reference").numpy().copy()
             for attempt in range(2 if restart else 1):
                 state_in, state_out = states
                 state_in.body_q.assign(q)
@@ -552,7 +573,7 @@ def test_relaxation_as_coupled_entry(test, device):
                     solver.coupling_notify_input_state_update(state_in, 0, iteration_restart=True, dt=0.03)
                     np.testing.assert_array_equal(solver._rod_visco_history(state_in).numpy(), history_start)
                     np.testing.assert_array_equal(
-                        solver._rod_visco_history(state_in, "visco_twist_reference").numpy(), reference_start
+                        solver._rod_visco_history(state_in, "relaxation_twist_reference").numpy(), reference_start
                     )
                 solver.coupling_notify_input_state_update(
                     state_in,
@@ -569,7 +590,7 @@ def test_relaxation_as_coupled_entry(test, device):
             q, qd = state_in.body_q.numpy().copy(), state_in.body_qd.numpy().copy()
         return (
             solver._rod_visco_history(states[0]).numpy()[0, :2, [_TWIST, _AXIAL]],
-            solver._rod_visco_history(states[0], "visco_twist_reference").numpy(),
+            solver._rod_visco_history(states[0], "relaxation_twist_reference").numpy(),
         )
 
     single = run_intervals(False)
@@ -579,7 +600,7 @@ def test_relaxation_as_coupled_entry(test, device):
     np.testing.assert_allclose(repeated[0], single[0], rtol=1.0e-6)
     np.testing.assert_array_equal(repeated[1], single[1])
 
-    # Compact two-entry ModelView: notify_model_changed, entry relax_rod_history, and captured coupled reset.
+    # Compact two-entry ModelView: notify_model_changed, entry reset_relaxation_history, and captured coupled reset.
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     newton.solvers.SolverVBD.register_custom_attributes(builder)
     other_body = builder.add_body(
@@ -587,7 +608,8 @@ def test_relaxation_as_coupled_entry(test, device):
     )
     origin = wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity())
     rod_body = builder.add_link(xform=origin, mass=1.0e-3, inertia=wp.mat33(np.eye(3) * 1.0e-3))
-    rod_material = builder.add_rod_material(relaxation_time=_branches(0.4))
+    builder.add_rod_material()
+    rod_material = builder.add_rod_material(relaxation_time=_branches(0.4), stretch_relaxation_ratio=_branches(3.0))
     rod_joint = builder.add_joint_rod(
         -1,
         rod_body,
@@ -595,14 +617,13 @@ def test_relaxation_as_coupled_entry(test, device):
         child_xform=wp.transform_identity(),
         stretch_stiffness=1.0e3,
         stretch_damping=5.0,
-        material=rod_material,
+        rod_material_id=rod_material,
         dual_length=0.1,
         twist_stiffness=1.0,
     )
     builder.add_articulation([rod_joint])
     builder.color()
     coupled_model = builder.finalize(device=device)
-    coupled_model.rod.stretch_relaxation_ratio.fill_(_branches(3.0))
 
     entries = [
         SolverCoupled.Entry(
@@ -616,7 +637,8 @@ def test_relaxation_as_coupled_entry(test, device):
         ),
     ]
     coupled = SolverCoupled(coupled_model, entries)
-    coupled_model.rod.stretch_relaxation_ratio.fill_(_branches(0.5))
+    np.testing.assert_array_equal(coupled.view("rod").joint_rod_material_id.numpy(), [rod_material])
+    coupled_model.rod_material_stretch_relaxation_ratio.fill_(_branches(0.5))
     coupled.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
     fresh = SolverCoupled(coupled_model, entries)
     s0, s1 = coupled_model.state(), coupled_model.state()
@@ -635,21 +657,21 @@ def test_relaxation_as_coupled_entry(test, device):
     s0.body_qd.zero_()
     coupled.sync_entry_states(s0)
     rod_solver = coupled.solver("rod")
-    rod_solver.relax_rod_history(coupled.entry_state("rod", "input"))
-    np.testing.assert_allclose(rod_solver._coupling_visco_history.numpy()[0, 0, _AXIAL], 0.02, atol=1.0e-6)
-    np.testing.assert_allclose(rod_solver._coupling_visco_twist_reference.numpy(), 0.2, atol=1.0e-6)
-    s0.vbd.visco_history.fill_(wp.mat44(1.0))
-    s0.vbd.visco_twist_reference.fill_(0.4)
+    rod_solver.reset_relaxation_history(coupled.entry_state("rod", "input"))
+    np.testing.assert_allclose(rod_solver._coupling_relaxation_history.numpy()[0, 0, _AXIAL], 0.02, atol=1.0e-6)
+    np.testing.assert_allclose(rod_solver._coupling_relaxation_twist_reference.numpy(), 0.2, atol=1.0e-6)
+    s0.vbd.relaxation_history.fill_(wp.mat44(1.0))
+    s0.vbd.relaxation_twist_reference.fill_(0.4)
     if wp.get_device(device).is_cuda:
         with wp.ScopedCapture(device=device) as reset_cap:
             coupled.reset(s0)
         wp.capture_launch(reset_cap.graph)
     else:
         coupled.reset(s0)
-    np.testing.assert_array_equal(rod_solver._coupling_visco_history.numpy(), 0.0)
-    np.testing.assert_array_equal(rod_solver._coupling_visco_twist_reference.numpy(), 0.0)
-    np.testing.assert_array_equal(s0.vbd.visco_history.numpy()[rod_joint], 0.0)
-    np.testing.assert_array_equal(s0.vbd.visco_twist_reference.numpy()[rod_joint], 0.0)
+    np.testing.assert_array_equal(rod_solver._coupling_relaxation_history.numpy(), 0.0)
+    np.testing.assert_array_equal(rod_solver._coupling_relaxation_twist_reference.numpy(), 0.0)
+    np.testing.assert_array_equal(s0.vbd.relaxation_history.numpy()[rod_joint], 0.0)
+    np.testing.assert_array_equal(s0.vbd.relaxation_twist_reference.numpy()[rod_joint], 0.0)
 
     if wp.get_device(device).is_cpu:
         forward = SolverCoupledProxy.Proxy(source="other", destination="rod", bodies=[other_body])
@@ -660,50 +682,61 @@ def test_relaxation_as_coupled_entry(test, device):
         proxy_pose[rod_body, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), 0.2))
         velocity = coupled_model.body_qd.numpy().copy()
         velocity[rod_body, 5] = 4.0
-        coupled_model.rod.dahl_max_persistent_curvature.fill_(1.0)
-        coupled_model.rod.dahl_transition_curvature.fill_(0.5)
-        outputs = []
-        for passes in (1, 2):
-            config = SolverCoupledProxy.Config(proxies=[forward], iterations=passes)
-            proxy = SolverCoupledProxy(coupled_model, entries, config)
-            start, end = coupled_model.state(), coupled_model.state()
-            start.body_q.assign(proxy_pose)
-            start.body_qd.assign(velocity)
-            proxy.step(start, end, None, None, 0.01)
-            moment = proxy.solver("rod").joint_sigma_prev.numpy()[0, 2]
-            outputs.append((end.body_q.numpy()[rod_body, 2], moment))
-        test.assertGreater(abs(outputs[0][0] - proxy_pose[rod_body, 2]), 1.0e-3)
-        test.assertGreater(abs(outputs[0][1]), 1.0e-4)
-        np.testing.assert_allclose(outputs[0], outputs[1], rtol=0.0, atol=1.0e-7)
-        both_directions = SolverCoupledProxy.Config(proxies=[forward, reverse])
-        with test.assertRaisesRegex(ValueError, "rod.*bidirectional"):
-            SolverCoupledProxy(coupled_model, entries, both_directions)
+        coupled_model.rod_material_dahl_max_persistent_curvature.fill_(1.0)
+        coupled_model.rod_material_dahl_transition_curvature.fill_(0.5)
 
         def nested_rod(view):
-            leaf = replace(entries[1], bodies=range(view.body_count), joints=range(view.joint_count))
+            leaf = replace(entries[1], name="leaf", bodies=range(view.body_count), joints=range(view.joint_count))
             return SolverCoupled(view, [leaf])
 
         nested = [entries[0], replace(entries[1], solver=nested_rod)]
-        repeated = SolverCoupledProxy.Config(proxies=[forward], iterations=2)
-        with test.assertRaisesRegex(ValueError, "nested SolverCoupled cannot restart"):
-            SolverCoupledProxy(coupled_model, nested, repeated)
-        coupled_model.rod.stretch_relaxation_ratio.zero_()
-        with test.assertRaisesRegex(ValueError, "rod.*bidirectional"):
-            SolverCoupledProxy(coupled_model, entries, both_directions)
-        with test.assertRaisesRegex(ValueError, "rod.*bidirectional"):
-            SolverCoupledProxy(coupled_model, nested, both_directions)
-        coupled_model.rod.dahl_max_persistent_curvature.zero_()
-        SolverCoupledProxy(coupled_model, entries, both_directions)
+        two_substeps = [entries[0], replace(nested[1], substeps=2)]
+        outputs = []
+        for solvers, directions, passes in (
+            (entries, [forward], 1),
+            (entries, [forward], 2),
+            (entries, [forward, reverse], 2),
+            (nested, [forward], 2),
+            (nested, [forward, reverse], 2),
+            (two_substeps, [forward], 1),
+            (two_substeps, [forward, reverse], 2),
+        ):
+            config = SolverCoupledProxy.Config(proxies=directions, iterations=passes)
+            proxy = SolverCoupledProxy(coupled_model, solvers, config)
+            start, end = coupled_model.state(), coupled_model.state()
+            start.body_q.assign(proxy_pose)
+            start.body_qd.assign(velocity)
+            rod_solver = proxy.solver("rod")
+            if solvers is not entries:
+                rod_solver = rod_solver.solver("leaf")
+            intervals = []
+            for _ in range(2):
+                proxy.step(start, end, None, None, 0.01)
+                intervals.append(
+                    (
+                        end.body_q.numpy()[rod_body, 2],
+                        rod_solver.joint_sigma_prev.numpy()[0, 2],
+                        rod_solver._coupling_relaxation_history.numpy()[0, 0, _AXIAL],
+                    )
+                )
+                start, end = end, start
+            outputs.append(intervals)
+        test.assertGreater(abs(outputs[0][0][0] - proxy_pose[rod_body, 2]), 1.0e-3)
+        test.assertGreater(abs(outputs[0][0][1]), 1.0e-4)
+        test.assertGreater(abs(outputs[0][0][2]), 1.0e-6)
+        np.testing.assert_allclose(outputs[-2], outputs[-1], rtol=0, atol=1.0e-7)
+        for repeated in outputs[1:-2]:
+            np.testing.assert_allclose(repeated, outputs[0], rtol=0, atol=1.0e-7)
 
     disabled_view = ModelView(coupled_model, "disabled")
     disabled_joints = wp.array([rod_joint], dtype=int, device=device)
     disabled_view.disable_joints(disabled_joints)
-    test.assertEqual(int(disabled_view.rod.material_index.numpy()[rod_joint]), -1)
-    test.assertEqual(int(coupled_model.rod.material_index.numpy()[rod_joint]), rod_material)
+    test.assertEqual(int(disabled_view.joint_rod_material_id.numpy()[rod_joint]), -1)
+    test.assertEqual(int(coupled_model.joint_rod_material_id.numpy()[rod_joint]), rod_material)
     disabled_solver = newton.solvers.SolverVBD(disabled_view, iterations=1)
-    wp.copy(disabled_view.rod.material_index, coupled_model.rod.material_index)
+    wp.copy(disabled_view.joint_rod_material_id, coupled_model.joint_rod_material_id)
     disabled_view.disable_joints(disabled_joints)
-    test.assertEqual(int(disabled_view.rod.material_index.numpy()[rod_joint]), -1)
+    test.assertEqual(int(disabled_view.joint_rod_material_id.numpy()[rod_joint]), -1)
     disabled_solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
 
@@ -712,14 +745,14 @@ def test_held_bend_twist_and_stretch_relaxation(test, device):
     model, link, solver, state_0, state_1, pose = _held_link(device)
     decay_product = 1.0
     for dt in [0.01] * 4 + [0.025] * 4:
-        before = state_0.vbd.visco_history.numpy().copy()
+        before = state_0.vbd.relaxation_history.numpy().copy()
         decay_product *= _HELD_TAU / (_HELD_TAU + dt)
         state_0.body_f.assign(_held_load(model, link, 1.0 + _HELD_RATIO * decay_product))
         solver.step(state_0, state_1, None, None, dt)
-        np.testing.assert_array_equal(state_0.vbd.visco_history.numpy(), before)
+        np.testing.assert_array_equal(state_0.vbd.relaxation_history.numpy(), before)
         np.testing.assert_allclose(state_1.body_q.numpy()[link], pose[link], atol=2.0e-6)
         expected = np.array([_HELD_BEND, 0.0, _HELD_EXTENSION]) * (1.0 - decay_product)
-        np.testing.assert_allclose(state_1.vbd.visco_history.numpy()[0, 0, [0, 1, _AXIAL]], expected, atol=2.0e-6)
+        np.testing.assert_allclose(state_1.vbd.relaxation_history.numpy()[0, 0, [0, 1, _AXIAL]], expected, atol=2.0e-6)
         state_0, state_1 = state_1, state_0
 
     # Two-branch twist (SLS and pure Maxwell) plus pure-Maxwell bend.
@@ -750,7 +783,7 @@ def test_held_bend_twist_and_stretch_relaxation(test, device):
             state_0.body_f.assign(force)
             solver.step(state_0, state_1, None, None, dt)
             np.testing.assert_allclose(state_1.body_q.numpy()[link], pose[link], atol=2.0e-6)
-            history = state_1.vbd.visco_history.numpy()[0]
+            history = state_1.vbd.relaxation_history.numpy()[0]
             np.testing.assert_allclose(history[:2, _TWIST], phi * (1.0 - decay), atol=4.0e-6)
             np.testing.assert_allclose(history[2:, _TWIST], phi, atol=4.0e-6)
             np.testing.assert_allclose(history[:, [0, 1, _AXIAL]], 0.0, atol=2.0e-6)
@@ -782,7 +815,7 @@ def test_held_bend_twist_and_stretch_relaxation(test, device):
         state_0.body_f.assign(force)
         solver.step(state_0, state_1, None, None, dt)
         np.testing.assert_allclose(state_1.body_q.numpy()[link], pose[link], atol=2.0e-6)
-        history = state_1.vbd.visco_history.numpy()[0]
+        history = state_1.vbd.relaxation_history.numpy()[0]
         np.testing.assert_allclose(history[:2, 0], _HELD_BEND * (1.0 - decay), atol=4.0e-6)
         state_0, state_1 = state_1, state_0
 
@@ -797,14 +830,14 @@ def test_held_bend_twist_and_stretch_relaxation(test, device):
         solver = newton.solvers.SolverVBD(model, iterations=1)
         state_0, state_1 = model.state(), model.state()
         state_0.body_q.fill_(wp.transform_identity())
-        solver.relax_rod_history(state_0)
-        preload = float(state_0.vbd.visco_history.numpy()[0, 0, _AXIAL])
+        solver.reset_relaxation_history(state_0)
+        preload = float(state_0.vbd.relaxation_history.numpy()[0, 0, _AXIAL])
         gain = branch_ke * tau / (tau + dt)
         diagonal = mass / dt**2 + equilibrium + gain
         state_0.body_f.fill_(wp.spatial_vector(0.0, 0.0, diagonal * 4.0e-7 + equilibrium * preload, 0.0, 0.0, 0.0))
         solver.step(state_0, state_1, None, None, dt)
         # An inactive branch tracks the actual extension at the end of the pulse.
-        history = state_1.vbd.visco_history.numpy()[0, :, _AXIAL]
+        history = state_1.vbd.relaxation_history.numpy()[0, :, _AXIAL]
         extension = np.float32(preload + float(state_1.body_q.numpy()[link, 2]))
         test.assertEqual(history[1], extension)
         increment = (float(extension) - preload) * dt / (tau + dt)
@@ -824,19 +857,18 @@ def test_held_bend_twist_and_stretch_relaxation(test, device):
 def test_twist_relaxation_across_principal_angle_and_bodies(test, device):
     """Preserve unwrapped multi-turn twist across +/-pi and balance equal-and-opposite body moments."""
     model, link = _axial_rod(
-        device, stiffness=1.0e3, damping=0.0, mass=1.0, ratio=0.0, tau=0.5, gravity=0.0, inertia=0.1
+        device, stiffness=1.0e3, damping=0.0, mass=1.0, ratio=0.0, tau=0.5, gravity=0.0, inertia=0.1, twist_ke=2.0
     )
     stiffness = model.joint_target_ke.numpy().copy()
     stiffness[5] = 0.0
     model.joint_target_ke.assign(stiffness)
-    model.rod.twist_relaxation_rigidity.fill_(_branches(2.0))
     for sign in (1.0, -1.0):
         solver = newton.solvers.SolverVBD(model, iterations=20)
         state_0, state_1 = model.state(), model.state()
         pose = state_0.body_q.numpy().copy()
         pose[link, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), sign * 3.13))
         state_0.body_q.assign(pose)
-        solver.relax_rod_history(state_0)
+        solver.reset_relaxation_history(state_0)
         pose[link, 3:] = np.asarray(wp.quat_from_axis_angle(wp.vec3(0, 0, 1), sign * 3.15))
         state_0.body_q.assign(pose)
         force = np.zeros((model.body_count, 6), dtype=np.float32)
@@ -844,10 +876,12 @@ def test_twist_relaxation_across_principal_angle_and_bodies(test, device):
         state_0.body_f.assign(force)
         solver.step(state_0, state_1, None, None, 0.1)
         np.testing.assert_allclose(state_1.body_q.numpy()[link], pose[link], atol=2.0e-6)
-        np.testing.assert_allclose(state_1.vbd.visco_twist_reference.numpy(), sign * (3.15 - 2 * np.pi), atol=1.0e-6)
+        np.testing.assert_allclose(
+            state_1.vbd.relaxation_twist_reference.numpy(), sign * (3.15 - 2 * np.pi), atol=1.0e-6
+        )
 
     # Returning from two radians to near zero stays in the same twist chart.
-    model.rod.twist_relaxation_rigidity.fill_(_branches(1.0e8))
+    model.rod_material_twist_relaxation_rigidity.fill_(_branches(1.0e8))
     solver = newton.solvers.SolverVBD(model, iterations=8)
     state_0, state_1 = model.state(), model.state()
     pose = state_0.body_q.numpy().copy()
@@ -855,15 +889,15 @@ def test_twist_relaxation_across_principal_angle_and_bodies(test, device):
     state_0.body_q.assign(pose)
     solver.step(state_0, state_1, None, None, 0.5)
     # Inertial torque I * (2 - angle) / dt**2 balances the Maxwell torque K * angle / 2.
-    angle = float(state_1.vbd.visco_twist_reference.numpy()[0])
+    angle = float(state_1.vbd.relaxation_twist_reference.numpy()[0])
     expected = 0.4 * 2.0 / (0.4 + 5.0e7)
     np.testing.assert_allclose(angle, expected, rtol=2.0e-6, atol=0.0)
-    np.testing.assert_allclose(state_1.vbd.visco_history.numpy()[0, 0, _TWIST], 0.5 * angle, rtol=2.0e-6, atol=0.0)
+    np.testing.assert_allclose(state_1.vbd.relaxation_history.numpy()[0, 0, _TWIST], 0.5 * angle, rtol=2.0e-6, atol=0.0)
 
     # Accumulate > pi of elastic twist on a slow branch across multiple turns.
     tau, branch_ke, dt = np.array([4.0, 0.5]), np.array([2.0, 1.0]), 0.05
-    model.rod.relaxation_time.fill_(_branches(*tau))
-    model.rod.twist_relaxation_rigidity.fill_(_branches(*branch_ke))
+    model.rod_material_relaxation_time.fill_(_branches(*tau))
+    model.rod_material_twist_relaxation_rigidity.fill_(_branches(*branch_ke))
     solver = newton.solvers.SolverVBD(model, iterations=0)
     state_0, state_1 = model.state(), model.state()
     pose = state_0.body_q.numpy().copy()
@@ -877,8 +911,8 @@ def test_twist_relaxation_across_principal_angle_and_bodies(test, device):
         solver.step(state_0, state_1, None, None, dt)
         expected_z += dt / (tau + dt) * (theta - expected_z)
         state_0, state_1 = state_1, state_0
-    reference = float(state_0.vbd.visco_twist_reference.numpy()[0])
-    unwrapped_z = state_0.vbd.visco_history.numpy()[0, :2, _TWIST] + (theta - reference)
+    reference = float(state_0.vbd.relaxation_twist_reference.numpy()[0])
+    unwrapped_z = state_0.vbd.relaxation_history.numpy()[0, :2, _TWIST] + (theta - reference)
     np.testing.assert_allclose(unwrapped_z, expected_z, atol=1.0e-5)
     test.assertGreater(theta - expected_z[0], np.pi)
 
@@ -908,7 +942,9 @@ def test_twist_relaxation_across_principal_angle_and_bodies(test, device):
             stretch_stiffness=1.0e3,
             bend_stiffness=1.0,
             twist_stiffness=0.0,
-            material=builder.add_rod_material(relaxation_time=_branches(0.5), twist_relaxation_rigidity=_branches(2.0)),
+            rod_material_id=builder.add_rod_material(
+                relaxation_time=_branches(0.5), twist_relaxation_rigidity=_branches(2.0)
+            ),
             dual_length=1.0,
         ),
     ]
@@ -934,11 +970,11 @@ def test_notify_row_isolation_and_dahl_composition(test, device):
     params = {"stiffness": 1.0e3, "damping": 5.0, "mass": 1.0e-3, "tau": 0.2}
     model, link = _axial_rod(device, gravity=9810.0, ratio=3.0, **params)
     solver = newton.solvers.SolverVBD(model, iterations=12)
-    model.rod.stretch_relaxation_ratio.fill_(_branches(1.5))
+    model.rod_material_stretch_relaxation_ratio.fill_(_branches(1.5))
     solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
     _creep(model, link, solver, 15, 0.01, load=9.81, ratio=1.5, **params)
     # Switching the last branch off on a live solver keeps the buffer, with zero gains.
-    model.rod.stretch_relaxation_ratio.zero_()
+    model.rod_material_stretch_relaxation_ratio.zero_()
     solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
     np.testing.assert_array_equal(solver._joint_visco.numpy(), 0.0)
     solver.reset(model.state())
@@ -952,16 +988,23 @@ def test_notify_row_isolation_and_dahl_composition(test, device):
     pose[link, 2] += extension
     state_in.body_q.assign(pose)
     solver.step(state_in, state_out, None, None, 0.01)
-    np.testing.assert_allclose(state_out.vbd.visco_history.numpy()[0, 0, _AXIAL], extension, atol=1.0e-7)
-    model.rod.stretch_relaxation_ratio.fill_(_branches(1.5))
+    np.testing.assert_allclose(state_out.vbd.relaxation_history.numpy()[0, 0, _AXIAL], extension, atol=1.0e-7)
+    model.rod_material_stretch_relaxation_ratio.fill_(_branches(1.5))
     solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
     solver.step(state_out, state_in, None, None, 0.01)
     np.testing.assert_allclose(state_in.body_q.numpy()[link, 2], 0.1 + extension, atol=1.0e-7)
 
-    inactive_model, _ = _axial_rod(device, gravity=0.0, ratio=0.0, **params)
+    zero_model, _ = _axial_rod(device, gravity=0.0, ratio=0.0, **params)
+    test.assertNotIn("vbd:relaxation_history", zero_model.attribute_specs)
+    zero_model.rod_material_stretch_relaxation_ratio.fill_(_branches(1.0))
+    with test.assertRaisesRegex(ValueError, "SolverVBD.register_custom_attributes"):
+        newton.solvers.SolverVBD(zero_model)
+
+    inactive_model, _ = _axial_rod(device, gravity=0.0, ratio=1.0, **params)
+    inactive_model.rod_material_stretch_relaxation_ratio.zero_()
     inactive_solver = newton.solvers.SolverVBD(inactive_model)
     external = newton.solvers.SolverVBD(inactive_model, integrate_with_external_rigid_solver=True)
-    inactive_model.rod.stretch_relaxation_ratio.fill_(_branches(1.0))
+    inactive_model.rod_material_stretch_relaxation_ratio.fill_(_branches(1.0))
     inactive_solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
     with test.assertRaisesRegex(ValueError, "new SolverVBD"):
         inactive_solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
@@ -970,14 +1013,43 @@ def test_notify_row_isolation_and_dahl_composition(test, device):
     inactive_state = inactive_model.state()
     inactive_state.body_q.fill_(wp.transform(wp.vec3(0.0, 0.0, 0.125), wp.quat_identity()))
     with wp.ScopedCapture(device=device) as captured_notify:
-        inactive_model.rod.stretch_relaxation_ratio.zero_()
+        inactive_model.rod_material_stretch_relaxation_ratio.zero_()
         external.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
-        inactive_solver.relax_rod_history(inactive_state)
+        inactive_solver.reset_relaxation_history(inactive_state)
     wp.capture_launch(captured_notify.graph)
-    np.testing.assert_array_equal(inactive_model.rod.stretch_relaxation_ratio.numpy(), 0.0)
-    np.testing.assert_allclose(inactive_state.vbd.visco_history.numpy()[0, :, _AXIAL], 0.025, rtol=0.0, atol=1.0e-8)
+    np.testing.assert_array_equal(inactive_model.rod_material_stretch_relaxation_ratio.numpy(), 0.0)
+    np.testing.assert_allclose(
+        inactive_state.vbd.relaxation_history.numpy()[0, :, _AXIAL], 0.025, rtol=0.0, atol=1.0e-8
+    )
     inactive_solver.reset(inactive_state, flags=0)
-    np.testing.assert_array_equal(inactive_state.vbd.visco_history.numpy(), inactive_model.vbd.visco_history.numpy())
+    np.testing.assert_array_equal(
+        inactive_state.vbd.relaxation_history.numpy(), inactive_model.vbd.relaxation_history.numpy()
+    )
+
+    # A joint notification leaves a pending rod material edit unpublished.
+    mixed, _ = _axial_rod(device, gravity=0.0, ratio=1.0, **params)
+    mixed.rod_material_dahl_max_persistent_curvature.fill_(0.1)
+    mixed.rod_material_dahl_transition_curvature.fill_(0.2)
+    combined = newton.solvers.SolverVBD(mixed)
+    mixed.rod_material_dahl_max_persistent_curvature.fill_(0.4)
+    mixed.rod_material_stretch_relaxation_ratio.fill_(_branches(2.0))
+    combined.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+    test.assertAlmostEqual(combined.joint_dahl_eps_max.numpy()[0], 0.1)
+    test.assertEqual(combined._joint_visco.numpy()[0, 0, 3], 1.0e3)
+    combined.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+    test.assertAlmostEqual(combined.joint_dahl_eps_max.numpy()[0], 0.4)
+    test.assertEqual(combined._joint_visco.numpy()[0, 0, 3], 2.0e3)
+
+    # One flag covers both Dahl sources: a conflicting pair is rejected before either is published.
+    mixed.vbd.dahl_eps_max.fill_(0.3)
+    mixed.vbd.dahl_tau.fill_(0.1)
+    with test.assertRaisesRegex(ValueError, "Conflicting Dahl inputs"):
+        combined.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+    test.assertAlmostEqual(combined.joint_dahl_eps_max.numpy()[0], 0.4)
+    mixed.rod_material_dahl_max_persistent_curvature.zero_()
+    mixed.rod_material_dahl_transition_curvature.zero_()
+    combined.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+    test.assertAlmostEqual(combined.joint_dahl_eps_max.numpy()[0], 0.3)
 
     # Bend-only branch ignores pure twist and twist-only branch ignores pure bend.
     for relaxed_row, angular_axis in (("bend_ratio", 5), ("twist_ratio", 3)):
@@ -1006,12 +1078,7 @@ def test_notify_row_isolation_and_dahl_composition(test, device):
         )
         d_model.vbd.dahl_eps_max.fill_(eps_max)
         d_model.vbd.dahl_tau.fill_(0.2 if eps_max > 0.0 else 0.0)
-        if eps_max > 0.0:
-            # The deprecated per-joint inputs still combine with a relaxing material.
-            with test.assertWarns(newton.NewtonDeprecationWarning):
-                d_solver = newton.solvers.SolverVBD(d_model, iterations=0)
-        else:
-            d_solver = newton.solvers.SolverVBD(d_model, iterations=0)
+        d_solver = newton.solvers.SolverVBD(d_model, iterations=0)
         s0, s1 = d_model.state(), d_model.state()
         for theta in cycle:
             pose = s0.body_q.numpy()
@@ -1020,7 +1087,8 @@ def test_notify_row_isolation_and_dahl_composition(test, device):
             s0.body_qd.zero_()
             d_solver.step(s0, s1, None, None, 0.025)
             s0, s1 = s1, s0
-        histories = (s0.vbd.visco_history.numpy().copy(), d_solver.joint_sigma_prev.numpy().copy())
+        relaxation = s0.vbd.relaxation_history.numpy().copy() if ratio else None
+        histories = (relaxation, d_solver.joint_sigma_prev.numpy().copy())
         d_solver.iterations = 15
         for _ in range(12):
             d_solver.step(s0, s1, None, None, 0.01)
@@ -1034,14 +1102,19 @@ def test_notify_row_isolation_and_dahl_composition(test, device):
 
 
 def test_relaxation_history_reset_capture_and_pose_init(test, device):
-    """Verify masked reset, CUDA graph capture parity, and pose-based relax_rod_history initialization."""
+    """Verify masked reset, CUDA graph capture parity, and pose-based reset_relaxation_history initialization."""
     template = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     newton.solvers.SolverVBD.register_custom_attributes(template)
     rod = newton.Rod.create_straight(
         start=wp.vec3(0.0, 0.0, 1.0), direction=wp.vec3(1.0, 0.0, 0.0), length=0.4, segment_count=4, radius=0.004
     )
-    material = template.add_rod_material(relaxation_time=_branches(0.2, 0.3))
-    bodies, _ = template.add_rod(rod=rod, material=material, stretch_stiffness=2.0e3, bend_stiffness=0.05)
+    material = template.add_rod_material(
+        relaxation_time=_branches(0.2, 0.3),
+        bend_relaxation_ratio=_branches(2.0),
+        twist_relaxation_ratio=_branches(1.5),
+        stretch_relaxation_ratio=_branches(0.0, 3.0),
+    )
+    bodies, _ = template.add_rod(rod=rod, rod_material_id=material, stretch_stiffness=2.0e3, bend_stiffness=0.05)
     template.body_flags[bodies[0]] = int(newton.BodyFlags.KINEMATIC)
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
     newton.solvers.SolverVBD.register_custom_attributes(builder)
@@ -1052,9 +1125,6 @@ def test_relaxation_history_reset_capture_and_pose_init(test, device):
     results = []
     for captured in (False, True) if wp.get_device(device).is_cuda else (False,):
         model = builder.finalize(device=device)
-        model.rod.bend_relaxation_ratio.fill_(_branches(2.0))
-        model.rod.twist_relaxation_ratio.fill_(_branches(1.5))
-        model.rod.stretch_relaxation_ratio.fill_(_branches(0.0, 3.0))
         solver = newton.solvers.SolverVBD(model, iterations=8)
         state_0, state_1 = model.state(), model.state()
         world = model.joint_world.numpy()
@@ -1071,7 +1141,7 @@ def test_relaxation_history_reset_capture_and_pose_init(test, device):
                 solver.step(state_1, state_0, None, None, dt)
         for step in range(6):
             if step in (2, 4):
-                model.rod.stretch_relaxation_ratio.fill_(_branches(0.0, 0.0 if step == 2 else 3.0))
+                model.rod_material_stretch_relaxation_ratio.fill_(_branches(0.0, 0.0 if step == 2 else 3.0))
                 solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
             if captured:
                 wp.capture_launch(capture.graph)
@@ -1081,37 +1151,41 @@ def test_relaxation_history_reset_capture_and_pose_init(test, device):
         results.append(
             (
                 state_0.body_q.numpy().copy(),
-                state_0.vbd.visco_history.numpy().copy(),
-                state_0.vbd.visco_twist_reference.numpy().copy(),
+                state_0.vbd.relaxation_history.numpy().copy(),
+                state_0.vbd.relaxation_twist_reference.numpy().copy(),
             )
         )
 
         copied = model.state()
         copied.assign(state_0)
-        solver.relax_rod_history(copied)
-        relaxed = copied.vbd.visco_history.numpy().copy()
-        previous = state_0.vbd.visco_history.numpy().copy()
+        solver.reset_relaxation_history(copied)
+        relaxed = copied.vbd.relaxation_history.numpy().copy()
+        previous = state_0.vbd.relaxation_history.numpy().copy()
         mask = wp.array([True, False, False], dtype=wp.bool, device=device)
-        state_0.vbd.visco_twist_reference.fill_(0.3)  # Distinguish a preserved reference from this near-zero twist.
+        state_0.vbd.relaxation_twist_reference.fill_(
+            0.3
+        )  # Distinguish a preserved reference from this near-zero twist.
         if captured:
             with wp.ScopedCapture(device=device) as init_cap:
-                solver.relax_rod_history(state_0, world_mask=mask)
+                solver.reset_relaxation_history(state_0, world_mask=mask)
             wp.capture_launch(init_cap.graph)
         else:
-            solver.relax_rod_history(state_0, world_mask=mask)
-        np.testing.assert_array_equal(state_0.vbd.visco_history.numpy()[world == 0], relaxed[world == 0])
-        np.testing.assert_array_equal(state_0.vbd.visco_history.numpy()[world == 1], previous[world == 1])
-        reference = state_0.vbd.visco_twist_reference.numpy()
+            solver.reset_relaxation_history(state_0, world_mask=mask)
+        np.testing.assert_array_equal(state_0.vbd.relaxation_history.numpy()[world == 0], relaxed[world == 0])
+        np.testing.assert_array_equal(state_0.vbd.relaxation_history.numpy()[world == 1], previous[world == 1])
+        reference = state_0.vbd.relaxation_twist_reference.numpy()
         selected_rods = (world == 0) & (model.joint_type.numpy() == int(newton.JointType.ROD))
-        np.testing.assert_array_equal(reference[selected_rods], copied.vbd.visco_twist_reference.numpy()[selected_rods])
+        np.testing.assert_array_equal(
+            reference[selected_rods], copied.vbd.relaxation_twist_reference.numpy()[selected_rods]
+        )
         np.testing.assert_array_equal(reference[~selected_rods], np.float32(0.3))
 
-        before = state_0.vbd.visco_history.numpy().copy()
-        state_0.vbd.visco_twist_reference.fill_(0.3)
+        before = state_0.vbd.relaxation_history.numpy().copy()
+        state_0.vbd.relaxation_twist_reference.fill_(0.3)
         solver.reset(state_0, world_mask=mask, flags=0)
-        np.testing.assert_array_equal(state_0.vbd.visco_history.numpy()[world == 0], 0.0)
-        np.testing.assert_array_equal(state_0.vbd.visco_history.numpy()[world == 1], before[world == 1])
-        reference = state_0.vbd.visco_twist_reference.numpy()
+        np.testing.assert_array_equal(state_0.vbd.relaxation_history.numpy()[world == 0], 0.0)
+        np.testing.assert_array_equal(state_0.vbd.relaxation_history.numpy()[world == 1], before[world == 1])
+        reference = state_0.vbd.relaxation_twist_reference.numpy()
         np.testing.assert_array_equal(reference[world == 0], 0.0)
         np.testing.assert_array_equal(reference[world == 1], np.float32(0.3))
 
@@ -1126,9 +1200,9 @@ def test_relaxation_history_reset_capture_and_pose_init(test, device):
         h_model, h_link, h_solver, s0, s1, h_pose = _held_link(device)
         if relaxed:
             with test.assertRaisesRegex(ValueError, "required"):
-                h_solver.relax_rod_history(None)
-            h_solver.relax_rod_history(s0)
-            np.testing.assert_allclose(s0.vbd.visco_history.numpy()[0], relaxed_history, atol=2.0e-6)
+                h_solver.reset_relaxation_history(None)
+            h_solver.reset_relaxation_history(s0)
+            np.testing.assert_allclose(s0.vbd.relaxation_history.numpy()[0], relaxed_history, atol=2.0e-6)
         force = _held_load(h_model, h_link, 1.0)
         s0.body_f.assign(force)
         h_solver.step(s0, s1, None, None, 0.02)
@@ -1197,7 +1271,7 @@ def test_usd_cable_material_authors_relaxation(test, device):
     )
     control_bodies, control_joints = builder.add_rod(
         rod=newton.Rod(points, radius=radius, youngs_modulus=youngs, poissons_ratio=poissons),
-        material=control_material,
+        rod_material_id=control_material,
     )
     builder.color()
     model = builder.finalize(device=device)
@@ -1221,7 +1295,7 @@ def test_usd_cable_material_authors_relaxation(test, device):
         pose[child, 3:] = rotation * wp.quat(*pose[child, 3:])
     state_in.body_q.assign(pose)
     solver.step(state_in, state_out, None, None, 0.001)
-    history = state_out.vbd.visco_history.numpy()
+    history = state_out.vbd.relaxation_history.numpy()
     test.assertGreater(np.max(np.abs(history[joints, 0, _BEND])), 1.0e-6)
     test.assertGreater(np.max(np.abs(history[joints, 0, _TWIST])), 1.0e-6)
     test.assertGreater(np.max(np.abs(history[joints, 1, _AXIAL])), 1.0e-7)
@@ -1233,27 +1307,28 @@ def test_usd_cable_material_authors_relaxation(test, device):
 def test_relaxation_rigidity_follows_dual_length(test, device):
     """Verify absolute branch rigidity scales with the inverse of each joint's dual rest length."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
     material = builder.add_rod_material(relaxation_time=_branches(0.5), bend_relaxation_rigidity=_branches(0.03))
     # Rest segments 0.05, 0.05, 0.1 and 0.2 m give dual lengths 0.05, 0.075 and 0.15 m.
     points = np.array([[0.0, 0.0, z] for z in (0.0, 0.05, 0.1, 0.2, 0.4)])
     rod = newton.Rod(
         points, radius=0.005, stretch_rigidity=12.5, shear_rigidity=9.0, bend_rigidity=0.03, twist_rigidity=0.02
     )
-    _, joints = builder.add_rod(rod=rod, material=material)
+    _, joints = builder.add_rod(rod=rod, rod_material_id=material)
     builder.color()
     model = builder.finalize(device=device)
     prefix = newton.solvers.experimental.coupled.ModelView(model, "prefix")
     prefix.joint_count = model.joint_count - 1
     prefix_state = prefix.state()
-    test.assertEqual(prefix_state.vbd.visco_history.shape, (prefix.joint_count,))
-    test.assertEqual(prefix_state.vbd.visco_twist_reference.shape, (prefix.joint_count,))
+    test.assertEqual(prefix_state.vbd.relaxation_history.shape, (prefix.joint_count,))
+    test.assertEqual(prefix_state.vbd.relaxation_twist_reference.shape, (prefix.joint_count,))
     nested = ModelView(prefix, "nested")
     nested_state = nested.state()
-    test.assertEqual(nested_state.vbd.visco_history.shape, (prefix.joint_count,))
-    test.assertEqual(nested_state.vbd.visco_twist_reference.shape, (prefix.joint_count,))
+    test.assertEqual(nested_state.vbd.relaxation_history.shape, (prefix.joint_count,))
+    test.assertEqual(nested_state.vbd.relaxation_twist_reference.shape, (prefix.joint_count,))
     prefix_solver = newton.solvers.SolverVBD(prefix, iterations=1)
     prefix_solver.coupling_notify_iteration_restarts(True)
-    prefix_solver.relax_rod_history(prefix_state)
+    prefix_solver.reset_relaxation_history(prefix_state)
     solver = newton.solvers.SolverVBD(model, iterations=1)
     # Packed per joint as [branch][time, bend, twist, stretch].
     np.testing.assert_allclose(
@@ -1262,12 +1337,15 @@ def test_relaxation_rigidity_follows_dual_length(test, device):
 
     # A hand-built joint has no length to divide by unless the caller supplies one.
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
     material = builder.add_rod_material(relaxation_time=_branches(0.5), bend_relaxation_rigidity=_branches(0.03))
     link = builder.add_link(xform=wp.transform_identity(), mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
-    builder.add_articulation([builder.add_joint_rod(-1, link, material=material)])
+    builder.add_articulation([builder.add_joint_rod(-1, link, rod_material_id=material)])
     builder.color()
     model = builder.finalize(device=device)
-    with test.assertRaisesRegex(ValueError, "relaxation rigidity requires a finite, positive model.rod.dual_length"):
+    with test.assertRaisesRegex(
+        ValueError, "relaxation rigidity requires a finite, positive model.joint_rod_dual_length"
+    ):
         newton.solvers.SolverVBD(model, iterations=1)
 
 

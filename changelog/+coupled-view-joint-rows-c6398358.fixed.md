@@ -1,1 +1,1 @@
-Fix `ModelView` creating namespaced per-joint `State` and `Control` custom attributes with the parent model's joint count when the view has fewer joints.
+Make namespaced model, state, and control attributes respect the row counts of a `ModelView`. Assigning a namespace member on a view now stays in that view instead of writing to the parent model, and survives count changes. Keep the view alive while using its namespace arrays and aliases.

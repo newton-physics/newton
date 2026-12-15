@@ -163,7 +163,7 @@ class Example:
         # CLI-driven configuration. Read here (not from the __main__ block)
         # so the example browser's reset/switch produces a faithful re-run.
         cable_length = 4.0
-        # Supplying an old option selects its per-joint defaults, even on a different mesh.
+        # Per-joint options retain their angular defaults when the segment length changes.
         if args.eps_max is not None or args.tau is not None:
             inverse_segment_length = args.segments / cable_length
             max_persistent_curvature = (2.0 if args.eps_max is None else args.eps_max) * inverse_segment_length
@@ -240,7 +240,7 @@ class Example:
 
             rod_bodies, _rod_joints = builder.add_rod(
                 rod=rod,
-                material=material,
+                rod_material_id=material,
                 bend_stiffness=bend_stiffness,
                 bend_damping=bend_damping,
                 label=f"bundle_cable_{i}",
@@ -427,7 +427,7 @@ class Example:
             for name in ("max_persistent_curvature", "transition_curvature"):
                 override = getattr(self.args, name)
                 if override is not None:
-                    np.testing.assert_allclose(getattr(self.model.rod, f"dahl_{name}").numpy(), [override])
+                    np.testing.assert_allclose(getattr(self.model, f"rod_material_dahl_{name}").numpy(), [override])
         if self.sim_time < self.obstacle_release_time + 0.4:
             return
 
@@ -468,14 +468,18 @@ class Example:
             type=float,
             help="Override the largest bend or twist strain per length held without load [rad/m], normally 20",
         )
-        persistent.add_argument("--eps-max", type=float, help="Deprecated per-joint Dahl persistence [rad]")
+        persistent.add_argument(
+            "--eps-max", type=float, help="Per-joint maximum persistent strain [rad], 2 when only --tau is supplied"
+        )
         transition = parser.add_mutually_exclusive_group()
         transition.add_argument(
             "--transition-curvature",
             type=float,
             help="Override the change of bend or twist strain per length for the Dahl transition [rad/m], normally 1",
         )
-        transition.add_argument("--tau", type=float, help="Deprecated per-joint Dahl transition strain [rad]")
+        transition.add_argument(
+            "--tau", type=float, help="Per-joint Dahl transition strain [rad], 0.1 when only --eps-max is supplied"
+        )
         return parser
 
 

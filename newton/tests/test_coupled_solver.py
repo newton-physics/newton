@@ -30,6 +30,7 @@ from newton.solvers import (
 from newton.solvers.experimental.coupled import (
     ModelView,
     SolverCoupled,
+    SolverCoupledADMM,
     SolverCoupledProxy,
 )
 from newton.tests._deformable_test_utils import _add_curve, _add_surface, _add_test_anchored_cable, _add_volume
@@ -369,11 +370,13 @@ class _ProxyHeightRecordingSolver(SolverBase, CouplingInterface):
         super().__init__(model)
         self.proxy_row = int(np.flatnonzero(model.body_flags.numpy() & int(newton.BodyFlags.PROXY))[0])
         self.heights = []
+        self.vertical_velocities = []
         self.instances[model.name] = self
 
     def step(self, state_in, state_out, control, contacts, dt):
         del state_out, control, contacts, dt
         self.heights.append(float(state_in.body_q.numpy()[self.proxy_row][2]))
+        self.vertical_velocities.append(float(state_in.body_qd.numpy()[self.proxy_row][2]))
 
 
 class _EffectiveMassCountingSolver(_StepCountingCopySolver):
@@ -688,15 +691,42 @@ class TestModelView(unittest.TestCase):
         np.testing.assert_allclose(state.body_f.numpy(), np.zeros_like(body_qd))
 
     def test_state_creation_respects_view_count_overrides(self):
-        """view.state() should size state arrays from view-local counts."""
+        """Limit namespaced templates and core state arrays to direct and nested view counts."""
+        for name, assignment in (
+            ("_mass_scale", newton.Model.AttributeAssignment.MODEL),
+            ("_history", newton.Model.AttributeAssignment.STATE),
+            ("drive", newton.Model.AttributeAssignment.CONTROL),
+        ):
+            self.model.add_attribute(
+                name,
+                wp.array([2.0, 5.0], dtype=float, device="cpu"),
+                frequency=newton.Model.AttributeFrequency.BODY,
+                assignment=assignment,
+                namespace="sample",
+            )
         view = ModelView(self.model, "test")
+        namespace = view.sample
+        self.model.sample._private = "parent"
+        self.assertFalse(hasattr(namespace, "_private"))
+        namespace._mass_scale = wp.array([3.0, 7.0], dtype=float, device="cpu")
+        self.assertIs(view.overrides["sample"], namespace)
         view.body_count = 1
-
-        state = view.state()
-
-        self.assertEqual(state.body_count, 1)
-        self.assertEqual(state.body_qd.shape[0], 1)
-        self.assertEqual(state.body_f.shape[0], 1)
+        for local in (view, ModelView(view, "nested")):
+            state = local.state()
+            self.assertEqual(state.body_count, 1)
+            self.assertEqual(state.body_qd.shape[0], 1)
+            self.assertEqual(state.body_f.shape[0], 1)
+            np.testing.assert_array_equal(local.sample._mass_scale.numpy(), [3.0])
+            np.testing.assert_array_equal(state.sample._history.numpy(), [2.0])
+            np.testing.assert_array_equal(local.control(clone_variables=False).sample.drive.numpy(), [2.0])
+        view.body_count = 2
+        np.testing.assert_array_equal(namespace._mass_scale.numpy(), [3.0, 7.0])
+        np.testing.assert_array_equal(self.model.sample._mass_scale.numpy(), [2.0, 5.0])
+        ref = weakref.ref(view)
+        del local, view
+        self.assertIsNone(ref())
+        with self.assertRaises(ReferenceError):
+            _ = namespace.drive
 
     def test_state_creation_respects_view_zero_count(self):
         """view.state() should clear state fields hidden by view-local counts."""
@@ -1212,6 +1242,192 @@ class TestSolverCoupledBasic(unittest.TestCase):
         builder.add_shape_sphere(body=1, radius=0.2)
 
         self.model = builder.finalize(device="cpu")
+
+    def test_restarts_replay_entry_history(self):
+        """Advance private entry history and public positions once per physical interval."""
+
+        class Integrator(_StepCountingCopySolver):
+            def __init__(self, model):
+                super().__init__(model)
+                self.elapsed = self.saved = 0.0
+                self.may_restart = False
+
+            def coupling_notify_iteration_restarts(self, enabled):
+                self.may_restart = enabled
+
+            def coupling_notify_input_state_update(self, state, flags, *, iteration_restart=False, dt=0.0):
+                if self.may_restart and dt > 0.0:
+                    if iteration_restart:
+                        self.elapsed = self.saved
+                    elif flags & newton.StateFlags.BODY_Q:
+                        self.saved = self.elapsed
+
+            def step(self, state_in, state_out, control, contacts, dt):
+                super().step(state_in, state_out, control, contacts, dt)
+                pose = state_in.body_q.numpy()
+                pose[:, 0] += dt * (2.0 * self.elapsed + dt)
+                self.elapsed += dt
+                state_out.body_q.assign(pose)
+
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(2):
+            builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        model = builder.finalize(device="cpu")
+
+        class CheckpointIntegrator(Integrator):
+            def coupling_create_interval_checkpoint(self):
+                saved = 0.0
+
+                def checkpoint(restore):
+                    nonlocal saved
+                    if restore:
+                        self.elapsed = saved
+                    else:
+                        saved = self.elapsed
+
+                return checkpoint
+
+        def nested(leaf_cls, iterations):
+            def make(view):
+                entries = [SolverCoupled.Entry("leaf", leaf_cls, bodies=range(view.body_count))]
+                return SolverCoupledADMM(view, entries, SolverCoupledADMM.Config(iterations=iterations, gamma=0.0))
+
+            return make
+
+        forward = SolverCoupledProxy.Proxy(source="left", destination="right", bodies=[0])
+        reverse = SolverCoupledProxy.Proxy(source="right", destination="left", bodies=[1])
+        for cls, config in (
+            (SolverCoupledProxy, SolverCoupledProxy.Config(proxies=[forward, reverse], iterations=1)),
+            (SolverCoupledProxy, SolverCoupledProxy.Config(proxies=[forward, reverse], iterations=2)),
+            (SolverCoupledADMM, SolverCoupledADMM.Config(iterations=2, gamma=0.0)),
+        ):
+            for substeps, leaf_cls in ((1, Integrator), (2, CheckpointIntegrator)):
+                with self.subTest(coupling=cls.__name__, iterations=config.iterations, substeps=substeps):
+                    entries = [
+                        SolverCoupled.Entry("left", Integrator, bodies=[0]),
+                        SolverCoupled.Entry("right", nested(leaf_cls, 2), bodies=[1], substeps=substeps),
+                    ]
+                    solver = cls(model, entries, config)
+                    leaves = (solver.solver("left"), solver.solver("right").solver("leaf"))
+                    s0, s1 = model.state(), model.state()
+                    expected = 0.0
+                    for dt in (0.1, 0.06, 0.14):
+                        expected += dt
+                        solver.step(s0, s1, None, None, dt)
+                        for leaf in leaves:
+                            self.assertAlmostEqual(leaf.elapsed, expected)
+                        np.testing.assert_allclose(s1.body_q.numpy()[:, 0], expected**2)
+                        s0, s1 = s1, s0
+
+        # The checkpoint hook is optional: without it a nested multi-substep entry still builds and steps.
+        config = SolverCoupledADMM.Config(iterations=2, gamma=0.0)
+        for leaf_cls in (Integrator, _StepCountingCopySolver):
+            solver = SolverCoupledADMM(
+                model, [SolverCoupled.Entry("inner", nested(leaf_cls, 2), bodies=[0, 1], substeps=2)], config
+            )
+            solver.step(model.state(), model.state(), None, None, 0.1)
+
+    def test_nested_proxy_replays_feedback_and_collision_cadence(self):
+        """Restore proxy feedback and collision cadence when the parent repeats one nested substep."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        model = builder.finalize(device="cpu")
+
+        def run(iterations):
+            pipeline = _FakeProxyCollisionPipeline(model.device)
+
+            def inner(view):
+                entries = [
+                    SolverCoupled.Entry("src", _AffineBodyForceSourceSolver, bodies=[0]),
+                    SolverCoupled.Entry("dst", _AffineProxyBodyFeedbackSolver),
+                ]
+                proxy = SolverCoupledProxy.Proxy(
+                    source="src",
+                    destination="dst",
+                    bodies=[0],
+                    collision_pipeline=lambda _: pipeline,
+                    collide_interval=2,
+                )
+                return SolverCoupledProxy(view, entries, SolverCoupledProxy.Config(proxies=[proxy]))
+
+            cfg = SolverCoupledADMM.Config(iterations=iterations, gamma=0.0)
+            solver = SolverCoupledADMM(model, [SolverCoupled.Entry("inner", inner, bodies=[0])], cfg)
+            s0, s1 = model.state(), model.state()
+            velocity = []
+            for _ in range(3):
+                solver.step(s0, s1, None, None, 0.1)
+                velocity.append(s1.body_qd.numpy()[0, 0])
+                s0, s1 = s1, s0
+            self.assertEqual(pipeline.collide_calls, 2)
+            self.assertEqual(solver.solver("inner").get_proxy_collision_state(), {("src", "dst"): 3})
+            return velocity
+
+        np.testing.assert_allclose(run(1), [0.0, 1.0, -1.0])
+        np.testing.assert_allclose(run(2), [0.0, 1.0, -1.0])
+
+    def test_mpm_entries_of_restarting_couplers(self):
+        """Keep MPM entries of a restarting coupler running: nested substeps, and a collider on the default grid."""
+
+        def make_model(ground):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverImplicitMPM.register_custom_attributes(builder)
+            if ground:
+                builder.add_ground_plane()
+            for x in (-0.025, 0.025):
+                for y in (-0.025, 0.025):
+                    for z in (-0.025, 0.025):
+                        velocity = (-12.0 * x, 8.0 * y, -1.5 if ground else 0.0)
+                        builder.add_particle(pos=(x, y, z), vel=velocity, mass=0.01, radius=0.028)
+            return builder.finalize(device="cpu")
+
+        # A nested two-substep entry reproduces a single pass: the coupler restores MPM's material State.
+        model = make_model(ground=False)
+        start = model.particle_q.numpy()
+        config = SolverImplicitMPM.Config(
+            grid_type="fixed",
+            grid_padding=1,
+            max_active_cell_count=128,
+            max_iterations=1,
+            solver="jacobi",
+            transfer_scheme="pic",
+            warmstart_mode="none",
+        )
+
+        def inner(view):
+            leaf = SolverCoupled.Entry(
+                "mpm",
+                lambda v: SolverImplicitMPM(v, config=config, enable_timers=False),
+                particles=range(view.particle_count),
+            )
+            return SolverCoupled(view, [leaf])
+
+        def run(iterations):
+            entry = SolverCoupled.Entry("inner", inner, particles=range(model.particle_count), substeps=2)
+            solver = SolverCoupledADMM(model, [entry], SolverCoupledADMM.Config(iterations=iterations, gamma=0.0))
+            s0, s1 = model.state(), model.state()
+            for dt in (0.01, 0.014, 0.02):
+                solver.step(s0, s1, None, None, dt)
+                s0, s1 = s1, s0
+            return s0.particle_q.numpy(), s0.particle_qd.numpy()
+
+        single = run(1)
+        self.assertGreater(np.abs(single[0] - start).max(), 1.0e-4)
+        for value, reference in zip(run(2), single, strict=True):
+            np.testing.assert_allclose(value, reference, rtol=1.0e-6, atol=1.0e-9)
+
+        # A collider on the default sparse grid still builds and steps when the coupler can restart.
+        ground_model = make_model(ground=True)
+        default_grid = SolverImplicitMPM.Config(max_iterations=1, solver="jacobi", transfer_scheme="pic")
+        entry = SolverCoupled.Entry(
+            "mpm",
+            lambda v: SolverImplicitMPM(v, config=default_grid, enable_timers=False),
+            particles=range(ground_model.particle_count),
+            shapes=range(ground_model.shape_count),
+        )
+        solver = SolverCoupledADMM(ground_model, [entry], SolverCoupledADMM.Config(iterations=2, gamma=0.0))
+        s0, s1 = ground_model.state(), ground_model.state()
+        solver.step(s0, s1, None, None, 0.01)
+        self.assertTrue(np.all(np.isfinite(s1.particle_q.numpy())))
 
     def test_routes_body_solver_observables(self):
         """Gather entry-local body observables into parent-model order."""
@@ -2905,6 +3121,160 @@ class TestSolverCoupledBasic(unittest.TestCase):
 
         heights = _ProxyHeightRecordingSolver.instances["recorder"].heights
         np.testing.assert_allclose(heights, np.repeat(synced_heights, 2), atol=1.0e-6)
+
+    def test_reverse_proxy_source_retains_incoming_kinematics(self):
+        """Preserve proxy pose, velocity and applied feedback across a reverse solve."""
+
+        class InPlaceRecorder(_ProxyHeightRecordingSolver):
+            def coupling_harvest_proxy_wrenches(self, body_local_to_proxy_global, out_body_f, **kwargs):
+                wp.launch(
+                    _write_proxy_body_wrench_kernel,
+                    dim=body_local_to_proxy_global.shape[0],
+                    inputs=[body_local_to_proxy_global, out_body_f],
+                    device=self.model.device,
+                )
+
+            def step(self, state_in, state_out, control, contacts, dt):
+                super().step(state_in, state_out, control, contacts, dt)
+                state_out.body_qd.zero_()
+
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+        moving = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        recorder = builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        model = builder.finalize(device="cpu")
+
+        for mode in ("lagged", "staggered"):
+            with self.subTest(mode=mode):
+                coupled = SolverCoupledProxy(
+                    model,
+                    [
+                        SolverCoupled.Entry("source", SolverSemiImplicit, bodies=[moving]),
+                        SolverCoupled.Entry("recorder", InPlaceRecorder, bodies=[recorder], in_place=True),
+                    ],
+                    SolverCoupledProxy.Config(
+                        proxies=[
+                            SolverCoupledProxy.Proxy(
+                                source="source",
+                                destination="recorder",
+                                bodies=[moving],
+                                mode=mode,
+                            ),
+                            SolverCoupledProxy.Proxy(
+                                source="recorder", destination="source", bodies=[recorder], mode="staggered"
+                            ),
+                        ],
+                        iterations=2,
+                    ),
+                )
+                state_in, state_out = model.state(), model.state()
+                force = state_in.body_f.numpy().copy()
+                force[moving, 2] = 2.0
+                state_in.body_f.assign(force)
+                coupled.step(state_in, state_out, None, None, 0.1)
+                probe = _ProxyHeightRecordingSolver.instances["recorder"]
+                # Each outer pass solves the recorder first as destination, then again as reverse source.
+                self.assertEqual(len(probe.heights), 4)
+                np.testing.assert_allclose(
+                    probe.heights[::2], [-0.08, -0.05] if mode == "staggered" else 0.0, atol=1.0e-6
+                )
+                np.testing.assert_allclose(probe.vertical_velocities[::2], [-0.8, -0.5], atol=1.0e-6)
+                np.testing.assert_allclose(probe.heights[1::2], probe.heights[::2], atol=1.0e-6)
+                np.testing.assert_allclose(probe.vertical_velocities[1::2], probe.vertical_velocities[::2], atol=1.0e-6)
+                # The reverse destination also receives the external 2 N and the forward source's 3 N feedback in the second pass.
+                self.assertAlmostEqual(float(state_out.body_qd.numpy()[moving, 2]), -0.5, places=6)
+
+    def test_reverse_proxy_reuses_destination_inputs(self):
+        """Preserve gravity cancellation, local contacts and a mapped drive when replaying a VBD entry."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+        source, follower = [builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3))) for _ in range(2)]
+        slide = builder.add_joint_prismatic(-1, source, axis=(0.0, 0.0, 1.0))
+        rod = builder.add_joint_rod(source, follower, stretch_stiffness=1000.0, bend_stiffness=1.0)
+        builder.add_articulation([slide, rod])
+        sphere = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
+        shape = builder.add_shape_sphere(sphere, radius=0.1)
+        ground = builder.add_ground_plane()
+        drive = builder.add_joint_prismatic(-1, sphere, axis=(0.0, 0.0, 1.0), target_ke=1000.0)
+        builder.add_articulation([drive])
+        builder.color()
+        model = builder.finalize(device="cpu")
+        control = model.control()
+        control.joint_target_q.assign([0.08, 0.75])
+
+        proxies = [
+            SolverCoupledProxy.Proxy(
+                source="left",
+                destination="right",
+                bodies=[source],
+                joints=[slide],
+                proxy_joints=[drive],
+                collision_pipeline=lambda view: newton.CollisionPipeline(view, rigid_contact_max=8, soft_contact_max=0),
+            ),
+            SolverCoupledProxy.Proxy(source="right", destination="left", bodies=[follower]),
+        ]
+        for order in (proxies, proxies[::-1]):
+            with self.subTest(first_source=order[0].source):
+                coupled = SolverCoupledProxy(
+                    model,
+                    [
+                        SolverCoupled.Entry("left", SolverSemiImplicit, bodies=[source], joints=[slide]),
+                        SolverCoupled.Entry(
+                            "right", SolverVBD, bodies=[follower, sphere], joints=[rod], shapes=[shape, ground]
+                        ),
+                    ],
+                    SolverCoupledProxy.Config(proxies=order, iterations=2),
+                )
+                state_out = model.state()
+                coupled.step(model.state(), state_out, control, None, 0.01)
+                # The contact slows the sphere's descent despite the downward drive.
+                vertical_velocity = state_out.body_qd.numpy()[:, 2]
+                np.testing.assert_allclose(vertical_velocity[[source, follower]], -0.1, atol=1.0e-6)
+                self.assertGreater(vertical_velocity[sphere], -0.1)
+                self.assertLess(vertical_velocity[sphere], 0.0)
+
+    def test_reverse_proxy_refilters_caller_contacts(self):
+        """Keep a proxy's contact with static geometry out of the feedback when the caller supplies contacts."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        far = builder.add_body(
+            xform=wp.transform(wp.vec3(5.0, 0.0, 1.0), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3))
+        )
+        sphere = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
+        shape = builder.add_shape_sphere(sphere, radius=0.1)
+        ground = builder.add_ground_plane()
+        builder.color()
+        model = builder.finalize(device="cpu")
+        pipeline = newton.CollisionPipeline(model, contact_matching="latest", rigid_contact_max=16, soft_contact_max=0)
+        contacts = pipeline.contacts()
+        forward = SolverCoupledProxy.Proxy(source="left", destination="right", bodies=[far])
+        reverse = SolverCoupledProxy.Proxy(source="right", destination="left", bodies=[sphere])
+
+        def velocity(proxies, solver=SolverVBD):
+            coupled = SolverCoupledProxy(
+                model,
+                [
+                    SolverCoupled.Entry("left", SolverSemiImplicit, bodies=[far], joints=[0]),
+                    SolverCoupled.Entry("right", solver, bodies=[sphere], joints=[1], shapes=[shape, ground]),
+                ],
+                SolverCoupledProxy.Config(proxies=proxies),
+            )
+            state_in, state_out = model.state(), model.state()
+            for _ in range(2):
+                pipeline.collide(state_in, contacts)
+                coupled.step(state_in, state_out, None, contacts, 0.01)
+                state_in, state_out = state_out, state_in
+            return float(state_in.body_qd.numpy()[sphere, 2])
+
+        velocities = [velocity(order) for order in ([forward], [forward, reverse], [reverse, forward])]
+        # The far body touches nothing, so the reverse mapping must not change the sphere's contact response.
+        self.assertGreater(velocities[0], 0.05)
+        np.testing.assert_allclose(velocities[1:], velocities[0], atol=1.0e-6)
+
+        # Refiltering unchanged VBD contacts would discard the warm start in one order.
+        def warm_start(view):
+            return SolverVBD(view, iterations=1, rigid_contact_history=True)
+
+        self.assertAlmostEqual(
+            velocity([forward, reverse], warm_start), velocity([reverse, forward], warm_start), places=6
+        )
 
     def test_particle_views_deactivate_non_owned_particles(self):
         """Each particle owner view should expose only its owned particles as active."""
@@ -4785,7 +5155,7 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         joint = builder.add_joint_rod(
             parent=3,
             child=4,
-            material=builder.add_rod_material(),
+            rod_material_id=builder.add_rod_material(),
             bend_stiffness=1.0,
             custom_attributes={"vbd:dahl_eps_max": 0.1, "vbd:dahl_tau": 0.05},
         )
@@ -4796,24 +5166,23 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         parent_dahl_eps_max = model.vbd.dahl_eps_max.numpy().copy()
         vbd_joint_order = [2, 3, 4, joint]
 
-        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "model.vbd.dahl_eps_max"):
-            coupled = SolverCoupled(
-                model=model,
-                entries=[
-                    SolverCoupled.Entry(
-                        name="src",
-                        solver=SolverSemiImplicit,
-                        bodies=[0, 1],
-                        joints=[0, 1],
-                    ),
-                    SolverCoupled.Entry(
-                        name="dst",
-                        solver=lambda view: SolverVBD(view, iterations=1),
-                        bodies=[2, 3, 4],
-                        joints=vbd_joint_order,
-                    ),
-                ],
-            )
+        coupled = SolverCoupled(
+            model=model,
+            entries=[
+                SolverCoupled.Entry(
+                    name="src",
+                    solver=SolverSemiImplicit,
+                    bodies=[0, 1],
+                    joints=[0, 1],
+                ),
+                SolverCoupled.Entry(
+                    name="dst",
+                    solver=lambda view: SolverVBD(view, iterations=1),
+                    bodies=[2, 3, 4],
+                    joints=vbd_joint_order,
+                ),
+            ],
+        )
 
         np.testing.assert_array_equal(model.vbd.dahl_eps_max.numpy(), parent_dahl_eps_max)
 
@@ -4824,11 +5193,12 @@ class TestSolverCoupledVBDColoring(unittest.TestCase):
         np.testing.assert_array_equal(view.vbd.dahl_eps_max.numpy(), parent_dahl_eps_max[vbd_joint_order])
 
         # With a rod material table, VBD also caches the effective coefficients.
-        self.assertEqual(model.get_attribute_notify_flags("vbd:dahl_eps_max"), newton.ModelFlags.JOINT_PROPERTIES)
-        self.assertEqual(model.get_attribute_notify_flags("vbd:dahl_tau"), newton.ModelFlags.JOINT_PROPERTIES)
+        flag = newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES
+        self.assertEqual(model.get_attribute_notify_flags("vbd:dahl_eps_max"), flag)
+        self.assertEqual(model.get_attribute_notify_flags("vbd:dahl_tau"), flag)
         model.vbd.dahl_eps_max.fill_(0.2)
         model.vbd.dahl_tau.fill_(0.125)
-        coupled.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+        coupled.notify_model_changed(flag)
         solver = coupled.solver("dst")
         self.assertEqual(solver.joint_dahl_eps_max.numpy()[-1], np.float32(0.2))
         self.assertEqual(solver.joint_dahl_tau.numpy()[-1], np.float32(0.125))

@@ -5240,49 +5240,27 @@ def _make_vbd_dahl_detection_model(device, *, dahl_eps_max=None, dahl_tau=None):
 
 
 def _vbd_dahl_detection_requires_positive_values(test, device):
+    """Enable Dahl friction only when both per-joint coefficients are positive."""
     model = _make_vbd_dahl_detection_model(device)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        # Registering the attributes without enabling Dahl friction must not warn.
-        warnings.simplefilter("error", NewtonDeprecationWarning)
-        solver = newton.solvers.SolverVBD(model)
-    test.assertFalse(solver.enable_dahl_friction)
-
-    model = _make_vbd_dahl_detection_model(device, dahl_eps_max=0.5)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        solver = newton.solvers.SolverVBD(model)
-    test.assertFalse(solver.enable_dahl_friction)
-
-    model = _make_vbd_dahl_detection_model(device, dahl_tau=1.0)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        solver = newton.solvers.SolverVBD(model)
-    test.assertFalse(solver.enable_dahl_friction)
-
-    model = _make_vbd_dahl_detection_model(device, dahl_eps_max=0.5, dahl_tau=1.0)
-
-    # The per-joint inputs are deprecated: they still enable Dahl friction, with a warning.
-    with test.assertWarnsRegex(NewtonDeprecationWarning, "model.vbd.dahl_eps_max"):
-        solver = newton.solvers.SolverVBD(model)
-    test.assertTrue(solver.enable_dahl_friction)
+    test.assertFalse(newton.solvers.SolverVBD(model).enable_dahl_friction)
+    for eps_max, tau, enabled in ((0.5, 0.0, False), (0.0, 1.0, False), (0.5, 1.0, True)):
+        with test.subTest(eps_max=eps_max, tau=tau):
+            model.vbd.dahl_eps_max.fill_(eps_max)
+            model.vbd.dahl_tau.fill_(tau)
+            test.assertEqual(newton.solvers.SolverVBD(model).enable_dahl_friction, enabled)
 
 
 def _rigid_reset_cable_history(test, device):
     """Reset defers the cable tuple, then rebaselines it from the post-reset pose."""
     model = _make_vbd_dahl_detection_model(device, dahl_eps_max=0.5, dahl_tau=1.0)
-    with test.assertWarns(NewtonDeprecationWarning):
-        solver = newton.solvers.SolverVBD(model, iterations=0)
+    solver = newton.solvers.SolverVBD(model, iterations=0)
 
     state_in = model.state()
     state_out = model.state()
 
     # Default VBD registration for Dahl leaves optional rod relaxation storage unallocated.
     for owner in (model, state_in, state_out):
-        test.assertFalse(any(name.startswith("visco_") for name in dir(getattr(owner, "vbd", None))))
+        test.assertFalse(any(name.startswith("relaxation_") for name in dir(getattr(owner, "vbd", None))))
 
     # Warm one step at pose A (the straight rest pose).
     solver.step(state_in, state_out, None, None, 1.0e-2)

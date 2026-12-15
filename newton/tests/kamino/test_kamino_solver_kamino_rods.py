@@ -366,12 +366,12 @@ class TestSolverKaminoRods(NewtonTestCase):
         rod = newton.Rod.create_straight(
             start=(0.0, 0.0, 0.0), direction=(0.0, 0.0, 1.0), length=1.0, segment_count=2, radius=0.01
         )
-        _, joints = builder.add_rod(rod=rod, material=inactive, bend_stiffness=1.0, twist_stiffness=0.0)
+        _, joints = builder.add_rod(rod=rod, rod_material_id=inactive, bend_stiffness=1.0, twist_stiffness=0.0)
         model = builder.finalize(device=self.default_device)
         config = _make_config("lox")
         solver = SolverKamino(model, config=config)
 
-        indices = model.rod.material_index.numpy()
+        indices = model.joint_rod_material_id.numpy()
         for material, feature in (
             (dahl, "Dahl hysteresis"),
             (ratio, "stress relaxation"),
@@ -379,7 +379,7 @@ class TestSolverKaminoRods(NewtonTestCase):
         ):
             with self.subTest(feature=feature, material=material):
                 indices[joints] = material
-                model.rod.material_index.assign(indices)
+                model.joint_rod_material_id.assign(indices)
                 with self.assertRaisesRegex(ValueError, feature):
                     solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
                 with self.assertRaisesRegex(ValueError, feature):
@@ -387,7 +387,7 @@ class TestSolverKaminoRods(NewtonTestCase):
 
         # Kamino constrains bend X and Y separately: stiffness on Y alone keeps Dahl active.
         indices[joints] = dahl
-        model.rod.material_index.assign(indices)
+        model.joint_rod_material_id.assign(indices)
         stiffness = model.joint_target_ke.numpy().copy()
         stiffness[model.joint_qd_start.numpy()[joints] + 3] = 0.0
         model.joint_target_ke.assign(stiffness)

@@ -215,7 +215,7 @@ class Example:
         joint_count_before = builder.joint_count
         rod_bodies, _ = builder.add_rod(
             rod=rod,
-            material=material,
+            rod_material_id=material,
             stretch_stiffness=self.STRETCH_STIFFNESS,
             stretch_damping=0.0,
             bend_stiffness=self.BEND_STIFFNESS,

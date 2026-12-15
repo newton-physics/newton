@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+import weakref
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -91,6 +92,7 @@ from .admm_utils import (
 )
 from .interface import (
     CouplingEndpointKind,
+    _array_checkpoint,
 )
 from .model_view import ModelView
 from .solver_coupled import (
@@ -128,6 +130,18 @@ def _compute_body_inertia_scalar_kernel(
     body = wp.tid()
     inertia = body_inertia[body]
     body_inertia_scalar[body] = wp.max((inertia[0, 0] + inertia[1, 1] + inertia[2, 2]) / 3.0, 0.0)
+
+
+@dataclass(eq=False)
+class _AdmmIntervalCheckpoint:
+    """A live parent checkpoint. A constraint edit can replace the attachment arrays it saves."""
+
+    multiple_substeps: bool
+    copy_history: Callable[[bool], None] | None
+
+    def __call__(self, restore: bool) -> None:
+        if self.copy_history is not None:
+            self.copy_history(restore)
 
 
 @dataclass
@@ -650,6 +664,8 @@ class SolverCoupledADMM(SolverCoupled):
         self._admm_particle_particle_contact_specs: list[_AdmmParticleParticleContactSpec] = []
         self._admm_collision_pipeline = None
         self._admm_internal_contacts = None
+        self._parent_contact_checkpoint = None
+        self._interval_checkpoints: weakref.WeakSet[_AdmmIntervalCheckpoint] = weakref.WeakSet()
         self._admm_particle_contact_query_radius = 0.0
         self._entry_body_sets: dict[str, set[int]] = {}
         self._entry_particle_sets: dict[str, set[int]] = {}
@@ -901,6 +917,51 @@ class SolverCoupledADMM(SolverCoupled):
     def _iteration_restarts_possible(self) -> bool:
         return int(self._coupling.iterations) > 1
 
+    def _interval_history_arrays(self, multiple_substeps: bool) -> Iterator[wp.array]:
+        groups = (
+            *self._admm_rr_groups,
+            *self._admm_rr_angular_groups,
+            *self._admm_rr_revolute_angular_groups,
+            *self._admm_rr_angular_friction_groups,
+            *self._admm_rp_groups,
+        )
+        for group in groups:
+            yield group.u
+            yield group.lambda_
+
+        if multiple_substeps:
+            # Particle contacts are rebuilt from positions and matched to these previous rows.
+            for group in self._admm_dynamic_pp_contact_groups:
+                yield from (
+                    group.particle_ids_a,
+                    group.particle_ids_b,
+                    group.active,
+                    group.W,
+                    group.lambda_,
+                    group.u,
+                    group.active_count_max,
+                    group.contact_stream.count_max,
+                )
+
+    def _local_interval_checkpoint(self, *, multiple_substeps: bool = False) -> Callable[[bool], None] | None:
+        dynamic = (
+            *self._admm_dynamic_rr_contact_groups,
+            *self._admm_dynamic_rp_contact_groups,
+            *self._admm_dynamic_pp_contact_groups,
+        )
+        # Over several substeps of a nested entry, collision-detected rigid contacts keep their warm start
+        # as they do without a parent checkpoint. Only a single-step replay restores them.
+        if dynamic and not multiple_substeps:
+            # Save impulses after matching so a single-step replay reuses the detected rows.
+            self._parent_contact_checkpoint = _array_checkpoint(
+                array for group in dynamic for array in (group.u, group.lambda_)
+            )
+        checkpoint = _AdmmIntervalCheckpoint(
+            multiple_substeps, _array_checkpoint(self._interval_history_arrays(multiple_substeps))
+        )
+        self._interval_checkpoints.add(checkpoint)
+        return checkpoint
+
     def _after_entries_constructed(self) -> None:
         self._refresh_admm_joint_proxy_view_maps()
         self._cache_admm_joint_proxy_effective_masses()
@@ -967,6 +1028,8 @@ class SolverCoupledADMM(SolverCoupled):
         if int(flags) & int(ModelFlags.CONSTRAINT_PROPERTIES):
             self._admm_rp_groups.clear()
             self._build_admm_body_particle_attachment_groups()
+            for checkpoint in self._interval_checkpoints:
+                checkpoint.copy_history = _array_checkpoint(self._interval_history_arrays(checkpoint.multiple_substeps))
 
     def _sum_active_count(self, attr: str) -> int:
         """Sum a per-group active-count array across all dynamic contact groups.
@@ -2952,7 +3015,10 @@ class SolverCoupledADMM(SolverCoupled):
         del state_out
         coupling = self._coupling
         iters = int(coupling.iterations)
-        self._refresh_collision_contact_groups(state_in)
+        if not self._replaying_parent_step:
+            self._refresh_collision_contact_groups(state_in)
+        if self._parent_contact_checkpoint is not None:
+            self._parent_contact_checkpoint(self._replaying_parent_step)
         if float(coupling.gamma) > 0.0:
             self._refresh_admm_proximal_masks()
             self._refresh_admm_proximal_view_overrides(refresh_supported_solvers=True)
@@ -3810,7 +3876,7 @@ class SolverCoupledADMM(SolverCoupled):
             wp.copy(entry.state_0.joint_qd, buf.joint_qd_n)
             flags |= StateFlags.JOINT
 
-        self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=bool(iteration_restart) and bool(flags))
+        self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=iteration_restart)
 
         if apply_proximal:
             self._apply_admm_velocity_proximal_shift(entry, buf, dt)

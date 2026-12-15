@@ -17,7 +17,7 @@ import warnings
 import weakref
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from os import PathLike
@@ -106,7 +106,6 @@ from .enums import (
     BodyFlags,
     JointTargetMode,
     JointType,
-    ModelFlags,
     ShapeFrictionMode,
 )
 from .graph_coloring import (
@@ -121,7 +120,6 @@ from .model import Model, _pack_shape_pair_codes
 from .rod import (
     ROD_MATERIAL_ATTRIBUTES,
     Rod,
-    _ignore_imported_rod_field,
     _normalize_rod_material,
 )
 from .shape_contact_pairs import _ShapeContactPairs
@@ -2495,6 +2493,28 @@ class ModelBuilder:
         self.joint_constraint_world_start: list[int] = []
         """Per-world joint-constraint starts accumulated for :attr:`Model.joint_constraint_world_start`."""
 
+        # rod materials (experimental)
+        self.rod_material_relaxation_time: list[wp.vec4] = []
+        """Relaxation times [s] accumulated for :attr:`Model.rod_material_relaxation_time`."""
+        self.rod_material_bend_relaxation_ratio: list[wp.vec4] = []
+        """Bend stiffness ratios accumulated for :attr:`Model.rod_material_bend_relaxation_ratio`."""
+        self.rod_material_twist_relaxation_ratio: list[wp.vec4] = []
+        """Twist stiffness ratios accumulated for :attr:`Model.rod_material_twist_relaxation_ratio`."""
+        self.rod_material_stretch_relaxation_ratio: list[wp.vec4] = []
+        """Axial stiffness ratios accumulated for :attr:`Model.rod_material_stretch_relaxation_ratio`."""
+        self.rod_material_bend_relaxation_rigidity: list[wp.vec4] = []
+        """Bending rigidities [N·m²] accumulated for :attr:`Model.rod_material_bend_relaxation_rigidity`."""
+        self.rod_material_twist_relaxation_rigidity: list[wp.vec4] = []
+        """Torsional rigidities [N·m²] accumulated for :attr:`Model.rod_material_twist_relaxation_rigidity`."""
+        self.rod_material_stretch_relaxation_rigidity: list[wp.vec4] = []
+        """Axial rigidities [N] accumulated for :attr:`Model.rod_material_stretch_relaxation_rigidity`."""
+        self.rod_material_dahl_max_persistent_curvature: list[float] = []
+        """Curvatures [rad/m] accumulated for :attr:`Model.rod_material_dahl_max_persistent_curvature`."""
+        self.rod_material_dahl_transition_curvature: list[float] = []
+        """Curvatures [rad/m] accumulated for :attr:`Model.rod_material_dahl_transition_curvature`."""
+        self._joint_rod_bindings: dict[int, tuple[int, float]] = {}
+        """Rod material index and dual rest length [m] of each bound joint, kept sparse until :meth:`finalize`."""
+
         # Custom attributes (user-defined per-frequency arrays)
         self.custom_attributes: dict[str, ModelBuilder.CustomAttribute] = {}
         """Registered custom attributes to materialize during :meth:`finalize <ModelBuilder.finalize>`."""
@@ -2586,6 +2606,11 @@ class ModelBuilder:
     def camera_count(self) -> int:
         """Number of declared cameras."""
         return len(self.camera_label)
+
+    @property
+    def rod_material_count(self) -> int:
+        """Number of shared rod materials in the builder."""
+        return len(self.rod_material_relaxation_time)
 
     @property
     def tendon_count(self) -> int:
@@ -2696,9 +2721,6 @@ class ModelBuilder:
             and Model._normalize_attribute_reference(existing.references)
             == Model._normalize_attribute_reference(incoming.references)
             and existing.reference_value_transformer is incoming.reference_value_transformer
-            # Generated rod fields cannot share a declaration with an independently authored field.
-            and (existing.usd_value_transformer is _ignore_imported_rod_field)
-            == (incoming.usd_value_transformer is _ignore_imported_rod_field)
             # A declaration without notify flags is compatible with any flags.
             and (
                 existing.notify_flags is None
@@ -2776,8 +2798,6 @@ class ModelBuilder:
         if attribute.notify_flags is not None and attribute.assignment != Model.AttributeAssignment.MODEL:
             raise ValueError(f"Custom attribute '{attribute.key}': only model-assigned attributes declare notify flags")
         key = attribute.key
-        if key == "rod" and self._has_rod_materials:
-            raise ValueError("The custom attribute 'rod' conflicts with the built-in rod material namespace.")
 
         existing = self.custom_attributes.get(key)
         if existing:
@@ -4365,6 +4385,15 @@ class ModelBuilder:
         copy_range = np.arange(copy_count, dtype=np.int64)
         start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
         self._copy_shape_filters(builder, worlds, start_arrays["shape"])
+        if builder._joint_rod_bindings:
+            bindings = builder._joint_rod_bindings.copy() if builder is self else builder._joint_rod_bindings
+            for joint_start, material_start in zip(
+                start_arrays["joint"].tolist(), start_arrays["rod_material"].tolist(), strict=True
+            ):
+                self._joint_rod_bindings.update(
+                    (joint_start + joint, (material_start + material, length))
+                    for joint, (material, length) in bindings.items()
+                )
 
         array_starts = {}
         if array_backed:
@@ -4969,11 +4998,6 @@ class ModelBuilder:
         validated = _MERGE_VALIDATION_CACHE.setdefault(self, weakref.WeakKeyDictionary())
         if validated.get(builder) == cache_key:
             return
-
-        if builder._has_rod_materials:
-            self._validate_rod_material_namespace()
-        elif self._has_rod_materials:
-            builder._validate_rod_material_namespace()
 
         custom_references = set(self._custom_frequency_counts) | set(builder._custom_frequency_counts)
         valid_references = entity_kinds | custom_references
@@ -8230,97 +8254,17 @@ class ModelBuilder:
             **kwargs,
         )
 
-    @property
-    def _has_rod_materials(self) -> bool:
-        return (
-            self._custom_attribute_model_finalizers.get("vbd:visco_history")
-            is ModelBuilder._finalize_rod_relaxation_history
-        )
-
-    def _validate_rod_material_namespace(self, *, bound_coefficients: Collection[str] | None = None) -> None:
-        """Reject collisions before creating material rows, imported joints, or world copies."""
-        if bound_coefficients is not None and "vbd" in self.custom_attributes:
-            self._validate_rod_history_reservation(authored=bound_coefficients)
-        if self._has_rod_materials:
-            return
-        keys = (
-            "rod",
-            *(f"rod:{name}" for name in ROD_MATERIAL_ATTRIBUTES),
-            "rod:material_index",
-            "rod:dual_length",
-            "vbd:visco_history",
-            "vbd:visco_twist_reference",
-        )
-        if "rod:material" in self.custom_frequencies or any(key in self.custom_attributes for key in keys):
-            raise ValueError("The built-in rod:material table conflicts with an existing custom declaration.")
-
-    def _register_rod_relaxation_history(self) -> None:
-        """Declare the joint-local history for materials that use stress relaxation."""
-        for name, dtype in (("visco_history", wp.mat44d), ("visco_twist_reference", wp.float32)):
-            attribute = self.CustomAttribute(
-                name=name,
-                namespace="vbd",
-                dtype=dtype,
-                frequency=Model.AttributeFrequency.JOINT,
-                assignment=Model.AttributeAssignment.STATE,
-                usd_value_transformer=_ignore_imported_rod_field,
-                urdf_value_transformer=_ignore_imported_rod_field,
-                mjcf_value_transformer=_ignore_imported_rod_field,
-            )
-            self.add_custom_attribute(attribute)
-            self._add_custom_attribute_model_finalizer(attribute.key, ModelBuilder._finalize_rod_relaxation_history)
-
-    def _finalize_rod_relaxation_history(self, model: Model, attribute: CustomAttribute) -> None:
-        # Allocate both State arrays once. An unassigned material needs no joint history.
-        if attribute.name != "visco_history" or not model.joint_count:
-            return
-        model._has_rod_materials = True  # pyright: ignore[reportPrivateUsage]
-        indices = self.custom_attributes["rod:material_index"]
-        used = set(indices.values.values())
-        if len(indices.values) < model.joint_count:
-            used.add(indices.default)
-        used.discard(-1)
-        if not used:
-            return
-        if not self._validate_rod_history_reservation(used):
-            return
-        for name in ("visco_history", "visco_twist_reference"):
-            spec = self.custom_attributes[f"vbd:{name}"]
-            array = spec.build_array(model.joint_count, model.device, model.requires_grad)
-            model.add_attribute(name, array, spec.frequency, spec.assignment, spec.namespace)
-            model._set_attribute_spec(spec.key, replace(model.attribute_specs[spec.key], default=spec.default))
-
-    def _validate_rod_history_reservation(self, used: Collection[int] = (), *, authored: Collection[str] = ()) -> bool:
-        """Return whether bound materials reserve history, rejecting a collision in its namespace."""
-        for name in ROD_MATERIAL_ATTRIBUTES:
-            if name.startswith("dahl_"):
-                continue
-            spec = self.custom_attributes.get(f"rod:{name}") if self._has_rod_materials else None
-            if name in authored or (
-                spec is not None
-                and (
-                    np.any(spec.default) or any(0 <= i < len(spec.values) and spec.values[i] is not None for i in used)
-                )
-            ):
-                if "vbd" in self.custom_attributes:
-                    raise ValueError(
-                        "Rod relaxation history requires the 'vbd' namespace, which is occupied by a custom attribute."
-                    )
-                return True
-        return False
-
     def _bind_rod_material(
         self, material: int, bodies: list[int], joints: list[int], segment_rest_lengths: Sequence[float]
     ) -> None:
         """Bind a generated rod and record half the rest length of each joint's two segments."""
-        self.custom_attributes["rod:material_index"].values.update(dict.fromkeys(joints, material))
         lengths = dict(zip(bodies, segment_rest_lengths, strict=True))
-        dual_lengths = self.custom_attributes["rod:dual_length"].values
         for j in joints:
-            dual_lengths[j] = 0.5 * (lengths[self.joint_parent[j]] + lengths[self.joint_child[j]])
+            dual_length = 0.5 * (lengths[self.joint_parent[j]] + lengths[self.joint_child[j]])
+            self._joint_rod_bindings[j] = (material, dual_length)
 
     def _validate_rod_material_index(self, material: int) -> None:
-        count = self._custom_frequency_counts["rod:material"] if self._has_rod_materials else 0
+        count = self.rod_material_count
         if not self._is_integer_scalar(material) or not 0 <= int(material) < count:
             raise ValueError(f"Rod material index {material!r} is out of range for {count} materials.")
 
@@ -8339,19 +8283,19 @@ class ModelBuilder:
     ) -> int:
         """Add shared constitutive coefficients for rods and return their material index.
 
-        Pass the index as ``material`` to :meth:`add_rod` or :meth:`add_joint_rod`. Coefficients
-        reside on ``model.rod``; each joint stores its index in ``model.rod.material_index``
-        (-1 for unassigned joints) and the rod rest length it represents in
-        ``model.rod.dual_length`` [m]. Multiply Dahl curvature by this length to get the
-        joint's integrated strain. Divide section rigidity by it to get joint stiffness.
-        :class:`~newton.solvers.SolverVBD` implements these material laws. It keeps each joint's
-        relaxation history in the State attributes ``vbd:visco_history`` and
-        ``vbd:visco_twist_reference``, which the builder reserves when a bound material authors
-        relaxation. Dahl friction requires both curvature coefficients to be positive.
+        Pass the index as ``rod_material_id`` to :meth:`add_rod` or :meth:`add_joint_rod`. Coefficients
+        reside in the model's ``rod_material_*`` arrays. Each joint stores its index in
+        :attr:`Model.joint_rod_material_id` (-1 for unassigned joints) and the rod rest length
+        it represents in :attr:`Model.joint_rod_dual_length` [m]. Multiply Dahl curvature by
+        this length to get the joint's integrated strain. Divide section rigidity by it to
+        get joint stiffness. :class:`~newton.solvers.SolverVBD` implements these material laws.
+        Call :meth:`SolverVBD.register_custom_attributes() <newton.solvers.SolverVBD.register_custom_attributes>`
+        before finalizing a model with active relaxation.
 
         .. experimental::
 
-            Rod material authoring and the solver-independent material arrays are provisional.
+            This method, the ``rod_material_*`` arrays, :attr:`Model.joint_rod_material_id` and
+            :attr:`Model.joint_rod_dual_length` may change without prior notice.
 
         Args:
             relaxation_time: Relaxation time [s] per branch. Zero disables that branch.
@@ -8387,41 +8331,13 @@ class ModelBuilder:
                 "dahl_transition_curvature": dahl_transition_curvature,
             }
         )
-        if not self._has_rod_materials:
-            self._validate_rod_material_namespace()
-            self.add_custom_frequency(self.CustomFrequency(name="material", namespace="rod"))
-            for name, usd_name in ROD_MATERIAL_ATTRIBUTES.items():
-                self.add_custom_attribute(
-                    self.CustomAttribute(
-                        name=name,
-                        namespace="rod",
-                        frequency="rod:material",
-                        dtype=wp.float32 if name.startswith("dahl_") else wp.vec4,
-                        usd_attribute_name=usd_name,
-                        notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
-                    )
-                )
-            for name, dtype, default, references in (
-                ("material_index", wp.int32, -1, "rod:material"),
-                ("dual_length", wp.float32, 0.0, None),
-            ):
-                self.add_custom_attribute(
-                    self.CustomAttribute(
-                        name=name,
-                        namespace="rod",
-                        frequency=Model.AttributeFrequency.JOINT,
-                        dtype=dtype,
-                        default=default,
-                        references=references,
-                        usd_value_transformer=_ignore_imported_rod_field,
-                        urdf_value_transformer=_ignore_imported_rod_field,
-                        mjcf_value_transformer=_ignore_imported_rod_field,
-                        notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
-                    )
-                )
-            self._register_rod_relaxation_history()
-        row = {f"rod:{name}": coefficients.get(name) for name in ROD_MATERIAL_ATTRIBUTES}
-        return self.add_custom_values(**row)["rod:relaxation_time"]
+        material = self.rod_material_count
+        for name in ROD_MATERIAL_ATTRIBUTES:
+            value = coefficients.get(name)
+            if value is None:
+                value = 0.0 if name.startswith("dahl_") else wp.vec4()
+            getattr(self, f"rod_material_{name}").append(value)
+        return material
 
     def add_joint_rod(
         self,
@@ -8431,7 +8347,7 @@ class ModelBuilder:
         parent_xform: Transform | None = None,
         child_xform: Transform | None = None,
         rest_rotation: Quat | None = None,
-        material: int | None = None,
+        rod_material_id: int | None = None,
         dual_length: float | None = None,
         stretch_stiffness: float | None = None,
         stretch_damping: float | None = None,
@@ -8487,11 +8403,11 @@ class ModelBuilder:
             rest_rotation: Child anchor rotation relative to the parent anchor at structural rest
                 [unitless quaternion], stored in :attr:`joint_rest_q`. If None, it uses the initial
                 relative anchor rotation at creation.
-            material: Index returned by :meth:`add_rod_material` to assign to this joint.
+            rod_material_id: Index returned by :meth:`add_rod_material` to assign to this joint.
 
                 .. experimental::
 
-                    Rod material binding may change without prior notice.
+                    The ``rod_material_id`` argument may change without prior notice.
 
             dual_length: Rest length represented by this joint [m], usually half the sum of its
                 adjacent segment lengths. Supply it for Dahl curvature or active absolute relaxation
@@ -8527,26 +8443,20 @@ class ModelBuilder:
 
         Raises:
             ValueError: If ``rest_rotation`` contains non-finite values or has zero
-                norm, if any material stiffness is negative, if ``material`` is not an
+                norm, if any material stiffness is negative, if ``rod_material_id`` is not an
                 index returned by :meth:`add_rod_material`, or if ``dual_length`` is given
                 without a material or is not positive and finite.
 
         """
-        if dual_length is not None and material is None:
+        if dual_length is not None and rod_material_id is None:
             raise ValueError("add_joint_rod: dual_length requires a rod material")
-        if material is not None:
-            self._validate_rod_material_index(material)
+        if rod_material_id is not None:
+            self._validate_rod_material_index(rod_material_id)
             if dual_length is not None:
                 with np.errstate(over="ignore", under="ignore"):
                     dual_length = float(np.float32(dual_length))
                 if not math.isfinite(dual_length) or dual_length <= 0.0:
                     raise ValueError("add_joint_rod: dual_length must be positive and finite in float32")
-                if custom_attributes and "rod:dual_length" in custom_attributes:
-                    raise ValueError("add_joint_rod: specify the rod dual length only once")
-                custom_attributes = {**(custom_attributes or {}), "rod:dual_length": dual_length}
-            if custom_attributes and "rod:material_index" in custom_attributes:
-                raise ValueError("add_joint_rod: specify the rod material only once")
-            custom_attributes = {**(custom_attributes or {}), "rod:material_index": int(material)}
         rest_rotation_value = None
         if rest_rotation is not None:
             components = tuple(float(value) for value in rest_rotation)
@@ -8615,6 +8525,8 @@ class ModelBuilder:
             rest_rotation_value = wp.quat(*self.joint_q[q_start + 3 : q_start + 7])
         self.joint_rest_q[q_start : q_start + 3] = [0.0, 0.0, 0.0]
         self.joint_rest_q[q_start + 3 : q_start + 7] = list(rest_rotation_value)
+        if rod_material_id is not None:
+            self._joint_rod_bindings[joint_id] = (int(rod_material_id), dual_length or 0.0)
         return joint_id
 
     def add_tendon(
@@ -9716,6 +9628,13 @@ class ModelBuilder:
                     articulation_first_joint[old_articulation] = i
                 if old_articulation >= 0:
                     articulation_last_joint[old_articulation] = i
+
+        if self._joint_rod_bindings:
+            self._joint_rod_bindings = {
+                joint_remap[joint]: binding
+                for joint, binding in self._joint_rod_bindings.items()
+                if joint in joint_remap
+            }
 
         # Update articulation starts from retained joints' original articulation
         # ownership. This preserves articulation order while dropping empty
@@ -11854,7 +11773,7 @@ class ModelBuilder:
         self,
         rod: Rod,
         *,
-        material: int | None,
+        rod_material_id: int | None,
         cfg: ShapeConfig | None,
         total_mass: float | None,
         stretch_stiffness: float | None,
@@ -11984,8 +11903,8 @@ class ModelBuilder:
             bend_rigidity=bend_rigidity,
             twist_rigidity=twist_rigidity,
         )
-        if material is not None:
-            self._bind_rod_material(material, link_bodies, link_joints, segment_lengths)
+        if rod_material_id is not None:
+            self._bind_rod_material(rod_material_id, link_bodies, link_joints, segment_lengths)
         return link_bodies, link_joints
 
     def _add_rod_chain(
@@ -12156,7 +12075,7 @@ class ModelBuilder:
         self,
         *,
         rod: Rod,
-        material: int | None = None,
+        rod_material_id: int | None = None,
         cfg: ShapeConfig | None = None,
         total_mass: float | None = None,
         stretch_stiffness: float | None = None,
@@ -12189,11 +12108,11 @@ class ModelBuilder:
 
         Args:
             rod: Initial/rest geometry, frame, topology, and constitutive-data source.
-            material: Index returned by :meth:`add_rod_material` to assign to all generated rod joints.
+            rod_material_id: Index returned by :meth:`add_rod_material` to assign to all generated rod joints.
 
                 .. experimental::
 
-                    The ``material`` argument may change without prior notice.
+                    The ``rod_material_id`` argument may change without prior notice.
 
             cfg: Shape configuration for the capsules. If None, :attr:`default_shape_cfg` is used.
             total_mass: Optional total rod mass [kg], distributed in proportion to each segment's
@@ -12271,6 +12190,7 @@ class ModelBuilder:
             ValueError: If the Rod uses ``rest_straight`` with explicit rest inputs or a graph.
             ValueError: If ``body_frame_origin`` is passed with a value other than ``"com"``.
             ValueError: If ``total_mass`` is negative or non-finite.
+            ValueError: If ``rod_material_id`` is not an index returned by :meth:`add_rod_material`.
             ValueError: If a hollow rod with positive assigned mass has a negative or non-finite
                 wall thickness ``cfg.margin``, or one at least as large as the stored radius.
                 A positive ``total_mass`` also requires nonzero hollow wall thickness.
@@ -12311,13 +12231,13 @@ class ModelBuilder:
                     f"add_rod: body_frame_origin={body_frame_origin!r} is not supported; omit the argument."
                 )
 
-        if material is not None:
-            self._validate_rod_material_index(material)
+        if rod_material_id is not None:
+            self._validate_rod_material_index(rod_material_id)
         start_body = self.body_count
         start_joint = self.joint_count
         result = self._add_rod_object(
             rod,
-            material=material,
+            rod_material_id=rod_material_id,
             cfg=cfg,
             total_mass=total_mass,
             stretch_stiffness=stretch_stiffness,
@@ -17764,6 +17684,16 @@ class ModelBuilder:
                 m.body_color_groups = [wp.array(group, dtype=int) for group in self.body_color_groups]
 
             # joints
+            m.rod_material_count = self.rod_material_count
+            if m.rod_material_count:
+                _set_arrays(Model.AttributeFrequency.ROD_MATERIAL)
+                material_ids = np.full(self.joint_count, -1, dtype=np.int32)
+                dual_lengths = np.zeros(self.joint_count, dtype=np.float32)
+                for joint, (material, length) in self._joint_rod_bindings.items():
+                    material_ids[joint] = material
+                    dual_lengths[joint] = length
+                m.joint_rod_material_id = wp.array(material_ids, dtype=wp.int32)
+                m.joint_rod_dual_length = wp.array(dual_lengths, dtype=wp.float32, requires_grad=requires_grad)
             m._has_rod_joints = JointType.ROD in self.joint_type  # pyright: ignore[reportPrivateUsage]
             joint_parent_np = np.asarray(self.joint_parent, dtype=np.int32)
             joint_child_np = np.asarray(self.joint_child, dtype=np.int32)
@@ -18507,6 +18437,15 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "joint_limit_ke": wp.float32,
     "joint_limit_kd": wp.float32,
     "joint_world": wp.int32,
+    "rod_material_relaxation_time": wp.vec4,
+    "rod_material_bend_relaxation_ratio": wp.vec4,
+    "rod_material_twist_relaxation_ratio": wp.vec4,
+    "rod_material_stretch_relaxation_ratio": wp.vec4,
+    "rod_material_bend_relaxation_rigidity": wp.vec4,
+    "rod_material_twist_relaxation_rigidity": wp.vec4,
+    "rod_material_stretch_relaxation_rigidity": wp.vec4,
+    "rod_material_dahl_max_persistent_curvature": wp.float32,
+    "rod_material_dahl_transition_curvature": wp.float32,
     "articulation_world": wp.int32,
 }
 """Builder attributes retained as NumPy arrays between replication and finalization, and the Warp dtypes

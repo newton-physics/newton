@@ -55,6 +55,7 @@ from .import_usd_deformable_utils import (
     _deformable_collision_enabled,
     _DeformableImportContext,
     _is_ignored_path,
+    _is_usd_float_representable,
     _read_deformable_element_array,
     _resolve_attachment_target,
     _resolve_deformable_density,
@@ -649,21 +650,17 @@ class _CableJointSettings:
 
     def validate_binding(self, builder: ModelBuilder, path: str) -> None:
         """Validate the effective joint values before adding the cable that will use them."""
-        if self.material is None:
-            return
-        coefficients = self.material.coefficients
-        builder._validate_rod_material_namespace(bound_coefficients=coefficients)
         legacy_keys = ("vbd:dahl_eps_max", "vbd:dahl_tau")
         if not all(key in builder.custom_attributes for key in legacy_keys):
             return
-        shared = False
-        for key in ("dahl_max_persistent_curvature", "dahl_transition_curvature"):
-            spec = builder.custom_attributes.get(f"rod:{key}")
-            shared |= bool(coefficients.get(key, spec.default if spec else 0.0))
+        shared = self.material is not None and any(
+            self.material.coefficients.get(key, 0.0)
+            for key in ("dahl_max_persistent_curvature", "dahl_transition_curvature")
+        )
         for key in legacy_keys:
             value = float(self.custom.get(key, builder.custom_attributes[key].default))
-            if not math.isfinite(value) or value < 0.0:
-                raise ValueError(f"{path}: '{key}' must be finite and nonnegative")
+            if not _is_usd_float_representable(value) or value < 0.0:
+                raise ValueError(f"{path}: '{key}' must be finite and nonnegative in float32")
             if shared and value:
                 raise ValueError(f"{path}: '{key}' conflicts with the Dahl coefficients of its bound material")
 

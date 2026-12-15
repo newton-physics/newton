@@ -187,6 +187,45 @@ def test_iteration_restart_preserves_patch_history(test, device):
         test.assertEqual(float(np.abs(feedback).max()), 0.0, f"iterations={iterations}")
 
 
+def test_nested_substeps_under_restarts(test, device):
+    """Step a nested two-substep entry under a parent that can restart, with and without friction anchors."""
+
+    def run(iterations, beta):
+        model, _ = _build_box_cloth(
+            device, cloth=False, box_z=0.105, box_joint_qd=(1.0, 0.3, -0.5, 0.0, 0.0, 3.0), ground=True
+        )
+
+        def inner(view):
+            leaf = SolverCoupled.Entry(
+                "leaf",
+                lambda v: _steel(v, friction_anchor_beta=beta),
+                bodies=range(view.body_count),
+                joints=range(view.joint_count),
+                shapes=range(view.shape_count),
+            )
+            return SolverCoupled(view, [leaf])
+
+        entry = SolverCoupled.Entry(
+            "inner",
+            inner,
+            bodies=range(model.body_count),
+            joints=range(model.joint_count),
+            shapes=range(model.shape_count),
+            substeps=2,
+        )
+        coupled = SolverCoupledADMM(model, [entry], SolverCoupledADMM.Config(iterations=iterations, gamma=0.0))
+        rollout = _Rollout(model, coupled)
+        coupled.prepare_contacts(rollout.contacts)
+        return rollout.run(35)
+
+    single = run(1, 0.0)
+    test.assertGreater(np.linalg.norm(single[-1, 0, :2] - single[0, 0, :2]), 0.01)
+    # Without anchors Steel restores nothing on a restart, so a repeated interval reproduces a single pass.
+    np.testing.assert_allclose(run(2, 0.0), single, atol=1.0e-6)
+    # With anchors the entry still builds and steps; the checkpoint hook is optional.
+    test.assertTrue(np.all(np.isfinite(run(2, 0.2))))
+
+
 def test_coupled_mass_matrix_cadence(test, device):
     """Count entry substeps for the mass-matrix cadence, and reject a lagged matrix under iteration restarts."""
 
@@ -1035,6 +1074,7 @@ class TestCoupledSolverSteel(unittest.TestCase):
 
 for _name, _func in (
     ("test_iteration_restart_preserves_patch_history", test_iteration_restart_preserves_patch_history),
+    ("test_nested_substeps_under_restarts", test_nested_substeps_under_restarts),
     ("test_in_place_restart_refreshes_kinematics", test_in_place_restart_refreshes_kinematics),
     ("test_coupled_mass_matrix_cadence", test_coupled_mass_matrix_cadence),
     ("test_contact_feedback_is_consumed_exactly", test_contact_feedback_is_consumed_exactly),

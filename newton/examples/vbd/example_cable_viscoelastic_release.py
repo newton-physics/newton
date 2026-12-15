@@ -89,6 +89,7 @@ class Example:
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
         material = None
         if not args.no_visco:
+            newton.solvers.SolverVBD.register_custom_attributes(builder)
             material = builder.add_rod_material(
                 relaxation_time=times, bend_relaxation_ratio=ratios, twist_relaxation_ratio=ratios
             )
@@ -165,7 +166,7 @@ class Example:
         points, quaternions = rod.points, rod.quaternions
         rod_bodies, rod_joints = builder.add_rod(
             rod=rod,
-            material=material,
+            rod_material_id=material,
             cfg=cable_cfg,
             total_mass=self.linear_density * self.cable_length,
             stretch_stiffness=200.0 / self.segment_length,
@@ -413,11 +414,11 @@ class Example:
         start.assign(self.state_0)
         start.clear_forces()
         self.solver.step(start, probe, self.control, None, self.sim_dt)
-        before = start.vbd.visco_history.numpy()[self.rod_joints, :, :2]
-        after = probe.vbd.visco_history.numpy()[self.rod_joints, :, :2]
+        before = start.vbd.relaxation_history.numpy()[self.rod_joints, :, :2]
+        after = probe.vbd.relaxation_history.numpy()[self.rod_joints, :, :2]
         # Relaxing the probe exposes its accepted geometric bend in material coordinates.
-        self.solver.relax_rod_history(probe)
-        bend = probe.vbd.visco_history.numpy()[self.rod_joints, 0, :2]
+        self.solver.reset_relaxation_history(probe)
+        bend = probe.vbd.relaxation_history.numpy()[self.rod_joints, 0, :2]
         assert np.any(bend), "The released cable must bend to exercise relaxation."
         for branch in self.bend_branches:
             fraction = self.sim_dt / (self.args.visco_tau[branch] + self.sim_dt)
