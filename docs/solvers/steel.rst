@@ -138,6 +138,16 @@ For an enabled joint with one angular axis, initialize its coordinate in
 ``state.joint_q`` to select the turn count. Keep motion below half a turn per
 step. Multi-axis rotations follow the principal inverse-kinematics branch.
 
+For loaded chains, try ``local_d6_warmstart_decay=0.5`` with
+``contact_warmstart=True``. This reuses half the previous reaction on
+locked axes, scaled for the timestep. The solver applies the impulse
+through the current joint frames and the existing contact warm start
+propagation pass. Free-axis stops, drives and closures within one tree
+start cold. Rebinding or disabling a joint clears its reaction. Call
+:meth:`~newton.solvers.SolverSteel.reset` after teleporting a payload.
+The default is zero. Larger values can cause oscillations in long chains.
+This option uses atomic accumulation and requires unordered rows.
+
 For a flexible chain, give each segment its own free root with
 :meth:`~newton.ModelBuilder.add_body`. Connect adjacent segments **after**
 building the bodies. This keeps the chain out of the tree factorization

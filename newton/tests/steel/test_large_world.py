@@ -538,6 +538,46 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertEqual(solver._dynamics_body_active.numpy()[support], 0)
         self.assertEqual(solver._dynamics_joint_active.numpy()[0], 0)
 
+    def test_local_warmstart(self):
+        """Two sweeps on a hanging weld chain should approach the cold four-sweep error."""
+
+        def run(m, contacts, iterations, decay):
+            solver = SolverSteel(
+                m,
+                articulated_contact_response="propagation",
+                local_d6=True,
+                local_d6_warmstart_decay=decay,
+                contact_warmstart=True,
+                substeps=4,
+                iterations=iterations,
+                solve_mode="colored" if m.device.is_cuda else "serial",
+            )
+            a, z = m.state(), m.state()
+            ctrl = m.control()
+            solver.step(a, z, ctrl, contacts, 1.0 / 120.0)
+            first = z.body_qd.numpy().copy()
+            for _ in range(11):
+                a, z = z, a
+                solver.step(a, z, ctrl, contacts, 1.0 / 120.0)
+            drift = np.max(np.abs(z.body_q.numpy()[:, 2]))
+            a = m.state()
+            mask = wp.ones(m.world_count + 1, dtype=wp.bool, device=m.device)
+            solver.reset(a, world_mask=mask)
+            solver.step(a, z, ctrl, contacts, 1.0 / 120.0)
+            np.testing.assert_allclose(z.body_qd.numpy(), first, atol=1.0e-6)
+            return drift
+
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                b = newton.ModelBuilder()
+                for i in range(8):
+                    b.add_shape_sphere(b.add_body(), radius=0.1)
+                    b.add_joint_d6(i - 1, i, collision_filter_parent=False)
+                m = b.finalize(device=device)
+                contacts = newton.CollisionPipeline(m, rigid_contact_max=32, contact_matching="latest").contacts()
+
+                self.assertLess(run(m, contacts, 2, 0.5), 1.2 * run(m, contacts, 4, 0.0))
+
     def test_retarget(self):
         """Rewire independent welds into a chain. Only the linked bodies should share the applied force."""
         for device in wp.get_devices():

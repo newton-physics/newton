@@ -2198,6 +2198,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     friction_anchor_beta = _ConstructionOption()
     reuse_kinematics = _ConstructionOption()
     local_d6 = _ConstructionOption()
+    local_d6_warmstart_decay = _ConstructionOption()
     local_d6_child_trees = _ConstructionOption()
     contact_hertz = _ConstructionOption()
     contact_damping_ratio = _ConstructionOption()
@@ -2413,6 +2414,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         double_buffer: bool = False,
         friction_anchor_beta: float | None = None,
         local_d6: bool = False,
+        local_d6_warmstart_decay: float = 0.0,
         local_d6_child_trees: Mapping[int, Iterable[int]] | None = None,
         contact_hertz: float | None = None,
         contact_damping_ratio: float = 1.0,
@@ -2706,6 +2708,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Includes unowned revolute joints and closures between links of the same tree.
                 Supports separate trees in a world, including free bodies and world anchors.
                 Tree-owned D6 joints retain their generalized coordinates.
+            local_d6_warmstart_decay: Experimental fraction of the previous locked-axis impulse
+                to seed on standalone joints between different trees or against the world.
+                Zero starts cold. Requires local D6 and contact warm starting. Values near one
+                can amplify oscillations in long chains. Call :meth:`reset` after teleporting.
             local_d6_child_trees: Experimental mapping from standalone joint indices to additional
                 child articulation indices in the same world. Use with :meth:`set_local_joint_endpoints`
                 to move a grasp between articulated payloads. Each joint reserves its original
@@ -2794,7 +2800,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 start cold. Carried impulses are scaled by the
                 ratio of the step to the previous one, including under graph replay; tangent
                 impulses are rotated into the current tangent frame and clamped to the
-                current friction cone; other rows start cold.
+                current friction cone. Standalone joint reactions have their own warm start setting.
             contact_warmstart_decay: Non-negative scale applied to the carried impulses.
             enable_restitution: Apply contact restitution, the only restitution switch. The
                 default ``True`` leaves the shapes' coefficients in charge; they default to
@@ -3458,6 +3464,14 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._build_distance_limit_plan(model)
         self._build_mimic_plan(model)
         self._local_d6 = bool(local_d6)
+        self._local_d6_warmstart_decay = _finite_non_negative("local_d6_warmstart_decay", local_d6_warmstart_decay)
+        if self._local_d6_warmstart_decay > 1.0:
+            raise ValueError("local_d6_warmstart_decay must be at most one")
+        if self._local_d6_warmstart_decay:
+            if not self._local_d6 or not self._contact_warmstart:
+                raise ValueError("local_d6_warmstart_decay requires local_d6=True and contact_warmstart=True")
+            if self._ordered_rows:
+                raise ValueError("local_d6_warmstart_decay requires unordered impulse accumulation")
         self._local_d6_child_trees = (
             MappingProxyType({j: tuple(trees) for j, trees in local_d6_child_trees.items()})
             if local_d6_child_trees
@@ -4290,9 +4304,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         return supported[joint_dof_joint], world[joint_dof_joint]
 
     def _clear_warmstart_history(self, world_mask: wp.array[wp.bool] | None) -> None:
-        """Discard the carried contact impulses of the selected worlds (all worlds for ``None``)."""
+        """Discard the carried impulses of the selected worlds (all worlds for ``None``)."""
         if not self._contact_warmstart or self._world_count == 0:
             return
+        if self._local_joints is not None and self._local_d6_warmstart_decay:
+            self._local_joints.reset(self.model, world_mask)
         families = [(self._ws_prev_impulses, self._ws_prev_row_type, self._ws_prev_row_parent)]
         if self._has_free_rigid_bodies:
             families.append((self._ws_prev_mf_impulses, self._ws_prev_mf_row_type, self._ws_prev_mf_row_parent))
@@ -4362,7 +4378,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Call once before capturing the solve or include the edits in the graph.
         Invalid requests disable the joint and leave its previous endpoints in
-        place. Successful changes reset the joint coordinates and speeds. Set
+        place. Successful changes reset joint coordinates, speeds and reactions. Set
         ``model.joint_enabled`` explicitly to reattach a disabled joint.
 
         Args:
@@ -9400,7 +9416,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if not self._contact_compliance:
                     self._propagation_setup(state_in, state_aug, dt, reuse_rows)
                 if self._local_joints is not None:
-                    self._local_joints.prepare(self, state_in, control, dt)
+                    self._local_joints.prepare(self, state_in, control, dt, reuse_rows)
                 if self._contact_warmstart:
                     self._apply_propagation_warmstart_velocity()
                 self._launch_propagation_solve(

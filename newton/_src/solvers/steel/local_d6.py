@@ -14,6 +14,7 @@ from ...sim import BodyFlags
 from ...sim.articulation import eval_angular_coordinates, eval_articulation_ik
 from ..constraint_schedule import color_constraints, island_color_runs
 from ..islands import IslandRuns, constraint_islands, island_run_end
+from .friction_patches import warmstart_dt_scale
 from .kernels import _spatial_row, propagate_link_pair
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
@@ -160,6 +161,10 @@ def _prepare(
     previous_q: wp.array[float],
     armature: wp.array[float],
     twists: wp.array[wp.spatial_vector],
+    decay: float,
+    history: wp.array[float],
+    velocity: wp.array2d[float],
+    impulses: wp.array2d[float],
     reactions: wp.array[_AxisImpulses],
     motor: wp.array[wp.spatial_vector],
     blocks: wp.array[_Block],
@@ -172,10 +177,10 @@ def _prepare(
     block = _Block()
     block.parent = a
     block.child = b
-    accumulated[i] = wp.spatial_vector()
     motor[i] = wp.spatial_vector()
     reactions[i] = _AxisImpulses()
     if not enabled[j]:
+        accumulated[i] = wp.spatial_vector()
         block.child = -1
         blocks[i] = block
         return
@@ -289,6 +294,39 @@ def _prepare(
         blocks[i] = block
     else:
         blocks[i] = _factor(block)
+        if decay > 0.0:
+            # Free axes hold unilateral stops that may no longer be active.
+            if history:
+                decay *= warmstart_dt_scale(dt, history)
+            seed = accumulated[i] * decay
+            for r in range(count, 6):
+                seed[r] = 0.0
+            accumulated[i] = seed
+            # The contact warm start propagates these reactions through the trees.
+            for side in range(2):
+                body = wp.where(side == 0, a, b)
+                if body >= 0:
+                    impulse = wp.transpose(wp.where(side == 0, ja, jb)) * seed
+                    dv = wp.transpose(wp.where(side == 0, ra, rb)) * seed
+                    for k in range(6):
+                        wp.atomic_add(velocity, body, k, dv[k])
+                        wp.atomic_add(impulses, body, k, impulse[k])
+            return
+    accumulated[i] = wp.spatial_vector()
+
+
+@wp.kernel
+def _reset_locked(
+    joints: wp.array[int],
+    children: wp.array[int],
+    worlds: wp.array[int],
+    mask: wp.array[bool],
+    accumulated: wp.array[wp.spatial_vector],
+):
+    i = wp.tid()
+    world = worlds[children[joints[i]]]
+    if mask[wp.where(world < 0, mask.shape[0] - 1, world)]:
+        accumulated[i] = wp.spatial_vector()
 
 
 @wp.kernel
@@ -399,6 +437,7 @@ def _rebind(
     q: wp.array[float],
     qd: wp.array[float],
     accepted: wp.array[bool],
+    accumulated: wp.array[wp.spatial_vector],
 ):
     j = joints[wp.tid()]
     a = parents[j]
@@ -427,7 +466,8 @@ def _rebind(
         enabled[j] = False
     else:
         return
-    # A new occupant must not inherit the last attachment's turn count.
+    # A new occupant starts without the previous turn count or reaction.
+    accumulated[wp.tid()] = wp.spatial_vector()
     for k in range(starts[j], starts[j + 1]):
         q[k] = 0.0
     for k in range(dofs[j], dofs[j + 1]):
@@ -753,7 +793,7 @@ class LocalD6:
         self.joints = wp.array(indices[ordered], dtype=int, device=m.device)
         self.ends = wp.array(indices[ordered] + 1, dtype=int, device=m.device)
         self.blocks = wp.empty(len(indices), dtype=_Block, device=m.device)
-        self.accumulated = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
+        self.accumulated = wp.zeros(len(indices), dtype=wp.spatial_vector, device=m.device)
 
         self.reactions = wp.empty(len(indices), dtype=_AxisImpulses, device=m.device)
         self.motor = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
@@ -800,6 +840,7 @@ class LocalD6:
                 state.joint_q,
                 state.joint_qd,
                 self.accepted,
+                self.accumulated,
             ],
             device=m.device,
         )
@@ -810,7 +851,18 @@ class LocalD6:
         )
         return self.accepted
 
-    def prepare(self, s, state, control, dt):
+    def reset(self, model, world_mask):
+        if world_mask is None:
+            self.accumulated.zero_()
+        else:
+            wp.launch(
+                _reset_locked,
+                dim=len(self.joints),
+                inputs=[self.joints, model.joint_child, model.body_world, world_mask, self.accumulated],
+                device=model.device,
+            )
+
+    def prepare(self, s, state, control, dt, reuse_rows):
         m = s.model
         self.dt = dt
         wp.launch(
@@ -847,6 +899,11 @@ class LocalD6:
                 state.joint_q,
                 m.joint_armature,
                 state.body_qd,
+                s.local_d6_warmstart_decay,
+                # Shared rows snapshot dt only after the last substep.
+                None if reuse_rows else s._ws_history_dt,
+                s._propagation_body_qd,
+                s._propagation_body_impulses,
             ],
             outputs=[self.reactions, self.motor, self.blocks, self.accumulated],
             device=m.device,
