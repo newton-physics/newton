@@ -35,6 +35,7 @@ from ..geometry.contact_reduction_body_pairs import (
 from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
+from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
 from ..geometry.narrow_phase import NarrowPhase, _PipelineNarrowPhase
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
@@ -68,6 +69,7 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_counts,
     _shape_contact_pair_override,
     _shape_contact_pair_sums_per_shape,
+    _shape_contact_pair_topology,
 )
 from ..sim.state import State
 from ..utils.deprecation import warn_deprecation
@@ -662,6 +664,8 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             # so we only need to handle the rotation here.
             local_lo = shape_collision_aabb_lower[shape_id]
             local_hi = shape_collision_aabb_upper[shape_id]
+            if geo_type == GeoType.HFIELD:
+                local_lo[2] -= HEIGHTFIELD_RECOVERY_DEPTH
             # Pad rounded gap and margin sums before adding them to the bounds.
             rounding = (wp.abs(shape_gap[shape_id]) + wp.abs(margin)) * (2.0 * 1.1920928955078125e-7)
             margin_vec = wp.vec3(effective_gap + rounding)
@@ -945,13 +949,28 @@ def _estimate_rigid_contact_details(model: Model) -> _RigidContactCountEstimate:
     )
 
 
-def _estimate_rigid_contact_from_pair_caps(
-    model: Model,
+@dataclasses.dataclass(frozen=True)
+class _RigidContactPairCaps:
+    """Per-pair contact caps and spatial-locality budgets, global pairs (slot zero) first, then each world."""
+
+    pairs: np.ndarray
+    """Number of contact pairs per slot."""
+    contacts: np.ndarray
+    """Sum of the per-pair contact caps per slot."""
+    locality: np.ndarray
+    """Per-pair caps of the plane pairs plus the neighbor budget of the non-plane shapes, per slot."""
+    routed_mask: np.ndarray
+    mesh_mask: np.ndarray
+    plane_mask: np.ndarray
+
+
+def _rigid_contact_pair_caps(
+    model: Model | ModelView,
     shape_types: np.ndarray,
     variant_options: _VariantOptions | None,
     colliding_mask: np.ndarray,
-) -> _RigidContactCountEstimate:
-    """Sum the per-pair contact caps over the model's contact pairs, capped by a spatial-locality budget."""
+) -> _RigidContactPairCaps:
+    """Sum the per-pair contact caps and the spatial-locality budget of the contact pairs of each slot."""
     shape_count = len(shape_types)
     _, supplied_pairs = _shape_contact_pair_override(model)
     supplied = supplied_pairs is not None
@@ -977,10 +996,10 @@ def _estimate_rigid_contact_from_pair_caps(
     )
 
     def count(mask):
-        return _shape_contact_pair_count_for_mask(model, mask)
+        return _shape_contact_pair_counts(model, shape_mask=mask).astype(np.int64)
 
     def pair_caps(within):
-        """Count the pairs with both shapes in ``within`` and sum their per-pair caps."""
+        """Count the pairs with both shapes in ``within`` and sum their per-pair caps, per slot."""
         pairs = count(within)
         # Pairs of two hydroelastic shapes take the hydroelastic path; other mesh-involved pairs are reduced.
         hydro = count(within & hydro_mask)
@@ -993,28 +1012,52 @@ def _estimate_rigid_contact_from_pair_caps(
         caps = convex * _CONVEX_PAIR_MAX_CONTACTS + mesh * _MESH_PAIR_MAX_CONTACTS + hydro * _HYDRO_PAIR_MAX_CONTACTS
         return pairs, caps
 
-    total_pairs, pair_contacts = pair_caps(np.ones(shape_count, dtype=bool))
+    pairs, pair_contacts = pair_caps(np.ones(shape_count, dtype=bool))
 
     # Dense pair graphs grow quadratically while a shape only touches a few neighbors at once. Plane pairs keep
     # their caps, since a ground plane can touch every shape on it; each non-plane shape gets
     # _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE neighbors at its own cap, halved because a pair has two shapes.
+    # A global shape's budget counts toward the global slot.
     plane_shape = shape_types == int(GeoType.PLANE)
-    nonplane_pairs, nonplane_pair_contacts = pair_caps(~plane_shape)
-    nonplane_locality = 0
-    if nonplane_pairs > 0:
-        active = routed_mask & ~plane_shape
-        shape_cap = np.full(int(np.count_nonzero(active)), _CONVEX_PAIR_MAX_CONTACTS, dtype=np.int64)
-        shape_cap[(mesh_mask | sdf_edge_mask)[active]] = _MESH_PAIR_MAX_CONTACTS
-        shape_cap[hydro_mask[active]] = _HYDRO_PAIR_MAX_CONTACTS
-        nonplane_locality = int(shape_cap.sum()) * _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE // 2
-    locality_cap = pair_contacts - nonplane_pair_contacts + nonplane_locality
+    _, nonplane_pair_contacts = pair_caps(~plane_shape)
+    shape_cap = np.full(shape_count, _CONVEX_PAIR_MAX_CONTACTS, dtype=np.int64)
+    shape_cap[mesh_mask | sdf_edge_mask] = _MESH_PAIR_MAX_CONTACTS
+    shape_cap[hydro_mask] = _HYDRO_PAIR_MAX_CONTACTS
+    active = routed_mask & ~plane_shape
+    slot_count = len(pairs)
+    # Bin by the worlds the pair counts use.
+    shape_world = model.shape_world.numpy() if supplied else _shape_contact_pair_topology(model).shape_world
+    shape_slot = np.clip(shape_world[:shape_count].astype(np.int64) + 1, 0, slot_count - 1)
+    shape_budget = np.bincount(shape_slot[active], weights=shape_cap[active], minlength=slot_count)[:slot_count]
+    nonplane_locality = shape_budget.astype(np.int64) * _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE // 2
+    return _RigidContactPairCaps(
+        pairs=pairs,
+        contacts=pair_contacts,
+        locality=pair_contacts - nonplane_pair_contacts + nonplane_locality,
+        routed_mask=routed_mask,
+        mesh_mask=mesh_mask,
+        plane_mask=plane_shape,
+    )
 
+
+def _estimate_rigid_contact_from_pair_caps(
+    model: Model,
+    shape_types: np.ndarray,
+    variant_options: _VariantOptions | None,
+    colliding_mask: np.ndarray,
+) -> _RigidContactCountEstimate:
+    """Sum the per-pair contact caps over the model's contact pairs, capped by a spatial-locality budget."""
+    caps = _rigid_contact_pair_caps(model, shape_types, variant_options, colliding_mask)
+    total_pairs = int(caps.pairs.sum())
+    pair_contacts = int(caps.contacts.sum())
+    locality_cap = int(caps.locality.sum())
     total_contacts = min(pair_contacts, locality_cap)
     source = "pair caps" if pair_contacts <= locality_cap else "pair locality"
     if total_contacts < _RIGID_CONTACT_MIN_CAPACITY:
         source = "minimum"
-    plane_count = int(np.count_nonzero(routed_mask & plane_shape))
-    mesh_count = int(np.count_nonzero(mesh_mask))
+    routed_mask = caps.routed_mask
+    plane_count = int(np.count_nonzero(routed_mask & caps.plane_mask))
+    mesh_count = int(np.count_nonzero(caps.mesh_mask))
     return _RigidContactCountEstimate(
         capacity=max(_RIGID_CONTACT_MIN_CAPACITY, total_contacts),
         world_count=int(getattr(model, "world_count", 0) or 0),
@@ -1085,6 +1128,38 @@ def _estimate_rigid_contact_max_per_world(model: Model | ModelView, rigid_contac
         return 0
     contacts = _estimate_rigid_contacts_per_pair_world(model)
     return min(rigid_contact_max, int(contacts[0] + np.max(contacts[1:], initial=0)))
+
+
+def _estimate_rigid_contact_upper_bound_per_world(
+    model: Model | ModelView, *, fold_globals: bool = False
+) -> np.ndarray:
+    """Bound the contacts of the shape pairs of each world, global pairs (slot zero) first.
+
+    Applies the per-pair caps and the spatial-locality budget of the automatic
+    :attr:`CollisionPipeline.rigid_contact_max` to each world separately. The
+    entries therefore sum to at most that capacity. Where the locality budget
+    binds, an entry is an estimate rather than a bound.
+
+    Args:
+        model: The simulation model.
+        fold_globals: Count the global pairs, and the locality budget of the
+            global shapes, toward every world. Each entry then covers the pairs
+            between its world and the global shapes, but the entries no longer
+            sum to at most the automatic capacity.
+
+    Returns:
+        Contacts of the global pairs, then of each world, shape ``(world_count + 1,)``,
+        or of each world with ``fold_globals``, shape ``(world_count,)``.
+    """
+    world_count = int(getattr(model, "world_count", 0) or 0)
+    if getattr(model, "shape_type", None) is None or model.shape_contact_pair_count == 0:
+        return np.zeros(world_count if fold_globals else world_count + 1, dtype=np.int64)
+    shape_types = model.shape_type.numpy()
+    colliding_mask = _shape_collide_mask(model, len(shape_types))
+    caps = _rigid_contact_pair_caps(model, shape_types, _variant_options(model), colliding_mask)
+    if fold_globals:
+        return np.minimum(caps.contacts[0] + caps.contacts[1:], caps.locality[0] + caps.locality[1:])
+    return np.minimum(caps.contacts, caps.locality)
 
 
 def _estimate_rigid_contacts_per_pair_world(
@@ -2388,6 +2463,7 @@ class CollisionPipeline:
             tetrahedron_separation = False
             mesh_sdf_texture_only = False
             mesh_sdf_identity_scale_only = False
+            mesh_sdf_max_edges = None
             max_mesh_mesh_pairs = self.shape_pairs_max
             max_mesh_plane_pairs = self.shape_pairs_max
             if hasattr(model, "shape_type") and model.shape_type is not None:
@@ -2469,6 +2545,7 @@ class CollisionPipeline:
                         (route_types != int(GeoType.HFIELD))
                         & ((route_types == int(GeoType.MESH)) | (shape_edge_range[:, 1] > 0))
                     )
+                    mesh_sdf_max_edges = int(shape_edge_range[mesh_sdf_shapes, 1].max(initial=0))
                     coarse_textures = getattr(model, "_texture_sdf_coarse_textures", None)
                     if coarse_textures is not None and len(coarse_textures) > 0:
                         has_texture_sdf = np.array(
@@ -2681,6 +2758,7 @@ class CollisionPipeline:
                 candidate_pair_work_estimate=candidate_pair_work_estimate,
                 mesh_sdf_identity_scale_only=mesh_sdf_identity_scale_only,
                 mesh_sdf_texture_only=mesh_sdf_texture_only,
+                _mesh_sdf_max_edges=mesh_sdf_max_edges,
                 sdf_texture_paired_samples=model._sdf_texture_paired_samples,
                 deterministic=deterministic_mode,
                 contact_max=rigid_contact_max,
@@ -3128,7 +3206,7 @@ class CollisionPipeline:
         rest_shape_exclusion_radius: float = 0.0,
         vertex_buffer_pre_alloc: int = 32,
         edge_buffer_pre_alloc: int = 64,
-        edge_edge_parallel_epsilon: float = 1e-5,
+        edge_edge_parallel_epsilon: float = 0.0,
         record_triangle_contacting_vertices: bool = False,
         topological_filter_threshold: int = 2,
         external_vertex_filter_map: dict | None = None,
@@ -3159,7 +3237,10 @@ class CollisionPipeline:
                 pairs beyond it are silently dropped during detection.
             edge_buffer_pre_alloc: Per-edge collision buffer capacity;
                 pairs beyond it are silently dropped during detection.
-            edge_edge_parallel_epsilon: Near-parallel edge-pair threshold.
+            edge_edge_parallel_epsilon: Squared length threshold [m²] for treating an edge as a point.
+                The default collapses only zero-length edges. Warp handles parallel edges separately.
+                For compatibility, a positive value also sets the sine threshold for choosing
+                rigid-soft mesh edge reference normals. A value of zero uses ``1e-5`` for that threshold.
             record_triangle_contacting_vertices: Also record per-triangle
                 contacting vertices.
             topological_filter_threshold: Ring distance under which candidate

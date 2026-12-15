@@ -1037,6 +1037,35 @@ often be improved by attaching a precomputed SDF to the mesh (``mesh.build_sdf(.
    extraction from the grid. For soft contacts, the collision pipeline automatically
    samples the heightfield signed distance and normal.
 
+   Each cell triangle is extruded 1 m downward into a prism for GJK/MPR. Contacts on a
+   prism's extruded side or bottom faces are dropped, because those faces lie inside the
+   terrain and would push a sunken shape sideways. A convex shape is treated as buried when
+   its interior point lies below the surface, and its highest point lies below the terrain
+   height sampled either over the interior point or over the highest point itself. A buried
+   shape gets no prism contacts. Instead, each triangle under it yields one contact along a
+   shared escape direction, whose depth is the distance the shape must travel along that
+   direction to clear the triangle. The escape direction is the mean normal of the faces
+   under the shape when its smallest dot product with any face normal exceeds the
+   smallest dot product for the heightfield's local +Z. This worst-face comparison
+   must hold both under the shape and over its bounded sweep, which must stay on the
+   grid. Each rectangle may cover at most 64 cells; larger footprints or sweeps use
+   +Z. When a planar slope passes these checks, recovery follows the face normal
+   and reports the exact depth. Otherwise, for example in a narrow valley, it uses
+   +Z, along which the shape always leaves the terrain. Outside the grid footprint,
+   recovery pushes along +Z, and only when
+   the shape intersects the top triangle, since the terrain has no side walls there. The
+   heightfield's broad-phase bounds extend 2 m below its lowest sample, so shapes buried
+   deeper than that receive no heightfield contacts.
+   :class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverKamino`, and
+   :class:`~newton.solvers.SolverMuJoCo` with ``use_mujoco_contacts=False`` limit each
+   heightfield contact's penetration recovery target to 1 m/s. Kamino also respects
+   a smaller configured ``contact_recovery_speed`` in SCC and PADMM. MuJoCo reduces
+   the contact stiffness when needed to bound recovery relative to its damping;
+   its native collision path retains MuJoCo's contact settings. These are contact
+   targets rather than bounds on body speed. In XPBD, corrections from several
+   contacts can add up beyond the target when ``rigid_contact_con_weighting`` is
+   disabled.
+
 .. note::
    **SDF** in this table refers to shapes with precomputed SDF data. There is no
    ``GeoType.SDF`` enum value; this row is a conceptual collision mode for shapes
@@ -1120,6 +1149,10 @@ Two approaches available:
 
 2. **SDF-based** (recommended): Uses precomputed signed distance fields for fast queries.
    For mesh shapes, call ``mesh.build_sdf(...)`` once and reuse the mesh.
+
+For discrete BVH queries between closed, unit-scale meshes, Newton first
+checks their oriented bounds with the contact gap and margins. This can skip
+pairs whose world-space boxes overlap while their oriented boxes are separated.
 
 When a rounded, closed mesh probe straddles a thin wall, Newton can publish a
 single contact on the shorter exit path. Both shapes need texture SDFs and
@@ -1776,6 +1809,13 @@ it must be non-negative and finite. ``0.0`` does not enlarge authored gaps.
 Speculation changes when a contact is retained, not its geometry: contact points remain
 at their current separation rather than a predicted impact pose. Mesh and SDF contact
 reduction preserves representative close-clearance and early-impact candidates.
+
+For two closed, unit-scale meshes using BVH distance queries and moving
+without rotation, Newton can also check the swept bounds in one mesh's frame.
+If the meshes start separated along a box axis, the triangle BVH can rule out
+a hit even when the swept boxes overlap. These checks include the authored gap
+and contact margins and use the same constant-velocity prediction horizon as
+speculative contacts.
 
 .. note::
 
@@ -2639,7 +2679,7 @@ written to the output buffer can vary between runs.  Pass
 ``deterministic=wp.DeterministicMode.RUN_TO_RUN`` to :class:`~newton.CollisionPipeline`
 (or :class:`~newton.geometry.NarrowPhase`) to guarantee a reproducible order of rigid contacts.
 Soft (particle-shape) contacts are not sorted, so their order can still vary. Omitting
-``deterministic`` inherits ``wp.config.deterministic``, and passing a ``bool`` is deprecated:
+``deterministic`` inherits ``wp.config.deterministic``:
 
 .. code-block:: python
 
@@ -3067,14 +3107,6 @@ Caller-owned arrays can use the full public :attr:`~newton.Mesh.edges` set and
 zero endpoint-ownership codes, but reproducing the pipeline's simplified edges
 and ownership requires internal data without a stable public accessor. Use
 :class:`~newton.CollisionPipeline` for model collision detection.
-
-.. deprecated:: 1.8
-
-   The ``Model.mesh_edge_indices``, ``Model.mesh_edge_centers``,
-   ``Model.mesh_edge_halves``, and ``Model.shape_edge_range`` aliases expose
-   internal collision acceleration data. They remain readable and writable with
-   :class:`~newton.NewtonDeprecationWarning` through Newton 1.8 and
-   will be removed in 1.9. Use :class:`~newton.CollisionPipeline` instead.
 
 .. code-block:: python
 
