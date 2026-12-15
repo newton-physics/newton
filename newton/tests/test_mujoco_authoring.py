@@ -902,6 +902,7 @@ class TestMuJoCoEntityAuthoring(unittest.TestCase):
         for explicit_anchor in (False, True):
             with self.subTest(explicit_anchor=explicit_anchor):
                 blueprint = newton.ModelBuilder()
+                newton.solvers.SolverMuJoCo.register_custom_attributes(blueprint)
                 body = blueprint.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
                 row = {"mujoco:equality_constraint_body2": body}
                 anchor = wp.vec3()
