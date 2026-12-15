@@ -5946,10 +5946,8 @@ class ModelBuilder:
                 Use for MJCF files authored against MuJoCo <= 3.8. Defaults
                 to False (identity translation matching MuJoCo 3.9 semantics).
         """
-        from ..solvers.mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
         from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
 
-        SolverMuJoCo.register_custom_attributes(self)
         return parse_mjcf(
             self,
             source,
@@ -6177,22 +6175,6 @@ class ModelBuilder:
         base_cf_offsets = dict(self._custom_frequency_counts)
         worlds_list = worlds.tolist()
 
-        collision_mask_domain_key = "mujoco:collision_mask_domain"
-        source_domain_attr = builder.custom_attributes.get(collision_mask_domain_key)
-        first_domain_shape: dict[int, int] = {}
-        if source_domain_attr is not None and source_domain_attr.values:
-            source_domain_items = (
-                source_domain_attr.values.items()
-                if isinstance(source_domain_attr.values, dict)
-                else enumerate(source_domain_attr.values)
-            )
-            for shape_idx, val in source_domain_items:
-                if val is None:
-                    continue
-                dom = int(val)
-                if dom >= 0:
-                    first_domain_shape.setdefault(dom, shape_idx)
-
         cf_starts_cache: dict[str, np.ndarray] = {}
 
         def get_starts(entity_or_key: Model.AttributeFrequency | str | None) -> np.ndarray | None:
@@ -6256,29 +6238,6 @@ class ModelBuilder:
                 if int(src_keys.max()) > max_row_key - int(key_starts[-1]):
                     fallback_attributes[full_key] = attr
                     continue
-
-            if (
-                full_key == collision_mask_domain_key
-                and first_domain_shape
-                and freq_key == Model.AttributeFrequency.SHAPE
-                and isinstance(attr.values, dict)
-                and self._is_integer_scalar(attr.default)
-                and int(attr.default) < 0
-            ):
-                merged = ensure_merged_attr(full_key, attr, False)
-                shape_starts = starts("shape")
-                base_vals = np.asarray(
-                    [first_domain_shape.get(int(v), int(v)) for v in attr.values.values()], dtype=np.int64
-                )
-                all_keys = (shape_starts[:, None] + src_keys[None, :]).ravel().tolist()
-                shifted = np.where(
-                    base_vals[None, :] >= 0, base_vals[None, :] + shape_starts[:, None], base_vals[None, :]
-                )
-                merged.values.update(zip(all_keys, shifted.ravel().tolist(), strict=False))
-                continue
-            if full_key == collision_mask_domain_key and first_domain_shape:
-                fallback_attributes[full_key] = attr
-                continue
 
             reference = attr.references
             if isinstance(reference, str):
@@ -6475,33 +6434,6 @@ class ModelBuilder:
         else:
             custom_frequency_offsets = _resolved_cf_offsets
 
-        # Builders allocate MJCF mask-domain IDs independently. Remap every
-        # incoming domain as one unit so its IDs cannot collide with domains
-        # already present in the destination builder.
-        collision_mask_domain_key = "mujoco:collision_mask_domain"
-        collision_mask_domain_remap: dict[int, int] = {}
-        source_domain_attr = (
-            builder.custom_attributes.get(collision_mask_domain_key)
-            if collision_mask_domain_key in attributes
-            else None
-        )
-        if source_domain_attr is not None and source_domain_attr.values:
-            source_items = (
-                source_domain_attr.values.items()
-                if isinstance(source_domain_attr.values, dict)
-                else enumerate(source_domain_attr.values)
-            )
-            # Copied shape ranges never overlap, so the first destination shape
-            # in each source domain is already a unique, deterministic ID. This
-            # avoids rescanning the growing destination during replication.
-            shape_offset = entity_offsets["shape"]
-            for shape, value in source_items:
-                if value is None:
-                    continue
-                source_domain = int(value)
-                if source_domain >= 0:
-                    collision_mask_domain_remap.setdefault(source_domain, shape_offset + shape)
-
         def get_offset(entity_or_key: Model.AttributeFrequency | str | None) -> int:
             if entity_or_key is None:
                 return 0
@@ -6537,7 +6469,6 @@ class ModelBuilder:
             use_current_world = reference == Model.AttributeFrequency.WORLD
             value_offset = 0 if use_current_world else get_offset(reference)
             is_equality_target_attr = full_key == "mujoco:equality_constraint_target"
-            is_collision_mask_domain_attr = full_key == collision_mask_domain_key and bool(collision_mask_domain_remap)
             source_values = attr.values
             if attr.reference_value_transformer is not None:
                 # Remap all rows of this attribute in one call so the transformer
@@ -6571,9 +6502,7 @@ class ModelBuilder:
                     source_values = list(transformed)
                 needs_remap = False
             else:
-                needs_remap = (
-                    value_offset != 0 or use_current_world or is_equality_target_attr or is_collision_mask_domain_attr
-                )
+                needs_remap = value_offset != 0 or use_current_world or is_equality_target_attr
 
             if needs_remap:
 
@@ -6635,12 +6564,9 @@ class ModelBuilder:
                     entity_idx: int,
                     value: Any,
                     is_equality_target: bool = is_equality_target_attr,
-                    is_collision_mask_domain: bool = is_collision_mask_domain_attr,
                 ) -> Any:
                     if is_equality_target:
                         return transform_equality_target_value(entity_idx, value)
-                    if is_collision_mask_domain:
-                        return collision_mask_domain_remap.get(int(value), value)
                     return transform_value(value)
 
                 if value_offset and not self._custom_attribute_defaults_match(
