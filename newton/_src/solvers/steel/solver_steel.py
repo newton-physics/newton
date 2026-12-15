@@ -20803,7 +20803,7 @@ def _parallel_pair_rows(lanes: int, pair_projection: str) -> str:
             for (int k = 0; k < 6; ++k) {{
                 float qa = ma[k] * delta, qb = mb[k] * delta;
                 float ia = ja[k] * delta, ib = jb[k] * delta;
-                if (friction) {{
+                if (friction && sib_delta != 0.f) {{
                     const int i = (off + 1) * 6 + k;
                     if (ba >= 0) {{
                         qa += propagation_MiJt_a.data[i] * sib_delta;
