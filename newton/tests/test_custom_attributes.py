@@ -2997,13 +2997,20 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
                 message = str(context.exception)
                 self.assertIn(f"Invalid {entity} reference in custom attribute 'test:link_{entity}'", message)
                 self.assertIn("row 1 ('second')", message)
-                self.assertIn(f"valid range is [-1, 0] ({entity}_count=1)", message)
+                self.assertIn(f"{entity}_count is 1", message)
 
         with self.subTest("unlabeled row"):
             builder = make_builder()
-            builder.custom_attributes["test:link_body"].values[2] = -2
-            with self.assertRaisesRegex(ValueError, r"row 2 \('link_2'\) references body -2"):
+            builder.custom_attributes["test:link_body"].values[2] = 4
+            with self.assertRaisesRegex(ValueError, r"row 2 \('link_2'\) references body 4"):
                 builder.finalize(device=self.device)
+
+        with self.subTest("negative sentinel"):
+            # Merging preserves negative references, so values below -1 remain valid sentinels.
+            builder = make_builder()
+            builder.custom_attributes["test:link_body"].values[2] = -2
+            model = builder.finalize(device=self.device)
+            np.testing.assert_array_equal(model.test.link_body.numpy(), [0, -1, -2])
 
         with self.subTest("vector reference on built-in frequency"):
             builder = make_builder()

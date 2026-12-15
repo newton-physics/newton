@@ -1118,9 +1118,10 @@ Supported reference types:
 
 At :meth:`~newton.ModelBuilder.finalize`, integer attributes that reference
 ``"particle"``, ``"body"``, ``"shape"``, ``"joint"``, or ``"articulation"`` are
-checked to lie in ``[-1, count - 1]``, where ``-1`` denotes no entity (or the
-world for bodies). An out-of-range value raises a ``ValueError`` that names the
-attribute, the row, and the row's label when the frequency declares a
+checked to be smaller than the entity count. Negative values are sentinels, such
+as ``-1`` for no entity (or the world for bodies), and are not checked. An
+out-of-range value raises a ``ValueError`` that names the attribute, the row,
+and the row's label when the frequency declares a
 :attr:`~newton.ModelBuilder.CustomFrequency.label_attribute`.
 
 Querying Counts

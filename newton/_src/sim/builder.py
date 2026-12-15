@@ -15184,11 +15184,11 @@ class ModelBuilder:
     )
 
     def _validate_custom_attribute_references(self) -> None:
-        """Check that integer custom attributes referencing built-in entities are in ``[-1, count)``.
+        """Check that integer custom attributes referencing built-in entities stay below the entity count.
 
         Covers attributes whose :attr:`CustomAttribute.references` is ``"particle"``, ``"body"``,
-        ``"shape"``, ``"joint"``, or ``"articulation"``. ``-1`` denotes "no entity" (or the world for
-        bodies). Rows whose label is available, either through the custom frequency's
+        ``"shape"``, ``"joint"``, or ``"articulation"``. Negative values are sentinels, such as ``-1``
+        for "no entity" (or the world for bodies), which merging preserves. Rows whose label is available, either through the custom frequency's
         :attr:`CustomFrequency.label_attribute` or the built-in ``<entity>_label`` list, are named in
         the error message.
 
@@ -15227,16 +15227,16 @@ class ModelBuilder:
 
             entity = self._builder_frequency_key(reference)
             entity_count = counts.get(entity, 0)
-            invalid = np.flatnonzero(np.any((values < -1) | (values >= entity_count), axis=1))
+            invalid = np.flatnonzero(np.any(values >= entity_count, axis=1))
             if len(invalid) == 0:
                 continue
             row = int(invalid[0])
             row_values = values[row]
-            bad_value = int(row_values[(row_values < -1) | (row_values >= entity_count)][0])
+            bad_value = int(row_values[row_values >= entity_count][0])
             raise ValueError(
                 f"Invalid {entity} reference in custom attribute '{key}': row {row} "
                 f"('{self._custom_attribute_row_label(attribute, row)}') references {entity} {bad_value}, "
-                f"but valid range is [-1, {entity_count - 1}] ({entity}_count={entity_count})."
+                f"but {entity}_count is {entity_count}; use a negative value for no {entity}."
             )
 
     def _custom_attribute_row_label(self, attribute: CustomAttribute, row: int) -> str:
