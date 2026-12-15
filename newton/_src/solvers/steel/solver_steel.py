@@ -3088,9 +3088,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact-active bodies of cache-eligible articulations per world; free bodies
                 do not count. At least 1.
             parallel_contact_rows: Experimental CUDA optimization for large single worlds with
-                frequency-based contacts and patch friction. Keep the first two colors in
-                Gauss-Seidel order. For islands with at least 32 remaining body pairs,
-                solve up to eight rows per pair in parallel from the same velocities.
+                frequency-based contacts and patch friction. Solve up to eight rows per
+                pair in parallel from the same velocities for pairs with at least 64 rows
+                in the first two colors and islands with at least 32 remaining pairs.
                 This changes convergence at a fixed iteration count. Smaller scenes
                 without grouped CUDA scheduling retain the ordinary colored sweep.
             propagation_color_order: Order in which ``solve_mode="colored"`` colors a world's
@@ -13112,7 +13112,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
                 def make_pass(width):
                     islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
-                    parallel_pairs = islands is not None and self._parallel_contact_rows
+                    parallel_pairs = island_start is not None and self._parallel_contact_rows
                     # Cover 24 pairs per block at eight lanes each without crowding out smaller islands.
                     threads = 32
                     if islands is not None:
@@ -20612,8 +20612,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 float* v{side} = propagation_body_qd.data + (size_t)max(0, b{side}) * 6;
                 float* p{side} = propagation_body_impulses.data + (size_t)max(0, b{side}) * 6;
             """
-    unit_solve_body = f"""
-            {pair_load}
+    unit_rows = f"""
             {row_loop} {{
                 const int slot = start_slot + rr;
                 if (slot >= {row_end}) break;
@@ -20705,9 +20704,20 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     }}
                 }}
             }}{rest}
-            {pair_store}
 """
-
+    lanes = 8 if parallel_pairs and blocks_per_world > 1 else 1
+    if lanes > 1:
+        # Keep small manifolds sequential. Long pairs otherwise serialize
+        # the entire color behind a single thread on a complex support.
+        unit_rows = f"""
+            if (pair_end - start_slot >= 64) {{
+                {_parallel_pair_rows(lanes, pair_projection)}
+            }} else {{
+                if (t % {lanes}) continue;
+                {unit_rows}
+            }}
+"""
+    unit_solve_body = pair_load + unit_rows + pair_store
     unit_solve_body_staged = f"""
             {row_loop} {{
                 const int slot = start_slot + rr;
@@ -20794,11 +20804,11 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 
     body = unit_solve_body_staged if use_staging else unit_solve_body
     # Grouped colors are sorted longest first. Give each block one of the
-    # longest pairs before assigning a second lane in any block. Retain
+    # longest pairs before assigning a second pair to any block. Retain
     # adjacent loads for the shorter, more uniform point contacts.
     lane_offset = f"t + (tile % {blocks_per_world}) * {B}"
     if grouped and blocks_per_world > 1 and friction_patches:
-        lane_offset = f"(tile % {blocks_per_world}) + t * {blocks_per_world}"
+        lane_offset = f"(tile % {blocks_per_world}) + (t / {lanes}) * {blocks_per_world}"
     stage_prologue = ""
     stage_epilogue = ""
     if use_staging:
@@ -20840,7 +20850,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         const int seg_end = world_color_offsets.data[off_base + c + 1];
         if (c + 2 < {NE}) {{
             // The units of one color share no body.
-            for (int w = seg_start + {lane_offset}; w < seg_end; w += {B * blocks_per_world}) {{
+            for (int w = seg_start + {lane_offset}; w < seg_end; w += {B * blocks_per_world // lanes}) {{
                 const int start_slot = world_row_order.data[world_base + w];
 {body}
             }}

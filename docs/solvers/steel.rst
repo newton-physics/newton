@@ -62,9 +62,11 @@ For a large stack of compound bodies, try the experimental
 ``articulated_contact_response="propagation"`` and ``contact_hertz``.
 Keep patch friction enabled in every sweep and disable contact torsion.
 This selects the island schedule for grouped pairs even without standalone
-joints. The first two colors retain the usual sequential updates within
-each pair. In later colors eight CUDA lanes share a pair, computing row
-updates from a common velocity and combining them before the next batch.
+joints. In the first two colors, eight CUDA lanes share a body pair if it
+has at least 64 constraint rows. In later colors they share pairs in
+islands with at least 32 remaining pairs. Smaller workloads use sequential
+updates within each pair. The eight lanes compute updates from a common
+velocity and combine them before the next batch.
 The number of active normals sets the normal update weight. Each tangent
 pair uses the updated normal load of its patch.
 

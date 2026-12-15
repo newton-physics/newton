@@ -1369,9 +1369,11 @@ class TestSteelLargeWorld(unittest.TestCase):
                 height = 0.199 if island % 2 or j < -10 else 1.0
                 pose = wp.transform(wp.vec3(x + 0.375 * j, 0.0, height), wp.quat_identity())
                 body = b.add_body(xform=pose)
-                for y in (-0.1, 0.1):
+                # A long pair in the first color of the first short island.
+                feet = np.linspace(-0.24, 0.24, 18) if island == 0 and j == -17 else (-0.1, 0.1)
+                for y in feet:
                     foot = wp.transform(wp.vec3(0.0, y, 0.0), wp.quat_identity())
-                    b.add_shape_box(body, xform=foot, hx=0.125, hy=0.0625, hz=0.1)
+                    b.add_shape_box(body, xform=foot, hx=0.125, hy=0.012 if len(feet) > 2 else 0.0625, hz=0.1)
         m = b.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768)
         contacts = pipe.contacts()
@@ -1407,7 +1409,10 @@ class TestSteelLargeWorld(unittest.TestCase):
         SolverSteel(m, **options).step(a, reference, ctrl, contacts, 1.0 / 240)
         expected = reference.body_qd.numpy().reshape(32, 36, 6)
         actual = z.body_qd.numpy().reshape(32, 36, 6)
-        np.testing.assert_allclose(actual[::2], expected[::2], atol=1.0e-6)
+        np.testing.assert_allclose(actual[2::2], expected[2::2], atol=1.0e-6)
+        self.assertGreater(np.max(np.abs(actual[0] - expected[0])), 1.0e-5)
+        self.assertGreater(delta[0, 1, 2], 0.0)
+        self.assertLess(delta[0, 1, 0], 0.0)
         self.assertGreater(np.max(np.abs(actual[1::2] - expected[1::2])), 1.0e-5)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
