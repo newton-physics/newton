@@ -2734,6 +2734,7 @@ class ModelBuilder:
             and existing.articulation_owner_resolver is incoming.articulation_owner_resolver
             and existing.label_attribute == incoming.label_attribute
             and existing.world_attribute == incoming.world_attribute
+            and existing.publish_empty == incoming.publish_empty
         )
 
     def add_custom_attribute(self, attribute: CustomAttribute) -> None:
@@ -2813,6 +2814,15 @@ class ModelBuilder:
                 f"Custom attribute '{key}' uses usd_attribute_name='*' but no usd_value_transformer is provided. "
                 f"A wildcard USD attribute requires a usd_value_transformer to compute values from prim data."
             )
+
+        if attribute.is_custom_frequency:
+            frequency = self.custom_frequencies[attribute.frequency]
+            row_count = self._custom_frequency_counts.get(attribute.frequency, 0)
+            if frequency.world_attribute == key and row_count and not attribute.values:
+                raise ValueError(
+                    f"World attribute '{key}' must be registered before rows of custom frequency "
+                    f"'{attribute.frequency}' are added; its {row_count} existing rows have no world"
+                )
 
         self.custom_attributes[key] = attribute
         self._custom_schema_epoch += 1
@@ -3008,18 +3018,24 @@ class ModelBuilder:
     def _custom_frequency_world_values(self, frequency_key: str, attribute: CustomAttribute) -> list[int]:
         """Return the dense, default-filled world index of every row of ``frequency_key``."""
         count = self._custom_frequency_counts.get(frequency_key, 0)
-        return [int(value) for value in attribute._values_with_defaults(count)[:count]]
+        worlds = attribute._values_with_defaults(count)[:count]
+        for row, world in enumerate(worlds):
+            if not self._is_integer_scalar(world):
+                raise ValueError(
+                    f"World attribute '{attribute.key}' has non-integer world {world!r} at row {row} "
+                    f"of custom frequency '{frequency_key}'"
+                )
+        return [int(world) for world in worlds]
 
     def _finalize_custom_frequency_world_starts(self, model: Model) -> None:
         """Publish ``<name>_count`` and ``<name>_world_start`` for frequencies with a world attribute."""
         for frequency_key, world_start in self._custom_frequency_world_start.items():
             frequency = self.custom_frequencies[frequency_key]
             if frequency.namespace:
-                target = getattr(model, frequency.namespace, None)
-                if target is None:
-                    target = Model.AttributeNamespace(frequency.namespace)
-                    setattr(model, frequency.namespace, target)
-                elif not isinstance(target, Model.AttributeNamespace):
+                if not hasattr(model, frequency.namespace):
+                    setattr(model, frequency.namespace, Model.AttributeNamespace(frequency.namespace))
+                target = getattr(model, frequency.namespace)
+                if not isinstance(target, Model.AttributeNamespace):
                     raise ValueError(
                         f"Cannot publish metadata for custom frequency '{frequency_key}': "
                         f"model.{frequency.namespace} is not an attribute namespace"
@@ -15187,10 +15203,12 @@ class ModelBuilder:
         """Check that integer custom attributes referencing built-in entities stay below the entity count.
 
         Covers attributes whose :attr:`CustomAttribute.references` is ``"particle"``, ``"body"``,
-        ``"shape"``, ``"joint"``, or ``"articulation"``. Negative values are sentinels, such as ``-1``
-        for "no entity" (or the world for bodies), which merging preserves. Rows whose label is available, either through the custom frequency's
-        :attr:`CustomFrequency.label_attribute` or the built-in ``<entity>_label`` list, are named in
-        the error message.
+        ``"shape"``, ``"joint"``, or ``"articulation"``, on every frequency including ``ONCE`` and
+        ``WORLD``. Negative values are sentinels, such as ``-1`` for "no entity" (or the world for
+        bodies), which merging preserves. Only stored values and, when some row uses it, the
+        default are checked, so default-filled rows are never expanded. Rows whose label is
+        available, either through the custom frequency's :attr:`CustomFrequency.label_attribute`
+        or the built-in ``<entity>_label`` list, are named in the error message.
 
         Raises:
             ValueError: If a reference is out of range.
@@ -15205,39 +15223,97 @@ class ModelBuilder:
             if dtype is str or not wp.types.type_is_int(scalar_dtype):
                 continue
             if counts is None:
+                # Owner resolvers replace placeholder rows; validate the resolved values.
+                self._resolve_custom_frequency_articulation_owners()
                 with self._raw_array_access():
                     counts = self._builder_merge_counts(self)
-            frequency = attribute.frequency
-            if attribute.is_custom_frequency:
-                row_count = self._custom_frequency_counts.get(frequency, 0)
-            else:
-                row_count = counts.get(self._builder_frequency_key(frequency), 0)
+                variant_rows = getattr(self, "_variant_shape_rows", None)
+                if variant_rows is not None:
+                    # Detached variant shape rows are removed again at the end of finalize().
+                    counts["shape"] = variant_rows.start
+            row_count = self._custom_attribute_row_count(attribute, counts)
             if row_count == 0:
                 continue
-            if attribute.is_custom_frequency:
-                rows = attribute._values_with_defaults(row_count)[:row_count]
-            else:
-                dense = attribute._values_with_defaults(row_count)
-                rows = [dense[row] for row in range(row_count)]
-            try:
-                values = np.asarray(rows, dtype=np.int64).reshape(row_count, -1)
-            except (TypeError, ValueError):
-                # Unresolved values (e.g. not yet converted to indices) are not validated here.
-                continue
-
             entity = self._builder_frequency_key(reference)
             entity_count = counts.get(entity, 0)
-            invalid = np.flatnonzero(np.any(values >= entity_count, axis=1))
-            if len(invalid) == 0:
+            invalid = self._first_invalid_reference(attribute, row_count, entity_count)
+            if invalid is None:
                 continue
-            row = int(invalid[0])
-            row_values = values[row]
-            bad_value = int(row_values[row_values >= entity_count][0])
+            row, bad_value = invalid
             raise ValueError(
                 f"Invalid {entity} reference in custom attribute '{key}': row {row} "
                 f"('{self._custom_attribute_row_label(attribute, row)}') references {entity} {bad_value}, "
                 f"but {entity}_count is {entity_count}; use a negative value for no {entity}."
             )
+
+    def _custom_attribute_row_count(self, attribute: CustomAttribute, counts: dict[str, int]) -> int:
+        """Return the number of rows ``attribute`` has at finalize."""
+        frequency = attribute.frequency
+        if attribute.is_custom_frequency:
+            return self._custom_frequency_counts.get(frequency, 0)
+        if frequency == Model.AttributeFrequency.ONCE:
+            return 1
+        if frequency == Model.AttributeFrequency.WORLD:
+            return self.world_count
+        return counts.get(self._builder_frequency_key(frequency), 0)
+
+    @staticmethod
+    def _first_invalid_reference(
+        attribute: CustomAttribute, row_count: int, entity_count: int
+    ) -> tuple[int, int] | None:
+        """Return ``(row, value)`` of the first reference at or above ``entity_count``.
+
+        Reads stored and deferred values without materializing them, and checks the default
+        once when a row uses it. ``WORLD`` attributes also check their global row ``-1``.
+        Values that are not integers yet, such as unresolved names, are skipped.
+        """
+        stored, blocks = attribute._value_state()
+        rows: list[int] = []
+        values: list[Any] = []
+        if isinstance(stored, list):
+            for row, value in enumerate(stored[:row_count]):
+                if value is not None:
+                    rows.append(row)
+                    values.append(value)
+            explicit_rows = rows
+        else:
+            min_row = -1 if attribute.frequency == Model.AttributeFrequency.WORLD else 0
+            for row, value in (stored or {}).items():
+                if min_row <= row < row_count:
+                    rows.append(row)
+                    values.append(value)
+            explicit_rows = [row for row in rows if row >= 0]
+        block_rows: list[np.ndarray] = []
+        for starts, keys, block_values in blocks:
+            if len(starts) == 0:
+                continue
+            # Every copy stores the same values; check them once at the first copy's rows.
+            rows.extend((int(starts[0]) + np.asarray(keys)).tolist())
+            values.extend(block_values)
+            block_rows.append((np.asarray(starts)[:, None] + np.asarray(keys)[None, :]).ravel())
+        if block_rows:
+            filled = np.unique(np.concatenate([np.asarray(explicit_rows, dtype=np.int64), *block_rows]))
+            filled = filled[(filled >= 0) & (filled < row_count)]
+        else:
+            filled = np.unique(np.asarray(explicit_rows, dtype=np.int64))
+        if len(filled) < row_count:
+            # Report the first row that uses the default.
+            missing = np.setdiff1d(np.arange(min(row_count, len(filled) + 1)), filled, assume_unique=True)
+            rows.append(int(missing[0]))
+            values.append(attribute.default)
+        if not values:
+            return None
+        try:
+            array = np.asarray(values, dtype=np.int64).reshape(len(values), -1)
+        except (TypeError, ValueError):
+            # Unresolved values (e.g. not yet converted to indices) are not validated here.
+            return None
+        invalid = np.flatnonzero(np.any(array >= entity_count, axis=1))
+        if len(invalid) == 0:
+            return None
+        first = int(invalid[np.argmin(np.asarray(rows)[invalid])])
+        row_values = array[first]
+        return rows[first], int(row_values[row_values >= entity_count][0])
 
     def _custom_attribute_row_label(self, attribute: CustomAttribute, row: int) -> str:
         """Return a human-readable label for ``row`` of ``attribute``'s frequency."""
@@ -15253,6 +15329,8 @@ class ModelBuilder:
             name = frequency.rsplit(":", 1)[-1]
         else:
             name = self._builder_frequency_key(frequency)
+            if row < 0:
+                return "global"
             labels = getattr(self, f"{name}_label", None)
             if isinstance(labels, list) and row < len(labels):
                 label = labels[row]
@@ -18062,7 +18140,11 @@ class ModelBuilder:
 
                 freq_key = custom_attr.frequency
                 count = m._attribute_frequency_count(freq_key)
-                if count == 0:
+                if count == 0 and not (
+                    custom_attr.is_custom_frequency
+                    and freq_key in self.custom_frequencies
+                    and self.custom_frequencies[freq_key].publish_empty
+                ):
                     continue
 
                 result = custom_attr.build_array(count, device=device, requires_grad=requires_grad)

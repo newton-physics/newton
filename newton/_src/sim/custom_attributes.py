@@ -634,6 +634,15 @@ class CustomFrequency:
     ``model.my_solver.constraint_world_start``.
     """
 
+    publish_empty: bool = False
+    """Whether the finalized model exposes this frequency's attributes when it has no rows.
+
+    By default, :meth:`ModelBuilder.finalize` omits the arrays of a custom
+    frequency without rows. When ``True``, every model-assigned attribute of
+    this frequency is published as a zero-length array with its per-row shape,
+    so consumers can read it without checking the row count first.
+    """
+
     def __post_init__(self):
         """Validate frequency naming and callback relationships."""
         if not self.name or ":" in self.name:

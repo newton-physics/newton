@@ -192,10 +192,7 @@ class TestModelAttributeSpecs(unittest.TestCase):
                     notify_flags=flags.NONE,
                 )
             )
-        body = builder.add_body()
-        builder.add_shape_sphere(body, radius=0.1)
-        # Equality arrays exist only for models with equality rows.
-        newton.solvers.mujoco.add_equality_connect(builder, body)
+        builder.add_shape_sphere(builder.add_body(), radius=0.1)
         model = builder.finalize(device="cpu")
 
         for name, expected in (

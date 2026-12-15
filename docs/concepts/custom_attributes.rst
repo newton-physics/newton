@@ -804,6 +804,11 @@ attributes. MuJoCo equality constraints use this mechanism to publish
 ``model.mujoco.equality_constraint_count`` and
 ``model.mujoco.equality_constraint_world_start``.
 
+The per-row arrays of a custom frequency without rows are omitted from the
+finalized model. Set :attr:`~newton.ModelBuilder.CustomFrequency.publish_empty`
+to publish them as zero-length arrays instead, so code can read them without
+checking the row count. MuJoCo equality constraints do this.
+
 .. testcode:: custom-world-frequency
 
    import newton

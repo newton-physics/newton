@@ -1831,6 +1831,33 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "returned 0 values, expected 1"):
             builder.finalize(device=self.device)
 
+        with self.subTest("global owner replaces the default"):
+            # Reference validation runs on resolved owners, not on the implicit default of 0.
+            builder = ModelBuilder()
+            builder.add_custom_frequency(
+                ModelBuilder.CustomFrequency(
+                    name="item",
+                    namespace="test",
+                    articulation_owner_attribute="test:item_articulation",
+                    articulation_owner_resolver=lambda _builder: [-1],
+                )
+            )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="item_articulation",
+                    namespace="test",
+                    frequency="test:item",
+                    dtype=wp.int32,
+                    references="articulation",
+                )
+            )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(name="item_value", namespace="test", frequency="test:item", dtype=wp.int32)
+            )
+            builder.add_custom_values(**{"test:item_value": 1})
+            model = builder.finalize(device=self.device)
+            np.testing.assert_array_equal(model.test.item_articulation.numpy(), [-1])
+
     def test_custom_frequency_add_custom_values_rejects_enum_frequency(self):
         """Test that add_custom_values() rejects enum frequency attributes."""
         builder = ModelBuilder()
@@ -2885,6 +2912,33 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         np.testing.assert_array_equal(model.test.item_world.numpy(), [1, 0])
         self.assertFalse(hasattr(model.test, "item_world_start"))
 
+    def test_custom_frequency_publish_empty(self):
+        """Publish zero-length arrays for an empty frequency only when it opts in."""
+        for publish_empty in (False, True):
+            with self.subTest(publish_empty=publish_empty):
+                builder = ModelBuilder()
+                builder.add_custom_frequency(
+                    ModelBuilder.CustomFrequency(name="item", namespace="test", publish_empty=publish_empty)
+                )
+                builder.add_custom_attribute(
+                    ModelBuilder.CustomAttribute(
+                        name="item_point", frequency="test:item", namespace="test", dtype=wp.vec3
+                    )
+                )
+                model = builder.finalize(device=self.device)
+                if publish_empty:
+                    self.assertEqual(model.test.item_point.shape, (0,))
+                    self.assertEqual(model.test.item_point.dtype, wp.vec3)
+                else:
+                    self.assertFalse(hasattr(model, "test") and hasattr(model.test, "item_point"))
+
+        builder = ModelBuilder()
+        builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="item", namespace="test"))
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            builder.add_custom_frequency(
+                ModelBuilder.CustomFrequency(name="item", namespace="test", publish_empty=True)
+            )
+
     def test_custom_frequency_world_attribute_rejects_invalid_declarations(self):
         """Reject world attributes with the wrong name, frequency, assignment, dtype, or references."""
         with self.assertRaisesRegex(ValueError, "test:item_world"):
@@ -2934,6 +2988,36 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
                 )
             )
             with self.assertRaisesRegex(ValueError, r"model\.test\.item_count"):
+                builder.finalize(device=self.device)
+
+        with self.subTest("nullable model field"):
+            builder = ModelBuilder()
+            self._add_world_item_frequency(builder, namespace="particle_grid")
+            with self.assertRaisesRegex(ValueError, "model.particle_grid is not an attribute namespace"):
+                builder.finalize(device=self.device)
+
+        with self.subTest("registered after rows"):
+            builder = ModelBuilder()
+            builder.add_custom_frequency(
+                ModelBuilder.CustomFrequency(name="item", namespace="test", world_attribute="test:item_world")
+            )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(name="item_value", frequency="test:item", namespace="test", dtype=wp.int32)
+            )
+            builder.add_custom_values(**{"test:item_value": 1})
+            with self.assertRaisesRegex(ValueError, "existing rows have no world"):
+                builder.add_custom_attribute(
+                    ModelBuilder.CustomAttribute(
+                        name="item_world", frequency="test:item", namespace="test", dtype=wp.int32, references="world"
+                    )
+                )
+
+        with self.subTest("non-integer world"):
+            builder = ModelBuilder()
+            world_key, value_key = self._add_world_item_frequency(builder)
+            builder.add_custom_values(**{value_key: 1})
+            builder.custom_attributes[world_key].values[0] = 0.5
+            with self.assertRaisesRegex(ValueError, "non-integer world 0.5 at row 0"):
                 builder.finalize(device=self.device)
 
     def test_custom_attribute_references_are_validated(self):
@@ -3011,6 +3095,29 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
             builder.custom_attributes["test:link_body"].values[2] = -2
             model = builder.finalize(device=self.device)
             np.testing.assert_array_equal(model.test.link_body.numpy(), [0, -1, -2])
+
+        for frequency, values, row in (
+            (AttributeFrequency.ONCE, {0: 3}, "row 0"),
+            (AttributeFrequency.WORLD, {0: 0, -1: 4}, r"row -1 \('global'\)"),
+        ):
+            with self.subTest(frequency=frequency.name):
+                builder = ModelBuilder()
+                builder.add_body(mass=1.0)
+                builder.add_custom_attribute(
+                    ModelBuilder.CustomAttribute(
+                        name="anchor_body",
+                        frequency=frequency,
+                        namespace="test",
+                        dtype=wp.int32,
+                        default=-1,
+                        references="body",
+                        values=values,
+                    )
+                )
+                with self.assertRaisesRegex(ValueError, rf"'test:anchor_body': {row} .*references body [34]"):
+                    builder.finalize(device=self.device)
+                builder.custom_attributes["test:anchor_body"].values = {0: 0, -1: -1}
+                builder.finalize(device=self.device)
 
         with self.subTest("vector reference on built-in frequency"):
             builder = make_builder()

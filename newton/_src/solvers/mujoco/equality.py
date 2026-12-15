@@ -89,6 +89,9 @@ def _register_equality_constraint_attributes(builder: ModelBuilder) -> None:
             namespace="mujoco",
             label_attribute="mujoco:equality_constraint_label",
             world_attribute="mujoco:equality_constraint_world",
+            # Keep the equality arrays shape-stable at zero rows, so consumers need not branch on
+            # whether a model has equality constraints.
+            publish_empty=True,
         )
     )
 
