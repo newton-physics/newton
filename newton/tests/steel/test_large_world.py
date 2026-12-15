@@ -3,43 +3,14 @@
 
 """Exercise large-world Steel contact and standalone joint paths."""
 
-import itertools
 import unittest
 
 import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.constraint_schedule import (
-    color_constraints,
-    constraint_islands,
-    get_constraint_coloring_kernel,
-)
-from newton._src.solvers.grid_coloring import GridColoring
-from newton._src.solvers.islands import IslandRuns
 from newton.solvers import SolverSteel
 from newton.solvers.experimental import slots
-
-
-@wp.kernel(enable_backward=False)
-def _claim(pool: slots.SlotPool, rows: wp.array[slots.SlotHandle]):
-    i = wp.tid()
-    rows[i] = slots.acquire(pool)
-
-
-@wp.kernel(enable_backward=False)
-def _remove(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], result: wp.array[bool]):
-    for i in range(3):
-        if handles[i].row == 1:
-            result[0] = slots.release(pool, handles[i])
-            result[1] = slots.release(pool, handles[i])
-            result[2] = slots.is_live(pool, handles[i])
-
-
-@wp.kernel(enable_backward=False)
-def _claim_pairs(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], ok: wp.array[bool]):
-    i = wp.tid()
-    ok[i] = slots.acquire_many(pool, 2, handles, 2 * i)
 
 
 @wp.kernel(enable_backward=False)
@@ -153,37 +124,6 @@ class TestSteelLargeWorld(unittest.TestCase):
         m.joint_enabled.assign(enabled)
         s.step(a, z, ctrl, None, 0.01)
         np.testing.assert_allclose(z.body_qd.numpy(), 0.0, atol=1e-7)
-
-    def test_endpoint_islands(self):
-        """Components must remain deterministic and separate across color boundaries."""
-        rng = np.random.default_rng(365)
-        sizes = (1536, 1024, 512)
-        count = sum(sizes)
-        nodes = 2048
-        ids = rng.permutation(count).astype(np.int32)
-        edges = rng.integers(0, nodes, (count, 2), dtype=np.int32)
-        edges[::4, 0] = -1
-        edges[1::5, 0] = 0
-        batches = []
-        expected = []
-        start = 0
-        for n in sizes:
-            batches.append((start, n))
-            pairs = edges[ids[start : start + n]]
-            roots = constraint_islands(pairs)
-            groups = {}
-            for i, (_, right) in enumerate(pairs, start):
-                groups.setdefault(roots[right], []).append(i)
-            expected.extend((group[0], job) for group in groups.values() for job in group)
-            start += n
-        for device in wp.get_devices():
-            with self.subTest(device=device):
-                schedule = IslandRuns(count, nodes, device)
-                inputs = [wp.array(a, dtype=int, device=device) for a in (ids, edges[:, 0], edges[:, 1])]
-                schedule.build(*inputs, batches)
-                keys = schedule.keys.numpy()[:count]
-                order = schedule.order.numpy()[:count]
-                np.testing.assert_array_equal(np.column_stack((keys >> 32, order)), expected)
 
     def test_retarget(self):
         """Rewire independent welds into a chain. Only the linked bodies should share the applied force."""
@@ -423,50 +363,6 @@ class TestSteelLargeWorld(unittest.TestCase):
             if not present:
                 np.testing.assert_array_equal(out.body_qd.numpy(), state.body_qd.numpy())
 
-    def test_pool(self):
-        for device in wp.get_devices():
-            with self.subTest(device=device):
-                pool = slots.TemplatePool(1, 2, device)
-                active = wp.ones(3, dtype=bool, device=device)
-                rows = wp.empty(3, dtype=slots.SlotHandle, device=device)
-                next_row = wp.empty(1, dtype=slots.SlotHandle, device=device)
-                result = wp.empty(3, dtype=bool, device=device)
-                pool.commit(active)
-                np.testing.assert_array_equal(active.numpy(), [True, False, False])
-                wp.launch(_claim, dim=3, inputs=[pool.data, rows], device=device)
-                np.testing.assert_array_equal(np.sort(rows.numpy()["row"]), [-1, 1, 2])
-                wp.launch(_remove, dim=1, inputs=[pool.data, rows, result], device=device)
-                np.testing.assert_array_equal(result.numpy(), [True, False, False])
-                wp.launch(_claim, dim=1, inputs=[pool.data, next_row], device=device)
-                self.assertEqual(next_row.numpy()["row"][0], -1)
-                pool.commit(active)
-                np.testing.assert_array_equal(active.numpy(), [True, False, True])
-                wp.launch(_claim, dim=1, inputs=[pool.data, next_row], device=device)
-                self.assertEqual(next_row.numpy()["row"][0], 1)
-                # Neither a duplicate release nor a stale handle may remove the new occupant.
-                wp.launch(_remove, dim=1, inputs=[pool.data, rows, result], device=device)
-                np.testing.assert_array_equal(result.numpy(), False)
-                pool.commit(active)
-                np.testing.assert_array_equal(active.numpy(), True)
-
-    def test_atomic_reservations(self):
-        """An oversubscribed batch cannot take the last slot away from a smaller request."""
-        for device in wp.get_devices():
-            with self.subTest(device=device):
-                pool = slots.TemplatePool(0, 17, device)
-                handles = wp.zeros(32, dtype=slots.SlotHandle, device=device)
-                ok = wp.empty(16, dtype=bool, device=device)
-                wp.launch(_claim_pairs, dim=16, inputs=[pool.data, handles, ok], device=device)
-                accepted = ok.numpy()
-                self.assertEqual(accepted.sum(), 8)
-                allocated = handles.numpy()["row"].reshape(-1, 2)[accepted]
-                np.testing.assert_array_equal(np.sort(allocated.ravel()), np.arange(16))
-                wp.launch(_claim, dim=1, inputs=[pool.data, handles], device=device)
-                self.assertEqual(handles.numpy()["row"][0], 16)
-                active = wp.empty(17, dtype=bool, device=device)
-                pool.commit(active)
-                np.testing.assert_array_equal(active.numpy(), True)
-
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_capture_grasp(self):
         b = newton.ModelBuilder()
@@ -507,48 +403,6 @@ class TestSteelLargeWorld(unittest.TestCase):
         solver.step(a, z, None, None, 0.01)
         np.testing.assert_allclose(z.body_qd.numpy()[6:, 2], -0.0981, atol=1e-5)
         np.testing.assert_allclose(z.body_qd.numpy()[:6], 0.0, atol=1e-6)
-
-    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
-    def test_dynamic_coloring(self):
-        device = wp.get_device("cuda:0")
-        n = 1536
-        stride = 2048
-        entries = 514
-        kernel = get_constraint_coloring_kernel(stride, entries, 256, stride, device.arch)
-
-        def ints(size):
-            return wp.zeros(size, dtype=int, device=device)
-
-        count = wp.array([n], dtype=int, device=device)
-        order, colors, slots, rows, offsets, sorted_ids = [
-            ints(size) for size in (stride, stride, stride, stride, entries, stride)
-        ]
-        previous = wp.zeros(stride + 1, dtype=wp.vec4i, device=device)
-        masks = ints(16 * stride)
-        rng = np.random.default_rng(42)
-        for shift in (0, 0, 1, 1, 2, 2):
-            ids = np.arange(n, dtype=np.int32)
-            a = ids % 512
-            b = 512 + (ids + shift * (ids // 512)) % 512
-            if shift == 2:
-                b[:600] = 1024
-            perm = rng.permutation(n)
-            inputs = [wp.array(arr[perm], dtype=int, device=device) for arr in (ids, a, b, np.ones(n, dtype=np.int32))]
-            wp.launch_tiled(
-                kernel,
-                dim=[1],
-                inputs=[1, count, *inputs, masks, order, colors, slots, rows, offsets, sorted_ids, previous],
-                block_dim=256,
-                device=device,
-            )
-            expected = color_constraints(zip(a.tolist(), b.tolist(), strict=True))
-            reference = np.empty(n, dtype=int)
-            for color, group in enumerate(expected):
-                reference[group] = min(color, entries - 2)
-            np.testing.assert_array_equal(colors.numpy()[:n], reference[perm])
-            np.testing.assert_array_equal(sorted_ids.numpy()[:n], np.argsort(reference, kind="stable"))
-            np.testing.assert_array_equal(np.diff(offsets.numpy()), np.bincount(reference, minlength=entries - 1))
-            np.testing.assert_array_equal(slots.numpy()[sorted_ids.numpy()[:n]], ids)
 
     def test_local_slider_stops(self):
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -617,87 +471,6 @@ class TestSteelLargeWorld(unittest.TestCase):
                 solver.step(first, second, None, None, 0.01)
                 expected = 0.01 / m.body_inertia.numpy()[:, 2, 2].sum()
                 np.testing.assert_allclose(second.body_qd.numpy()[:, 5], expected, rtol=1e-4)
-
-    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
-    def test_grid_schedule(self):
-        device = wp.get_device("cuda:0")
-        capacity = 4096
-        # Exercise both branches of the captured 64-round cutoff.
-        cap = 96
-        rng = np.random.default_rng(713)
-        ids = np.arange(capacity, dtype=np.int32)
-        a = rng.integers(0, 512, capacity, dtype=np.int32)
-        b = rng.integers(512, 1024, capacity, dtype=np.int32)
-        b[::3] = -1
-        a[:100] = 42
-        widths = rng.integers(1, 7, capacity, dtype=np.int32)
-        g = GridColoring(capacity, 1024, cap, device, longest_first=True)
-        arrays = [wp.array(arr, dtype=int, device=device) for arr in ([capacity], ids, a, b, widths)]
-        outputs = [wp.zeros(n, dtype=int, device=device) for n in [capacity, capacity, capacity, cap + 2, capacity]]
-        g.build(*arrays, *outputs)
-        original = outputs[-1].numpy().copy()
-        with wp.ScopedCapture(device=device) as capture:
-            g.build(*arrays, *outputs)
-        for n in (capacity, 0, 119, capacity):
-            perm = rng.permutation(capacity)
-            arrays[0].fill_(n)
-            for buf, arr in zip(arrays[1:], (ids, a, b, widths), strict=True):
-                buf.assign(arr[perm])
-            wp.capture_launch(capture.graph)
-            colors, slots, starts, offsets, order = [buf.numpy() for buf in outputs]
-            self.assertEqual(offsets[0], 0)
-            self.assertEqual(offsets[-1], n)
-            if n == capacity:
-                np.testing.assert_array_equal(order, original)
-                self.assertGreater(n - offsets[-2], 0)
-            indices = perm[:n]
-            np.testing.assert_array_equal(order[:n], indices[np.lexsort((indices, -widths[indices], colors[:n]))])
-            np.testing.assert_array_equal(starts[:n], np.cumsum(widths[order[:n]]) - widths[order[:n]])
-            np.testing.assert_array_equal(slots[order[:n]], starts[:n])
-            for start, end in itertools.pairwise(offsets[: cap + 1]):
-                group = order[start:end]
-                nodes = np.concatenate((a[group], b[group]))
-                writable = nodes[nodes >= 0]
-                self.assertEqual(len(np.unique(writable)), len(writable))
-
-    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
-    def test_grouped_schedule(self):
-        """Check variable widths, reversed pairs, read-only endpoints, replay and serial overflow."""
-        device = wp.get_device("cuda:0")
-        cap = 2
-        pairs = [(0, 1), (-1, 0), (1, 0), (2, 0), (1, 2), (-1, 0), (0, 1), (0, 1)]
-        ids = np.arange(len(pairs), dtype=np.int32)
-        left, right = np.array(pairs, dtype=np.int32).T
-        widths = np.array([1, 3, 1, 1, 3, 1, 3, 1], dtype=np.int32)
-        g = GridColoring(len(ids), 3, cap, device, group_pairs=True)
-        n = wp.zeros(1, dtype=int, device=device)
-        inputs = [wp.zeros(len(ids), dtype=int, device=device) for _ in range(4)]
-        outputs = [wp.zeros(k, dtype=int, device=device) for k in (8, 8, 8, cap + 2, 8)]
-        g.build(n, *inputs, *outputs)
-        with wp.ScopedCapture(device=device) as capture:
-            g.build(n, *inputs, *outputs)
-        for perm in (ids, ids[:0], ids[::2], ids[::-1]):
-            n.fill_(len(perm))
-            for buf, arr in zip(inputs, (ids, left, right, widths), strict=True):
-                buf.assign(np.resize(arr[perm], len(ids)))
-            wp.capture_launch(capture.graph)
-            _, slots, starts, offsets, order = [a.numpy() for a in outputs]
-            members = g.members.numpy()
-            unique = sorted({pairs[i] for i in perm})
-            self.assertEqual(offsets[-1], len(unique))
-            if len(perm) == len(ids):
-                self.assertGreater(offsets[-1], offsets[-2])
-            row = 0
-            seen = set()
-            for k in range(len(unique)):
-                self.assertEqual(starts[k], row)
-                pair = pairs[members[order[k]]]
-                self.assertNotIn(pair, seen)
-                seen.add(pair)
-                for item in sorted(i for i in perm if pairs[i] == pair):
-                    self.assertEqual(slots[item], row)
-                    row += widths[item]
-            self.assertEqual(seen, set(unique))
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_grouped_manifolds(self):

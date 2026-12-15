@@ -30,31 +30,6 @@ def color_constraints(resources: Iterable[Iterable[int]]) -> list[list[int]]:
     return groups
 
 
-def constraint_islands(edges: Iterable[Iterable[int]]) -> dict[int, int]:
-    """Map participating dynamic nodes to their component's smallest node."""
-    parent = {}
-
-    def find(node):
-        parent.setdefault(node, node)
-        while parent[node] != node:
-            parent[node] = parent[parent[node]]
-            node = parent[node]
-        return node
-
-    for edge in edges:
-        root = None
-        for node in edge:
-            if node < 0:
-                continue
-            other = find(node)
-            if root is None:
-                root = other
-            else:
-                parent[max(root, other)] = min(root, other)
-                root = min(root, other)
-    return {node: find(node) for node in parent}
-
-
 def wide_color_blocks(items: int, *, block_size: int, parallel_colors: int) -> tuple[int, ...]:
     """Launch a bounded grid per wide color and retain one block for the ordered tail."""
     if items <= block_size or block_size <= 0 or parallel_colors < 0:

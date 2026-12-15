@@ -9,8 +9,8 @@ from ...geometry.utils import WARP_DETERMINISM_OFF
 from ...math import orthonormal_basis
 from ...sim import BodyFlags
 from ...sim.articulation import eval_angular_coordinates, eval_articulation_ik
-from ..constraint_schedule import color_constraints, constraint_islands
-from ..islands import IslandRuns, island_run_end
+from ..constraint_schedule import color_constraints
+from ..islands import IslandRuns, constraint_islands, island_run_end
 from .kernels import propagate_link_pair
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})

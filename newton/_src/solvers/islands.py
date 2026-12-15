@@ -1,18 +1,45 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device-side minimum-index components with caller-owned scratch.
+"""Minimum-index components for fixed topology and device-side updates.
 
 Reset the parent array, merge all coupling edges, then compress. Each
 articulation should supply one dynamic node even when its endpoints use
 different twist buffers. Exclude static nodes before merging.
 """
 
+from collections.abc import Iterable
+
 import warp as wp
 
 from ..geometry.utils import WARP_DETERMINISM_OFF
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
+
+
+def constraint_islands(edges: Iterable[Iterable[int]]) -> dict[int, int]:
+    """Map participating dynamic nodes to their component's smallest node."""
+    parent = {}
+
+    def find(node):
+        parent.setdefault(node, node)
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    for edge in edges:
+        root = None
+        for node in edge:
+            if node < 0:
+                continue
+            other = find(node)
+            if root is None:
+                root = other
+            else:
+                parent[max(root, other)] = min(root, other)
+                root = min(root, other)
+    return {node: find(node) for node in parent}
 
 
 @wp.func
