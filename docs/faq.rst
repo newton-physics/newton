@@ -121,34 +121,11 @@ Choosing a Solver
 Which solver should I use?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Start from what you simulate, then confirm the choice against the
-:ref:`Supported Features` and :ref:`Joint feature support` tables:
-
-- Articulated robots, robot learning, MJCF assets:
-  :class:`~newton.solvers.SolverMuJoCo`. It also simulates cloth and soft bodies
-  as MuJoCo flexes (see :ref:`mujoco-flexes`).
-- Other generalized-coordinate rigid-body solvers:
-  :class:`~newton.solvers.SolverFeatherstone` and the experimental
-  :class:`~newton.solvers.SolverSteel`.
-- Maximal-coordinate rigid bodies and particles:
-  :class:`~newton.solvers.SolverXPBD` and
-  :class:`~newton.solvers.SolverSemiImplicit`.
-- Cloth, soft bodies, and cables, optionally with rigid bodies:
-  :class:`~newton.solvers.SolverVBD` (experimental; limited joint support).
-- Garments: :class:`~newton.solvers.SolverStyle3D`.
-- Granular material such as sand or soil:
-  :class:`~newton.solvers.SolverImplicitMPM`.
-- Mechanisms with kinematic loops and hard frictional contacts:
-  :class:`~newton.solvers.SolverKamino` (experimental).
-- Gradients through the simulation:
-  :class:`~newton.solvers.SolverSemiImplicit` or
-  :class:`~newton.solvers.SolverFeatherstone`; see :ref:`Differentiability`.
-- Parts that need different solvers, such as a robot handling cloth or walking
-  on sand: see :ref:`faq-couple-solvers`.
-
-Check experimental status and the determinism column before you commit to a
-solver; for example, :class:`~newton.solvers.SolverMuJoCo` is deterministic only
-on the CPU backend (see :doc:`concepts/determinism`).
+Start from what you simulate: :ref:`choosing-a-solver` maps common tasks, such
+as robot learning, cloth, sand, closed kinematic loops, and gradients, to
+solvers. Then confirm the choice against the feature tables on the same page,
+including experimental status and determinism. For scenes that need more than
+one solver, see :ref:`faq-couple-solvers`.
 
 .. _faq-couple-solvers:
 
@@ -276,7 +253,7 @@ Builder edits after :meth:`~newton.ModelBuilder.finalize` do not reach the
 :class:`~newton.Model`, and solvers cache data derived from the model. Edit the
 ``model`` arrays in place instead of assigning new arrays, then call
 :meth:`~newton.solvers.SolverBase.notify_model_changed` with the matching
-:class:`~newton.ModelFlags`; :meth:`~newton.Model.get_attribute_update_flags`
+:class:`~newton.ModelFlags`; :meth:`~newton.Model.get_attribute_notify_flags`
 returns them. If no flag covers an attribute, recreate the solver. Some model
 arrays, such as :attr:`~newton.Model.joint_target_q`, only initialize new
 :class:`~newton.State` or :class:`~newton.Control` objects; edit the copy in your
@@ -388,9 +365,8 @@ stiffness and damping:
   :class:`~newton.solvers.SolverFeatherstone`: contact damping acts only while
   the contact closes, so all dissipation happens during compression; increase
   ``kd``.
-- :class:`~newton.solvers.SolverVBD`: body-body contact damping acts only while
-  closing unless ``rigid_contact_damping_bidirectional=True``; see
-  :ref:`Tuning VBD`.
+- :class:`~newton.solvers.SolverVBD`: contact damping also acts only while the
+  contact closes; see :ref:`vbd-rigid-contacts` and :ref:`Tuning VBD`.
 
 A held or resting object slowly creeps or slides. Why?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

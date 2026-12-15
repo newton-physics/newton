@@ -1,1 +1,1 @@
-Add FAQ entries on choosing a solver, building models, runtime parameter changes, contacts, drives, multiple worlds, and deformables, linked to the detailed guides.
+Add FAQ entries on building models, runtime parameter changes, contacts, drives, multiple worlds, and deformables, and a task-based "Choosing a Solver" guide to the solver overview.
