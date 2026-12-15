@@ -8934,6 +8934,14 @@ def _unit_spatial_vector(k: int):
     return e
 
 
+@wp.func
+def _propagation_pair(a: int, b: int, canonical: bool):
+    # The schedule and all rows in a pair must agree on their two velocity buffers.
+    if canonical and b >= 0 and a > b:
+        return b, a
+    return a, b
+
+
 @wp.kernel
 def build_propagation_contact_rows(
     contact_count: wp.array[int],
@@ -8970,6 +8978,7 @@ def build_propagation_contact_rows(
     recovery_phi: wp.array[float],
     rigid_body_max_depenetration_velocity: wp.array[float],
     reuse_rows: bool,
+    canonical_pairs: bool,
     # outputs
     propagation_body_a: wp.array2d[int],
     propagation_body_b: wp.array2d[int],
@@ -9022,6 +9031,8 @@ def build_propagation_contact_rows(
             response_body_a = body_a
         if body_b >= 0 and art_b >= 0 and articulation_response_dof_count[art_b] > 0:
             response_body_b = body_b
+        response_body_a, response_body_b = _propagation_pair(response_body_a, response_body_b, canonical_pairs)
+        flipped = response_body_a >= 0 and response_body_a != body_a
 
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
@@ -9090,15 +9101,18 @@ def build_propagation_contact_rows(
                 contact_friction_shared_anchor,
                 friction_patches,
             )
+            # Only the Jacobian storage changes sides. Bias, targets and reported
+            # impulses keep the collision pipeline's normal and tangent basis.
+            direction = wp.where(flipped, -d, d)
             if response_body_a >= 0:
-                ang_a = wp.cross(row_point_a - com_a, d)
+                ang_a = wp.cross(wp.where(flipped, row_point_b, row_point_a) - com_a, direction)
                 for k in range(3):
-                    propagation_J_a[world, row, k] = d[k]
+                    propagation_J_a[world, row, k] = direction[k]
                     propagation_J_a[world, row, 3 + k] = ang_a[k]
             if response_body_b >= 0:
-                ang_b = wp.cross(row_point_b - com_b, d)
+                ang_b = wp.cross(wp.where(flipped, row_point_a, row_point_b) - com_b, direction)
                 for k in range(3):
-                    propagation_J_b[world, row, k] = -d[k]
+                    propagation_J_b[world, row, k] = -direction[k]
                     propagation_J_b[world, row, 3 + k] = -ang_b[k]
             if not reuse_rows:
                 # Responsive sides overwrite both vectors during setup. Clear only missing
@@ -9675,6 +9689,7 @@ def collect_propagation_units(
     contact_count: wp.array[int],
     contact_path: wp.array[int],
     contact_world: wp.array[int],
+    canonical_pairs: bool,
     contact_shape0: wp.array[int],
     contact_shape1: wp.array[int],
     contact_art_a: wp.array[int],
@@ -9716,6 +9731,7 @@ def collect_propagation_units(
         body_a = shape_body[shape_a]
     if shape_b >= 0 and art_b >= 0 and articulation_response_dof_count[art_b] > 0:
         body_b = shape_body[shape_b]
+    body_a, body_b = _propagation_pair(body_a, body_b, canonical_pairs)
     unit_contact[base + idx] = c
     unit_body_a[base + idx] = body_a
     unit_body_b[base + idx] = body_b
@@ -9729,6 +9745,7 @@ def collect_propagation_units_ordered(
     segment_start: wp.array[int],
     segment_count: int,
     contact_path: wp.array[int],
+    canonical_pairs: bool,
     contact_shape0: wp.array[int],
     contact_shape1: wp.array[int],
     contact_art_a: wp.array[int],
@@ -9772,6 +9789,7 @@ def collect_propagation_units_ordered(
         body_a = shape_body[shape_a]
     if shape_b >= 0 and art_b >= 0 and articulation_response_dof_count[art_b] > 0:
         body_b = shape_body[shape_b]
+    body_a, body_b = _propagation_pair(body_a, body_b, canonical_pairs)
     unit_contact[base + idx] = c
     unit_body_a[base + idx] = body_a
     unit_body_b[base + idx] = body_b

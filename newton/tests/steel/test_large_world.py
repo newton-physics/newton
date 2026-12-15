@@ -1599,12 +1599,29 @@ class TestSteelLargeWorld(unittest.TestCase):
         a.body_qd.assign(velocities.reshape(-1, 6))
         newton.eval_ik(m, a, a.joint_q, a.joint_qd)
         pipe.collide(a, contacts)
+        # One manifold can list the same two bodies in both orders.
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        bodies = m.shape_body.numpy()
+        left = bodies[contacts.rigid_contact_shape0.numpy()[:count]]
+        right = bodies[contacts.rigid_contact_shape1.numpy()[:count]]
+        pair_count = len(set(zip(np.minimum(left, right), np.maximum(left, right), strict=True)))
+        idx = np.flatnonzero((np.minimum(left, right) == 36) & (np.maximum(left, right) == 37))[0]
+        for attr in ("shape", "point", "margin"):
+            a0, a1 = (getattr(contacts, f"rigid_contact_{attr}{side}") for side in range(2))
+            x, y = a0.numpy(), a1.numpy()
+            x[idx], y[idx] = y[idx].copy(), x[idx].copy()
+            a0.assign(x)
+            a1.assign(y)
+        normals = contacts.rigid_contact_normal.numpy()
+        normals[idx] *= -1.0
+        contacts.rigid_contact_normal.assign(normals)
         solver.step(a, z, ctrl, contacts, 1.0 / 240)
         with wp.ScopedCapture(device=m.device) as capture:
             solver.step(a, z, ctrl, contacts, 1.0 / 240)
         wp.capture_launch(capture.graph)
         solver.check_constraint_capacity()
         self.assertEqual(solver._grid_coloring.islands.starts.numpy()[0], 32)
+        self.assertEqual(solver._grid_coloring.groups.numpy()[0], pair_count)
         delta = z.body_qd.numpy().reshape(32, 36, 6) - velocities
         self.assertTrue(np.all(delta[1::2, 1:, 2] > 0.0))
         self.assertTrue(np.all(delta[1::2, 1:, 0] < 0.0))

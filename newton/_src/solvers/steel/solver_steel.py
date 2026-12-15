@@ -3194,6 +3194,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 frequency-based contacts and patch friction. Solve up to eight rows per
                 pair in parallel from the same velocities for pairs with at least 64 rows
                 in the first two colors and islands with at least 16 remaining pairs.
+                Group both orders of each dynamic pair. Islands of 8 to 15 pairs also
+                share work if the first pair spans at least 16 rows.
                 This changes convergence at a fixed iteration count. Smaller scenes
                 without grouped CUDA scheduling retain the ordinary colored sweep.
             propagation_color_order: Order in which ``solve_mode="colored"`` colors a world's
@@ -13500,6 +13502,9 @@ class SolverSteel(SolverBase, CouplingInterface):
     ):
         """Refresh geometry on every substep, reserving slots and coloring only once."""
         model = self.model
+        canonical_pairs = (
+            self._parallel_contact_rows and self._grid_coloring is not None and self._grid_coloring.group_pairs
+        )
         if self._propagation_colored and not reuse_rows:
             # Color the contacts and move their slots into color order before the rows are built.
             self._color_world_unit_cursor.zero_()
@@ -13520,6 +13525,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 dim=contacts.rigid_contact_max,
                 inputs=[
                     *contact_order,
+                    canonical_pairs,
                     contacts.rigid_contact_shape0,
                     contacts.rigid_contact_shape1,
                     self._contact_art_a,
@@ -13613,6 +13619,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 recovery_phi,
                 self._rigid_body_max_depenetration_velocity,
                 reuse_rows,
+                canonical_pairs,
             ],
             outputs=[
                 self._propagation_body_a,
@@ -21336,10 +21343,18 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         if parallel_pairs:
             assert grouped and friction_patches
             # Sixteen pairs can already span sixteen colors on a common support.
-            # Share their rows across lanes while keeping smaller islands sequential.
+            # Use row width to distinguish heavy and light work in smaller islands.
             select = """
-        const bool large = start + 15 < schedule.ends.shape[0] &&
+        bool large = start + 15 < schedule.ends.shape[0] &&
             (schedule.keys.data[start] >> 32) == (schedule.keys.data[start + 15] >> 32);
+        // A shorter island can still carry wide manifolds. Sample the first
+        // pair since the matching prioritizes long jobs within each color.
+        if (!large && start + 7 < schedule.ends.shape[0] &&
+            (schedule.keys.data[start] >> 32) == (schedule.keys.data[start + 7] >> 32)) {
+            const int w = schedule.jobs.data[start];
+            const int end = w + 1 < n_units ? min(world_row_order.data[w + 1], m) : m;
+            large = end - world_row_order.data[w] >= 16;
+        }
 """
             parallel = solve_jobs(8, pair_load + _parallel_pair_rows(8, pair_projection) + pair_store)
             jobs = f"if (large) {{{parallel}}} else {{{jobs}}}"
