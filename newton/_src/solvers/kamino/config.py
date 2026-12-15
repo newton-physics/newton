@@ -316,7 +316,11 @@ class ConstraintStabilizationConfig(ConfigBase):
     """
 
     contact_recovery_speed: float = field(default=math.inf, kw_only=True)
-    """Maximum normal penetration recovery speed [m/s]; infinity leaves recovery uncapped."""
+    """Maximum normal penetration recovery speed [m/s].
+
+    Infinity leaves ordinary contacts uncapped. Heightfield contacts additionally
+    cap the penetration recovery target at 1 m/s.
+    """
 
     contact_compliance: bool = field(default=False, kw_only=True)
     """Use positive normal contact stiffness and damping as an implicit spring-damper.

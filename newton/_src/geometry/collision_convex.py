@@ -25,6 +25,7 @@ from .simplex_solver import GJK_CUTOFF_TOLERANCE, coordinate_scale, create_solve
 from .support_function import (
     triangle_contains_projection,
     triangle_edge_outward,
+    triangle_prism_witness_on_proxy_face,
     triangle_seam_normal,
     triangle_witness_tolerance,
 )
@@ -344,6 +345,9 @@ def create_solve_convex_multi_contact(
                 data_provider,
                 max_dist=gjk_separation_cutoff(contact_threshold, position_a, position_b),
             )
+            if wp.static(has_penetration_refiner):
+                if triangle_prism_witness_on_proxy_face(geom_a, point_a):
+                    return 0
 
         keep, point_a, point_b, normal, signed_distance = triangle_seam_contact(
             geom_a,
@@ -498,6 +502,9 @@ def create_solve_convex_single_contact(
                 data_provider,
                 max_dist=gjk_separation_cutoff(contact_threshold, position_a, position_b),
             )
+            if wp.static(has_penetration_refiner):
+                if triangle_prism_witness_on_proxy_face(geom_a, point_a):
+                    return 0
 
         keep, point_a, point_b, normal, signed_distance = triangle_seam_contact(
             geom_a,

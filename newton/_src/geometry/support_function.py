@@ -23,7 +23,7 @@ Supported primitives:
 - Convex hull (arbitrary convex mesh)
 - Triangle
 
-The module also provides utilities for packing mesh pointers into vectors and
+The module also provides utilities for packing mesh IDs into vectors and
 defining generic shape data structures that work across all primitive types.
 """
 
@@ -85,19 +85,19 @@ class AcceleratedSupportMapDataProvider:
 
 
 @wp.func
-def pack_mesh_ptr(ptr: wp.uint64) -> wp.vec3:
-    """Pack a 64-bit pointer into 3 floats using 22 bits per component"""
-    # Extract 22-bit chunks from the pointer
-    chunk1 = float(ptr & wp.uint64(0x3FFFFF))  # bits 0-21
-    chunk2 = float((ptr >> wp.uint64(22)) & wp.uint64(0x3FFFFF))  # bits 22-43
-    chunk3 = float((ptr >> wp.uint64(44)) & wp.uint64(0xFFFFF))  # bits 44-63 (20 bits)
+def pack_mesh_ptr(ptr: wp.handle) -> wp.vec3:
+    """Pack a mesh ID into three floats using up to 22 bits per component."""
+    bits = wp.uint64(ptr)
+    chunk1 = float(bits & wp.uint64(0x3FFFFF))  # bits 0-21
+    chunk2 = float((bits >> wp.uint64(22)) & wp.uint64(0x3FFFFF))  # bits 22-43
+    chunk3 = float((bits >> wp.uint64(44)) & wp.uint64(0xFFFFF))  # bits 44-63 (20 bits)
 
     return wp.vec3(chunk1, chunk2, chunk3)
 
 
 @wp.func
-def unpack_mesh_ptr(arr: wp.vec3) -> wp.uint64:
-    """Unpack 3 floats back into a 64-bit pointer"""
+def unpack_mesh_ptr(arr: wp.vec3) -> wp.handle:
+    """Unpack a mesh ID from three floats."""
     # Convert floats back to integers and combine
     chunk1 = wp.uint64(arr[0]) & wp.uint64(0x3FFFFF)
     chunk2 = (wp.uint64(arr[1]) & wp.uint64(0x3FFFFF)) << wp.uint64(22)
@@ -422,7 +422,7 @@ def support_map(geom: GenericShapeData, direction: wp.vec3, data_provider: Any) 
     - CYLINDER: end radius in x, half-height in y, barrel radius in z (axis along +Z)
     - CONE: radius in x, half-height in y (axis along +Z, apex at +Z)
     - PLANE: half-width in x, half-length in y (lies in XY plane at z=0, normal along +Z)
-    - CONVEX_MESH: scale contains mesh scale, auxiliary contains packed mesh pointer
+    - CONVEX_MESH: scale contains mesh scale, auxiliary contains packed mesh ID
     - TRIANGLE: scale contains vector B-A, auxiliary contains vector C-A (relative to vertex A at origin)
     """
 
@@ -796,6 +796,35 @@ def create_triangle_prism_penetration_refiner(support_func: Any):
     return refine_penetration
 
 
+TRIANGLE_PRISM_PROXY_FACE_TOLERANCE = wp.constant(1.0e-5)
+"""Distance [m] below a prism's triangle plane from which a witness point counts as on an extruded face."""
+
+
+@wp.func
+def triangle_prism_witness_on_proxy_face(geom_a: Any, point_a: wp.vec3) -> bool:
+    """Whether a separated-pair witness on shape A lies on a triangle prism's extruded side or bottom face.
+
+    Those faces only give a heightfield cell volume. Inside the terrain they are shared with the
+    neighboring cells, so a shape whose closest point to this prism lies on one is inside a neighboring
+    prism, which reports the contact against its physical face. Left in, the extruded wall pushes the
+    shape sideways once it sinks below the surface.
+
+    Args:
+        geom_a: Shape A data; anything but a triangle prism returns False.
+        point_a: GJK witness point on shape A, in shape A's frame.
+    """
+    if geom_a.shape_type != int(GeoTypeEx.TRIANGLE_PRISM):
+        return False
+    surface_normal = wp.cross(geom_a.scale, geom_a.auxiliary)
+    normal_length_sq = wp.length_sq(surface_normal)
+    if normal_length_sq < 1.0e-24:
+        return False
+    surface_normal /= wp.sqrt(normal_length_sq)
+    if surface_normal[2] < 0.0:
+        surface_normal = -surface_normal
+    return wp.dot(point_a, surface_normal) < -TRIANGLE_PRISM_PROXY_FACE_TOLERANCE
+
+
 @wp.func
 def _shape_center(geom: Any) -> wp.vec3:
     """Return a local interior-point approximation for a supported shape."""
@@ -963,7 +992,7 @@ def extract_shape_data(
     shape_transform: wp.array[wp.transform],
     shape_types: wp.array[int],
     shape_data: wp.array[wp.vec4],  # scale (xyz), margin_offset (w) or other data
-    shape_source: wp.array[wp.uint64],
+    shape_source: wp.array[wp.handle],
 ):
     """
     Extract shape data from the narrow phase API arrays.
@@ -973,7 +1002,7 @@ def extract_shape_data(
         shape_transform: World space transforms (already computed)
         shape_types: Shape types
         shape_data: Shape data (vec4 - scale xyz, margin_offset w)
-        shape_source: Source pointers (mesh IDs etc.)
+        shape_source: Per-shape geometry source IDs from ``Model.shape_source_ptr``
 
     Returns:
         tuple: (position, orientation, shape_data, scale, margin_offset)
@@ -998,7 +1027,7 @@ def extract_shape_data(
     result.center = wp.vec3(0.0, 0.0, 0.0)
     result.shape_index = shape_idx
 
-    # For CONVEX_MESH, pack the mesh pointer into auxiliary
+    # For CONVEX_MESH, pack the mesh ID into auxiliary
     if shape_types[shape_idx] == GeoType.CONVEX_MESH:
         result.auxiliary = pack_mesh_ptr(shape_source[shape_idx])
 

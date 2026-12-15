@@ -137,6 +137,57 @@ def test_mesh_mesh_contained_bvh_contacts(test, device):
                     test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
 
 
+def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
+    """One-warp mesh-SDF blocks give the same contacts as 128-thread blocks."""
+    with wp.ScopedDevice(device):
+        slab = newton.Mesh.create_box(0.5, 0.5, 0.025, compute_inertia=False)
+        box = newton.Mesh.create_box(0.05, 0.05, 0.05)
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        for _ in range(4):
+            world = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            world.rigid_gap = 0.005
+            world.add_shape_mesh(-1, mesh=slab, xform=wp.transform(wp.vec3(0.0, 0.0, -0.025), wp.quat_identity()))
+            for i in range(8):
+                # Two layers of slightly penetrating, rotated boxes.
+                pos = wp.vec3((i % 2) * 0.1 - 0.05, ((i // 2) % 2) * 0.1 - 0.05, 0.048 + (i // 4) * 0.098)
+                rot = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.1 * i)
+                body = world.add_body(xform=wp.transform(pos, rot))
+                world.add_shape_mesh(body, mesh=box)
+            builder.add_world(world)
+        model = builder.finalize()
+        state = model.state()
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        narrow = pipeline.narrow_phase
+        test.assertEqual(narrow.tile_size_mesh_mesh, 32)
+        contacts = pipeline.contacts()
+
+        def collide():
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            fields = ("shape0", "shape1", "point0", "point1", "normal", "margin0", "margin1")
+            return count, [getattr(contacts, f"rigid_contact_{f}").numpy()[:count] for f in fields]
+
+        warp_count, warp_arrays = collide()
+        test.assertGreater(warp_count, 0)
+        # Launch the same kernels with the former 128-thread blocks.
+        wide_block_dim = 128
+        narrow.num_mesh_mesh_blocks //= wide_block_dim // narrow.tile_size_mesh_mesh
+        narrow.tile_size_mesh_mesh = wide_block_dim
+        wide_count, wide_arrays = collide()
+        test.assertEqual(warp_count, wide_count)
+        for warp_values, wide_values in zip(warp_arrays, wide_arrays, strict=True):
+            np.testing.assert_array_equal(warp_values, wide_values)
+
+        # A mesh above the edge limit keeps 128-thread blocks.
+        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        builder.add_shape_mesh(-1, mesh=slab)
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
+        builder.add_shape_mesh(body, mesh=newton.Mesh.create_sphere(0.05, num_latitudes=32, num_longitudes=32))
+        pipeline = newton.CollisionPipeline(builder.finalize())
+        test.assertEqual(pipeline.narrow_phase.tile_size_mesh_mesh, 128)
+
+
 @wp.kernel(enable_backward=False)
 def _mesh_sdf_contact_search_precision_kernel(out: wp.array[wp.float32]):
     out[0] = mesh_sdf_contact_search_precision(0.0, 1.0, 0.001, True)
@@ -329,7 +380,7 @@ def test_mesh_sdf_normal_at_slab_midplane(test, device, *, reverse_winding=False
 
 @wp.kernel(enable_backward=False)
 def _flat_witness(
-    mesh: wp.uint64,
+    mesh: wp.handle,
     sdf: TextureSDFData,
     scale: wp.vec3,
     depth: float,
@@ -1073,6 +1124,7 @@ class TestSDFContact(unittest.TestCase):
                         wp.array([hfield], dtype=HeightfieldData, device=device),
                         wp.array([-1, 0, 0, 1, 100, -1], dtype=wp.int32, device=device),
                         table,
+                        256,
                         minimum_edges,
                         weights,
                         total,
@@ -1127,6 +1179,21 @@ class TestSDFContact(unittest.TestCase):
                     )
                     scan_block_counts(pair_count, block_counts, offsets, scan_scratch, scan_total, device)
                     np.testing.assert_array_equal(offsets.numpy()[: active + 1], expected)
+
+                weights[:2].assign([64, 65])
+                pair_count.assign([2])
+                total_weight.assign([129])
+                for min_weight_per_block, expected_offsets in ((64, [0, 1, 3]), (256, [0, 1, 2])):
+                    with self.subTest(min_weight_per_block=min_weight_per_block):
+                        minimum_edges.fill_(min_weight_per_block)
+                        wp.launch(
+                            compute_block_counts_from_weights,
+                            dim=2,
+                            inputs=[total_weight, weights, minimum_edges, pair_count, max_pairs, 4, block_counts, 2],
+                            device=device,
+                        )
+                        scan_block_counts(pair_count, block_counts, offsets, scan_scratch, scan_total, device)
+                        np.testing.assert_array_equal(offsets.numpy()[:3], expected_offsets)
 
     def test_mesh_sdf_contact_search_precision_uses_inner_envelope(self) -> None:
         device = wp.get_preferred_device()
@@ -1282,6 +1349,12 @@ add_function_test(
 
 
 add_function_test(TestSDFContact, "test_flat_witness_metric", test_flat_witness_metric, devices=get_cuda_test_devices())
+add_function_test(
+    TestSDFContact,
+    "test_mesh_mesh_warp_blocks_match_wide_blocks",
+    test_mesh_mesh_warp_blocks_match_wide_blocks,
+    devices=get_cuda_test_devices(),
+)
 
 
 if __name__ == "__main__":
