@@ -3080,10 +3080,14 @@ All broad phase classes expose a ``launch`` method that writes candidate pairs
      - Sweep-and-prune. Same interface, with optional ``sweep_thread_count_multiplier``
        and ``sort_type`` tuning parameters.
    * - :class:`~geometry.BroadPhaseImplicitTree`
-     - Bounding volume hierarchy rebuilt on every launch. Same interface as
-       :class:`~geometry.BroadPhaseAllPairs`. Experimental.
+     - Bounding volume hierarchy rebuilt on every launch. Supply world IDs at
+       construction. Experimental.
    * - :class:`~geometry.BroadPhaseExplicit`
      - Tests precomputed ``shape_pairs`` against AABBs. No constructor arguments.
+
+With speculative contacts enabled, the implicit tree can report more candidate
+pairs than SAP. SAP limits the displacement projected onto its sort axis, while
+the tree uses the full swept AABB to find candidates.
 
 When :class:`~CollisionPipeline` uses the ``"explicit"`` broad-phase mode, the
 explicit pair array is fixed for the lifetime of the pipeline. Its initial pair

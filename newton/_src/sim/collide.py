@@ -60,7 +60,7 @@ from ..geometry.support_function import (
 )
 from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
-from ..geometry.utils import WARP_DETERMINISM_OFF, resolve_deterministic_mode
+from ..geometry.utils import _INFINITE_PLANE_EXTENT, WARP_DETERMINISM_OFF, resolve_deterministic_mode
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
 from ..sim.enums import BodyFlags
 from ..sim.model import Model
@@ -579,17 +579,15 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             # conservative for every shape it does not already prune laterally; a
             # tilted plane's rise exceeds that reach and the bound stays unbounded.
             normal = wp.quat_rotate(orientation, wp.vec3(0.0, 0.0, 1.0))
-            # Matches compute_shape_radius's infinite-plane radius.
-            HALF_SPACE_EXTENT = 1.0e6
-            half_extents = wp.vec3(HALF_SPACE_EXTENT, HALF_SPACE_EXTENT, HALF_SPACE_EXTENT)
+            half_extents = wp.vec3(_INFINITE_PLANE_EXTENT)
             lo = pos - half_extents - margin_vec
             hi = pos + half_extents + margin_vec
             for i in range(3):
                 n_i = normal[i]
-                # Below this the rise exceeds HALF_SPACE_EXTENT anyway, and the division stays well conditioned.
+                # Below this the rise exceeds the plane extent, and the division stays well conditioned.
                 if wp.abs(n_i) > 0.5:
                     lateral = wp.abs(normal[(i + 1) % 3]) + wp.abs(normal[(i + 2) % 3])
-                    rise = lateral * HALF_SPACE_EXTENT / wp.abs(n_i)
+                    rise = lateral * _INFINITE_PLANE_EXTENT / wp.abs(n_i)
                     if n_i > 0.0:
                         hi[i] = wp.min(hi[i], pos[i] + rise + effective_gap)
                     else:
@@ -3603,6 +3601,7 @@ class CollisionPipeline:
         # Run broad phase (AABBs are already expanded by effective gaps, so pass None)
         broad_phase_speculative_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
         if isinstance(self.broad_phase, BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseImplicitTree):
+            world_args = () if isinstance(self.broad_phase, BroadPhaseImplicitTree) else (model.shape_world,)
             if speculative_active and isinstance(self.broad_phase, BroadPhaseSAP):
                 broad_phase_speculative_kwargs["sort_axis_displacement_limit"] = max_speculative_extension
             self.broad_phase.launch(
@@ -3610,7 +3609,7 @@ class CollisionPipeline:
                 self.narrow_phase.shape_aabb_upper,
                 None,  # AABBs are pre-expanded, no additional margin needed
                 model.shape_collision_group,
-                model.shape_world,
+                *world_args,
                 model.shape_count,
                 self.broad_phase_shape_pairs,
                 self.broad_phase_pair_count,

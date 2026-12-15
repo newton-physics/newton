@@ -9,7 +9,7 @@ from unittest import mock
 import numpy as np
 import warp as wp
 
-from newton import NewtonWarning
+from newton import CollisionPipeline, ModelBuilder, NewtonWarning
 from newton._src.geometry import broad_phase_nxn
 from newton._src.geometry.broad_phase_sap import _advance_sap_chunk_base
 from newton._src.geometry.flags import ShapeFlags
@@ -369,7 +369,7 @@ class TestBroadPhase(unittest.TestCase):
                     (0, set()),
                     (2, {(0, 1)}),
                 ):
-                    tree.launch(lower[:active], upper[:active], None, groups[:active], worlds, active, pairs, count)
+                    tree.launch(lower[:active], upper[:active], None, groups[:active], active, pairs, count)
                     actual = pairs.numpy()[: int(count.numpy()[0])]
                     self.assertEqual(len(actual), len(expected))
                     self.assertEqual({tuple(pair) for pair in actual}, expected)
@@ -383,10 +383,29 @@ class TestBroadPhase(unittest.TestCase):
         groups = wp.ones(4, dtype=wp.int32, device=device)
         pairs = wp.empty(6, dtype=wp.vec2i, device=device)
         count = wp.zeros(1, dtype=wp.int32, device=device)
-        BroadPhaseImplicitTree(worlds).launch(lower, upper, None, groups, worlds, 4, pairs, count)
+        BroadPhaseImplicitTree(worlds).launch(lower, upper, None, groups, 4, pairs, count)
         actual = pairs.numpy()[: int(count.numpy()[0])]
         self.assertEqual(len(actual), 4)
         self.assertEqual({tuple(pair) for pair in actual}, {(0, 2), (1, 2), (1, 3), (2, 3)})
+
+    def test_tree_ground_plane_preserves_morton_order(self):
+        """Keep nearby shapes spatially sorted and retain their ground-plane pairs."""
+        builder = ModelBuilder()
+        plane = builder.add_ground_plane()
+        boxes = []
+        for x in (2.0, 0.0, 1.0):
+            body = builder.add_link(xform=wp.transform(wp.vec3(x, 0.0, 0.2), wp.quat_identity()))
+            boxes.append(builder.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25))
+        for device in get_test_devices():
+            with self.subTest(device=device):
+                model = builder.finalize(device=device)
+                pipeline = CollisionPipeline(model, broad_phase="tree", shape_pairs_max=16, rigid_contact_max=32)
+                pipeline.collide(model.state(), pipeline.contacts())
+                count = int(pipeline.broad_phase_pair_count.numpy()[0])
+                pairs = pipeline.broad_phase_shape_pairs.numpy()[:count]
+                self.assertEqual(sorted(map(tuple, pairs)), [(plane, box) for box in boxes])
+                leaves = pipeline.broad_phase._leaf_shape.numpy()
+                self.assertEqual([leaf for leaf in leaves if leaf in boxes], [boxes[1], boxes[2], boxes[0]])
 
     def test_tree_matches_sap_on_coincident_worlds(self):
         """Match SAP pairs for many overlapping worlds with global shapes and all pair filters.
@@ -413,8 +432,6 @@ class TestBroadPhase(unittest.TestCase):
             wp.array(centers + half, dtype=wp.vec3, device=device),
             wp.array(rng.uniform(0.0, 0.05, count).astype(np.float32), device=device),
             wp.array(rng.choice([-1, 1, 2], count).astype(np.int32), device=device),
-            shape_world,
-            count,
         )
         kwargs = {
             "filter_pairs": wp.array([(0, 2), (3, per_world + 3)], dtype=wp.vec2i, device=device),
@@ -426,7 +443,8 @@ class TestBroadPhase(unittest.TestCase):
         for broad_phase in (BroadPhaseSAP(shape_world), BroadPhaseImplicitTree(shape_world)):
             pairs = wp.zeros(count * count, dtype=wp.vec2i, device=device)
             pair_count = wp.zeros(1, dtype=wp.int32, device=device)
-            broad_phase.launch(*args, pairs, pair_count, device, **kwargs)
+            world_args = (shape_world,) if isinstance(broad_phase, BroadPhaseSAP) else ()
+            broad_phase.launch(*args, *world_args, count, pairs, pair_count, device=device, **kwargs)
             found = pairs.numpy()[: int(pair_count.numpy()[0])]
             results.append({tuple(pair) for pair in found})
             self.assertEqual(len(results[-1]), len(found))
@@ -449,7 +467,7 @@ class TestBroadPhase(unittest.TestCase):
         pair_count = wp.zeros(1, dtype=wp.int32, device=device)
         broad_phase = BroadPhaseImplicitTree(worlds)
         with wp.ScopedCapture(device=device) as capture:
-            broad_phase.launch(lower, upper, None, groups, worlds, count, pairs, pair_count)
+            broad_phase.launch(lower, upper, None, groups, count, pairs, pair_count)
         for _ in range(2):
             wp.capture_launch(capture.graph)
             expected = {
@@ -583,16 +601,17 @@ class TestBroadPhase(unittest.TestCase):
                     shape_displacement=displacement,
                 )
             else:
+                world_args = () if isinstance(broad_phase, BroadPhaseImplicitTree) else (shape_world,)
                 broad_phase.launch(
                     lower,
                     upper,
                     None,
                     shape_group,
-                    shape_world,
+                    *world_args,
                     2,
                     candidate_pair,
                     candidate_pair_count,
-                    device,
+                    device=device,
                     shape_displacement=displacement,
                 )
             return int(candidate_pair_count.numpy()[0])
@@ -1393,7 +1412,7 @@ class TestBroadPhase(unittest.TestCase):
             geom_upper,
             geom_cutoff,
             collision_group,
-            shape_world,
+            *((shape_world,) if sort_type != "tree" else ()),
             ngeom,
             candidate_pair,
             candidate_pair_count,
@@ -1539,7 +1558,7 @@ class TestBroadPhase(unittest.TestCase):
             geom_upper,
             geom_cutoff,
             collision_group,
-            shape_world,
+            *((shape_world,) if sort_type != "tree" else ()),
             ngeom,
             candidate_pair,
             candidate_pair_count,
@@ -1712,7 +1731,7 @@ class TestBroadPhase(unittest.TestCase):
             geom_upper,
             geom_cutoff,
             collision_group,
-            shape_world,
+            *((shape_world,) if sort_type != "tree" else ()),
             ngeom,
             candidate_pair,
             candidate_pair_count,
@@ -2501,7 +2520,7 @@ class TestBroadPhase(unittest.TestCase):
             geom_upper,
             geom_cutoff,
             collision_group,
-            shape_world,
+            *((shape_world,) if sort_type != "tree" else ()),
             ngeom,
             candidate_pair,
             candidate_pair_count,

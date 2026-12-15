@@ -24,7 +24,7 @@ from ..core.types import Devicelike
 from .broad_phase_common import test_group_pair
 from .broad_phase_sap import _process_single_sap_pair
 from .flags import ShapeFlags
-from .utils import WARP_DETERMINISM_OFF
+from .utils import _INFINITE_PLANE_EXTENT, WARP_DETERMINISM_OFF
 
 wp.set_module_options({"enable_backward": False, **WARP_DETERMINISM_OFF})
 
@@ -160,8 +160,11 @@ def _center_bounds(
         shape = shape_index[i]
         if shape >= active_count:
             continue
+        # Plane half-space AABBs are finite in the pipeline. Their centroids
+        # can still collapse nearby shapes into a single Morton cell.
+        if wp.max(upper[shape] - lower[shape]) >= _INFINITE_PLANE_EXTENT:
+            continue
         center = _center(shape, lower, upper, displacement)
-        # Unbounded shapes such as planes have no meaningful center.
         if wp.max(wp.abs(center)) < 1.0e18:
             low = wp.min(low, center)
             neg_high = wp.min(neg_high, -center)
@@ -191,15 +194,17 @@ def _morton_keys(
     shape = shape_index[i]
     code = wp.uint64(0)
     if shape < active_count:
-        center = _center(shape, lower, upper, displacement)
         low = bounds[0]
         extent = wp.max(-bounds[1] - low)
-        scale = float(1 << _AXIS_BITS) / wp.max(extent, 1.0e-6)
-        code = (
-            (_spread_bits(_quantize(center[0], low[0], scale)) << wp.uint64(2))
-            | (_spread_bits(_quantize(center[1], low[1], scale)) << wp.uint64(1))
-            | _spread_bits(_quantize(center[2], low[2], scale))
-        )
+        # With no spatial extent, sort by world alone.
+        if extent > 0.0:
+            center = _center(shape, lower, upper, displacement)
+            scale = float(1 << _AXIS_BITS) / wp.max(extent, 1.0e-6)
+            code = (
+                (_spread_bits(_quantize(center[0], low[0], scale)) << wp.uint64(2))
+                | (_spread_bits(_quantize(center[1], low[1], scale)) << wp.uint64(1))
+                | _spread_bits(_quantize(center[2], low[2], scale))
+            )
     # Inactive shapes retain their slots in the world run without reading an AABB.
     keys[i] = (wp.uint64(shape_run[shape]) << wp.uint64(3 * _AXIS_BITS)) | code
     values[i] = i
@@ -388,11 +393,12 @@ def _query(
 class BroadPhaseImplicitTree:
     """Bounding volume hierarchy broad phase, rebuilt on every launch.
 
-    Finds the same candidate pairs as :class:`BroadPhaseSAP` when the output
-    buffer has enough capacity. Three-axis pruning can improve performance
-    in large worlds where many boxes share intervals on the SAP sweep axis,
-    such as piles or scenes spread over a plane. A launch uses preallocated
-    tree buffers and can be captured in a CUDA graph.
+    Uses the same pair filters as :class:`BroadPhaseSAP`. For swept AABBs, the
+    tree uses the full displacement and can yield extra candidates when SAP
+    caps displacement along its sort axis. Three-axis pruning can improve
+    performance in large worlds where many boxes share intervals on the SAP
+    sweep axis, such as piles or scenes spread over a plane. A launch uses
+    preallocated tree buffers and can be captured in a CUDA graph.
 
     .. experimental::
     """
@@ -462,15 +468,14 @@ class BroadPhaseImplicitTree:
         shape_upper: wp.array[wp.vec3],
         shape_gap: wp.array[float] | None,
         shape_collision_group: wp.array[int],
-        shape_world: wp.array[int],
         shape_count: int,
         candidate_pair: wp.array[wp.vec2i],
         candidate_pair_count: wp.array[int],
+        *,
         device: Devicelike | None = None,
         filter_pairs: wp.array[wp.vec2i] | None = None,
         num_filter_pairs: int | None = None,
         skip_count_zero: bool = False,
-        *,
         shape_body: wp.array[int] | None = None,
         body_flags: wp.array[int] | None = None,
         include_static_kinematic_pairs: bool = True,
@@ -478,15 +483,14 @@ class BroadPhaseImplicitTree:
     ) -> None:
         """Rebuild the tree and write the candidate pairs.
 
-        The arguments follow :meth:`BroadPhaseSAP.launch`. World IDs and shape
-        flags are fixed at construction. Recreate the tree if either changes.
+        World IDs and shape flags come from the constructor. Recreate the tree
+        if either changes.
 
         Args:
             shape_lower: Lower bound of each shape's AABB [m].
             shape_upper: Upper bound of each shape's AABB [m].
             shape_gap: Optional per-shape gap added to the AABBs [m]; ``None`` for pre-expanded AABBs.
             shape_collision_group: Collision group of each shape.
-            shape_world: World index of each shape, matching the constructor input.
             shape_count: Number of active shapes, starting at index zero. Fewer than two skips the launch.
             candidate_pair: Output shape pairs, each ``(lower index, higher index)``.
             candidate_pair_count: Single-element output with the number of pairs found, which may

@@ -7,10 +7,13 @@ Run with `uv run python -m scripts.benchmark_implicit_tree --shape-count 17000`.
 The scene touches neighboring boxes in each horizontal layer. Both pipelines
 use the same pair and contact capacities. Timings include host dispatch and
 GPU execution, exclude setup, and use fixed poses to make runs comparable.
+Pass ``--grounded-shuffle`` to add a ground plane and insert boxes in a
+reproducibly shuffled order.
 """
 
 import argparse
 import math
+import random
 import time
 from collections.abc import Callable
 
@@ -39,6 +42,7 @@ def measure_pipeline(
         model, broad_phase=mode, shape_pairs_max=pair_capacity, rigid_contact_max=contact_capacity
     )
     contacts = pipeline.contacts()
+    world_args = (model.shape_world,) if mode == "sap" else ()
 
     def collide() -> None:
         pipeline.collide(state, contacts)
@@ -50,7 +54,7 @@ def measure_pipeline(
             pipeline.narrow_phase.shape_aabb_upper,
             None,
             model.shape_collision_group,
-            model.shape_world,
+            *world_args,
             model.shape_count,
             pipeline.broad_phase_shape_pairs,
             pipeline.broad_phase_pair_count,
@@ -67,19 +71,23 @@ def measure_pipeline(
     return broad_ms, pipeline_ms, pair_count, contact_count
 
 
-def benchmark(shape_count: int, iterations: int, device: wp.Device) -> None:
+def benchmark(shape_count: int, iterations: int, device: wp.Device, *, grounded_shuffle: bool = False) -> None:
     """Measure standalone broad phase and full pipeline on the same model."""
     builder = newton.ModelBuilder()
     builder.rigid_gap = 0.0
     side = math.ceil(math.sqrt(shape_count / 8))
-    for i in range(shape_count):
+    box_indices = list(range(shape_count))
+    if grounded_shuffle:
+        builder.add_ground_plane()
+        box_indices = random.Random(42).sample(box_indices, shape_count)
+    for i in box_indices:
         position = (0.49 * (i % side), 0.49 * (i // side % side), 0.60 * (i // (side * side)))
         body = builder.add_link(xform=wp.transform(position, wp.quat_identity()))
         builder.add_shape_box(body, hx=0.25, hy=0.25, hz=0.25)
     model = builder.finalize(device=device)
     state = model.state()
-    # Each box can overlap at most eight neighbors in its layer.
-    target_pairs = 4 * shape_count
+    # Each box can overlap eight neighbors in its layer and the ground plane.
+    target_pairs = (5 if grounded_shuffle else 4) * shape_count
     target_contacts = 4 * target_pairs
     print(f"{device.name}, Warp {wp.__version__}, {shape_count:,} boxes")
     print(
@@ -102,7 +110,8 @@ if __name__ == "__main__":
     parser.add_argument("--shape-count", type=int, default=17_000)
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--grounded-shuffle", action="store_true")
     args = parser.parse_args()
     if args.shape_count < 2 or args.iterations < 1:
         parser.error("Use at least two shapes and one iteration")
-    benchmark(args.shape_count, args.iterations, wp.get_device(args.device))
+    benchmark(args.shape_count, args.iterations, wp.get_device(args.device), grounded_shuffle=args.grounded_shuffle)
