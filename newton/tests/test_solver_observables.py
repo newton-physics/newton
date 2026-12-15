@@ -567,6 +567,7 @@ class TestSolverObservables(unittest.TestCase):
         mujoco = object.__new__(newton.solvers.SolverMuJoCo)
         newton.solvers.SolverBase.__init__(mujoco, self.model)
         mujoco.use_mujoco_cpu = False
+        mujoco.enable_sleeping = False
         mujoco.mjw_model = SimpleNamespace(
             opt=SimpleNamespace(run_collision_detection=True, run_qacc_smooth=False, integrator=0)
         )

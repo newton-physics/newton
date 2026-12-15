@@ -180,6 +180,15 @@ class TestMuJoCoSolverResidual(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         solver.observables({RESIDUAL})
 
+    def test_unsupported_with_sleeping(self):
+        """Reject the residual when sleeping is enabled, which zeroes ``qacc`` after the solve."""
+        model = _build_model()
+        solver = _make_solver(model, enable_sleeping=True, solver="newton")
+        self.assertNotIn(RESIDUAL, solver.supported_observables)
+        with self.assertRaises(ValueError):
+            solver.observables({RESIDUAL})
+        self.assertIn(RESIDUAL, _make_solver(model, solver="newton").supported_observables)
+
     def test_cpu_backend_matches_mujoco_statistic(self):
         """On the CPU backend, one iteration leaves MuJoCo's own final gradient statistic as the residual."""
         model = _build_model()

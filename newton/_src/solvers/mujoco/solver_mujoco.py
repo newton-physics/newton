@@ -815,8 +815,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Whether ``SOLVER_RESIDUAL`` can be computed for this configuration.
 
         Limited to the integrators verified to leave ``qacc`` as the constraint solve returned it
-        (Euler and implicitfast), and on MuJoCo Warp to the sparse mass-matrix layout.
+        (Euler and implicitfast), and on MuJoCo Warp to the sparse mass-matrix layout. Sleeping is
+        excluded: the step in which a tree falls asleep zeroes its ``qacc`` after the constraint solve
+        while its force arrays stay, so the residual of that step would be spurious.
         """
+        if self.enable_sleeping:
+            return False
         integrator = (self.mj_model.opt if self.use_mujoco_cpu else self.mjw_model.opt).integrator
         if int(integrator) not in (
             int(self._mujoco.mjtIntegrator.mjINT_EULER),
