@@ -5,7 +5,6 @@
 
 import math
 import unittest
-from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -165,32 +164,25 @@ def _assert_model_arrays_unchanged(
 
 class TestKaminoNotifyModelChanged(NewtonTestCase):
     def test_joint_transforms_remain_capture_safe_without_host_validation(self):
-        """Publish joint transforms eagerly and during capture without host structural checks."""
+        """Refresh joint transforms and normalize revolute axes during CUDA Graph replay."""
         if not wp.get_cuda_device_count():
             self.skipTest("CUDA capture requires a CUDA device")
         with wp.ScopedDevice("cuda:0"):
-            builder = newton.ModelBuilder()
-            body = builder.add_link(mass=1.0, inertia=[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], lock_inertia=True)
-            joint = builder.add_joint_ball(-1, body)
-            builder.add_articulation([joint])
-            model = builder.finalize()
+            model = _build_revolute()
             solver = SolverKamino(model)
+            self.assertTrue(solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_PROPERTIES))
             body_com = model.body_com.numpy()[0]
             model.joint_X_c.assign([wp.transform(wp.vec3(0.2, 0.0, 0.0), wp.quat_identity())])
-            with mock.patch.object(
-                solver._kamino, "validate_model_structural_updates", side_effect=AssertionError("host validation")
-            ):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+            joints = solver._model_kamino.joints
+            np.testing.assert_allclose(joints.F_r_Fj.numpy()[0], [0.2, 0.0, 0.0] - body_com, atol=1e-6)
+            with wp.ScopedCapture() as capture:
                 solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
-                np.testing.assert_allclose(
-                    solver._model_kamino.joints.F_r_Fj.numpy()[0], [0.2, 0.0, 0.0] - body_com, atol=1e-6
-                )
-                with wp.ScopedCapture() as capture:
-                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
-                model.joint_X_c.assign([wp.transform(wp.vec3(0.4, 0.0, 0.0), wp.quat_identity())])
-                wp.capture_launch(capture.graph)
-                np.testing.assert_allclose(
-                    solver._model_kamino.joints.F_r_Fj.numpy()[0], [0.4, 0.0, 0.0] - body_com, atol=1e-6
-                )
+            model.joint_X_c.assign([wp.transform(wp.vec3(0.4, 0.0, 0.0), wp.quat_identity())])
+            model.joint_axis.assign([wp.vec3f(0.0, 0.0, 2.0)])
+            wp.capture_launch(capture.graph)
+            np.testing.assert_allclose(joints.F_r_Fj.numpy()[0], [0.4, 0.0, 0.0] - body_com, atol=1e-6)
+            np.testing.assert_allclose(joints.X_Fj.numpy()[0, :, 0], [0.0, 0.0, 1.0], atol=1e-6)
 
     def setUp(self):
         setup_test_output(self)
@@ -298,6 +290,7 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
     def test_joint_transform_update(self):
         """Joint-property notifications recompute Kamino's parent and child frames."""
         model = _build_revolute(limited=True)
+        model.joint_axis.assign([wp.vec3f(0.0, 2.0, 0.0)])
         solver = SolverKamino(model)
         joints = solver._model_kamino.joints
 
@@ -307,13 +300,14 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
         child_rotation = wp.quat_from_axis_angle(wp.vec3f(1.0, 0.0, 0.0), -0.35)
         model.joint_X_p.assign([wp.transformf(wp.vec3f(*parent_position), parent_rotation)])
         model.joint_X_c.assign([wp.transformf(wp.vec3f(*child_position), child_rotation)])
-        model.joint_axis.assign([wp.vec3f(0.0, 0.0, 1.0)])
+        model.joint_axis.assign([wp.vec3f(0.0, 0.0, 2.0)])
 
         solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
 
         body_com = model.body_com.numpy()[0]
         dof_start = model.joint_qd_start.numpy()[0]
-        axis = model.joint_axis.numpy()[dof_start].astype(np.float32)
+        axis = model.joint_axis.numpy()[dof_start]
+        axis /= np.linalg.norm(axis)
         R_parent = np.array(wp.quat_to_matrix(parent_rotation)).reshape(3, 3)
         R_child = np.array(wp.quat_to_matrix(child_rotation)).reshape(3, 3)
         X_Bj = joints.X_Bj.numpy()[0]
@@ -333,10 +327,6 @@ class TestKaminoNotifyModelChanged(NewtonTestCase):
             atol=1e-6,
             err_msg="Child-side hinge axis must equal R(q_cj) * joint axis",
         )
-        model.joint_axis.assign([wp.vec3f(0.0, 0.0, 2.0)])
-        with self.assertRaisesRegex(ValueError, "Revolute axes must be unit length"):
-            solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
-        self.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_PROPERTIES))
 
     def test_joint_transform_update_redetects_redundant_kinematics(self):
         """Joint-property notifications detect again the redundant kinematic joint rows detected once."""

@@ -523,6 +523,36 @@ class TestGimbal(NewtonTestCase):
         )
         np.testing.assert_allclose(state.body_qd.numpy(), expected.body_qd.numpy(), atol=2.0e-5, rtol=0.0)
 
+    def test_reset_and_step_preserve_authored_gimbal_branch(self):
+        """Keep equivalent gimbal angles on the authored branch across reset and stepping."""
+        fixture = _build_fixture(
+            True,
+            _RH_AXES,
+            self.default_device,
+            lower=np.array([-newton.MAXVAL, 1.8, -newton.MAXVAL]),
+            upper=np.array([newton.MAXVAL, 2.05, newton.MAXVAL]),
+        )
+        model = fixture.model
+        coords = np.array([2.0 * np.pi + 0.2, 1.9, -0.4], dtype=np.float32)
+        rates = np.array([0.3, 0.4, 0.5], dtype=np.float32)
+        q_start, qd_start = fixture.q_start, fixture.qd_start
+        for correction in ("none", "twopi"):
+            with self.subTest(correction=correction):
+                solver = SolverKamino(model, SolverKamino.Config(rotation_correction=correction))
+                state = model.state()
+                state.joint_q[q_start : q_start + 3].assign(coords)
+                state.joint_qd[qd_start : qd_start + 3].assign(rates)
+                newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+                solver.reset(state, config=SolverKamino.ResetConfig.preserve())
+                np.testing.assert_allclose(state.joint_q.numpy()[q_start : q_start + 3], coords, atol=1.0e-5)
+                np.testing.assert_allclose(state.joint_qd.numpy()[qd_start : qd_start + 3], rates, atol=1.0e-5)
+                result = model.state()
+                dt = 1.0e-3
+                solver.step(state, result, model.control(), None, dt)
+                np.testing.assert_allclose(
+                    result.joint_q.numpy()[q_start : q_start + 3], coords + dt * rates, atol=1.0e-5
+                )
+
     def test_limits(self):
         """Drive each D6 coordinate to its own limit with rigid and compliant stops."""
         lower = np.array([-0.15, -0.25, -0.35], dtype=np.float32)

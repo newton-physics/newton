@@ -277,6 +277,11 @@ def d6_angular_coordinates(
     """
     count = d6_layout_angular_count(layout)
     q = relative_q
+    if count < 2 and q.w == 0.0:
+        # Pick the same shortest correction for either sign of an exact half turn.
+        vector = wp.vec3f(q.x, q.y, q.z)
+        if vector[wp.argmax(wp.abs(vector))] < 0.0:
+            q = -q
     if count == 0:
         return quat_log(q), wp.transpose(quat_left_jacobian_inverse(q))
     if count == 1:
@@ -353,11 +358,15 @@ def write_d6_joint_motion(
     align_locked_chart: bool = False,
 ) -> tuple[vec6f, vec6f]:
     """Write authored coordinates and rates and return the full six-axis measurement."""
+    linear_count = d6_layout_linear_count(layout)
+    angular_count = d6_layout_angular_count(layout)
+    # The gimbal's limits and drives use the Euler branch nearest its reference.
+    is_gimbal = linear_count == 0 and angular_count == 3
     reference = d6_angular_reference(layout, coords_offset, reference_q)
     angles, angular_covectors = d6_angular_coordinates(
-        layout, orientation, reference, correction != JointCorrectionMode.NONE
+        layout, orientation, reference, is_gimbal or correction != JointCorrectionMode.NONE
     )
-    if align_locked_chart and d6_layout_angular_count(layout) == 3:
+    if align_locked_chart and angular_count == 3:
         third_axis_sign = d6_layout_third_axis_sign(layout)
         angles = align_locked_gimbal_coords_to_velocity(angles, wp.spatial_bottom(twist), third_axis_sign)
         angular_covectors = gimbal_reciprocal_axes(angles, third_axis_sign)
@@ -366,11 +375,10 @@ def write_d6_joint_motion(
     angular_rates = wp.transpose(angular_covectors) @ wp.spatial_bottom(twist)
     values = vec6f(*translation, *angles)
     rates = vec6f(*linear_rates, *angular_rates)
-    count = d6_layout_linear_count(layout) + d6_layout_angular_count(layout)
-    for i in range(count):
-        axis = d6_dof_axis(d6_layout_linear_count(layout), i)
+    for i in range(linear_count + angular_count):
+        axis = d6_dof_axis(linear_count, i)
         value = values[axis]
-        if i >= d6_layout_linear_count(layout) and correction == JointCorrectionMode.TWOPI:
+        if not is_gimbal and i >= linear_count and correction == JointCorrectionMode.TWOPI:
             value = wp.mod(value, wp.tau)
         joint_q[coords_offset + i] = value
         joint_qd[dofs_offset + i] = rates[axis]

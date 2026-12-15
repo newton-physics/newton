@@ -945,6 +945,77 @@ class JointDoFType(IntEnum):
 ###
 
 
+class JointPhysicalDoFType(IntEnum):
+    """Physical joint layouts for inspection of a converted Kamino model."""
+
+    FIXED = 0
+    REVOLUTE = 1
+    UNIVERSAL = 2
+    GIMBAL = 3
+    PRISMATIC = 4
+    CYLINDRICAL = 5
+    PIN_IN_SLOT = 6
+    CR_CHAIN = 7
+    PU_CHAIN = 8
+    SPHERE_IN_CYLINDER = 9
+    CARTESIAN_2D = 10
+    PLANAR = 11
+    PC_CHAIN = 12
+    CYLINDER_ON_PLANE = 13
+    PCR_CHAIN = 14
+    BALL_ON_PLANE = 15
+    CARTESIAN = 16
+    SCHOENFLIES = 17
+    PPPU_CHAIN = 18
+    FREE_EULER = 19
+    SPHERICAL = 20
+    FREE = 21
+    ROD = 22
+
+    def __str__(self) -> str:
+        return {
+            self.CR_CHAIN: "CR-chain",
+            self.PU_CHAIN: "PU-chain",
+            self.CARTESIAN_2D: "2D Cartesian",
+            self.PC_CHAIN: "PC-chain",
+            self.PCR_CHAIN: "PCR-chain",
+            self.CARTESIAN: "Cartesian",
+            self.SCHOENFLIES: "Schoenflies",
+            self.PPPU_CHAIN: "PPPU-chain",
+            self.FREE_EULER: "free (Euler angles)",
+        }.get(self, self.name.lower().replace("_", "-"))
+
+
+_D6_PHYSICAL_TYPES = wp.constant(
+    wp.types.matrix(shape=(4, 4), dtype=wp.int32)(
+        (
+            JointPhysicalDoFType.FIXED,
+            JointPhysicalDoFType.REVOLUTE,
+            JointPhysicalDoFType.UNIVERSAL,
+            JointPhysicalDoFType.GIMBAL,
+        ),
+        (
+            JointPhysicalDoFType.PRISMATIC,
+            JointPhysicalDoFType.PIN_IN_SLOT,
+            JointPhysicalDoFType.PU_CHAIN,
+            JointPhysicalDoFType.SPHERE_IN_CYLINDER,
+        ),
+        (
+            JointPhysicalDoFType.CARTESIAN_2D,
+            JointPhysicalDoFType.PLANAR,
+            JointPhysicalDoFType.CYLINDER_ON_PLANE,
+            JointPhysicalDoFType.BALL_ON_PLANE,
+        ),
+        (
+            JointPhysicalDoFType.CARTESIAN,
+            JointPhysicalDoFType.SCHOENFLIES,
+            JointPhysicalDoFType.PPPU_CHAIN,
+            JointPhysicalDoFType.FREE_EULER,
+        ),
+    )
+)
+
+
 # D6 layout bits, low to high: linear count (2), angular count (2),
 # negative third angular axis (1), linear permutation (3), linear signs (3).
 @wp.func
@@ -985,6 +1056,28 @@ def _d6_linear_permutation(layout: int) -> wp.vec3i:
     higher = 2 - int(first == 2)
     second = higher if (permutation & 1) != 0 else lower
     return wp.vec3i(first, second, 3 - first - second)
+
+
+@wp.func
+def joint_physical_dof_type(dof_type: int, layout: int) -> int:
+    """Classify a joint using its solver type and, for D6, its folded axes."""
+    if dof_type == JointDoFType.FREE:
+        return int(JointPhysicalDoFType.FREE)
+    if dof_type == JointDoFType.SPHERICAL:
+        return int(JointPhysicalDoFType.SPHERICAL)
+    if dof_type == JointDoFType.ROD:
+        return int(JointPhysicalDoFType.ROD)
+
+    linear = d6_layout_linear_count(layout)
+    angular = d6_layout_angular_count(layout)
+    if (linear == 1 or linear == 2) and (angular == 1 or angular == 2):
+        permutation = _d6_linear_permutation(layout)
+        if permutation[0] == 0 or (linear == 2 and permutation[1] == 0):
+            # Folded chart column zero is the first angular axis.
+            if linear == 1:
+                return int(JointPhysicalDoFType.CYLINDRICAL) if angular == 1 else int(JointPhysicalDoFType.CR_CHAIN)
+            return int(JointPhysicalDoFType.PC_CHAIN) if angular == 1 else int(JointPhysicalDoFType.PCR_CHAIN)
+    return _D6_PHYSICAL_TYPES[linear, angular]
 
 
 @wp.func
@@ -1050,6 +1143,9 @@ class JointsModel:
     Joint DoF type ID of each joint.
     Shape of ``(num_joints,)``.
     """
+
+    physical_dof_type: wp.array[wp.int32] | None = None
+    """Physical layout ID (:class:`JointPhysicalDoFType`), shape ``(num_joints,)``."""
 
     act_type: wp.array[wp.int32] | None = None
     """

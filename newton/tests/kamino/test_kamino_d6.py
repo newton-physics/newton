@@ -10,7 +10,12 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton._src.solvers.kamino._src.core.joints import JointCorrectionMode, JointDoFType, pack_d6_layout
+from newton._src.solvers.kamino._src.core.joints import (
+    JointCorrectionMode,
+    JointDoFType,
+    JointPhysicalDoFType,
+    pack_d6_layout,
+)
 from newton._src.solvers.kamino._src.core.model import ModelKamino
 from newton._src.solvers.kamino._src.kinematics.joints import d6_angular_coordinates, write_d6_joint_motion
 from newton._src.solvers.kamino._src.solvers.fk import ForwardKinematicsSolver
@@ -46,7 +51,7 @@ def _measure_angular_derivatives(analytic: wp.array[wp.vec3f], finite_difference
 def _measure_wrapped_angles(
     correction: int, reference: wp.array[float], result: wp.array[float], rates: wp.array[float]
 ):
-    layout = pack_d6_layout(0, 3, False, wp.identity(3, dtype=wp.float32))
+    layout = pack_d6_layout(1, 3, False, wp.identity(3, dtype=wp.float32))
     write_d6_joint_motion(
         layout,
         correction,
@@ -311,17 +316,67 @@ class TestKaminoD6(unittest.TestCase):
                 builder.add_articulation([joint])
                 model = builder.finalize(device=self.device)
                 solver = SolverKamino(model)
+                physical = solver._model_kamino.joints.physical_dof_type
+                expected = JointPhysicalDoFType.CYLINDRICAL if angular[0] else JointPhysicalDoFType.PIN_IN_SLOT
+                self.assertEqual(int(physical.numpy()[0]), expected)
                 self.assertFalse(solver.is_notify_model_changed_graphable(newton.ModelFlags.JOINT_PROPERTIES))
                 model.joint_X_p.assign(np.array([[0.1, 0, 0, 0, 0, 0, 1]], dtype=np.float32))
+                model.joint_axis.assign(np.array([(1, 0, 0), (-1, 0, 0)], dtype=np.float32))
                 solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                self.assertEqual(int(physical.numpy()[0]), JointPhysicalDoFType.CYLINDRICAL)
                 model.joint_axis.assign(np.array([(1, 0, 0), (0, 1, 0)], dtype=np.float32))
                 solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
+                self.assertEqual(int(physical.numpy()[0]), JointPhysicalDoFType.PIN_IN_SLOT)
                 model.joint_axis.assign(np.array([(1, 0, 0), (0.6, 0.0, 0.8)], dtype=np.float32))
                 for flag in (newton.ModelFlags.JOINT_PROPERTIES, newton.ModelFlags.JOINT_DOF_PROPERTIES):
                     with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, error):
                         solver.notify_model_changed(flag)
                 with self.assertRaisesRegex(ValueError, error):
                     SolverKamino(model)
+
+    def test_physical_dof_types(self):
+        """Distinguish physical layouts that share a solver type or axis counts."""
+        kind = JointPhysicalDoFType
+        x, y, z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+        layouts = (
+            ((), (), kind.FIXED),
+            ((), (x,), kind.REVOLUTE),
+            ((), (x, y), kind.UNIVERSAL),
+            ((), (x, y, z), kind.GIMBAL),
+            ((x,), (), kind.PRISMATIC),
+            ((x,), (x,), kind.CYLINDRICAL),
+            ((y,), (x,), kind.PIN_IN_SLOT),
+            ((x,), (x, y), kind.CR_CHAIN),
+            ((y,), (x, y), kind.PU_CHAIN),
+            ((x,), (x, y, z), kind.SPHERE_IN_CYLINDER),
+            ((y, x), (), kind.CARTESIAN_2D),
+            ((y, x), (z,), kind.PLANAR),
+            ((y, x), (x,), kind.PC_CHAIN),
+            ((y, x), (z, y), kind.CYLINDER_ON_PLANE),
+            ((y, x), (x, z), kind.PCR_CHAIN),
+            ((y, x), (x, y, z), kind.BALL_ON_PLANE),
+            ((x, y, z), (), kind.CARTESIAN),
+            ((x, y, z), (x,), kind.SCHOENFLIES),
+            ((x, y, z), (x, y), kind.PPPU_CHAIN),
+            ((x, y, z), (x, y, z), kind.FREE_EULER),
+        )
+        builder = newton.ModelBuilder()
+        for linear, angular, _ in layouts:
+            body = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+            joint = builder.add_joint_d6(
+                -1,
+                body,
+                linear_axes=[builder.JointDofConfig(axis=axis) for axis in linear],
+                angular_axes=[builder.JointDofConfig(axis=axis) for axis in angular],
+            )
+            builder.add_articulation([joint])
+        for add_joint in (builder.add_joint_ball, builder.add_joint_free, builder.add_joint_rod):
+            body = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+            joint = add_joint(parent=-1, child=body)
+            builder.add_articulation([joint])
+        joints = ModelKamino.from_newton(builder.finalize(device=self.device)).joints
+        expected = [layout[2] for layout in layouts] + [kind.SPHERICAL, kind.FREE, kind.ROD]
+        np.testing.assert_array_equal(joints.physical_dof_type.numpy(), expected)
 
     def test_failed_joint_reset_preserves_body_origin(self):
         """Preserve the body origin frame when a joint-coordinate reset raises."""
@@ -420,14 +475,15 @@ class TestKaminoD6(unittest.TestCase):
                 solver.step(state, result, model.control(), contacts=None, dt=0.01)
                 self.assertAlmostEqual(result.joint_q.numpy()[1], expected, delta=2.0e-6)
 
-        reference = wp.array((2 * np.pi - 0.1, 0.0, 0.0), dtype=float, device=self.device)
+        # A D6 with translation still applies the configured angular wrap.
+        reference = wp.array((0.0, 2 * np.pi - 0.1, 0.0, 0.0), dtype=float, device=self.device)
         result = wp.empty_like(reference)
         rates = wp.empty_like(reference)
         for mode, expected in ((JointCorrectionMode.TWOPI, 0.1), (JointCorrectionMode.CONTINUOUS, 2 * np.pi + 0.1)):
             wp.launch(
                 _measure_wrapped_angles, dim=1, inputs=[mode, reference], outputs=[result, rates], device=self.device
             )
-            self.assertAlmostEqual(result.numpy()[0], expected, delta=2.0e-6)
+            self.assertAlmostEqual(result.numpy()[1], expected, delta=2.0e-6)
 
     def test_antiparallel_locked_rate_matches_wrapped_chart(self):
         """Report the locked-axis rate in the chart the Jacobian reads after wrapping."""
@@ -443,9 +499,9 @@ class TestKaminoD6(unittest.TestCase):
         self.assertAlmostEqual(writer_rate, jacobian_rate, delta=1.0e-5)
 
     def test_antiparallel_hinge_axes_recover(self):
-        """Reduce a 180-degree swing error with a bounded correction on every backend."""
+        """Recover from a 180-degree swing independently of quaternion sign."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        for mixed in (False, True):
+        for mixed, _ in itertools.product((False, True), (1.0, -1.0)):
             builder.begin_world()
             body = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
             if mixed:
@@ -469,9 +525,13 @@ class TestKaminoD6(unittest.TestCase):
                     config.lox.joint_max_correction = 0.05
                 solver = SolverKamino(model, config)
                 state, result = model.state(), model.state()
-                state.body_q.assign(np.tile(np.array((0, 0, 0, 1, 0, 0, 0), dtype=np.float32), (2, 1)))
+                pose = np.zeros((4, 7), dtype=np.float32)
+                pose[:, 3] = (1.0, -1.0, 1.0, -1.0)
+                state.body_q.assign(pose)
                 solver.step(state, result, model.control(), contacts=None, dt=dt)
-                angular_speed = np.linalg.norm(result.body_qd.numpy()[:, 3:], axis=1)
+                rates = result.body_qd.numpy()
+                np.testing.assert_allclose(rates[::2], rates[1::2], atol=1.0e-6, rtol=0.0)
+                angular_speed = np.linalg.norm(rates[:, 3:], axis=1)
                 self.assertTrue(np.all(angular_speed * dt < np.pi))
                 for quat in result.body_q.numpy()[:, 3:]:
                     follower_axis = wp.quat_rotate(wp.quatf(*quat), wp.vec3f(0, 0, 1))

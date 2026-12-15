@@ -36,6 +36,7 @@ from .joints import (
     has_effort_cts_wp,
     has_friction_cts_wp,
     has_rod_dynamic_cts_wp,
+    joint_physical_dof_type,
     pack_d6_layout,
 )
 from .size import SizeKamino
@@ -295,6 +296,11 @@ def validate_joint_axes_kernel(
     if dof_type == JointDoFType.D6:
         linear_count = joint_dof_dim[joint, 0]
         angular_count = joint_dof_dim[joint, 1]
+        if linear_count + angular_count == 1:
+            axis_length = wp.length(joint_axis[dof_start])
+            if not wp.isfinite(axis_length) or axis_length < 1.0e-12:
+                wp.atomic_min(violations, StructuralUpdateViolation.NONORTHONORMAL_AXES, joint)
+            return
         start = dof_start
         for family in range(2):
             count = linear_count if family == 0 else angular_count
@@ -593,6 +599,7 @@ def joint_frame_conversion_kernel(
     joint_X_B: wp.array[wp.mat33f],
     joint_X_F: wp.array[wp.mat33f],
     joint_d6_layout: wp.array[wp.int32],
+    joint_physical_type: wp.array[wp.int32],
 ):
     # Retrieve the joint index
     joint_id = wp.tid()
@@ -622,11 +629,13 @@ def joint_frame_conversion_kernel(
     for i in range(ndofs_j):
         dof_axes_j[i] = model_joint_axis[dofs_start_j + i]
     R_axis_j = JointDoFType.axes_matrix_from_joint_type(dof_type_j, dof_axes_j)
+    layout = int(0)
     if dof_type_j == JointDoFType.D6:
         R_axis_j, layout = _fold_d6_layout(
             dof_axes_j, model_joint_dof_dim[joint_id, 0], model_joint_dof_dim[joint_id, 1]
         )
         joint_d6_layout[joint_id] = layout
+    joint_physical_type[joint_id] = joint_physical_dof_type(dof_type_j, layout)
     X_B_j = wp.quat_to_matrix(q_p_j) @ R_axis_j
     X_F_j = wp.quat_to_matrix(q_c_j) @ R_axis_j
 
@@ -1235,11 +1244,12 @@ def d6_axis_error(model: Model, joint: int, *, shared_frame: bool) -> str:
         (3, 0): "Cartesian",
     }.get((linear, angular), "D6")
     axis_family = layout[0].upper() + layout[1:]
-    reason = (
-        f"{axis_family} linear and angular axes must use the same orthonormal frame."
-        if shared_frame
-        else f"{axis_family} axes must be unit length and orthogonal within each linear or angular basis."
-    )
+    if linear + angular == 1:
+        reason = f"{axis_family} axis must have a finite, nonzero length."
+    elif shared_frame:
+        reason = f"{axis_family} linear and angular axes must use the same orthonormal frame."
+    else:
+        reason = f"{axis_family} axes must be unit length and orthogonal within each linear or angular basis."
     return (
         f"Invalid joint configuration for SolverKamino:\n"
         f"  - joint {joint} ({model.joint_label[joint]!r}, {layout} with {linear} linear and {angular} angular DoFs): "
@@ -1253,7 +1263,7 @@ def convert_model_joint_transforms(model: Model, joints: JointsModel) -> None:
 
     Computes :attr:`JointsModel.B_r_Bj`, :attr:`JointsModel.F_r_Fj`, :attr:`JointsModel.X_Bj`
     and :attr:`JointsModel.X_Fj` from Newton's ``model.joint_X_p`` / ``model.joint_X_c``
-    transforms and writes them in-place into ``joints``.
+    transforms and refreshes the packed and physical layouts in place.
 
     Args:
     - model:
@@ -1283,6 +1293,7 @@ def convert_model_joint_transforms(model: Model, joints: JointsModel) -> None:
             joints.X_Bj,
             joints.X_Fj,
             joints.d6_layout,
+            joints.physical_dof_type,
         ],
         device=model.device,
     )
@@ -1546,6 +1557,7 @@ def convert_joints(
     _warn_ignored_free_joint_friction(model, joint_dof_type_np)
     d6_axis_count = model.joint_count if np.any(joint_dof_type_np == JointDoFType.D6) else 0
     joint_d6_layout = wp.empty(d6_axis_count, dtype=wp.int32, device=model.device)
+    joint_physical_type = wp.empty(model.joint_count, dtype=wp.int32, device=model.device)
 
     axis_validation_violations = wp.empty(len(StructuralUpdateViolation), dtype=wp.int32, device=model.device)
     _validate_joint_axes(model, joint_dof_type, axis_validation_violations)
@@ -1571,6 +1583,7 @@ def convert_joints(
             joint_X_B,
             joint_X_F,
             joint_d6_layout,
+            joint_physical_type,
         ],
         device=model.device,
     )
@@ -1939,6 +1952,7 @@ def convert_joints(
         label=model.joint_label,
         wid=model.joint_world,
         dof_type=joint_dof_type,
+        physical_dof_type=joint_physical_type,
         act_type=joint_act_type,
         dof_act_types=joint_dof_act_types,
         dof_act_paths=joint_dof_act_paths,
