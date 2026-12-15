@@ -1095,6 +1095,11 @@ def _mesh_reaches_below(
     level is curved by less than 1/500 of the bounding radius across the
     mesh; a vertex that close above the level, or within the float32 spacing
     of the distances, counts as reaching it.
+
+    The BVH query skips faces that are slivers as authored, so a vertex that
+    lies only on such faces is not seen; a face without area is no surface. A
+    strongly non-uniform scale can turn authored slivers into real triangles,
+    which must not be missed: such a mesh counts as reaching every level.
     """
     lowest = float(1.0e30)
     for corner in range(8):
@@ -1111,7 +1116,8 @@ def _mesh_reaches_below(
         )
     if lowest > level:
         return False
-    if mesh_scale[0] == 0.0 or mesh_scale[1] == 0.0 or mesh_scale[2] == 0.0:
+    stretch = wp.abs(mesh_scale)
+    if wp.max(stretch) > 4.0 * wp.min(stretch):
         return True
     # The same plane for unscaled vertices: dot(axis, v) <= height.
     unscaled = wp.cw_mul(normal, mesh_scale)
