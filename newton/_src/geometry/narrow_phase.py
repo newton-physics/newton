@@ -3928,15 +3928,17 @@ class NarrowPhase:
                     block_dim=_WARP_PAIR_BLOCK_DIM,
                     record_tape=False,
                 )
-                wp.launch(
-                    kernel=self.narrow_phase_gjk_kernel,
-                    dim=self.split_convex_total_num_threads,
-                    inputs=distance_inputs,
-                    device=device,
-                    block_dim=self.split_convex_block_dim,
-                    record_tape=False,
-                )
-                main_stream.wait_event(self._split_refine_stream.record_event(join_event))
+                try:
+                    wp.launch(
+                        kernel=self.narrow_phase_gjk_kernel,
+                        dim=self.split_convex_total_num_threads,
+                        inputs=distance_inputs,
+                        device=device,
+                        block_dim=self.split_convex_block_dim,
+                        record_tape=False,
+                    )
+                finally:
+                    main_stream.wait_event(self._split_refine_stream.record_event(join_event))
                 wp.launch(
                     kernel=self.narrow_phase_manifold_kernel,
                     dim=self.split_convex_total_num_threads,
@@ -3988,35 +3990,37 @@ class NarrowPhase:
                         block_dim=_WARP_PAIR_BLOCK_DIM,
                         record_tape=False,
                     )
-                wp.launch(
-                    kernel=self.narrow_phase_kernel,
-                    dim=self.total_num_threads,
-                    inputs=[
-                        convex_pairs,
-                        convex_pair_count,
-                        shape_types,
-                        shape_data,
-                        shape_transform,
-                        shape_source,
-                        shape_support_data,
-                        support_lut,
-                        support_vertex_offsets,
-                        support_neighbors,
-                        shape_gap,
-                        shape_collision_radius,
-                        self.shape_aabb_lower,
-                        self.shape_aabb_upper,
-                        shape_collision_aabb_lower,
-                        shape_collision_aabb_upper,
-                        writer_data,
-                        self.total_num_threads,
-                    ],
-                    device=device,
-                    block_dim=self.block_dim,
-                    record_tape=False,
-                )
-                if self._warp_convex_pairs:
-                    main_stream.wait_event(self._split_refine_stream.record_event(join_event))
+                try:
+                    wp.launch(
+                        kernel=self.narrow_phase_kernel,
+                        dim=self.total_num_threads,
+                        inputs=[
+                            convex_pairs,
+                            convex_pair_count,
+                            shape_types,
+                            shape_data,
+                            shape_transform,
+                            shape_source,
+                            shape_support_data,
+                            support_lut,
+                            support_vertex_offsets,
+                            support_neighbors,
+                            shape_gap,
+                            shape_collision_radius,
+                            self.shape_aabb_lower,
+                            self.shape_aabb_upper,
+                            shape_collision_aabb_lower,
+                            shape_collision_aabb_upper,
+                            writer_data,
+                            self.total_num_threads,
+                        ],
+                        device=device,
+                        block_dim=self.block_dim,
+                        record_tape=False,
+                    )
+                finally:
+                    if self._warp_convex_pairs:
+                        main_stream.wait_event(self._split_refine_stream.record_event(join_event))
 
     def launch_custom_write(
         self,

@@ -80,9 +80,8 @@ def _warp_support_kernel(
     provider = SupportMapDataProvider()
     # A one-thread block exercises the serial fallback.
     provider.scan_lanes = wp.block_dim()
-    point = _warp_support(shape, directions[query], provider)
+    warp_result[tid] = _warp_support(shape, directions[query], provider)
     if tid % wp.block_dim() == 0:
-        warp_result[query] = point
         serial_result[query] = _support_map_convex_mesh_exhaustive(shape, directions[query])
 
 
@@ -115,9 +114,8 @@ def _warp_accelerated_support_kernel(
     provider.support_vertex_offsets = support_vertex_offsets
     provider.support_neighbors = support_neighbors
     provider.scan_lanes = wp.block_dim()
-    point = _warp_accelerated_support(shape, directions[query], provider)
+    warp_result[tid] = _warp_accelerated_support(shape, directions[query], provider)
     if tid % wp.block_dim() == 0:
-        warp_result[query] = point
         provider.scan_lanes = 1
         serial_result[query] = support_map_accelerated(shape, directions[query], provider)
 
@@ -254,9 +252,9 @@ class TestConvexSupportAcceleration(unittest.TestCase):
         directions[:6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
         device = wp.get_device()
         mesh_id = mesh.finalize(device=device)
-        warp_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
-        serial_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
         block_dim = 32 if device.is_cuda else 1
+        warp_result = wp.empty(len(directions) * block_dim, dtype=wp.vec3, device=device)
+        serial_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
         wp.launch(
             _warp_support_kernel,
             dim=len(directions) * block_dim,
@@ -265,7 +263,7 @@ class TestConvexSupportAcceleration(unittest.TestCase):
             block_dim=block_dim,
             device=device,
         )
-        np.testing.assert_array_equal(warp_result.numpy(), serial_result.numpy())
+        np.testing.assert_array_equal(warp_result.numpy(), np.repeat(serial_result.numpy(), block_dim, axis=0))
 
     def test_warp_cooperative_walk_matches_serial_walk(self):
         """Return the serial accelerated walk's vertex from a warp-wide walk."""
@@ -288,9 +286,9 @@ class TestConvexSupportAcceleration(unittest.TestCase):
         directions[:6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
         device = wp.get_device()
         mesh_id = mesh.finalize(device=device)
-        warp_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
-        serial_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
         block_dim = 32 if device.is_cuda else 1
+        warp_result = wp.empty(len(directions) * block_dim, dtype=wp.vec3, device=device)
+        serial_result = wp.empty(len(directions), dtype=wp.vec3, device=device)
         wp.launch(
             _warp_accelerated_support_kernel,
             dim=len(directions) * block_dim,
@@ -306,7 +304,7 @@ class TestConvexSupportAcceleration(unittest.TestCase):
             block_dim=block_dim,
             device=device,
         )
-        np.testing.assert_array_equal(warp_result.numpy(), serial_result.numpy())
+        np.testing.assert_array_equal(warp_result.numpy(), np.repeat(serial_result.numpy(), block_dim, axis=0))
 
     def test_nonconvex_topology_falls_back(self):
         """Reject acceleration data for unsupported nonconvex topology."""
