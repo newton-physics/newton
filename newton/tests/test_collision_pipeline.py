@@ -1974,16 +1974,25 @@ def test_bvh_replay(test, device):
     """Match exhaustive pairs after moving shapes, disabling groups, and sweeping both endpoints."""
     b = newton.ModelBuilder()
     b.add_ground_plane()
-    for _ in range(2):
+    for world in range(2):
         b.begin_world()
-        for x in (0.0, 0.6, 1.2):
-            body = b.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.2), wp.quat_identity()))
+        # Exercise both ID orders for dynamic-kinematic pairs and a static ground.
+        for i in range(3):
+            x = (0.6 if world == 0 else 0.2) * i
+            body = b.add_body(
+                xform=wp.transform(wp.vec3(x, 0.0, 0.2), wp.quat_identity()),
+                is_kinematic=world == 1 and i != 1,
+            )
             b.add_shape_sphere(body, radius=0.25)
         b.end_world()
     m = b.finalize(device=device)
     state = m.state()
     pipelines = [
-        newton.CollisionPipeline(m, broad_phase=mode, speculative_contact_gap_max=0.5) for mode in ("nxn", "bvh")
+        newton.CollisionPipeline(
+            m, broad_phase=mode, speculative_contact_gap_max=0.5, include_static_kinematic_pairs=include
+        )
+        for include in (False, True)
+        for mode in ("nxn", "bvh")
     ]
     streams = [pipe.contacts() for pipe in pipelines]
 
@@ -2014,8 +2023,9 @@ def test_bvh_replay(test, device):
             wp.capture_launch(capture.graph)
         else:
             collide()
-        test.assertEqual(pairs(pipelines[0]), pairs(pipelines[1]))
-        test.assertEqual(streams[0].rigid_contact_count.numpy()[0], streams[1].rigid_contact_count.numpy()[0])
+        for j in (0, 2):
+            test.assertEqual(pairs(pipelines[j]), pairs(pipelines[j + 1]))
+            test.assertEqual(streams[j].rigid_contact_count.numpy()[0], streams[j + 1].rigid_contact_count.numpy()[0])
 
 
 add_function_test(TestCollisionPipelineFilterPairs, "test_bvh_replay", test_bvh_replay, devices=get_test_devices())

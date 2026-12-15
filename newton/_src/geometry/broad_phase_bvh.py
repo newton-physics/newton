@@ -6,9 +6,9 @@
 import warp as wp
 
 from .broad_phase_common import (
+    BODY_FLAG_KINEMATIC,
     check_aabb_overlap_moving,
     is_pair_excluded,
-    is_shape_pair_immovable_filtered,
     is_shape_pair_same_body_filtered,
     test_world_and_group_pair,
     write_pair,
@@ -55,6 +55,13 @@ def _update(
     hi[i] = b
 
 
+@wp.func
+def _can_query(body: int, flags: wp.array[int], include_kinematic: bool) -> bool:
+    if body < 0:
+        return False
+    return include_kinematic or len(flags) == 0 or flags[body] & BODY_FLAG_KINEMATIC == 0
+
+
 @wp.kernel
 def _query(
     tree: wp.uint64,
@@ -75,19 +82,23 @@ def _query(
     count: wp.array[int],
 ):
     i = wp.tid()
-    if bodies[i] < 0 or groups[i] == 0 or flags[i] & int(ShapeFlags.COLLIDE_SHAPES) == 0:
+    if (
+        not _can_query(bodies[i], body_flags, include_static_kinematic_pairs)
+        or groups[i] == 0
+        or flags[i] & int(ShapeFlags.COLLIDE_SHAPES) == 0
+    ):
         return
     query = wp.bvh_query_aabb(tree, lo[i], hi[i])
     j = int(0)
     while wp.bvh_query_next(query, j):
-        # Only body shapes query. This also avoids a serial walk for a ground plane.
-        if (j <= i and bodies[j] >= 0) or flags[j] & int(ShapeFlags.COLLIDE_SHAPES) == 0:
+        # The lower ID owns each pair unless that endpoint skips traversal.
+        if j <= i and _can_query(bodies[j], body_flags, include_static_kinematic_pairs):
+            continue
+        if flags[j] & int(ShapeFlags.COLLIDE_SHAPES) == 0:
             continue
         if not test_world_and_group_pair(worlds[i], worlds[j], groups[i], groups[j]):
             continue
-        if is_shape_pair_same_body_filtered(i, j, bodies) or is_shape_pair_immovable_filtered(
-            i, j, bodies, body_flags, include_static_kinematic_pairs
-        ):
+        if is_shape_pair_same_body_filtered(i, j, bodies):
             continue
         pair = wp.vec2i(wp.min(i, j), wp.max(i, j))
         if num_excluded > 0 and is_pair_excluded(pair, excluded, num_excluded):
