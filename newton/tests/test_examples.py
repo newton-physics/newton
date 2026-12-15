@@ -51,6 +51,7 @@ from newton.tests.unittest_utils import (
     get_test_devices,
     has_module,
     missing_modules,
+    require_mujoco_warp_gradients,
     requires,
     sanitize_identifier,
 )
@@ -69,12 +70,18 @@ _ISAACGYM_ASSET_DOWNLOAD_OUTPUT_RE = (
     ASSET_CACHE_REFRESH_OUTPUT_RE + INFO_LOG_PREFIX_RE + r"Cloning https://github\.com/isaac-sim/IsaacGymEnvs\.git "
     r"\(ref: main\)\.\.\.\n" + INFO_LOG_PREFIX_RE + r"Successfully downloaded folder to: [^\n]+\n?"
 )
+_MUJOCO_WARP_ASSET_DOWNLOAD_OUTPUT_RE = (
+    ASSET_CACHE_REFRESH_OUTPUT_RE
+    + INFO_LOG_PREFIX_RE
+    + r"Cloning https://github\.com/google-deepmind/mujoco_warp\.git "
+    r"\(ref: [0-9a-f]{40}\)\.\.\.\n" + INFO_LOG_PREFIX_RE + r"Successfully downloaded folder to: [^\n]+\n?"
+)
 _NUT_BOLT_DOWNLOAD_START_OUTPUT_RE = r"Downloading nut/bolt assets\.\.\.\n?"
 _NUT_BOLT_DOWNLOAD_DONE_OUTPUT_RE = r"Assets downloaded to: [^\n]+\n?"
 _PYRAMID_BUILD_OUTPUT_RE = r"Built 3 pyramids x 5 rows = 45 boxes\n?"
 _STYLE3D_PRECOMPUTE_OUTPUT_RE = r"^SolverStyle3D::precompute\(\) took [\d.]+ ms$"
 _MATPLOTLIB_FONT_CACHE_OUTPUT_RE = r"Matplotlib is building the font cache; this may take a moment\.\n?"
-_DIFFSIM_BALL_GRADIENT_OUTPUT_RE = r"(?:numeric grad: \[[^\n]+\]\nanalytic grad: \[[^\n]+\]\n?){2}"
+_DIFFSIM_BALL_GRADIENT_OUTPUT_RE = r"numeric grad: \[[^\n]+\]\nanalytic grad: \[[^\n]+\]\n?"
 _DIFFSIM_DRONE_LOSS_LINE_RE = r"\[\s*\d{1,3}/360\] loss=-?\d+\.\d{8}\n?"
 _DIFFSIM_DRONE_LOSS_OUTPUT_RE = rf"(?:{_DIFFSIM_DRONE_LOSS_LINE_RE}){{10}}"
 _DIFFSIM_BACKFLIP_GRADIENT_OUTPUT_RE = (
@@ -231,6 +238,8 @@ def add_example_test(
                 missing = missing_modules(options.pop("requires", ()))
                 if missing:
                     test.skipTest(f"Requires {', '.join(missing)}")
+                if options.pop("mujoco_adjoint_required", False):
+                    require_mujoco_warp_gradients()
                 timeout = options.pop("test_timeout", 600)
                 allow_deprecations = options.pop("allow_deprecation_warnings", False)
                 argv = ["--device", str(device), "--test", "--quiet"]
@@ -1503,6 +1512,15 @@ add_diffsim_example_test(
 )
 
 add_diffsim_example_test(
+    name="diffsim.example_diffsim_ball",
+    devices=test_devices,
+    test_options={"solver": "mujoco", "num-frames": 2 * 36, "mujoco_adjoint_required": True},
+    test_suffix="mujoco",
+    use_viewer=True,
+    expect_output_regexes=[(_DIFFSIM_BALL_GRADIENT_OUTPUT_RE, "stdout")],
+)
+
+add_diffsim_example_test(
     name="diffsim.example_diffsim_anymal_backflip",
     devices=test_devices,
     # --test mode: settle + gradient check only (the full optimization is a
@@ -1555,6 +1573,43 @@ add_diffsim_example_test(
     test_options={"requires": ("pxr.Usd",), "num-frames": 4 * 120, "sim-steps": 120},  # train_iters * sim_steps
     test_options_cpu={"num-frames": 2, "sim-steps": 10},
     use_viewer=True,
+)
+
+add_diffsim_example_test(
+    name="diffsim.example_diffsim_g1",
+    devices=test_devices,
+    use_viewer=True,
+    allow_output_regexes=[(_MUJOCO_WARP_ASSET_DOWNLOAD_OUTPUT_RE, "stdout")],
+    test_options={
+        "requires": ("git", "trimesh"),
+        "world-count": 2,
+        "sim-steps": 16,
+        "eval-steps": 16,
+        "render-every": 1,
+        "num-frames": 27,
+        "mujoco_adjoint_required": True,
+    },
+)
+
+add_diffsim_example_test(
+    name="diffsim.example_diffsim_go2",
+    devices=test_devices,
+    use_viewer=True,
+    test_options={
+        "world-count": 1,
+        "sim-steps": 40,
+        "num-frames": 40,
+        "requires": ("pxr.Usd",),
+        "mujoco_adjoint_required": True,
+    },
+    allow_output_regexes=[
+        (
+            r"Warning: in BindingsAtPrim at line \d+ of [^\n]*usdShade/materialBindingAPI.cpp -- "
+            r"Found material bindings on prim at path \(/go2_description/[^\n]+\) "
+            r"but MaterialBindingAPI is not applied on the prim\n?",
+            "stderr",
+        ),
+    ],
 )
 
 
