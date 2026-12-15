@@ -208,8 +208,9 @@ with ``mass=0``; its shapes then give it mass and it falls. For static geometry,
 pass ``body=-1`` to the ``add_shape_*`` methods or use
 :meth:`~newton.ModelBuilder.add_ground_plane`. To fix a body to the world,
 create it with :meth:`~newton.ModelBuilder.add_link` and attach it with
-:meth:`~newton.ModelBuilder.add_joint_fixed` and ``parent=-1``, or make a root
-body kinematic (see :ref:`Kinematic links`).
+:meth:`~newton.ModelBuilder.add_joint_fixed` and ``parent=-1``, then add the
+joint to an articulation with :meth:`~newton.ModelBuilder.add_articulation`;
+or make a root body kinematic (see :ref:`Kinematic links`).
 
 Why are the indices or labels I stored wrong after ``add_builder`` or ``replicate``?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -315,7 +316,10 @@ Why do I get so many contacts, or run out of contact memory?
 
 Shapes without an explicit ``gap`` use the builder's ``rigid_gap``, which
 defaults to 0.1 m, and a pair detects contacts within the sum of both gaps.
-These early contacts stay inactive but still fill buffers and cost solver work.
+These early contacts usually stay inactive until the surfaces touch (an
+exception is :class:`~newton.solvers.SolverMuJoCo` with
+``use_speculative_contacts=True``), but they still fill buffers and cost solver
+work.
 Lower ``gap`` per shape, or ``rigid_gap`` before adding shapes. See
 :ref:`margin and gap semantics <margin-gap-semantics>`.
 
@@ -333,7 +337,8 @@ solver:
   larger value of the two shapes. ``solref`` and ``solimp`` are averaged when
   both shapes use the standard (time constant, damping ratio) ``solref``
   format; if either uses the direct (negative) format, the stiffer reference
-  wins.
+  wins. Hydroelastic pressure contacts in force-space mode take their stiffness
+  from the pressure law instead (see :ref:`Hydroelastic Contacts`).
   Lowering the smaller friction or stiffening the shape that loses the priority
   comparison has no effect.
 - :class:`~newton.solvers.SolverVBD` uses the geometric mean of the two friction
@@ -405,9 +410,11 @@ Torsional or rolling friction has no effect. Why?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Shapes default to sliding friction only. Torsional and rolling friction act only
-when the :class:`~newton.ShapeFrictionMode` of either shape enables them and the solver
-supports them (see :ref:`Contact material support`). The friction mode is fixed
-when the solver is created, so create a new solver after changing it.
+when the :class:`~newton.ShapeFrictionMode` of either shape enables them and
+the solver supports them (see :ref:`Contact material support`). Some solvers,
+such as :class:`~newton.solvers.SolverMuJoCo`, fix the friction mode when they
+are created, and no notification flag covers it; create a new solver after
+changing it.
 ``mu_torsional`` and ``mu_rolling`` are lengths in meters, and these terms
 resist spinning and rolling, not sliding. For
 :class:`~newton.solvers.SolverMuJoCo`, see :ref:`mujoco-friction-modes`.
