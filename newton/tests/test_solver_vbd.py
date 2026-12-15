@@ -9125,13 +9125,13 @@ def test_soft_self_dat_truncates_complete_primitive_pairs(test, device):
 
 
 def test_ordered_self_contact_assembly(test, device):
-    """Match scatter on the same stored pairs and ignore traversal order."""
+    """Match scatter for resting and sliding layers regardless of candidate order."""
     builder = newton.ModelBuilder()
     for layer in range(2):
         builder.add_cloth_grid(
             pos=wp.vec3(0.012 * layer, 0.014 * layer, 0.005 * layer),
             rot=wp.quat_identity(),
-            vel=wp.vec3(),
+            vel=wp.vec3(0.2 * layer, 0.0, -0.1 * layer),
             dim_x=3,
             dim_y=3,
             cell_x=0.04,
@@ -9140,6 +9140,8 @@ def test_ordered_self_contact_assembly(test, device):
         )
     builder.color()
     model = builder.finalize(device=device)
+    model.soft_contact_kd = 10.0
+    model.soft_contact_mu = 0.4
     solver = newton.solvers.SolverVBD(
         model,
         particle_enable_self_contact=True,
@@ -9163,31 +9165,40 @@ def test_ordered_self_contact_assembly(test, device):
         solver.friction_epsilon,
         solver._self_contact_edge_edge_parallel_epsilon,
     ]
+    dt = 0.001
     pos = state.particle_q
+    # The upper layer slides tangentially and closes the gap, exercising friction and damping.
+    prev = wp.array(pos.numpy() - dt * state.particle_qd.numpy(), dtype=wp.vec3, device=device)
     outputs = [solver.particle_forces, solver.particle_hessians]
 
-    def assemble(gather):
+    def assemble(anchor, *, gather):
         for out in outputs:
             out.zero_()
         for color, group in enumerate(model.particle_color_groups):
             if gather:
-                solver._self_contact_gather.accumulate(group, 0.001, pos, pos, solver.particle_adjacency, args, outputs)
+                solver._self_contact_gather.accumulate(group, dt, anchor, pos, solver.particle_adjacency, args, outputs)
             else:
                 wp.launch(
                     particle_vbd_kernels.accumulate_self_contact_force_and_hessian,
                     dim=solver.particle_self_contact_evaluation_kernel_launch_size,
-                    inputs=[0.001, color, pos, pos, model.particle_colors, *args],
+                    inputs=[dt, color, anchor, pos, model.particle_colors, *args],
                     outputs=outputs,
                     device=device,
                 )
         return [out.numpy().copy() for out in outputs]
 
-    reference = assemble(False)
-    ordered = assemble(True)
-    for actual, expected in zip(ordered, reference, strict=True):
-        scale = np.max(np.abs(expected))
-        test.assertGreater(scale, 0.0)
-        np.testing.assert_allclose(actual, expected, atol=2.0e-6 * scale, rtol=0.0)
+    def check_assembly(anchor):
+        reference = assemble(anchor, gather=False)
+        result = assemble(anchor, gather=True)
+        for actual, expected in zip(result, reference, strict=True):
+            scale = np.max(np.abs(expected))
+            test.assertGreater(scale, 0.0)
+            np.testing.assert_allclose(actual, expected, atol=2.0e-6 * scale, rtol=0.0)
+        return result
+
+    resting = check_assembly(pos)
+    sliding = check_assembly(prev)
+    test.assertFalse(np.array_equal(resting[0], sliding[0]))
 
     # Reverse each detector row in place without changing the contact set.
     for name in ("vertex_colliding_triangles", "edge_colliding_edges"):
@@ -9201,8 +9212,9 @@ def test_ordered_self_contact_assembly(test, device):
             rows[base : base + count] = rows[base : base + count][::-1]
         pairs.assign(rows.reshape(-1))
     solver._self_contact_gather.refresh()
-    for actual, expected in zip(assemble(True), ordered, strict=True):
-        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    for anchor, baseline in ((pos, resting), (prev, sliding)):
+        for actual, expected in zip(assemble(anchor, gather=True), baseline, strict=True):
+            np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
 
 def test_soft_self_dat_touching_pair_separates(test, device):
