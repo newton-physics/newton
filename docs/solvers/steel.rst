@@ -319,9 +319,24 @@ so author permanent chains with their intended connections.
 Template activation
 ~~~~~~~~~~~~~~~~~~~
 
-Build all shapes and trees before creating the collision pipeline. Reserve
-one contiguous range of identical articulations per template. The following
-example manages the last eight instances. They begin inactive.
+Build all shapes and trees before creating the collision pipeline.
+If a controller already knows which articulation to insert, it can set
+that entry in a model-wide boolean mask directly. For example, a carton
+dispenser can start with only the cartons on the line active. When it
+dispenses a carton, initialize the root and flap joint coordinates,
+velocities and controls, mark the tree active, then call
+``solver.set_articulation_activity(state, active)`` before collision.
+Keep stock active if it needs to support loads or respond to impacts.
+
+Bind standalone joints after activating both endpoints. Steel rejects
+an inactive body even when its joint is disabled. When checking a batch
+of requests, save the requested enable flags before calling
+``set_local_joint_endpoints``. The call disables rejected joints.
+
+For interchangeable instances, use a pool to allocate a free row.
+Each pool manages a contiguous range of identical articulations and
+updates only that range of the activity mask. The following example
+reserves the last eight instances. They begin inactive.
 
 .. code-block:: python
 
