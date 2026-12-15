@@ -304,6 +304,7 @@ _CONTACT_JACOBIAN_MAX_DOF = 10
 # Coupling endpoints whose point Jacobian is below this fraction of the link Jacobian's scale are immobile.
 _IMMOBILE_POINT_JACOBIAN_RATIO = 1.0e-5
 _JOINT_LIMIT_WARPS_PER_BLOCK = 4
+_FUSED_LIMIT_MAX_DOFS = 16  # Two candidate rows per DOF in a single warp.
 # Joint types whose DOFs can carry dry joint friction rows.
 _JOINT_FRICTION_TYPES = (int(JointType.PRISMATIC), int(JointType.REVOLUTE), int(JointType.BALL), int(JointType.D6))
 # Warps (articulations) per block of the sparse mass-factor kernel, bounded by shared memory.
@@ -6257,6 +6258,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             and not model.requires_grad
         ):
             self._limit_width = max(self._joint_limit_sizes)
+        # Wider trees solve their active rows in parallel after all batches are built.
+        self._separate_limit_sizes = tuple(
+            size for size in self._joint_limit_sizes if self._limit_width and size > _FUSED_LIMIT_MAX_DOFS
+        )
         self._joint_limit_warp_kernels = (
             {
                 size: _get_joint_limit_warp_kernel(
@@ -9548,7 +9553,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
         model = self.model
         if self._limit_width:
-            for size in self._joint_limit_sizes:
+            for size in self._separate_limit_sizes:
                 wp.launch(
                     solve_limit_rows,
                     dim=(self._n_arts_by_size[size], 2 * size),
@@ -11274,7 +11279,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             cursor_size = max(len(art_world), cursor_size)
             if self._parallel_limits:
                 self._limit_ends = wp.empty(len(art_world), dtype=int, device=device)
-                if self._limit_width:
+                if self._separate_limit_sizes:
                     self._limit_starts = wp.empty_like(self._limit_ends)
         if not self._ordered_rows:
             self._row_cursor = wp.zeros(cursor_size, dtype=wp.int32, device=device)
@@ -11605,7 +11610,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
 
         def launch_limits(mode):
-            if self._limit_width and mode == ROW_SLOTS_WRITE:
+            if self._separate_limit_sizes and mode == ROW_SLOTS_WRITE:
                 wp.copy(self._limit_starts, self._row_cursor, count=len(self._limit_starts))
             for size in limit_sizes:
                 n_arts = self._n_arts_by_size[size]
@@ -11692,6 +11697,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         state_in.joint_q,
                         self._joint_limit_activation_gap,
                         max_constraints,
+                        self._L_by_size[size] if self._limit_width else None,
                     ],
                     outputs=[
                         self._slot_counter,
@@ -11703,6 +11709,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._target_velocity,
                         mode,
                         self._row_cursor,
+                        self._Y_world if self._limit_width else None,
+                        self._diag if self._limit_width else None,
                     ],
                     block_dim=32 * _JOINT_LIMIT_WARPS_PER_BLOCK,
                     device=model.device,
@@ -14922,6 +14930,29 @@ def _get_joint_limit_warp_kernel(
     owner = "world" if limit_width else "group_idx"
     base = offset64(f"{owner} * max_constraints + slot", limit_width or size)
     _ = device_arch
+    # Each active lane owns a signed basis vector. Solve both triangular
+    # systems locally and read the diagonal directly from that coordinate.
+    solve = ""
+    if limit_width and size <= _FUSED_LIMIT_MAX_DOFS:
+        solve = f"""
+                const float* L = factors.data + {offset64("group_idx", size * size)};
+                float y[{size}];
+                const float sign = side == 0 ? 1.0f : -1.0f;
+                for (int i = 0; i < {size}; ++i) {{
+                    float v = i == local_dof ? sign : 0.0f;
+                    for (int k = 0; k < i; ++k) v -= L[i * {size} + k] * y[k];
+                    const float d = L[i * {size} + i];
+                    y[i] = d == 0.0f ? 0.0f : v / d;
+                }}
+                for (int i = {size} - 1; i >= 0; --i) {{
+                    float v = y[i];
+                    for (int k = i + 1; k < {size}; ++k) v -= L[k * {size} + i] * y[k];
+                    const float d = L[i * {size} + i];
+                    y[i] = d == 0.0f ? 0.0f : v / d;
+                    response.data[{base} + i] = y[i];
+                }}
+                diagonal.data[row] = sign * y[local_dof];
+"""
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     constexpr unsigned MASK = 0xffffffffu;
@@ -14972,6 +15003,7 @@ def _get_joint_limit_warp_kernel(
                 world_row_mu.data[row] = 0.0f;
                 world_phi.data[row] = phi_value;
                 world_target_velocity.data[row] = 0.0f;
+{solve}
             }}
         }}
     }}
@@ -14991,6 +15023,7 @@ def _get_joint_limit_warp_kernel(
         joint_q: wp.array[float],
         activation_gap: float,
         max_constraints: int,
+        factors: wp.array3d[float],
         world_slot_counter: wp.array[int],
         J_group: wp.array3d[float],
         world_row_type: wp.array2d[int],
@@ -15000,6 +15033,8 @@ def _get_joint_limit_warp_kernel(
         world_target_velocity: wp.array2d[float],
         row_slot_mode: int,
         element_row_cursor: wp.array[int],
+        response: wp.array3d[float],
+        diagonal: wp.array2d[float],
     ): ...
 
     def joint_limit_warp_template(  # pragma: no cover - compiled by wp.kernel
@@ -15013,6 +15048,7 @@ def _get_joint_limit_warp_kernel(
         joint_q: wp.array[float],
         activation_gap: float,
         max_constraints: int,
+        factors: wp.array3d[float],
         world_slot_counter: wp.array[int],
         J_group: wp.array3d[float],
         world_row_type: wp.array2d[int],
@@ -15022,6 +15058,8 @@ def _get_joint_limit_warp_kernel(
         world_target_velocity: wp.array2d[float],
         row_slot_mode: int,
         element_row_cursor: wp.array[int],
+        response: wp.array3d[float],
+        diagonal: wp.array2d[float],
     ):
         block, _lane = wp.tid()
         joint_limit_warp_native(
@@ -15036,6 +15074,7 @@ def _get_joint_limit_warp_kernel(
             joint_q,
             activation_gap,
             max_constraints,
+            factors,
             world_slot_counter,
             J_group,
             world_row_type,
@@ -15045,6 +15084,8 @@ def _get_joint_limit_warp_kernel(
             world_target_velocity,
             row_slot_mode,
             element_row_cursor,
+            response,
+            diagonal,
         )
 
     name = f"build_joint_limit_rows_warp_{size}_{warps_per_block}_{limit_width}"
