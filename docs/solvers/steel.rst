@@ -176,8 +176,10 @@ endpoint islands before the dynamics solve. Enabled local joints keep
 their endpoints awake. Detached objects may sleep after the usual quiet
 interval. Removing a sleeping object disables its local joints. Inserting
 a slot wakes its articulation even when its initial pose is unchanged.
-Sleeping still requires distinct input and output states and contact warm
-starting disabled.
+Sleeping requires distinct input and output states. With
+``contact_warmstart=True``, awake contacts retain their usual matching
+history. When sleeping skips a contact's rows, its next solve starts
+without a carried impulse. This does not clear the stored friction anchors.
 
 External resources
 ------------------

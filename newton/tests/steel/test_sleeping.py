@@ -145,13 +145,11 @@ def test_invalid_options(test, device):
         ({"sleep_linear_threshold": float("nan")}, "finite and positive"),
         ({"sleep_angular_threshold": -1.0}, "finite and positive"),
         ({"velocity_iterations": 1}, "sleeping requires"),
-        ({"contact_warmstart": True}, "sleeping requires"),
     ):
         with test.subTest(kwargs=kwargs), test.assertRaisesRegex(ValueError, message):
             SolverSteel(model, enable_sleeping=True, friction_anchor_beta=0.0, **kwargs)
     # The same options are valid without sleeping, so the errors above come from the sleep guard.
     SolverSteel(model, velocity_iterations=1, friction_anchor_beta=0.0)
-    SolverSteel(model, contact_warmstart=True, friction_anchor_beta=0.0)
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
     empty = builder.finalize(device=device)
@@ -183,6 +181,68 @@ def test_stack_wakes_together(test, device):
     states[0].body_f.assign(force)
     _advance_boxes(pipeline, solver, states, control, 1, clear=False)
     np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1])
+
+
+def test_warmstart_sleep_and_wake(test, device):
+    """Skipped contacts lose their solver slots while awake neighbors keep matching."""
+    for response in ("immediate", "colored") if wp.get_device(device).is_cuda else ("immediate",):
+        with test.subTest(response=response):
+            _check_warmstart_sleep(test, device, response)
+
+
+def _check_warmstart_sleep(test, device, response):
+    model, _, _, states, control = _scene(device)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, contact_matching="latest")
+    solver = SolverSteel(
+        model, enable_sleeping=True, sleep_quiet_time=0.05, contact_warmstart=True, **_response(response)
+    )
+    contacts = pipeline.contacts()
+
+    def step():
+        pipeline.collide(states[0], contacts)
+        solver.step(states[0], states[1], control, contacts, DT)
+        states.reverse()
+
+    def owners():
+        count = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(count, 0)
+        slots = (solver._ws_prev_dense_slot, solver._ws_prev_mf_slot, solver._ws_prev_propagation_slot)
+        live = np.maximum.reduce([slot.numpy()[:count] for slot in slots]) >= 0
+        bodies = model.shape_body.numpy()
+        a = bodies[contacts.rigid_contact_shape0.numpy()[:count]]
+        b = bodies[contacts.rigid_contact_shape1.numpy()[:count]]
+        return set(np.maximum(a, b)[live])
+
+    step()
+    test.assertEqual(owners(), {0, 1})
+    step()
+
+    def pair():
+        step()
+        step()
+
+    if model.device.is_cuda:
+        with wp.ScopedCapture(device=model.device) as capture:
+            pair()
+
+        def advance():
+            wp.capture_launch(capture.graph)
+    else:
+        advance = pair
+    for _ in range(20):
+        advance()
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+    test.assertEqual(owners(), set())
+    before = states[0].body_q.numpy().copy()
+    forces = np.zeros((2, 6), dtype=np.float32)
+    forces[0, 0] = 100.0
+    for state in states:
+        state.body_f.assign(forces)
+    advance()
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 0])
+    test.assertEqual(owners(), {0})
+    test.assertGreater(states[0].body_qd.numpy()[0, 0], 0.0)
+    np.testing.assert_array_equal(states[0].body_q.numpy()[1], before[1])
 
 
 def test_cuda_graph_sleep_and_wake(test, device):
@@ -394,6 +454,11 @@ devices = get_cuda_test_devices()
 
 class TestSteelSleeping(unittest.TestCase):
     pass
+
+
+add_function_test(
+    TestSteelSleeping, "test_warmstart_sleep_and_wake", test_warmstart_sleep_and_wake, devices=get_test_devices()
+)
 
 
 for _name in (

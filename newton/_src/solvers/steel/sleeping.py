@@ -26,10 +26,9 @@ class _SleepState:
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("Sleeping thresholds and quiet time must be finite and positive")
         model = solver.model
-        if model.requires_grad or model.particle_count or solver._contact_warmstart or solver._velocity_iterations:
+        if model.requires_grad or model.particle_count or solver._velocity_iterations:
             raise ValueError(
-                "Experimental sleeping requires a rigid, non-differentiable model without warm start or "
-                "velocity-only iterations"
+                "Experimental sleeping requires a rigid, non-differentiable model without velocity-only iterations"
             )
         if model.articulation_count == 0:
             raise ValueError("Experimental sleeping requires at least one articulation")
