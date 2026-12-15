@@ -343,17 +343,18 @@ Initialize the selected joint coordinates, velocities and controls. Keep
 the handle with its original pool. Check ``slots.is_live(pool, handle)``
 before using a retained row index. In a separate launch, remove an instance
 with ``slots.release(pool, handle)``. Duplicate and stale releases return
-false. Commit the pool and apply the activity mask before the next SAP, BVH or
-all-pairs collision pass. Released rows are reusable after that boundary.
-Enable new attachments explicitly.
+false. Commit the pool and apply the activity mask before the next SAP, BVH,
+implicit tree or all-pairs collision pass. Released rows are reusable after
+that boundary. Enable new attachments explicitly.
 
 Use a dedicated model because activation edits collision groups. Apply the
 first mask before capturing a solver step or include the edit in the graph.
 On removal Steel saves each shape's collision group and discards the body's
 contact warm starts and friction anchors. Reinsertion restores the group and
-publishes the new pose. Other articulations retain their history, even in the
-same world. Inactive slots retain their allocated storage. Connect and mimic constraints
-are excluded.
+publishes the new pose. The reinserted tree starts a fresh mass update
+interval, just as it would on its first step. Other articulations retain
+their history and refresh schedule, even in the same world. Inactive slots
+retain their allocated storage. Connect and mimic constraints are excluded.
 
 With experimental sleeping enabled, attaching a local joint wakes both
 endpoint islands before the dynamics solve. Enabled local joints keep

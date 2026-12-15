@@ -25,6 +25,7 @@ def _activate(
     velocities: wp.array[int],
     inserted: wp.array[bool],
     refresh: wp.array[int],
+    phase: wp.array[int],
     fk_valid: wp.array[int],
     changed: wp.array[int],
 ):
@@ -36,6 +37,9 @@ def _activate(
     if changed:
         changed[art] = 1
     refresh[art] = 1
+    if inserted[art]:
+        # Start the new instance on the same factorization cadence as a fresh tree.
+        phase[art] = 0
     fk_valid[art] = 0
     arts[art] = value
     constraints[art] = value
@@ -154,6 +158,7 @@ def apply_membership(solver, state, active):
             solver._dynamics_dof_active,
             solver._slot_inserted,
             solver._mass_update_requested,
+            solver._mass_update_phase,
             solver._fk_id_valid,
             solver._sleeping.changed if solver._sleeping is not None else None,
         ],

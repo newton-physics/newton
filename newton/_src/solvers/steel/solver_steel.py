@@ -4666,14 +4666,15 @@ class SolverSteel(SolverBase, CouplingInterface):
     def set_articulation_activity(self, state: State, active: wp.array[wp.bool]) -> None:
         """Activate or remove prebuilt free bodies and complete articulation templates.
 
-        Call at an edit boundary before SAP, BVH or all-pairs collision. Populate the incoming
+        Call before the next SAP, BVH, implicit tree or all-pairs collision pass. Populate the incoming
         joint coordinates and velocities for reused slots first. Forward kinematics
         publishes them for collision. The model's collision groups are reserved by this
         solver from the first call. Use a dedicated model and rebuild contacts after edits.
-        Only newly activated slots publish poses. Changed articulations request fresh
-        mass factors. Removed bodies lose their anchors and warm starts. Detached
-        local D6 joints require explicit re-enabling. Call before capturing the
-        step, or include this operation in the captured graph.
+        Newly activated slots publish poses and restart their mass update interval.
+        Other articulations keep their refresh schedule. Removed bodies lose
+        their anchors and warm starts. Detached local D6 joints require explicit
+        re-enabling. Call before capturing the step, or include this operation
+        in the captured graph.
         This experimental operation excludes connect and mimic constraints.
 
         Args:

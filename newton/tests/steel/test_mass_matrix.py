@@ -466,6 +466,32 @@ def _run_trajectory(model, solver, num_steps):
     return np.stack(history)
 
 
+def test_reinserted_tree_starts_fresh_interval(test, device):
+    """An inserted arm follows its first trajectory regardless of when the slot became available."""
+    model = _build_model(device, ground=False)
+    solver = SolverSteel(model, update_mass_matrix_interval=4)
+    initial = _make_initial_state(model)
+    control = model.control()
+    first, second = model.state(), model.state()
+    solver.step(initial, first, control, None, DT)
+    solver.step(first, second, control, None, DT)
+    width = len(INITIAL_JOINT_Q)
+    expected = second.joint_qd.numpy()[:width].copy()
+
+    active = wp.array([False, True], dtype=wp.bool, device=device)
+    solver.set_articulation_activity(second, active)
+    solver.step(second, first, control, None, DT)
+    wp.copy(first.joint_q, initial.joint_q, count=width)
+    wp.copy(first.joint_qd, initial.joint_qd, count=width)
+    active.fill_(True)
+    solver.set_articulation_activity(first, active)
+    solver.step(first, second, control, None, DT)
+    solver.step(second, first, control, None, DT)
+    np.testing.assert_array_equal(first.joint_qd.numpy()[:width], expected)
+    # Only the continuously active arm is due for its periodic refresh.
+    np.testing.assert_array_equal(solver._mass_update_mask.numpy(), [0, 1])
+
+
 def test_mass_refresh_cadence_follows_interval(test, device, solve_mode="serial"):
     """Keep eager and captured refresh masks on cadence, including a selected-world reset."""
     model = _build_model(device, ground=False)
@@ -602,6 +628,7 @@ class TestSteelMassUpdateInterval(unittest.TestCase):
 
 
 for _name in (
+    "test_reinserted_tree_starts_fresh_interval",
     "test_mass_refresh_cadence_follows_interval",
     "test_stale_factorization_stays_close_to_interval_one",
     "test_model_change_request_refreshes_a_reuse_step",
