@@ -357,13 +357,13 @@ def test_rod_creep_matches_backward_euler(test, device):
     u = _creep(model, link, newton.solvers.SolverVBD(model, iterations=6), 30, 0.02, load=9.81, **params)
     test.assertGreater(u, 2.0 * 9.81 / (1.0e3 * (1.0 + 4.0)))
 
-    # Repeat the weak-axis check for a rotated rod at a timestep that resolves its axial response.
-    weak_axial = {"stiffness": 1.0, "damping": 0.0, "mass": 0.0025, "tau": 0.1}
-    for ratio, frame, dt in ((0.0, None, 0.1), (2.0, None, 0.1), (2.0, _HELD_FRAME, 0.00625)):
-        with test.subTest(ratio=ratio, dt=dt):
-            model, link = _axial_rod(device, shear_stiffness=9.0e7, gravity=1.0, ratio=ratio, frame=frame, **weak_axial)
-            solver = newton.solvers.SolverVBD(model, iterations=4)
-            _creep(model, link, solver, 1, dt, load=0.0025, ratio=ratio, **weak_axial)
+    # Large shear stiffness can erase the axial tangent with or without relaxation.
+    for ratio, mass, iterations in ((0.0, 0.0025, 4), (5.0, 0.02, 20)):
+        with test.subTest(ratio=ratio):
+            weak = {"stiffness": 1.0, "damping": 0.0, "mass": mass, "tau": 0.1, "ratio": ratio}
+            model, link = _axial_rod(device, gravity=1.0, shear_stiffness=9.0e7, **weak)
+            solver = newton.solvers.SolverVBD(model, iterations=iterations)
+            _creep(model, link, solver, 1, 0.1, load=mass, **weak)
 
 
 def test_rod_relaxation_after_load_reversal(test, device):
@@ -924,17 +924,6 @@ def test_usd_cable_material_authors_relaxation(test, device):
         )
     builder = newton.ModelBuilder()
     newton.solvers.SolverVBD.register_custom_attributes(builder)
-    builder.add_custom_attribute(
-        newton.ModelBuilder.CustomAttribute(
-            name="wildcard",
-            frequency=newton.Model.AttributeFrequency.JOINT,
-            dtype=wp.float32,
-            default=0.0,
-            namespace="test",
-            usd_attribute_name="*",
-            usd_value_transformer=lambda _value, _context: 7.0,
-        )
-    )
     cables = builder.add_usd(stage, return_deformable_results=True)["path_cable_map"]
     bodies, joints = cables["/World/Cable"]
     control_material = builder.add_rod_material(**authored)
@@ -945,7 +934,6 @@ def test_usd_cable_material_authors_relaxation(test, device):
     builder.color()
     model = builder.finalize(device=device)
     test.assertEqual(len(joints), 2)
-    np.testing.assert_array_equal(model.test.wildcard.numpy()[joints], 0.0)
 
     # Give both rods the same bend, twist and axial displacement. Free fall alone would leave the branches unloaded.
     solver = newton.solvers.SolverVBD(model, iterations=2)

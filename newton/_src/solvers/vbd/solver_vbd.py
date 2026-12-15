@@ -218,7 +218,8 @@ def _finalize_rod_history(builder: ModelBuilder, model: Model, attribute: ModelB
         model._set_attribute_spec(spec.key, _RodHistorySpec(spec.frequency, spec.assignment, default=spec.default))
 
 
-# ``NewtonVbdSceneAPI`` settings shared by registration and the solver constructor.
+# ``NewtonVbdSceneAPI`` settings: constructor argument -> (dtype, default, USD attribute name).
+# Read by both ``register_custom_attributes`` and ``SolverVBD.__init__``.
 _SCENE_ATTRIBUTES = {
     "rigid_contact_history": (wp.bool, False, "newton:vbd:rigid:contactHistory"),
     "rigid_joint_linear_ke": (wp.float32, 1.0e5, "newton:vbd:rigid:jointLinearStiffness"),
@@ -1608,14 +1609,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             if has_dahl:
                 self.joint_dahl_eps_max = vbd_attrs.dahl_eps_max
                 self.joint_dahl_tau = vbd_attrs.dahl_tau
-                dahl_eps_max = self._to_numpy(self.joint_dahl_eps_max)[: model.joint_count]
-                dahl_tau = self._to_numpy(self.joint_dahl_tau)[: model.joint_count]
-                active = (dahl_eps_max > 0.0) & (dahl_tau > 0.0)
-                self.enable_dahl_friction = bool(active.any())
-                if self.enable_dahl_friction:
-                    invalid = active & ~(np.isfinite(dahl_eps_max) & np.isfinite(dahl_tau))
-                    if invalid.any() and np.any(self._to_numpy(model.joint_type)[invalid] == JointType.ROD):
-                        raise ValueError("Active Dahl angles on rod joints must be finite.")
+                dahl_eps_max = self._to_numpy(self.joint_dahl_eps_max, dtype=float)
+                dahl_tau = self._to_numpy(self.joint_dahl_tau, dtype=float)
+                self.enable_dahl_friction = bool(np.any((dahl_eps_max > 0.0) & (dahl_tau > 0.0)))
             else:
                 self.joint_dahl_eps_max = wp.zeros(model.joint_count, dtype=float, device=self.device)
                 self.joint_dahl_tau = wp.zeros(model.joint_count, dtype=float, device=self.device)
@@ -2640,14 +2636,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             Register before importing to ignore authored history. Set per-joint initial values
             on the finalized model's history templates before creating States.
 
-        Attributes are declared in the ``vbd`` namespace so they can be authored
-        in scenes. The Dahl attributes are authored in USD as
-        ``newton:vbd:<attr>``; the solver settings above use the names listed there.
+        In the ``vbd`` namespace, USD uses the names listed above for solver
+        settings and ``newton:vbd:<attr>`` for Dahl inputs on joint prims.
+        Relaxation history is runtime State and is ignored on import.
 
-        Dahl friction requires positive, finite per-joint angles
-        ``model.vbd.dahl_eps_max`` and ``model.vbd.dahl_tau``. Both default to zero.
-        If no joint enables Dahl friction at construction, reconstruct the solver
-        after making both angles positive.
+        Dahl rod friction is enabled per joint only where both
+        ``model.vbd.dahl_eps_max`` and ``model.vbd.dahl_tau`` are authored
+        positive; the attributes default to zero. The solver skips Dahl friction
+        entirely when no joint enables it at construction, so reconstruct the
+        solver after making them positive.
 
         Experimental rod material coefficients are authored with
         :meth:`~newton.ModelBuilder.add_rod_material` or on a cable's bound USD material and need

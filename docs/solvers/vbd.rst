@@ -253,15 +253,15 @@ time:
 Apply both material APIs. Use ``newton:curvesTwistRelaxationRatio`` or
 ``newton:curvesStretchRelaxationRatio`` for twist or axial stretch.
 With a ``newton-usd-schemas`` release that does not define these properties,
-declare the relaxation properties as ``custom float4``. For welded cables, see
-:ref:`how a welded cable selects its material and joint attributes
-<usd_cable_joint_attributes>`.
+declare the relaxation properties as ``custom float4``. A welded cable uses the
+first curve's material in sorted prim-path order. The importer warns if
+relaxation coefficients differ across the welded curves.
 
 **Live edits and CUDA graphs.** After editing an enabled model, call
 ``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
 outside CUDA graph capture. The flag covers shared relaxation coefficients
 and joint bindings. Existing graphs replay with the updated coefficients.
-To enable relaxation or Dahl friction that was inactive at solver construction,
+To enable relaxation that was inactive at solver construction,
 create a new :class:`~newton.solvers.SolverVBD` and recapture graphs. If no joint
 had an active relaxation branch at model finalization, also rebuild the model to
 allocate State history. A solver constructed without active relaxation does
@@ -296,15 +296,14 @@ change stays below half a turn per joint between sampled poses and within a
 step. The equilibrium twist spring uses the principal angle.
 
 **Precision.** History uses float64 to retain small changes under preload.
-The body solve uses float32. When shear stiffness is much larger than stretch
-stiffness, stretch can lose accuracy at some rod orientations. A smaller
-timestep can help.
+The body solve uses float32. If shear stiffness greatly exceeds stretch
+stiffness, a rotated rod can lose axial accuracy or diverge. A smaller timestep
+can help.
 
 **Solver support.** Use :class:`~newton.solvers.SolverVBD` with the complete model
 for shared rod materials. Partial views and views that disable bound joints are
 unsupported. :class:`~newton.solvers.experimental.coupled.SolverCoupled` rejects
-models that define a shared rod material, even if no joint uses it. Per-joint
-Dahl inputs remain supported.
+models that define a shared rod material, even if no joint uses it.
 
 See the :ref:`cable examples <vbd-cable-examples>` for runnable examples.
 

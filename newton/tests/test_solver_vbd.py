@@ -5372,10 +5372,6 @@ def _vbd_dahl_detection_requires_positive_values(test, device):
         solver = newton.solvers.SolverVBD(model)
     test.assertTrue(solver.enable_dahl_friction)
 
-    model.vbd.dahl_eps_max.fill_(float("inf"))
-    with test.assertRaisesRegex(ValueError, "Dahl angles.*finite"):
-        newton.solvers.SolverVBD(model)
-
 
 def _rigid_reset_cable_history(test, device):
     """Reset defers the cable tuple, then rebaselines it from the post-reset pose."""

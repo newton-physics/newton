@@ -1,1 +1,1 @@
-Reduce rounding of a `SolverVBD` rod's stretch stiffness next to a much larger shear stiffness.
+Reduce rounding errors in `SolverVBD` rod stretch stiffness when shear stiffness is much larger.

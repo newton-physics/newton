@@ -227,7 +227,7 @@ Deformable Bodies
    compatibility fallbacks for proposal names Newton has already released; using one emits
    a ``DeprecationWarning`` that names its replacement.
 
-   The ``newton-usd-schemas`` package registers Newton's extension schemas,
+   The packaged ``newton-usd-schemas`` 0.9.x dependency registers Newton's extension schemas,
    but not these proposed core deformable APIs. Until AOUSD publishes them, the importer
    discovers their applied-schema tokens and attributes directly; no package upgrade is needed
    for this proposal revision.
@@ -307,7 +307,9 @@ The first release deliberately supports a narrow, predictable set of inputs:
     the relaxation times and the bend, twist and stretch ratios as ``custom float4`` values.
     The importer logs and skips these properties if the base API is missing. An invalid
     component causes the importer to log and skip the entire ``float4``. Other properties
-    still apply.
+    still apply. Import needs no solver registration. To simulate relaxation with VBD,
+    call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before finalizing
+    the model.
   * For surfaces, ``physics:surfaceStretchStiffness`` and
     ``physics:surfaceBendStiffness`` map directly to Newton's isotropic membrane and bending
     modes. An unauthored structural mode is derived independently from the shared isotropic
@@ -607,15 +609,6 @@ directly from the curve; no articulation API schema needs to be applied to it. I
 any member curve authoring self-collision off disables it for the whole graph. A cable joined to
 a rigid body's articulation follows that articulation's setting.
 
-.. _usd_cable_joint_attributes:
-
-Registered :ref:`joint custom attributes <custom_attributes>` authored on a cable
-curve apply to every rod joint generated from that curve. Wildcard attributes,
-which derive their values from joint prims, are not read from curves. A welded
-graph takes these values from its first curve in sorted path order, as it does
-the material, also when that curve authors none, and warns when member curves
-differ.
-
 .. code-block:: python
 
     from newton.selection import DeformableCurveView
@@ -646,9 +639,8 @@ see :ref:`deformable-objects-welded-usd-graphs` for per-curve lookup.
 
 .. note::
 
-   Unregistered solver tuning that is not part of the supported AOUSD schemas or a documented Newton
-   schema extension is not imported; register solver custom attributes before import (see
-   :ref:`custom_attributes`) or supply settings on the builder or model afterward.
+   Solver tuning that is not part of the supported AOUSD schemas or a documented Newton schema
+   extension is not imported; supply it on the builder or model after import.
 
 Reading a deformable bind pose
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1196,8 +1188,7 @@ Custom attributes enable users to:
 
 **Declaration-First Pattern:**
 
-If the attribute is already registered on the builder, skip the scene declaration and
-set its value directly on individual prims. To define an attribute entirely in USD:
+Custom attributes must be declared on the ``PhysicsScene`` prim with metadata before being used on individual prims:
 
 1. **Declare on PhysicsScene**: Define attributes with ``customData`` metadata specifying assignment and frequency
 2. **Assign on individual prims**: Override default values using shortened attribute names
@@ -1222,9 +1213,7 @@ Where:
 
 **Supported Data Types:**
 
-Newton uses the default value on the first ``PhysicsScene`` declaration to choose the
-storage type. For example, use ``custom string newton:label = ""`` for a text label.
-If the declaration has no default value, Newton uses ``wp.float32``.
+The system automatically infers data types from authored USD values. The following table shows the mapping between USD types and Warp types used internally by Newton:
 
 .. list-table:: Custom Attribute Data Types
    :header-rows: 1
@@ -1242,9 +1231,6 @@ If the declaration has no default value, Newton uses ``wp.float32``.
    * - ``int``
      - ``wp.int32``
      - Integer values
-   * - ``string``/``token``
-     - ``str``
-     - Text labels stored as Python strings
    * - ``float2``
      - ``wp.vec2``
      - 2D vectors

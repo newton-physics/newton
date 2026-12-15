@@ -77,8 +77,6 @@ def _normalize_rod_material(values: dict) -> dict:
 
 def _normalize_rod_material_value(name: str, value) -> wp.vec4:
     """Validate and convert the four branch values for one relaxation coefficient."""
-    if name not in ROD_MATERIAL_ATTRIBUTES:
-        raise ValueError(f"Unknown rod material coefficient {name!r}")
     try:
         array = np.asarray(value, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:

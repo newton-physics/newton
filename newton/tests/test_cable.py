@@ -5998,7 +5998,7 @@ def _rod_builder_assembles_topology_and_constitutive_data(test, device):
             wp.vec3(0.0, 0.0, 0.0),
             wp.vec3(1.0, 0.0, 0.0),
             wp.vec3(0.0, 1.0, 0.0),
-            wp.vec3(0.0, 0.0, 3.0),
+            wp.vec3(0.0, 0.0, 1.0),
         ],
         edges=[(0, 1), (0, 2), (0, 3)],
         radius=0.1,
@@ -7051,25 +7051,6 @@ def _quat_between_vectors_robust_antiparallel_kernel(direction: wp.vec3, errors:
 
 
 class TestCable(unittest.TestCase):
-    def test_rod_material_gain_setter_rejects_incompatible_joint(self):
-        """Verify that local rod material-gain assignment rejects incompatible joints."""
-        builder = newton.ModelBuilder()
-        rod = builder.add_joint_rod(-1, builder.add_link())
-        fixed = builder.add_joint_fixed(-1, builder.add_link())
-        stiffnesses = {
-            "stretch_stiffness": 1.0,
-            "shear_stiffness": 1.0,
-            "bend_stiffness": 1.0,
-            "twist_stiffness": 1.0,
-        }
-
-        with self.assertRaisesRegex(ValueError, "expected the six-DOF ROD layout"):
-            builder._set_joint_rod_material_gains(fixed, **stiffnesses)
-
-        builder.joint_dof_dim[rod] = (2, 2)
-        with self.assertRaisesRegex(ValueError, "expected the six-DOF ROD layout"):
-            builder._set_joint_rod_material_gains(rod, **stiffnesses)
-
     def test_rod_material_sharing(self):
         """Share a material across rod joints, remap replica indices, and preserve unassigned roots."""
         builder = newton.ModelBuilder()
@@ -7148,25 +7129,17 @@ class TestCable(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"model\.vbd\.relaxation_twist_reference"):
             batch.finalize(device="cpu")
 
-    def test_rod_material_and_custom_namespace(self):
-        """Collapsing a fixed joint remaps both a custom rod tag and the native material binding."""
+    def test_rod_material_binding_after_collapse(self):
+        """Remap the rod material binding when a fixed joint collapses."""
         builder = newton.ModelBuilder()
-        builder.add_custom_attribute(
-            builder.CustomAttribute(
-                name="tag", namespace="rod", frequency=newton.Model.AttributeFrequency.JOINT, dtype=int
-            )
-        )
         material = builder.add_rod_material(relaxation_time=(0.25, 0.0, 0.0, 0.0))
         parent = builder.add_link()
         fixed = builder.add_joint_fixed(-1, parent)
-        joint = builder.add_joint_rod(
-            parent, builder.add_link(), rod_material_id=material, custom_attributes={"rod:tag": 17}
-        )
+        joint = builder.add_joint_rod(parent, builder.add_link(), rod_material_id=material)
         builder.add_articulation([fixed, joint])
         builder.collapse_fixed_joints()
         model = builder.finalize(device="cpu")
         self.assertEqual(model.joint_count, 1)
-        self.assertEqual(model.rod.tag.numpy()[0], 17)
         self.assertEqual(model.joint_rod_material_id.numpy()[0], material)
         self.assertEqual(model.rod_material_relaxation_time.numpy()[material, 0], 0.25)
 

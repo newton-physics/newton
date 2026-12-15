@@ -475,8 +475,8 @@ class SolverStyle3D(SolverBase):
                 a configuration is combined with legacy keyword options.
             AttributeError: If deformable dynamics are selected for a model with
                 particles and the model is missing Style3D custom attributes.
-            ValueError: If ``dynamics`` contains unsupported flags or an affine body belongs
-                to a rod joint with active stress relaxation.
+            ValueError: If ``dynamics`` contains unsupported flags or affine dynamics
+                advance a body on an enabled rod joint with active stress relaxation.
         """
 
         legacy_options = {

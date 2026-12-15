@@ -4380,12 +4380,12 @@ class ModelBuilder:
         start_arrays = {kind: base + copy_range * counts[kind] for kind, base in bases.items()}
         self._copy_shape_filters(builder, worlds, start_arrays["shape"])
         if builder._joint_rod_bindings:
-            bindings = builder._joint_rod_bindings.copy() if builder is self else builder._joint_rod_bindings
             for joint_start, material_start in zip(
                 start_arrays["joint"].tolist(), start_arrays["rod_material"].tolist(), strict=True
             ):
                 self._joint_rod_bindings.update(
-                    (joint_start + joint, material_start + material) for joint, material in bindings.items()
+                    (joint_start + joint, material_start + material)
+                    for joint, material in builder._joint_rod_bindings.items()
                 )
 
         array_starts = {}
@@ -8274,7 +8274,7 @@ class ModelBuilder:
         Pass the index as ``rod_material_id`` to :meth:`add_rod` or :meth:`add_joint_rod`. Coefficients
         reside in the model's ``rod_material_*`` arrays. Each joint stores its index in
         :attr:`Model.joint_rod_material_id` (-1 for unassigned joints). Each relaxation ratio
-        scales the equilibrium stiffness of its mode.
+        scales the equilibrium stiffness of its mode. Omitted coefficients default to zero.
         Call :meth:`SolverVBD.register_custom_attributes() <newton.solvers.SolverVBD.register_custom_attributes>`
         before finalizing a model with active relaxation.
 
@@ -8290,7 +8290,7 @@ class ModelBuilder:
             stretch_relaxation_ratio: Branch stiffness divided by the joint equilibrium axial stiffness.
 
         Returns:
-            Index of this material in the builder. Omitted coefficients default to zero.
+            Index of this material in the builder.
 
         Raises:
             ValueError: If a coefficient is negative or non-finite, or a relaxation input
