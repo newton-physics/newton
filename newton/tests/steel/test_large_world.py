@@ -591,6 +591,17 @@ class TestSteelLargeWorld(unittest.TestCase):
             )
             links.append(link)
         b.add_articulation(joints)
+        # A separate hinge shares the first color with the floating tree.
+        hinge = b.add_link()
+        b.add_shape_sphere(hinge, radius=0.08)
+        b.add_articulation([b.add_joint_revolute(-1, hinge, axis="Z")])
+        base = b.add_link()
+        tip = b.add_link()
+        for link in (base, tip):
+            b.add_shape_sphere(link, radius=0.08)
+        b.add_articulation([b.add_joint_revolute(-1, base, axis="Y"), b.add_joint_revolute(base, tip, axis="X")])
+        b.add_joint_d6(-1, hinge)
+        b.add_joint_d6(-1, tip)
         for link, x in zip(links, (-0.3, 0.3), strict=True):
             b.add_joint_d6(-1, link, parent_xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
         m = b.finalize(device="cuda:0")
@@ -601,10 +612,16 @@ class TestSteelLargeWorld(unittest.TestCase):
             self.assertEqual(12 in solver._propagation_propagate_kernels, kind == "auto")
             a, z = m.state(), m.state()
             newton.eval_fk(m, a.joint_q, a.joint_qd, a)
-            load = np.zeros((3, 6), dtype=np.float32)
+            first_color = solver._local_joints.schedule[0][2]
+            self.assertEqual(sorted(map(len, first_color.values())), [1, 2] if kind == "auto" else [3])
+            load = np.zeros((6, 6), dtype=np.float32)
+            load[tip, 3] = 0.2
+            load[hinge, 5] = 0.2
             load[0, 1:] = (12.0, 5.0, 1.0, 0.2, -0.1)
             a.body_f.assign(load)
             solver.step(a, z, None, None, 0.01)
+            self.assertAlmostEqual(float(z.body_qd.numpy()[hinge, 5]), 0.0, places=5)
+            self.assertAlmostEqual(float(z.body_qd.numpy()[tip, 3]), 0.0, places=5)
             results.append(np.concatenate((z.joint_qd.numpy(), z.body_qd.numpy().ravel())))
         self.assertGreater(np.linalg.norm(results[0]), 1e-5)
         np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-5)

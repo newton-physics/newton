@@ -607,9 +607,7 @@ class LocalD6:
             for art in sorted({art for i in group for art in resources[i] if art >= 0}):
                 if not plan.is_free_rigid[art] and plan.response_dof_count[art] > 0:
                     trees.setdefault(int(plan.response_dof_count[art]), []).append(art)
-            self.schedule.append(
-                (len(ordered), len(group), {k: wp.array(v, dtype=int, device=m.device) for k, v in trees.items()})
-            )
+            self.schedule.append((len(ordered), len(group), trees))
             ordered.extend(sorted(group, key=lambda i: islands[resources[i][1]]))
         loops = {}
         for i, idx in enumerate(ordered):
@@ -633,6 +631,14 @@ class LocalD6:
 
         self.reactions = wp.empty(len(indices), dtype=_AxisImpulses, device=m.device)
         self.motor = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
+
+    def batch_trees(self, keys: dict[int, int], device: wp.Device) -> None:
+        """Propagate independent trees with compatible kernels together within a color."""
+        for i, (start, count, by_size) in enumerate(self.schedule):
+            trees = {}
+            for size, arts in by_size.items():
+                trees.setdefault(keys[size], []).extend(arts)
+            self.schedule[i] = (start, count, {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()})
 
     def rebind(self, s, state, endpoints=None):
         """Edit endpoints or, without targets, detach joints incident to inactive bodies."""
