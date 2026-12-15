@@ -61,6 +61,9 @@ class TestImportUsdPhysics(unittest.TestCase):
         """Reject imported non-finite contact materials while preserving finite values and shape labels."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
+        if not wp.is_cuda_available():
+            self.skipTest("NewtonSDFCollisionAPI texture SDF build requires CUDA")
+
         stage = Usd.Stage.CreateInMemory()
         UsdGeom.SetStageMetersPerUnit(stage, 1.0)
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -73,6 +76,7 @@ class TestImportUsdPhysics(unittest.TestCase):
             UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
             if path == "/World/Invalid":
                 UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(material, materialPurpose="physics")
+                cube.GetPrim().AddAppliedSchema("NewtonSDFCollisionAPI")
                 kh = cube.GetPrim().CreateAttribute("newton:hydroelasticStiffness", Sdf.ValueTypeNames.Float)
                 kh.Set(1.0e5)
 
@@ -864,6 +868,7 @@ class TestImportUsdPhysics(unittest.TestCase):
         UsdGeom.Xform.Define(stage, "/Prototype")
         cube = UsdGeom.Cube.Define(stage, "/Prototype/Cube")
         UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+        cube.GetPrim().AddAppliedSchema("NewtonCollisionAPI")
         cube.GetPrim().CreateAttribute("newton:contactMargin", Sdf.ValueTypeNames.Float).Set(0.01)
 
         slippery = UsdShade.Material.Define(stage, "/Physics/Slippery")
@@ -1786,6 +1791,7 @@ def Xform "Articulation" (
         stage = Usd.Stage.CreateInMemory()
         stage.GetRootLayer().ImportFromString(usd_content)
         joint_prim = stage.GetPrimAtPath("/Articulation/Joint")
+        joint_prim.AddAppliedSchema("NewtonJointAPI")
         joint_prim.CreateAttribute("newton:limitStiffness", Sdf.ValueTypeNames.Float, custom=True).Set(2500.0)
         joint_prim.CreateAttribute("newton:limitDamping", Sdf.ValueTypeNames.Float, custom=True).Set(100.0)
 
@@ -2674,6 +2680,7 @@ def PhysicsRevoluteJoint "Joint2"
         UsdPhysics.ArticulationRootAPI.Apply(prim1)
         col1 = stage.DefinePrim("/Body1/Collision1", "Cube")
         UsdPhysics.CollisionAPI.Apply(col1)
+        col1.AddAppliedSchema("NewtonCollisionAPI")
         col1.GetAttribute("size").Set(0.2)
         col1.CreateAttribute("mjc:margin", Sdf.ValueTypeNames.Double).Set(0.5)
         col1.CreateAttribute("mjc:gap", Sdf.ValueTypeNames.Double).Set(0.2)
@@ -5133,6 +5140,7 @@ def Xform "Articulation" (
         UsdPhysics.RigidBodyAPI.Apply(child.GetPrim())
 
         joint = UsdPhysics.RevoluteJoint.Define(stage, "/World/Articulation/Joint")
+        joint.GetPrim().AddAppliedSchema("NewtonJointAPI")
         joint.CreateBody0Rel().SetTargets([parent.GetPath()])
         joint.CreateBody1Rel().SetTargets([child.GetPath()])
         joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0))
@@ -5215,6 +5223,7 @@ def Xform "Articulation" (
         root.CreateBody1Rel().SetTargets([parent.GetPath()])
 
         joint = UsdPhysics.SphericalJoint.Define(stage, "/World/Articulation/Joint")
+        joint.GetPrim().AddAppliedSchema("NewtonJointAPI")
         joint.CreateBody0Rel().SetTargets([parent.GetPath()])
         joint.CreateBody1Rel().SetTargets([child.GetPath()])
         joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0))

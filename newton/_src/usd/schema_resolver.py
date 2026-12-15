@@ -60,6 +60,7 @@ class SchemaResolver:
             usd_value_transformer: Optional function to transform the raw value into the format expected by Newton.
             usd_value_getter: Optional function (prim) -> value used instead of reading a single attribute (e.g. to compute gap from contactOffset - restOffset).
             attribute_names: When set, names used for collect_prim_attrs; otherwise [name] is used.
+            owning_schema: Applied API schema required to read this attribute, if any.
         """
 
         name: str
@@ -67,6 +68,7 @@ class SchemaResolver:
         usd_value_transformer: Callable[[Any], Any] | None = None
         usd_value_getter: Callable[[Usd.Prim], Any] | None = None
         attribute_names: Sequence[str] = ()
+        owning_schema: str | None = None
 
     # mapping is a dictionary for known variables in Newton. Its purpose is to map USD attributes to existing Newton data.
     # PrimType -> Newton variable -> Attribute
@@ -118,6 +120,8 @@ class SchemaResolver:
             return None
         spec = self.mapping.get(prim_type, {}).get(key)
         if spec is not None:
+            if spec.owning_schema is not None and not usd.has_applied_api_schema(prim, spec.owning_schema):
+                return None
             if spec.usd_value_getter is not None:
                 v = spec.usd_value_getter(prim)
             else:

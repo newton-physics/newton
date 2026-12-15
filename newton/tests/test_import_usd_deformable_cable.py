@@ -191,6 +191,7 @@ class TestUSDDeformableCable(unittest.TestCase):
                 curves = _add_cable_curve(stage, "/World/Cable", points)
                 curves.CreateCurveVertexCountsAttr([4, 4])
                 if authored is not None:
+                    curves.GetPrim().AddAppliedSchema("NewtonArticulationRootAPI")
                     curves.GetPrim().CreateAttribute("newton:selfCollisionEnabled", Sdf.ValueTypeNames.Bool).Set(
                         authored
                     )
@@ -215,6 +216,7 @@ class TestUSDDeformableCable(unittest.TestCase):
                 stage = self._author_attached_cable_pair(gap=0.0)
                 for path, authored in (("/World/CableA", author_a), ("/World/CableB", author_b)):
                     if authored is not None:
+                        stage.GetPrimAtPath(path).AddAppliedSchema("NewtonArticulationRootAPI")
                         stage.GetPrimAtPath(path).CreateAttribute(
                             "newton:selfCollisionEnabled", Sdf.ValueTypeNames.Bool
                         ).Set(authored)
@@ -243,6 +245,7 @@ class TestUSDDeformableCable(unittest.TestCase):
                 UsdPhysics.CollisionAPI.Apply(plug.GetPrim())
                 points = [(0.1 * i, 0.0, 1.0) for i in range(4)]
                 curves = _add_cable_curve(stage, "/World/Cable", points)
+                curves.GetPrim().AddAppliedSchema("NewtonArticulationRootAPI")
                 curves.GetPrim().CreateAttribute("newton:selfCollisionEnabled", Sdf.ValueTypeNames.Bool).Set(False)
                 _add_physics_attachment(
                     stage,
