@@ -964,13 +964,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         particle_deterministic_max_records = 0
         coupling_deterministic_max_records = 0
         if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED:
-            if model.attachment_particle_body_count > 0:
-                attachment_particles = model.attachment_particle_body_particle.numpy()
-                attachment_records = int(np.bincount(attachment_particles, minlength=model.particle_count).max())
-                particle_deterministic_max_records = max(
-                    particle_deterministic_max_records,
-                    attachment_records,
-                )
             if particle_enable_self_contact:
                 edge_iterations = (
                     particle_edge_contact_buffer_size + NUM_THREADS_PER_COLLISION_PRIMITIVE - 1
@@ -982,11 +975,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 force_records = 2 * edge_iterations + 4 * vertex_iterations
                 if model.shape_count > 0:
                     force_records += 1
-                particle_deterministic_max_records = max(
-                    particle_deterministic_max_records,
-                    truncation_records,
-                    force_records,
-                )
+                particle_deterministic_max_records = max(truncation_records, force_records)
                 coupling_deterministic_max_records = 2 * edge_iterations + 3 * vertex_iterations
         if model.particle_count > 0:
             self._set_module_options(
@@ -997,6 +986,24 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 },
                 module=particle_vbd_kernels,
             )
+            # The spring and attachment kernels emit a fixed number of atomics per
+            # thread, so they need no record bound. They live in their own modules
+            # to keep the self-contact bound above from sizing their record buffers.
+            # Several attachments on one particle need no bound either: the bound
+            # is per target and per thread, and the attachment kernel runs one
+            # thread per attachment.
+            for kernel in (
+                accumulate_spring_force_and_hessian,
+                accumulate_body_particle_attachment_force_and_hessian,
+            ):
+                self._set_module_options(
+                    {
+                        "deterministic": effective_deterministic,
+                        "deterministic_max_records": 0,
+                        "fast_math": enable_fast_math,
+                    },
+                    module=kernel.module,
+                )
         self._set_module_options(
             {
                 "deterministic": effective_deterministic,
