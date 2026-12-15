@@ -9027,6 +9027,7 @@ def compute_propagation_effective_mass_and_rhs(
     dt: float,
     contact_speculative_scale: float,
     propagation_max_constraints: int,
+    temporal: bool,
     # outputs
     propagation_eff_mass_inv: wp.array2d[float],
     propagation_MiJt_a: wp.array3d[float],
@@ -9093,8 +9094,8 @@ def compute_propagation_effective_mass_and_rhs(
     target_velocity = propagation_target_velocity[world, i]
     if row_type == PGS_CONSTRAINT_TYPE_CONTACT:
         phi = propagation_phi[world, i]
-        if phi <= 0.0:
-            # Speculative rows stay rigid so a closing contact reaches the surface.
+        if phi <= 0.0 or temporal:
+            # Temporal sweeps need the split spring weight if a speculative row closes later.
             row_w = contact_w
         if phi < 0.0:
             bias = pgs_beta * phi / dt
@@ -9104,7 +9105,7 @@ def compute_propagation_effective_mass_and_rhs(
         else:
             bias = contact_speculative_scale * phi / dt
         rebound_velocity = propagation_row_rebound_velocity[world, i]
-        if rebound_velocity > 0.0:
+        if rebound_velocity > 0.0 and not temporal:
             relative_incident = (
                 propagation_contact_row_dot(propagation_J_a, propagation_J_b, propagation_body_qd, world, i, ba, bb)
                 - target_velocity
@@ -9112,7 +9113,6 @@ def compute_propagation_effective_mass_and_rhs(
             if contact_restitution_fires(phi, relative_incident, dt):
                 bias = -rebound_velocity
                 restitution_bias = bias
-                # An impact is impulsive, not a spring: keep the rebound exact.
                 row_w = 1.0
     elif row_type == PGS_CONSTRAINT_TYPE_FRICTION:
         bias = propagation_phi[world, i] / dt
@@ -9123,6 +9123,103 @@ def compute_propagation_effective_mass_and_rhs(
             # Regularize against the unsplit diagonal so splitting changes the step, not the fixed point.
             row_w = contact_w * d / (contact_w * d + (1.0 - contact_w) * d_unsplit)
         propagation_row_w[world, i] = row_w
+
+
+@wp.kernel(enable_backward=False)
+def advance_temporal_contacts(
+    counts: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ja: wp.array3d[float],
+    jb: wp.array3d[float],
+    twists: wp.array2d[float],
+    types: wp.array2d[int],
+    targets: wp.array2d[float],
+    bounds: wp.array2d[float],
+    impulses: wp.array2d[float],
+    step: int,
+    dt: float,
+    beta: float,
+    speculative: float,
+    gaps: wp.array2d[float],
+    rebound_speed: wp.array2d[float],
+    rebound: wp.array2d[float],
+    rhs: wp.array2d[float],
+    weights: wp.array2d[float],
+    spring: wp.array2d[float],
+    total: wp.array2d[float],
+):
+    """Advance separation with the preceding sweep's motion, before applying the next load."""
+    w, i = wp.tid()
+    if i >= counts[w]:
+        return
+    if step == 0:
+        total[w, i] = 0.0
+    else:
+        total[w, i] += impulses[w, i]
+    if types[w, i] != PGS_CONSTRAINT_TYPE_CONTACT:
+        return
+    target = targets[w, i]
+    gap = gaps[w, i]
+    bounce = rebound_speed[w, i]
+    speed = float(0.0)
+    if step > 0 or bounce > 0.0:
+        speed = propagation_contact_row_dot(ja, jb, twists, w, i, body_a[w, i], body_b[w, i]) - target
+    if step == 0:
+        spring[w, i] = weights[w, i]
+    else:
+        gap += dt * speed
+        gaps[w, i] = gap
+    rebound[w, i] = 0.0
+    if bounce > 0.0 and contact_restitution_fires(gap, speed, dt):
+        rebound_speed[w, i] = 0.0
+        rebound[w, i] = -bounce
+        weights[w, i] = 1.0
+        rhs[w, i] = -bounce - target
+    elif gap > 0.0:
+        rhs[w, i] = speculative * gap / dt - target
+        weights[w, i] = 1.0
+    else:
+        rhs[w, i] = wp.max(beta * gap / dt, -bounds[w, i]) - target
+        weights[w, i] = spring[w, i]
+
+
+@wp.kernel(enable_backward=False)
+def distribute_free_load(
+    bodies: wp.array[int],
+    owner: wp.array[int],
+    starts: wp.array[int],
+    initial: wp.array[float],
+    predicted: wp.array[float],
+    fraction: float,
+    twists: wp.array2d[float],
+    velocity: wp.array[float],
+):
+    """Divide the predicted free-body velocity increment among contact sweeps."""
+    body = bodies[wp.tid()]
+    start = starts[owner[body]]
+    for k in range(6):
+        change = fraction * (predicted[start + k] - initial[start + k])
+        twists[body, k] += change
+        velocity[start + k] += change
+
+
+@wp.kernel(enable_backward=False)
+def accumulate_temporal_velocity(velocity: wp.array[float], fraction: float, first: bool, average: wp.array[float]):
+    i = wp.tid()
+    term = fraction * velocity[i]
+    if first:
+        average[i] = term
+    else:
+        average[i] += term
+
+
+@wp.kernel(enable_backward=False)
+def finish_temporal_impulses(counts: wp.array[int], impulses: wp.array2d[float], total: wp.array2d[float]):
+    """Include the final sweep after any velocity relaxation."""
+    w, i = wp.tid()
+    if i < counts[w]:
+        total[w, i] += impulses[w, i]
 
 
 @wp.kernel

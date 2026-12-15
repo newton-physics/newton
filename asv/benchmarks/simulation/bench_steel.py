@@ -211,12 +211,12 @@ class SteelLargeWorld:
 class SteelPlankTower:
     """Measure lateral drift of 40 pinwheel layers without sleeping hiding slow motion."""
 
-    params = ["sticky", "latest"]
-    param_names = ["contact_matching"]
+    params = [["sticky", "latest"], [False, True]]
+    param_names = ["contact_matching", "temporal_iterations"]
     timeout = 600
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
-    def track_max_plank_drift(self, contact_matching):
+    def track_max_plank_drift(self, contact_matching, temporal_iterations):
         import newton  # noqa: PLC0415
 
         _require_cuda_graphs()
@@ -245,6 +245,7 @@ class SteelPlankTower:
             solve_mode="colored",
             articulated_contact_response="propagation",
             contact_hertz=240.0,
+            temporal_iterations=temporal_iterations,
             contact_warmstart=True,
             propagation_constraint_max=60000,
         )

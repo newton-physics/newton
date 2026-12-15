@@ -403,6 +403,80 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_allclose(results[1], results[0], atol=2e-5)
         np.testing.assert_allclose(results[1][1::width], 1.0, atol=2e-5)
 
+    def test_temporal_iterations(self):
+        """Compare a spring and free fall to four implicit steps and check the net impulse."""
+        b = newton.ModelBuilder()
+        b.add_ground_plane()
+        for x, height in enumerate((0.099, 1.0)):
+            body = b.add_body(xform=wp.transform(wp.vec3(float(x), 0.0, height), wp.quat_identity()))
+            b.add_shape_sphere(body, radius=0.1)
+        dt = 1 / 120
+        count = 4
+        h = dt / count
+        omega = 2 * np.pi * 20
+        gap, speed = -0.001, 0.0
+        for _ in range(count):
+            speed = (speed - h * (9.81 + omega**2 * gap)) / (1 + h * omega) ** 2
+            gap += speed * h
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                m = b.finalize(device=device)
+                a, z = m.state(), m.state()
+                pipe = newton.CollisionPipeline(m, contact_matching="sticky")
+                contacts = pipe.contacts()
+                pipe.collide(a, contacts)
+                solver = SolverSteel(
+                    m,
+                    articulated_contact_response="propagation",
+                    solve_mode="colored" if device.is_cuda else "serial",
+                    temporal_iterations=True,
+                    contact_hertz=20.0,
+                    iterations=count,
+                    cfm=0.0,
+                )
+                obs = solver.observables({newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
+                solver.step(a, z, None, contacts, dt, observables=obs)
+                np.testing.assert_allclose(z.body_qd.numpy()[:, 2], [speed, -9.81 * dt], atol=2e-6)
+                free_height = 1.0 - 9.81 * h**2 * count * (count + 1) / 2
+                np.testing.assert_allclose(z.body_q.numpy()[:, 2], [0.1 + gap, free_height], atol=1e-7)
+                force = abs(float(obs.contact_f.numpy()[0, 2]))
+                self.assertAlmostEqual(force / m.body_mass.numpy()[0], speed / dt + 9.81, delta=0.001)
+
+    def test_temporal_impact(self):
+        """A speculative contact bounces only on the sweep that reaches the plane."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        cfg = b.ShapeConfig(restitution=0.5, gap=0.01)
+        b.add_ground_plane(cfg=cfg)
+        body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.105), wp.quat_identity()))
+        b.add_shape_sphere(body, radius=0.1, cfg=cfg)
+        dt = 1 / 120
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                m = b.finalize(device=device)
+                a, z = m.state(), m.state()
+                a.joint_qd.assign([0.0, 0.0, -1.0, 0.0, 0.0, 0.0])
+                newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+                pipe = newton.CollisionPipeline(m, contact_matching="sticky")
+                contacts = pipe.contacts()
+                pipe.collide(a, contacts)
+                self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 1)
+                solver = SolverSteel(
+                    m,
+                    articulated_contact_response="propagation",
+                    solve_mode="colored" if device.is_cuda else "serial",
+                    temporal_iterations=True,
+                    contact_hertz=20.0,
+                    iterations=4,
+                    velocity_iterations=1,
+                    contact_warmstart=True,
+                    cfm=0.0,
+                )
+                obs = solver.observables({newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=contacts)
+                solver.step(a, z, None, contacts, dt, observables=obs)
+                self.assertAlmostEqual(abs(obs.contact_f.numpy()[0, 2]) * dt / m.body_mass.numpy()[0], 1.5, delta=2e-6)
+                self.assertAlmostEqual(z.body_qd.numpy()[0, 2], 0.5, delta=2e-6)
+                self.assertAlmostEqual(z.body_q.numpy()[0, 2], 0.105 - dt / 4, delta=1e-6)
+
     def test_frequency_response(self):
         """Match the unsplit frequency law across different masses and timesteps."""
         b = newton.ModelBuilder()
@@ -437,6 +511,22 @@ class TestSteelLargeWorld(unittest.TestCase):
         solver.step(a, z, None, contacts, dt)
         expected = (0.001 / dt - 9.81 * dt) / 6
         np.testing.assert_allclose(z.body_qd.numpy()[:, 2], expected, atol=2e-6)
+
+        # A final velocity pass does not relax the intermediate temporal sweeps.
+        heights = []
+        for relax in (0, 1):
+            solver = SolverSteel(
+                m,
+                articulated_contact_response="propagation",
+                contact_hertz=1000.0,
+                temporal_iterations=True,
+                iterations=4,
+                velocity_iterations=relax,
+                cfm=0.0,
+            )
+            solver.step(a, z, None, contacts, dt)
+            heights.append(z.body_q.numpy()[:, 2].copy())
+        np.testing.assert_array_equal(*heights)
 
         # Twelve substeps still share one contact sample. Frequencies above
         # twice the sample rate should give the same motion as the cap.

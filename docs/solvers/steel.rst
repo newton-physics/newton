@@ -125,6 +125,32 @@ the expected compression under gravity is approximately
 keeping the requested frequency fixed. The default ``None`` preserves Steel's
 existing contact law.
 
+Temporal contact iterations
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a tall stack, try ``temporal_iterations=True`` with ``contact_hertz``
+and ``articulated_contact_response="propagation"``. With four iterations
+each biased sweep advances contact separation by a quarter of the
+substep. Steel divides the free-body load across the sweeps, applies
+the preceding contact impulses as a warm start, and integrates the mean
+velocity. The final velocity includes any velocity-only relaxation.
+Contact forces account for all sweeps of the last substep.
+
+The sweeps share collision geometry, joint factorization and Jacobians.
+Articulated loads and joint targets keep their substep timing. Keep enough
+substeps for moving mechanisms and check joint errors before reducing
+the count. Use ``contact_matching="sticky"`` on the collision pipeline
+and ``contact_warmstart=True`` on the solver to carry contact history
+across collision samples. Neither setting is required within a substep.
+
+This experimental mode requires propagation for all contacts, interleaved
+rows, friction in every sweep and no contact torsion. Set
+``propagation_same_articulation_rows=True`` for multi-link trees.
+One iteration keeps the ordinary solve. The default is off.
+
+Speculative contacts
+~~~~~~~~~~~~~~~~~~~~
+
 For large piles of free bodies with point friction (``friction_anchor_beta=0.0``),
 ``contact_gap_gate="adaptive"`` can reduce work when collision detection reports
 many separated pairs. Each step Steel estimates surface travel from current
