@@ -344,8 +344,9 @@ class ParticleStateCache:
 
         self.tile_shape = np.rint(np.asarray(pool.pool_size) / self.tile_size).astype(int)
         # Tile range each world's pool may occupy, shape (world_count, 2).
-        tile_lower = np.ceil(bounds[:, 0, :2] / self.tile_size).astype(int)
-        tile_upper = np.floor(bounds[:, 1, :2] / self.tile_size).astype(int) - self.tile_shape
+        limits = pool.surface_limits  # (world_count, 4)
+        tile_lower = np.ceil(limits[:, :2] / self.tile_size).astype(int)
+        tile_upper = np.floor(limits[:, 2:] / self.tile_size).astype(int) - self.tile_shape
         if np.any(tile_upper < tile_lower):
             raise ValueError("Each surface must contain at least one full tile-aligned particle pool")
         extent = np.max(np.abs(bounds[:, :, :2])) / self.tile_size + np.max(self.tile_shape) + 2
@@ -434,6 +435,7 @@ class ParticleStateCache:
         self.live.plastic = material.particle_Jp
         self.live.stress = material.particle_stress
         self.live.transform = material.particle_transform
+        self.flags.zero_()
         wp.launch(
             compute_tile_begins,
             dim=pool.tracked_bodies.shape,
@@ -444,11 +446,12 @@ class ParticleStateCache:
                 self.tile_lower,
                 self.tile_upper,
                 pool.patch_centers,
+                self.prev_begins,
                 self.tile_begins,
+                self.flags,
             ],
             device=self.device,
         )
-        self.flags.zero_()
         wp.launch(
             plan_transitions,
             dim=count,
@@ -577,6 +580,7 @@ class ParticleStateCache:
                 pool.particle_is_dynamic,
                 pool.particle_reset_positions,
                 pool.particle_inv_mass,
+                state.particle_f,
                 self.fresh,
                 self.flags,
                 self.errors,
@@ -609,6 +613,7 @@ class ParticleStateCache:
                 pool.particle_is_dynamic,
                 pool.particle_reset_positions,
                 pool.particle_inv_mass,
+                state.particle_f,
                 pool.surface_miss_count,
                 self.slot_capacity,
                 self.slot_bump,

@@ -32,15 +32,14 @@ def _set_world_dynamic_mass(
     particle_world: wp.array[int],
     selected: wp.array[wp.bool],
     density: wp.array[float],
-    radius: wp.array[float],
+    radius: float,
     dynamic_mass: wp.array[float],
 ):
-    """Store the mass [kg] given to dynamic particles of the selected worlds."""
+    """Store the mass [kg] given to generated particles of radius ``radius`` [m] in the selected worlds."""
     i = wp.tid()
     world = particle_world[i]
     if selected[world]:
-        r = radius[i]
-        dynamic_mass[i] = density[world] * (8.0 * r * r * r)
+        dynamic_mass[i] = density[world] * (8.0 * radius * radius * radius)
 
 
 def surface_meshes_from_shapes(model: newton.Model, shape_ids: Sequence[int]) -> list[wp.Mesh]:
@@ -136,6 +135,10 @@ class CachedParticleStreaming:
     they were never visited. Spare simulation slots hold no sand until a tile needs them. A world that holds
     no particles has no pool.
 
+    The record store, the tile table and the simulation slots have fixed sizes. When one of them is full,
+    the sand that cannot be stored or loaded is dropped and :meth:`check_status` raises. Discard the rollout
+    and increase the capacity; a reset of the world clears its store.
+
     .. experimental::
 
         Standalone Z-up PIC with grid contacts and grid strain. The helper owns the model's particle masses,
@@ -221,7 +224,7 @@ class CachedParticleStreaming:
         indices = np.asarray(body_indices, dtype=np.int32)
         if indices.ndim == 1:
             indices = indices[:, None]
-        if indices.ndim != 2 or indices.shape[0] != world_count or np.any(indices[:, 0] < 0):
+        if indices.ndim != 2 or indices.shape[0] != world_count or indices.shape[1] == 0 or np.any(indices[:, 0] < 0):
             raise ValueError("Particle streaming needs at least one tracked body index per world.")
         if np.any((indices[:, 1:] >= 0) & (indices[:, :-1] < 0)):
             raise ValueError("A world with fewer tracked bodies pads its row of body indices with -1 at the end only.")
@@ -290,8 +293,11 @@ class CachedParticleStreaming:
             limits = np.asarray(world_bounds, dtype=np.float32)
             if limits.shape != (world_count, 4) or np.any(limits[:, 2:] - limits[:, :2] < np.asarray(self.pool_size)):
                 raise ValueError("World bounds need one rectangle per world that is at least as large as the pool.")
+        self.surface_limits = limits
         self.surface_center = wp.array(0.5 * (limits[:, :2] + limits[:, 2:]), dtype=wp.vec2, device=device)
         self.surface_size = wp.array(limits[:, 2:] - limits[:, :2], dtype=wp.vec2, device=device)
+        if not all(math.isfinite(v) and v > 0.0 for v in (settle_time_s, settle_speed, settle_dt)):
+            raise ValueError("Settling time, speed limit and time step must be positive and finite.")
         self.tile_template = np.asarray(tile_template, dtype=np.float32)
         self.tile_radius = float(tile_radius)
         self.particle_cache = ParticleStateCache(
@@ -434,7 +440,7 @@ class CachedParticleStreaming:
         wp.launch(
             _set_world_dynamic_mass,
             dim=self.model.particle_count,
-            inputs=[self.particle_world, world_mask, density, self.model.particle_radius],
+            inputs=[self.particle_world, world_mask, density, self.tile_radius],
             outputs=[self.particle_dynamic_mass],
             device=self.model.device,
         )

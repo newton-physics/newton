@@ -214,7 +214,7 @@ def test_streaming_recycles_only_leaving_sites(test, device):
 
 
 def test_cached_streaming_restores_left_sand(test, device):
-    """Sand that a cached pool leaves comes back with its history; newly reached ground is generated."""
+    """Restore the sand a cached pool left with its history and generate newly reached ground."""
     tile, depth, radius = 0.2, 0.1, 0.025
     lattice = np.arange(radius, tile, 2.0 * radius)
     template = np.array([(x, y, z) for x in lattice for y in lattice for z in (-0.075, -0.025)], dtype=np.float32)
@@ -267,6 +267,10 @@ def test_cached_streaming_restores_left_sand(test, device):
         # a row of anchors is padded at its end only
         with test.assertRaisesRegex(ValueError, "at the end only"):
             make_pool(body_indices=[[0, -1, 0]])
+        with test.assertRaisesRegex(ValueError, "at least one tracked body"):
+            make_pool(body_indices=[[]])
+        with test.assertRaisesRegex(ValueError, "Settling time"):
+            make_pool(settle_dt=0.0)
 
     model, state, pool = make_pool()
     # no pool is placed before the first update
@@ -289,7 +293,6 @@ def test_cached_streaming_restores_left_sand(test, device):
     def window():
         return model.particle_mass.numpy() > 0.0
 
-    # mark the window's sand, move so that half of it leaves the pool, and come back
     state.mpm.particle_Jp.assign(np.where(window(), 0.7, 1.0).astype(np.float32))
     revision = pool.resting_revision
     move(2.0 * tile)
@@ -319,7 +322,6 @@ def test_cached_streaming_restores_left_sand(test, device):
     np.testing.assert_array_equal(marked & loaded(), window())
     test.assertEqual(int(loaded().sum()), tiles_per_pool * len(template))
 
-    # a reset forgets the history
     pool.reset()
     move(0.0)
     test.assertFalse(np.isclose(state.mpm.particle_Jp.numpy()[loaded()], 0.7).any())
@@ -362,6 +364,21 @@ def test_cached_streaming_restores_left_sand(test, device):
         with test.assertRaisesRegex(ValueError, "Unknown cached particle properties"):
             make_pool(["velocity"])
 
+    with test.subTest("forces of reused slots"):
+        model, state, pool = make_pool()
+        move(0.0)
+        state.particle_f.fill_(wp.vec3(1.0, 0.0, 0.0))
+        move(6.0 * tile)
+        np.testing.assert_array_equal(state.particle_f.numpy()[loaded()], 0.0)
+
+    with test.subTest("world bounds"):
+        # the only tile-aligned pool inside this rectangle spans 0.2 m to 1.0 m along x
+        model, state, pool = make_pool(world_bounds=[(0.1, -0.5, 1.1, 0.5)])
+        move(0.0)
+        x = state.particle_q.numpy()[loaded()][:, 0]
+        test.assertGreaterEqual(float(x.min()), 0.2)
+        test.assertLessEqual(float(x.max()), 1.0)
+
     with test.subTest("solver steps"):
         # the solver follows the paged masses, radii and flags through the notification, also in a captured graph
         model, state, pool = make_pool()
@@ -378,7 +395,7 @@ def test_cached_streaming_restores_left_sand(test, device):
 
         step()
         graph = None
-        if wp.get_device(device).is_cuda:
+        if wp.get_device(device).is_cuda and wp.is_mempool_enabled(device) and wp.is_conditional_graph_supported():
             with wp.ScopedCapture(device) as capture:
                 step()
             graph = capture.graph
@@ -397,7 +414,7 @@ def test_cached_streaming_restores_left_sand(test, device):
 
 
 def test_streaming_places_sand_on_each_worlds_shapes(test, device):
-    """With surface shapes, each world's pool rests on the test bed of its own world."""
+    """Place each world's pool on the surface shapes of its own world."""
     tile, radius = 0.2, 0.025
     lattice = np.arange(radius, tile, 2.0 * radius)
     template = np.array([(x, y, z) for x in lattice for y in lattice for z in (0.025, 0.075)], dtype=np.float32)
