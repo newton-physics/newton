@@ -3164,9 +3164,9 @@ class NarrowPhase:
                 deterministic=deterministic,
                 group_reduction=_group_reduction,
             )
-        self.mesh_triangle_contacts_to_reducer_kernel = None
+        self._mesh_triangle_contacts_to_reducer_kernel = None
         if self.reduce_contacts and (has_meshes or has_heightfields):
-            self.mesh_triangle_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(
+            self._mesh_triangle_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(
                 enable_heightfields=has_heightfields,
             )
             # Global contact reducer uses hardcoded BETA_THRESHOLD (0.1mm) same as shared-memory reduction
@@ -4072,7 +4072,7 @@ class NarrowPhase:
 
                 # Mesh/heightfield-triangle contacts → same global reducer
                 wp.launch(
-                    kernel=self.mesh_triangle_contacts_to_reducer_kernel,
+                    kernel=self._mesh_triangle_contacts_to_reducer_kernel,
                     dim=self.total_num_threads,
                     inputs=[
                         shape_types,
