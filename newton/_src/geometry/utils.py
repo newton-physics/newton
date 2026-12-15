@@ -23,6 +23,9 @@ from .types import (
     Mesh,
 )
 
+# Finite reach used for unbounded plane collision bounds [m].
+_INFINITE_PLANE_EXTENT = wp.constant(1.0e6)
+
 
 def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | None) -> float:
     """
@@ -62,7 +65,7 @@ def compute_shape_radius(geo_type: int, scale: Vec3, src: Mesh | Heightfield | N
         if abs(scale[0]) > 0.0 and abs(scale[1]) > 0.0:
             return float(np.linalg.norm(np.abs(np.asarray(scale)))) * 0.5
         else:
-            return 1.0e6
+            return _INFINITE_PLANE_EXTENT
     elif geo_type == GeoType.HFIELD:
         # Heightfield bounding sphere centered at the shape origin.
         # X/Y are symmetric ([-hx, +hx], [-hy, +hy]), but Z spans [min_z, max_z]
