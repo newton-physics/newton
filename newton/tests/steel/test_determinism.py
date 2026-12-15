@@ -114,6 +114,7 @@ def test_crba_fill_par_dof_is_batch_invariant(test, device):
         wp.array(np.tile(inertia, (n, 1, 1)), dtype=wp.spatial_matrix, device=device),
         wp.array(np.arange(n, dtype=np.int32), dtype=wp.int32, device=device),
         dof_count,
+        wp.zeros(n * dof_count, dtype=float, device=device),
     ]
 
     reference = None

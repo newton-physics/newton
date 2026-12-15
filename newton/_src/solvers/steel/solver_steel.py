@@ -120,7 +120,6 @@ from .kernels import (
     allocate_physx_drive_slots,
     allocate_rigid_velocity_limit_slots,
     allocate_world_contact_slots,
-    apply_augmented_mass_diagonal_grouped,
     apply_free_root_damping,
     apply_free_root_transport_to_predictor,
     apply_free_root_velocity_corrections,
@@ -240,7 +239,6 @@ from .kernels import (
     rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
     scale_shape_friction,
-    scatter_augmented_drive_dof_K,
     scatter_qdd_from_groups,
     snapshot_contact_warmstart,
     snapshot_dense_contact_row_start,
@@ -603,7 +601,6 @@ def _check_int32_index_range(
     tree_joints: int = 0,
     tree_dofs: int = 0,
     tree_world_bodies: int = 0,
-    augmented_rows: int = 0,
 ) -> None:
     """Raise :class:`ValueError` if a buffer or launch that Steel indexes with 32-bit integers would overflow.
 
@@ -633,7 +630,6 @@ def _check_int32_index_range(
         tree_joints: Joints of the propagation tree buffers.
         tree_dofs: DOFs of the propagation tree buffers.
         tree_world_bodies: Tree bodies of the largest world, the width of the propagation body lists.
-        augmented_rows: Articulations x DOFs of the largest articulation, the augmented drive rows.
     """
     worlds = int(worlds)
     dense_rows = int(dense_rows)
@@ -694,11 +690,6 @@ def _check_int32_index_range(
             "propagation tree buffers (bodies x 36)",
             max(int(tree_bodies) * 36, int(tree_joints) * 36, int(tree_dofs) * 6, worlds * int(tree_world_bodies)),
             "the bodies per world",
-        ),
-        (
-            "augmented drive rows (articulations x DOFs of the largest articulation)",
-            int(augmented_rows),
-            "the DOFs per articulation",
         ),
     )
     for buffer, count, option in extents:
@@ -3760,15 +3751,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._tree_plan is not None
             else ()
         )
-        # The cooperative drive pass splits each articulation's joints into chunks of its lanes.
-        self._tree_max_joints = ()
-        if self._tree_plan is not None:
-            starts = model.articulation_start.numpy()
-            ends = self._articulation_joint_end.numpy()
-            self._tree_max_joints = tuple(
-                int(np.max(ends[arts] - starts[arts]))
-                for arts in (group.articulations.numpy() for group in self._tree_plan.groups)
-            )
         self._temporal_iterations = bool(temporal_iterations)
         self._setup_propagation(model)
         if self._temporal_iterations and (
@@ -7063,7 +7045,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._sparse_Linv = wp.zeros((group_count, factor_plan.nonzero_count), dtype=wp.float32, device=device)
         self._sparse_mass_matrix_status = wp.zeros(group_count, dtype=wp.int32, device=device)
         self._sparse_mass_matrix_scratch = wp.empty((group_count, size), dtype=wp.float32, device=device)
-        self._sparse_drive_dof_K = wp.zeros(max(model.joint_dof_count, 1), dtype=wp.float32, device=device)
         shape = (self._world_count, self._articulation_constraint_max, max_support)
         self._sparse_row_dof = wp.empty(shape, dtype=wp.int32, device=device)
         self._sparse_row_factor = wp.empty(shape, dtype=wp.float32, device=device)
@@ -7413,7 +7394,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             tree_joints=max(model.joint_count, 1) if propagation else 0,
             tree_dofs=max(model.joint_dof_count, 1) if propagation else 0,
             tree_world_bodies=self._max_propagation_bodies if propagation else 0,
-            augmented_rows=model.articulation_count * self._articulation_max_dofs if model.joint_count else 0,
         )
 
     def _allocate_common_buffers(self, model):
@@ -7466,17 +7446,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         self._articulation_origin = wp.zeros((model.articulation_count,), dtype=wp.vec3, device=model.device)
 
-        max_dofs = self._articulation_max_dofs
-        if max_dofs == 0:
-            return
-
-        device = model.device
-        articulation_count = model.articulation_count
-        total_rows = articulation_count * max_dofs
-
-        self._aug_row_counts = wp.zeros((articulation_count,), dtype=wp.int32, device=device)
-        self._aug_row_dof_index = wp.zeros((total_rows,), dtype=wp.int32, device=device)
-        self._aug_row_K = wp.zeros((total_rows,), dtype=wp.float32, device=device)
+        # Every tree DOF has at most one implicit drive and damping term.
+        self._drive_dof_K = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
 
     def _allocate_buffers(self, model):
         """Allocate per-group mass-matrix and response buffers and per-contact row bookkeeping."""
@@ -7735,11 +7706,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._inverse_cholesky_kernels_by_size = {}
         self._inverse_lower_kernels_by_size = {}
         self._init_paired_response_kernels(model)
-        self._fused_drive_dof_K = (
-            wp.zeros(max(model.joint_dof_count, 1), dtype=wp.float32, device=model.device)
-            if self._crba_source_dof_by_size
-            else None
-        )
         for size in self._size_groups:
             # Sparse and diagonal mass matrices need no dense factorization, solve or response kernels.
             dense = size != self._sparse_mass_matrix_size and not self._execution_plan.use_diagonal_mass(size)
@@ -10312,7 +10278,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         explicit part ``u0`` of each drive, clamped to :attr:`~newton.Model.joint_effort_limit`
         (an actuator-only clamp, as MuJoCo's ``actuatorfrcrange`` and PhysX's drive
         ``maxForce``). The implicit drive part plus ``dt * max(joint_damping, 0)`` is stored in
-        ``aug_row_K`` and added to the mass-matrix diagonal by :meth:`_stage1_crba`. With
+        ``_drive_dof_K`` and added to the mass-matrix diagonal by :meth:`_stage1_crba`. With
         ``drive_mode="rows"`` only passive damping contributes to this diagonal; drive rows are solved
         with the constraints. Passive damping uses ``dynamics_qd``, after velocity-limit
         prescaling; actuator drives retain their input-state velocity.
@@ -10350,14 +10316,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._tree_plan is not None:
             self._launch_tree_tau(tau_inputs, state_aug)
             if self._articulation_max_dofs > 0:
-                for group, max_joints in zip(self._tree_plan.groups, self._tree_max_joints, strict=True):
+                for group in self._tree_plan.groups:
                     per_warp = 32 // group.lanes
                     wp.launch(
                         _get_tree_augmented_drives_kernel(group.lanes),
                         dim=((group.articulation_count + per_warp - 1) // per_warp, 32),
                         inputs=[
                             group.articulation_count,
-                            max_joints,
                             group.articulations,
                             model.articulation_start,
                             self._articulation_joint_end,
@@ -10377,12 +10342,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                             model.joint_target_q_start,
                             control.joint_target_qd,
                             model.joint_effort_limit,
-                            self._articulation_max_dofs,
                             dt,
                             self._drive_stiffness_theta,
                             self._dynamics_art_active,
                         ],
-                        outputs=[self._aug_row_counts, self._aug_row_dof_index, self._aug_row_K, state_aug._joint_tau],
+                        outputs=[self._drive_dof_K, state_aug._joint_tau],
                         block_dim=32,
                         device=model.device,
                     )
@@ -10403,16 +10367,13 @@ class SolverSteel(SolverBase, CouplingInterface):
                     model.joint_target_q_start,
                     control.joint_target_qd,
                     model.joint_effort_limit,
-                    self._articulation_max_dofs,
                     dt,
                     self._drive_stiffness_theta,
                     self._dynamics_art_active,
                 ],
                 outputs=[
                     state_aug._body_ft_s,
-                    self._aug_row_counts,
-                    self._aug_row_dof_index,
-                    self._aug_row_K,
+                    self._drive_dof_K,
                     state_aug._joint_tau,
                 ],
                 block_dim=self._serial_kernel_block_dim,
@@ -10654,26 +10615,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                     state_aug._body_I_s if size in self._free_body_inertia_sizes else self._body_I_c,
                     self._group_to_art[size],
                     size,
+                    self._drive_dof_K,
                 ],
                 outputs=[self._H_by_size[size]],
                 device=model.device,
                 block_dim=128,
-            )
-            wp.launch(
-                apply_augmented_mass_diagonal_grouped,
-                dim=n_arts,
-                inputs=[
-                    self._group_to_art[size],
-                    self._articulation_dof_start,
-                    size,
-                    self._articulation_max_dofs,
-                    self._mass_update_mask,
-                    self._aug_row_counts,
-                    self._aug_row_dof_index,
-                    self._aug_row_K,
-                ],
-                outputs=[self._H_by_size[size]],
-                device=model.device,
             )
         self._mass_update_requested.zero_()
 
@@ -10774,7 +10720,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Store the per-DOF inverse mass of the sparse-diagonal group's articulations due for a refresh."""
         model = self.model
         n_arts = self._n_arts_by_size[size]
-        self._scatter_drive_dof_K(size)
         wp.launch(
             compute_compact_diagonal_inverse_mass,
             dim=n_arts * size,
@@ -10788,30 +10733,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._group_to_art[size],
                 self._crba_dof_joint_offset_by_size[size],
                 self._R_by_size[size],
-                self._fused_drive_dof_K,
+                self._drive_dof_K,
                 size,
             ],
             outputs=[self._diagonal_inverse_mass],
             device=model.device,
-        )
-
-    def _scatter_drive_dof_K(self, size: int) -> None:
-        """Write the implicit drive stiffness of the group's DOFs due for a mass refresh to ``_fused_drive_dof_K``."""
-        wp.launch(
-            scatter_augmented_drive_dof_K,
-            dim=self._n_arts_by_size[size],
-            inputs=[
-                self._group_to_art[size],
-                self._articulation_dof_start,
-                size,
-                self._articulation_max_dofs,
-                self._mass_update_mask,
-                self._aug_row_counts,
-                self._aug_row_dof_index,
-                self._aug_row_K,
-            ],
-            outputs=[self._fused_drive_dof_K],
-            device=self.model.device,
         )
 
     def _launch_fused_crba_cholesky(self, state_aug: State, size: int) -> bool:
@@ -10822,7 +10748,6 @@ class SolverSteel(SolverBase, CouplingInterface):
             return False
         model = self.model
         n_arts = self._n_arts_by_size[size]
-        self._scatter_drive_dof_K(size)
         inertia = state_aug._body_I_s if size in self._free_body_inertia_sizes else self._body_I_c
         common = [
             model.articulation_start,
@@ -10839,7 +10764,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.launch(
                 warp,
                 dim=n_arts * 32,
-                inputs=[n_arts, *common, self._crba_lower_schedule_by_size[size], 1, self._fused_drive_dof_K],
+                inputs=[n_arts, *common, self._crba_lower_schedule_by_size[size], 1, self._drive_dof_K],
                 outputs=[self._L_by_size[size]],
                 block_dim=_CRBA_CHOLESKY_WARPS_PER_BLOCK * 32,
                 device=model.device,
@@ -10848,7 +10773,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.launch_tiled(
                 tiled,
                 dim=[n_arts],
-                inputs=[*common, self._crba_source_dof_by_size[size], 1, self._fused_drive_dof_K],
+                inputs=[*common, self._crba_source_dof_by_size[size], 1, self._drive_dof_K],
                 outputs=[self._L_by_size[size]],
                 block_dim=self._tile_threads,
                 device=model.device,
@@ -10859,23 +10784,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Assemble and factor the sparse mass matrices of articulations due for a refresh."""
         model = self.model
         n_arts = self._n_arts_by_size[size]
-        if self._articulation_max_dofs > 0:
-            wp.launch(
-                scatter_augmented_drive_dof_K,
-                dim=n_arts,
-                inputs=[
-                    self._group_to_art[size],
-                    self._articulation_dof_start,
-                    size,
-                    self._articulation_max_dofs,
-                    self._mass_update_mask,
-                    self._aug_row_counts,
-                    self._aug_row_dof_index,
-                    self._aug_row_K,
-                ],
-                outputs=[self._sparse_drive_dof_K],
-                device=model.device,
-            )
         wp.launch(
             self._crba_sparse_factor_kernel,
             dim=n_arts * 32,
@@ -10888,7 +10796,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 state_aug._joint_S_s,
                 self._body_I_c,
                 self._R_by_size[size],
-                self._sparse_drive_dof_K,
+                self._drive_dof_K,
                 self._sparse_mass_matrix_indices,
             ],
             outputs=[self._sparse_Linv, self._sparse_mass_matrix_status],
@@ -13835,10 +13743,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             factor_terms = [
                 self._propagation_joint_S_flat,
                 self._joint_armature_device,
-                self._articulation_max_dofs,
-                self._aug_row_counts,
-                self._aug_row_dof_index,
-                self._aug_row_K,
+                self._drive_dof_K,
                 self._body_I_m,
                 state_aug._body_q_com,
                 self._propagation_body_com_rel,
@@ -22023,16 +21928,8 @@ def _get_factor_propagation_tree_revolute_kernel(
         }
         if (has_dof && lane == 0) {
             float d_value = d_part + joint_armature.data[gdof];
-            const int aug_count = aug_row_counts.data[art];
-            for (int aug_i = 0; aug_i < aug_count; ++aug_i) {
-                const int row_index = art * max_dofs + aug_i;
-                if (aug_row_dof_index.data[row_index] == gdof) {
-                    const float K = aug_row_K.data[row_index];
-                    if (K > 0.0f) {
-                        d_value += K;
-                    }
-                }
-            }
+            const float K = drive_dof_K.data[gdof];
+            if (K > 0.0f) d_value += K;
             if (d_value <= 1.0e-12f) {
                 d_value = 1.0e-12f;
             }
@@ -22170,7 +22067,7 @@ def _get_factor_propagation_tree_revolute_kernel(
                 propagation_tree_U.data[(dof_start + a) * 6 + r] = u_val;
             }
             __syncwarp(mask);
-            // D = S^T U (+ armature and aug-row stiffness on the diagonal).
+            // D = S^T U (+ armature and drive stiffness on the diagonal).
             for (int elem = lane; elem < dc * dc; elem += 32) {
                 const int a = elem / dc;
                 const int b = elem - a * dc;
@@ -22181,16 +22078,8 @@ def _get_factor_propagation_tree_revolute_kernel(
                 }
                 if (a == b) {
                     value += joint_armature.data[dof_start + a];
-                    const int aug_count = aug_row_counts.data[art];
-                    for (int aug_i = 0; aug_i < aug_count; ++aug_i) {
-                        const int row_index = art * max_dofs + aug_i;
-                        if (aug_row_dof_index.data[row_index] == dof_start + a) {
-                            const float K = aug_row_K.data[row_index];
-                            if (K > 0.0f) {
-                                value += K;
-                            }
-                        }
-                    }
+                    const float K = drive_dof_K.data[dof_start + a];
+                    if (K > 0.0f) value += K;
                 }
                 s_D_root[a * 6 + b] = value;
             }
@@ -22276,10 +22165,7 @@ def _get_factor_propagation_tree_revolute_kernel(
         joint_qd_start: wp.array[int],
         propagation_joint_S_flat: wp.array2d[float],
         joint_armature: wp.array[float],
-        max_dofs: int,
-        aug_row_counts: wp.array[int],
-        aug_row_dof_index: wp.array[int],
-        aug_row_K: wp.array[float],
+        drive_dof_K: wp.array[float],
         body_I_m: wp.array[wp.spatial_matrix],
         body_q_com: wp.array[wp.transform],
         propagation_body_com_rel: wp.array2d[float],
@@ -22297,10 +22183,7 @@ def _get_factor_propagation_tree_revolute_kernel(
         joint_qd_start: wp.array[int],
         propagation_joint_S_flat: wp.array2d[float],
         joint_armature: wp.array[float],
-        max_dofs: int,
-        aug_row_counts: wp.array[int],
-        aug_row_dof_index: wp.array[int],
-        aug_row_K: wp.array[float],
+        drive_dof_K: wp.array[float],
         body_I_m: wp.array[wp.spatial_matrix],
         body_q_com: wp.array[wp.transform],
         propagation_body_com_rel: wp.array2d[float],
@@ -22319,10 +22202,7 @@ def _get_factor_propagation_tree_revolute_kernel(
             joint_qd_start,
             propagation_joint_S_flat,
             joint_armature,
-            max_dofs,
-            aug_row_counts,
-            aug_row_dof_index,
-            aug_row_K,
+            drive_dof_K,
             body_I_m,
             body_q_com,
             propagation_body_com_rel,

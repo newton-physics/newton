@@ -1321,6 +1321,7 @@ class TestSparseMassMatrix(unittest.TestCase):
         drive_map = np.arange(2 * n, dtype=np.int32)
         drive_map[::3] = -1
         stiffness = rng.uniform(-0.1, 0.5, size=2 * n).astype(np.float32)
+        stiffness[1] = -0.1
         regularizer = np.full((2, n), armature, dtype=np.float32)
         mapping = np.array([1, 0], dtype=np.int32)
         for group, art in enumerate(mapping):
@@ -1334,7 +1335,7 @@ class TestSparseMassMatrix(unittest.TestCase):
         # Implicit drive term per DOF; DOFs without a drive or with a nonpositive term add nothing.
         drive_dof_K = np.zeros(2 * n, dtype=np.float32)
         if fused_drive:
-            drive_dof_K = np.where(drive_map >= 0, np.maximum(stiffness, 0.0), 0.0).astype(np.float32)
+            drive_dof_K = np.where(drive_map >= 0, stiffness, 0.0).astype(np.float32)
 
         def array(value, dtype):
             return wp.array(value, dtype=dtype, device=device)

@@ -2093,37 +2093,6 @@ def _get_tree_tau_kernel(lanes: int):
     return tree_tau
 
 
-@wp.func_native("""
-#if defined(__CUDA_ARCH__)
-    int v = value;
-    const int local = threadIdx.x & (width - 1);
-    for (int offset = 1; offset < width; offset <<= 1) {
-        const int n = __shfl_up_sync(0xffffffffu, v, offset, width);
-        if (local >= offset)
-            v += n;
-    }
-    return v;
-#else
-    return value;
-#endif
-""")
-def _tree_lane_inclusive_scan(value: int, width: int) -> int:
-    """Inclusive prefix sum over the ``width`` lanes of one articulation; every warp lane must call it."""
-    ...
-
-
-@wp.func_native("""
-#if defined(__CUDA_ARCH__)
-    return __shfl_sync(0xffffffffu, value, width - 1, width);
-#else
-    return value;
-#endif
-""")
-def _tree_lane_last(value: int, width: int) -> int:
-    """Return the last lane's ``value`` within the ``width`` lanes of one articulation; every warp lane must call it."""
-    ...
-
-
 @wp.func
 def _limit_augmented_drive(force: float, diagonal: float, limit: float, scale_drive: bool):
     """Reduce both gains by the same factor on saturation, leaving passive damping untouched."""
@@ -2134,13 +2103,88 @@ def _limit_augmented_drive(force: float, diagonal: float, limit: float, scale_dr
     return force, diagonal
 
 
+@wp.func
+def prepare_articulation_augmented_drives(
+    articulation: int,
+    articulation_start: wp.array[int],
+    articulation_joint_end: wp.array[int],
+    articulation_H_rows: wp.array[int],
+    joint_type: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_dof_dim: wp.array2d[int],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_damping: wp.array[float],
+    augment_drives: bool,
+    scale_drive: bool,
+    joint_target_ke: wp.array[float],
+    joint_target_kd: wp.array[float],
+    joint_target_pos: wp.array[float],
+    joint_target_q_start: wp.array[int],
+    joint_target_vel: wp.array[float],
+    joint_effort_limit: wp.array[float],
+    dt: float,
+    stiffness_theta: float,
+    lane: int,
+    lanes: int,
+    # outputs
+    drive_dof_K: wp.array[float],
+    tau: wp.array[float],
+):
+    """Each joint owns its DOFs, so serial and cooperative passes can write the same diagonal directly."""
+    if articulation_H_rows[articulation] == 0:
+        return
+    for joint_index in range(articulation_start[articulation] + lane, articulation_joint_end[articulation], lanes):
+        type = joint_type[joint_index]
+        if (
+            type != JointType.PRISMATIC
+            and type != JointType.REVOLUTE
+            and type != JointType.D6
+            and type != JointType.BALL
+        ):
+            continue
+
+        axis_count = joint_dof_dim[joint_index, 0] + joint_dof_dim[joint_index, 1]
+        qd_start = joint_qd_start[joint_index]
+        coord_start = joint_q_start[joint_index]
+        for axis in range(axis_count):
+            dof_index = qd_start + axis
+            ke = float(0.0)
+            kd = float(0.0)
+            if augment_drives and type != JointType.BALL:
+                ke = joint_target_ke[dof_index]
+                kd = joint_target_kd[dof_index]
+            # Preserve the existing rule that a nonpositive drive diagonal is skipped.
+            # Activity uses the backward-Euler diagonal, so it does not depend on theta.
+            drive = augment_drives and type != JointType.BALL and (ke > 0.0 or kd > 0.0)
+            drive = drive and ke * dt * dt + kd * dt > 0.0
+            drive_K = float(0.0)
+            if drive:
+                # theta weights the end-of-step position in the spring force (1: backward Euler).
+                drive_K = stiffness_theta * ke * dt * dt + kd * dt
+            # The explicit -damping * qd remains in tau. This diagonal makes
+            # its velocity dependence implicit without applying drive limits.
+            passive_K = wp.max(joint_damping[dof_index], 0.0) * dt
+            if not drive and passive_K <= 0.0:
+                drive_dof_K[dof_index] = 0.0
+                continue
+
+            u0 = float(0.0)
+            if drive:
+                q = joint_q[coord_start + axis]
+                qd = joint_qd[dof_index]
+                target_pos = joint_target_pos[joint_target_q_start[joint_index] + axis]
+                u0 = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index]))
+                u0, drive_K = _limit_augmented_drive(u0, drive_K, joint_effort_limit[dof_index], scale_drive)
+
+            drive_dof_K[dof_index] = drive_K + passive_K
+            tau[dof_index] = tau[dof_index] + u0
+
+
 @cache
 def _get_tree_augmented_drives_kernel(lanes: int):
-    """Build the drive pass of :func:`prepare_articulation_augmented_drives` with an articulation's joints split over its lanes.
-
-    The lanes take consecutive joints; a prefix sum over their row counts gives every row the slot
-    of the serial pass, so the row lists and ``tau`` match it bit for bit. Launch complete warps.
-    """
+    """Distribute a tree's joints over its assigned lanes."""
     if lanes not in (1, 2, 4, 8, 16, 32):
         raise ValueError("Tree traversal lanes must be a power of two between 1 and 32")
     module = _steel_module(f"{__name__}.tree_augmented_drives_{lanes}")
@@ -2148,7 +2192,6 @@ def _get_tree_augmented_drives_kernel(lanes: int):
     @wp.kernel(module=module, enable_backward=False)
     def tree_augmented_drives(
         group_count: int,
-        max_joints: int,
         art_indices: wp.array[int],
         articulation_start: wp.array[int],
         articulation_joint_end: wp.array[int],
@@ -2168,101 +2211,46 @@ def _get_tree_augmented_drives_kernel(lanes: int):
         joint_target_q_start: wp.array[int],
         joint_target_vel: wp.array[float],
         joint_effort_limit: wp.array[float],
-        max_dofs: int,
         dt: float,
         stiffness_theta: float,
         articulation_active: wp.array[int],
-        row_counts: wp.array[int],
-        row_dof_index: wp.array[int],
-        row_K: wp.array[float],
+        drive_dof_K: wp.array[float],
         tau: wp.array[float],
     ):
         block, lane = wp.tid()
         group = block * (32 // lanes) + lane // lanes
-        local = lane % lanes
-        active = group < group_count
-        art = int(0)
-        if active:
-            art = art_indices[group]
-            active = articulation_active[art] != 0
-        if active:
-            if articulation_H_rows[art] == 0:
-                if local == 0:
-                    row_counts[art] = 0
-                active = False
-        joint_start = int(0)
-        joint_end = int(0)
-        if active:
-            joint_start = articulation_start[art]
-            joint_end = articulation_joint_end[art]
-        base = int(0)
-        # Every lane runs the same number of chunks: the scan synchronizes the whole warp.
-        for chunk in range(0, max_joints, lanes):
-            joint = joint_start + chunk + local
-            mine = joint < joint_end
-            count = int(0)
-            type = int(0)
-            if mine:
-                type = joint_type[joint]
-                if (
-                    type != JointType.PRISMATIC
-                    and type != JointType.REVOLUTE
-                    and type != JointType.D6
-                    and type != JointType.BALL
-                ):
-                    mine = False
-            if mine:
-                for axis in range(joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]):
-                    dof = joint_qd_start[joint] + axis
-                    K = wp.max(joint_damping[dof], 0.0) * dt
-                    # A drive keeps its row even when theta zeroes its diagonal, as in the serial pass.
-                    drive = False
-                    if augment_drives and type != JointType.BALL:
-                        ke = joint_target_ke[dof]
-                        kd = joint_target_kd[dof]
-                        drive = (ke > 0.0 or kd > 0.0) and ke * dt * dt + kd * dt > 0.0
-                    if drive or K > 0.0:
-                        count += 1
-            inclusive = _tree_lane_inclusive_scan(count, lanes)
-            slot = base + inclusive - count
-            if mine:
-                axis_count = joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]
-                qd_start = joint_qd_start[joint]
-                coord_start = joint_q_start[joint]
-                for axis in range(axis_count):
-                    if slot >= max_dofs:
-                        break
-                    dof_index = qd_start + axis
-                    ke = float(0.0)
-                    kd = float(0.0)
-                    if augment_drives and type != JointType.BALL:
-                        ke = joint_target_ke[dof_index]
-                        kd = joint_target_kd[dof_index]
-                    drive = augment_drives and type != JointType.BALL and (ke > 0.0 or kd > 0.0)
-                    drive = drive and ke * dt * dt + kd * dt > 0.0
-                    drive_K = float(0.0)
-                    if drive:
-                        drive_K = stiffness_theta * ke * dt * dt + kd * dt
-                    passive_K = wp.max(joint_damping[dof_index], 0.0) * dt
-                    if not drive and passive_K <= 0.0:
-                        continue
-                    u0 = float(0.0)
-                    if drive:
-                        q = joint_q[coord_start + axis]
-                        qd = joint_qd[dof_index]
-                        target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
-                        u0 = -(
-                            ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index])
-                        )
-                        u0, drive_K = _limit_augmented_drive(u0, drive_K, joint_effort_limit[dof_index], scale_drive)
-                    row_index = art * max_dofs + slot
-                    row_dof_index[row_index] = dof_index
-                    row_K[row_index] = drive_K + passive_K
-                    tau[dof_index] = tau[dof_index] + u0
-                    slot += 1
-            base += _tree_lane_last(inclusive, lanes)
-        if active and local == 0:
-            row_counts[art] = wp.min(base, max_dofs)
+        if group >= group_count:
+            return
+        articulation = art_indices[group]
+        if articulation_active[articulation] == 0:
+            return
+        prepare_articulation_augmented_drives(
+            articulation,
+            articulation_start,
+            articulation_joint_end,
+            articulation_H_rows,
+            joint_type,
+            joint_qd_start,
+            joint_q_start,
+            joint_dof_dim,
+            joint_q,
+            joint_qd,
+            joint_damping,
+            augment_drives,
+            scale_drive,
+            joint_target_ke,
+            joint_target_kd,
+            joint_target_pos,
+            joint_target_q_start,
+            joint_target_vel,
+            joint_effort_limit,
+            dt,
+            stiffness_theta,
+            lane % lanes,
+            lanes,
+            drive_dof_K,
+            tau,
+        )
 
     return tree_augmented_drives
 
@@ -3283,109 +3271,6 @@ def eval_post_solve_parent_wrenches(
         body_parent_f[child] = wp.spatial_vector(force, wp.spatial_bottom(f_s) - wp.cross(com_rel, force))
 
 
-@wp.func
-def prepare_articulation_augmented_drives(
-    articulation: int,
-    articulation_start: wp.array[int],
-    articulation_joint_end: wp.array[int],
-    articulation_H_rows: wp.array[int],
-    joint_type: wp.array[int],
-    joint_qd_start: wp.array[int],
-    joint_q_start: wp.array[int],
-    joint_dof_dim: wp.array2d[int],
-    joint_q: wp.array[float],
-    joint_qd: wp.array[float],
-    joint_damping: wp.array[float],
-    augment_drives: bool,
-    scale_drive: bool,
-    joint_target_ke: wp.array[float],
-    joint_target_kd: wp.array[float],
-    joint_target_pos: wp.array[float],
-    joint_target_q_start: wp.array[int],
-    joint_target_vel: wp.array[float],
-    joint_effort_limit: wp.array[float],
-    max_dofs: int,
-    dt: float,
-    stiffness_theta: float,
-    reset_tau: int,
-    # outputs
-    row_counts: wp.array[int],
-    row_dof_index: wp.array[int],
-    row_K: wp.array[float],
-    tau: wp.array[float],
-):
-    """Prepare implicit drive/damping rows and the explicit drive force."""
-    joint_start = articulation_start[articulation]
-    joint_end = articulation_joint_end[articulation]
-    if reset_tau != 0:
-        dof_start = joint_qd_start[joint_start]
-        dof_end = dof_start + articulation_H_rows[articulation]
-        for dof_index in range(dof_start, dof_end):
-            tau[dof_index] = 0.0
-
-    if articulation_H_rows[articulation] == 0:
-        row_counts[articulation] = 0
-        return
-
-    slot = int(0)
-    for joint_index in range(joint_start, joint_end):
-        type = joint_type[joint_index]
-        if (
-            type != JointType.PRISMATIC
-            and type != JointType.REVOLUTE
-            and type != JointType.D6
-            and type != JointType.BALL
-        ):
-            continue
-
-        axis_count = joint_dof_dim[joint_index, 0] + joint_dof_dim[joint_index, 1]
-        qd_start = joint_qd_start[joint_index]
-        coord_start = joint_q_start[joint_index]
-        for axis in range(axis_count):
-            if slot >= max_dofs:
-                break
-            dof_index = qd_start + axis
-            ke = float(0.0)
-            kd = float(0.0)
-            if augment_drives and type != JointType.BALL:
-                ke = joint_target_ke[dof_index]
-                kd = joint_target_kd[dof_index]
-            # Preserve the existing rule that a nonpositive drive diagonal is skipped.
-            # Activity uses the backward-Euler diagonal, so it does not depend on theta.
-            drive = augment_drives and type != JointType.BALL and (ke > 0.0 or kd > 0.0)
-            drive = drive and ke * dt * dt + kd * dt > 0.0
-            drive_K = float(0.0)
-            if drive:
-                # theta weights the end-of-step position in the spring force (1: backward Euler).
-                drive_K = stiffness_theta * ke * dt * dt + kd * dt
-            # The explicit -damping * qd remains in tau. This diagonal makes
-            # its velocity dependence implicit without applying drive limits.
-            passive_K = wp.max(joint_damping[dof_index], 0.0) * dt
-            if not drive and passive_K <= 0.0:
-                continue
-
-            u0 = float(0.0)
-            if drive:
-                q = joint_q[coord_start + axis]
-                qd = joint_qd[dof_index]
-                target_pos = joint_target_pos[joint_target_q_start[joint_index] + axis]
-                u0 = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index]))
-                u0, drive_K = _limit_augmented_drive(u0, drive_K, joint_effort_limit[dof_index], scale_drive)
-
-            row_index = articulation * max_dofs + slot
-            row_dof_index[row_index] = dof_index
-            row_K[row_index] = drive_K + passive_K
-            if reset_tau != 0:
-                tau[dof_index] = u0
-            else:
-                tau[dof_index] = tau[dof_index] + u0
-            slot += 1
-            if slot >= max_dofs:
-                break
-
-    row_counts[articulation] = slot
-
-
 @wp.kernel(module=_INVERSE_DYNAMICS_KERNEL_MODULE, enable_backward=False)
 def eval_rigid_tau_and_augmented_drives(
     articulation_start: wp.array[int],
@@ -3420,14 +3305,11 @@ def eval_rigid_tau_and_augmented_drives(
     joint_target_q_start: wp.array[int],
     joint_target_vel: wp.array[float],
     joint_effort_limit: wp.array[float],
-    max_dofs: int,
     dt: float,
     stiffness_theta: float,
     articulation_active: wp.array[int],
     body_ft_s: wp.array[wp.spatial_vector],
-    row_counts: wp.array[int],
-    row_dof_index: wp.array[int],
-    row_K: wp.array[float],
+    drive_dof_K: wp.array[float],
     tau: wp.array[float],
 ):
     """Accumulate articulation forces and augmented drives in one launch."""
@@ -3483,13 +3365,11 @@ def eval_rigid_tau_and_augmented_drives(
         joint_target_q_start,
         joint_target_vel,
         joint_effort_limit,
-        max_dofs,
         dt,
         stiffness_theta,
         0,
-        row_counts,
-        row_dof_index,
-        row_K,
+        1,
+        drive_dof_K,
         tau,
     )
 
@@ -6084,80 +5964,6 @@ def finalize_world_constraint_counts(
 
 
 @wp.kernel
-def apply_augmented_mass_diagonal_grouped(
-    group_to_art: wp.array[int],
-    articulation_dof_start: wp.array[int],
-    n_dofs: int,
-    max_dofs: int,
-    mass_update_mask: wp.array[int],
-    row_counts: wp.array[int],
-    row_dof_index: wp.array[int],
-    row_K: wp.array[float],
-    # outputs
-    H_group: wp.array3d[float],  # [n_arts, n_dofs, n_dofs]
-):
-    """Apply augmented mass diagonal for grouped H storage."""
-    idx = wp.tid()
-    articulation = group_to_art[idx]
-
-    if mass_update_mask[articulation] == 0:
-        return
-
-    count = row_counts[articulation]
-    if count == 0:
-        return
-
-    dof_start = articulation_dof_start[articulation]
-
-    for i in range(count):
-        row_index = articulation * max_dofs + i
-        dof = row_dof_index[row_index]
-        local = dof - dof_start
-        if local < 0 or local >= n_dofs:
-            continue
-
-        K = row_K[row_index]
-        if K <= 0.0:
-            continue
-
-        H_group[idx, local, local] += K
-
-
-@wp.kernel
-def scatter_augmented_drive_dof_K(
-    group_to_art: wp.array[int],
-    articulation_dof_start: wp.array[int],
-    n_dofs: int,
-    max_dofs: int,
-    mass_update_mask: wp.array[int],
-    row_counts: wp.array[int],
-    row_dof_index: wp.array[int],
-    row_K: wp.array[float],
-    # outputs
-    dof_K: wp.array[float],
-):
-    """Write each DOF's combined implicit drive and passive damping diagonal for a mass refresh.
-
-    The DOF-indexed form of :func:`apply_augmented_mass_diagonal_grouped`, consumed by the
-    sparse mass factors, which assemble the mass matrix without dense storage.
-    """
-    idx = wp.tid()
-    articulation = group_to_art[idx]
-    if mass_update_mask[articulation] == 0:
-        return
-    dof_start = articulation_dof_start[articulation]
-    for local in range(n_dofs):
-        dof_K[dof_start + local] = 0.0
-    for i in range(row_counts[articulation]):
-        row_index = articulation * max_dofs + i
-        dof = row_dof_index[row_index]
-        local = dof - dof_start
-        K = row_K[row_index]
-        if local >= 0 and local < n_dofs and K > 0.0:
-            dof_K[dof] = K
-
-
-@wp.kernel
 def invert_lower_factor_grouped(
     group_to_art: wp.array[int],
     mass_update_mask: wp.array[int],
@@ -8307,6 +8113,7 @@ def crba_fill_par_dof(
     # Size-group parameters
     group_to_art: wp.array[int],
     n_dofs: int,  # = TILE_DOF for tiled path
+    drive_dof_K: wp.array[float],
     # outputs
     H_group: wp.array3d[float],  # [n_arts_of_size, n_dofs, n_dofs]
 ):
@@ -8380,6 +8187,8 @@ def crba_fill_par_dof(
 
             S_row = joint_S_s[q_start + k]
             val = wp.dot(S_row, F)
+            if row_idx == col_idx and drive_dof_K[target_dof_global] > 0.0:
+                val += drive_dof_K[target_dof_global]
 
             # Write to grouped 3D array
             H_group[group_idx, row_idx, col_idx] = val
@@ -10213,10 +10022,7 @@ def factor_propagation_tree_for_size(
     joint_dof_dim: wp.array2d[int],
     propagation_joint_S_flat: wp.array2d[float],
     joint_armature: wp.array[float],
-    max_dofs: int,
-    aug_row_counts: wp.array[int],
-    aug_row_dof_index: wp.array[int],
-    aug_row_K: wp.array[float],
+    drive_dof_K: wp.array[float],
     body_I_m: wp.array[wp.spatial_matrix],
     body_q_com: wp.array[wp.transform],
     propagation_body_com_rel: wp.array2d[float],
@@ -10285,12 +10091,8 @@ def factor_propagation_tree_for_size(
                         value += propagation_joint_S_flat[gdof_a, r] * propagation_tree_U[gdof_b, r]
                     if a == b:
                         value += joint_armature[gdof_a]
-                        for aug_i in range(aug_row_counts[art]):
-                            row_index = art * max_dofs + aug_i
-                            if aug_row_dof_index[row_index] == gdof_a:
-                                K = aug_row_K[row_index]
-                                if K > 0.0:
-                                    value += K
+                        if drive_dof_K[gdof_a] > 0.0:
+                            value += drive_dof_K[gdof_a]
                     chol[a, b] = value
 
         # Cholesky factorization of the joint-space block D.
