@@ -37,7 +37,7 @@ from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
-from ..geometry.narrow_phase import NarrowPhase, _PipelineNarrowPhase
+from ..geometry.narrow_phase import _WARP_PAIR_BLOCK_DIM, NarrowPhase, _PipelineNarrowPhase
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
     MeshRecoveryData,
@@ -2461,6 +2461,8 @@ class CollisionPipeline:
             has_heightfields = model.heightfield_count > 0
             use_lean_gjk_mpr = False
             tetrahedron_separation = False
+            warp_shared_pairs = True
+            warp_shared_non_plane_pairs = True
             mesh_sdf_texture_only = False
             mesh_sdf_identity_scale_only = False
             mesh_sdf_max_edges = None
@@ -2660,6 +2662,33 @@ class CollisionPipeline:
                 }
                 route_type_set = set(route_shape_types.tolist())
                 use_lean_gjk_mpr = not bool(lean_unsupported & route_type_set)
+                warp_shared_pairs = device.is_cuda and int(GeoType.CONVEX_MESH) in route_type_set
+                if warp_shared_pairs:
+                    # Collision meshes can have fewer points than the rendering sources.
+                    # Skip null handles and known small meshes, keeping unknown handles eligible.
+                    small_sources = [0]
+                    small_sources.extend(
+                        mesh.id for mesh in model._mesh_keep_alive if len(mesh.points) < _WARP_PAIR_BLOCK_DIM
+                    )
+                    sources = with_variant_shapes("shape_source_ptr", model.shape_source_ptr.numpy())
+                    large_hulls = (
+                        route_rows & (route_types == int(GeoType.CONVEX_MESH)) & ~np.isin(sources, small_sources)
+                    )
+                    warp_shared_pairs = bool(np.any(large_hulls))
+                    if warp_shared_pairs and explicit_pairs_host is not None:
+                        # Split refinement can use a box proxy for a plane. The unsplit
+                        # warp kernel only accepts non-plane pairs.
+                        hull_capacity = capacity(large_hulls)
+                        non_plane_capacity = capacity(route_rows & (route_types != int(GeoType.PLANE)))
+                        valid_pairs = np.all(
+                            (explicit_pairs_host >= 0) & (explicit_pairs_host < shape_count_routed), axis=1
+                        )
+                        a, b = explicit_pairs_host[valid_pairs].T
+                        warp_shared_non_plane_pairs = bool(
+                            np.any(
+                                (hull_capacity[a] & non_plane_capacity[b]) | (non_plane_capacity[a] & hull_capacity[b])
+                            )
+                        )
                 tetrahedron_separation = tetrahedron_separation and route_type_set <= {
                     int(GeoType.BOX),
                     int(GeoType.PLANE),
@@ -2752,6 +2781,7 @@ class CollisionPipeline:
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
+                warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
                 has_generic_convex_pairs=has_generic_convex_pairs,
                 split_gjk_mpr=split_gjk_mpr,
@@ -3206,7 +3236,7 @@ class CollisionPipeline:
         rest_shape_exclusion_radius: float = 0.0,
         vertex_buffer_pre_alloc: int = 32,
         edge_buffer_pre_alloc: int = 64,
-        edge_edge_parallel_epsilon: float = 1e-5,
+        edge_edge_parallel_epsilon: float = 0.0,
         record_triangle_contacting_vertices: bool = False,
         topological_filter_threshold: int = 2,
         external_vertex_filter_map: dict | None = None,
@@ -3237,7 +3267,10 @@ class CollisionPipeline:
                 pairs beyond it are silently dropped during detection.
             edge_buffer_pre_alloc: Per-edge collision buffer capacity;
                 pairs beyond it are silently dropped during detection.
-            edge_edge_parallel_epsilon: Near-parallel edge-pair threshold.
+            edge_edge_parallel_epsilon: Squared length threshold [m²] for treating an edge as a point.
+                The default collapses only zero-length edges. Warp handles parallel edges separately.
+                For compatibility, a positive value also sets the sine threshold for choosing
+                rigid-soft mesh edge reference normals. A value of zero uses ``1e-5`` for that threshold.
             record_triangle_contacting_vertices: Also record per-triangle
                 contacting vertices.
             topological_filter_threshold: Ring distance under which candidate

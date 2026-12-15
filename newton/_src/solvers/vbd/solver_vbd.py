@@ -473,7 +473,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         particle_vertex_contact_buffer_size: int = 32,
         particle_edge_contact_buffer_size: int = 64,
         particle_collision_detection_interval: int | None = None,
-        particle_edge_parallel_epsilon: float = 1e-5,
+        particle_edge_parallel_epsilon: float = 0.0,
         particle_enable_tile_solve: bool = True,
         particle_topological_contact_filter_threshold: int = 2,
         particle_rest_shape_contact_exclusion_radius: float = 0.0,
@@ -554,7 +554,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 initialization step. If set to 0, collision detection is applied twice: once before and once immediately
                 after initialization. If set to a value `n` >= 1, collision detection is applied before every `n` VBD
                 iterations.
-            particle_edge_parallel_epsilon: Threshold to detect near-parallel edges in edge-edge collision handling.
+            particle_edge_parallel_epsilon: Squared length threshold [m²] for treating an edge as a point.
+                The default collapses only zero-length edges. Warp handles parallel edges separately.
+                With an owned collision pipeline, positive values also set the sine threshold for
+                rigid-soft mesh edge reference normals. Zero keeps the angular threshold at ``1e-5``.
             particle_enable_tile_solve: Whether to accelerate the particle solver using tile API.
                 The tiled kernel is specialized once at construction from the model's element
                 materials (e.g. a tetrahedra-only model compiles without triangle/edge code paths);
