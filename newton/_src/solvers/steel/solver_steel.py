@@ -1753,12 +1753,15 @@ class _SteelExecutionPlan:
         small_dof_threshold: int,
         tile_threads: int,
         diagonal_mass_sizes: frozenset[int] = frozenset(),
+        cholesky_loop_threshold: int | None = None,
     ) -> "_SteelExecutionPlan":
         """Resolve the factorization and H^-1 J^T implementations from solver shape and device limits.
 
         Groups in ``diagonal_mass_sizes`` have a structurally diagonal mass matrix and use
         the per-DOF diagonal kernels instead of a factorization, solve or response kernel.
         """
+        if cholesky_loop_threshold is None:
+            cholesky_loop_threshold = small_dof_threshold
         cholesky_tiled_sizes: set[int] = set()
         tiled_sizes: set[int] = set()
         chunk_sizes: list[tuple[int, int]] = []
@@ -1767,7 +1770,7 @@ class _SteelExecutionPlan:
             if size in diagonal_sizes:
                 continue
             cholesky_requested = cholesky_kernel == "tiled" or (
-                cholesky_kernel == "auto" and size > small_dof_threshold
+                cholesky_kernel == "auto" and size > cholesky_loop_threshold
             )
             if cholesky_requested:
                 required = _estimate_cholesky_shared_memory(size)
@@ -3761,7 +3764,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._setup_diagonal_mass(model)
         self._setup_sparse_diagonal(model)
         self._setup_sparse_mass_matrix(model)
-        self._setup_crba_topology_schedules(model)
+        scaled_propagation = (
+            self._drive_mode == "scaled"
+            and self._articulated_contact_response == "propagation"
+            and model.device.is_cuda
+            and not model.requires_grad
+        )
+        self._setup_crba_topology_schedules(model, scaled_propagation)
         self._execution_plan = _SteelExecutionPlan.build(
             self._size_groups,
             max_constraints=self._articulation_constraint_max,
@@ -3771,6 +3780,9 @@ class SolverSteel(SolverBase, CouplingInterface):
             small_dof_threshold=self._small_dof_threshold,
             tile_threads=self._tile_threads,
             diagonal_mass_sizes=self._diagonal_mass_sizes,
+            # With scaled drives every substep refactors. Tile the wider groups
+            # without changing triangular solves or dense constraint responses.
+            cholesky_loop_threshold=7 if scaled_propagation else self._small_dof_threshold,
         )
         # Sparse rows store factor-coordinate responses and never read world-gathered J/Y.
         self._jy_world_aliased = self._sparse_mass_matrix_size is None and self._detect_jy_world_identity()
@@ -6821,11 +6833,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._pgs_solve_local_pair_kernels = {}
         self._pgs_solve_local_residual_kernels = {}
 
-    def _setup_crba_topology_schedules(self, model: Model) -> None:
+    def _setup_crba_topology_schedules(self, model: Model, scaled_propagation: bool) -> None:
         """Map the mass-matrix elements of topology-homogeneous size groups for fused assembly.
 
-        With ``use_parallel_streams`` on CUDA, augmented drives and without loop-closing joints,
-        a size group whose articulations share one joint topology assembles and factors its
+        CUDA groups with a shared topology can fuse scaled propagation drives or
+        stream-parallel augmented drives. Each eligible group assembles and factors its
         mass matrices in one kernel (:func:`_get_crba_cholesky_kernel`): element ``(row, col)``
         projects the composite-inertia force of the deeper of the two DOFs onto the other, or
         is zero for unrelated branches. Results match the separate assembly and factorization
@@ -6835,7 +6847,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._crba_source_dof_by_size = {}
         self._crba_lower_schedule_by_size = {}
         plan = self._model_plan
-        if not self._has_owned_dof_topology(model):
+        # Scaled drives refresh the diagonal every substep. Propagation assigns
+        # disjoint tree DOFs, with standalone joints outside the mass matrices.
+        if not scaled_propagation and not self._has_owned_dof_topology(model):
             return
         articulation_start = model.articulation_start.numpy()
         joint_qd_start = model.joint_qd_start.numpy()
@@ -6848,7 +6862,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             compatible = True
             for art in np.flatnonzero(plan.response_dof_count == size):
                 joint_start = int(articulation_start[art])
-                joint_end = int(articulation_start[art + 1])
+                joint_end = int(plan.articulation_joint_end[art])
                 dof_start = int(plan.articulation_dof_start[art])
                 offsets = np.full(int(size), -1, dtype=np.int32)
                 for joint in range(joint_start, joint_end):

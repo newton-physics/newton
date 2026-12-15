@@ -1423,8 +1423,37 @@ def test_fused_assembly_is_selected_only_where_supported(test, device):
             test.assertIsNone(solver._crba_cholesky_warp_kernels_by_size[solver._size_groups[0]])
 
 
+def test_scaled_propagation_mass_with_closure(test, device):
+    """A closure has no mass-matrix column, even when it follows a driven tree."""
+    for links in (6, 10):
+        with test.subTest(links=links):
+            model = _tree(device, links, worlds=1, loop=True, loop_hinge=True)
+            model.joint_effort_limit.fill_(0.25)
+            options = {"drive_mode": "scaled", "articulated_contact_response": "propagation", "local_d6": True}
+            with kernel_overrides({"cholesky_kernel": "loop"}):
+                reference, q_ref, qd_ref = _trajectory(model, steps=8, **options)
+            fused, q, qd = _trajectory(model, steps=8, **options)
+            size = fused._size_groups[0]
+            test.assertEqual(fused._execution_plan.use_tiled_cholesky(size), links == 10)
+            kernels = fused._crba_cholesky_kernels_by_size if links == 10 else fused._crba_cholesky_warp_kernels_by_size
+            test.assertIsNotNone(kernels[size])
+            test.assertIsNone(reference._crba_cholesky_kernels_by_size[size])
+            test.assertIsNone(reference._crba_cholesky_warp_kernels_by_size[size])
+            np.testing.assert_allclose(fused._L_by_size[size].numpy(), reference._L_by_size[size].numpy(), atol=2.0e-5)
+            np.testing.assert_allclose(q, q_ref, rtol=0.0, atol=2.0e-5)
+            np.testing.assert_allclose(qd, qd_ref, rtol=0.0, atol=2.0e-4)
+
+
 class TestSteelFusedCrba(unittest.TestCase):
     pass
+
+
+add_function_test(
+    TestSteelFusedCrba,
+    "test_scaled_propagation_mass_with_closure",
+    test_scaled_propagation_mass_with_closure,
+    devices=cuda_devices,
+)
 
 
 add_function_test(
