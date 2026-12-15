@@ -54,6 +54,27 @@ are retained. Changing the order of updates can change the trajectory.
 The schedule can be reused when the same contact IDs, endpoints and uniform
 row widths recur. Contact geometry and response are rebuilt every step.
 
+Internal substeps
+~~~~~~~~~~~~~~~~~
+
+With ``substeps=4``, one call to ``step(..., dt)`` advances four times by
+``dt / 4``. Each substep runs the requested number of iterations. Use
+distinct input and output states, and call ``collide(..., dt=dt)`` once
+before the step. External forces and controls remain constant. Reported
+forces are those of the final substep. The default is one substep.
+
+When all contacts use propagation, Steel can keep the row slots, graph
+colors, body maps and joint sharing counts for the duration of the
+step. It updates geometry, articulation responses, drives and limits at
+each substep.
+For articulated self-contact use ``propagation_same_articulation_rows=True``.
+Mixed dense contacts, compliance, torsion, cached tree responses, double
+buffering and mesh recovery use the regular preparation on every substep.
+
+The contact set and friction anchors are fixed between collision calls.
+New pairs cannot enter during the step. Shorten the collision interval for
+rapidly rotating mechanisms and high-speed impacts.
+
 Contact frequency
 ~~~~~~~~~~~~~~~~~
 

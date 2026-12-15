@@ -4,6 +4,7 @@
 """Exercise large-world Steel contact and standalone joint paths."""
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import warp as wp
@@ -24,6 +25,79 @@ def _toggle(pool: slots.SlotPool, saved: wp.array[slots.SlotHandle], requested: 
 
 
 class TestSteelLargeWorld(unittest.TestCase):
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_substep_sleep(self):
+        """Sleeping coordinates come from the input even when intermediate states are stale."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        b.add_ground_plane()
+        body = b.add_body(xform=wp.transform(wp.vec3(1.0, 0.0, 0.1), wp.quat_identity()))
+        b.add_shape_sphere(body, radius=0.1)
+        m = b.finalize(device="cuda:0")
+        s = SolverSteel(
+            m,
+            substeps=2,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            enable_sleeping=True,
+            sleep_quiet_time=0.01,
+            friction_anchor_beta=0.0,
+        )
+        pipe = newton.CollisionPipeline(m)
+        contacts = pipe.contacts()
+        a, z = m.state(), m.state()
+        for _ in range(4):
+            pipe.collide(a, contacts)
+            s.step(a, z, None, contacts, 0.01)
+            a, z = z, a
+        self.assertEqual(s._sleeping.body_awake.numpy()[0], 0)
+        s._substep_state.joint_q.zero_()
+        s._substep_state.body_q.zero_()
+        pipe.collide(a, contacts)
+        s.step(a, z, None, contacts, 0.01)
+        np.testing.assert_array_equal(z.joint_q.numpy(), a.joint_q.numpy())
+        np.testing.assert_array_equal(z.body_q.numpy(), a.body_q.numpy())
+
+    def test_substeps(self):
+        """Prepared rows must follow separation and each substep must see the input forces."""
+        for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
+            with self.subTest(device=device):
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                builder.add_ground_plane()
+                for i in range(64):
+                    pose = wp.transform(wp.vec3(float(i), 0.0, 0.099), wp.quat_identity())
+                    builder.add_shape_sphere(builder.add_body(xform=pose), radius=0.1)
+                m = builder.finalize(device=device)
+                pipe = newton.CollisionPipeline(m, broad_phase="bvh", contact_matching="latest")
+                contacts = pipe.contacts()
+                a, z = m.state(), m.state()
+                forces = a.body_f.numpy()
+                forces[0, 2] = 10.0 * m.body_mass.numpy()[0]
+                a.body_f.assign(forces)
+                options = {
+                    "articulated_contact_response": "propagation",
+                    "contact_hertz": 80.0,
+                    "contact_warmstart": True,
+                    "friction_anchor_beta": 0.0,
+                    "iterations": 4,
+                }
+                solver = SolverSteel(m, substeps=4, **options)
+                pipe.collide(a, contacts)
+                with patch.object(solver, "_propagation_clear_rows", wraps=solver._propagation_clear_rows) as prepare:
+                    solver.step(a, z, None, contacts, 0.01)
+                    prepare.assert_called_once()
+                with self.assertRaisesRegex(ValueError, "distinct"):
+                    solver.step(a, a, None, contacts, 0.01)
+                ref = SolverSteel(m, **options)
+                x, y = m.state(), m.state()
+                for _ in range(4):
+                    x.body_f.assign(forces)
+                    ref.step(x, y, None, contacts, 0.0025)
+                    x, y = y, x
+                np.testing.assert_allclose(z.body_q.numpy(), x.body_q.numpy(), atol=2e-6)
+                np.testing.assert_allclose(z.body_qd.numpy(), x.body_qd.numpy(), atol=2e-5)
+                np.testing.assert_array_equal(z.body_f.numpy(), 0.0)
+                np.testing.assert_array_equal(a.body_f.numpy(), forces)
+
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_adaptive_gap_replay(self):
         """Recompute the speculative reach per world after external forces on replay."""

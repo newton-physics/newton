@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import functools
 import math
+import operator
 import os
 import re
 import warnings
@@ -2163,6 +2165,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     # Constructor options. Most are fixed at construction; the _StepOption ones are read at every step.
     solve_mode = _ConstructionOption()
     iterations = _ConstructionOption()
+    substeps = _ConstructionOption()
     baumgarte = _StepOption(lambda name, value: float(value))
     cfm = _ConstructionOption()
     relaxation = _StepOption(lambda name, value: float(value))
@@ -2377,6 +2380,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         *,
         solve_mode: Literal["serial", "colored"] = "serial",
         iterations: int = 12,
+        substeps: int = 1,
         baumgarte: float = 0.2,
         cfm: float = 1.0e-6,
         relaxation: float = 1.0,
@@ -2460,7 +2464,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                     ``"matrix_free"`` maps to ``"serial"``, and ``"split"``, whose dense Delassus
                     solve was removed, runs ``"serial"``; each emits a
                     :class:`~newton.NewtonDeprecationWarning`.
-            iterations: Number of projected Gauss-Seidel iterations per step.
+            iterations: Number of projected Gauss-Seidel iterations per substep.
+            substeps: Number of integration steps per call using the same contact buffer.
+                Defaults to one. Compatible propagation solves reuse the contact schedule
+                and body maps between substeps, updating geometry and responses each time.
+                Provide contacts covering the whole step and distinct input/output states.
+                Force observables describe the last substep.
             baumgarte: Baumgarte position-correction factor of contact and joint-limit rows,
                 as a fraction of the position error removed per step.
             cfm: Shift added to the step denominator ``J H^-1 J^T`` of the scalar PGS rows. Drive
@@ -3123,6 +3132,10 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._update_mass_matrix_interval = int(update_mass_matrix_interval)
         if not 1 <= self._update_mass_matrix_interval <= 2**31 - 1:
             raise ValueError("update_mass_matrix_interval must be in [1, 2**31 - 1]")
+        self._substeps = operator.index(substeps)
+        if self._substeps < 1:
+            raise ValueError("substeps must be positive")
+        self._substep_state = model.state() if self._substeps > 1 else None
         self._iterations = int(iterations)
         if self._iterations < 0:
             raise ValueError("iterations must be non-negative")
@@ -8190,7 +8203,11 @@ class SolverSteel(SolverBase, CouplingInterface):
             else None
         )
         try:
-            self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
+            if self._substeps == 1:
+                self._advance(state_in, state_out, control, contacts, dt, body_parent_f)
+            else:
+                dt /= self._substeps
+                self._advance_substeps(state_in, state_out, control, contacts, dt, body_parent_f)
         except BaseException:
             if self._double_buffer_selected:
                 self._double_buffer_selected = False
@@ -8217,6 +8234,41 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._copy_body_awake(observables)
         return state_out
 
+    def _advance_substeps(self, state_in, state_out, control, contacts, dt, body_parent_f):
+        """Ping-pong through one private state. Keep external loads constant over the step."""
+        if state_in is state_out or (self.model.joint_count and state_in.joint_q.ptr == state_out.joint_q.ptr):
+            raise ValueError("substeps > 1 requires distinct input and output states")
+        # Reuse only when every contact uses the propagation path. Dense joint rows,
+        # including limits that become active mid-step, are always rebuilt.
+        reuse = (
+            self._propagation_active
+            and not self._has_dense_contact_candidates
+            and not self._contact_compliance
+            and not self._contact_torsion_enabled
+            and not self._propagation_cached_kernels
+            and not self._double_buffered
+            and contacts is not None
+            and contacts.rigid_contact_max > 0
+            and contacts._mesh_recovery_contacts is None
+        )
+        target = copy.copy(state_out)
+        scratch = copy.copy(self._substep_state)
+        target.body_f = scratch.body_f = state_in.body_f
+        current = state_in
+        for remaining in range(self._substeps, 0, -1):
+            output = target if remaining % 2 else scratch
+            self._advance(
+                current,
+                output,
+                control,
+                contacts,
+                dt,
+                body_parent_f if remaining == 1 else None,
+                batch_input=state_in if reuse and current is not state_in else None,
+                keep_rows=reuse and remaining > 1,
+            )
+            current = output
+
     def _advance(
         self,
         state_in: State,
@@ -8225,8 +8277,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         contacts: Contacts | None,
         dt: float,
         body_parent_f: wp.array | None,
+        *,
+        batch_input: State | None = None,
+        keep_rows: bool = False,
     ) -> State:
         """Run the stages of :meth:`step` after its input checks."""
+        reuse_rows = batch_input is not None
         if self._contact_hertz is not None:
             self._contact_beta, self._contact_w = _frequency_weights(
                 self._contact_hertz, dt, self._iterations, self._velocity_iterations, self._contact_damping_ratio
@@ -8303,11 +8359,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
             ):
                 raise ValueError("Experimental sleeping requires distinct input/output states")
-            self._sleeping.begin(state_in, control, contacts)
+            if not reuse_rows:
+                self._sleeping.begin(state_in, control, contacts)
         if self._double_buffered:
             self._select_double_buffer()
         state_aug = self._prepare_augmented_state(state_in)
-        self._begin_dense_rows()
+        self._begin_dense_rows(reuse_rows)
         distance_limit_joint_q_prev = state_in.joint_q
         if self._distance_limit_count and state_in.joint_q.ptr == state_out.joint_q.ptr:
             # Integration overwrites aliased start-of-step coordinates, which the DISTANCE projection reads.
@@ -8413,7 +8470,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stage 4: constraint rows, responses Y = H^-1 J^T, diagonals and right-hand sides.
         self._profile_stage("rows")
-        self._stage4_build_rows(state_in, state_aug, control, contacts, dt)
+        self._stage4_build_rows(state_in, state_aug, control, contacts, dt, reuse_rows)
         if body_parent_f is not None and self._preelim_active and self._connect_count:
             wp.launch(
                 _warn_preeliminated_closure_reactions,
@@ -8425,7 +8482,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             prepare_torsion_rows(self, state_in, state_aug, contacts)
         has_contacts = contacts is not None and contacts.rigid_contact_max > 0
         self._profile_stage("solve")
-        self._solve_matrix_free(state_in, state_aug, contacts, dt, control)
+        self._solve_matrix_free(state_in, state_aug, contacts, dt, control, reuse_rows)
 
         # Stage 7: convert the solved velocity to accelerations, integrate and publish.
         self._profile_stage("integrate")
@@ -8484,7 +8541,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             wp.copy(state_out.joint_qd, self._v_out)
         else:
             self._integrate(state_in, state_aug, state_out, dt, self._v_out)
-        if computed_parent_f is not None:
+        if computed_parent_f is not None and not keep_rows:
             # Stage 7 replaces the start-of-step motion subspaces this reads.
             articulation_active = self._dynamics_art_active
             if self._sleeping is not None:
@@ -8498,12 +8555,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._distance_limit_count:
             self._project_distance_limits(distance_limit_joint_q_prev, state_out)
         self._stage7_update_kinematics(state_out)
-        if self._local_joints is not None:
+        if self._local_joints is not None and not keep_rows:
             self._local_joints.publish(model, state_out)
         if self._slot_groups is not None:
             preserve_inactive(self, state_in, state_out)
-        if self._sleeping is not None:
-            self._sleeping.finish(state_in, state_out, state_aug, dt)
+        if self._sleeping is not None and not keep_rows:
+            # Inactive joints skip integration. Only the original input is guaranteed
+            # to hold their frozen coordinates when intermediate states are reused.
+            source = batch_input if reuse_rows else state_in
+            self._sleeping.finish(source, state_out, state_aug, dt * self._substeps if reuse_rows else dt)
         if body_parent_f is not None and computed_parent_f is not None and body_parent_f.ptr != computed_parent_f.ptr:
             body_parent_f.assign(computed_parent_f)
 
@@ -8537,7 +8597,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._friction_patches.store(state_in)
             else:
                 self._friction_patches.previous.valid.zero_()
-        if self._contact_warmstart:
+        if self._contact_warmstart and not keep_rows:
             self._snapshot_warmstart(contacts, dt)
         if self._double_buffered:
             self._clear_double_buffer()
@@ -9082,7 +9142,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         return stream
 
     def _solve_matrix_free(
-        self, state_in: State, state_aug: State, contacts: Contacts | None, dt: float, control: Control
+        self,
+        state_in: State,
+        state_aug: State,
+        contacts: Contacts | None,
+        dt: float,
+        control: Control,
+        reuse_rows=False,
     ) -> None:
         """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
         model = self.model
@@ -9333,7 +9399,7 @@ class SolverSteel(SolverBase, CouplingInterface):
 
             def solve_propagation():
                 if not self._contact_compliance:
-                    self._propagation_setup(state_in, state_aug, dt)
+                    self._propagation_setup(state_in, state_aug, dt, reuse_rows)
                 if self._local_joints is not None:
                     self._local_joints.prepare(self, state_in, control, dt)
                 if self._contact_warmstart:
@@ -10864,7 +10930,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=device,
         )
 
-    def _begin_dense_rows(self) -> None:
+    def _begin_dense_rows(self, reuse_rows=False) -> None:
         """Start the step's dense row allocation and reserve the drive rows first.
 
         Drive slots are reserved before the pre-solve velocity scaling, which skips the
@@ -10877,7 +10943,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             inputs=[self._slot_counter, self._dense_contact_world_flag, self._row_dropped_all],
             device=model.device,
         )
-        self._propagation_clear_rows()
+        if not reuse_rows:
+            self._propagation_clear_rows()
         self._dense_first_rejected_slot.fill_(_ROW_SLOT_UNBOUNDED)
         if self._has_drive_rows:
 
@@ -10944,7 +11011,13 @@ class SolverSteel(SolverBase, CouplingInterface):
         return self._contact_reach
 
     def _stage4_build_rows(
-        self, state_in: State, state_aug: State, control: Control, contacts: Contacts | None, dt: float
+        self,
+        state_in: State,
+        state_aug: State,
+        control: Control,
+        contacts: Contacts | None,
+        dt: float,
+        reuse_rows=False,
     ):
         """Allocate and fill the drive, bilateral, joint-limit, velocity-limit, contact and friction rows.
 
@@ -11328,7 +11401,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             self._sparse_diagonal_row_dof.fill_(-1)
 
-        if contacts is not None and contacts.rigid_contact_max > 0:
+        if reuse_rows:
+            self._propagation_build_rows(
+                state_in,
+                state_aug,
+                contacts,
+                min(contacts.rigid_contact_max, _CONTACT_BUILD_THREAD_CAP),
+                None,
+                reuse_rows=True,
+            )
+            if not self._contact_warmstart:
+                self._propagation_impulses.zero_()
+        elif contacts is not None and contacts.rigid_contact_max > 0:
             recovery = contacts._mesh_recovery_contacts
             recovery_phi = self._contact_recovery_phi if recovery is not None else None
             contact_build_threads = min(contacts.rigid_contact_max, _CONTACT_BUILD_THREAD_CAP)
@@ -11655,26 +11739,26 @@ class SolverSteel(SolverBase, CouplingInterface):
                 if self._contact_warmstart:
                     self._gather_warmstart(contacts, route=1, dt=dt)
 
-            if self._friction_anchors_enabled:
-                # Chain each region's normal rows and share the friction budget among the
-                # anchors that received rows.
-                for route, parents, mu, _impulses in self._patch_row_arrays():
-                    wp.launch(
-                        link_patch_rows,
-                        dim=contacts.rigid_contact_max,
-                        inputs=[
-                            contacts.rigid_contact_count,
-                            self._friction_patches.view,
-                            self._contact_world,
-                            self._contact_slot,
-                            self._contact_path,
-                            self._contact_slots_needed,
-                            route,
-                            parents,
-                            mu,
-                        ],
-                        device=model.device,
-                    )
+        if contacts is not None and contacts.rigid_contact_max > 0 and self._friction_anchors_enabled:
+            # Chain each region's normal rows and share the friction budget among the
+            # anchors that received rows.
+            for route, parents, mu, _impulses in self._patch_row_arrays():
+                wp.launch(
+                    link_patch_rows,
+                    dim=contacts.rigid_contact_max,
+                    inputs=[
+                        contacts.rigid_contact_count,
+                        self._friction_patches.view,
+                        self._contact_world,
+                        self._contact_slot,
+                        self._contact_path,
+                        self._contact_slots_needed,
+                        route,
+                        parents,
+                        mu,
+                    ],
+                    device=model.device,
+                )
 
         if mf_active:
             # Contact rows precede the free-body velocity-limit rows in each world.
@@ -12876,10 +12960,12 @@ class SolverSteel(SolverBase, CouplingInterface):
         contacts: Contacts,
         contact_build_threads: int,
         recovery_phi: wp.array[float] | None,
+        *,
+        reuse_rows: bool = False,
     ):
-        """Fill the propagation rows of the allocated contacts and count them per world."""
+        """Refresh geometry on every substep, reserving slots and coloring only once."""
         model = self.model
-        if self._propagation_colored:
+        if self._propagation_colored and not reuse_rows:
             # Color the contacts and move their slots into color order before the rows are built.
             self._color_world_unit_cursor.zero_()
             if self._ordered_rows:
@@ -12954,7 +13040,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     block_dim=_COLOR_PREBUILD_BLOCK_DIM,
                     device=model.device,
                 )
-            self._color_unit_meta_stale = True
+        self._color_unit_meta_stale = True
         wp.launch(
             build_propagation_contact_rows,
             dim=contact_build_threads,
@@ -13007,6 +13093,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             ],
             device=model.device,
         )
+        if reuse_rows:
+            return
         wp.launch(
             finalize_mf_constraint_counts,
             dim=self._world_count,
@@ -13124,7 +13212,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         """Per-articulation activity the propagation trees skip on, or ``None`` when every articulation is active."""
         return self._dynamics_art_active if self._sleep_skips_dynamics else None
 
-    def _propagation_setup(self, state_in: State, state_aug: State, dt: float) -> None:
+    def _propagation_setup(self, state_in: State, state_aug: State, dt: float, reuse_rows=False) -> None:
         """Factor the trees, compute the body responses and twists, and the row responses and biases.
 
         Runs after ``v_out`` holds the unconstrained velocity of the step.
@@ -13146,7 +13234,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._propagation_J_a, self._propagation_J_b],
                 device=model.device,
             )
-        if self._local_joints is not None and self._propagation_needs_body_map:
+        if not reuse_rows and self._local_joints is not None and self._propagation_needs_body_map:
             self._local_joints.mark_endpoints(self)
         if not self._free_only_response:
             wp.launch(
@@ -13163,6 +13251,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._propagation_joint_S_flat],
                 device=model.device,
             )
+        if not reuse_rows and not self._free_only_response:
             self._propagation_body_split_seen.zero_()
             self._propagation_joint_split.zero_()
             wp.launch(
