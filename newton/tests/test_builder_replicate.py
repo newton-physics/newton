@@ -1646,7 +1646,6 @@ add_function_test(
 )
 
 
-
 def test_invalid_shape_material_id_raises_on_finalize(test: TestReplicateMeshLifetime, device):
     builder = ModelBuilder()
     material = builder.add_material("m0")
