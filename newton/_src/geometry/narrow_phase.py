@@ -61,8 +61,8 @@ from ..geometry.contact_reduction_global import (
     create_export_group_contacts_kernel,
     create_export_marked_contacts_kernel,
     create_export_reduced_contacts_kernel,
+    create_mesh_triangle_contacts_to_reducer_kernel,
     finish_group_frame_kernel,
-    mesh_triangle_contacts_to_reducer_kernel,
     reduce_buffered_contacts_kernel,
     reduce_buffered_contacts_speculative_kernel,
     register_group_contacts_kernel,
@@ -3164,7 +3164,11 @@ class NarrowPhase:
                 deterministic=deterministic,
                 group_reduction=_group_reduction,
             )
+        self.mesh_triangle_contacts_to_reducer_kernel = None
         if self.reduce_contacts and (has_meshes or has_heightfields):
+            self.mesh_triangle_contacts_to_reducer_kernel = create_mesh_triangle_contacts_to_reducer_kernel(
+                enable_heightfields=has_heightfields,
+            )
             # Global contact reducer uses hardcoded BETA_THRESHOLD (0.1mm) same as shared-memory reduction
             # Slot layout: NUM_SPATIAL_DIRECTIONS spatial + 1 max-depth = VALUES_PER_KEY slots per key
             self.export_reduced_contacts_kernel = create_export_reduced_contacts_kernel(writer_func)
@@ -4068,7 +4072,7 @@ class NarrowPhase:
 
                 # Mesh/heightfield-triangle contacts → same global reducer
                 wp.launch(
-                    kernel=mesh_triangle_contacts_to_reducer_kernel,
+                    kernel=self.mesh_triangle_contacts_to_reducer_kernel,
                     dim=self.total_num_threads,
                     inputs=[
                         shape_types,
