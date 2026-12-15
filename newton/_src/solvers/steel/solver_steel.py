@@ -8531,7 +8531,10 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         # Stage 4: constraint rows, responses Y = H^-1 J^T, diagonals and right-hand sides.
         self._profile_stage("rows")
-        self._stage4_build_rows(state_in, state_aug, control, contacts, dt, reuse_rows)
+        # Patch displacement spans the entire contact sample. Apply its correction
+        # once over that interval, including motion of conveyor surfaces.
+        patch_steps = self._substeps if keep_rows or reuse_rows else 1
+        self._stage4_build_rows(state_in, state_aug, control, contacts, dt, reuse_rows, patch_steps)
         if body_parent_f is not None and self._preelim_active and self._connect_count:
             wp.launch(
                 _warn_preeliminated_closure_reactions,
@@ -8628,7 +8631,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         if body_parent_f is not None and computed_parent_f is not None and body_parent_f.ptr != computed_parent_f.ptr:
             body_parent_f.assign(computed_parent_f)
 
-        if self._friction_anchors_enabled:
+        if self._friction_anchors_enabled and not keep_rows:
+            # Anchors were constructed in the first input pose of this batch.
+            patch_input = batch_input if reuse_rows else state_in
             if has_contacts:
                 for route, parents, mu, impulses in self._patch_row_arrays():
                     wp.launch(
@@ -8637,7 +8642,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         inputs=[
                             contacts.rigid_contact_count,
                             self._friction_patches.current,
-                            state_in.body_q,
+                            patch_input.body_q,
                             state_out.body_q,
                             state_out.body_qd,
                             model.body_com,
@@ -8655,7 +8660,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         ],
                         device=model.device,
                     )
-                self._friction_patches.store(state_in)
+                self._friction_patches.store(patch_input)
             else:
                 self._friction_patches.previous.valid.zero_()
         if self._contact_warmstart and not keep_rows:
@@ -9345,8 +9350,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             and has_contacts
             and self._contact_warmstart
             and self._contact_warmstart_decay > 0.0
+            and not reuse_rows
         ):
-            # Carried anchors replace the identity-matched tangent impulses of their rows.
+            # Source indices refer to the preceding contact sample. Reused rows
+            # already contain the impulses from the immediately preceding substep.
             for route, parents, mu, impulses in self._patch_row_arrays():
                 wp.launch(
                     seed_patch_impulses,
@@ -11116,6 +11123,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         contacts: Contacts | None,
         dt: float,
         reuse_rows=False,
+        patch_steps=1,
     ):
         """Allocate and fill the drive, bilateral, joint-limit, velocity-limit, contact and friction rows.
 
@@ -11511,6 +11519,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 min(contacts.rigid_contact_max, _CONTACT_BUILD_THREAD_CAP),
                 None,
                 reuse_rows=True,
+                patch_steps=patch_steps,
             )
             if not self._contact_warmstart:
                 self._propagation_impulses.zero_()
@@ -11558,7 +11567,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     if self._free_rigid_angular_rows
                     else None,
                     recovery_phi=recovery_phi,
-                    dt=dt,
+                    dt=dt * patch_steps,
                 )
             reach = self._adaptive_contact_reach(state_in, dt) if recovery is None else None
             self._compact_grid_colors = (
@@ -11780,7 +11789,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     )
 
             if self._propagation_active:
-                self._propagation_build_rows(state_in, state_aug, contacts, contact_build_threads, recovery_phi)
+                self._propagation_build_rows(
+                    state_in, state_aug, contacts, contact_build_threads, recovery_phi, patch_steps=patch_steps
+                )
                 if self._contact_warmstart:
                     self._gather_warmstart(contacts, route=2, dt=dt)
 
@@ -13077,6 +13088,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         recovery_phi: wp.array[float] | None,
         *,
         reuse_rows: bool = False,
+        patch_steps: int = 1,
     ):
         """Refresh geometry on every substep, reserving slots and coloring only once."""
         model = self.model
@@ -13188,7 +13200,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._contact_slots_needed,
                 *self._contact_anchor_args,
                 self._friction_patches.view,
-                self._friction_anchor_beta,
+                self._friction_anchor_beta / patch_steps,
                 self._rebound_velocity_threshold,
                 recovery_phi,
                 self._rigid_body_max_depenetration_velocity,

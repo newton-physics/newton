@@ -57,6 +57,53 @@ class TestSteelLargeWorld(unittest.TestCase):
         np.testing.assert_array_equal(z.joint_q.numpy(), a.joint_q.numpy())
         np.testing.assert_array_equal(z.body_q.numpy(), a.body_q.numpy())
 
+    def test_substep_patch_history(self):
+        """Reordering two independent contacts must not exchange their friction impulses."""
+        for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
+            with self.subTest(device=device):
+                builder = newton.ModelBuilder()
+                builder.add_ground_plane()
+                for x in (0.0, 1.0):
+                    pose = wp.transform(wp.vec3(x, 0.0, 0.1), wp.quat_identity())
+                    builder.add_shape_sphere(builder.add_body(xform=pose), radius=0.1)
+                m = builder.finalize(device=device)
+                pipe = newton.CollisionPipeline(m, contact_matching="latest")
+                contacts = pipe.contacts()
+                solver = SolverSteel(
+                    m,
+                    articulated_contact_response="propagation",
+                    contact_warmstart=True,
+                    substeps=3,
+                    iterations=1,
+                    relaxation=0.5,
+                )
+                a, z = m.state(), m.state()
+                forces = a.body_f.numpy()
+                forces[0, 0] = m.body_mass.numpy()[0]
+                a.body_f.assign(forces)
+                pipe.collide(a, contacts)
+                # Surface travel accrues over the full sample even when the rows are reused.
+                contacts.rigid_contact_surface_velocity = wp.full(
+                    contacts.rigid_contact_max, wp.vec3(0.0, 0.001, 0.0), device=device
+                )
+                solver.step(a, z, None, contacts, 0.01)
+                travel = solver._friction_patches.previous.displacement.numpy()[:2, 1]
+                np.testing.assert_allclose(np.abs(travel), 1.0e-5, rtol=1.0e-6)
+                contacts.rigid_contact_surface_velocity = None
+                pipe.collide(z, contacts)
+                self.assertEqual(contacts.rigid_contact_count.numpy()[0], 2)
+                # Force the reverse of the first sample even if collision order varies.
+                order = np.argsort(contacts.rigid_contact_match_index.numpy()[:2])[::-1]
+                for name in ("shape0", "shape1", "point0", "point1", "normal", "margin0", "margin1", "match_index"):
+                    array = getattr(contacts, "rigid_contact_" + name)
+                    data = array.numpy()
+                    data[:2] = data[order]
+                    array.assign(data)
+                solver.step(z, a, None, contacts, 0.01)
+                self.assertGreater(abs(a.body_qd.numpy()[0, 0]), 0.0)
+                self.assertEqual(a.body_qd.numpy()[1, 0], 0.0)
+                np.testing.assert_array_equal(solver._friction_patches.previous_q.numpy(), z.body_q.numpy())
+
     def test_substeps(self):
         """Prepared rows must follow separation and each substep must see the input forces."""
         for device in ("cpu", "cuda:0") if wp.get_cuda_device_count() else ("cpu",):
