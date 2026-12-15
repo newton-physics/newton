@@ -6,6 +6,8 @@
 None of these are in the PR gate; run them with e.g. ``uvx --with virtualenv asv run --launch-method spawn --bench bench_steel``.
 """
 
+import math
+
 import numpy as np
 import warp as wp
 from asv_runner.benchmarks.mark import SkipNotImplemented, skip_benchmark_if
@@ -204,6 +206,70 @@ class SteelLargeWorld:
         expected = 0.1 + 0.2 * ((np.arange(bodies) // 128) % layers)
         if not np.allclose(heights, expected, rtol=0.0, atol=0.002):
             raise RuntimeError("Large-world sphere height error exceeds 2 mm")
+
+
+class SteelPlankTower:
+    """Measure lateral drift of 40 pinwheel layers without sleeping hiding slow motion."""
+
+    params = ["sticky", "latest"]
+    param_names = ["contact_matching"]
+    timeout = 600
+
+    @skip_benchmark_if(wp.get_cuda_device_count() == 0)
+    def track_max_plank_drift(self, contact_matching):
+        import newton  # noqa: PLC0415
+
+        _require_cuda_graphs()
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        cfg = builder.ShapeConfig(density=1000.0, gap=0.002)
+        # Four 30 x 2 x 6 cm planks meet end to side. Rotate alternate layers by 45 degrees.
+        for layer in range(40):
+            for side in range(4):
+                yaw = (layer % 2) * math.pi / 4 + side * math.pi / 2
+                x = -0.01 * math.cos(yaw) + 0.15 * math.sin(yaw)
+                y = -0.01 * math.sin(yaw) - 0.15 * math.cos(yaw)
+                rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), yaw)
+                plank = builder.add_body(xform=wp.transform(wp.vec3(x, y, 0.03 + layer * 0.06), rotation))
+                builder.add_shape_box(plank, hx=0.15, hy=0.01, hz=0.03, cfg=cfg)
+        model = builder.finalize(device="cuda:0")
+        pipeline = newton.CollisionPipeline(
+            model, broad_phase="sap", contact_matching=contact_matching, shape_pairs_max=20000, rigid_contact_max=20000
+        )
+        solver = newton.solvers.SolverSteel(
+            model,
+            substeps=6,
+            update_mass_matrix_interval=6,
+            iterations=8,
+            velocity_iterations=1,
+            solve_mode="colored",
+            articulated_contact_response="propagation",
+            contact_hertz=240.0,
+            contact_warmstart=True,
+            propagation_constraint_max=60000,
+        )
+        contacts = pipeline.contacts()
+        a, b = model.state(), model.state()
+        control = model.control()
+        initial = a.body_q.numpy()[:, :2].copy()
+        with wp.ScopedCapture(device=model.device) as capture:
+            for source, dest in ((a, b), (b, a)):
+                pipeline.collide(source, contacts, dt=1.0 / 120.0)
+                solver.step(source, dest, control, contacts, 1.0 / 120.0)
+
+        # Sample the worst plank every second for ten seconds, including any recovered drift.
+        worst = 0.0
+        for _ in range(10):
+            for _ in range(60):
+                wp.capture_launch(capture.graph)
+            solver.check_constraint_capacity()
+            poses = a.body_q.numpy()
+            if not np.isfinite(poses).all() or contacts.rigid_contact_count.numpy()[0] >= contacts.rigid_contact_max:
+                raise RuntimeError("Invalid tower state or exhausted contact capacity")
+            worst = max(worst, float(np.linalg.norm(poses[:, :2] - initial, axis=1).max()))
+        return 1000.0 * worst
+
+    track_max_plank_drift.unit = "mm"
 
 
 class SteelFrictionPatchBuild:
