@@ -14,6 +14,8 @@ from newton._src.solvers.constraint_schedule import (
     color_constraints,
     get_constraint_coloring_kernel,
     island_color_runs,
+    launch_color_passes,
+    wide_color_blocks,
 )
 from newton._src.solvers.grid_coloring import GridColoring
 from newton._src.solvers.islands import IslandRuns, constraint_islands
@@ -198,6 +200,30 @@ class TestSolverScheduling(unittest.TestCase):
             np.testing.assert_array_equal(sorted_ids.numpy()[:n], np.argsort(reference, kind="stable"))
             np.testing.assert_array_equal(np.diff(offsets.numpy()), np.bincount(reference, minlength=entries - 1))
             np.testing.assert_array_equal(slots.numpy()[sorted_ids.numpy()[:n]], ids)
+
+    def test_color_dispatch(self):
+        """A solver can supply any launch payload, including a single ordered tail."""
+        calls = []
+        passes = ("wide", "regular", "tail")
+
+        def launch(entry, color):
+            calls.append((entry, color))
+
+        launch_color_passes(passes, launch)
+        self.assertEqual(calls, [("wide", 0), ("regular", 1), ("tail", 2)])
+        calls.clear()
+        launch_color_passes(("tail",), launch)
+        self.assertEqual(calls, [("tail", 0)])
+
+    def test_wide_color_blocks(self):
+        # Variable-length jobs need more independent blocks in the busiest
+        # colors. Both schedules must leave serial overflow on a single block.
+        regular = wide_color_blocks(16384, block_size=32, parallel_colors=8)
+        skewed = wide_color_blocks(16384, block_size=32, parallel_colors=8, variable_work=True)
+        self.assertEqual(regular, (512,) * 8 + (1,))
+        self.assertGreater(skewed[0], regular[0])
+        self.assertEqual(skewed[4:], regular[4:])
+        self.assertEqual(wide_color_blocks(1024, block_size=32, parallel_colors=0, variable_work=True), (1,))
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_grid_schedule(self):

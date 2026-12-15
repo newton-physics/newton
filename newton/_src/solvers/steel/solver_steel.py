@@ -36,7 +36,12 @@ from ...sim import (
 )
 from ...sim.articulation import eval_fk, eval_jacobian, eval_mass_matrix
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
-from ..constraint_schedule import WorldRowSchedule, get_constraint_coloring_kernel, wide_color_blocks
+from ..constraint_schedule import (
+    WorldRowSchedule,
+    get_constraint_coloring_kernel,
+    launch_color_passes,
+    wide_color_blocks,
+)
 from ..coupled.interface import CouplingInterface
 from ..grid_coloring import GridColoring
 from ..solver import SolverBase
@@ -12873,6 +12878,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 # A packed scene has many more contacts per dynamic body. Keep its
                 # wide middle colors off the one-block tail as well.
                 head = 4
+                grouped = False
                 if self._world_count == 1 and rows >= 131072 and self._max_contacts_alloc >= 32768:
                     # Dense manifolds can share one work item and one register load per
                     # ordered body pair. Coupled friction and torsion retain their own units.
@@ -12891,7 +12897,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                         group_pairs=grouped,
                     )
                     head = min(entries - 2, 24 if grouped else max(8, 4 * rows // bodies))
-                passes = wide_color_blocks(bodies, block_size=32, parallel_colors=head)
+                passes = wide_color_blocks(
+                    bodies,
+                    block_size=32,
+                    parallel_colors=head,
+                    variable_work=grouped and self._friction_anchors_enabled,
+                )
                 self._wide_color_passes = tuple(
                     (
                         _get_pgs_solve_propagation_colored_block_kernel(
@@ -12904,7 +12915,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             friction_mode=self._friction_mode,
                             contact_torsion=self._propagation_torsion_rows,
                             blocks_per_world=width,
-                            grouped=self._grid_coloring is not None and self._grid_coloring.group_pairs,
+                            grouped=grouped,
                             friction_patches=self._friction_anchors_enabled,
                         ),
                         width * self._world_count,
@@ -14066,8 +14077,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         outputs = [self._propagation_impulses, self._propagation_body_qd, self._propagation_body_impulses]
         if self._wide_color_passes:
             inputs.extend((self._relaxation, int(regularize), int(friction_start_iteration), int(global_iter)))
-            wide, tail = self._wide_color_passes[0], self._wide_color_passes[-1]
-            head = len(self._wide_color_passes) - 1
 
             def launch(entry, color):
                 kernel, tiles = entry
@@ -14075,22 +14084,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     kernel, dim=[tiles], inputs=[*inputs, color], outputs=outputs, block_dim=32, device=device
                 )
 
-            # Compact contact graphs usually finish within a dozen colors.
-            # The ordered tail and the dense graph extension still cover every color.
-            if self._compact_grid_colors:
-                head = min(head, 12)
-            for color in range(head):
-                launch(wide, color)
-            if self._grid_coloring is not None and self._grid_coloring.group_pairs:
-
-                def finish(stop):
-                    for color in range(head, stop):
-                        launch(wide, color)
-                    launch(tail, stop)
-
-                self._grid_coloring.schedule_tail(head, finish)
-            else:
-                launch(tail, head)
+            launch_color_passes(
+                self._wide_color_passes, launch, grid=self._grid_coloring, compact=self._compact_grid_colors
+            )
             return
         if self._pgs_solve_propagation_colored_warp_kernel is None:
             wp.launch_tiled(

@@ -56,12 +56,42 @@ def island_color_runs(colors: Iterable[Iterable[int]]) -> list[tuple[int, int, i
     return runs
 
 
-def wide_color_blocks(items: int, *, block_size: int, parallel_colors: int) -> tuple[int, ...]:
+def wide_color_blocks(
+    items: int, *, block_size: int, parallel_colors: int, variable_work: bool = False
+) -> tuple[int, ...]:
     """Launch a bounded grid per wide color and retain one block for the ordered tail."""
     if items <= block_size or block_size <= 0 or parallel_colors < 0:
         raise ValueError("Expected multiple blocks and a nonnegative color count")
     blocks = min(512, (items + block_size - 1) // block_size)
-    return (blocks,) * parallel_colors + (1,)
+    # For longest-first jobs distributed across blocks before lanes, spread
+    # the busiest colors across more warps. Later colors usually have short
+    # runs and benefit from a smaller grid.
+    prefix = min(parallel_colors, 4) if variable_work else 0
+    return (blocks * 8,) * prefix + (blocks,) * (parallel_colors - prefix) + (1,)
+
+
+def launch_color_passes(passes, launch, *, grid=None, compact: bool = False) -> None:
+    """Dispatch solver-supplied work in color order.
+
+    Each entry describes a single color except the last, which processes
+    all remaining colors and serial overflow. A dense pair graph can reuse
+    the last parallel entry for extra colors before switching to the tail.
+    """
+    head = len(passes) - 1
+    if compact:
+        head = min(head, 12)
+    for color in range(head):
+        launch(passes[color], color)
+
+    def finish(stop):
+        for color in range(head, stop):
+            launch(passes[-2], color)
+        launch(passes[-1], stop)
+
+    if head and grid is not None and grid.group_pairs:
+        grid.schedule_tail(head, finish)
+    else:
+        finish(head)
 
 
 @cache
