@@ -79,6 +79,7 @@ class TestSchemaResolver(unittest.TestCase):
         self.ant_usda_path = test_dir / "assets" / "ant.usda"
         self.assertTrue(self.ant_usda_path.exists(), f"Ant USDA file not found: {self.ant_usda_path}")
 
+    @requires("newton_usd_schemas")
     def test_newton_schema_attributes_require_owning_api(self):
         """Check lookup, collection, and fallback before and after applying each owning API."""
         import newton_usd_schemas  # noqa: F401, PLC0415
