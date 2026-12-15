@@ -33,6 +33,8 @@ Sorting body pairs makes construction local to a pair and preserves CUDA graph
 capture: all buffers and the radix-sort workspace have fixed capacity.
 """
 
+from functools import cache
+
 import warp as wp
 
 from ...core.reset import reset_world_selected
@@ -727,470 +729,488 @@ def _flood_regions(
 # Capped at the register count of the single-path kernel: the device-flood branch
 # otherwise raises it from 96 to 120, and the lost occupancy costs more than the
 # branch saves when a batch of small worlds floods every pair here.
-@wp.kernel(enable_backward=False, cuda_max_registers=96)
-def _build(
-    count: wp.array[int],
-    q: wp.array[wp.transform],
-    previous_q: wp.array[wp.transform],
-    shape_transform: wp.array[wp.transform],
-    shape_radius: wp.array[float],
-    frozen_bodies: wp.array[int],
-    frame: _PatchFrame,
-    prev: _PatchFrame,
-    patches: FrictionPatches,
-    flooded: int,
-    contact_surface_velocity: wp.array[wp.vec3],
-    dt: float,
-):
-    """One thread per sorted body pair; writes disjoint current/previous records.
+@cache
+def _get_build_kernel(reduce_normals: bool):
+    """Compile out support selection and its register cost for the default solver."""
 
-    Frozen pairs carried by :func:`_carry_frozen_pairs` are skipped.
+    @wp.kernel(enable_backward=False, cuda_max_registers=96, module="unique", module_options=WARP_DETERMINISM_OFF)
+    def _build(
+        count: wp.array[int],
+        q: wp.array[wp.transform],
+        previous_q: wp.array[wp.transform],
+        shape_transform: wp.array[wp.transform],
+        shape_radius: wp.array[float],
+        frozen_bodies: wp.array[int],
+        frame: _PatchFrame,
+        prev: _PatchFrame,
+        patches: FrictionPatches,
+        flooded: int,
+        contact_surface_velocity: wp.array[wp.vec3],
+        dt: float,
+    ):
+        """One thread per sorted body pair; writes disjoint current/previous records.
 
-    With ``flooded``, pairs with more than ``_FLOOD_MIN_CONTACTS`` contacts, including frozen pairs whose carry
-    failed, were grown by :func:`_flood_regions`; their seeds own themselves and each region's first location,
-    member range and farthest member are stored. Other pairs flood here.
-    """
-    start = wp.tid()
-    end = wp.min(count[0], frame.center.shape[0])
-    if start >= end or (start > 0 and frame.keys[start - 1] == frame.keys[start]):
-        return
-    key = frame.keys[start]
-    if key == wp.int64(0x7FFFFFFFFFFFFFFF):
-        return
-    if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
-        return
-    stop = start + 1
-    while stop < end and frame.keys[stop] == key:
-        stop += 1
+        Frozen pairs carried by :func:`_carry_frozen_pairs` are skipped.
 
-    # Binary search the previous pair, avoiding a scan over other worlds/pairs.
-    lo = int(0)
-    hi = prev.center.shape[0]
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if prev.keys[mid] < key:
-            lo = mid + 1
-        else:
-            hi = mid
-    prev_start = lo
-    prev_stop = lo
-    # Index valid history once per pair rather than rescanning all old contacts
-    # for every new friction location. Keep sorted order for matching ties.
-    prev_anchor_stop = prev_start
-    while prev_stop < prev.center.shape[0] and prev.keys[prev_stop] == key:
-        p = prev.indices[prev_stop]
-        prev.used[p] = 0
-        if prev.valid[p] != 0:
-            prev.members[prev_anchor_stop] = p
-            prev_anchor_stop += 1
-        prev_stop += 1
+        With ``flooded``, pairs with more than ``_FLOOD_MIN_CONTACTS`` contacts, including frozen pairs whose carry
+        failed, were grown by :func:`_flood_regions`; their seeds own themselves and each region's first location,
+        member range and farthest member are stored. Other pairs flood here.
+        """
+        start = wp.tid()
+        end = wp.min(count[0], frame.center.shape[0])
+        if start >= end or (start > 0 and frame.keys[start - 1] == frame.keys[start]):
+            return
+        key = frame.keys[start]
+        if key == wp.int64(0x7FFFFFFFFFFFFFFF):
+            return
+        if _pair_frozen(frozen_bodies, frame, start) and frame.carry_failed[start] == 0:
+            return
+        stop = start + 1
+        while stop < end and frame.keys[stop] == key:
+            stop += 1
 
-    member_stop = start
-    remaining = stop - start
-    pair_flooded = int(0)
-    if flooded != 0 and remaining > _FLOOD_MIN_CONTACTS:
-        pair_flooded = 1
-    for index in range(start, stop):
-        seed = frame.indices[index]
-        first = int(-1)
-        if pair_flooded != 0:
-            if frame.owner[seed] != seed:
-                continue
-            first = frame.first[seed]
-        else:
-            if frame.owner[seed] >= 0:
-                continue
-            frame.owner[seed] = seed
-            remaining -= 1
-            tail = seed
-            if frame.eligible[seed] != 0:
-                first = seed
-            cursor = seed
-            expanded_a = int(-2)
-            expanded_b = int(-2)
-            # Flood through adjacent convex pieces. The queue is the contact list
-            # itself; no allocation, atomics, or fixed patch-count limit is needed.
-            while cursor >= 0 and remaining > 0:
-                sa = frame.shape_a[cursor]
-                sb = frame.shape_b[cursor]
-                if sa != expanded_a or sb != expanded_b:
-                    for j in range(index + 1, stop):
-                        c = frame.indices[j]
-                        if frame.owner[c] < 0 and _compatible(frame, seed, c):
-                            if _geometry_adjacent(
-                                sa, sb, frame.shape_a[c], frame.shape_b[c], shape_transform, shape_radius
-                            ):
-                                frame.owner[c] = seed
-                                remaining -= 1
-                                patches.next_contact[tail] = c
-                                tail = c
-                                if frame.eligible[c] != 0:
-                                    if first < 0:
-                                        first = c
-                                    elif _precedes(frame.center[c], frame.center[first]):
-                                        first = c
-                    expanded_a = sa
-                    expanded_b = sb
-                cursor = patches.next_contact[cursor]
-            patches.next_contact[tail] = seed
-        carry_only = int(0)
-        if first < 0:
-            # No member may carry friction rows this step (gap filters). Keep the
-            # region's anchor history on its members with zero weight so a single
-            # filtered step does not forget the accumulated positional correction.
-            carry_only = int(1)
-            first = seed
-        second = first
-        separation = float(0.0)
-        member_start = member_stop
-        if pair_flooded != 0:
-            member_stop = frame.region_stop[seed]
-            second = frame.second[seed]
-            separation = frame.separation[seed]
-        else:
-            nearest = float(1.0e30)
-            farthest = float(-1.0e30)
-            # Preserve sorted contact order for footprint sums and tie breaking.
-            # The collision list follows flood order and must remain unchanged.
-            for j in range(index, stop):
-                c = frame.indices[j]
-                if frame.owner[c] != seed:
+        # Binary search the previous pair, avoiding a scan over other worlds/pairs.
+        lo = int(0)
+        hi = prev.center.shape[0]
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if prev.keys[mid] < key:
+                lo = mid + 1
+            else:
+                hi = mid
+        prev_start = lo
+        prev_stop = lo
+        # Index valid history once per pair rather than rescanning all old contacts
+        # for every new friction location. Keep sorted order for matching ties.
+        prev_anchor_stop = prev_start
+        while prev_stop < prev.center.shape[0] and prev.keys[prev_stop] == key:
+            p = prev.indices[prev_stop]
+            prev.used[p] = 0
+            if prev.valid[p] != 0:
+                prev.members[prev_anchor_stop] = p
+                prev_anchor_stop += 1
+            prev_stop += 1
+
+        member_stop = start
+        remaining = stop - start
+        pair_flooded = int(0)
+        if flooded != 0 and remaining > _FLOOD_MIN_CONTACTS:
+            pair_flooded = 1
+        for index in range(start, stop):
+            seed = frame.indices[index]
+            first = int(-1)
+            if pair_flooded != 0:
+                if frame.owner[seed] != seed:
                     continue
-                frame.members[member_stop] = c
-                member_stop += 1
-                if carry_only != 0 or frame.eligible[c] != 0:
-                    if carry_only == 0:
-                        gap = frame.gap[c]
-                        nearest = wp.min(nearest, gap)
-                        farthest = wp.max(farthest, gap)
-                    distance = wp.length_sq(frame.center[c] - frame.center[first])
-                    if distance > separation:
-                        separation = distance
-                        second = c
-            # Members separated beyond the touching gate are no friction locations: they would
-            # place the region's pooled load where nothing touches.
-            gate = wp.max(nearest, 0.0) + _TOUCH_TOLERANCE * frame.radius[seed]
-            if farthest > gate:
-                relocate = frame.gap[first] > gate
-                if relocate:
-                    first = -1
-                for j in range(member_start, member_stop):
-                    c = frame.members[j]
-                    if frame.eligible[c] != 0:
-                        if frame.gap[c] > gate:
-                            frame.eligible[c] = 0
-                        elif relocate:
-                            if first < 0:
-                                first = c
-                            elif _precedes(frame.center[c], frame.center[first]):
-                                first = c
-                second = first
-                separation = float(0.0)
-                for j in range(member_start, member_stop):
-                    c = frame.members[j]
-                    if frame.eligible[c] != 0:
+                first = frame.first[seed]
+            else:
+                if frame.owner[seed] >= 0:
+                    continue
+                frame.owner[seed] = seed
+                remaining -= 1
+                tail = seed
+                if frame.eligible[seed] != 0:
+                    first = seed
+                cursor = seed
+                expanded_a = int(-2)
+                expanded_b = int(-2)
+                # Flood through adjacent convex pieces. The queue is the contact list
+                # itself; no allocation, atomics, or fixed patch-count limit is needed.
+                while cursor >= 0 and remaining > 0:
+                    sa = frame.shape_a[cursor]
+                    sb = frame.shape_b[cursor]
+                    if sa != expanded_a or sb != expanded_b:
+                        for j in range(index + 1, stop):
+                            c = frame.indices[j]
+                            if frame.owner[c] < 0 and _compatible(frame, seed, c):
+                                if _geometry_adjacent(
+                                    sa, sb, frame.shape_a[c], frame.shape_b[c], shape_transform, shape_radius
+                                ):
+                                    frame.owner[c] = seed
+                                    remaining -= 1
+                                    patches.next_contact[tail] = c
+                                    tail = c
+                                    if frame.eligible[c] != 0:
+                                        if first < 0:
+                                            first = c
+                                        elif _precedes(frame.center[c], frame.center[first]):
+                                            first = c
+                        expanded_a = sa
+                        expanded_b = sb
+                    cursor = patches.next_contact[cursor]
+                patches.next_contact[tail] = seed
+            carry_only = int(0)
+            if first < 0:
+                # No member may carry friction rows this step (gap filters). Keep the
+                # region's anchor history on its members with zero weight so a single
+                # filtered step does not forget the accumulated positional correction.
+                carry_only = int(1)
+                first = seed
+            second = first
+            separation = float(0.0)
+            member_start = member_stop
+            if pair_flooded != 0:
+                member_stop = frame.region_stop[seed]
+                second = frame.second[seed]
+                separation = frame.separation[seed]
+            else:
+                nearest = float(1.0e30)
+                farthest = float(-1.0e30)
+                # Preserve sorted contact order for footprint sums and tie breaking.
+                # The collision list follows flood order and must remain unchanged.
+                for j in range(index, stop):
+                    c = frame.indices[j]
+                    if frame.owner[c] != seed:
+                        continue
+                    frame.members[member_stop] = c
+                    member_stop += 1
+                    if carry_only != 0 or frame.eligible[c] != 0:
+                        if carry_only == 0:
+                            gap = frame.gap[c]
+                            nearest = wp.min(nearest, gap)
+                            farthest = wp.max(farthest, gap)
                         distance = wp.length_sq(frame.center[c] - frame.center[first])
                         if distance > separation:
                             separation = distance
                             second = c
-        anchors = int(1)
-        if separation > 1.0e-8 * frame.radius[seed] * frame.radius[seed]:
-            anchors = 2
-        location0 = frame.center[first]
-        location1 = frame.center[second]
-        if anchors == 2 and carry_only == 0:
-            # Use the footprint's principal extent and its support edges. Picking
-            # opposite corners of a narrow rectangle introduces an artificial
-            # diagonal friction couple even when the footprint is symmetric.
-            origin = location0
-            t0, t1 = contact_tangent_basis(frame.normal[seed])
-            # Accumulate moments in double precision: contact-order roundoff
-            # must not give an isotropic footprint a spurious principal axis.
-            # Raw moments also avoid a separate pass to compute the centroid.
-            sum_x = wp.float64(0.0)
-            sum_y = wp.float64(0.0)
-            sum_xx = wp.float64(0.0)
-            sum_xy = wp.float64(0.0)
-            sum_yy = wp.float64(0.0)
-            sum_center = wp.vec3d(0.0)
-            # Reuse the footprint scan. Points outside the friction gate
-            # retain their rows independently of the footprint extremes.
-            reduce = patches.omit_normal.shape[0] > 0 and member_stop - member_start >= 16
-            support = _SupportIndices(first)
-            best = _SupportDistances(-1.0e30)
-            deepest = first
-            members = int(0)
-            for j in range(member_start, member_stop):
-                c = frame.members[j]
-                if frame.eligible[c] != 0:
-                    offset = frame.center[c] - origin
-                    x = wp.float64(wp.dot(offset, t0))
-                    y = wp.float64(wp.dot(offset, t1))
-                    if reduce:
-                        # Keep interior supports for distributed loads. A stride
-                        # of three samples different corners across consecutive
-                        # four-point manifolds without another footprint pass.
-                        patches.omit_normal[c] = (j - member_start) % 3 != 0
-                        if frame.gap[c] < frame.gap[deepest]:
-                            deepest = c
-                        plane = wp.vec2(float(x), float(y))
-                        for k in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
-                            extent = wp.dot(plane, get_spatial_direction_2d(k))
-                            if extent > best[k]:
-                                best[k] = extent
-                                support[k] = c
-                    sum_x += x
-                    sum_y += y
-                    sum_xx += x * x
-                    sum_xy += x * y
-                    sum_yy += y * y
-                    point = frame.center[c]
-                    sum_center += wp.vec3d(wp.float64(point[0]), wp.float64(point[1]), wp.float64(point[2]))
-                    members += 1
-            member_count = wp.float64(members)
-            xx = float(sum_xx - sum_x * sum_x / member_count)
-            xy = float(sum_xy - sum_x * sum_y / member_count)
-            yy = float(sum_yy - sum_y * sum_y / member_count)
-            spread = wp.sqrt((xx - yy) * (xx - yy) + 4.0 * xy * xy)
-            # An isotropic footprint has no distinguished axis; retain its
-            # canonical farthest pair instead of amplifying roundoff.
-            if spread > 1.0e-6 * (xx + yy):
-                largest = 0.5 * (xx + yy + spread)
-                axis2 = wp.vec2(xy, largest - xx)
-                if xx >= yy:
-                    axis2 = wp.vec2(largest - yy, xy)
-                axis2 = wp.normalize(axis2)
-                axis = axis2[0] * t0 + axis2[1] * t1
-                low = float(1.0e30)
-                high = float(-1.0e30)
+                # Members separated beyond the touching gate are no friction locations: they would
+                # place the region's pooled load where nothing touches.
+                gate = wp.max(nearest, 0.0) + _TOUCH_TOLERANCE * frame.radius[seed]
+                if farthest > gate:
+                    relocate = frame.gap[first] > gate
+                    if relocate:
+                        first = -1
+                    for j in range(member_start, member_stop):
+                        c = frame.members[j]
+                        if frame.eligible[c] != 0:
+                            if frame.gap[c] > gate:
+                                frame.eligible[c] = 0
+                            elif relocate:
+                                if first < 0:
+                                    first = c
+                                elif _precedes(frame.center[c], frame.center[first]):
+                                    first = c
+                    second = first
+                    separation = float(0.0)
+                    for j in range(member_start, member_stop):
+                        c = frame.members[j]
+                        if frame.eligible[c] != 0:
+                            distance = wp.length_sq(frame.center[c] - frame.center[first])
+                            if distance > separation:
+                                separation = distance
+                                second = c
+            anchors = int(1)
+            if separation > 1.0e-8 * frame.radius[seed] * frame.radius[seed]:
+                anchors = 2
+            location0 = frame.center[first]
+            location1 = frame.center[second]
+            if anchors == 2 and carry_only == 0:
+                # Use the footprint's principal extent and its support edges. Picking
+                # opposite corners of a narrow rectangle introduces an artificial
+                # diagonal friction couple even when the footprint is symmetric.
+                origin = location0
+                t0, t1 = contact_tangent_basis(frame.normal[seed])
+                # Accumulate moments in double precision: contact-order roundoff
+                # must not give an isotropic footprint a spurious principal axis.
+                # Raw moments also avoid a separate pass to compute the centroid.
+                sum_x = wp.float64(0.0)
+                sum_y = wp.float64(0.0)
+                sum_xx = wp.float64(0.0)
+                sum_xy = wp.float64(0.0)
+                sum_yy = wp.float64(0.0)
+                sum_center = wp.vec3d(0.0)
+                # Reuse the footprint scan. Points outside the friction gate
+                # retain their rows independently of the footprint extremes.
+                reduce = wp.static(reduce_normals) and member_stop - member_start >= 16
+                support = _SupportIndices(first)
+                best = _SupportDistances(-1.0e30)
+                deepest = first
+                members = int(0)
                 for j in range(member_start, member_stop):
                     c = frame.members[j]
                     if frame.eligible[c] != 0:
-                        projection = wp.dot(frame.center[c] - origin, axis)
-                        if projection < low:
-                            low = projection
-                            first = c
-                        if projection > high:
-                            high = projection
-                            second = c
-                # Each anchor takes its axial position from the footprint's
-                # extreme, so it spans the full extent, and its transverse offset
-                # and height from the mean of the members near that end. A slight
-                # shear moves an end mean by O(shear) rather than to a corner. Each
-                # end keeps its own height: a rolling body's slip at an anchor
-                # grows with the anchor's height error, so level anchors under
-                # ends that touch at different heights would steer it.
-                mean = sum_center / member_count
-                centroid = wp.vec3(float(mean[0]), float(mean[1]), float(mean[2]))
-                location0 = centroid + wp.dot(frame.center[first] - centroid, axis) * axis
-                location1 = centroid + wp.dot(frame.center[second] - centroid, axis) * axis
-                normal = frame.normal[seed]
-                across = wp.cross(normal, axis)
-                across = wp.normalize(across - axis * wp.dot(across, axis))
-                sum0 = wp.vec3d(0.0)
-                sum1 = wp.vec3d(0.0)
-                count0 = int(0)
-                count1 = int(0)
-                edge_tolerance = wp.max(1.0e-5 * frame.radius[seed], _SUPPORT_EDGE_FRACTION * (high - low))
-                for j in range(member_start, member_stop):
-                    c = frame.members[j]
-                    if frame.eligible[c] != 0:
+                        offset = frame.center[c] - origin
+                        x = wp.float64(wp.dot(offset, t0))
+                        y = wp.float64(wp.dot(offset, t1))
+                        if reduce:
+                            # Keep interior supports for distributed loads. A stride
+                            # of three samples different corners across consecutive
+                            # four-point manifolds without another footprint pass.
+                            patches.omit_normal[c] = (j - member_start) % 3 != 0
+                            if frame.gap[c] < frame.gap[deepest]:
+                                deepest = c
+                            plane = wp.vec2(float(x), float(y))
+                            for k in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
+                                extent = wp.dot(plane, get_spatial_direction_2d(k))
+                                if extent > best[k]:
+                                    best[k] = extent
+                                    support[k] = c
+                        sum_x += x
+                        sum_y += y
+                        sum_xx += x * x
+                        sum_xy += x * y
+                        sum_yy += y * y
                         point = frame.center[c]
-                        projection = wp.dot(point - origin, axis)
-                        precise_point = wp.vec3d(wp.float64(point[0]), wp.float64(point[1]), wp.float64(point[2]))
-                        if projection <= low + edge_tolerance:
-                            sum0 += precise_point
-                            count0 += 1
-                        if projection >= high - edge_tolerance:
-                            sum1 += precise_point
-                            count1 += 1
-                mean0 = sum0 / wp.float64(count0)
-                mean1 = sum1 / wp.float64(count1)
-                end0 = wp.vec3(float(mean0[0]), float(mean0[1]), float(mean0[2]))
-                end1 = wp.vec3(float(mean1[0]), float(mean1[1]), float(mean1[2]))
-                location0 = location0 + wp.dot(end0 - centroid, across) * across
-                location1 = location1 + wp.dot(end1 - centroid, across) * across
-                location0 = location0 + wp.dot(end0 - centroid, normal) * normal
-                location1 = location1 + wp.dot(end1 - centroid, normal) * normal
-            if reduce:
-                patches.omit_normal[first] = False
-                patches.omit_normal[second] = False
-                patches.omit_normal[deepest] = False
-                for k in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
-                    patches.omit_normal[support[k]] = False
-        for aidx in range(anchors):
-            c = first
-            if aidx == 1:
-                c = second
-            location = location0
-            if aidx == 1:
-                location = location1
-            a = frame.body_a[c]
-            b = frame.body_b[c]
-            n = frame.normal[c]
-            r = frame.radius[c]
-            surface_a = frame.surface_a[c]
-            surface_b = frame.surface_b[c]
-            current_gap = wp.dot(_world_point(q, a, surface_a) - _world_point(q, b, surface_b), n)
-            chosen = int(-1)
-            nearest = float(1.0e30)
-            motion = wp.vec3(0.0)
-            if prev_start < prev_stop:
-                motion = _pose_motion(q, previous_q, a, location) - _pose_motion(q, previous_q, b, location)
-            for j in range(prev_start, prev_anchor_stop):
-                p = prev.members[j]
-                if (
-                    prev.valid[p] == 0
-                    or prev.used[p] != 0
-                    or prev.mu[p][0] != frame.mu[c][0]
-                    or prev.mu[p][1] != frame.mu[c][1]
-                ):
-                    continue
-                old_n = prev.normal[p]
-                if a >= 0:
-                    old_n = wp.transform_vector(q[a], old_n)
-                # Reject incompatible normals and positions before transporting
-                # the spring or evaluating support witnesses. These are the same
-                # gates as below, ordered to avoid work for rejected history.
-                if not (wp.dot(old_n, n) >= 0.995):
-                    continue
-                pa = _world_point(q, a, prev.anchor_a[p])
-                pb = _world_point(q, b, prev.anchor_b[p])
-                delta = pa - pb
-                offset = 0.5 * (pa + pb) - location
-                distance = wp.length_sq(offset)
-                if not (
-                    distance < nearest
-                    and distance <= 4.0 * r * r
-                    and wp.abs(wp.dot(delta, n)) <= 0.1 * r
-                    and wp.abs(wp.dot(offset, n)) <= 0.05 * r
-                ):
-                    continue
-                # Honor the existing contact envelope: a zero-gap test drops
-                # valid speculative contacts during a squeeze. Surface
-                # witnesses retain penetration during decompression and
-                # reject rocking beyond the same envelope as fresh contacts.
-                support_gap = wp.dot(_world_point(q, a, prev.surface_a[p]) - _world_point(q, b, prev.surface_b[p]), n)
-                if not (support_gap <= wp.max(current_gap, frame.support_gap_limit[c]) + 1.0e-5 * r):
-                    continue
-                # A separated contact keeps only its own history: witnesses nearer than its gap by
-                # more than the touching tolerance belong to a nearer contact, which carries them on.
-                if current_gap > _TOUCH_TOLERANCE * r and support_gap < current_gap - _TOUCH_TOLERANCE * r:
-                    continue
-                error = _carried_displacement(q, prev, p, n)
-                error += motion
-                tangent_delta = error - n * wp.dot(error, n)
-                # The tangential gate bounds uncorrected slip of a carried pair at a
-                # tenth of the smaller body's radius, about three times the measured
-                # Baumgarte equilibrium separation of a held box at 60 Hz. Tighter
-                # gates re-anchor below that equilibrium and turn the correction
-                # into creep; genuine sliding is released by ``finish_patch_impulses``.
-                if not (wp.length_sq(tangent_delta) <= 0.01 * r * r):
-                    continue
-                connected = _geometry_adjacent(
-                    prev.shape_a[p], prev.shape_b[p], frame.shape_a[c], frame.shape_b[c], shape_transform, shape_radius
-                )
-                if not connected:
-                    for k in range(member_start, member_stop):
-                        member = frame.members[k]
-                        if _geometry_adjacent(
-                            prev.shape_a[p],
-                            prev.shape_b[p],
-                            frame.shape_a[member],
-                            frame.shape_b[member],
-                            shape_transform,
-                            shape_radius,
-                        ):
-                            connected = True
-                            break
-                if connected:
-                    chosen = p
-                    nearest = distance
-            pa = location
-            pb = pa
-            anchor_a = _local_point(q, a, pa)
-            anchor_b = _local_point(q, b, pb)
-            carried_impulse = wp.vec3(0.0)
-            error = wp.vec3(0.0)
-            if chosen >= 0:
-                prev.used[chosen] = 1
-                error = _carried_displacement(q, prev, chosen, n)
-                old_center = 0.5 * (
-                    _world_point(q, a, prev.anchor_a[chosen]) + _world_point(q, b, prev.anchor_b[chosen])
-                )
-                # The two spring samples describe a planar rigid displacement:
-                # translation plus twist. Evaluate that field at the new points
-                # instead of transferring old lever-arm errors independently.
-                # A one-point region carries translation only.
+                        sum_center += wp.vec3d(wp.float64(point[0]), wp.float64(point[1]), wp.float64(point[2]))
+                        members += 1
+                member_count = wp.float64(members)
+                xx = float(sum_xx - sum_x * sum_x / member_count)
+                xy = float(sum_xy - sum_x * sum_y / member_count)
+                yy = float(sum_yy - sum_y * sum_y / member_count)
+                spread = wp.sqrt((xx - yy) * (xx - yy) + 4.0 * xy * xy)
+                # An isotropic footprint has no distinguished axis; retain its
+                # canonical farthest pair instead of amplifying roundoff.
+                if spread > 1.0e-6 * (xx + yy):
+                    largest = 0.5 * (xx + yy + spread)
+                    axis2 = wp.vec2(xy, largest - xx)
+                    if xx >= yy:
+                        axis2 = wp.vec2(largest - yy, xy)
+                    axis2 = wp.normalize(axis2)
+                    axis = axis2[0] * t0 + axis2[1] * t1
+                    low = float(1.0e30)
+                    high = float(-1.0e30)
+                    for j in range(member_start, member_stop):
+                        c = frame.members[j]
+                        if frame.eligible[c] != 0:
+                            projection = wp.dot(frame.center[c] - origin, axis)
+                            if projection < low:
+                                low = projection
+                                first = c
+                            if projection > high:
+                                high = projection
+                                second = c
+                    # Each anchor takes its axial position from the footprint's
+                    # extreme, so it spans the full extent, and its transverse offset
+                    # and height from the mean of the members near that end. A slight
+                    # shear moves an end mean by O(shear) rather than to a corner. Each
+                    # end keeps its own height: a rolling body's slip at an anchor
+                    # grows with the anchor's height error, so level anchors under
+                    # ends that touch at different heights would steer it.
+                    mean = sum_center / member_count
+                    centroid = wp.vec3(float(mean[0]), float(mean[1]), float(mean[2]))
+                    location0 = centroid + wp.dot(frame.center[first] - centroid, axis) * axis
+                    location1 = centroid + wp.dot(frame.center[second] - centroid, axis) * axis
+                    normal = frame.normal[seed]
+                    across = wp.cross(normal, axis)
+                    across = wp.normalize(across - axis * wp.dot(across, axis))
+                    sum0 = wp.vec3d(0.0)
+                    sum1 = wp.vec3d(0.0)
+                    count0 = int(0)
+                    count1 = int(0)
+                    edge_tolerance = wp.max(1.0e-5 * frame.radius[seed], _SUPPORT_EDGE_FRACTION * (high - low))
+                    for j in range(member_start, member_stop):
+                        c = frame.members[j]
+                        if frame.eligible[c] != 0:
+                            point = frame.center[c]
+                            projection = wp.dot(point - origin, axis)
+                            precise_point = wp.vec3d(wp.float64(point[0]), wp.float64(point[1]), wp.float64(point[2]))
+                            if projection <= low + edge_tolerance:
+                                sum0 += precise_point
+                                count0 += 1
+                            if projection >= high - edge_tolerance:
+                                sum1 += precise_point
+                                count1 += 1
+                    mean0 = sum0 / wp.float64(count0)
+                    mean1 = sum1 / wp.float64(count1)
+                    end0 = wp.vec3(float(mean0[0]), float(mean0[1]), float(mean0[2]))
+                    end1 = wp.vec3(float(mean1[0]), float(mean1[1]), float(mean1[2]))
+                    location0 = location0 + wp.dot(end0 - centroid, across) * across
+                    location1 = location1 + wp.dot(end1 - centroid, across) * across
+                    location0 = location0 + wp.dot(end0 - centroid, normal) * normal
+                    location1 = location1 + wp.dot(end1 - centroid, normal) * normal
+                if reduce:
+                    patches.omit_normal[first] = False
+                    patches.omit_normal[second] = False
+                    patches.omit_normal[deepest] = False
+                    for k in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
+                        patches.omit_normal[support[k]] = False
+            for aidx in range(anchors):
+                c = first
+                if aidx == 1:
+                    c = second
+                location = location0
+                if aidx == 1:
+                    location = location1
+                a = frame.body_a[c]
+                b = frame.body_b[c]
+                n = frame.normal[c]
+                r = frame.radius[c]
+                surface_a = frame.surface_a[c]
+                surface_b = frame.surface_b[c]
+                current_gap = wp.dot(_world_point(q, a, surface_a) - _world_point(q, b, surface_b), n)
+                chosen = int(-1)
+                nearest = float(1.0e30)
+                motion = wp.vec3(0.0)
+                if prev_start < prev_stop:
+                    motion = _pose_motion(q, previous_q, a, location) - _pose_motion(q, previous_q, b, location)
                 for j in range(prev_start, prev_anchor_stop):
-                    partner = prev.members[j]
-                    if partner != chosen and prev.valid[partner] != 0 and prev.owner[partner] == prev.owner[chosen]:
-                        other_normal = prev.normal[partner]
-                        if a >= 0:
-                            other_normal = wp.transform_vector(q[a], other_normal)
-                        other_gap = wp.dot(
-                            _world_point(q, a, prev.surface_a[partner]) - _world_point(q, b, prev.surface_b[partner]), n
-                        )
-                        if (
-                            wp.dot(other_normal, n) < 0.995
-                            or other_gap > wp.max(current_gap, frame.support_gap_limit[c]) + 1.0e-5 * r
-                            or (current_gap > _TOUCH_TOLERANCE * r and other_gap < current_gap - _TOUCH_TOLERANCE * r)
-                        ):
-                            break
-                        other_center = 0.5 * (
-                            _world_point(q, a, prev.anchor_a[partner]) + _world_point(q, b, prev.anchor_b[partner])
-                        )
-                        span = other_center - old_center
-                        span -= n * wp.dot(span, n)
-                        span_sq = wp.length_sq(span)
-                        if span_sq > 1.0e-8 * r * r:
-                            other_error = _carried_displacement(q, prev, partner, n)
-                            spin = wp.dot(other_error - error, wp.cross(n, span)) / span_sq
-                            error = 0.5 * (error + other_error) + spin * wp.cross(
-                                n, pa - 0.5 * (old_center + other_center)
+                    p = prev.members[j]
+                    if (
+                        prev.valid[p] == 0
+                        or prev.used[p] != 0
+                        or prev.mu[p][0] != frame.mu[c][0]
+                        or prev.mu[p][1] != frame.mu[c][1]
+                    ):
+                        continue
+                    old_n = prev.normal[p]
+                    if a >= 0:
+                        old_n = wp.transform_vector(q[a], old_n)
+                    # Reject incompatible normals and positions before transporting
+                    # the spring or evaluating support witnesses. These are the same
+                    # gates as below, ordered to avoid work for rejected history.
+                    if not (wp.dot(old_n, n) >= 0.995):
+                        continue
+                    pa = _world_point(q, a, prev.anchor_a[p])
+                    pb = _world_point(q, b, prev.anchor_b[p])
+                    delta = pa - pb
+                    offset = 0.5 * (pa + pb) - location
+                    distance = wp.length_sq(offset)
+                    if not (
+                        distance < nearest
+                        and distance <= 4.0 * r * r
+                        and wp.abs(wp.dot(delta, n)) <= 0.1 * r
+                        and wp.abs(wp.dot(offset, n)) <= 0.05 * r
+                    ):
+                        continue
+                    # Honor the existing contact envelope: a zero-gap test drops
+                    # valid speculative contacts during a squeeze. Surface
+                    # witnesses retain penetration during decompression and
+                    # reject rocking beyond the same envelope as fresh contacts.
+                    support_gap = wp.dot(
+                        _world_point(q, a, prev.surface_a[p]) - _world_point(q, b, prev.surface_b[p]), n
+                    )
+                    if not (support_gap <= wp.max(current_gap, frame.support_gap_limit[c]) + 1.0e-5 * r):
+                        continue
+                    # A separated contact keeps only its own history: witnesses nearer than its gap by
+                    # more than the touching tolerance belong to a nearer contact, which carries them on.
+                    if current_gap > _TOUCH_TOLERANCE * r and support_gap < current_gap - _TOUCH_TOLERANCE * r:
+                        continue
+                    error = _carried_displacement(q, prev, p, n)
+                    error += motion
+                    tangent_delta = error - n * wp.dot(error, n)
+                    # The tangential gate bounds uncorrected slip of a carried pair at a
+                    # tenth of the smaller body's radius, about three times the measured
+                    # Baumgarte equilibrium separation of a held box at 60 Hz. Tighter
+                    # gates re-anchor below that equilibrium and turn the correction
+                    # into creep; genuine sliding is released by ``finish_patch_impulses``.
+                    if not (wp.length_sq(tangent_delta) <= 0.01 * r * r):
+                        continue
+                    connected = _geometry_adjacent(
+                        prev.shape_a[p],
+                        prev.shape_b[p],
+                        frame.shape_a[c],
+                        frame.shape_b[c],
+                        shape_transform,
+                        shape_radius,
+                    )
+                    if not connected:
+                        for k in range(member_start, member_stop):
+                            member = frame.members[k]
+                            if _geometry_adjacent(
+                                prev.shape_a[p],
+                                prev.shape_b[p],
+                                frame.shape_a[member],
+                                frame.shape_b[member],
+                                shape_transform,
+                                shape_radius,
+                            ):
+                                connected = True
+                                break
+                    if connected:
+                        chosen = p
+                        nearest = distance
+                pa = location
+                pb = pa
+                anchor_a = _local_point(q, a, pa)
+                anchor_b = _local_point(q, b, pb)
+                carried_impulse = wp.vec3(0.0)
+                error = wp.vec3(0.0)
+                if chosen >= 0:
+                    prev.used[chosen] = 1
+                    error = _carried_displacement(q, prev, chosen, n)
+                    old_center = 0.5 * (
+                        _world_point(q, a, prev.anchor_a[chosen]) + _world_point(q, b, prev.anchor_b[chosen])
+                    )
+                    # The two spring samples describe a planar rigid displacement:
+                    # translation plus twist. Evaluate that field at the new points
+                    # instead of transferring old lever-arm errors independently.
+                    # A one-point region carries translation only.
+                    for j in range(prev_start, prev_anchor_stop):
+                        partner = prev.members[j]
+                        if partner != chosen and prev.valid[partner] != 0 and prev.owner[partner] == prev.owner[chosen]:
+                            other_normal = prev.normal[partner]
+                            if a >= 0:
+                                other_normal = wp.transform_vector(q[a], other_normal)
+                            other_gap = wp.dot(
+                                _world_point(q, a, prev.surface_a[partner])
+                                - _world_point(q, b, prev.surface_b[partner]),
+                                n,
                             )
-                        break
-                error += motion
-                error -= n * wp.dot(error, n)
-                carried_impulse = prev.tangent_impulse[chosen]
-            stored_error = error
-            if contact_surface_velocity:
-                # The rows drive the surface's tangential motion over the coming step, which the next build
-                # pairs with that step's pose motion. The velocity is shape 1's relative to shape 0.
-                surface_motion = contact_surface_velocity[c] * dt
-                if frame.flipped[c] == 0:
-                    surface_motion = -surface_motion
-                stored_error += surface_motion - n * wp.dot(surface_motion, n)
-            if a >= 0:
-                stored_error = wp.transform_vector(wp.transform_inverse(q[a]), stored_error)
-            frame.displacement[c] = stored_error
-            frame.source[c] = chosen
-            if carry_only != 0 and chosen < 0:
-                # Filtered members only carry existing history; they never start
-                # it, because no friction row held the pair during this step.
-                continue
-            frame.anchor_a[c] = anchor_a
-            frame.anchor_b[c] = anchor_b
-            frame.surface_a[c] = surface_a
-            frame.surface_b[c] = surface_b
-            # Default for anchors without friction rows this step; solved rows
-            # overwrite it in ``finish_patch_impulses``.
-            frame.tangent_impulse[c] = carried_impulse
-            frame.valid[c] = 1
-            patches.weight[c] = 1.0 / float(anchors)
-            if carry_only != 0:
-                patches.weight[c] = 0.0
-            if frame.flipped[c] != 0:
-                temp = pa
-                pa = pb
-                pb = temp
-                n = -n
-            patches.point_a[c] = pa
-            patches.point_b[c] = pb
-            t0, t1 = contact_tangent_basis(n)
-            if frame.flipped[c] != 0:
-                error = -error
-            patches.phi[c] = wp.vec2(wp.dot(t0, error), wp.dot(t1, error))
+                            if (
+                                wp.dot(other_normal, n) < 0.995
+                                or other_gap > wp.max(current_gap, frame.support_gap_limit[c]) + 1.0e-5 * r
+                                or (
+                                    current_gap > _TOUCH_TOLERANCE * r
+                                    and other_gap < current_gap - _TOUCH_TOLERANCE * r
+                                )
+                            ):
+                                break
+                            other_center = 0.5 * (
+                                _world_point(q, a, prev.anchor_a[partner]) + _world_point(q, b, prev.anchor_b[partner])
+                            )
+                            span = other_center - old_center
+                            span -= n * wp.dot(span, n)
+                            span_sq = wp.length_sq(span)
+                            if span_sq > 1.0e-8 * r * r:
+                                other_error = _carried_displacement(q, prev, partner, n)
+                                spin = wp.dot(other_error - error, wp.cross(n, span)) / span_sq
+                                error = 0.5 * (error + other_error) + spin * wp.cross(
+                                    n, pa - 0.5 * (old_center + other_center)
+                                )
+                            break
+                    error += motion
+                    error -= n * wp.dot(error, n)
+                    carried_impulse = prev.tangent_impulse[chosen]
+                stored_error = error
+                if contact_surface_velocity:
+                    # The rows drive the surface's tangential motion over the coming step, which the next build
+                    # pairs with that step's pose motion. The velocity is shape 1's relative to shape 0.
+                    surface_motion = contact_surface_velocity[c] * dt
+                    if frame.flipped[c] == 0:
+                        surface_motion = -surface_motion
+                    stored_error += surface_motion - n * wp.dot(surface_motion, n)
+                if a >= 0:
+                    stored_error = wp.transform_vector(wp.transform_inverse(q[a]), stored_error)
+                frame.displacement[c] = stored_error
+                frame.source[c] = chosen
+                if carry_only != 0 and chosen < 0:
+                    # Filtered members only carry existing history; they never start
+                    # it, because no friction row held the pair during this step.
+                    continue
+                frame.anchor_a[c] = anchor_a
+                frame.anchor_b[c] = anchor_b
+                frame.surface_a[c] = surface_a
+                frame.surface_b[c] = surface_b
+                # Default for anchors without friction rows this step; solved rows
+                # overwrite it in ``finish_patch_impulses``.
+                frame.tangent_impulse[c] = carried_impulse
+                frame.valid[c] = 1
+                patches.weight[c] = 1.0 / float(anchors)
+                if carry_only != 0:
+                    patches.weight[c] = 0.0
+                if frame.flipped[c] != 0:
+                    temp = pa
+                    pa = pb
+                    pb = temp
+                    n = -n
+                patches.point_a[c] = pa
+                patches.point_b[c] = pb
+                t0, t1 = contact_tangent_basis(n)
+                if frame.flipped[c] != 0:
+                    error = -error
+                patches.phi[c] = wp.vec2(wp.dot(t0, error), wp.dot(t1, error))
+
+    return _build
 
 
 @wp.func
@@ -1522,6 +1542,7 @@ class _FrictionPatchState:
         self.capacity = capacity
         device = model.device
         n = capacity if enabled else 0
+        self._build_kernel = _get_build_kernel(reduce_normals)
         self.view.omit_normal = wp.zeros(n, dtype=bool, device=device) if reduce_normals else None
         self.view.weight = wp.zeros(n, dtype=float, device=device)
         self.view.next_contact = wp.full(n, -1, dtype=int, device=device)
@@ -1727,7 +1748,7 @@ class _FrictionPatchState:
                 device=model.device,
             )
         wp.launch(
-            _build,
+            self._build_kernel,
             dim=self.capacity,
             inputs=[
                 contacts.rigid_contact_count,
