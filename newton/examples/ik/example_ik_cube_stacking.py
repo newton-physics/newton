@@ -20,6 +20,7 @@ Runs:
 """
 
 import enum
+import logging
 import time
 
 import numpy as np
@@ -28,6 +29,8 @@ import warp as wp
 import newton
 import newton.examples
 import newton.ik as ik
+
+logger = logging.getLogger(__name__)
 
 
 class TaskType(enum.IntEnum):
@@ -254,6 +257,9 @@ class Example:
 
         self.collision_pipeline = newton.CollisionPipeline(self.model)
         self.contacts = self.collision_pipeline.contacts()
+        self.solver_observables = self.solver.observables(
+            kinds={newton.solvers.SolverBase.ObservableKind.CONTACT_F}, contacts=self.contacts
+        )
 
         # Setup ik and tasks
         self.state = self.model.state()
@@ -300,7 +306,14 @@ class Example:
 
             self.state_0.clear_forces()
 
-            self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
+            self.solver.step(
+                self.state_0,
+                self.state_1,
+                self.control,
+                self.contacts,
+                self.sim_dt,
+                observables=self.solver_observables,
+            )
 
             # swap states
             self.state_0, self.state_1 = self.state_1, self.state_0
@@ -320,16 +333,20 @@ class Example:
 
         tock = time.perf_counter()
         if self.verbose and self.episode_steps > 0:
-            print(f"Step {self.episode_steps} time: {tock - self.start_time:.2f}, sim time: {self.sim_time:.2f}")
-            print(f"RT factor: {self.world_count * self.sim_time / (tock - self.start_time):.2f}")
-            print("_" * 100)
+            logger.info(
+                "Step %s time: %.2f, sim time: %.2f\nRT factor: %.2f",
+                self.episode_steps,
+                tock - self.start_time,
+                self.sim_time,
+                self.world_count * self.sim_time / (tock - self.start_time),
+            )
 
         self.episode_steps += 1
 
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        self.viewer.log_contacts(self.contacts, self.state_0)
+        self.viewer.log_contacts(self.contacts, self.state_0, observables=self.solver_observables)
         self.viewer.end_frame()
 
     def build_franka_with_table(self):
@@ -701,7 +718,7 @@ class Example:
         if success_rate < 0.7:
             raise ValueError(f"World success rate is {success_rate}, expected 0.7 or higher")
         else:
-            print(f"World success rate: {success_rate}")
+            logger.info("World success rate: %s", success_rate)
 
     @staticmethod
     def create_parser():

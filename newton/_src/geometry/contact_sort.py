@@ -17,6 +17,11 @@ from __future__ import annotations
 import warp as wp
 
 from ..core.types import Devicelike
+from .utils import WARP_DETERMINISM_OFF
+
+# Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
+# option, which rejects some of them.
+wp.set_module_options(WARP_DETERMINISM_OFF)
 
 # Sentinel key for unused contact slots.  ``radix_sort_pairs`` treats
 # keys as signed int64, so ``0x7FFF…`` (max positive int64) sorts last.

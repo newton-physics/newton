@@ -137,15 +137,15 @@ def _build_four_bar():
     return b
 
 
-def _loop_anchor_gap(model, state) -> float:
-    """World-space distance between the loop joint's parent and child anchors [m]."""
+def _loop_anchor_gap(model, state, joint_type=newton.JointType.BALL) -> float:
+    """World-space distance between the parent and child anchors of the last loop joint of ``joint_type`` [m]."""
     bq = state.body_q.numpy().reshape(-1, 7).astype(np.float64)
     jt = model.joint_type.numpy()
     jp = model.joint_parent.numpy()
     jc = model.joint_child.numpy()
     Xp = model.joint_X_p.numpy()
     Xc = model.joint_X_c.numpy()
-    j = int(np.nonzero(jt == int(newton.JointType.BALL))[0][-1])
+    j = int(np.nonzero(jt == int(joint_type))[0][-1])
 
     def anchor(body, X):
         t = wp.transform(wp.vec3(*bq[body, :3]), wp.quat(*bq[body, 3:]))
@@ -249,7 +249,7 @@ def run_fixture(
             flags = model.body_flags.numpy()
             flags[body] |= int(newton.BodyFlags.KINEMATIC)
             model.body_flags.assign(flags)
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=32)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=32, include_static_kinematic_pairs=True)
         model.rigid_contact_max = 32
         contacts = pipeline.contacts()
         for name in ("rigid_contact_stiffness", "rigid_contact_damping", "rigid_contact_friction"):
@@ -560,10 +560,21 @@ _DEVICE = "cuda:0"
 
 
 def _patch_fixture(
-    points, *, shape0=None, normals=None, materials=(0.5, 0.5, 0.5), shape_bodies=(0, 1, 0), device=_DEVICE
+    points,
+    *,
+    shape0=None,
+    normals=None,
+    gaps=None,
+    materials=(0.5, 0.5, 0.5),
+    shape_bodies=(0, 1, 0),
+    device=_DEVICE,
 ):
-    """Construct patch geometry without a collision matcher or a solver step."""
+    """Construct patch geometry without a collision matcher or a solver step; ``gaps`` separate the witness points."""
     n = len(points)
+    normal_values = normals if normals is not None else [[0.0, 0.0, -1.0]] * n
+    points0 = points
+    if gaps is not None:
+        points0 = (np.asarray(points) - np.asarray(gaps)[:, None] * np.asarray(normal_values)).astype(np.float32)
     body_count = max(shape_bodies) + 1
     model = SimpleNamespace(
         device=wp.get_device(device),
@@ -574,7 +585,7 @@ def _patch_fixture(
         shape_transform=wp.array([wp.transform_identity()] * len(shape_bodies), dtype=wp.transform, device=device),
         shape_scale=wp.ones(len(shape_bodies), dtype=wp.vec3, device=device),
         shape_type=wp.zeros(len(shape_bodies), dtype=int, device=device),
-        shape_source_ptr=wp.zeros(len(shape_bodies), dtype=wp.uint64, device=device),
+        shape_source_ptr=wp.zeros(len(shape_bodies), dtype=wp.handle, device=device),
         shape_margin=wp.zeros(len(shape_bodies), dtype=float, device=device),
         shape_gap=wp.zeros(len(shape_bodies), dtype=float, device=device),
         shape_is_solid=wp.ones(len(shape_bodies), dtype=bool, device=device),
@@ -588,11 +599,9 @@ def _patch_fixture(
         rigid_contact_count=wp.array([n], dtype=int, device=device),
         rigid_contact_shape0=wp.array(shape0 if shape0 is not None else [0] * n, dtype=int, device=device),
         rigid_contact_shape1=wp.ones(n, dtype=int, device=device),
-        rigid_contact_point0=wp.array(points, dtype=wp.vec3, device=device),
+        rigid_contact_point0=wp.array(points0, dtype=wp.vec3, device=device),
         rigid_contact_point1=wp.array(points, dtype=wp.vec3, device=device),
-        rigid_contact_normal=wp.array(
-            normals if normals is not None else [[0.0, 0.0, -1.0]] * n, dtype=wp.vec3, device=device
-        ),
+        rigid_contact_normal=wp.array(normal_values, dtype=wp.vec3, device=device),
         rigid_contact_margin0=wp.zeros(n, dtype=float, device=device),
         rigid_contact_margin1=wp.zeros(n, dtype=float, device=device),
         rigid_contact_surface_velocity=None,
@@ -602,8 +611,11 @@ def _patch_fixture(
     return model, state, contacts, patches
 
 
-def _tree(device, links, *, branched=False, worlds=2, loop=False):
-    """Driven revolute chains (or a two-branch tree) hanging above the ground."""
+def _tree(device, links, *, branched=False, worlds=2, loop=False, loop_hinge=False, loop_anchor=(0.0, 0.0, -0.1)):
+    """Driven revolute chains (or a two-branch tree) hanging above the ground.
+
+    ``loop`` closes the first and last links with a BALL, or with a REVOLUTE about z when ``loop_hinge`` is set.
+    """
     template = newton.ModelBuilder()
     joints = []
     bodies = []
@@ -629,9 +641,11 @@ def _tree(device, links, *, branched=False, worlds=2, loop=False):
         bodies.append(link)
     template.add_articulation(joints)
     if loop:
-        template.add_joint_ball(
-            bodies[0], bodies[-1], child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity())
-        )
+        child_xform = wp.transform(wp.vec3(*loop_anchor), wp.quat_identity())
+        if loop_hinge:
+            template.add_joint_revolute(bodies[0], bodies[-1], axis=wp.vec3(0.0, 0.0, 1.0), child_xform=child_xform)
+        else:
+            template.add_joint_ball(bodies[0], bodies[-1], child_xform=child_xform)
     builder = newton.ModelBuilder()
     builder.replicate(template, worlds)
     return builder.finalize(device=device)
@@ -1257,7 +1271,7 @@ def _articulations(device, tiles=False, profile=None, torsion_radius=None):
     if torsion_radius is not None:
         set_torsion_radius(model, torsion_radius)
     # Deterministic contact order, as in production, so A/B trajectories compare bitwise.
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, **(profile or PROFILE))
     return model, pipeline, solver, [model.state(), model.state()], model.control()
 

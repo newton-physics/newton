@@ -39,7 +39,6 @@ from ..solvers.mujoco.utils import (
     mjc_parse_polycoef,
     solref_invalid_mask,
 )
-from ..usd.schemas import solref_to_stiffness_damping
 from .deprecation import warn_deprecation
 from .heightfield import load_heightfield_elevation
 from .import_utils import (
@@ -86,6 +85,8 @@ _MJCF_PARTIAL_VECTORS = {
     "tendon": _SOLVER_LIMIT_VECTORS,
     "pair": frozenset({"friction", "solref", "solreffriction", "solimp"}),
     "equality": frozenset({"solref", "solimp"}),
+    # An empty value keeps the inherited one, as MuJoCo reads an empty attribute as unset.
+    "camera": frozenset({"focal", "focalpixel", "principal", "principalpixel"}),
     "general": _ACTUATOR_VECTORS | {"dynprm", "gainprm", "biasprm"},
     **dict.fromkeys(
         ("motor", "position", "velocity", "intvelocity", "pid", "damper", "cylinder", "muscle", "dcmotor"),
@@ -98,6 +99,20 @@ def _parse_actuator_parameters(value: str) -> vec10:
     # Actuator parameters use zero-padding, unlike parse_vec's shorthand rules.
     values = [float(component) for component in value.split()[:10]]
     return vec10(*values, *([0.0] * (10 - len(values))))
+
+
+# Whitespace as C's isspace() sees it; MuJoCo's XML reader skips only these around numbers.
+_C_WHITESPACE = " \t\n\v\f\r"
+
+
+def _parse_actuator_gain(text: str) -> float:
+    # MuJoCo reads numbers with C's strtod, which also accepts hex floats and nan(...).
+    text = text.strip(_C_WHITESPACE)
+    if text.lstrip("+-")[:2].lower() == "0x":
+        return float.fromhex(text)
+    if re.fullmatch(r"[+-]?nan\([0-9a-z_]*\)", text, re.ASCII | re.IGNORECASE):
+        return float(text.partition("(")[0])
+    return float(text)
 
 
 def _load_mujoco_msh(filename: str) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
@@ -770,6 +785,12 @@ def parse_mjcf(
     source = os.fspath(source) if hasattr(source, "__fspath__") else source
 
     root, base_dir = _load_and_expand_mjcf(source, path_resolver)
+    # MuJoCo reads an empty or whitespace-only actuator gain as unset, so the class default applies.
+    for element in root.iter():
+        if element.tag in {"position", "velocity", "intvelocity", "damper"}:
+            for key in ("kp", "kv", "dampratio"):
+                if key in element.attrib and not element.attrib[key].strip(_C_WHITESPACE):
+                    del element.attrib[key]
     dcmotor_parameters = dcmotor.resolve_mjcf_parameters(root)
     mjcf_dirname = base_dir or "."  # Backward compatible fallback for mesh paths
     start_body_count = len(builder.body_mass)
@@ -1469,6 +1490,8 @@ def parse_mjcf(
 
     def parse_float(attrib, key, default) -> float:
         if key in attrib:
+            if key in ("kp", "kv", "dampratio"):
+                return _parse_actuator_gain(attrib[key])
             return float(attrib[key])
         else:
             return default
@@ -1771,20 +1794,6 @@ def parse_mjcf(
 
             if "condim" in geom_attrib:
                 shape_cfg.friction_mode = friction_mode_from_condim(int(geom_attrib["condim"]))
-
-            # MJCF solref also fills shape_material_ke/kd via the lossy
-            # conversion for back-compat with the legacy
-            # convert_solref(ke, kd, 1, 1) round-trip; raw solref is
-            # preserved in mujoco.solref by the registered
-            # mjcf_attribute_name="solref". See docs/solvers/mujoco.rst
-            # > "Shape-material contact stiffness and damping".
-            if "solref" in geom_attrib:
-                solref = parse_vec(geom_attrib, "solref", (0.02, 1.0))
-                geom_ke, geom_kd = solref_to_stiffness_damping(solref)
-                if geom_ke is not None:
-                    shape_cfg.ke = geom_ke
-                if geom_kd is not None:
-                    shape_cfg.kd = geom_kd
 
             # MuJoCo 3.9 margin/gap match shape_margin/shape_gap (identity import).
             # legacy_margin_gap=True restores the pre-3.9 mj_margin - mj_gap form.
@@ -2385,7 +2394,7 @@ def parse_mjcf(
             if any(re.match(pattern, camera_name) for pattern in ignore_names):
                 continue
 
-            if camera_attrib.get("orthographic", "false").lower() == "true":
+            if camera_attrib.get("projection", "perspective") == "orthographic":
                 logger.warning("MJCF camera '%s' is orthographic, which is not supported; skipping.", camera_name)
                 continue
             if camera_attrib.get("mode", "fixed") != "fixed":
@@ -2396,42 +2405,35 @@ def parse_mjcf(
             if incoming_xform is not None:
                 camera_xform = incoming_xform * camera_xform
 
-            resolution = None
+            # MuJoCo's resolution defaults to 1 1.
+            resolution = (1, 1)
+            resolution_authored = False
             if "resolution" in camera_attrib:
                 res = np.array(camera_attrib["resolution"].split(), dtype=float)
                 if len(res) >= 2 and res[0] > 0 and res[1] > 0:
                     resolution = (int(res[0]), int(res[1]))
+                    resolution_authored = True
 
             # MuJoCo switches to intrinsic parameters when a sensor size is authored; fovy is
             # then ignored. Pixel-valued intrinsics convert through the sensor pixel pitch.
             intrinsics: dict[str, Any] = {}
             sensorsize = np.array(camera_attrib.get("sensorsize", "0 0").split(), dtype=float)
             if len(sensorsize) >= 2 and sensorsize[0] > 0.0 and sensorsize[1] > 0.0:
-                pitch = sensorsize[:2] / np.array(resolution, dtype=float) if resolution is not None else None
-                focal = None
-                if "focal" in camera_attrib:
-                    focal = np.array(camera_attrib["focal"].split(), dtype=float)[:2]
-                elif "focalpixel" in camera_attrib:
-                    if pitch is None:
-                        logger.warning(
-                            "MJCF camera '%s' sets focalpixel without a resolution; using fovy.", camera_name
-                        )
-                    else:
-                        focal = np.array(camera_attrib["focalpixel"].split(), dtype=float)[:2] * pitch
-                if focal is None or len(focal) < 2 or focal[0] <= 0.0 or focal[1] <= 0.0:
+                pitch = sensorsize[:2] / np.array(resolution, dtype=float)
+                # An attribute that is empty and has no inherited value reads as zero.
+                pairs = {}
+                for attr in ("focal", "focalpixel", "principal", "principalpixel"):
+                    values = np.array(camera_attrib.get(attr, "").split(), dtype=float)[:2]
+                    pairs[attr] = np.pad(values, (0, 2 - len(values)))
+                # MuJoCo takes each pixel-valued component that is nonzero over its length-valued twin.
+                focal, focal_pixel = pairs["focal"], pairs["focalpixel"]
+                focal = np.where(focal_pixel != 0.0, focal_pixel * pitch, focal)
+                if focal[0] <= 0.0 or focal[1] <= 0.0:
                     fovy = float(camera_attrib.get("fovy", 45.0))
                     fy = 0.5 * sensorsize[1] / np.tan(0.5 * np.radians(fovy))
                     focal = np.array([fy, fy])
-                principal = np.zeros(2)
-                if "principal" in camera_attrib:
-                    principal = np.array(camera_attrib["principal"].split(), dtype=float)[:2]
-                elif "principalpixel" in camera_attrib:
-                    if pitch is None:
-                        logger.warning(
-                            "MJCF camera '%s' sets principalpixel without a resolution; ignoring it.", camera_name
-                        )
-                    else:
-                        principal = np.array(camera_attrib["principalpixel"].split(), dtype=float)[:2] * pitch
+                principal, principal_pixel = pairs["principal"], pairs["principalpixel"]
+                principal = np.where(principal_pixel != 0.0, principal_pixel * pitch, principal)
                 # add_camera takes one focal length; fold an anisotropic fx into the horizontal
                 # aperture and offset so their ratios to the focal length are preserved.
                 x_to_y = focal[1] / focal[0]
@@ -2440,14 +2442,18 @@ def parse_mjcf(
                     "horizontal_aperture": float(sensorsize[0] * x_to_y) * scale,
                     "vertical_aperture": float(sensorsize[1]) * scale,
                     "horizontal_aperture_offset": float(principal[0] * x_to_y) * scale,
-                    "vertical_aperture_offset": float(principal[1]) * scale,
+                    # MuJoCo's principal point moves down the image as y grows; Newton's offset moves up.
+                    "vertical_aperture_offset": -float(principal[1]) * scale,
                 }
-                if resolution is not None:
-                    # The aperture spans the authored resolution exactly, which fixes the pixel shape.
-                    intrinsics["pixel_aspect_ratio"] = float(
-                        (intrinsics["horizontal_aperture"] * resolution[1])
-                        / (intrinsics["vertical_aperture"] * resolution[0])
-                    )
+                # The aperture spans the resolution exactly, which fixes the pixel shape. MuJoCo's
+                # renderer ignores the 1 1 default and fits the frustum to the viewport, so without an
+                # authored resolution take square sensor pixels; renders at the sensor's aspect ratio
+                # then reproduce the authored frustum.
+                pixel_grid = resolution if resolution_authored else sensorsize[:2]
+                intrinsics["pixel_aspect_ratio"] = float(
+                    (intrinsics["horizontal_aperture"] * pixel_grid[1])
+                    / (intrinsics["vertical_aperture"] * pixel_grid[0])
+                )
             else:
                 # fovy is in degrees regardless of the compiler angle setting.
                 intrinsics = {"fov": float(np.radians(float(camera_attrib.get("fovy", 45.0))))}
@@ -2802,6 +2808,7 @@ def parse_mjcf(
 
         joint_armature = []
         joint_name = []
+        raw_joint_names = []
         joint_pos = []
         joint_custom_attributes: dict[str, Any] = {}
         dof_custom_attributes: dict[str, dict[int, Any]] = {}
@@ -2821,10 +2828,14 @@ def parse_mjcf(
         freejoint = body.find("freejoint")
         if freejoint is not None:
             # <freejoint> is a <joint type="free"> that takes no default classes.
-            freejoint_name = freejoint.attrib.get("name") or f"{body_name}_freejoint"
-            joint_attribs = [{**freejoint.attrib, "type": "free", "name": freejoint_name}]
+            authored_freejoint_name = freejoint.attrib.get("name")
+            freejoint_name = authored_freejoint_name or f"{body_name}_freejoint"
+            joint_attribs = [({**freejoint.attrib, "type": "free", "name": freejoint_name}, authored_freejoint_name)]
         else:
-            joint_attribs = [resolve_element_attrib(joint, "joint", defaults) for joint in body.findall("joint")]
+            joint_attribs = [
+                (resolve_element_attrib(joint, "joint", defaults), joint.attrib.get("name"))
+                for joint in body.findall("joint")
+            ]
 
         # Multiple MJCF joints in a body are combined into one Newton joint whose DOFs
         # are ordered linear-first, independent of MJCF declaration order. Per-DOF
@@ -2832,18 +2843,21 @@ def parse_mjcf(
         # linear_axes/angular_axes) and only assigned DOF indices after the loop.
         linear_dof_attrs: list[dict[str, Any]] = []
         angular_dof_attrs: list[dict[str, Any]] = []
-        # (MJCF joint name, is_linear, index into linear/angular_dof_attrs, inert range)
-        mjcf_joint_dof_slots: list[tuple[str, bool, int, tuple[float, float] | None]] = []
+        # (sanitized MJCF joint name, authored MJCF joint name, is_linear, index into linear/angular_dof_attrs, inert range)
+        mjcf_joint_dof_slots: list[tuple[str, str | None, bool, int, tuple[float, float] | None]] = []
         # frictionloss for a native <joint type="ball"/>; captured in the ball branch
         # and read by the add_joint_ball call. Default 0.0 matches MJCF.
         ball_friction = 0.0
         ball_damping = default_joint_damping
         ball_stiffness = builder.default_joint_cfg.stiffness
-        for i, joint_attrib in enumerate(joint_attribs):
+        for i, (joint_attrib, authored_joint_name) in enumerate(joint_attribs):
             # default to hinge if not specified
             joint_type_str = joint_attrib.get("type", "hinge")
 
-            joint_name.append(sanitize_name(joint_attrib.get("name") or f"{body_name}_joint_{i}"))
+            raw_joint_name = authored_joint_name or joint_attrib.get("name") or f"{body_name}_joint_{i}"
+            if authored_joint_name:
+                raw_joint_names.append(authored_joint_name)
+            joint_name.append(sanitize_name(raw_joint_name))
             joint_pos.append(parse_vec(joint_attrib, "pos", (0.0, 0.0, 0.0)) * scale)
             joint_range = parse_vec(joint_attrib, "range", (default_joint_limit_lower, default_joint_limit_upper))
             joint_armature.append(parse_float(joint_attrib, "armature", default_joint_armature) * armature_scale)
@@ -2894,7 +2908,7 @@ def parse_mjcf(
                 if has_solreflimit_gain_baseline:
                     dof_attr[solreflimit_gain_baseline_key] = wp.vec2(default_joint_limit_ke, default_joint_limit_kd)
                 # ball joint has 3 angular DOFs; replicate attribute values across all of them
-                mjcf_joint_dof_slots.append((joint_name[-1], False, len(angular_dof_attrs), None))
+                mjcf_joint_dof_slots.append((joint_name[-1], raw_joint_name, False, len(angular_dof_attrs), None))
                 angular_dof_attrs.extend(dof_attr for _ in range(3))
                 # Lift frictionloss and damping into the builder's per-DOF arrays
                 # so they reach the MuJoCo spec on export.
@@ -3025,7 +3039,9 @@ def parse_mjcf(
                 hinge_names.append(joint_name[-1])
                 hinge_positions.append(joint_pos[-1])
                 hinge_axes.append(_unit_vector(axis_vec))
-                mjcf_joint_dof_slots.append((joint_name[-1], False, len(angular_dof_attrs), inert_range))
+                mjcf_joint_dof_slots.append(
+                    (joint_name[-1], authored_joint_name, False, len(angular_dof_attrs), inert_range)
+                )
                 angular_axes.append(ax)
                 angular_dof_attrs.append(dof_attr)
             else:
@@ -3035,7 +3051,9 @@ def parse_mjcf(
                         if np.linalg.norm(np.cross(slide_axis, hinge_axis)) > _AXIS_PARALLEL_TOLERANCE:
                             rotated_slide = (joint_name[-1], hinge_name)
                             break
-                mjcf_joint_dof_slots.append((joint_name[-1], True, len(linear_dof_attrs), inert_range))
+                mjcf_joint_dof_slots.append(
+                    (joint_name[-1], authored_joint_name, True, len(linear_dof_attrs), inert_range)
+                )
                 linear_axes.append(ax)
                 linear_dof_attrs.append(dof_attr)
 
@@ -3045,8 +3063,8 @@ def parse_mjcf(
                 dof_custom_attributes.setdefault(key, {})[dof_index] = value
         num_linear_dofs = len(linear_dof_attrs)
         mjcf_joint_dof_offsets = [
-            (name, slot if is_linear_slot else num_linear_dofs + slot, inert_range)
-            for name, is_linear_slot, slot, inert_range in mjcf_joint_dof_slots
+            (name, raw_name, slot if is_linear_slot else num_linear_dofs + slot, inert_range)
+            for name, raw_name, is_linear_slot, slot, inert_range in mjcf_joint_dof_slots
         ]
 
         body_custom_attributes = parse_custom_attributes(body_attrib, builder_custom_attr_body, parsing_mode="mjcf")
@@ -3193,6 +3211,8 @@ def parse_mjcf(
                 # Map free joint names so actuators can target them
                 for jn in joint_name:
                     joint_name_to_idx[jn] = joint_idx
+                for raw_jn in raw_joint_names:
+                    raw_joint_name_to_idx[raw_jn] = joint_idx
             elif joint_type == JointType.BALL and not angular_axes:
                 # MJCF <joint type="ball"/>: native ball joint with a single DOF entry.
                 # (The 3-hinge->ball conversion fills angular_axes and uses the generic path below.)
@@ -3217,6 +3237,8 @@ def parse_mjcf(
                 joint_indices.append(joint_idx)
                 for jn in joint_name:
                     joint_name_to_idx[jn] = joint_idx
+                for raw_jn in raw_joint_names:
+                    raw_joint_name_to_idx[raw_jn] = joint_idx
             else:
                 # When parent is world (-1), use world_xform to respect the xform argument
                 if parent == -1:
@@ -3244,14 +3266,18 @@ def parse_mjcf(
                 # This allows actuators to target specific DOFs when multiple MJCF joints are combined
                 if mjcf_joint_dof_offsets:
                     qd_start = builder.joint_qd_start[joint_idx]
-                    for mjcf_name, dof_offset, inert_range in mjcf_joint_dof_offsets:
+                    for mjcf_name, raw_mjcf_name, dof_offset, inert_range in mjcf_joint_dof_offsets:
                         mjcf_joint_name_to_dof[mjcf_name] = qd_start + dof_offset
+                        if raw_mjcf_name is not None:
+                            raw_mjcf_joint_name_to_dof[raw_mjcf_name] = qd_start + dof_offset
                         if inert_range is not None:
                             disabled_joint_ranges[qd_start + dof_offset] = inert_range
 
                 # Map raw MJCF joint names to Newton joint index for tendon/actuator resolution
                 for jn in joint_name:
                     joint_name_to_idx[jn] = joint_idx
+                for raw_jn in raw_joint_names:
+                    raw_joint_name_to_idx[raw_jn] = joint_idx
 
         # -----------------
         # add shapes (using shared helper for visual/collider partitioning)
@@ -3721,6 +3747,7 @@ def parse_mjcf(
     # Maps individual MJCF joint names to their specific DOF index.
     # Used to resolve actuators targeting specific joints within combined Newton joints.
     mjcf_joint_name_to_dof: dict[str, int] = {}
+    raw_mjcf_joint_name_to_dof: dict[str, int] = {}
     # Keyed by DOF so inheritrange reads the same joint that actuator DOF resolution picked.
     disabled_joint_ranges: dict[int, tuple[float, float]] = {}
     mjcf_slide_joint_names: set[str] = set()
@@ -3735,6 +3762,7 @@ def parse_mjcf(
     raw_site_name_to_idx: dict[str, int] = {}
     raw_geom_name_to_idx: dict[str, int] = {}
     joint_name_to_idx: dict[str, int] = {}
+    raw_joint_name_to_idx: dict[str, int] = {}
 
     # Extract articulation label early for hierarchical label construction
     articulation_label = root.attrib.get("model")
@@ -3973,6 +4001,7 @@ def parse_mjcf(
         "tendon_joint_adr",
         "tendon_joint_num",
         "tendon_joint",
+        "tendon_joint_dof",
         "tendon_coef",
         "tendon_wrap_adr",
         "tendon_wrap_num",
@@ -4013,8 +4042,10 @@ def parse_mjcf(
                         logger.warning("<joint> in tendon '%s' missing joint attribute, skipping", tendon_name)
                     continue
 
-                # Look up joint index by name
-                joint_idx = joint_name_to_idx.get(joint_name)
+                # Match only exact authored MJCF joint names so 'a-b' and 'a_b' never collide,
+                # including when a root override (floating=True/False) removes the target joint.
+                joint_idx = raw_joint_name_to_idx.get(joint_name)
+                dof_idx = raw_mjcf_joint_name_to_dof.get(joint_name, -1) if joint_idx is not None else -1
                 if joint_idx is None:
                     if verbose:
                         logger.warning(
@@ -4023,7 +4054,7 @@ def parse_mjcf(
                     continue
 
                 coef = float(coef_str)
-                joint_entries.append((joint_idx, coef))
+                joint_entries.append((joint_idx, dof_idx, coef))
 
             if not joint_entries:
                 if verbose:
@@ -4038,13 +4069,14 @@ def parse_mjcf(
             joint_start = len(tendon_joint_attr.values) if tendon_joint_attr and tendon_joint_attr.values else 0
 
             # Add joints to the joint arrays
-            for joint_idx, coef in joint_entries:
-                builder.add_custom_values(
-                    **{
-                        "mujoco:tendon_joint": joint_idx,
-                        "mujoco:tendon_coef": coef,
-                    }
-                )
+            for joint_idx, dof_idx, coef in joint_entries:
+                joint_row: dict[str, Any] = {
+                    "mujoco:tendon_joint": joint_idx,
+                    "mujoco:tendon_coef": coef,
+                }
+                if "mujoco:tendon_joint_dof" in builder.custom_attributes:
+                    joint_row["mujoco:tendon_joint_dof"] = dof_idx
+                builder.add_custom_values(**joint_row)
 
             # Build values dict for tendon-level attributes
             tendon_values: dict[str, Any] = {
@@ -4067,7 +4099,7 @@ def parse_mjcf(
                 tendon_name_to_idx[sanitize_name(tendon_name)] = tendon_idx
 
             if verbose:
-                joint_names_str = ", ".join(f"{builder.joint_label[j]}*{c}" for j, c in joint_entries)
+                joint_names_str = ", ".join(f"{builder.joint_label[j]}*{c}" for j, _dof, c in joint_entries)
                 logger.info("Parsed fixed tendon: %s (%s)", tendon_name, joint_names_str)
 
         def find_shape_by_name(name: str, want_site: bool) -> int:

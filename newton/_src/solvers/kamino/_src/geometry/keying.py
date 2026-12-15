@@ -7,8 +7,6 @@ Provides functions for generating and searching for unique keys for pairs and tr
 TODO: Add more detailed description and documentation.
 """
 
-from __future__ import annotations
-
 import warp as wp
 
 ###

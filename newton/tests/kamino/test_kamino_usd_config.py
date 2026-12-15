@@ -63,11 +63,11 @@ class TestKaminoUsdConfig(unittest.TestCase):
     def test_scc_uses_compatible_dynamics_fallback(self):
         """Disable preconditioning before validating an imported SCC configuration."""
         stage = self._stage('uniform token newton:kamino:dynamicsSolver = "scc"')
-        dynamics = ConstrainedDynamicsConfig(cull_speculative_contacts=False)
+        dynamics = ConstrainedDynamicsConfig(cull_unreachable_contacts=False)
         config = SolverKamino.Config.from_model(self._model(stage), dynamics=dynamics)
         self.assertEqual(config.dynamics_solver, "scc")
         self.assertFalse(config.dynamics.preconditioning)
-        self.assertFalse(config.dynamics.cull_speculative_contacts)
+        self.assertFalse(config.dynamics.cull_unreachable_contacts)
         self.assertTrue(dynamics.preconditioning)
         self.assertEqual(config.scc.bilateral_solver_type, "LLTBRCM")
 

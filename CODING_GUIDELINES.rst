@@ -116,6 +116,17 @@ versions. Existing solver-native schemas such as ``mjc:*`` are also supported
 when parsed through OpenUSD without an Omniverse dependency. The normal path
 should require no Omniverse or additional vendor schema packages.
 
+Read visual material data from ``UsdShade`` with the USD Preview Surface
+shading model, or from ``UsdGeom`` display primvars. Do not add support for
+proprietary shading systems such as MDL or OmniPBR, whether in importers,
+exporters, viewers, or public data-model parameters. When an asset authors no
+supported shading, follow the usual USD visualization fallback and give visible
+shapes the mid-grey ``UsdPreviewSurface`` default ``diffuseColor``.
+
+Existing parsing of unsupported schema sources, such as OmniPBR parameter
+names, is frozen: do not extend it, and do not remove it as part of an
+unrelated change.
+
 Each feature must state its disposition: supported; deferred with explicit
 review acceptance, reason, issue, owner, and target milestone; or not applicable
 with an explanation that the feature is runtime-only or non-authorable.
@@ -300,10 +311,11 @@ assert it, for example with :meth:`~unittest.TestCase.assertWarns`.
 Logging
 -------
 
-Library code reports diagnostics, progress, and results through
+Library code and examples report diagnostics, progress, and results through
 :mod:`logging`, never with ``print()``; Ruff rejects ``print()`` in
-``newton/_src`` except where marked ``# noqa: T201``, such as in Warp kernels.
-Declare one logger per module and use it for every message:
+``newton/_src`` and ``newton/examples`` except where marked ``# noqa: T201``,
+such as in Warp kernels. Declare one logger per module and use it for every
+message:
 
 .. code-block:: python
 
@@ -331,6 +343,10 @@ for output a user would otherwise miss and use ``DEBUG`` for everything else.
 Once the application installs any handler, such as with
 :func:`logging.basicConfig`, Newton records go only to that handler.
 
+An example run as a script logs through the ``__main__`` logger, which is
+outside the ``newton`` logger tree. ``newton.examples.init()`` prints its
+records the same way, so an example needs no logging setup of its own.
+
 When writing a message:
 
 - pass values as arguments, as in ``logger.info("Loaded %s", path)``, so
@@ -340,7 +356,9 @@ When writing a message:
 - log one record per event, joining multi-line summaries into one message; and
 - do not add handlers, change levels, or call :func:`logging.basicConfig`;
   the application owns logging configuration, and the default output above
-  is set up once in ``newton/_src/diagnostics.py``.
+  is set up once in ``newton/_src/diagnostics.py``. The one exception is an
+  explicit application opt-in, such as ``ViewerGL(capture_logs=True)``,
+  whose handler only mirrors records and leaves the default output in place.
 
 Test log output with :meth:`~unittest.TestCase.assertLogs` on the ``newton``
 logger rather than by capturing stdout, which depends on how the test process

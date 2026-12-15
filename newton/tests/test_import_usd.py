@@ -11,6 +11,9 @@ import tempfile
 import types
 import unittest
 import warnings
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler
+from threading import Thread
 from typing import ClassVar
 from unittest import mock
 from urllib.parse import urlparse
@@ -31,7 +34,8 @@ from newton._src.solvers.mujoco.constants import (
 )
 from newton._src.solvers.mujoco.utils import MjcEqualityTargetKind
 from newton._src.usd import utils as usd_utils
-from newton._src.utils.color import color_linear_to_srgb
+from newton._src.usd._mesh_loading import _UdimTexture
+from newton._src.utils.color import ColorSpace, color_linear_to_srgb
 from newton.math import quat_between_axes
 from newton.solvers import SolverMuJoCo
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
@@ -1314,7 +1318,16 @@ def Xform "World" {{
         self.assertTrue(stage)
 
         bodies = {}
-        for name, is_root in [("A", True), ("B", False), ("C", False), ("D", False)]:
+        for name, is_root in [
+            ("A", True),
+            ("B", False),
+            ("C", False),
+            ("D", False),
+            ("E", False),
+            ("F", False),
+            ("G", False),
+            ("H", False),
+        ]:
             path = f"/{name}"
             body = UsdGeom.Xform.Define(stage, path)
             UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
@@ -1350,6 +1363,22 @@ def Xform "World" {{
                 "drive_type": "transX",
                 "max_force": 30.0,
             },
+            # Unlimited effort: a drive without maxForce, or a D6 axis without a drive.
+            "/joint_AE": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "E"], "drive_type": "angular"},
+            "/joint_AF": {
+                "type": UsdPhysics.Joint,
+                "bodies": ["A", "F"],
+                "limits": {"transX": {"low": -1.0, "high": 1.0}},
+                "drive_type": "transX",
+            },
+            "/joint_AG": {
+                "type": UsdPhysics.Joint,
+                "bodies": ["A", "G"],
+                "limits": {"transX": {"low": -1.0, "high": 1.0}},
+            },
+            # Two joints between the same bodies merge into one D6 joint.
+            "/joint_AH1": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "H"], "axis": "X"},
+            "/joint_AH2": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "H"], "axis": "Y"},
         }
 
         joints = {}
@@ -1369,11 +1398,12 @@ def Xform "World" {{
             joint.CreateBody0Rel().SetTargets([bodies[config["bodies"][0]].GetPrim().GetPath()])
             joint.CreateBody1Rel().SetTargets([bodies[config["bodies"][1]].GetPrim().GetPath()])
 
-            # Apply drive with default stiffness/damping
-            drive_api = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), config["drive_type"])
-            drive_api.CreateStiffnessAttr().Set(default_stiffness)
-            drive_api.CreateDampingAttr().Set(default_damping)
-            drive_api.CreateMaxForceAttr().Set(config["max_force"])
+            if "drive_type" in config:
+                drive_api = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), config["drive_type"])
+                drive_api.CreateStiffnessAttr().Set(default_stiffness)
+                drive_api.CreateDampingAttr().Set(default_damping)
+                if "max_force" in config:
+                    drive_api.CreateMaxForceAttr().Set(config["max_force"])
 
             joints[path] = joint
 
@@ -1399,6 +1429,14 @@ def Xform "World" {{
         self.assertEqual(model.joint_type.numpy()[joint_idx_AD], newton.JointType.D6)
         joint_dof_idx_AD = model.joint_qd_start.numpy()[joint_idx_AD]
         self.assertEqual(model.joint_effort_limit.numpy()[joint_dof_idx_AD], 30.0)
+
+        qd_start = model.joint_qd_start.numpy()
+        for path in ("/joint_AE", "/joint_AF", "/joint_AG", "/joint_AH1"):
+            with self.subTest(joint=path):
+                j = model.joint_label.index(path)
+                np.testing.assert_array_equal(
+                    model.joint_effort_limit.numpy()[qd_start[j] : qd_start[j + 1]], np.float32(newton.MAXVAL)
+                )
 
     @requires("pxr.Usd")
     def test_solimplimit_parsing(self):
@@ -1843,7 +1881,7 @@ def Xform "Articulation" (
         self.assertEqual(int(model.mujoco.solreflimit_mode.numpy()[dof]), SOLREF_MODE_MJCF_DEFAULT)
 
     @requires("pxr.Usd")
-    def test_physics_scene_declaration_keeps_solver_update_flags(self):
+    def test_physics_scene_declaration_keeps_solver_notify_flags(self):
         """Merge a PhysicsScene declaration of a solver attribute with its registration, in either order."""
         from pxr import Usd
 
@@ -1886,7 +1924,7 @@ def Xform "Body" (
                     SolverMuJoCo.register_custom_attributes(builder)
                 model = builder.finalize(device="cpu")
                 self.assertEqual(
-                    model.get_attribute_update_flags("mujoco:gravcomp"), newton.ModelFlags.BODY_INERTIAL_PROPERTIES
+                    model.get_attribute_notify_flags("mujoco:gravcomp"), newton.ModelFlags.BODY_INERTIAL_PROPERTIES
                 )
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
@@ -4659,6 +4697,144 @@ def Xform "NotPSD" (
         self.assertTrue(any("not positive semidefinite" in m and "NotPSD" in m for m in warning_messages))
 
     @requires("pxr.Usd")
+    def test_newton_inertia_tolerance_matches_schema_validator(self):
+        """newton:inertia accepts rounding noise within 1e-9 of its largest element, like newton-usd-schemas."""
+        from pxr import Usd
+
+        usd_content = """#usda 1.0
+(
+    upAxis = "Z"
+)
+
+def PhysicsScene "physicsScene"
+{
+}
+
+def Xform "RoundingDiag" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (0, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, -1e-12, 0.0, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "RoundingEigenvalue" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (2, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, 1.0, 1.000000000001, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "NegativeDiagBeyondTolerance" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (4, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, -1e-6, 0.0, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "NegativeEigenvalueBeyondTolerance" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (6, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, 1.0, 1.000001, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "TinyScaleNegativeDiag" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (8, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1e-6, 1e-6, -1e-12, 0.0, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+"""
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(usd_content)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            builder = newton.ModelBuilder()
+            builder.add_usd(stage)
+
+        warning_messages = [str(w.message) for w in caught]
+
+        def inertia_of(name):
+            return np.array(builder.body_inertia[builder.body_label.index(name)]).reshape(3, 3)
+
+        # Within tolerance: the authored tensor is used and nothing is warned about.
+        np.testing.assert_allclose(inertia_of("/RoundingDiag"), np.diag([1.0, 1.0, -1e-12]), rtol=0.0, atol=1e-14)
+        np.testing.assert_allclose(
+            inertia_of("/RoundingEigenvalue"),
+            np.array([[1.0, 1.000000000001, 0.0], [1.000000000001, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            rtol=0.0,
+            atol=1e-6,
+        )
+        for name in ("RoundingDiag", "RoundingEigenvalue"):
+            self.assertFalse(any(f"/{name}:" in m for m in warning_messages), name)
+
+        # Beyond tolerance, including a small tensor where an absolute 1e-9 would wrongly accept: warned and ignored.
+        for name, text in (
+            ("NegativeDiagBeyondTolerance", "negative diagonal"),
+            ("NegativeEigenvalueBeyondTolerance", "not positive semidefinite"),
+            ("TinyScaleNegativeDiag", "negative diagonal"),
+        ):
+            self.assertTrue(any(text in m and f"/{name}:" in m for m in warning_messages), name)
+            self.assertGreater(builder.body_mass[builder.body_label.index(f"/{name}")], 0.0)
+            self.assertGreaterEqual(np.linalg.eigvalsh(inertia_of(f"/{name}")).min(), 0.0, name)
+
+    @requires("pxr.Usd")
     def test_newton_inertia_empty_is_no_opinion(self):
         """An authored empty newton:inertia defers to physics:diagonalInertia without a warning."""
         from pxr import Usd
@@ -5262,6 +5438,61 @@ def Xform "Articulation" (
         # Find the values - one should be 1, one should be 0
         self.assertTrue(np.any(geom_priority == 1))
         self.assertTrue(np.any(geom_priority == 0))
+
+    @requires("pxr.Usd")
+    def test_shape_solref_mode_from_usd(self):
+        """Explicit USD contact modes override inference without discarding the raw pair."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        cases = (
+            ("/ImplicitDefault", None, False, SOLREF_MODE_MJCF_DEFAULT),
+            ("/ImplicitRaw", None, True, SOLREF_MODE_RAW),
+            ("/ForceSpace", SOLREF_MODE_FORCE_SPACE, False, SOLREF_MODE_FORCE_SPACE),
+            ("/ForceOverRaw", SOLREF_MODE_FORCE_SPACE, True, SOLREF_MODE_FORCE_SPACE),
+            ("/ExplicitRaw", SOLREF_MODE_RAW, True, SOLREF_MODE_RAW),
+            ("/DefaultOverRaw", SOLREF_MODE_MJCF_DEFAULT, True, SOLREF_MODE_MJCF_DEFAULT),
+        )
+        raw_solref = [0.01, 0.5]
+        for path, mode, has_raw, _ in cases:
+            prim = UsdGeom.Cube.Define(stage, path).GetPrim()
+            UsdPhysics.CollisionAPI.Apply(prim)
+            if mode is not None:
+                prim.CreateAttribute("newton:mujoco:solref_mode", Sdf.ValueTypeNames.Int).Set(mode)
+            if has_raw:
+                prim.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set(raw_solref)
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        shapes = builder.add_usd(stage, load_visual_shapes=False)["path_shape_map"]
+        model = builder.finalize(device="cpu")
+        modes = model.mujoco.solref_mode.numpy()
+        solrefs = model.mujoco.solref.numpy()
+        for path, _, has_raw, expected in cases:
+            with self.subTest(path=path):
+                self.assertEqual(modes[shapes[path]], expected)
+                if has_raw:
+                    np.testing.assert_array_equal(solrefs[shapes[path]], np.float32(raw_solref))
+
+    @requires("pxr.Usd")
+    def test_invalid_shape_solref_mode_from_usd(self):
+        """Reject unsupported contact modes and raw mode without a per-shape solref."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        for usd_type, value in (
+            (Sdf.ValueTypeNames.Int, 3),
+            (Sdf.ValueTypeNames.Float, 0.0),
+            (Sdf.ValueTypeNames.Int, SOLREF_MODE_RAW),
+        ):
+            with self.subTest(value=value, usd_type=usd_type):
+                stage = Usd.Stage.CreateInMemory()
+                prim = UsdGeom.Cube.Define(stage, "/Box").GetPrim()
+                UsdPhysics.CollisionAPI.Apply(prim)
+                prim.CreateAttribute("newton:mujoco:solref_mode", usd_type).Set(value)
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                with self.assertRaisesRegex(ValueError, r"/Box\.newton:mujoco:solref_mode"):
+                    builder.add_usd(stage, load_visual_shapes=False)
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_geom_group_parsing_and_conversion(self):
@@ -6694,6 +6925,130 @@ def Xform "Articulation" (
             shape_path = "/Body/VisualMesh"
 
         return stage, shape_path
+
+    @requires("pxr.Usd", "PIL")
+    def test_horizontal_udim_texture(self):
+        """Pack the referenced layer's tiles and compose the atlas transform for both mesh import paths."""
+        from PIL import Image
+        from pxr import Sdf, Usd, UsdGeom, UsdShade
+
+        stage, shape_path = self._build_uvless_textured_visual_mesh_stage(material_subset=False)
+        mesh = UsdGeom.Mesh.Get(stage, shape_path)
+        coords = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex).Set(
+            coords
+        )
+        albedo = UsdShade.Shader.Get(stage, "/Materials/Textured/Albedo")
+        albedo.GetInput("file").Set(Sdf.AssetPath("albedo.<UDIM>.png"))
+        albedo.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("raw")
+        transform = UsdShade.Shader.Define(stage, "/Materials/Textured/Transform")
+        transform.CreateIdAttr("UsdTransform2d")
+        transform.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set((0.5, 2))
+        transform.CreateInput("rotation", Sdf.ValueTypeNames.Float).Set(90)
+        transform.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set((3, 0.25))
+        albedo.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            transform.CreateOutput("result", Sdf.ValueTypeNames.Float2)
+        )
+        layer = stage.GetRootLayer()
+        Sdf.CopySpec(layer, mesh.GetPath(), layer, "/Body/Other")
+        other = UsdGeom.Mesh.Get(stage, "/Body/Other")
+        UsdGeom.PrimvarsAPI(other).GetPrimvar("st").Set([(0, 0.5), (1, 0.5), (1, 1), (0, 1)])
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = os.path.join(directory, "source")
+            os.mkdir(source)
+            stage.GetRootLayer().Export(os.path.join(source, "mesh.usda"))
+            for tile, red in ((1002, 0), (1003, 128)):
+                Image.new("RGBA", (4, 2), (red, 0, 255, 127)).save(os.path.join(source, f"albedo.{tile}.png"))
+            composed = Usd.Stage.CreateNew(os.path.join(directory, "scene.usda"))
+            composed.GetRootLayer().subLayerPaths.append("source/mesh.usda")
+            composed.GetAttributeAtPath(albedo.GetInput("file").GetAttr().GetPath()).SetDocumentation(
+                "Metadata override"
+            )
+            builder = newton.ModelBuilder()
+            result = builder.add_usd(composed)
+            full = builder.shape_source[result["path_shape_map"][shape_path]]
+            self.assertIs(full.texture, builder.shape_source[result["path_shape_map"]["/Body/Other"]].texture)
+            # Mesh approximation copies meshes; the read-only atlas must stay shared.
+            self.assertIs(full.copy().texture, full.texture)
+            prim = composed.GetPrimAtPath(shape_path)
+            material_color = color_linear_to_srgb((0.25, 0.5, 0.75))
+            # get_mesh() chooses the tiles from the material's UVs even when it does not return them, and
+            # keeps the material's color instead of the importer's white display color.
+            for imported, expected_uvs, expected_color in (
+                (full, coords, (1.0, 1.0, 1.0)),
+                (usd.get_mesh(prim, load_uvs=True), coords, material_color),
+                (usd.get_mesh(prim), None, material_color),
+            ):
+                self.assertIsInstance(imported.texture, np.ndarray)
+                self.assertEqual(imported.texture.shape, (2, 8, 4))
+                np.testing.assert_array_equal(imported.texture[0, [1, 5]], [[0, 0, 255, 127], [188, 0, 255, 127]])
+                np.testing.assert_allclose(imported.texture_transform, ((0, -1, 1), (0.5, 0, 0.25)), atol=1e-7)
+                if expected_uvs is None:
+                    self.assertIsNone(imported.uvs)
+                else:
+                    np.testing.assert_allclose(imported.uvs, expected_uvs)
+                np.testing.assert_allclose(imported.color, expected_color, rtol=1e-6)
+
+            # UVs just inside a tile's right edge select that tile, and small outer overshoot is admitted.
+            Image.new("RGBA", (2, 2), (255, 0, 0, 255)).save(os.path.join(source, "edge.1001.png"))
+            edge = _UdimTexture(os.path.join(source, "edge.<UDIM>.png"), ColorSpace.SRGB)
+            for edge_uvs in ([(0.99992, 0), (0.99994, 0), (0.99994, 1)], [(-1e-5, 0), (1, 0), (1, 1)]):
+                triangle = newton.Mesh(
+                    np.eye(3, dtype=np.float32), np.array([0, 1, 2]), uvs=np.array(edge_uvs), compute_inertia=False
+                )
+                self.assertEqual(edge.apply_to([triangle]), {id(triangle)}, edge_uvs)
+
+            os.remove(os.path.join(source, "albedo.1003.png"))
+            with self.assertLogs("newton", level="WARNING") as logs:
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(composed)
+            self.assertTrue(any("albedo.1003.png" in line for line in logs.output))
+            skipped = result["path_shape_map"][shape_path]
+            other = result["path_shape_map"]["/Body/Other"]
+            self.assertIsNone(builder.shape_source[skipped].texture)
+            np.testing.assert_array_equal(builder.shape_source[other].texture[0, 0], (0, 0, 255, 127))
+            # Shapes take their color from the atlas pass: the material's base color without the texture,
+            # white with it.
+            np.testing.assert_allclose(builder.shape_color[skipped], color_linear_to_srgb((0.25, 0.5, 0.75)), rtol=1e-6)
+            np.testing.assert_allclose(builder.shape_color[other], (1.0, 1.0, 1.0))
+
+    @requires("pxr.Usd", "PIL")
+    def test_horizontal_udim_http_subset(self):
+        """Load numbered HTTP tiles for a material subset and bound the resulting atlas size."""
+        from PIL import Image
+        from pxr import Sdf, UsdGeom, UsdShade
+
+        stage, shape_path = self._build_uvless_textured_visual_mesh_stage(material_subset=True)
+        mesh = UsdGeom.Mesh.Get(stage, "/Body/VisualMesh")
+        uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+        uv.Set([(0, 0), (2, 0), (2, 1), (0, 1)])
+        with tempfile.TemporaryDirectory() as directory:
+            for tile, color in ((1001, "red"), (1002, "blue")):
+                Image.new("RGB", (2050, 4), color).save(os.path.join(directory, f"tile.{tile}.png"))
+            handler = partial(SimpleHTTPRequestHandler, directory=directory)
+            with HTTPServer(("127.0.0.1", 0), handler) as server:
+                albedo = UsdShade.Shader.Get(stage, "/Materials/Textured/Albedo")
+                albedo.GetInput("file").Set(Sdf.AssetPath(f"http://127.0.0.1:{server.server_port}/tile.<UDIM>.png"))
+                thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                thread.start()
+                try:
+                    builder = newton.ModelBuilder()
+                    result = builder.add_usd(stage)
+                finally:
+                    server.shutdown()
+                    thread.join()
+        imported = builder.shape_source[result["path_shape_map"][shape_path]]
+        self.assertEqual(imported.texture.shape[1], 4096)
+        np.testing.assert_array_equal(imported.texture[0, [0, 4095]], [[255, 0, 0, 255], [0, 0, 255, 255]])
+        np.testing.assert_allclose(imported.texture_transform, ((0.5, 0, 0), (0, 1, 0)))
+
+        uv.Set([(0, 0), (2, 0), (2, 2), (0, 2)])
+        with self.assertLogs("newton", level="WARNING") as logs:
+            builder = newton.ModelBuilder()
+            result = builder.add_usd(stage)
+        self.assertTrue(any("1001-1010" in line for line in logs.output))
+        self.assertIsNone(builder.shape_source[result["path_shape_map"][shape_path]].texture)
 
     @requires("pxr.Usd")
     def test_uvless_textured_visual_mesh_disables_uv_sampling(self):
@@ -8906,7 +9261,7 @@ def Xform "Articulation" (
 
     @requires("pxr.Usd")
     def test_contact_response_solref_over_material(self):
-        """Test MuJoCo per-geom solref wins over material when MuJoCo resolver has priority."""
+        """Test per-geom mjc:solref fills ke/kd only when SolverMuJoCo would rebuild solref from them."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
         from newton._src.usd.schemas import SchemaResolverMjc, SchemaResolverNewton  # noqa: PLC0415
@@ -8933,20 +9288,51 @@ def Xform "Articulation" (
         UsdShade.MaterialBindingAPI.Apply(col_prim).Bind(mat, "physics")
         col_prim.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set([0.01, 0.5])
 
-        # MuJoCo resolver first -> solref wins over material ke/kd
+        bare = UsdGeom.Cube.Define(stage, "/Articulation/Body/Bare")
+        UsdPhysics.CollisionAPI.Apply(bare.GetPrim())
+        bare.GetPrim().CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set([0.01, 0.5])
+
+        # An explicit selector takes this collider out of raw mode despite its mjc:solref.
+        explicit = UsdGeom.Cube.Define(stage, "/Articulation/Body/ExplicitDefault").GetPrim()
+        UsdPhysics.CollisionAPI.Apply(explicit)
+        explicit.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set([0.01, 0.5])
+        explicit.CreateAttribute("newton:mujoco:solref_mode", Sdf.ValueTypeNames.Int).Set(SOLREF_MODE_MJCF_DEFAULT)
+
+        # With the MuJoCo attributes registered the shapes are in SOLREF_MODE_RAW: SolverMuJoCo
+        # uses the raw solref, and its per-unit-mass gains (40000 / 200) are not stored in the
+        # force-space fields. The material applies, or the builder defaults without one.
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
         result = builder.add_usd(stage, schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()])
         model = builder.finalize()
         idx = result["path_shape_map"]["/Articulation/Body/Col"]
+        bare_idx = result["path_shape_map"]["/Articulation/Body/Bare"]
 
-        expected_ke = 1.0 / (0.01**2 * 0.5**2)
-        expected_kd = 2.0 / 0.01
-        self.assertAlmostEqual(model.shape_material_ke.numpy()[idx], expected_ke, places=1)
-        self.assertAlmostEqual(model.shape_material_kd.numpy()[idx], expected_kd, places=1)
-        # kf/ka fall through to material (no MuJoCo per-shape kf/ka)
+        self.assertAlmostEqual(model.shape_material_ke.numpy()[idx], 4000.0, places=1)
+        self.assertAlmostEqual(model.shape_material_kd.numpy()[idx], 100.0, places=1)
+        self.assertAlmostEqual(model.shape_material_ke.numpy()[bare_idx], builder.default_shape_cfg.ke, places=1)
+        self.assertAlmostEqual(model.shape_material_kd.numpy()[bare_idx], builder.default_shape_cfg.kd, places=1)
+        for shape in (idx, bare_idx):
+            self.assertEqual(model.mujoco.solref_mode.numpy()[shape], SOLREF_MODE_RAW)
+            assert_np_equal(model.mujoco.solref.numpy()[shape], np.array([0.01, 0.5]), tol=1e-6)
         self.assertAlmostEqual(model.shape_material_kf.numpy()[idx], builder.default_shape_cfg.kf, places=1)
         self.assertAlmostEqual(model.shape_material_ka.numpy()[idx], builder.default_shape_cfg.ka, places=4)
+
+        # Outside raw mode SolverMuJoCo rebuilds solref from ke/kd, so they keep the solref-derived values.
+        explicit_idx = result["path_shape_map"]["/Articulation/Body/ExplicitDefault"]
+        self.assertEqual(model.mujoco.solref_mode.numpy()[explicit_idx], SOLREF_MODE_MJCF_DEFAULT)
+        self.assertAlmostEqual(model.shape_material_ke.numpy()[explicit_idx], 1.0 / (0.01**2 * 0.5**2), places=1)
+        self.assertAlmostEqual(model.shape_material_kd.numpy()[explicit_idx], 2.0 / 0.01, places=1)
+
+        # Without solref_mode, SolverMuJoCo rebuilds solref from ke/kd, so the solref-derived
+        # values of the MuJoCo resolver still win over the material.
+        builder_legacy = newton.ModelBuilder()
+        result_legacy = builder_legacy.add_usd(stage, schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()])
+        self.assertNotIn("mujoco:solref_mode", builder_legacy.custom_attributes)
+        for path in ("/Articulation/Body/Col", "/Articulation/Body/Bare"):
+            legacy_idx = result_legacy["path_shape_map"][path]
+            self.assertAlmostEqual(builder_legacy.shape_material_ke[legacy_idx], 1.0 / (0.01**2 * 0.5**2), places=1)
+            self.assertAlmostEqual(builder_legacy.shape_material_kd[legacy_idx], 2.0 / 0.01, places=1)
 
         # Newton resolver first -> material wins over solref
         builder2 = newton.ModelBuilder()
@@ -9431,6 +9817,111 @@ def Xform "Articulation" (
 
         self.assertEqual(model.mujoco.equality_constraint_count, 1)
         self.assertFalse(bool(model.mujoco.equality_constraint_enabled.numpy()[0]))
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_mjc_equality_loop_collision_filtering(self):
+        """Apply USD joint and scene collision settings to converted equality loops."""
+        import mujoco
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        def build_stage(kind, torquescale, endpoint, collision_enabled, scene_filter_parent):
+            stage = Usd.Stage.CreateInMemory()
+            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+            UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+            stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/World").GetPrim())
+            if scene_filter_parent is not None:
+                scene = UsdPhysics.Scene.Define(stage, "/physicsScene")
+                scene.GetPrim().CreateAttribute("mjc:flag:filterparent", Sdf.ValueTypeNames.Bool).Set(
+                    scene_filter_parent
+                )
+
+            if endpoint == "body":
+                for name, x in (("A", 0.0), ("B", 0.05)):
+                    body = UsdGeom.Xform.Define(stage, f"/World/{name}")
+                    body.AddTranslateOp().Set(Gf.Vec3d(x, 0.0, 0.0))
+                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                    sphere = UsdGeom.Sphere.Define(stage, f"/World/{name}/Shape")
+                    sphere.CreateRadiusAttr(0.1)
+                    UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+                targets = ("/World/A", "/World/B")
+            else:
+                static = UsdGeom.Sphere.Define(stage, "/World/Static")
+                static.CreateRadiusAttr(0.1)
+                UsdPhysics.CollisionAPI.Apply(static.GetPrim())
+                body = UsdGeom.Xform.Define(stage, "/World/Body")
+                body.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.0, 0.0))
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                sphere = UsdGeom.Sphere.Define(stage, "/World/Body/Shape")
+                sphere.CreateRadiusAttr(0.1)
+                UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+                targets = ("/World", "/World/Body") if endpoint == "world0" else ("/World/Body", "/World")
+
+            if kind == "connect":
+                joint = UsdPhysics.SphericalJoint.Define(stage, "/World/Equality")
+                schema = "MjcEqualityConnectAPI"
+            else:
+                joint = UsdPhysics.FixedJoint.Define(stage, "/World/Equality")
+                schema = "MjcEqualityWeldAPI"
+                joint.GetPrim().CreateAttribute("mjc:torqueScale", Sdf.ValueTypeNames.Double).Set(torquescale)
+            joint.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[schema]))
+            joint.CreateBody0Rel().SetTargets([targets[0]])
+            joint.CreateBody1Rel().SetTargets([targets[1]])
+            joint.CreateExcludeFromArticulationAttr(True)
+            if collision_enabled is not None:
+                joint.CreateCollisionEnabledAttr(collision_enabled)
+            return stage
+
+        for kind, torquescale, expected_joint in (
+            ("connect", None, JointType.BALL),
+            ("weld", 1.0, JointType.FIXED),
+            ("weld", 0.0, JointType.BALL),
+        ):
+            # The scene flag affects unauthored BALL loops, but not FIXED loops.
+            cases = [
+                ("body", None, False, True, expected_joint == JointType.FIXED),
+                ("body", True, None, True, False),
+                ("body", False, False, True, True),
+            ]
+            if kind == "connect":
+                cases.extend(
+                    [
+                        ("body", None, None, True, True),
+                        ("body", None, False, False, True),
+                    ]
+                )
+            # World-facing loops never filter the body against unrelated static shapes.
+            endpoint = "world1" if torquescale == 0.0 else "world0"
+            world_collision = None if expected_joint == JointType.FIXED else False
+            cases.append((endpoint, world_collision, None, True, False))
+
+            for endpoint, collision_enabled, scene_filter_parent, parse_options, filtered in cases:
+                with self.subTest(
+                    kind=kind,
+                    torquescale=torquescale,
+                    endpoint=endpoint,
+                    collision_enabled=collision_enabled,
+                    scene_filter_parent=scene_filter_parent,
+                    parse_mujoco_options=parse_options,
+                ):
+                    stage = build_stage(kind, torquescale, endpoint, collision_enabled, scene_filter_parent)
+                    builder = newton.ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    if endpoint == "body":
+                        result = builder.add_usd(stage, enable_self_collisions=True, parse_mujoco_options=parse_options)
+                    else:
+                        with self.assertWarnsRegex(newton.NewtonWarning, "another joint already connects"):
+                            result = builder.add_usd(
+                                stage, enable_self_collisions=True, parse_mujoco_options=parse_options
+                            )
+                    joint_id = result["path_joint_map"]["/World/Equality"]
+                    self.assertEqual(builder.joint_type[joint_id], expected_joint)
+                    self.assertEqual(builder.joint_collision_filter_parent[joint_id], filtered)
+                    model = builder.finalize(device="cpu")
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=True, use_mujoco_contacts=True)
+                    eq_map = solver.mjc_eq_to_newton_eq.numpy()[0]
+                    self.assertEqual(sum(target >= 0 for target in eq_map), 1)
+                    mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                    self.assertEqual(solver.mj_data.ncon, 0 if filtered else 1)
 
     @requires("pxr.Usd")
     def test_mjc_equality_connect_site_parsing(self):
@@ -12841,20 +13332,32 @@ class TestImportUsdMimicJoint(unittest.TestCase):
         )
         follower_prim.CreateAttribute("physxMimicJoint:rotZ:gearing", Sdf.ValueTypeNames.Float).Set(-2.0)
 
-        builder = newton.ModelBuilder()
-        builder.add_usd(stage)
+        # Reuse the stage to cover default values and each combination of coordinate units.
+        for follower_type, leader_type, offset, expected_offset, expected_gearing in (
+            ("PhysicsRevoluteJoint", "PhysicsRevoluteJoint", None, 0.0, 2.0),
+            ("PhysicsRevoluteJoint", "PhysicsRevoluteJoint", 10.0, -math.radians(10.0), 2.0),
+            ("PhysicsPrismaticJoint", "PhysicsPrismaticJoint", 10.0, -10.0, 2.0),
+            ("PhysicsRevoluteJoint", "PhysicsPrismaticJoint", 10.0, -math.radians(10.0), math.radians(2.0)),
+            ("PhysicsPrismaticJoint", "PhysicsRevoluteJoint", 10.0, -10.0, math.degrees(2.0)),
+        ):
+            with self.subTest(follower=follower_type, leader=leader_type, offset=offset):
+                follower_prim.SetTypeName(follower_type)
+                leader.GetPrim().SetTypeName(leader_type)
+                if offset is not None:
+                    follower_prim.CreateAttribute("physxMimicJoint:rotZ:offset", Sdf.ValueTypeNames.Float).Set(offset)
 
-        model = builder.finalize()
+                builder = newton.ModelBuilder()
+                builder.add_usd(stage)
+                model = builder.finalize()
 
-        follower_idx = model.joint_label.index("/Root/Robot/Joints/follower")
-        leader_idx = model.joint_label.index("/Root/Robot/Joints/leader")
+                follower_idx = model.joint_label.index("/Root/Robot/Joints/follower")
+                leader_idx = model.joint_label.index("/Root/Robot/Joints/leader")
 
-        self.assertEqual(model.joint_mimic_joint.numpy()[follower_idx], leader_idx)
-        # PhysX: jointPos + gearing * refPos + offset = 0
-        # Newton: follower = offset + multiplier * reference
-        # So coef1 = -gearing = -(-2.0) = 2.0, coef0 = -offset = 0.0
-        self.assertAlmostEqual(model.joint_mimic_coeffs.numpy()[follower_idx, 0], 0.0, places=5)
-        self.assertAlmostEqual(model.joint_mimic_coeffs.numpy()[follower_idx, 1], 2.0, places=5)
+                self.assertEqual(model.joint_mimic_joint.numpy()[follower_idx], leader_idx)
+                # PhysX: follower + gearing * reference + offset = 0.
+                # Newton coefficients negate both terms and use radians for angles.
+                self.assertAlmostEqual(model.joint_mimic_coeffs.numpy()[follower_idx, 0], expected_offset, places=5)
+                self.assertAlmostEqual(model.joint_mimic_coeffs.numpy()[follower_idx, 1], expected_gearing, places=5)
 
     @requires("pxr.Usd")
     def test_physx_mimic_joint_no_api_no_constraint(self):

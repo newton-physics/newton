@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import warp as wp
@@ -24,6 +24,7 @@ from ...core._warnings import _external_warning_stacklevel
 from ...core.types import MAXVAL, Axis, override, vec5, vec10
 from ...exceptions import NewtonDeprecationWarning, NewtonWarning
 from ...geometry import GeoType, Mesh, ParticleFlags, ShapeFlags
+from ...geometry.inertia import _INERTIA_ABS_FLOOR
 from ...geometry.sdf_planar_recovery import empty_mesh_recovery
 from ...sim import (
     BodyFlags,
@@ -77,6 +78,7 @@ from .equality import (
 from .geometry import build_shape_layout, compile_layout_collision_masks
 from .joint_springs import finalize_springref, finalize_stiffness
 from .kernels import (
+    ConvertedContactSet,
     _sync_nacon_count,
     apply_mjc_body_f_kernel,
     apply_mjc_control_kernel,
@@ -89,6 +91,7 @@ from .kernels import (
     convert_mj_coords_to_warp_kernel,
     convert_mj_particles_to_warp_kernel,
     convert_newton_contacts_to_mjwarp_kernel,
+    convert_qacc_from_mj_kernel,
     convert_qfrc_from_mj_kernel,
     convert_rigid_forces_from_mj_kernel,
     convert_solref,
@@ -104,6 +107,7 @@ from .kernels import (
     frictionloss_force_from_efc_kernel,
     hinge_connect_anchor,
     mass_matrix_diagonal_kernel,
+    push_inputs_to_mjwarp_kernel,
     repeat_array_kernel,
     reset_joint_state_kernel,
     reset_particle_state_kernel,
@@ -135,6 +139,7 @@ from .kernels import (
     update_joint_transforms_kernel,
     update_kinematic_weld_active_kernel,
     update_kinematic_weld_reference_kernel,
+    update_mocap_geom_surfacevel_kernel,
     update_model_properties_kernel,
     update_pair_properties_kernel,
     update_site_properties_kernel,
@@ -408,6 +413,28 @@ def _make_nonplanar_mujoco_mesh(
     return inflated_vertices, inflated_indices, max(maxhullvert, 4)
 
 
+def _mujoco_accepted_inertia(inertia: np.ndarray) -> np.ndarray:
+    """Return ``inertia`` with principal moments that pass MuJoCo's exact ``A + B >= C`` check."""
+    # MuJoCo reads only the upper triangle that fullinertia exports, and finds the moments with mju_eig3. Do the same.
+    upper = np.triu(inertia.astype(np.float64))
+    symmetric = upper + np.triu(upper, 1).T
+    moments, axes, axes_quat = np.zeros(3), np.zeros(9), np.zeros(4)
+    mujoco = import_mujoco_module()
+    mujoco.mju_eig3(moments, axes, axes_quat, symmetric.flatten())
+    largest, middle, smallest = moments
+    excess = largest - middle - smallest
+    # Newton's validation accepts an excess up to `tolerance`. It checks float32 moments, so the exact excess it
+    # keeps reaches about 2 tolerances. Fixing up to 4 leaves a margin. Larger excesses stay errors.
+    # The model does not keep ModelBuilder.inertia_absolute_tolerance, so this uses its default.
+    rounding = np.finfo(np.float32).eps * largest
+    tolerance = max(rounding, _INERTIA_ABS_FLOOR)
+    # A moment MuJoCo rejects as too small is not a rounding miss, so it stays an error.
+    if smallest > mujoco.mjMINVAL and middle + smallest < largest and excess <= 4.0 * tolerance:
+        # Adding s to every moment shrinks C - A - B by s. The extra eps * C covers MuJoCo's rounding.
+        return inertia + (excess + rounding) * np.eye(3)
+    return inertia
+
+
 # MuJoCo Warp model fields allocated with one entry per world (instead of a
 # single shared entry) when ``separate_worlds`` is enabled. Passed to
 # ``mujoco_warp.put_model`` via ``batch_sizes`` so per-world values can be
@@ -439,7 +466,6 @@ _MJW_BATCHED_MODEL_FIELDS = (
     "dof_solimp",
     "dof_solref",
     # "geom_matid",
-    "geom_solmix",
     "geom_solref",
     "geom_solimp",
     "geom_size",
@@ -504,6 +530,24 @@ _UPDATE_DATA_INTERVAL_DEPRECATION_MSG = (
     "Remove its use to adopt that behavior now."
 )
 
+
+def _max_contact_row_dofs(mj_model) -> int:
+    """Return an upper bound on the DOFs a contact between any two bodies involves."""
+    if mj_model.nv == 0:
+        return 0
+    chain_dofs = np.zeros(mj_model.nbody, dtype=np.int64)
+    # MuJoCo orders parents before children.
+    for body in range(1, mj_model.nbody):
+        chain_dofs[body] = chain_dofs[mj_model.body_parentid[body]] + mj_model.body_dofnum[body]
+    longest = np.sort(chain_dofs)[-2:].sum()
+    return int(min(longest, mj_model.nv))
+
+
+_GEOM_SOLMIX_DEPRECATION_MSG = (
+    "The mujoco:geom_solmix custom attribute is deprecated in Newton 1.9 and will be removed; "
+    "MuJoCo 4.1 removed per-geom solmix, so SolverMuJoCo ignores it and weights both geoms of an "
+    "equal-priority contact equally. Use mujoco:geom_priority to let one geom's parameters win."
+)
 _SEPARATE_WORLDS_DEPRECATION_MSG = (
     "SolverMuJoCo separate_worlds is deprecated in Newton 1.9 and will be removed; "
     "multi-world models always map each world to its own MuJoCo world. Remove its use. "
@@ -589,6 +633,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         QFRC_FRICTIONLOSS = "qfrc_frictionloss"
         """DOF friction-loss constraint forces in Newton generalized-coordinate order."""
 
+        QACC_SMOOTH = "qacc_smooth"
+        """Pre-constraint joint accelerations in Newton generalized-coordinate order.
+
+        MuJoCo Warp only, not with RK4 or sleeping, and only with ``run_qacc_smooth=True``.
+        """
+
         OVERFLOW = "overflow"
         """Per-world capacity-overflow bitmask for the most recent step; see :ref:`mujoco_overflow_observable`."""
 
@@ -642,6 +692,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         :attr:`qfrc_bias`.
         """
 
+        qacc_smooth: wp.array[wp.float32] | None = SolverBase.Observables.field(  # noqa: RUF009
+            dtype=wp.float32,
+            frequency=AttributeFrequency.JOINT_DOF,
+        )
+        """Pre-constraint joint accelerations [m/s² or rad/s²], shape ``(joint_dof_count,)``.
+
+        MuJoCo's ``qacc_smooth``: the acceleration from all forces except
+        constraints, expressed as the time derivative of
+        :attr:`State.joint_qd <newton.State.joint_qd>`. Evaluated at the input
+        state of the step, so it is unavailable with RK4 and requires data
+        synchronization on every step. MuJoCo Warp computes ``qacc_smooth`` only
+        with ``run_qacc_smooth=True``, so the observable requires it. It is also
+        unavailable with sleeping, which zeroes ``qacc_smooth`` of sleeping
+        trees. DOFs of loop joints and kinematic bodies report zero.
+        """
+
         overflow: wp.array[wp.int32] | None = SolverBase.Observables.field(  # noqa: RUF009
             dtype=wp.int32,
             frequency=AttributeFrequency.WORLD,
@@ -649,8 +715,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Per-world capacity-overflow bitmask of :class:`SolverMuJoCo.OverflowBits` for the latest step, shape ``(world_count + 1,)``.
 
         Entries follow the Newton world whose options each MuJoCo world uses. A single
-        MuJoCo world reports in entry ``0`` when world ``0`` owns bodies, also if it
-        simulates global bodies too, and otherwise in the final entry, for global world
+        MuJoCo world reports in entry ``0`` when world ``0`` owns bodies or flex particles,
+        also if it simulates global entities too, and otherwise in the final entry, for global world
         ``-1``, as in models built without :meth:`~newton.ModelBuilder.begin_world`.
         Separate MuJoCo worlds leave the final entry zero.
         """
@@ -681,6 +747,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ObservableKind.QFRC_BIAS,
             ObservableKind.QFRC_CONSTRAINT,
             ObservableKind.QFRC_FRICTIONLOSS,
+            ObservableKind.QACC_SMOOTH,
             ObservableKind.OVERFLOW,
         }
     )
@@ -708,8 +775,17 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         See :ref:`solver_observables` for backend limitations.
         """
         kinds = super().supported_observables
+        if not self.use_mujoco_cpu and (
+            not self.mjw_model.opt.run_qacc_smooth
+            or self.mjw_model.opt.integrator == self._mujoco.mjtIntegrator.mjINT_RK4
+            or self.enable_sleeping
+        ):
+            # MuJoCo Warp skips qacc_smooth unless run_qacc_smooth=True, RK4
+            # evaluates it at an intermediate stage whose state is not retained,
+            # and sleeping trees get zero instead of their acceleration.
+            kinds = kinds.difference({self.ObservableKind.QACC_SMOOTH})
         if self.use_mujoco_cpu:
-            kinds = kinds.difference({self.ObservableKind.OVERFLOW})
+            kinds = kinds.difference({self.ObservableKind.OVERFLOW, self.ObservableKind.QACC_SMOOTH})
             if self.mj_model.opt.integrator not in (
                 self._mujoco.mjtIntegrator.mjINT_EULER,
                 self._mujoco.mjtIntegrator.mjINT_RK4,
@@ -1135,6 +1211,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         return [
             {
                 "mujoco:tendon_joint": joint_idx,
+                "mujoco:tendon_joint_dof": -1,
                 "mujoco:tendon_coef": coef,
             }
             for joint_idx, coef in joint_entries
@@ -1479,9 +1556,24 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if prim is None:
                 return None
             solref_attr = prim.GetAttribute("mjc:solref")
-            if solref_attr is not None and solref_attr.HasAuthoredValue():
-                return SOLREF_MODE_RAW
-            return SOLREF_MODE_MJCF_DEFAULT
+            has_solref = bool(solref_attr and solref_attr.HasAuthoredValue())
+            mode_attr = prim.GetAttribute("newton:mujoco:solref_mode")
+            if not mode_attr or not mode_attr.HasAuthoredValue():
+                return SOLREF_MODE_RAW if has_solref else SOLREF_MODE_MJCF_DEFAULT
+
+            mode = mode_attr.Get()
+            if mode_attr.GetTypeName() != "int" or mode not in (
+                SOLREF_MODE_FORCE_SPACE,
+                SOLREF_MODE_RAW,
+                SOLREF_MODE_MJCF_DEFAULT,
+            ):
+                raise ValueError(
+                    f"{mode_attr.GetPath()} must be an int selecting force-space (0), raw (1), "
+                    f"or MJCF default (2), got {mode!r} ({mode_attr.GetTypeName()})."
+                )
+            if mode == SOLREF_MODE_RAW and not has_solref:
+                raise ValueError(f"{mode_attr.GetPath()} selects raw mode (1), which requires an authored mjc:solref.")
+            return mode
 
         def parse_joint_angle_usd(value: Any, context: dict[str, Any]) -> float:
             """Convert a revolute MuJoCo joint coordinate to radians.
@@ -1542,7 +1634,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # endregion custom frequencies
 
         # region geom attributes
-        # Deprecated in 1.8: no longer populated by the MJCF importer. ModelBuilder.add_shape
+        # Deprecated in 1.9: no longer populated by the MJCF importer. ModelBuilder.add_shape
         # zeroes scale[2] of tagged cylinder sites for compatibility.
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
@@ -1648,7 +1740,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="geom_solimp",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency=AttributeFrequency.SHAPE,
                 assignment=AttributeAssignment.MODEL,
                 dtype=vec5,
@@ -1661,7 +1753,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="geom_solmix",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency=AttributeFrequency.SHAPE,
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1674,7 +1766,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="solref",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency=AttributeFrequency.SHAPE,
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.vec2,
@@ -1690,7 +1782,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="solref_mode",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency=AttributeFrequency.SHAPE,
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.int32,
@@ -1711,7 +1803,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="limit_margin",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 frequency=AttributeFrequency.JOINT_DOF,
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1724,7 +1816,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="solimplimit",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 frequency=AttributeFrequency.JOINT_DOF,
                 assignment=AttributeAssignment.MODEL,
                 dtype=vec5,
@@ -1736,7 +1828,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="solreflimit",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 frequency=AttributeFrequency.JOINT_DOF,
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.vec2,
@@ -1752,7 +1844,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="solreflimit_mode",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 frequency=AttributeFrequency.JOINT_DOF,
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.int32,
@@ -1787,7 +1879,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="solreffriction",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 frequency=AttributeFrequency.JOINT_DOF,
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.vec2,
@@ -1799,7 +1891,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="solimpfriction",
-                update_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_DOF_FORCE_PROPERTIES,
                 frequency=AttributeFrequency.JOINT_DOF,
                 assignment=AttributeAssignment.MODEL,
                 dtype=vec5,
@@ -1811,7 +1903,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="gravcomp",
-                update_flags=ModelFlags.BODY_INERTIAL_PROPERTIES,
+                notify_flags=ModelFlags.BODY_INERTIAL_PROPERTIES,
                 frequency=AttributeFrequency.BODY,
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -1879,7 +1971,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="dof_ref",
-                update_flags=ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES,
+                notify_flags=ModelFlags.JOINT_REFERENCE_POSE_PROPERTIES,
                 frequency=AttributeFrequency.JOINT_DOF,
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -2237,7 +2329,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="pair_solref",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency="mujoco:pair",
                 dtype=wp.vec2,
                 default=wp.vec2(0.02, 1.0),
@@ -2248,7 +2340,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="pair_solreffriction",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency="mujoco:pair",
                 dtype=wp.vec2,
                 default=wp.vec2(0.0, 0.0),
@@ -2259,7 +2351,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="pair_solimp",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency="mujoco:pair",
                 dtype=vec5,
                 default=vec5(0.9, 0.95, 0.001, 0.5, 2.0),
@@ -2270,7 +2362,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="pair_margin",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency="mujoco:pair",
                 dtype=wp.float32,
                 default=0.0,
@@ -2281,7 +2373,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="pair_gap",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency="mujoco:pair",
                 dtype=wp.float32,
                 default=0.0,
@@ -2292,7 +2384,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="pair_friction",
-                update_flags=ModelFlags.SHAPE_PROPERTIES,
+                notify_flags=ModelFlags.SHAPE_PROPERTIES,
                 frequency="mujoco:pair",
                 dtype=vec5,
                 default=vec5(1.0, 1.0, 0.005, 0.0001, 0.0001),
@@ -2861,7 +2953,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="actuator_ctrlrange",
-                update_flags=ModelFlags.ACTUATOR_PROPERTIES,
+                notify_flags=ModelFlags.ACTUATOR_PROPERTIES,
                 frequency="mujoco:actuator",
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.vec2,
@@ -2889,7 +2981,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="actuator_forcerange",
-                update_flags=ModelFlags.ACTUATOR_PROPERTIES,
+                notify_flags=ModelFlags.ACTUATOR_PROPERTIES,
                 frequency="mujoco:actuator",
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.vec2,
@@ -2917,7 +3009,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="actuator_gear",
-                update_flags=ModelFlags.ACTUATOR_PROPERTIES,
+                notify_flags=ModelFlags.ACTUATOR_PROPERTIES,
                 frequency="mujoco:actuator",
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.types.vector(length=6, dtype=wp.float32),
@@ -2969,7 +3061,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="actuator_cranklength",
-                update_flags=ModelFlags.ACTUATOR_PROPERTIES,
+                notify_flags=ModelFlags.ACTUATOR_PROPERTIES,
                 frequency="mujoco:actuator",
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.float32,
@@ -2982,7 +3074,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="actuator_dynprm",
-                update_flags=ModelFlags.ACTUATOR_PROPERTIES,
+                notify_flags=ModelFlags.ACTUATOR_PROPERTIES,
                 frequency="mujoco:actuator",
                 assignment=AttributeAssignment.MODEL,
                 dtype=vec10,
@@ -2996,7 +3088,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="actuator_gainprm",
-                update_flags=ModelFlags.ACTUATOR_PROPERTIES,
+                notify_flags=ModelFlags.ACTUATOR_PROPERTIES,
                 frequency="mujoco:actuator",
                 assignment=AttributeAssignment.MODEL,
                 dtype=vec10,
@@ -3010,7 +3102,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="actuator_biasprm",
-                update_flags=ModelFlags.ACTUATOR_PROPERTIES,
+                notify_flags=ModelFlags.ACTUATOR_PROPERTIES,
                 frequency="mujoco:actuator",
                 assignment=AttributeAssignment.MODEL,
                 dtype=vec10,
@@ -3039,7 +3131,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="actuator_actrange",
-                update_flags=ModelFlags.ACTUATOR_PROPERTIES,
+                notify_flags=ModelFlags.ACTUATOR_PROPERTIES,
                 frequency="mujoco:actuator",
                 assignment=AttributeAssignment.MODEL,
                 dtype=wp.vec2,
@@ -3171,7 +3263,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_stiffness",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.float32,
                 default=0.0,
@@ -3183,7 +3275,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_damping",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.float32,
                 default=0.0,
@@ -3195,7 +3287,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_frictionloss",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.float32,
                 default=0.0,
@@ -3261,7 +3353,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_range",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.vec2,
                 default=wp.vec2(0.0, 0.0),
@@ -3274,7 +3366,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_margin",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.float32,
                 default=0.0,
@@ -3286,7 +3378,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_solref_limit",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.vec2,
                 default=wp.vec2(0.02, 1.0),
@@ -3303,13 +3395,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     dtype=wp.float32,
                     default=0.0,
                     namespace="mujoco",
-                    update_flags=ModelFlags.TENDON_PROPERTIES,
+                    notify_flags=ModelFlags.TENDON_PROPERTIES,
                 )
             )
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_solref_limit_mode",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.int32,
                 # Reuse the joint-limit authoring modes for tendon gain provenance.
@@ -3320,7 +3412,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_solimp_limit",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=vec5,
                 default=vec5(0.9, 0.95, 0.001, 0.5, 2.0),
@@ -3332,7 +3424,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_solref_friction",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.vec2,
                 default=wp.vec2(0.02, 1.0),
@@ -3344,7 +3436,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_solimp_friction",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=vec5,
                 default=vec5(0.9, 0.95, 0.001, 0.5, 2.0),
@@ -3356,7 +3448,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_armature",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.float32,
                 default=0.0,
@@ -3403,7 +3495,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="tendon_actuator_force_range",
-                update_flags=ModelFlags.TENDON_PROPERTIES,
+                notify_flags=ModelFlags.TENDON_PROPERTIES,
                 frequency="mujoco:tendon",
                 dtype=wp.vec2,
                 default=wp.vec2(0.0, 0.0),
@@ -3449,6 +3541,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=-1,
                 namespace="mujoco",
                 references="joint",  # Offset by joint count during merge
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="tendon_joint_dof",
+                frequency="mujoco:tendon_joint",
+                dtype=wp.int32,
+                default=-1,
+                namespace="mujoco",
+                references="joint_dof",  # Offset by DOF count during merge
             )
         )
         builder.add_custom_attribute(
@@ -3592,7 +3694,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """
         if len(particles) == 0:
             return []
-        mujoco, mujoco_warp = self.import_mujoco()
+        mujoco, _ = self.import_mujoco()
         converted = flex._converted_elements(model)
 
         # Reserve a mask bit that no geom uses as contype. Flexes use it as both masks, so they
@@ -3727,21 +3829,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         mj_flex.young = mu * (3.0 * lam + 2.0 * mu) / (mu + lam)
                         mj_flex.poisson = lam / (2.0 * (mu + lam))
 
-        # TODO: Remove once Newton requires a MuJoCo Warp release with google-deepmind/mujoco_warp@2c15447.
-        if spec.flexes and not self.use_mujoco_cpu and _version_lt(_release(mujoco_warp.__version__), (4, 0, 2)):
-            planes = [
-                geom.name
-                for geom in spec.geoms
-                if geom.name in particle_geoms and geom.type == mujoco.mjtGeom.mjGEOM_PLANE and geom.gap > 0.0
-            ]
-            if planes:
-                warnings.warn(
-                    f"MuJoCo Warp {mujoco_warp.__version__} lets flexes sink into planes by the plane's gap. "
-                    f"Set the gap of planes {planes} to zero, for example with "
-                    "`builder.default_shape_cfg.gap = 0.0` before `add_ground_plane()`.",
-                    NewtonWarning,
-                    stacklevel=_external_warning_stacklevel(),
-                )
         return bodies
 
     def _init_pairs(
@@ -3933,6 +4020,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "All joint-level attributes must have the same number of elements."
                 )
             joint_entry_count = next(iter(unique_joint_lengths))
+            dof_attr = getattr(mujoco_attrs, "tendon_joint_dof", None)
+            if dof_attr is not None and len(dof_attr) not in (0, joint_entry_count):
+                joint_lengths["tendon_joint_dof"] = len(dof_attr)
+                raise ValueError(
+                    f"MuJoCo tendon joint attributes have inconsistent lengths: {joint_lengths}. "
+                    "All joint-level attributes must have the same number of elements."
+                )
 
         # Wrap path attributes for spatial tendons
         wrap_attr_names = ["tendon_wrap_type", "tendon_wrap_shape", "tendon_wrap_sidesite", "tendon_wrap_prm"]
@@ -3962,6 +4056,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         shape_mapping: dict[int, str],
         site_mapping: dict[int, str],
         template_world: int,
+        joint_axis_mapping: dict[int, list[str]] | None = None,
     ) -> tuple[list[int], list[str]]:
         """
         Initialize MuJoCo fixed and spatial tendons from custom attributes.
@@ -3976,6 +4071,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             shape_mapping: Mapping from Newton shape index to MuJoCo geom name.
             site_mapping: Mapping from Newton shape index (sites) to MuJoCo site name.
             template_world: The world index to use as the template (typically first_group).
+            joint_axis_mapping: Optional mapping from Newton joint index to per-axis MuJoCo joint names.
 
         Returns:
             tuple[list[int], list[str]]: Tuple of (Newton tendon indices, MuJoCo tendon names).
@@ -4029,6 +4125,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         tendon_joint_adr = mujoco_attrs.tendon_joint_adr.numpy()
         tendon_joint_num = mujoco_attrs.tendon_joint_num.numpy()
         tendon_joint = mujoco_attrs.tendon_joint.numpy() if joint_entry_count > 0 else None
+        tendon_joint_dof_attr = getattr(mujoco_attrs, "tendon_joint_dof", None)
+        tendon_joint_dof = (
+            tendon_joint_dof_attr.numpy()
+            if (
+                tendon_joint_dof_attr is not None
+                and joint_entry_count > 0
+                and len(tendon_joint_dof_attr) == joint_entry_count
+            )
+            else None
+        )
         tendon_coef = mujoco_attrs.tendon_coef.numpy() if joint_entry_count > 0 else None
 
         # Spatial tendon wrap path arrays
@@ -4040,6 +4146,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         tendon_wrap_prm_np = mujoco_attrs.tendon_wrap_prm.numpy() if wrap_entry_count > 0 else None
 
         model_joint_type_np = model.joint_type.numpy()
+        model_joint_qd_start_np = model.joint_qd_start.numpy()
 
         # Track which Newton tendon indices are added to MuJoCo and their names
         selected_tendons: list[int] = []
@@ -4089,22 +4196,47 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if tendon_joint is None or tendon_coef is None:
                         break
                     newton_joint = int(tendon_joint[j])
+                    dof = int(tendon_joint_dof[j]) if tendon_joint_dof is not None else -1
                     coef = float(tendon_coef[j])
-                    if newton_joint < 0:
+                    if newton_joint < 0 or newton_joint >= len(model_joint_type_np):
                         warnings.warn(
                             f"Skipping joint entry {j} for tendon {i}: invalid joint index {newton_joint}.",
                             NewtonWarning,
                             stacklevel=2,
                         )
                         continue
-                    if model_joint_type_np[newton_joint] == JointType.D6:
-                        warnings.warn(
-                            f"Skipping joint entry {j} for tendon {i}: invalid D6 joint type {newton_joint}.",
-                            NewtonWarning,
-                            stacklevel=2,
-                        )
-                        continue
-                    joint_name = joint_mapping.get(newton_joint)
+                    jtype = int(model_joint_type_np[newton_joint])
+                    if dof >= 0:
+                        if jtype in (JointType.BALL, JointType.FREE, JointType.FIXED):
+                            raise ValueError(
+                                f"Fixed tendon '{tendon_label}' joint entry {j} targets "
+                                f"{JointType(jtype).name.lower()} joint '{model.joint_label[newton_joint]}'; "
+                                "MuJoCo fixed tendons require a scalar hinge or slide joint. "
+                                "For MJCF hinge endpoints, disable convert_3d_hinge_to_ball_joints."
+                            )
+                        first_dof = int(model_joint_qd_start_np[newton_joint])
+                        dof_count = int(model_joint_qd_start_np[newton_joint + 1]) - first_dof
+                        if not first_dof <= dof < first_dof + dof_count:
+                            raise ValueError(
+                                f"Fixed tendon {i} joint entry {j} selects DoF {dof}, which does not belong to "
+                                f"joint '{model.joint_label[newton_joint]}'."
+                            )
+                        axis_names = joint_axis_mapping.get(newton_joint) if joint_axis_mapping is not None else None
+                        if axis_names is not None:
+                            joint_name = axis_names[dof - first_dof]
+                        elif dof_count == 1:
+                            joint_name = joint_mapping.get(newton_joint)
+                        else:
+                            joint_name = None
+                    else:
+                        if jtype == JointType.D6:
+                            warnings.warn(
+                                f"Skipping joint entry {j} for tendon {i}: invalid D6 joint type {newton_joint}.",
+                                NewtonWarning,
+                                stacklevel=2,
+                            )
+                            continue
+                        joint_name = joint_mapping.get(newton_joint)
                     if joint_name is None:
                         warnings.warn(
                             f"Skipping joint entry {j} for tendon {i}: Newton joint {newton_joint} "
@@ -4686,6 +4818,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         deterministic: wp.DeterministicMode | None = None,
         strict_capacity: bool = False,
         kinematic_switchable_roots: bool = True,
+        kinematic_root_mode: Literal["weld", "mocap"] = "weld",
+        run_qacc_smooth: bool = False,
     ):
         """
         Solver options (e.g., ``impratio``) follow this resolution priority:
@@ -4757,6 +4891,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             save_to_mjcf: Optional path to save the generated MJCF model file.
             use_mujoco_contacts: If True, use MuJoCo collision detection. If False, use Newton-generated contacts
                 supplied to :meth:`step`. Must be True with ``use_mujoco_cpu=True``.
+                Newton heightfield contacts limit the per-contact penetration recovery target to 1 m/s
+                by reducing normal stiffness when needed relative to contact damping.
             use_speculative_contacts: Add frictionless normal constraints for separated Newton
                 contact candidates, bounding closing velocity by clearance divided by the physics timestep.
                 Requires ``use_mujoco_contacts=False``, the MuJoCo Warp backend, and Euler or implicitfast
@@ -4775,13 +4911,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 flags map ``RUN_TO_RUN`` to ``DeterminismType.ALL`` before
                 model-constant initialization. This requests the backend's
                 available deterministic operations, not an end-to-end guarantee.
-                MuJoCo Warp's contact and constraint sorting are still
-                unimplemented hooks; enabling their flags does not sort rows.
+                ``ALL`` includes MuJoCo Warp's canonical contact and constraint
+                row ordering, which also orders contacts converted from Newton.
                 With Newton contacts, separately enable deterministic ordering on
                 :class:`newton.CollisionPipeline`. Neither setting guarantees
                 bitwise equality across devices, batch sizes, or backend versions.
                 Native backends reject modes stronger than ``RUN_TO_RUN``.
-                See :ref:`mujoco-determinism` for downstream limitations.
+                Deterministic stepping is much slower and can exhaust device
+                memory for large models with many worlds; see
+                :ref:`mujoco-determinism` for its cost and downstream limitations.
             strict_capacity: If ``True``, raise a ``RuntimeError`` when the
                 Newton contact pipeline buffer *capacity*
                 (``contacts.rigid_contact_max``) exceeds MuJoCo Warp's buffer
@@ -4798,7 +4936,32 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             kinematic_switchable_roots: If ``True``, every movable root gets an inactive
                 weld so it can be switched to kinematic at runtime. If ``False``, only roots
                 that are kinematic in some world at construction get one, which keeps the
-                compiled MuJoCo model free of unused welds.
+                compiled MuJoCo model free of unused welds. Roots exported as mocap bodies
+                have no weld and stay kinematic.
+            kinematic_root_mode: How kinematic roots that are not fixed to the world are exported.
+
+                - ``"weld"`` (default): a kinematic root keeps its MuJoCo degrees of freedom and a
+                  weld holds it, so it can become dynamic at runtime and everything attached to it
+                  sees its velocity. A root without mass or inertia is a MuJoCo mocap body instead,
+                  whose velocity MuJoCo does not see.
+                - ``"mocap"``: a root that is kinematic in every world when the solver is created is a
+                  MuJoCo mocap body whatever its mass. It adds no degrees of freedom or constraint
+                  rows and cannot become dynamic at runtime, and a joint target or joint actuator on
+                  it is not created. Contact friction sees the velocity of every kinematic mocap
+                  root; the contact normal does not, so a root that moves into a body pushes it
+                  through penetration only. This suits roots that are re-posed and otherwise rest,
+                  and surfaces that move along themselves. A root with mass keeps the weld if it has
+                  movable joints below it, if a loop joint, equality constraint, mimic relationship,
+                  tendon or relative site actuator involves it, or if its joint has an imported
+                  ``springdamper``. See :ref:`mujoco-kinematic-root-mode`.
+            run_qacc_smooth: If ``False`` (default), MuJoCo Warp starts its Newton solver from the
+                previous step's acceleration and skips the unconstrained acceleration ``qacc_smooth``
+                and the factorization of the inertia matrix, which makes the step faster. Both are
+                then stale after a step: pass ``True`` to read ``mjw_data.qacc_smooth`` or to request
+                :attr:`ObservableKind.QACC_SMOOTH`, and call ``mujoco_warp.factor_m`` before
+                ``mujoco_warp.solve_m``. MuJoCo Warp computes both
+                regardless with the CG solver, noslip iterations, warmstart disabled, no solver
+                iterations, or ``njmax=0``, and native MuJoCo (``use_mujoco_cpu=True``) always does.
 
         """
         if update_data_interval is not None:
@@ -4808,6 +4971,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         super().__init__(model)
         self._raise_if_kinematic_particles()
         self._kinematic_switchable_roots = kinematic_switchable_roots
+        if kinematic_root_mode not in ("weld", "mocap"):
+            raise ValueError(f"kinematic_root_mode must be 'weld' or 'mocap', got {kinematic_root_mode!r}.")
+        self._kinematic_root_mode = kinematic_root_mode
         if use_speculative_contacts and use_mujoco_contacts:
             raise ValueError("use_speculative_contacts=True requires Newton contacts on the MuJoCo Warp backend.")
         self._use_speculative_contacts = use_speculative_contacts
@@ -4916,6 +5082,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._kinematic_weld_capacity: int | None = None
         self._jnt_mocap: wp.array[wp.int32] | None = None
         self._kinematic_mocap_root_bodies: np.ndarray | None = None
+        # World twist of each mocap root at its origin [nworld, nmocap], when contact friction must see it.
+        self._mocap_twist: wp.array2d[wp.spatial_vector] | None = None
+        # Geoms that take a mocap root's twist as MuJoCo surface velocity, with MuJoCo contacts.
+        self._mocap_geoms: wp.array[wp.int32] | None = None
         # Physical qpos0 inertia scratch for computing constants with kinematic roots locked.
         self._physical_dof_M0: wp.array2d[float] | None = None
         self._notify_qpos_saved: wp.array2d[float] | None = None
@@ -4950,6 +5120,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         The control kernel uses this to read the current world's child-anchor rotation from
         ``joint_X_c[world * joints_per_world + jnt % joints_per_world]``.
         Shape ``[nu]``, dtype ``int32``."""
+        self._mjc_actuator_effort_limited: wp.array2d[wp.int32] | None = None
+        """``1`` for BALL-joint actuators whose force range follows ``joint_effort_limit`` at runtime
+        (MuJoCo force-limits the actuator and that world did not author the range), ``0`` otherwise.
+        Shape ``[world_count, nu]``, dtype ``int32``."""
         self.mjc_eq_to_newton_eq: wp.array2d[wp.int32] | None = None
         """Mapping from MuJoCo [world, eq] to Newton equality constraint index.
 
@@ -5120,6 +5294,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # notify_model_changed() may invalidate them during conversion. The
         # contact map is allocated below once the converted capacity is known.
         self._contact_tid_to_cid: wp.array[wp.int32] | None = None
+        # Contact solref before the heightfield push-out limit, per source contact.
+        self._contact_unlimited_solref: wp.array[wp.vec2] | None = None
+        # Hydroelastic patch response; see _init_hydroelastic_patch_response.
+        self._hydroelastic_shape_enabled: wp.array[bool] | None = None
+        self._hydroelastic_pressure: wp.array[bool] | None = None
+        self._converted_contact_set: wp.array[ConvertedContactSet] | None = None
         self._mjw_qfrc_frictionloss: wp.array2d[wp.float32] | None = None
         self._last_contact_generation = wp.full(1, _GENERATION_SENTINEL, dtype=wp.int32, device=self.device)
         self._last_nacon_count = wp.zeros(1, dtype=wp.int32, device=self.device)
@@ -5225,12 +5405,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 source_size = model.rigid_contact_max
                 map_size = max(map_size, _estimate_rigid_contact_max(model) if source_size is None else source_size)
             self._contact_tid_to_cid = wp.full(map_size, -1, dtype=wp.int32, device=self.device)
+            self._contact_unlimited_solref = wp.zeros(map_size, dtype=wp.vec2, device=self.device)
+            if not use_mujoco_cpu:
+                self._init_hydroelastic_patch_response(map_size)
+        if kinematic_root_mode == "mocap" and not disable_contacts and np.any(self._kinematic_mocap_root_bodies):
+            # MuJoCo holds no velocity for a mocap body; contact friction takes it from this twist.
+            self._mocap_twist = wp.zeros(
+                (self.mjw_data.nworld, self.mj_model.nmocap), dtype=wp.spatial_vector, device=model.device
+            )
+            if use_mujoco_contacts:
+                self._init_mocap_geom_surfacevel()
+            # The initial push ran before the twist existed.
+            self._update_mjc_data(self.mjw_data, model)
         self._initial_model_sync = False
         self._update_data_interval = 1 if update_data_interval is None else update_data_interval
         self._step = 0
 
         if self.mjw_model is not None:
             self.mjw_model.opt.run_collision_detection = use_mujoco_contacts
+            self.mjw_model.opt.run_qacc_smooth = run_qacc_smooth
         if use_speculative_contacts:
             if self.mjw_model.opt.integrator not in (
                 mujoco.mjtIntegrator.mjINT_EULER,
@@ -5252,6 +5445,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 NewtonWarning,
                 stacklevel=2,
             )
+
+    def _init_mocap_geom_surfacevel(self):
+        """Let MuJoCo's own contacts take the twist of kinematic mocap roots from ``geom_surfacevel``."""
+        m = self.mj_model
+        newton_body = self.mjc_body_to_newton.numpy()[0]
+        # Bodies that a kinematic mocap root carries rigidly; MuJoCo orders parents first.
+        carried = np.zeros(m.nbody, dtype=bool)
+        carried[newton_body >= 0] = self._kinematic_mocap_root_bodies[newton_body[newton_body >= 0]]
+        for body in range(1, m.nbody):
+            carried[body] |= carried[m.body_parentid[body]] and m.body_dofnum[body] == 0
+        self._mocap_geoms = wp.array(np.flatnonzero(carried[m.geom_bodyid]), dtype=wp.int32, device=self.model.device)
+        self.mjw_model.geom_surfacevel = wp.zeros(
+            (self.mjw_data.nworld, m.ngeom), dtype=self.mjw_model.geom_surfacevel.dtype, device=self.model.device
+        )
+        # MuJoCo applies geom_surfacevel only with this flag.
+        self.mjw_model.flg_surfacevel = True
+        m.flg_surfacevel = True
 
     def _allocate_speculative_contact_buffers(self):
         count = self.mjw_data.naconmax
@@ -5398,6 +5608,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
+        if (
+            self._update_data_interval != 1
+            and isinstance(observables, self.Observables)
+            and observables.is_requested(self.ObservableKind.QACC_SMOOTH)
+        ):
+            raise ValueError(
+                "ObservableKind.QACC_SMOOTH requires synchronizing MuJoCo data from the input state on every step; "
+                "do not pass the deprecated update_data_interval."
+            )
         if self._use_speculative_contacts and (not math.isfinite(dt) or dt <= 0.0):
             raise ValueError("use_speculative_contacts=True requires a finite positive timestep.")
         if self.use_mujoco_cpu:
@@ -5428,12 +5647,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._update_newton_state(self.model, state_out, self.mj_data, state_prev=state_in, observables=observables)
         else:
             with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
-                self._enable_rne_postconstraint(observables)
-                self._apply_mjc_control(self.model, state_in, control, self.mjw_data)
-                if self._update_data_interval > 0 and self._step % self._update_data_interval == 0:
-                    self._update_mjc_data(self.mjw_data, self.model, state_in)
+                self._update_rne_postconstraint(observables)
+                # Clearing d.overflow before the step makes observables.overflow reflect only
+                # the current step (d.overflow uses |= accumulation).
+                if not self._push_inputs_to_mjwarp(state_in, control, dt):
+                    self._apply_mjc_control(self.model, state_in, control, self.mjw_data)
+                    if self._update_data_interval > 0 and self._step % self._update_data_interval == 0:
+                        self._update_mjc_data(self.mjw_data, self.model, state_in)
+                    self.mjw_model.opt.timestep.fill_(dt)
+                    self.mjw_data.overflow.zero_()
                 self._update_kinematic_weld_references()
-                self.mjw_model.opt.timestep.fill_(dt)
                 if not self.mjw_model.opt.run_collision_detection:
                     if contacts is None:
                         raise ValueError(
@@ -5441,9 +5664,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             "(MuJoCo Warp does not run its own collision detection)."
                         )
                     self._convert_contacts_to_mjwarp(self.model, state_in, contacts)
-                # Always clear d.overflow before the step so observables.overflow
-                # reflects only the current step (d.overflow uses |= accumulation).
-                self.mjw_data.overflow.zero_()
                 self._mujoco_warp_step()
                 if observables is not None and observables.is_requested(self.ObservableKind.OVERFLOW):
                     # Pipeline overflow is relevant only when Newton supplies collision input.
@@ -5769,20 +5989,51 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
 
-    def _enable_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
-        """Request computation of RNE forces for solver observables."""
-        m = self.mjw_model
-        if m.opt.run_rne_postconstraint:
-            return
-        if observables is not None and (
+    def _update_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
+        """Run the post-constraint RNE pass only on steps whose observables need it."""
+        # Required for cacc and cfrc_int. Unlike sensor_rne_postconstraint,
+        # this option also runs when sensors are disabled.
+        self.mjw_model.opt.run_rne_postconstraint = observables is not None and (
             observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
             or observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
-        ):
-            # Required for cacc and cfrc_int. Unlike sensor_rne_postconstraint,
-            # this option also runs when sensors are disabled.
-            if wp.config.log_level <= wp.LOG_DEBUG:
-                logger.info("Setting model.opt.run_rne_postconstraint True")
-            m.opt.run_rne_postconstraint = True
+        )
+
+    def _init_hydroelastic_patch_response(self, map_size: int):
+        """Allocate the contact row state of the hydroelastic patch response if the model selects it.
+
+        Args:
+            map_size: Capacity of the contact map, in input contact rows.
+        """
+        solref_mode = getattr(getattr(self.model, "mujoco", None), "solref_mode", None)
+        if solref_mode is None:
+            return
+        required_flags = ShapeFlags.HYDROELASTIC | ShapeFlags.COLLIDE_SHAPES
+        enabled = ((self.model.shape_flags.numpy() & required_flags) == required_flags) & (
+            solref_mode.numpy() == SOLREF_MODE_FORCE_SPACE
+        )
+        if np.count_nonzero(enabled) < 2:
+            return
+        opt = self.mjw_model.opt
+        integrator = self._mujoco.mjtIntegrator
+        supported = (
+            integrator.mjINT_EULER,
+            integrator.mjINT_IMPLICIT,
+            integrator.mjINT_IMPLICITFAST,
+            integrator.mjINT_DISCRETE,
+        )
+        if opt.cone != self._mujoco.mjtCone.mjCONE_ELLIPTIC or opt.integrator not in supported:
+            warnings.warn(
+                "Hydroelastic shapes select force-space mode, but the hydroelastic patch response requires "
+                "cone='elliptic' and Euler, implicit, implicitfast, or discrete integration. "
+                "Using the existing contact response.",
+                NewtonWarning,
+                stacklevel=3,
+            )
+            return
+        self._hydroelastic_shape_enabled = wp.array(enabled, dtype=bool, device=self.device)
+        # Whether each input row of the converted contact set is a pressure contact.
+        self._hydroelastic_pressure = wp.zeros(map_size, dtype=bool, device=self.device)
+        self._converted_contact_set = wp.zeros(1, dtype=ConvertedContactSet, device=self.device)
 
     def _invalidate_contact_fast_path(self):
         """Force the next contact conversion to take the full path.
@@ -5958,6 +6209,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if model.device.is_capturing:
                 raise RuntimeError("Run an eager solver step with the larger contact buffer before CUDA graph capture.")
             self._contact_tid_to_cid = wp.empty(launch_dim, dtype=wp.int32, device=model.device)
+            self._contact_unlimited_solref = wp.zeros(launch_dim, dtype=wp.vec2, device=model.device)
+            if self._hydroelastic_pressure is not None:
+                # Convert the contact set as a new one, which classifies its rows again.
+                self._hydroelastic_pressure = wp.zeros(launch_dim, dtype=bool, device=model.device)
+                self._converted_contact_set.zero_()
         # Small blocks distribute short contact lists across more SMs. For
         # large capacities, retain the default block size to avoid excessive
         # scheduling work when most reserved contact slots are empty. Limit
@@ -5982,15 +6238,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         mujoco_attrs = getattr(model, "mujoco", None)
         shape_mjc_solref_mode = getattr(mujoco_attrs, "solref_mode", None) if mujoco_attrs is not None else None
         recovery = recovery_contacts or self._empty_mesh_recovery
+        is_discrete = self.mjw_model.opt.integrator == self._mujoco.mjtIntegrator.mjINT_DISCRETE
         # MuJoCo Warp applies contact.surfacevel only with this flag.
-        self.mjw_model.flg_surfacevel = contacts.rigid_contact_surface_velocity is not None
+        self.mjw_model.flg_surfacevel = (
+            contacts.rigid_contact_surface_velocity is not None or self._mocap_twist is not None
+        )
         wp.launch(
             convert_newton_contacts_to_mjwarp_kernel,
             dim=(launch_dim,),
             inputs=[
-                self._mujoco.mjMINVAL,
                 state_in.body_q,
                 model.shape_body,
+                model.shape_type,
                 model.body_flags,
                 self.mjw_model.geom_bodyid,
                 self.mjw_model.body_weldid,
@@ -5998,7 +6257,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.body_invweight0,
                 self.mjw_model.geom_condim,
                 self.mjw_model.geom_priority,
-                self.mjw_model.geom_solmix,
                 self.mjw_model.geom_solref,
                 self.mjw_model.geom_solimp,
                 self.mjw_model.geom_friction,
@@ -6048,14 +6306,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_data.contact.type,
                 self._constraint_contact_type,
                 self.mjw_data.contact.surfacevel,
+                self.mjw_model.body_rootid,
+                self.mjw_model.body_mocapid,
+                self.mjw_data.mocap_pos,
+                self._mocap_twist,
                 # Fast-path generation tracking
                 contacts.contact_generation,
                 self._last_contact_generation,
                 self._contact_tid_to_cid,
+                self._contact_unlimited_solref,
+                contacts_id,
+                self._converted_contact_set,
+                self._hydroelastic_shape_enabled,
+                self._hydroelastic_pressure,
+                is_discrete,
                 recovery,
                 self.mjw_model.opt.timestep,
-                self.mjw_model.opt.integrator != self._mujoco.mjtIntegrator.mjINT_DISCRETE
-                and not self.mjw_model.opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_REFSAFE,
+                not is_discrete and not self.mjw_model.opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_REFSAFE,
                 compact_stale,
             ],
             device=model.device,
@@ -6077,6 +6344,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._last_nacon_count,
                 contacts.contact_generation,
                 self._last_contact_generation,
+                contacts_id,
+                self._converted_contact_set,
+                self.mjw_model.opt.timestep,
                 recovery,
                 compact_stale,
                 naconmax,
@@ -6222,6 +6492,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 joint_target = self.mjc_actuator_ctrl_source.numpy() == 0
                 self.mj_model.actuator_gainprm[joint_target] = self.mjw_model.actuator_gainprm.numpy()[0, joint_target]
                 self.mj_model.actuator_biasprm[joint_target] = self.mjw_model.actuator_biasprm.numpy()[0, joint_target]
+                self.mj_model.actuator_forcerange[joint_target] = self.mjw_model.actuator_forcerange.numpy()[
+                    0, joint_target
+                ]
             if update_force:
                 self.mj_model.dof_frictionloss[:] = self.mjw_model.dof_frictionloss.numpy()[0]
                 self.mj_model.dof_damping[:] = self.mjw_model.dof_damping.numpy()[0]
@@ -6367,7 +6640,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             outputs=[
                 self.mjw_data.geom_xpos,
-                self.mjw_data.geom_xmat,
+                self.mjw_data.geom_xquat,
             ],
             device=self.model.device,
         )
@@ -6388,7 +6661,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             outputs=[
                 self.mjw_data.site_xpos,
-                self.mjw_data.site_xmat,
+                self.mjw_data.site_xquat,
             ],
             device=self.model.device,
         )
@@ -6418,6 +6691,96 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     def _data_is_mjwarp(data):
         # Check if the data is a mujoco_warp Data object
         return hasattr(data, "nworld")
+
+    def _push_inputs_to_mjwarp(self, state: State, control: Control | None, dt: float) -> bool:
+        """Do what ``_apply_mjc_control``, ``_update_mjc_data`` and the per-step resets do, in one launch.
+
+        Returns ``False`` for the features that need their own launches: sleeping,
+        particles, mocap geoms, and a deprecated ``update_data_interval``.
+        """
+        if (
+            self.enable_sleeping
+            or self._particle_qpos_adr.shape[0]
+            or self._mocap_geoms is not None
+            or self._update_data_interval != 1
+        ):
+            return False
+        model, d = self.model, self.mjw_data
+        if not ((control is not None and control.joint_f is not None) or state.body_f is not None):
+            control = None
+        nworld = d.nworld
+        joints_per_world = model.joint_count // nworld
+        nbody = self.mjc_body_to_newton.shape[1]
+        nu = 0
+        if self.mjc_actuator_ctrl_source is not None and self.mjc_actuator_to_newton_idx is not None:
+            nu = self.mjc_actuator_ctrl_source.shape[0]
+        mujoco_attrs = getattr(model, "mujoco", None)
+        dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
+        mujoco_ctrl_ns = getattr(control, "mujoco", None)
+        mujoco_ctrl = getattr(mujoco_ctrl_ns, "ctrl", None) if mujoco_ctrl_ns is not None else None
+        joint_f = control.joint_f if control is not None else None
+        target_q = control.joint_target_q if control is not None else None
+        target_qd = control.joint_target_qd if control is not None else None
+        jnt_mocap = self._jnt_mocap
+        wp.launch(
+            push_inputs_to_mjwarp_kernel,
+            dim=(nworld, max(joints_per_world, nbody, nu)),
+            inputs=[
+                state.joint_q,
+                state.joint_qd,
+                None,
+                joints_per_world,
+                model.joint_type,
+                model.joint_q_start,
+                model.joint_qd_start,
+                model.joint_dof_dim,
+                model.joint_child,
+                model.joint_X_p,
+                model.joint_X_c,
+                model.joint_axis,
+                model.body_com,
+                dof_ref,
+                self.mj_q_start,
+                self.mj_qd_start,
+                jnt_mocap,
+                True,
+                d.qpos,
+                d.qvel,
+                d.mocap_pos if jnt_mocap is not None else None,
+                d.mocap_quat if jnt_mocap is not None else None,
+                None,
+                self._mocap_twist,
+                joint_f,
+                model.body_flags,
+                d.qfrc_applied,
+                self.mjc_body_to_newton,
+                state.body_f,
+                d.xfrc_applied,
+                self.body_free_qd_start,
+                self.mjc_actuator_ctrl_source,
+                self.mjc_actuator_to_newton_idx,
+                self.mjc_actuator_to_newton_target_q_idx,
+                self.mjc_actuator_to_target_q_axis_idx,
+                self.mjc_actuator_to_newton_ball_jnt,
+                target_q,
+                target_qd,
+                mujoco_ctrl,
+                (target_q.shape[0] if target_q is not None else 0) // nworld,
+                model.joint_coord_count // nworld,
+                model.joint_dof_count // nworld,
+                mujoco_ctrl.shape[0] // nworld if mujoco_ctrl is not None else 0,
+                d.ctrl,
+                nbody,
+                nu,
+                control is not None,
+                joint_f is not None,
+                dt,
+                self.mjw_model.opt.timestep,
+                d.overflow,
+            ],
+            device=model.device,
+        )
+        return True
 
     def _apply_mjc_control(self, model: Model, state: State, control: Control | None, mj_data: MjWarpData | MjData):
         # Without applied forces only xfrc_applied is written, to clear the previous step's forces.
@@ -6631,6 +6994,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 mjw_data.mocap_pos if jnt_mocap is not None else None,
                 mjw_data.mocap_quat if jnt_mocap is not None else None,
                 mocap_root_moved,
+                self._mocap_twist,
             ],
             device=model.device,
         )
@@ -6640,6 +7004,33 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if not is_mjwarp and jnt_mocap is not None:
             mj_data.mocap_pos[:] = mjw_data.mocap_pos.numpy()[0]
             mj_data.mocap_quat[:] = mjw_data.mocap_quat.numpy()[0]
+        if self._mocap_geoms is not None:
+            m = self.mjw_model
+            geom_pos, geom_quat = m.geom_pos, m.geom_quat
+            if not is_mjwarp:
+                # Native geoms keep their compiled frames.
+                geom_pos = wp.array(self.mj_model.geom_pos[None], dtype=wp.vec3, device=model.device)
+                geom_quat = wp.array(self.mj_model.geom_quat[None], dtype=wp.quat, device=model.device)
+            wp.launch(
+                update_mocap_geom_surfacevel_kernel,
+                dim=(nworld, self._mocap_geoms.shape[0]),
+                inputs=[
+                    self._mocap_geoms,
+                    m.geom_bodyid,
+                    m.body_parentid,
+                    m.body_mocapid,
+                    m.body_pos,
+                    m.body_quat,
+                    geom_pos,
+                    geom_quat,
+                    mjw_data.mocap_quat,
+                    self._mocap_twist,
+                ],
+                outputs=[m.geom_surfacevel],
+                device=model.device,
+            )
+            if not is_mjwarp:
+                self.mj_model.geom_surfacevel[:] = m.geom_surfacevel.numpy()[0]
         if write_state and self._particle_qpos_adr.shape[0]:
             if is_mjwarp:
                 body_pos = self.mjw_model.body_pos
@@ -6811,6 +7202,35 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         joints_per_world = (
             model.joint_count // model.world_count if single_world_template else model.joint_count // nworld
         )
+        if (
+            is_mjwarp
+            and isinstance(observables, self.Observables)
+            and observables.is_requested(self.ObservableKind.QACC_SMOOTH)
+        ):
+            # Convert with the input state before the readback below, which may overwrite it in place.
+            wp.launch(
+                convert_qacc_from_mj_kernel,
+                dim=(nworld, joints_per_world),
+                inputs=[
+                    mj_data.qacc_smooth,
+                    joints_per_world,
+                    model.joint_type,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    model.joint_child,
+                    model.joint_X_p,
+                    model.joint_X_c,
+                    model.body_com,
+                    model.body_flags,
+                    state_prev.joint_q,
+                    state_prev.joint_qd,
+                    self.mj_q_start,
+                    self.mj_qd_start,
+                ],
+                outputs=[observables.qacc_smooth],
+                device=model.device,
+            )
         mujoco_attrs = getattr(model, "mujoco", None)
         dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
         wp.launch(
@@ -6944,38 +7364,98 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         model: Model,
         selected_bodies: np.ndarray,
         colliding_shapes: np.ndarray,
+        honor_collision_groups: bool = False,
     ):
-        """For shape collision filter pairs, find body collision filter pairs that are contained within."""
+        """Find body pairs whose colliding shape pairs are all excluded.
 
-        shape_set = set(colliding_shapes)
+        A shape pair is excluded when it is filtered or, with
+        ``honor_collision_groups``, when its collision groups reject it. Graph-color
+        masks do not encode group exclusions, so the color fallback needs them as
+        body excludes; exact and preserved masks already enforce the groups. With
+        ``honor_collision_groups``, world-owned shapes take part as body ``-1``,
+        which maps to MuJoCo's world body.
+        """
+        # A body pair is excluded when it has colliding shape pairs and none of
+        # them can collide. Owners without colliding shapes need no exclude, so
+        # only owners of colliding shapes get a row.
+        if not honor_collision_groups and len(model.shape_collision_filter_pairs) == 0:
+            return []
+        owners = np.append(selected_bodies, -1) if honor_collision_groups else np.asarray(selected_bodies)
+        owner_row = np.full(model.body_count + 1, -1, dtype=np.int64)  # index -1 is the world
+        owner_row[owners] = np.arange(len(owners))
+        shapes = np.asarray(colliding_shapes, dtype=np.int64)
+        shape_row = owner_row[model.shape_body.numpy()[shapes]]
+        keep = shape_row >= 0
+        if honor_collision_groups:
+            # Group-0 shapes get zero color masks and never collide; they need no exclude.
+            keep &= model.shape_collision_group.numpy()[shapes] != 0
+        shapes, shape_row = shapes[keep], shape_row[keep]
+        rows, shape_row = np.unique(shape_row, return_inverse=True)
+        row_count = len(rows)
+        if row_count < 2:
+            return []
+        groups = model.shape_collision_group.numpy()[shapes]
 
-        body_shapes = {}
-        for body in selected_bodies:
-            shapes = model.body_shapes[body]
-            shapes = [s for s in shapes if s in shape_set]
-            if shapes:
-                body_shapes[body] = shapes
+        # Filtered pairs between different rows. The sparse filter set spans every
+        # replicated world; read it only when it is smaller than the candidate
+        # pairs of these shapes.
+        local_shape = np.full(model.shape_count, -1, dtype=np.int64)
+        local_shape[shapes] = np.arange(len(shapes))
+        if len(shapes) * (len(shapes) - 1) // 2 < len(model.shape_collision_filter_pairs):
+            first, second = np.triu_indices(len(shapes), k=1)
+            cross = shape_row[first] != shape_row[second]
+            first, second = first[cross], second[cross]
+            filtered = model.shape_collision_filter_mask(np.stack((shapes[first], shapes[second]), axis=1))
+            first, second = first[filtered], second[filtered]
+        else:
+            pairs = local_shape[model.shape_collision_filter_pairs_array()]
+            pairs = pairs[(pairs[:, 0] >= 0) & (pairs[:, 1] >= 0)]
+            pairs = pairs[shape_row[pairs[:, 0]] != shape_row[pairs[:, 1]]]
+            first, second = pairs[:, 0], pairs[:, 1]
+        row_a, row_b = shape_row[first], shape_row[second]
+        low, high = np.minimum(row_a, row_b), np.maximum(row_a, row_b)
+        if honor_collision_groups:
+            # Group rejections can exclude row pairs without any filter, so count
+            # allowed and filtered-but-allowed pairs for every row pair.
+            positive, negative = groups > 0, groups < 0
+            positive_count = np.bincount(shape_row[positive], minlength=row_count)
+            negative_count = np.bincount(shape_row[negative], minlength=row_count)
+            # Positive groups meet their own group and every negative group;
+            # negative groups meet every nonzero group except their own.
+            allowed = (
+                np.outer(positive_count, negative_count)
+                + np.outer(negative_count, positive_count)
+                + np.outer(negative_count, negative_count)
+                + SolverMuJoCo._same_group_pair_counts(shape_row[positive], groups[positive], row_count)
+                - SolverMuJoCo._same_group_pair_counts(shape_row[negative], groups[negative], row_count)
+            )
+            weights = SolverMuJoCo._groups_collide(groups[first], groups[second])
+            filtered_allowed = np.bincount(low * row_count + high, weights=weights, minlength=row_count * row_count)
+            rows_a, rows_b = np.triu_indices(row_count, k=1)
+            excluded = allowed[rows_a, rows_b] == filtered_allowed[rows_a * row_count + rows_b]
+            rows_a, rows_b = rows_a[excluded], rows_b[excluded]
+        else:
+            # Only row pairs with filters can be fully filtered: compare their filter
+            # counts with their shape-pair counts, without dense row matrices.
+            shape_count = np.bincount(shape_row, minlength=row_count)
+            keys, filtered_count = np.unique(low * row_count + high, return_counts=True)
+            rows_a, rows_b = np.divmod(keys, row_count)
+            excluded = filtered_count == shape_count[rows_a] * shape_count[rows_b]
+            rows_a, rows_b = rows_a[excluded], rows_b[excluded]
+        return [(int(owners[rows[a]]), int(owners[rows[b]])) for a, b in zip(rows_a, rows_b, strict=True)]
 
-        # Bodies without collision geoms cannot collide and need no excludes.
-        selected_bodies = [body for body in selected_bodies if body in body_shapes]
-
-        # Batch all candidate shape pairs into one bulk filter query; per-pair
-        # membership calls dominate this loop for large body selections.
-        bodies_a, bodies_b = np.triu_indices(len(selected_bodies), k=1)
-        candidate_pairs = []
-        pair_counts = np.empty(len(bodies_a), dtype=np.int64)
-        for k, (body_a, body_b) in enumerate(zip(bodies_a, bodies_b, strict=True)):
-            shapes_1 = body_shapes[selected_bodies[body_a]]
-            shapes_2 = body_shapes[selected_bodies[body_b]]
-            pair_counts[k] = len(shapes_1) * len(shapes_2)
-            candidate_pairs.extend((shape_1, shape_2) for shape_1 in shapes_1 for shape_2 in shapes_2)
-
-        filtered = model.shape_collision_filter_mask(np.asarray(candidate_pairs, dtype=np.int64).reshape((-1, 2)))
-        # A body pair is excluded when every one of its shape pairs is filtered.
-        unfiltered_cumulative = np.concatenate(([0], np.cumsum(~filtered)))
-        segment_ends = np.cumsum(pair_counts)
-        excluded = unfiltered_cumulative[segment_ends] == unfiltered_cumulative[segment_ends - pair_counts]
-        return [(selected_bodies[bodies_a[k]], selected_bodies[bodies_b[k]]) for k in np.flatnonzero(excluded)]
+    @staticmethod
+    def _same_group_pair_counts(shape_row: np.ndarray, groups: np.ndarray, row_count: int) -> np.ndarray:
+        """Count shape pairs that share a collision group, per pair of rows."""
+        counts = np.zeros((row_count, row_count), dtype=np.int64)
+        if len(groups) == 0:
+            return counts
+        (group, row), size = np.unique(np.stack((groups, shape_row)), axis=1, return_counts=True)
+        starts = np.flatnonzero(np.diff(group, prepend=group[0] - 1))
+        for begin, end in zip(starts, [*starts[1:], len(group)], strict=True):
+            members = row[begin:end]
+            counts[np.ix_(members, members)] += np.outer(size[begin:end], size[begin:end])
+        return counts
 
     @staticmethod
     def _compile_newton_collision_masks(model: Model, selected_shapes: np.ndarray):
@@ -7094,12 +7574,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # edges representing colliding shape pairs
         candidate_pairs = np.stack((selected_shapes[shape_a], selected_shapes[shape_b]), axis=1)
         filtered = model.shape_collision_filter_mask(candidate_pairs)
-        group_a, group_b = cgroup[shape_a], cgroup[shape_b]
-        group_allowed = (group_a != 0) & (group_b != 0)
-        group_allowed &= ((group_a > 0) & ((group_a == group_b) | (group_b < 0))) | (
-            (group_a < 0) & (group_a != group_b)
-        )
-        edge_mask = ~filtered & group_allowed
+        edge_mask = ~filtered & SolverMuJoCo._groups_collide(cgroup[shape_a], cgroup[shape_b])
         graph_edges = np.stack((shape_a[edge_mask], shape_b[edge_mask]), axis=1).astype(np.int32)
         shape_color = np.zeros(model.shape_count, dtype=np.int32)
         if len(graph_edges) > 0:
@@ -7119,6 +7594,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 )
 
         return shape_color
+
+    @staticmethod
+    def _groups_collide(group_a: np.ndarray, group_b: np.ndarray) -> np.ndarray:
+        """Apply Newton's collision-group rule elementwise.
+
+        Group 0 collides with nothing, a positive group collides with itself and
+        with negative groups, and a negative group collides with every group
+        except itself.
+        """
+        allowed = (group_a != 0) & (group_b != 0)
+        return allowed & (
+            ((group_a > 0) & ((group_a == group_b) | (group_b < 0))) | ((group_a < 0) & (group_a != group_b))
+        )
 
     @staticmethod
     def _collision_color_masks(color: int) -> tuple[int, int]:
@@ -7202,7 +7690,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self.mjw_model.geom_bodyid,
                     mj_data.xpos,
                     mj_data.xquat,
-                    mj_data.njmax,
                     self._contact_tid_to_cid if preserve_geometry else None,
                     mj_data.xipos,
                 ],
@@ -7380,17 +7867,33 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 f"separate_worlds=False is only supported for single-world models; got world_count={model.world_count}."
             )
 
-        self._option_world = self._resolve_option_world(model, separate_worlds)
-
-        if not separate_worlds and self._option_world == 0:
-            # The single MuJoCo world uses world 0's gravity, which kinematic bodies ignore.
-            kinematic = (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) != 0
+        # Separate MuJoCo worlds map to Newton worlds by index. A single MuJoCo world simulates world 0 and
+        # global world -1, and uses world 0's options when that world owns entities.
+        self._option_world = 0
+        if not separate_worlds:
+            flex_particles = np.flatnonzero(self._flex_particles)
+            entity_world = np.concatenate((model.body_world.numpy(), particle_world[flex_particles]))
+            # Kinematic bodies and massless or inactive flex particles become static MuJoCo bodies.
+            entity_dynamic = np.concatenate(
+                (
+                    (model.body_flags.numpy() & int(BodyFlags.KINEMATIC)) == 0,
+                    (model.particle_mass.numpy()[flex_particles] > 0.0)
+                    & (model.particle_flags.numpy()[flex_particles] & int(ParticleFlags.ACTIVE) != 0),
+                )
+            )
+            self._option_world = 0 if np.any(entity_world == 0) else -1
             gravity = model.gravity.numpy()
-            if np.any((model.body_world.numpy() == -1) & ~kinematic) and not np.array_equal(gravity[0], gravity[-1]):
+            # A MuJoCo world has one gravity, so dynamic global entities must have world 0's.
+            if (
+                self._option_world == 0
+                and np.any(entity_world[entity_dynamic] == -1)
+                and not np.array_equal(gravity[0], gravity[-1])
+            ):
                 raise ValueError(
-                    "SolverMuJoCo simulates the bodies of global world -1 and world 0 in one MuJoCo world, which "
-                    f"has one gravity, but got {gravity[-1]} for global world -1 and {gravity[0]} for world 0. "
-                    "Set both to the same value, or move the dynamic global bodies into world 0."
+                    "SolverMuJoCo simulates the bodies and flex particles of global world -1 and world 0 in one "
+                    f"MuJoCo world, which has one gravity, but got {gravity[-1]} for global world -1 and "
+                    f"{gravity[0]} for world 0. Set both to the same value, or move the dynamic global bodies and "
+                    "flex particles into world 0."
                 )
 
         # Validate model compatibility with separate_worlds mode
@@ -7438,21 +7941,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # convert from xyzw to wxyz
             # For Warp kernel equivalent, see quat_xyzw_to_wxyz() in kernels.py
             return [q[3], q[0], q[1], q[2]]
-
-        def quat_from_mjc(q):
-            # convert from wxyz to xyzw
-            # For Warp kernel equivalent, see quat_wxyz_to_xyzw() in kernels.py
-            return [q[1], q[2], q[3], q[0]]
-
-        def fill_arr_from_dict(arr: np.ndarray, d: dict[int, Any]):
-            # fast way to fill an array from a dictionary
-            # keys and values can also be tuples of integers
-            keys = np.array(list(d.keys()), dtype=int)
-            vals = np.array(list(d.values()), dtype=int)
-            if keys.ndim == 1:
-                arr[keys] = vals
-            else:
-                arr[tuple(keys.T)] = vals
 
         # Solver option resolution priority (highest to lowest):
         #   1. Constructor argument (e.g., impratio=5.0) - same value for all worlds
@@ -7680,6 +8168,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         shape_priority = get_custom_attribute("geom_priority")
         shape_geom_solimp = get_custom_attribute("geom_solimp")
         shape_geom_solmix = get_custom_attribute("geom_solmix")
+        if shape_geom_solmix is not None and np.any(shape_geom_solmix != 1.0):
+            warnings.warn(_GEOM_SOLMIX_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=3)
         shape_mjc_solref = get_custom_attribute("solref")
         shape_mjc_solref_mode = get_custom_attribute("solref_mode")
         joint_dof_limit_margin = get_custom_attribute("limit_margin")
@@ -8235,6 +8725,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     visualize_graph=False,
                     shape_labels=model.shape_label,
                 )
+                body_filters = self._find_body_collision_filter_pairs(
+                    model,
+                    selected_bodies,
+                    colliding_shapes,
+                    honor_collision_groups=True,
+                )
 
         mesh_export_cache = {}
         mesh_assets = {}
@@ -8358,12 +8854,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     supported_site_types = {GeoType.SPHERE, GeoType.CAPSULE, GeoType.CYLINDER, GeoType.BOX}
                     site_geom_type = stype if stype in supported_site_types else GeoType.SPHERE
 
-                    tf = wp.transform(*shape_transform[shape])
+                    st = shape_transform[shape]
                     site_params = {
                         "type": geom_type_mapping[site_geom_type],
                         "name": name,
-                        "pos": tf.p,
-                        "quat": quat_to_mjc(tf.q),
+                        "pos": st[:3],
+                        "quat": quat_to_mjc(st[3:]),
                     }
 
                     size = shape_size[shape]
@@ -8390,7 +8886,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "type": geom_type_mapping[stype],
                     "name": name,
                 }
-                tf = wp.transform(*shape_transform[shape])
+                st = shape_transform[shape]
+                pos, quat = st[:3], quat_to_mjc(st[3:])
                 if stype == GeoType.HFIELD:
                     # Retrieve heightfield source
                     hfield_src = model.shape_source[shape]
@@ -8405,13 +8902,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     # Shift geom origin so data=0 maps to min_z, along the
                     # heightfield's own z axis. update_geom_properties_kernel
                     # re-applies the same shift whenever geom poses are synced.
-                    tf = tf * wp.transform(wp.vec3(0.0, 0.0, hfield_src.min_z * hfield_scale[2]), wp.quat_identity())
+                    tf = wp.transform(*st) * wp.transform(
+                        wp.vec3(0.0, 0.0, hfield_src.min_z * hfield_scale[2]), wp.quat_identity()
+                    )
+                    pos, quat = tf.p, quat_to_mjc(tf.q)
                 elif stype == GeoType.CONE:
                     geom_params["meshname"] = add_cone_asset(shape)
                 elif stype == GeoType.MESH or stype == GeoType.CONVEX_MESH:
                     geom_params["meshname"] = add_mesh_asset(shape)
-                geom_params["pos"] = tf.p
-                geom_params["quat"] = quat_to_mjc(tf.q)
+                geom_params["pos"] = pos
+                geom_params["quat"] = quat
                 size = shape_size[shape]
                 if np.any(size > 0.0):
                     # duplicate nonzero entries at places where size is 0
@@ -8476,8 +8976,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     geom_params["priority"] = shape_priority[shape]
                 if shape_geom_solimp is not None:
                     geom_params["solimp"] = shape_geom_solimp[shape]
-                if shape_geom_solmix is not None:
-                    geom_params["solmix"] = shape_geom_solmix[shape]
                 geom_params["gap"] = float(shape_gap[shape])
                 geom_params["margin"] = float(shape_margin[shape])
 
@@ -8588,6 +9086,63 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 kwargs["forcerange"] = info["forcerange"]
             return kwargs
 
+        # Validate all worlds before compiling the template. Loop joints do not
+        # become MuJoCo joints, so their unused ranges are excluded.
+        invalid_dofs = np.flatnonzero(
+            (joint_limit_lower > joint_limit_upper)
+            | (joint_effort_limit < 0.0)
+            | ((joint_limit_lower == joint_limit_upper) & ~np.isfinite(joint_limit_lower))
+        )
+        for dof in invalid_dofs:
+            j = int(np.searchsorted(joint_qd_start, dof, side="right") - 1)
+            template_joint = j % (model.joint_count // model.world_count) if separate_worlds else j
+            if joint_type[j] not in (JointType.PRISMATIC, JointType.REVOLUTE, JointType.D6):
+                continue
+            if template_joint in joints_loop:
+                continue
+            lower, upper = float(joint_limit_lower[dof]), float(joint_limit_upper[dof])
+            effort = float(joint_effort_limit[dof])
+            label = model.joint_label[j]
+            axis = int(dof - joint_qd_start[j])
+            if lower > upper:
+                raise ValueError(
+                    f"Joint '{label}' axis {axis} has joint_limit_lower={lower} greater than "
+                    f"joint_limit_upper={upper}. Set the lower limit at or below the upper limit."
+                )
+            if effort < 0.0:
+                raise ValueError(
+                    f"Joint '{label}' axis {axis} has joint_effort_limit={effort}. "
+                    "Set the effort limit (USD drive maxForce) to a non-negative value."
+                )
+            raise ValueError(f"Joint '{label}' axis {axis} has non-finite equal joint limits: {lower}.")
+
+        def scalar_joint_limits(j: int, dof: int) -> tuple[float, float, float]:
+            """Provide non-empty compile-time ranges, restored by the initial model update."""
+            lower, upper = float(joint_limit_lower[dof]), float(joint_limit_upper[dof])
+            effort = float(joint_effort_limit[dof])
+            if lower == upper:
+                # MuJoCo rejects equal ranges only during compilation. Its runtime
+                # limit constraints support them, as do Newton's model updates.
+                # Scale with the saved value: MJCF stores six significant digits,
+                # and MuJoCo adds the reference offset to the range.
+                ref = float(joint_ref[dof]) if joint_ref is not None else 0.0
+                padding = 1.0e-5 * max(1.0, abs(lower + ref))
+                if target_filename:
+                    axis = dof - int(joint_qd_start[j])
+                    warnings.warn(
+                        f"Joint '{model.joint_label[j]}' axis {axis} has equal joint limits ({lower}). "
+                        "Saving a narrow MJCF range; simulation retains the authored limits.",
+                        NewtonWarning,
+                        stacklevel=_external_warning_stacklevel(),
+                    )
+                lower -= padding
+                upper += padding
+            if effort == 0.0:
+                # Keep actuators and force limiting enabled so runtime effort-limit
+                # updates work. notify_model_changed(ALL) restores the exact zero clamp.
+                effort = 1.0
+            return lower, upper, effort
+
         # need to keep track of current dof and joint counts to make the indexing above correct
         num_dofs = 0
         num_qpos = 0
@@ -8638,6 +9193,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if mass > 0.0:
                 body_kwargs["mass"] = mass
                 body_kwargs["ipos"] = body_com[child, :]
+                inertia = _mujoco_accepted_inertia(inertia)
                 if inertia[0, 1] == 0.0 and inertia[0, 2] == 0.0 and inertia[1, 2] == 0.0:
                     body_kwargs["inertia"] = [inertia[0, 0], inertia[1, 1], inertia[2, 2]]
                 else:
@@ -8691,6 +9247,65 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         body_massless = world_massless.any(axis=0)
         body_mixed_mass = body_massless & ~world_massless.all(axis=0)
         body_kinematic = any_world((body_flags & int(BodyFlags.KINEMATIC)) != 0)
+        # Only contact friction gets a mocap root's velocity, so "mocap" skips roots that a joint, constraint,
+        # tendon or actuator couples to another body.
+        mocap_mode_root = ~any_world((body_flags & int(BodyFlags.KINEMATIC)) == 0)
+        if self._kinematic_root_mode == "weld":
+            mocap_mode_root[:] = False
+        if mocap_mode_root.any():
+            coupled = np.zeros(template_bodies, dtype=bool)
+
+            def couple(bodies):
+                bodies = np.asarray(bodies, dtype=np.int64).ravel()
+                coupled[bodies[bodies >= 0] % template_bodies] = True
+
+            def couple_joints(joints):
+                joints = np.asarray(joints, dtype=np.int64).ravel()
+                couple(joint_child[joints[joints >= 0]])
+
+            couple(joint_parent[joints_loop])
+            couple(joint_child[joints_loop])
+            if len(selected_constraints):
+                couple(eq_constraint_body1[selected_constraints])
+                couple(eq_constraint_body2[selected_constraints])
+                couple_joints(eq_constraint_joint1[selected_constraints])
+                couple_joints(eq_constraint_joint2[selected_constraints])
+            couple_joints(selected_joint_mimics)
+            couple_joints(joint_mimic_joint[selected_joint_mimics])
+            tendon_joint = get_custom_attribute("tendon_joint")
+            if tendon_joint is not None:
+                couple_joints(tendon_joint)
+            shape_body = model.shape_body.numpy()
+            for name in ("tendon_wrap_shape", "tendon_wrap_sidesite"):
+                wrap_shape = get_custom_attribute(name)
+                if wrap_shape is not None:
+                    couple(shape_body[wrap_shape[wrap_shape >= 0]])
+            trnid, trntype = get_custom_attribute("actuator_trnid"), get_custom_attribute("actuator_trntype")
+            if trnid is not None and trntype is not None:
+                # A site actuator measured against a second site couples the bodies of both.
+                relative = np.isin(trntype, (int(self.TrnType.SITE), int(self.TrnType.SLIDERCRANK))) & (
+                    trnid[:, 1] >= 0
+                )
+                sites = trnid[relative].ravel()
+                couple(shape_body[sites[sites >= 0]])
+                if relative.any():
+                    # USD rows name their site by label instead.
+                    labels = getattr(mujoco_attrs, "actuator_target_label", None) or ()
+                    shape_index = {label: shape for shape, label in enumerate(model.shape_label)}
+                    sites = [shape_index[labels[i]] for i in np.flatnonzero(relative) if labels[i] in shape_index]
+                    couple(shape_body[sites])
+            springdamper = get_custom_attribute("dof_springdamper")
+            if springdamper is not None:
+                # An imported springdamper is resolved against the inertia of its MuJoCo DOF.
+                dofs = np.flatnonzero(np.all(springdamper > 0.0, axis=1))
+                couple_joints(np.searchsorted(joint_qd_start, dofs, side="right") - 1)
+            for j in joint_order[::-1]:
+                parent = int(joint_parent[j])
+                if parent >= 0 and (
+                    coupled[int(joint_child[j]) % template_bodies] or joint_dof_dim[j][0] + joint_dof_dim[j][1] > 0
+                ):
+                    coupled[parent % template_bodies] = True
+            mocap_mode_root &= ~coupled
         kinematic_mocap_root_joints = []
         for j in joints_with_bodies:
             parent = int(joint_parent[j])
@@ -8704,10 +9319,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 j_type == JointType.FIXED or (j_type == JointType.D6 and joint_dof_dim[j][0] + joint_dof_dim[j][1] == 0)
             )
             template_child = int(joint_child[j]) % template_bodies
-            is_kinematic_mocap_root = (
+            is_mocap_mode_root = parent == -1 and not is_fixed_root and mocap_mode_root[template_child]
+            is_kinematic_mocap_root = is_mocap_mode_root or (
                 parent == -1 and not is_fixed_root and body_kinematic[template_child] and body_massless[template_child]
             )
-            if is_kinematic_mocap_root and body_mixed_mass[template_child]:
+            if is_kinematic_mocap_root and body_mixed_mass[template_child] and not is_mocap_mode_root:
                 raise ValueError(
                     f"Body {model.body_label[int(joint_child[j])]!r} is kinematic without mass or inertia in some "
                     "worlds but not in others. SolverMuJoCo drives such a root as a MuJoCo mocap body in every world; "
@@ -8902,7 +9518,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         joint_params["damping"] = float(joint_damping[ai])
                     if joint_actgravcomp is not None:
                         joint_params["actgravcomp"] = bool(joint_actgravcomp[ai])
-                    lower, upper = joint_limit_lower[ai], joint_limit_upper[ai]
+                    lower, upper, effort_limit = scalar_joint_limits(int(j), int(ai))
                     if lower <= -MAXVAL and upper >= MAXVAL:
                         joint_params["limited"] = False
                     else:
@@ -8934,7 +9550,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if joint_dof_solimp is not None:
                         joint_params["solimp_friction"] = joint_dof_solimp[ai]
                     # Use actfrcrange to clamp total actuator force (P+D sum) on this joint
-                    effort_limit = joint_effort_limit[ai]
                     joint_params["actfrclimited"] = True
                     joint_params["actfrcrange"] = (-effort_limit, effort_limit)
 
@@ -9025,7 +9640,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         joint_params["damping"] = float(joint_damping[ai])
                     if joint_actgravcomp is not None:
                         joint_params["actgravcomp"] = bool(joint_actgravcomp[ai])
-                    lower, upper = joint_limit_lower[ai], joint_limit_upper[ai]
+                    lower, upper, effort_limit = scalar_joint_limits(int(j), int(ai))
                     if lower <= -MAXVAL and upper >= MAXVAL:
                         joint_params["limited"] = False
                     else:
@@ -9051,7 +9666,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if joint_dof_solimp is not None:
                         joint_params["solimp_friction"] = joint_dof_solimp[ai]
                     # Use actfrcrange to clamp total actuator force (P+D sum) on this joint
-                    effort_limit = joint_effort_limit[ai]
                     joint_params["actfrclimited"] = True
                     joint_params["actfrcrange"] = (-effort_limit, effort_limit)
 
@@ -9386,6 +10000,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # exported as excludes, which also hold when one body is static. A per-world mesh layout
         # exports no excludes; its per-slot masks carry the same pairs.
         spec.option.disableflags = spec.option.disableflags | int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
+        # ``spec.bodies`` rebuilds the body list on each access; read the names once.
         for b1, b2 in body_filters:
             mb1, mb2 = body_mapping[b1], body_mapping[b2]
             spec.add_exclude(bodyname1=mj_bodies[mb1].name, bodyname2=mj_bodies[mb2].name)
@@ -9396,7 +10011,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         particle_bodies = self._init_flexes(model, spec, shape_mapping, selected_particles)
 
         selected_tendons, mjc_tendon_names = self._init_tendons(
-            model, spec, joint_mapping, shape_mapping, site_mapping, first_world
+            model,
+            spec,
+            joint_mapping,
+            shape_mapping,
+            site_mapping,
+            first_world,
+            joint_axis_mapping=joint_axis_mapping,
         )
 
         tendon_name_mapping = dict(zip(selected_tendons, mjc_tendon_names, strict=True))
@@ -9443,6 +10064,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
         actuator_custom_attr_idx = np.full(len(mjc_actuator_ctrl_source_list), -1, dtype=np.int32)
+        # Ball actuators follow joint_effort_limit in each world unless that world authored the force range.
+        actuator_effort_limited = np.zeros((model.world_count, len(mjc_actuator_ctrl_source_list)), dtype=np.int32)
+        jt_has_forcerange_rows = get_custom_attribute("actuator_has_forcerange")
+        actuators_per_world = max(model.custom_frequency_counts.get("mujoco:actuator", 0) // model.world_count, 1)
         for actuator, (ctrl_source, newton_idx) in enumerate(
             zip(mjc_actuator_ctrl_source_list, mjc_actuator_to_newton_idx_list, strict=True)
         ):
@@ -9455,6 +10080,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 info = joint_target_ranges.get((dof, is_position))
                 if info is not None:
                     actuator_custom_attr_idx[actuator] = info["actuator_idx"]
+                if ball_joint >= 0:
+                    actuator_effort_limited[:, actuator] = 1
+                    if info is not None and jt_has_forcerange_rows is not None:
+                        rows = np.arange(model.world_count) * actuators_per_world + info["actuator_idx"]
+                        actuator_effort_limited[:, actuator] = jt_has_forcerange_rows[rows] == 0
             elif newton_idx >= 0:
                 actuator_custom_attr_idx[actuator] = newton_idx
 
@@ -9497,6 +10127,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self.mjc_actuator_to_target_q_axis_idx = None
             self.mjc_actuator_to_newton_ball_jnt = None
             self.mjc_actuator_to_newton_actuator_idx = None
+            self._mjc_actuator_effort_limited = None
 
         # MuJoCo has no prescribed DOFs. A weld to the world without stiffness or damping
         # locks a kinematic root's acceleration, so it keeps the velocity pushed from Newton.
@@ -9517,6 +10148,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 "ignore", message=r".*is not rigid and has no equality constraints or passive forces"
             )
             self.mj_model = spec.compile()
+        if mjc_actuator_ctrl_source_list:
+            # A force range has no effect on an actuator MuJoCo compiled without a force limit.
+            actuator_effort_limited &= self.mj_model.actuator_forcelimited[None, :]
+            self._mjc_actuator_effort_limited = wp.array(actuator_effort_limited, dtype=wp.int32, device=model.device)
         self._has_site_dependent_constants = bool(
             np.any(self.mj_model.wrap_type == mujoco.mjtWrap.mjWRAP_SITE)
             or np.any(
@@ -9642,6 +10277,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.opt.deterministic = (
                     flags.NONE if self._deterministic == wp.DeterministicMode.NOT_GUARANTEED else flags.ALL
                 )
+                if not self._use_mujoco_contacts:
+                    # MuJoCo Warp bounds constraint rows by the geom pairs its own
+                    # filter allows and sizes deterministic buffers from that bound.
+                    # Newton contacts can join any two bodies.
+                    self.mjw_model.max_efc_J_rownnz = max(
+                        int(self.mjw_model.max_efc_J_rownnz), _max_contact_row_dofs(self.mj_model)
+                    )
             finally:
                 # MuJoCo Warp consumes only the compiled runtime policy. Keep
                 # the authoring policy on the CPU model for inspection and MJCF export.
@@ -9747,6 +10389,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if nmocap > 0:
                 mocap_to_newton_jnt_template = np.full(nmocap, -1, dtype=np.int32)
                 body_mocapid = self.mj_model.body_mocapid
+                # Keep the earliest Newton joint when multiple joints share a child.
+                child_to_first_joint: dict[int, int] = {}
+                for j in range(joints_per_world):
+                    child_to_first_joint.setdefault(int(joint_child[j]), j)
                 for mjc_body in range(nbody):
                     mocap_idx = body_mocapid[mjc_body]
                     if mocap_idx < 0:
@@ -9755,10 +10401,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if newton_body < 0:
                         continue
                     newton_body_template = newton_body % bodies_per_world
-                    for j in range(joints_per_world):
-                        if joint_child[j] == newton_body_template:
-                            mocap_to_newton_jnt_template[mocap_idx] = j
-                            break
+                    mocap_to_newton_jnt_template[mocap_idx] = child_to_first_joint.get(newton_body_template, -1)
                 mapped = mocap_to_newton_jnt_template >= 0
                 jnt_mocap[mocap_to_newton_jnt_template[mapped]] = np.flatnonzero(mapped)
                 mjc_mocap_to_newton_jnt_np = self._tile_world_mapping(
@@ -9795,18 +10438,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Create mjc_jnt_to_newton_jnt: MuJoCo[world, joint] -> Newton joint index
             # selected_joints[idx] is the Newton template joint index
             jnt_to_newton_jnt_template = np.full(njnt, -1, dtype=np.int32)
-            # Invert dof_to_mjc_joint to get mjc_jnt -> template_dof, then find the joint
-            for template_dof, mjc_jnt in enumerate(dof_to_mjc_joint):
-                if mjc_jnt >= 0:
-                    # Find which Newton template joint contains this DOF
-                    # This is the first DOF of the joint, so we can search for it
-                    for _ji, j in enumerate(selected_joints):
-                        j_dof_start = joint_qd_start[j] % dofs_per_world
-                        j_lin_count, j_ang_count = joint_dof_dim[j]
-                        j_dof_end = j_dof_start + j_lin_count + j_ang_count
-                        if j_dof_start <= template_dof < j_dof_end:
+            if dofs_per_world:
+                dof_to_newton_joint = np.full(dofs_per_world, -1, dtype=np.int32)
+                # Fill in reverse order so the first selected joint wins each DOF.
+                for j in reversed(selected_joints):
+                    start = joint_qd_start[j] % dofs_per_world
+                    linear, angular = joint_dof_dim[j]
+                    dof_to_newton_joint[start : start + linear + angular] = j
+                for template_dof, mjc_jnt in enumerate(dof_to_mjc_joint):
+                    if mjc_jnt >= 0:
+                        j = dof_to_newton_joint[template_dof]
+                        if j >= 0:
                             jnt_to_newton_jnt_template[mjc_jnt] = j
-                            break
             mjc_jnt_to_newton_jnt_np = self._tile_world_mapping(jnt_to_newton_jnt_template, nworld, joints_per_world)
             self.mjc_jnt_to_newton_jnt = wp.array(mjc_jnt_to_newton_jnt_np, dtype=wp.int32)
 
@@ -10006,19 +10649,30 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         f"{initial_required_nnz} nonzeros."
                     )
             elif njmax_nnz is None and self.mjw_model.is_sparse:
-                from mujoco_warp._src.io import _default_nconmax, _default_njmax, _default_njmax_nnz
+                from mujoco_warp._src.io import (
+                    _calculate_max_contact_nnz,
+                    _default_nconmax,
+                    _default_njmax,
+                    _default_njmax_nnz,
+                )
 
+                default_njmax = njmax if njmax is not None else _default_njmax(self.mj_model, self.mj_data)
                 # MJWarp only counts friction that is nonzero at construction, but
                 # notify_model_changed() can enable it on any DOF or tendon later.
                 njmax_nnz = (
                     _default_njmax_nnz(
                         self.mj_model,
                         nconmax if nconmax is not None else _default_nconmax(self.mj_model, self.mj_data),
-                        njmax if njmax is not None else _default_njmax(self.mj_model, self.mj_data),
+                        default_njmax,
                     )
                     + self.mj_model.nv
                     + int(self.mj_model.ten_J_rownnz.sum())
                 )
+                if not self._use_mujoco_contacts:
+                    # MJWarp sizes contact rows for the geom pairs its own filter
+                    # allows; Newton contacts can join any two bodies.
+                    wider_rows = _max_contact_row_dofs(self.mj_model) - _calculate_max_contact_nnz(self.mj_model)
+                    njmax_nnz += default_njmax * max(0, wider_rows)
 
             if nvmax is not None:
                 if nvmax > self.mj_model.nv:
@@ -10086,6 +10740,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 # Keep the host template coherent after construction. Runtime
                 # GPU notifications intentionally update only device arrays.
                 self.mj_model.jnt_solref[:] = self.mjw_model.jnt_solref.numpy()[0]
+                # Replace the temporary compilation ranges for equal limits and
+                # zero effort limits with the restored values.
+                self.mj_model.jnt_range[:] = self.mjw_model.jnt_range.numpy()[0]
+                self.mj_model.jnt_actfrcrange[:] = self.mjw_model.jnt_actfrcrange.numpy()[0]
 
             if target_filename:
                 # Only persist ``solreflimit`` for ``SOLREF_MODE_RAW`` joints
@@ -10109,6 +10767,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 # ``joint_limit_ke``/``kd`` (and the FORCE_SPACE mode) on
                 # the rebuilt model.
                 jnt_to_newton_dof = self.mjc_jnt_to_newton_dof.numpy()[0]
+                joint_actuators = np.isin(
+                    self.mj_model.actuator_trntype,
+                    (mujoco.mjtTrn.mjTRN_JOINT, mujoco.mjtTrn.mjTRN_JOINTINPARENT),
+                )
+                actuated_joints = set(self.mj_model.actuator_trnid[joint_actuators, 0])
+                # The joint clamp also limits tendon, site, and body actuators.
+                # Their reach depends on the configuration, so treat every
+                # joint as actuated when any of them exist.
+                any_joint_actuated = not joint_actuators.all()
+                # With any actuator present, MuJoCo routes actuator-side gravity
+                # compensation through the joint clamp as well.
+                gravcomp_actuated = self.mj_model.nu > 0 and self.mj_model.ngravcomp > 0
                 # ``joint_solref_limit_mode`` is the per-DOF
                 # ``mujoco.solreflimit_mode`` array fetched at the start of
                 # ``_convert_to_mjc`` (see the ``get_custom_attribute`` block).
@@ -10116,10 +10786,31 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 # registered, in which case every joint defaults to the
                 # FORCE_SPACE branch below.
                 for mjc_jnt, solref in enumerate(self.mj_model.jnt_solref):
-                    if not self.mj_model.jnt_limited[mjc_jnt]:
-                        continue
                     newton_dof = int(jnt_to_newton_dof[mjc_jnt])
                     if newton_dof < 0:
+                        continue
+                    if (
+                        int(self.mj_model.jnt_type[mjc_jnt])
+                        in (mujoco.mjtJoint.mjJNT_SLIDE, mujoco.mjtJoint.mjJNT_HINGE)
+                        and joint_effort_limit[newton_dof] == 0.0
+                    ):
+                        if (
+                            any_joint_actuated
+                            or mjc_jnt in actuated_joints
+                            or (gravcomp_actuated and self.mj_model.jnt_actgravcomp[mjc_jnt])
+                        ):
+                            j = int(np.searchsorted(joint_qd_start, newton_dof, side="right") - 1)
+                            axis = int(newton_dof - joint_qd_start[j])
+                            raise ValueError(
+                                f"Joint '{model.joint_label[j]}' axis {axis} has joint_effort_limit=0, "
+                                "which MJCF cannot represent for a joint that receives actuator forces. "
+                                "Omit save_to_mjcf to simulate this joint with zero actuator force."
+                            )
+                        # Without actuator forces the clamp has no effect. Do not
+                        # persist the temporary nonzero compilation range.
+                        spec.joints[mjc_jnt].actfrclimited = False
+                        spec.joints[mjc_jnt].actfrcrange = (0.0, 0.0)
+                    if not self.mj_model.jnt_limited[mjc_jnt]:
                         continue
                     mode = (
                         int(joint_solref_limit_mode[newton_dof])
@@ -10760,9 +11451,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             dynamic_mocap_root = np.flatnonzero(~kinematic & mocap_roots) if mocap_roots is not None else []
             if len(dynamic_mocap_root):
                 raise ValueError(
-                    f"Body {self.model.body_label[dynamic_mocap_root[0]]!r} cannot be dynamic: it is kinematic "
-                    "without mass or inertia in some world, so SolverMuJoCo drives it as a MuJoCo mocap body in "
-                    "every world."
+                    f"Body {self.model.body_label[dynamic_mocap_root[0]]!r} cannot be dynamic: SolverMuJoCo drives "
+                    "it as a MuJoCo mocap body in every world, because it is kinematic without mass or inertia in "
+                    "some world or was kinematic in every world when the solver was created with "
+                    "kinematic_root_mode='mocap'."
                 )
             invalid = np.flatnonzero(kinematic & self._kinematic_unsupported_bodies)
             if invalid.size:
@@ -10866,11 +11558,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self.model.joint_target_ke,
                     self.model.joint_target_kd,
                     self.model.joint_target_mode,
+                    self._mjc_actuator_effort_limited,
+                    self.model.joint_effort_limit,
                     dofs_per_world,
                 ],
                 outputs=[
                     self.mjw_model.actuator_biasprm,
                     self.mjw_model.actuator_gainprm,
+                    self.mjw_model.actuator_forcerange,
                 ],
                 device=self.model.device,
             )
@@ -11169,10 +11864,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         world_count = self.mjc_geom_to_newton_shape.shape[0]
 
-        # Get custom attribute for geom_solimp and geom_solmix
+        # Get custom attribute for geom_solimp
         mujoco_attrs = getattr(self.model, "mujoco", None)
         shape_geom_solimp = getattr(mujoco_attrs, "geom_solimp", None) if mujoco_attrs is not None else None
-        shape_geom_solmix = getattr(mujoco_attrs, "geom_solmix", None) if mujoco_attrs is not None else None
         shape_mjc_solref = getattr(mujoco_attrs, "solref", None) if mujoco_attrs is not None else None
         shape_mjc_solref_mode = getattr(mujoco_attrs, "solref_mode", None) if mujoco_attrs is not None else None
 
@@ -11209,7 +11903,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.model.shape_material_mu_rolling,
                 self.model.shape_material_friction_mode,
                 shape_geom_solimp,
-                shape_geom_solmix,
                 shape_mjc_solref,
                 shape_mjc_solref_mode,
                 self.model.shape_margin,
@@ -11222,7 +11915,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.geom_pos,
                 self.mjw_model.geom_quat,
                 self.mjw_model.geom_solimp,
-                self.mjw_model.geom_solmix,
                 self.mjw_model.geom_gap,
                 self.mjw_model.geom_margin,
                 self.mjw_model.geom_aabb,
@@ -11985,19 +12677,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 device=self.model.device,
             )
 
-    @staticmethod
-    def _resolve_option_world(model: Model, separate_worlds: bool) -> int:
-        """Return the Newton world whose ``WORLD``-frequency options configure MuJoCo world 0.
-
-        Separate MuJoCo worlds map to Newton worlds by index. A single MuJoCo world
-        simulates world ``0`` and global entities, so it uses world ``0`` when that
-        world owns bodies and global world ``-1`` otherwise, such as in models built
-        without :meth:`~newton.ModelBuilder.begin_world`.
-        """
-        if separate_worlds or model.body_count == 0:
-            return 0
-        return 0 if bool(np.any(model.body_world.numpy() == 0)) else -1
-
     def _option_worlds(self, model: Model, separate_worlds: bool) -> np.ndarray:
         """Return the ``WORLD``-frequency entries MuJoCo reads, one per MuJoCo world."""
         if separate_worlds:
@@ -12310,3 +12989,91 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         f"world 0 references tendon {tendon_refs[0, c]}, "
                         f"but other worlds reference {tendon_refs[1:, c].tolist()}."
                     )
+
+        mujoco_attrs = getattr(model, "mujoco", None)
+        tendon_world_attr = getattr(mujoco_attrs, "tendon_world", None)
+        tendon_joint_attr = getattr(mujoco_attrs, "tendon_joint", None)
+        if (
+            world_count > 1
+            and tendon_world_attr is not None
+            and tendon_joint_attr is not None
+            and len(tendon_joint_attr)
+        ):
+            tw_np = tendon_world_attr.numpy()
+            ttype_attr = getattr(mujoco_attrs, "tendon_type", None)
+            ttype_np = ttype_attr.numpy() if ttype_attr is not None else np.zeros(len(tw_np), dtype=np.int32)
+            t_adr_np = mujoco_attrs.tendon_joint_adr.numpy()
+            t_num_np = mujoco_attrs.tendon_joint_num.numpy()
+            t_jnt_np = tendon_joint_attr.numpy()
+            t_dof_attr = getattr(mujoco_attrs, "tendon_joint_dof", None)
+            t_dof_np = (
+                t_dof_attr.numpy()
+                if (t_dof_attr is not None and len(t_dof_attr) == len(t_jnt_np))
+                else np.full(len(t_jnt_np), -1, dtype=np.int32)
+            )
+            t_coef_attr = getattr(mujoco_attrs, "tendon_coef", None)
+            t_coef_np = (
+                t_coef_attr.numpy()
+                if (t_coef_attr is not None and len(t_coef_attr) == len(t_jnt_np))
+                else np.zeros(len(t_jnt_np), dtype=np.float32)
+            )
+            jtype_np = model.joint_type.numpy()
+            qd_start_np = model.joint_qd_start.numpy()
+            dofs_per_world = model.joint_dof_count // world_count
+            per_world_tendon_slot = [0] * world_count
+            per_world_tendons: list[list[tuple[int, tuple[tuple[int, int, float], ...]]]] = [
+                [] for _ in range(world_count)
+            ]
+            for t_idx in range(len(tw_np)):
+                tw = int(tw_np[t_idx])
+                if tw < 0:
+                    continue
+                slot = -1
+                if 0 <= tw < world_count:
+                    slot = per_world_tendon_slot[tw]
+                    per_world_tendon_slot[tw] += 1
+                if int(ttype_np[t_idx]) != 0:
+                    continue
+                start = int(t_adr_np[t_idx])
+                count = int(t_num_np[t_idx])
+                tendon_wraps: list[tuple[int, int, float]] = []
+                if start >= 0 and count > 0 and start + count <= len(t_jnt_np):
+                    for j_idx in range(start, start + count):
+                        nj = int(t_jnt_np[j_idx])
+                        dof = int(t_dof_np[j_idx])
+                        if nj >= 0 and joints_per_world > 0 and nj // joints_per_world != tw:
+                            raise ValueError(
+                                f"Fixed tendon {t_idx} joint entry {j_idx} of world {tw} references joint {nj} "
+                                "of another world."
+                            )
+                        if dof >= 0 and dofs_per_world > 0 and dof // dofs_per_world != tw:
+                            raise ValueError(
+                                f"Fixed tendon {t_idx} joint entry {j_idx} of world {tw} references DoF {dof} "
+                                "of another world."
+                            )
+                        if 0 <= tw < world_count:
+                            resolved_dof = dof
+                            if (
+                                resolved_dof < 0
+                                and 0 <= nj < len(jtype_np)
+                                and int(jtype_np[nj]) in (JointType.PRISMATIC, JointType.REVOLUTE)
+                                and 0 <= nj < len(qd_start_np) - 1
+                                and int(qd_start_np[nj + 1]) - int(qd_start_np[nj]) == 1
+                            ):
+                                resolved_dof = int(qd_start_np[nj])
+                            local_j = nj % joints_per_world if (nj >= 0 and joints_per_world > 0) else nj
+                            local_d = (
+                                resolved_dof % dofs_per_world if (resolved_dof >= 0 and dofs_per_world > 0) else -1
+                            )
+                            tendon_wraps.append((local_j, local_d, float(t_coef_np[j_idx])))
+                if 0 <= tw < world_count:
+                    per_world_tendons[tw].append((slot, tuple(tendon_wraps)))
+            if any(per_world_tendons):
+                for w in range(1, world_count):
+                    if per_world_tendons[w] != per_world_tendons[0] or (
+                        per_world_tendon_slot[w] != per_world_tendon_slot[0]
+                    ):
+                        raise ValueError(
+                            "SolverMuJoCo requires homogeneous worlds. "
+                            f"Fixed tendon layout, joint/DoF targets, or coefficients in world {w} differ from world 0."
+                        )

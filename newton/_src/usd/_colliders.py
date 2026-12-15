@@ -20,6 +20,7 @@ from ..core.types import Axis
 from ..exceptions import NewtonWarning
 from ..geometry import ShapeFlags
 from ..sim.builder import ModelBuilder
+from ..solvers.mujoco.constants import SOLREF_MODE_RAW
 from . import utils as usd
 from ._collision_filters import _collect_filtered_pairs
 from ._mass_properties import _is_enabled_collider
@@ -247,7 +248,14 @@ def _parse_colliders(
                             verbose=verbose,
                         )
                         mesh_properties["approximation"] = usd.get_attribute(prim, "physics:approximation", None)
-                    contact = _resolve_shape_contact(prim, R, material, builder.default_shape_cfg, verbose=verbose)
+                    contact = _resolve_shape_contact(
+                        prim,
+                        R,
+                        material,
+                        builder.default_shape_cfg,
+                        verbose=verbose,
+                        raw_solref=shape_custom_attrs.get("mujoco:solref_mode") == SOLREF_MODE_RAW,
+                    )
                     friction_mode = _resolve_shape_friction_mode(
                         prim, R, material, builder.default_shape_cfg, contact, shape_custom_attrs, verbose=verbose
                     )
@@ -541,6 +549,9 @@ def _parse_colliders(
                 )
 
                 _collect_filtered_pairs(prim, authored_filtered_path_pairs)
+
+    # All visual and collider meshes are known. Share each atlas before approximation copies visual meshes.
+    visuals.resolve_udim_textures(builder)
 
     # Approximate meshes. ``physics:approximation`` belongs to
     # UsdPhysicsMeshCollisionAPI and is scoped to collision: it says which shape to

@@ -16,6 +16,7 @@ import warp as wp
 import newton
 import newton.examples
 from newton._src.geometry.types import GeoType
+from newton._src.render.camera_utils import model_camera_pinhole
 from newton._src.sim.builder import ShapeFlags
 from newton._src.solvers.mujoco.constants import (
     SOLREF_MODE_FORCE_SPACE,
@@ -66,6 +67,35 @@ def _option_disableflags(mj_model):
     Newton's collision filter pairs decide parent-child contacts."""
     mujoco, _ = SolverMuJoCo.import_mujoco()
     return int(mj_model.opt.disableflags) & ~int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
+
+
+def _native_view_frustum(mj_model, mj_data, camera_id):
+    """Return the center and extent of a MuJoCo camera's view frustum, each divided by its near distance."""
+    mujoco, _ = SolverMuJoCo.import_mujoco()
+    camera = mujoco.MjvCamera()
+    camera.type = mujoco.mjtCamera.mjCAMERA_FIXED
+    camera.fixedcamid = camera_id
+    scene = mujoco.MjvScene(mj_model, maxgeom=1)
+    mujoco.mjv_updateScene(mj_model, mj_data, mujoco.MjvOption(), None, camera, mujoco.mjtCatBit.mjCAT_ALL, scene)
+    gl = scene.camera[0]
+    center = np.array([gl.frustum_center, 0.5 * (gl.frustum_top + gl.frustum_bottom)]) / gl.frustum_near
+    extent = np.array([2.0 * gl.frustum_width, gl.frustum_top - gl.frustum_bottom]) / gl.frustum_near
+    return center, extent
+
+
+@wp.kernel(enable_backward=False)
+def _model_camera_pinhole_kernel(
+    focal_length: wp.array[wp.float32],
+    aperture: wp.array[wp.vec2f],
+    aperture_offset: wp.array[wp.vec2f],
+    pixel_aspect_ratio: wp.array[wp.float32],
+    image_aspect: wp.float32,
+    out_pinhole: wp.array[wp.vec4f],
+):
+    camera = wp.tid()
+    out_pinhole[camera] = model_camera_pinhole(
+        focal_length[camera], aperture[camera], aperture_offset[camera], pixel_aspect_ratio[camera], image_aspect
+    )
 
 
 class TestImportMjcfBasic(unittest.TestCase):
@@ -125,11 +155,11 @@ class TestImportMjcfBasic(unittest.TestCase):
                         native.cam_intrinsic[camera_id, :2] / native.cam_sensorsize[camera_id],
                         rtol=1e-6,
                     )
-                    np.testing.assert_allclose(
-                        offset / aperture,
-                        native.cam_intrinsic[camera_id, 2:] / native.cam_sensorsize[camera_id],
-                        atol=1e-7,
-                    )
+                    # The view frustum fixes the sign of the principal offset, which cam_intrinsic does not.
+                    mujoco.mj_forward(native, data)
+                    center, extent = _native_view_frustum(native, data, camera_id)
+                    np.testing.assert_allclose(offset / focal, center, atol=1e-6)
+                    np.testing.assert_allclose(aperture / focal, extent, rtol=1e-6)
 
         model = builder.finalize(device="cpu")
         state = model.state()
@@ -158,6 +188,149 @@ class TestImportMjcfBasic(unittest.TestCase):
         disabled = newton.ModelBuilder()
         disabled.add_mjcf(mjcf, parse_cameras=False)
         self.assertEqual(disabled.camera_count, 0)
+
+    @requires(*MUJOCO_MODULES)
+    def test_camera_pixel_intrinsics_take_precedence(self):
+        """Use pixel-valued intrinsics over length-valued or empty ones, inline or from a default class, like MuJoCo."""
+        mjcf = """
+<mujoco>
+    <default>
+        <camera sensorsize="0.04 0.03" resolution="640 480"/>
+        <default class="length"><camera focal="0.02 0.03" principal="0.001 0.002"/></default>
+        <default class="pixel"><camera focalpixel="100 300" principalpixel="10 20"/></default>
+    </default>
+    <worldbody>
+        <camera name="both" sensorsize="0.04 0.03" resolution="640 480" focal="0.02 0.02"
+                focalpixel="100 300" principal="0.001 0.002" principalpixel="10 20"/>
+        <camera name="inherited" class="length" focalpixel="100 300" principalpixel="10 20"/>
+        <camera name="mixed" focal="0.02 0.02" focalpixel="100 0" principal="0.001 0.002"/>
+        <camera name="empty_focal" focal="" focalpixel="100 300"/>
+        <camera name="empty_principal" focal="0.02 0.02" principal="" principalpixel="10 20"/>
+        <camera name="only_empty_principal" focal="0.02 0.02" principal=""/>
+        <camera name="empty_keeps_length" class="length" focal="" principal=""/>
+        <camera name="empty_keeps_pixel" class="pixel" focalpixel="" principalpixel=""/>
+    </worldbody>
+</mujoco>
+"""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        data = mujoco.MjData(native)
+        mujoco.mj_forward(native, data)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        for index, label in enumerate(builder.camera_label):
+            camera_id = native.camera(label.rsplit("/", 1)[-1]).id
+            with self.subTest(camera=label):
+                focal = builder.camera_focal_length[index]
+                aperture = np.asarray(builder.camera_aperture[index])
+                sensor_to_aperture = native.cam_sensorsize[camera_id] / aperture
+                np.testing.assert_allclose(
+                    focal * sensor_to_aperture,
+                    native.cam_intrinsic[camera_id, :2],
+                    rtol=1e-6,
+                )
+                center, extent = _native_view_frustum(native, data, camera_id)
+                np.testing.assert_allclose(np.asarray(builder.camera_aperture_offset[index]) / focal, center, atol=1e-6)
+                np.testing.assert_allclose(aperture / focal, extent, rtol=1e-6)
+
+    @requires(*MUJOCO_MODULES)
+    def test_camera_pixel_intrinsics_without_resolution(self):
+        """Apply pixel-valued intrinsics without a resolution, which MuJoCo then takes as 1 1."""
+        mjcf = """
+<mujoco>
+    <worldbody>
+        <camera name="pixel" sensorsize="0.04 0.03" focalpixel="0.05 0.04" principalpixel="0.002 0.003"/>
+    </worldbody>
+</mujoco>
+"""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        data = mujoco.MjData(native)
+        mujoco.mj_forward(native, data)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        focal = builder.camera_focal_length[0]
+        center, extent = _native_view_frustum(native, data, 0)
+        np.testing.assert_allclose(np.asarray(builder.camera_aperture_offset[0]) / focal, center, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(builder.camera_aperture[0]) / focal, extent, rtol=1e-6)
+
+    @requires(*MUJOCO_MODULES)
+    def test_camera_omitted_resolution_renders_authored_frustum(self):
+        """Render an omitted camera resolution with MuJoCo's frustum at the sensor's aspect ratio.
+
+        Pixel-valued intrinsics still convert through MuJoCo's default resolution of 1 1, but
+        MuJoCo's renderer ignores that default, so it must not stretch Newton's pixels.
+        """
+        mjcf = """
+<mujoco>
+    <worldbody>
+        <camera name="pixel" sensorsize="0.04 0.03" focalpixel="0.05 0.04" principalpixel="0.002 0.003"/>
+        <camera name="pixel_unit" sensorsize="0.04 0.03" focalpixel="0.05 0.04" principalpixel="0.002 0.003"
+                resolution="1 1"/>
+        <camera name="length" sensorsize="0.04 0.03" focal="0.02 0.03" principal="0.001 0.002"/>
+        <camera name="length_unit" sensorsize="0.04 0.03" focal="0.02 0.03" principal="0.001 0.002"
+                resolution="1 1"/>
+        <camera name="isotropic" sensorsize="0.04 0.03" focal="0.02 0.02"/>
+    </worldbody>
+</mujoco>
+"""
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        data = mujoco.MjData(native)
+        mujoco.mj_forward(native, data)
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        cameras = {label.rsplit("/", 1)[-1]: index for index, label in enumerate(builder.camera_label)}
+
+        def projection(name):
+            index = cameras[name]
+            return (
+                builder.camera_focal_length[index],
+                tuple(builder.camera_aperture[index]),
+                tuple(builder.camera_aperture_offset[index]),
+            )
+
+        # A 640 x 480 image matches the 0.04 x 0.03 sensor's aspect ratio.
+        pinhole = wp.empty(len(cameras), dtype=wp.vec4f, device="cpu")
+        wp.launch(
+            _model_camera_pinhole_kernel,
+            dim=len(cameras),
+            inputs=[
+                wp.array(builder.camera_focal_length, dtype=wp.float32, device="cpu"),
+                wp.array(builder.camera_aperture, dtype=wp.vec2f, device="cpu"),
+                wp.array(builder.camera_aperture_offset, dtype=wp.vec2f, device="cpu"),
+                wp.array(builder.camera_pixel_aspect_ratio, dtype=wp.float32, device="cpu"),
+                640.0 / 480.0,
+            ],
+            outputs=[pinhole],
+            device="cpu",
+        )
+        pinhole = pinhole.numpy()
+
+        self.assertEqual(builder.camera_pixel_aspect_ratio[cameras["isotropic"]], 1.0)
+        for name in ("pixel", "length", "isotropic"):
+            with self.subTest(intrinsics=name):
+                camera_id = native.camera(name).id
+                np.testing.assert_array_equal(native.cam_resolution[camera_id], (1, 1))
+                center, extent = _native_view_frustum(native, data, camera_id)
+                np.testing.assert_allclose(pinhole[cameras[name]][:2], extent, rtol=1e-6)
+                np.testing.assert_allclose(pinhole[cameras[name]][2:], center, atol=1e-6)
+                if name != "isotropic":
+                    # The default resolution still sets the pixel pitch of pixel-valued intrinsics.
+                    self.assertEqual(projection(name), projection(f"{name}_unit"))
+
+    @requires(*MUJOCO_MODULES)
+    def test_orthographic_camera_is_skipped(self):
+        """Skip MJCF cameras with an orthographic projection and warn about them."""
+        mjcf = '<mujoco><worldbody><camera name="ortho" projection="orthographic"/></worldbody></mujoco>'
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        native = mujoco.MjModel.from_xml_string(mjcf)
+        self.assertEqual(native.cam_projection[0], mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC)
+        builder = newton.ModelBuilder()
+        with self.assertLogs("newton", level="WARNING") as logs:
+            builder.add_mjcf(mjcf)
+        self.assertEqual(builder.camera_count, 0)
+        self.assertTrue(any("'ortho' is orthographic" in line for line in logs.output))
 
     def test_camera_tracking_modes_import_as_fixed_mounts(self):
         """Import tracking cameras as fixed mounts on their body and report them in one debug record."""
@@ -633,6 +806,92 @@ class TestImportMjcfBasic(unittest.TestCase):
         self.assertTrue(forced_collision_flags & ShapeFlags.COLLIDE_SHAPES)
         self.assertTrue(forced_collision_flags & ShapeFlags.VISIBLE)
 
+    def test_fixed_joint_chains_filter_like_mujoco_weld_bodies(self):
+        """Bodies joined by fixed joints act as one weld body for contact filtering, as in MuJoCo."""
+        mjcf = """<mujoco>
+  <worldbody>
+    <geom name="floor" type="plane" size="1 1 0.1"/>
+    <body name="wrist" pos="0 0 0.5">
+      <joint name="hinge" type="hinge" axis="0 0 1"/>
+      <geom name="wrist_geom" type="capsule" size="0.03 0.05"/>
+      <body name="mount_a" pos="0.03 0 0">
+        <geom name="mount_a_geom" type="box" size="0.01 0.01 0.01"/>
+      </body>
+      <body name="mount_b" pos="0.04 0 0">
+        <geom name="mount_b_geom" type="box" size="0.01 0.01 0.01"/>
+      </body>
+      <body name="finger" pos="0 0.02 -0.05">
+        <joint name="slide" type="slide" axis="0 1 0"/>
+        <geom name="finger_geom" type="box" size="0.01 0.01 0.02"/>
+        <body name="pad" pos="0 0 -0.03">
+          <geom name="pad_geom" type="box" size="0.01 0.005 0.01"/>
+        </body>
+      </body>
+      <body name="other_finger" pos="0 -0.02 -0.05">
+        <joint name="slide2" type="slide" axis="0 1 0"/>
+        <geom name="other_geom" type="box" size="0.01 0.01 0.02"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>"""
+
+        def filtered(filter_parent=True):
+            builder = newton.ModelBuilder()
+            builder.default_shape_cfg.collision_filter_parent = filter_parent
+            builder.add_mjcf(mjcf)
+            model = builder.finalize(device="cpu")
+            index = {label.rsplit("/", 1)[-1]: i for i, label in enumerate(model.shape_label)}
+            pairs = model.shape_collision_filter_pairs
+
+            def pair(a, b):
+                i, j = index[a], index[b]
+                return (min(i, j), max(i, j)) in pairs
+
+            return pair
+
+        # Opting out of parent filtering leaves every imported pair eligible.
+        pair = filtered(filter_parent=False)
+        self.assertFalse(pair("finger_geom", "wrist_geom"))
+        self.assertFalse(pair("pad_geom", "wrist_geom"))
+        self.assertFalse(pair("mount_a_geom", "mount_b_geom"))
+
+        pair = filtered()
+        # Bodies welded to the same parent belong to one weld body, so they never collide.
+        self.assertTrue(pair("mount_a_geom", "mount_b_geom"))
+        # The finger's weld body (finger + pad) does not collide with its parent weld body (wrist + mounts).
+        self.assertTrue(pair("pad_geom", "wrist_geom"))
+        self.assertTrue(pair("pad_geom", "mount_a_geom"))
+        self.assertTrue(pair("finger_geom", "mount_b_geom"))
+        # Siblings and the world still collide.
+        self.assertFalse(pair("pad_geom", "other_geom"))
+        self.assertFalse(pair("pad_geom", "floor"))
+
+    def test_fixed_base_joint_without_parent_filter_keeps_roots_separate(self):
+        """Roots attached by fixed joints that opt out of parent filtering do not form one weld body."""
+        mjcf = """<mujoco><worldbody>
+  <body name="a"><geom name="a_geom" type="box" size="0.01 0.01 0.01"/></body>
+  <body name="b" pos="0.015 0 0"><geom name="b_geom" type="box" size="0.01 0.01 0.01"/></body>
+</worldbody></mujoco>"""
+        builder = newton.ModelBuilder()
+        base = builder.add_link(label="base")
+        builder.add_shape_box(base, hx=0.05, hy=0.05, hz=0.05, label="base_geom")
+        builder.add_articulation([builder.add_joint_free(base)])
+        builder.add_mjcf(
+            mjcf,
+            parent_body=base,
+            base_joint={"joint_type": newton.JointType.FIXED, "collision_filter_parent": False},
+        )
+        model = builder.finalize(device="cpu")
+        index = {label.rsplit("/", 1)[-1]: i for i, label in enumerate(model.shape_label)}
+        pairs = model.shape_collision_filter_pairs
+
+        def pair(a, b):
+            i, j = index[a], index[b]
+            return (min(i, j), max(i, j)) in pairs
+
+        self.assertFalse(pair("a_geom", "b_geom"))
+        self.assertFalse(pair("a_geom", "base_geom"))
+
     @requires("PIL", "scipy", *MUJOCO_MODULES)
     def test_mujoco_binary_msh_mesh(self):
         """Preserve MSH geometry, normals, and UVs with authored or convex-hull faces."""
@@ -980,16 +1239,13 @@ class TestImportMjcfBasic(unittest.TestCase):
         # Filter out sites when checking shape material properties (sites don't have these attributes)
         non_site_indices = [i for i, flags in enumerate(builder.shape_flags) if not (flags & ShapeFlags.SITE)]
 
-        # Check ke/kd from nv_humanoid.xml: solref=".015 1"
-        # ke = 1/(0.015^2 * 1^2) ≈ 4444.4, kd = 2/0.015 ≈ 133.3
-        # MJCF-specified solref overrides user defaults (like friction does).
-        # The same authored ``solref`` is also stored verbatim in the
+        # nv_humanoid.xml authors solref=".015 1". It is stored verbatim in the
         # ``mujoco.solref`` custom attribute (with ``solref_mode`` =
-        # ``SOLREF_MODE_RAW``); the MuJoCo solver consults that raw value
-        # for ``SOLREF_MODE_RAW`` shapes so the ``shape_material_ke`` value
-        # here remains the legacy back-compat fallback.
-        self.assertTrue(np.allclose(np.array(builder.shape_material_ke)[non_site_indices], 4444.4, rtol=0.01))
-        self.assertTrue(np.allclose(np.array(builder.shape_material_kd)[non_site_indices], 133.3, rtol=0.01))
+        # ``SOLREF_MODE_RAW``) and the MuJoCo solver uses that raw value. Its
+        # per-unit-mass gains are not force-space ke/kd, so
+        # ``shape_material_ke`` / ``shape_material_kd`` keep the user defaults.
+        self.assertTrue(np.allclose(np.array(builder.shape_material_ke)[non_site_indices], 123.0))
+        self.assertTrue(np.allclose(np.array(builder.shape_material_kd)[non_site_indices], 456.0))
 
         # Check friction values from nv_humanoid.xml: friction="1.0 0.05 0.05"
         # mu = 1.0, torsional = 0.05, rolling = 0.05
@@ -5875,12 +6131,11 @@ class TestImportMjcfSolverParams(unittest.TestCase):
         # No solref specified -> Newton defaults: ke=2500 (ShapeConfig.ke), kd=100 (ShapeConfig.kd)
         self.assertAlmostEqual(builder.shape_material_ke[0], 2500.0, places=1)
         self.assertAlmostEqual(builder.shape_material_kd[0], 100.0, places=1)
-        # Custom solref [0.04, 1.0]: ke = 1/(0.04^2 * 1^2) = 625, kd = 2/0.04 = 50
-        self.assertAlmostEqual(builder.shape_material_ke[1], 625.0, places=1)
-        self.assertAlmostEqual(builder.shape_material_kd[1], 50.0, places=1)
-        # Direct mode solref [-1000, -50]: ke = 1000, kd = 50
-        self.assertAlmostEqual(builder.shape_material_ke[2], 1000.0, places=1)
-        self.assertAlmostEqual(builder.shape_material_kd[2], 50.0, places=1)
+        # Authored solref (standard [0.04, 1.0] and direct [-1000, -50]) is not converted:
+        # its per-unit-mass gains (625 / 50 and 1000 / 50) would not be force-space values.
+        for shape in (1, 2):
+            self.assertAlmostEqual(builder.shape_material_ke[shape], 2500.0, places=1)
+            self.assertAlmostEqual(builder.shape_material_kd[shape], 100.0, places=1)
 
         # ``mjc:solref`` is *also* preserved verbatim in the per-shape
         # ``mujoco.solref`` custom attribute. ``mujoco.solref_mode``
@@ -10923,7 +11178,9 @@ class TestMjcfDefaultCustomAttributes(unittest.TestCase):
         np.testing.assert_allclose(m.actuator_gainprm.numpy()[3, 0], 300.0, atol=1.0)
         np.testing.assert_allclose(m.actuator_biasprm.numpy()[3, :3], [0.0, -300.0, -30.0], atol=1.0)
 
-        solver = SolverMuJoCo(self.model)
+        # The shape defaults above exercise the deprecated solmix attribute.
+        with self.assertWarnsRegex(newton.NewtonDeprecationWarning, "geom_solmix"):
+            solver = SolverMuJoCo(self.model)
         self.assertEqual(solver.mj_model.actuator_actnum[0], 1)
 
     def test_position_actuator_defaults(self):
@@ -11304,6 +11561,83 @@ class TestActuatorDefaultKpKv(unittest.TestCase):
 
         biasprm = model.mujoco.actuator_biasprm.numpy()[0]
         self.assertAlmostEqual(biasprm[1], -1.0, places=5, msg="class without kp must still default to -1")
+
+    def test_actuator_gain_text_reads_like_mujoco(self):
+        """Read empty, hex and nan(...) actuator gains the way MuJoCo does.
+
+        MuJoCo treats an empty or whitespace-only gain as unset, so the class default applies, and reads
+        numbers with C's strtod, which also accepts hex floats and nan(...).
+        """
+        mjcf = """<?xml version="1.0" ?>
+<mujoco>
+    <default>
+        <default class="pos_kp">
+            <position kp="7"/>
+            <default class="pos_kp_child">
+                <position kp=""/>
+            </default>
+        </default>
+        <default class="pos_kv">
+            <position kp="7" kv="3"/>
+        </default>
+        <default class="pos_dampratio">
+            <position kp="7" dampratio="0.5"/>
+        </default>
+        <default class="vel_kv">
+            <velocity kv="3"/>
+        </default>
+        <default class="intvel_kp">
+            <intvelocity kp="7" actrange="-1 1"/>
+        </default>
+        <default class="intvel_kv">
+            <intvelocity kp="7" kv="3" actrange="-1 1"/>
+        </default>
+        <default class="damper_kv">
+            <damper kv="3" ctrlrange="0 1"/>
+        </default>
+    </default>
+    <worldbody>
+        <body name="b">
+            <joint name="j" type="hinge" axis="0 1 0"/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+        </body>
+    </worldbody>
+    <actuator>
+        {actuators}
+    </actuator>
+</mujoco>
+"""
+        nan = float("nan")
+        # Each actuator with its expected gainprm[:3] and biasprm[:3].
+        cases = [
+            ('<position class="pos_kp" joint="j" kp=""/>', [7, 0, 0, 0, -7, 0]),
+            ('<position class="pos_kv" joint="j" kv=" "/>', [7, 0, 0, 0, -7, -3]),
+            ('<position class="pos_dampratio" joint="j" dampratio="&#9;&#10;"/>', [7, 0, 0, 0, -7, 0.5]),
+            ('<velocity class="vel_kv" joint="j" kv=""/>', [3, 0, 0, 0, 0, -3]),
+            ('<intvelocity class="intvel_kp" joint="j" kp=" "/>', [7, 0, 0, 0, -7, 0]),
+            ('<intvelocity class="intvel_kv" joint="j" kv=""/>', [7, 0, 0, 0, -7, -3]),
+            ('<damper class="damper_kv" joint="j" kv=""/>', [0, 0, -3, 0, 0, 0]),
+            ('<position class="pos_kp_child" joint="j"/>', [7, 0, 0, 0, -7, 0]),
+            ('<position joint="j" kp=""/>', [1, 0, 0, 0, -1, 0]),
+            ('<position joint="j" kp=" 0X1P3 "/>', [8, 0, 0, 0, -8, 0]),
+            ('<position class="pos_kv" joint="j" kv="+0x1p1"/>', [7, 0, 0, 0, -7, -2]),
+            ('<position class="pos_kp" joint="j" dampratio="0x1p-1"/>', [7, 0, 0, 0, -7, 0.5]),
+            ('<position joint="j" kp="nan(1)"/>', [nan, 0, 0, 0, nan, 0]),
+        ]
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf.format(actuators="".join(actuator for actuator, _ in cases)), ctrl_direct=True)
+        model = builder.finalize()
+
+        gainprm = model.mujoco.actuator_gainprm.numpy()
+        biasprm = model.mujoco.actuator_biasprm.numpy()
+        for i, (actuator, expected) in enumerate(cases):
+            with self.subTest(actuator=actuator):
+                np.testing.assert_allclose(np.concatenate([gainprm[i, :3], biasprm[i, :3]]), expected, atol=1e-6)
+
+        # MuJoCo refuses a no-break space and text after a number, and so does Newton.
+        for text in ("&#160;", "0x1p3x"):
+            with self.subTest(kp=text), self.assertRaises(ValueError):
+                newton.ModelBuilder().add_mjcf(mjcf.format(actuators=f'<position joint="j" kp="{text}"/>'))
 
 
 class TestMjcfIncludeOptionMerge(unittest.TestCase):

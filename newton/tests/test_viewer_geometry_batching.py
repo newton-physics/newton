@@ -1,13 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Any
+
 import inspect
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 import warp as wp
 
 import newton
+from newton._src.viewer.gl.mesh_lod import SdfMeshLOD
 from newton.tests.unittest_utils import assert_np_equal
 from newton.viewer import ViewerNull
 
@@ -57,7 +67,7 @@ class _ViewerGeometryBatchingProbe(ViewerNull):
             ]
             batch.scales = wp.array(scales, dtype=wp.vec3, device=self.device)
 
-    def log_instances(self, *_args, **_kwargs):
+    def log_instances(self, *_args: Any, **_kwargs: Any):
         self.log_instances_calls += 1
 
     def log_capsules(self, name, mesh, xforms, scales, colors, materials, hidden=False, opacities=None):
@@ -74,7 +84,7 @@ class _ViewerMeshProbe(ViewerNull):
         super().__init__(num_frames=1)
         self.points = None
 
-    def log_mesh(self, _name, points, _indices, *args, **kwargs):
+    def log_mesh(self, _name, points, _indices, *args: Any, **kwargs: Any):
         """Capture generated mesh points."""
         self.points = points.numpy()
 
@@ -103,6 +113,89 @@ class _ViewerLegacyMeshSignatureProbe(ViewerNull):
 
 
 class TestViewerGeometryBatching(unittest.TestCase):
+    def test_sdf_display_lod_only_for_workspace_gui(self) -> None:
+        """Keep full-resolution SDF isosurfaces for headless capture and the legacy GUI."""
+        from unittest import mock  # noqa: PLC0415
+
+        from newton._src.viewer import viewer_gl  # noqa: PLC0415
+        from newton._src.viewer.gl import mesh_lod  # noqa: PLC0415
+
+        for gui, expected in (
+            (None, False),
+            (SimpleNamespace(workspace_enabled=False), False),
+            (SimpleNamespace(workspace_enabled=True), True),
+        ):
+            with self.subTest(gui=gui):
+                viewer = viewer_gl.ViewerGL.__new__(viewer_gl.ViewerGL)
+                viewer.gui = gui
+                viewer._sdf_isomesh_instances = {"sdf": SimpleNamespace(mesh="mesh")}
+                viewer.objects = {"mesh": SimpleNamespace(num_indices=400_000, _display_lod=None)}
+                with (
+                    mock.patch.object(newton.viewer.ViewerBase, "_populate_sdf_isomesh_instances"),
+                    mock.patch.object(mesh_lod, "SdfMeshLOD") as lod,
+                ):
+                    viewer._populate_sdf_isomesh_instances()
+                self.assertEqual(viewer.objects["mesh"]._display_lod is not None, expected)
+                self.assertEqual(lod.called, expected)
+
+    def test_sdf_display_culling_preserves_intersections_and_shadow_casters(self) -> None:
+        """Cull offscreen SDF instances without dropping boundary geometry or shadows."""
+        lod = SdfMeshLOD.__new__(SdfMeshLOD)
+        lod.half = np.array((0.2, 0.3, 0.4))
+        lod.cell = 0.001
+        lod.strides = np.array((1, 2, 4))
+        lod.meshes = {0: object(), 1: object(), 2: object()}
+        centers = np.array(((0, 0, 0), (1.1, 0, 0), (1.21, 0, 0), (0, 0, 1.41), (3, 0, 0)))
+        axes = np.broadcast_to(np.eye(3), (5, 3, 3)).copy()
+        axes[4] = np.diag((-2.0, 1.0, 0.5))
+        visible = lod._visible(np.eye(4), centers, axes)
+        np.testing.assert_array_equal(visible, (True, True, False, False, False))
+        levels = np.zeros(5, dtype=np.int32)
+        self.assertEqual(lod._draws(levels, visible), ((lod.meshes[0], 0, 2),))
+        self.assertEqual(lod._draws(levels, np.zeros(5, dtype=bool)), ())
+        # A caster outside the camera can still shadow a visible receiver.
+        light_matrix = np.eye(4)
+        light_matrix[0, 3] = -3.0
+        obj = SimpleNamespace(_lod_bounds=(centers, axes), _lod_levels=levels)
+        renderer = SimpleNamespace(
+            _light_space_matrix=light_matrix.T.reshape(-1), _shadow_width=1024, _shadow_height=1024
+        )
+        self.assertEqual(lod.shadow_draws(renderer, obj), ((lod.meshes[0], 4, 1),))
+        # A camera close-up must not force full tessellation into shadow texels
+        # too coarse to resolve it. Preserve the same offscreen caster range.
+        renderer._shadow_width = renderer._shadow_height = 128
+        self.assertEqual(lod.shadow_draws(renderer, obj), ((lod.meshes[1], 4, 1),))
+        renderer._shadow_width = renderer._shadow_height = 1024
+        self.assertEqual(lod.shadow_draws(renderer, obj), ((lod.meshes[0], 4, 1),))
+
+        mesh = SimpleNamespace(_physics_metrics=(np.zeros(3), lod.half))
+        lod.meshes[0] = mesh
+        transforms = np.broadcast_to(np.eye(4), (3, 4, 4)).copy()
+        transforms[:, 3, :3] = ((0, 0, -0.6), (0, 0, -2), (100, 0, -0.6))
+        transforms[0, :3, :3] = np.diag((-2.0, 1.0, 0.5))
+        obj = SimpleNamespace(mesh=mesh, _lod_bounds=(transforms[:, 3, :3], transforms[:, :3, :3]))
+        renderer.camera = SimpleNamespace(pos=np.zeros(3))
+        renderer._projection_matrix = np.eye(4).reshape(-1)
+        renderer._get_scene_viewport = lambda: (0, 0, 512, 512)
+        renderer._xray_inspection_radius = 0.0
+        renderer._xray_proximity_range = 0.2
+        renderer._xray_adaptive = True
+        visible = np.array((True, True, False))
+        levels = np.zeros(3, dtype=np.int32)
+        lod._prepare_xray(renderer, obj, transforms, levels, visible, np.eye(4))
+        self.assertEqual(obj._lod_opaque_draws, ((mesh, 1, 1),))
+        self.assertEqual(obj._lod_transparent_draws, ((mesh, 0, 1),))
+        self.assertEqual(obj._lod_wire_draws, ())
+        # User settings must bypass the corresponding filtering immediately.
+        renderer._xray_adaptive = False
+        lod._prepare_xray(renderer, obj, transforms, levels, visible, np.eye(4))
+        self.assertEqual(obj._lod_wire_draws, ((mesh, 0, 1),))
+        renderer._xray_proximity_range = 0.0
+        lod._prepare_xray(renderer, obj, transforms, levels, visible, np.eye(4))
+        self.assertEqual(obj._lod_opaque_draws, ((mesh, 0, 2),))
+        self.assertEqual(obj._lod_transparent_draws, ())
+        self.assertEqual(obj._lod_wire_draws, ())
+
     def test_mesh_visual_attributes_have_distinct_prototypes(self):
         """Cache normals and UVs separately without changing physical mesh identity."""
         mesh = newton.Mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 1, 2], compute_inertia=False)
@@ -348,6 +441,136 @@ class TestViewerGeometryBatching(unittest.TestCase):
 
         self.assertGreaterEqual(viewer.log_capsules_calls, 1)
         self.assertGreaterEqual(viewer.log_instances_calls, 1)
+
+    def test_populate_batches_shapes_in_first_use_order(self):
+        """Batch replicated shapes by geometry, naming geometry and batches in order of first use."""
+        world = newton.ModelBuilder()
+        body = world.add_body(mass=1.0)
+        # Distinct transforms, so that instances out of shape order show in the transforms.
+        world.add_shape_box(body, xform=wp.transform((0.1, 0.0, 0.0), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1)
+        world.add_shape_sphere(body, xform=wp.transform((0.2, 0.0, 0.0), wp.quat_identity()), radius=0.2)
+        world.add_shape_box(body, xform=wp.transform((0.3, 0.0, 0.0), wp.quat_identity()), hx=0.3, hy=0.3, hz=0.3)
+        world.add_shape_box(body, xform=wp.transform((0.4, 0.0, 0.0), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1)
+        world.add_shape_box(
+            body, xform=wp.transform((0.5, 0.0, 0.0), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1, opacity=0.5
+        )
+        builder = newton.ModelBuilder()
+        builder.replicate(world, 3)
+        builder.add_ground_plane()
+        model = builder.finalize()
+        viewer = ViewerNull(num_frames=1)
+        viewer.set_model(model)
+
+        self.assertEqual(
+            list(viewer._geometry_cache.values()),
+            ["/geometry/box_0", "/geometry/sphere_1", "/geometry/box_2", "/geometry/plane_3"],
+        )
+        batches = list(viewer._shape_instances.values())
+        self.assertEqual(
+            [batch.name for batch in batches],
+            [f"/model/shapes/shape_{i}" for i in range(5)],
+        )
+        self.assertEqual(
+            [batch.mesh for batch in batches],
+            ["/geometry/box_0", "/geometry/sphere_1", "/geometry/box_2", "/geometry/box_0", "/geometry/plane_3"],
+        )
+        self.assertEqual([batch.transparent for batch in batches], [False, False, False, True, False])
+        np.testing.assert_array_equal(batches[0].model_shapes, [0, 3, 5, 8, 10, 13])
+        np.testing.assert_array_equal(batches[1].model_shapes, [1, 6, 11])
+        np.testing.assert_array_equal(batches[2].model_shapes, [2, 7, 12])
+        np.testing.assert_array_equal(batches[3].model_shapes, [4, 9, 14])
+        np.testing.assert_array_equal(batches[4].model_shapes, [15])
+        np.testing.assert_array_equal(np.flatnonzero(viewer._shape_transparent_mask), [4, 9, 14])
+
+        shapes = [0, 3, 5, 8, 10, 13]
+        np.testing.assert_array_equal(
+            batches[0].xforms.numpy()[:, 0], np.array([0.1, 0.4, 0.1, 0.4, 0.1, 0.4], dtype=np.float32)
+        )
+        np.testing.assert_array_equal(batches[0].xforms.numpy(), model.shape_transform.numpy()[shapes])
+        np.testing.assert_array_equal(batches[0].parents.numpy(), model.shape_body.numpy()[shapes])
+        np.testing.assert_array_equal(batches[0].worlds.numpy(), [0, 0, 1, 1, 2, 2])
+        np.testing.assert_array_equal(batches[0].scales.numpy(), np.ones((6, 3), dtype=np.float32))
+        np.testing.assert_array_equal(batches[0].colors.numpy(), model.shape_color.numpy()[shapes])
+        np.testing.assert_array_equal(batches[0].opacities.numpy(), np.ones(6, dtype=np.float32))
+        np.testing.assert_array_equal(batches[0].materials.numpy(), np.tile([0.5, 0.0, 0.0, 0.0], (6, 1)))
+        np.testing.assert_array_equal(batches[3].opacities.numpy(), np.full(3, 0.5, dtype=np.float32))
+        np.testing.assert_array_equal(batches[4].materials.numpy(), [[0.5, 0.0, 1.0, 0.0]])
+
+        viewer.set_visible_worlds([1])
+        batches = list(viewer._shape_instances.values())
+        np.testing.assert_array_equal(batches[0].model_shapes, [5, 8])
+        np.testing.assert_array_equal(batches[1].model_shapes, [6])
+        np.testing.assert_array_equal(batches[2].model_shapes, [7])
+        np.testing.assert_array_equal(batches[3].model_shapes, [9])
+        np.testing.assert_array_equal(batches[4].model_shapes, [15])
+        np.testing.assert_array_equal(batches[0].xforms.numpy(), model.shape_transform.numpy()[[5, 8]])
+
+    def test_populate_scales_only_mesh_instances(self):
+        """Give mesh instances their shape scale and other shapes a unit scale; mirrored meshes share a geometry."""
+        mesh = newton.Mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 1, 2], compute_inertia=False)
+        builder = newton.ModelBuilder()
+        builder.add_shape_box(-1, hx=0.1, hy=0.2, hz=0.3)
+        builder.add_shape_mesh(-1, mesh=mesh, scale=(2.0, 3.0, 4.0))
+        builder.add_shape_mesh(-1, mesh=mesh, scale=(-1.0, 1.0, 1.0))
+        builder.add_shape_mesh(-1, mesh=mesh, scale=(-2.0, 1.0, 1.0))
+        viewer = _ViewerGeometryBatchingProbe()
+        viewer.set_model(builder.finalize())
+
+        batches = list(viewer._shape_instances.values())
+        self.assertEqual(len(batches), 3)
+        self.assertEqual(len(viewer._geometry_cache), 3)
+        self.assertNotEqual(batches[1].mesh, batches[2].mesh)
+        np.testing.assert_array_equal(batches[2].model_shapes, [2, 3])
+        np.testing.assert_array_equal(batches[0].scales.numpy(), [[1.0, 1.0, 1.0]])
+        np.testing.assert_array_equal(batches[1].scales.numpy(), [[2.0, 3.0, 4.0]])
+        np.testing.assert_array_equal(batches[2].scales.numpy(), [[-1.0, 1.0, 1.0], [-2.0, 1.0, 1.0]])
+
+    def test_populate_colors_without_model_colors(self):
+        """Derive instance colors from the shapes when the model has no shape colors."""
+        mesh = newton.Mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 1, 2], compute_inertia=False, color=(0.2, 0.4, 0.6))
+        builder = newton.ModelBuilder()
+        # Two identical boxes share a batch but take the palette colors of their own indices.
+        builder.add_shape_box(-1, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_shape_box(-1, hx=0.1, hy=0.1, hz=0.1)
+        builder.add_shape_box(
+            -1, hx=0.3, hy=0.3, hz=0.3, cfg=newton.ModelBuilder.ShapeConfig(has_shape_collision=False)
+        )
+        builder.add_shape_mesh(-1, mesh=mesh)
+        # A mesh's own color wins over the gray of visual-only shapes.
+        builder.add_shape_mesh(-1, mesh=mesh, cfg=newton.ModelBuilder.ShapeConfig(has_shape_collision=False))
+        builder.add_ground_plane()
+        model = builder.finalize()
+        model.shape_color = None
+        viewer = ViewerNull(num_frames=1)
+        viewer.set_model(model)
+
+        colors = viewer.model_shape_color.numpy()[viewer._shape_to_slot]
+        palette = newton.ModelBuilder._SHAPE_COLOR_PALETTE
+        np.testing.assert_allclose(colors[0], np.array(palette[0]) / 255.0, rtol=0.0, atol=1.0e-7)
+        np.testing.assert_allclose(colors[1], np.array(palette[1]) / 255.0, rtol=0.0, atol=1.0e-7)
+        np.testing.assert_array_equal(colors[2], np.full(3, 0.5, dtype=np.float32))
+        np.testing.assert_array_equal(colors[3], np.array([0.2, 0.4, 0.6], dtype=np.float32))
+        np.testing.assert_array_equal(colors[4], np.array([0.2, 0.4, 0.6], dtype=np.float32))
+        np.testing.assert_array_equal(colors[5], np.array([0.125, 0.125, 0.15], dtype=np.float32))
+
+    def test_populate_clamps_opacity(self):
+        """Clamp shape opacities to [0, 1], giving clamped and negative zero opacities a positive zero."""
+        builder = newton.ModelBuilder()
+        for _ in range(4):
+            builder.add_shape_box(-1, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize()
+        model.shape_opacity.assign(np.array([1.5, -0.5, -0.0, 0.5], dtype=np.float32))
+        viewer = ViewerNull(num_frames=1)
+        viewer.set_model(model)
+
+        opacities = viewer.model_shape_opacity.numpy()[viewer._shape_to_slot]
+        self.assertEqual(opacities[0], 1.0)
+        self.assertEqual(opacities[1], 0.0)
+        self.assertFalse(np.signbit(opacities[1]))
+        self.assertEqual(opacities[2], 0.0)
+        self.assertFalse(np.signbit(opacities[2]))
+        self.assertEqual(opacities[3], 0.5)
+        np.testing.assert_array_equal(viewer._shape_transparent_mask, [False, True, True, True])
 
 
 if __name__ == "__main__":
