@@ -605,12 +605,14 @@ class TestSolverDeterminismOptions(unittest.TestCase):
             xpbd_kernels,
             xpbd_tendon_kernels,
             particle_vbd_kernels,
+            particle_vbd_kernels.apply_planar_truncation_parallel_by_collision.module,
             semi_implicit_particle_kernels,
             vbd_coupling_kernels,
         )
         self._saved_config = wp.config.deterministic
         self._saved_options = {
             module: {
+                "fast_math": wp.get_module_options(module=module)["fast_math"],
                 "deterministic": wp.get_module_options(module=module)["deterministic"],
                 "deterministic_max_records": wp.get_module_options(module=module)["deterministic_max_records"],
             }
@@ -700,6 +702,7 @@ class TestSolverDeterminismOptions(unittest.TestCase):
                     self.assertEqual(options["deterministic_max_records"], 0)
 
     def test_vbd_resets_inherited_module_options(self):
+        """Keep the bounded minimum independent of the particle sum recording budget."""
         with wp.ScopedDevice("cpu"):
             model = _build_soft_body("cpu")
             newton.solvers.SolverVBD(
@@ -715,7 +718,11 @@ class TestSolverDeterminismOptions(unittest.TestCase):
             records_per_buffer = (64 + particle_vbd_kernels.NUM_THREADS_PER_COLLISION_PRIMITIVE - 1) // (
                 particle_vbd_kernels.NUM_THREADS_PER_COLLISION_PRIMITIVE
             )
-            self.assertEqual(options["deterministic_max_records"], 8 * records_per_buffer)
+            self.assertEqual(options["deterministic_max_records"], 6 * records_per_buffer)
+            minimum = particle_vbd_kernels.apply_planar_truncation_parallel_by_collision.module
+            min_options = wp.get_module_options(module=minimum)
+            self.assertEqual(min_options["deterministic"], wp.DeterministicMode.NOT_GUARANTEED)
+            self.assertEqual(min_options["fast_math"], options["fast_math"])
 
             wp.config.deterministic = wp.DeterministicMode.NOT_GUARANTEED
             newton.solvers.SolverVBD(
