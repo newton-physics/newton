@@ -80,6 +80,7 @@ def _match(
     next_best: wp.array[wp.int64],
     colors: wp.array[int],
     keys: wp.array[wp.int64],
+    values: wp.array[int],
 ):
     i = wp.tid()
     if i >= counts[c]:
@@ -113,7 +114,13 @@ def _match(
         colors[u] = color
         # Keep the longest grouped jobs first so consumers can distribute them across blocks.
         rank = wp.where(longest or (grouped and win), 2047 - wp.min(2047, widths[u]), 0)
-        keys[u] = (wp.int64(color) << wp.int64(42)) | (wp.int64(rank) << wp.int64(31)) | wp.int64(ids[u])
+        key = (wp.int64(color) << wp.int64(42)) | (wp.int64(rank) << wp.int64(31))
+        if grouped:
+            # Group IDs are bounded by capacity. Stable sorting breaks ties by ID.
+            keys[ids[u]] = key
+            values[ids[u]] = u
+        else:
+            keys[u] = key | wp.int64(ids[u])
         if not win:
             wp.atomic_add(counts, cap, 1)
     else:
@@ -164,15 +171,12 @@ def _encode_pairs(
     slots: wp.array[int],
 ):
     i = wp.tid()
-    cap = keys.shape[0] // 2
-    keys[i] = wp.int64(9223372036854775807)
-    values[i] = 0
     if i < n[0]:
-        # Preserve orientation so the solver can load the two endpoints just once.
-        pair = wp.int64(left[i] + 1) * wp.int64(stride) + wp.int64(right[i] + 1)
-        keys[i] = pair * wp.int64(cap) + wp.int64(ids[i])
-        values[i] = ids[i]
-        slots[ids[i]] = widths[i]
+        # Scatter by ID so a stable sort on the oriented pair alone orders its members.
+        item = ids[i]
+        keys[item] = wp.int64(left[i] + 1) * wp.int64(stride) + wp.int64(right[i] + 1)
+        values[item] = item
+        slots[item] = widths[i]
 
 
 @wp.kernel
@@ -194,12 +198,12 @@ def _collect_pairs(
         return
     members[i] = values[i]
     cap = members.shape[0]
-    pair = keys[i] // wp.int64(cap)
-    if i > 0 and keys[i - 1] // wp.int64(cap) == pair:
+    pair = keys[i]
+    if i > 0 and keys[i - 1] == pair:
         return
     width = int(0)
     for k in range(i, wp.min(n[0], cap)):
-        if keys[k] // wp.int64(cap) != pair:
+        if keys[k] != pair:
             break
         width += slots[values[k]]
     j = wp.atomic_add(groups, 0, 1)
@@ -322,8 +326,8 @@ class GridColoring:
     def __init__(self, capacity, nodes, colors, device, *, longest_first=False, group_pairs=False, island_start=None):
         self.group_pairs = group_pairs
         self.stride = nodes + 1
-        if group_pairs and self.stride**2 * capacity >= 2**63:
-            raise ValueError("Endpoint pair and ID exceed the sort key range")
+        if group_pairs and self.stride**2 >= 2**63:
+            raise ValueError("Endpoint pair exceeds the sort key range")
         self.members = wp.empty(capacity if group_pairs else 0, dtype=int, device=device)
         self.groups = wp.empty(1 if group_pairs else 0, dtype=int, device=device)
         self.capacity = capacity
@@ -337,7 +341,7 @@ class GridColoring:
         self.tickets = wp.empty(capacity, dtype=wp.int64, device=device)
         self.best = wp.empty((2, nodes), dtype=wp.int64, device=device)
         self.keys = wp.empty(2 * capacity, dtype=wp.int64, device=device)
-        self.values = wp.empty(2 * capacity, dtype=int, device=device)
+        self.values = wp.zeros(2 * capacity, dtype=int, device=device)
         self.total = wp.empty(1, dtype=int, device=device)
         self.scratch = wp.zeros(_scan_scratch_size(capacity, device), dtype=wp.int64, device=device)
 
@@ -384,11 +388,12 @@ class GridColoring:
         """
         if self.group_pairs:
             self.groups.zero_()
+            self.keys[: self.capacity].fill_(9223372036854775807)
             args = [n, ids, left, right, widths, self.stride, self.keys, self.values, slots]
             wp.launch(_encode_pairs, dim=self.capacity, inputs=args, device=self.device)
             # Include the exclusive upper bound so all-ones padding sorts last
             # even when the pair key space is exactly a power of two.
-            pair_bits = (self.stride**2 * self.capacity).bit_length()
+            pair_bits = (self.stride**2).bit_length()
             wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity, end_bit=pair_bits)
             wp.launch(_collect_pairs, dim=self.capacity, inputs=[*args, self.groups, self.members], device=self.device)
             n = self.groups
@@ -448,6 +453,7 @@ class GridColoring:
                         bids[1 - c % 2],
                         colors,
                         self.keys,
+                        self.values,
                     ],
                     device=self.device,
                 )
@@ -471,7 +477,9 @@ class GridColoring:
         # The 42 low bits hold width and ID. Include the overflow color
         # and keep the all-ones sentinel strictly above it.
         order_bits = 42 + (self.colors + 1).bit_length()
-        wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity, end_bit=order_bits)
+        wp.utils.radix_sort_pairs(
+            self.keys, self.values, self.capacity, begin_bit=31 if self.group_pairs else 0, end_bit=order_bits
+        )
         wp.launch(
             _widths,
             dim=self.capacity,

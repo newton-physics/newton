@@ -13302,7 +13302,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                         self._friction_mode == "fixed_normal"
                         and not self._propagation_torsion_rows
                         and bodies * 4 <= self._max_contacts_alloc <= rows
-                        and (model.body_count + 1) ** 2 * self._max_contacts_alloc < 2**63
                     )
                     # Solve the two widest colors globally. The remaining contacts
                     # can separate into islands until the next tree or D6 update.
