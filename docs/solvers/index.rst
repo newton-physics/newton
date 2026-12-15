@@ -410,6 +410,14 @@ constraints, using a compliant augmented-Lagrangian (ALM) formulation.
      - |yes|
      - |no|
      - |yes|
+   * - :attr:`~newton.Model.joint_damping`
+     - |yes|
+     - |yes|
+     - |yes|
+     - |yes|
+     - |yes|
+     - |no|
+     - |yes|
    * - :attr:`~newton.Model.joint_stiffness` / :attr:`~newton.Model.joint_rest_q`
      - REVOLUTE, PRISMATIC, D6
      - REVOLUTE, PRISMATIC, D6

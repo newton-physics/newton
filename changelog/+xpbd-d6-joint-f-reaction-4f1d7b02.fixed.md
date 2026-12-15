@@ -1,0 +1,1 @@
+Fix `SolverXPBD` applying the parent's reaction to a D6 joint's linear `Control.joint_f` at the parent anchor, which gave the force pair a net torque once the anchors had separated along a free axis; it now acts at the child anchor, as in `SolverFeatherstone`.
