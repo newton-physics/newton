@@ -771,9 +771,7 @@ forces are not frame-averaged forces; averaging or integration requires sampling
 the relevant substeps. Contact rows may change between collision updates.
 
 Selection controls observable writes and optional diagnostic work, not calculations
-needed by the dynamics or other requested fields. MuJoCo currently keeps its post-constraint RNE
-stage enabled after its first request, so omitting those observables does not
-necessarily avoid that internal computation on subsequent steps.
+needed by the dynamics or other requested fields.
 
 Adding solver observables
 -------------------------

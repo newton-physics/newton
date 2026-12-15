@@ -1621,6 +1621,16 @@ def test_inactive_particles_keep_frames(test, device):
         state_1.mpm.particle_transform.numpy()[::2], np.broadcast_to(np.eye(3), (model.particle_count // 2, 3, 3))
     )
 
+    # With no active particles the dense grid still needs valid bounds.
+    model.particle_flags.zero_()
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+    solver.step(state_0, state_1, None, None, 0.1)
+    test.assertEqual(state_1.velocity_field.space.geometry.cell_count(), 1)
+    np.testing.assert_array_equal(state_1.particle_q.numpy(), state_0.particle_q.numpy())
+    if wp.get_device(device).is_cuda:
+        with test.assertRaisesRegex(ValueError, "initial bounds"):
+            SolverImplicitMPM(model, SolverImplicitMPM.Config(grid_type="fixed"))
+
 
 def test_capped_pic_strain_grid_types(test, device):
     """Run capped particle strain on dense and fixed grids, whose partitions omit capped nodes."""
@@ -3602,6 +3612,8 @@ def test_inactive_viscous_particles(test, device):
 
     solver.step(state, state, None, None, 1.0 / 240.0)
     assert_finite()
+    binned = solver._scratchpad.density_pic.cell_particle_indices.numpy()
+    np.testing.assert_array_equal(np.sort(binned[binned >= 0]), np.arange(8))
     np.testing.assert_array_equal(state.particle_q.numpy()[-2:], initial[-2:])
     np.testing.assert_array_equal(state.particle_qd.numpy()[-2:], 0.0)
 

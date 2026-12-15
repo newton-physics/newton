@@ -994,6 +994,7 @@ def compute_link_kinematics(
     parent_v_s: wp.spatial_vector,
     parent_a_s: wp.spatial_vector,
     origin: wp.vec3,
+    root_joint: int,
     joint_type: wp.array[int],
     joint_q_start: wp.array[int],
     joint_qd_start: wp.array[int],
@@ -1002,6 +1003,7 @@ def compute_link_kinematics(
     joint_axis: wp.array[wp.vec3],
     joint_dof_dim: wp.array2d[int],
     body_q: wp.array[wp.transform],
+    body_q_com: wp.array[wp.transform],
     joint_X_p: wp.array[wp.transform],
     # outputs
     joint_S_s: wp.array[wp.spatial_vector],
@@ -1028,10 +1030,18 @@ def compute_link_kinematics(
     # compute motion subspace and velocity across the joint (also stores S_s to global memory)
     lin_axis_count = joint_dof_dim[i, 0]
     ang_axis_count = joint_dof_dim[i, 1]
-    # FREE/DISTANCE twists are referenced at the root COM, so their motion subspace takes only the rotation.
     X_sc = X_wpj_local
-    if type == JointType.FREE or type == JointType.DISTANCE:
-        X_sc = wp.transform(wp.vec3(), wp.transform_get_rotation(X_wpj_local))
+    free_like = type == JointType.FREE or type == JointType.DISTANCE
+    if free_like:
+        # A FREE/DISTANCE ``joint_qd`` is the child-COM twist in the parent anchor frame, so its
+        # rotation columns pivot about the child COM. For an articulation's root that point is the
+        # solve origin; for any other FREE joint (a second root, or one below a body) it is not, and
+        # pivoting about the origin would read the linear coordinate as the velocity of the origin.
+        # ``root_joint`` is the articulation's first joint, whose child COM is the origin: skip its load.
+        pivot = wp.vec3()
+        if i != root_joint:
+            pivot = wp.transform_get_translation(body_q_com[child]) - origin
+        X_sc = wp.transform(pivot, wp.transform_get_rotation(X_wpj_local))
     v_j_s, c_app_s = jcalc_motion(
         type,
         joint_axis,
@@ -1044,6 +1054,19 @@ def compute_link_kinematics(
         qd_start,
         joint_S_s,
     )
+    if free_like and parent >= 0:
+        # The rotation columns pivot about the child COM, which moves through the parent frame
+        # with the relative linear velocity: their apparent derivative is (v_rel x w_rel, 0), as
+        # for a D6 joint with linear axes before angular ones. A world-parented FREE joint leaves
+        # this term to the transport that jcalc_integrate and the free-root kernels apply instead.
+        rotation = wp.transform_get_rotation(X_wpj_local)
+        v_rel = wp.quat_rotate(
+            rotation, wp.vec3(joint_qd[qd_start + 0], joint_qd[qd_start + 1], joint_qd[qd_start + 2])
+        )
+        w_rel = wp.quat_rotate(
+            rotation, wp.vec3(joint_qd[qd_start + 3], joint_qd[qd_start + 4], joint_qd[qd_start + 5])
+        )
+        c_app_s = wp.spatial_vector(wp.cross(v_rel, w_rel), wp.vec3())
 
     # body velocity, acceleration
     v_s = parent_v_s + v_j_s
@@ -1111,6 +1134,7 @@ def compute_link_velocity(
     parent_v_s: wp.spatial_vector,
     parent_a_s: wp.spatial_vector,
     origin: wp.vec3,
+    root_joint: int,
     gravity: wp.vec3,
     joint_type: wp.array[int],
     joint_q_start: wp.array[int],
@@ -1141,6 +1165,7 @@ def compute_link_velocity(
         parent_v_s,
         parent_a_s,
         origin,
+        root_joint,
         joint_type,
         joint_q_start,
         joint_qd_start,
@@ -1149,6 +1174,7 @@ def compute_link_velocity(
         joint_axis,
         joint_dof_dim,
         body_q,
+        body_q_com,
         joint_X_p,
         joint_S_s,
         body_v_s,
@@ -1272,6 +1298,7 @@ def eval_rigid_fk_id(
             parent_v_s,
             parent_a_s,
             origin,
+            start,
             gravity_s,
             joint_type,
             joint_q_start,
@@ -1387,6 +1414,7 @@ def eval_rigid_fk_kinematics(
             parent_v_s,
             parent_a_s,
             origin,
+            start,
             joint_type,
             joint_q_start,
             joint_qd_start,
@@ -1395,6 +1423,7 @@ def eval_rigid_fk_kinematics(
             joint_axis,
             joint_dof_dim,
             body_q,
+            body_q_com,
             joint_X_p,
             joint_S_s,
             body_v_s,
@@ -1726,6 +1755,7 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
                             parent_v_s,
                             parent_a_s,
                             origin,
+                            seed_joint,
                             gravity_s,
                             joint_type,
                             joint_q_start,
@@ -2227,6 +2257,7 @@ def _get_tree_augmented_drives_kernel(lanes: int):
         joint_effort_limit: wp.array[float],
         max_dofs: int,
         dt: float,
+        stiffness_theta: float,
         articulation_active: wp.array[int],
         row_counts: wp.array[int],
         row_dof_index: wp.array[int],
@@ -2271,14 +2302,13 @@ def _get_tree_augmented_drives_kernel(lanes: int):
                 for axis in range(joint_dof_dim[joint, 0] + joint_dof_dim[joint, 1]):
                     dof = joint_qd_start[joint] + axis
                     K = wp.max(joint_damping[dof], 0.0) * dt
+                    # A drive keeps its row even when theta zeroes its diagonal, as in the serial pass.
+                    drive = False
                     if augment_drives and type != JointType.BALL:
                         ke = joint_target_ke[dof]
                         kd = joint_target_kd[dof]
-                        if ke > 0.0 or kd > 0.0:
-                            drive_K = ke * dt * dt + kd * dt
-                            if drive_K > 0.0:
-                                K += drive_K
-                    if K > 0.0:
+                        drive = (ke > 0.0 or kd > 0.0) and ke * dt * dt + kd * dt > 0.0
+                    if drive or K > 0.0:
                         count += 1
             inclusive = _tree_lane_inclusive_scan(count, lanes)
             slot = base + inclusive - count
@@ -2296,19 +2326,21 @@ def _get_tree_augmented_drives_kernel(lanes: int):
                         ke = joint_target_ke[dof_index]
                         kd = joint_target_kd[dof_index]
                     drive = augment_drives and type != JointType.BALL and (ke > 0.0 or kd > 0.0)
-                    drive_K = ke * dt * dt + kd * dt
-                    drive = drive and drive_K > 0.0
-                    if not drive:
-                        drive_K = 0.0
+                    drive = drive and ke * dt * dt + kd * dt > 0.0
+                    drive_K = float(0.0)
+                    if drive:
+                        drive_K = stiffness_theta * ke * dt * dt + kd * dt
                     K = drive_K + wp.max(joint_damping[dof_index], 0.0) * dt
-                    if K <= 0.0:
+                    if not drive and K <= 0.0:
                         continue
                     u0 = float(0.0)
                     if drive:
                         q = joint_q[coord_start + axis]
                         qd = joint_qd[dof_index]
                         target_pos = joint_target_pos[joint_target_q_start[joint] + axis]
-                        u0 = -(ke * (q - target_pos + dt * qd) + kd * (qd - joint_target_vel[dof_index]))
+                        u0 = -(
+                            ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index])
+                        )
                         effort_limit = joint_effort_limit[dof_index]
                         if effort_limit > 0.0:
                             u0 = wp.clamp(u0, -effort_limit, effort_limit)
@@ -3362,6 +3394,7 @@ def prepare_articulation_augmented_drives(
     joint_effort_limit: wp.array[float],
     max_dofs: int,
     dt: float,
+    stiffness_theta: float,
     reset_tau: int,
     # outputs
     row_counts: wp.array[int],
@@ -3406,15 +3439,17 @@ def prepare_articulation_augmented_drives(
                 ke = joint_target_ke[dof_index]
                 kd = joint_target_kd[dof_index]
             # Preserve the existing rule that a nonpositive drive diagonal is skipped.
+            # Activity uses the backward-Euler diagonal, so it does not depend on theta.
             drive = augment_drives and type != JointType.BALL and (ke > 0.0 or kd > 0.0)
-            drive_K = ke * dt * dt + kd * dt
-            drive = drive and drive_K > 0.0
-            if not drive:
-                drive_K = 0.0
+            drive = drive and ke * dt * dt + kd * dt > 0.0
+            drive_K = float(0.0)
+            if drive:
+                # theta weights the end-of-step position in the spring force (1: backward Euler).
+                drive_K = stiffness_theta * ke * dt * dt + kd * dt
             # The explicit -damping * qd remains in tau. This diagonal makes
             # its velocity dependence implicit without applying drive limits.
             K = drive_K + wp.max(joint_damping[dof_index], 0.0) * dt
-            if K <= 0.0:
+            if not drive and K <= 0.0:
                 continue
 
             u0 = float(0.0)
@@ -3422,7 +3457,7 @@ def prepare_articulation_augmented_drives(
                 q = joint_q[coord_start + axis]
                 qd = joint_qd[dof_index]
                 target_pos = joint_target_pos[joint_target_q_start[joint_index] + axis]
-                u0 = -(ke * (q - target_pos + dt * qd) + kd * (qd - joint_target_vel[dof_index]))
+                u0 = -(ke * (q - target_pos + stiffness_theta * dt * qd) + kd * (qd - joint_target_vel[dof_index]))
                 effort_limit = joint_effort_limit[dof_index]
                 if effort_limit > 0.0:
                     u0 = wp.clamp(u0, -effort_limit, effort_limit)
@@ -3476,6 +3511,7 @@ def eval_rigid_tau_and_augmented_drives(
     joint_effort_limit: wp.array[float],
     max_dofs: int,
     dt: float,
+    stiffness_theta: float,
     articulation_active: wp.array[int],
     body_ft_s: wp.array[wp.spatial_vector],
     row_counts: wp.array[int],
@@ -3537,6 +3573,7 @@ def eval_rigid_tau_and_augmented_drives(
         joint_effort_limit,
         max_dofs,
         dt,
+        stiffness_theta,
         0,
         row_counts,
         row_dof_index,
@@ -3861,6 +3898,10 @@ def _accumulate_angular_jacobian_row(
         curr = joint_ancestor[curr]
 
 
+CONNECT_PHI_MAX = wp.constant(0.5)
+"""Bound on a closure row's normalized ``phi``, a numerical safeguard for gaps along nearly degenerate rows."""
+
+
 @wp.func
 def _finish_connect_row(
     group_idx: int,
@@ -3878,7 +3919,7 @@ def _finish_connect_row(
 ) -> float:
     """Normalize a connect row's Jacobian, ``phi`` and target, write its metadata, and return the factor applied.
 
-    A degenerate row is left inert and returns zero.
+    A row with ``|J|^2 <= 1e-8`` or a NaN norm is left inert and returns zero.
     """
     norm_sq = float(0.0)
     for d in range(n_dofs):
@@ -3903,6 +3944,27 @@ def _finish_connect_row(
     world_phi[world, slot] = row_phi
     world_target_velocity[world, slot] = row_target
     return inv_norm
+
+
+@wp.func
+def _saturate_closure_phi(world: int, base_slot: int, rows: int, peak: float, world_phi: wp.array2d[float]):
+    """Scale a closure's finite normalized errors together when the largest, ``peak``, exceeds ``CONNECT_PHI_MAX``."""
+    if peak > CONNECT_PHI_MAX:
+        scale = CONNECT_PHI_MAX / peak
+        # A non-finite error passes through so a bad anchor reaches the state's finiteness checks.
+        for i in range(rows):
+            phi = world_phi[world, base_slot + i]
+            if wp.isfinite(phi):
+                world_phi[world, base_slot + i] = phi * scale
+
+
+@wp.func
+def _finite_peak(peak: float, phi: float, inv_norm: float) -> float:
+    """Return the larger of ``peak`` and a finite ``|phi * inv_norm|``."""
+    a = wp.abs(phi * inv_norm)
+    if wp.isfinite(a) and a > peak:
+        return a
+    return peak
 
 
 @wp.func
@@ -3988,7 +4050,14 @@ def populate_connect_J_for_size(
     tree (``|J|`` around ``1e-4``), and an unnormalized row would relax a real velocity
     error against a near-zero diagonal. Degenerate rows are left inert (zero ``J``,
     ``phi`` and target). ``connect_row_inv_norm`` keeps each row's factor (zero when
-    inert) so a solved impulse maps back to a force.
+    inert) so a solved impulse maps back to a force. The normalized error is ``phi / |J|``;
+    near a singular configuration ``|J|`` is small, and an open gap along that row asks for a
+    joint-space speed of ``baumgarte * phi / (dt |J|)``. ``CONNECT_PHI_MAX`` saturates each
+    closure's finite normalized errors together: all of its rows (point, hinge and weld rows alike)
+    are scaled by one factor so the largest is at most that bound, which bounds the closure's
+    Baumgarte position correction and keeps its direction; ``J``, the target velocity and the force
+    mapping are unchanged. On a row that is not degenerate, a non-finite normalized error passes
+    through unscaled.
     """
     group_idx = wp.tid()
     art = group_to_art[group_idx]
@@ -4034,6 +4103,7 @@ def populate_connect_J_for_size(
             rel_a = (p_a - 0.5 * delta) - origin
             rel_b = rel_a
 
+        phi_peak = float(0.0)
         for axis in range(3):
             slot = base_slot + axis
             e = wp.vec3(0.0, 0.0, 0.0)
@@ -4061,7 +4131,7 @@ def populate_connect_J_for_size(
                     J_group[group_idx, slot, d - dof_start] -= wp.dot(e, lin + wp.cross(ang, rel_b))
                 curr = joint_ancestor[curr]
 
-            connect_row_inv_norm[k, axis] = _finish_connect_row(
+            inv_norm = _finish_connect_row(
                 group_idx,
                 slot,
                 n_dofs,
@@ -4075,9 +4145,12 @@ def populate_connect_J_for_size(
                 world_phi,
                 world_target_velocity,
             )
+            connect_row_inv_norm[k, axis] = inv_norm
+            phi_peak = _finite_peak(phi_peak, delta[axis], inv_norm)
 
         rows = connect_rows[k]
         if rows < 5:
+            _saturate_closure_phi(world, base_slot, rows, phi_peak, world_phi)
             continue
         dirs, phis = _connect_rotation_rows(
             rows, body_p, body_c, joint, joint_axis, joint_qd_start, joint_X_p, joint_X_c, body_q
@@ -4119,7 +4192,7 @@ def populate_connect_J_for_size(
                 slot,
                 J_group,
             )
-            connect_row_inv_norm[k, 3 + i] = _finish_connect_row(
+            inv_norm = _finish_connect_row(
                 group_idx,
                 slot,
                 n_dofs,
@@ -4133,6 +4206,9 @@ def populate_connect_J_for_size(
                 world_phi,
                 world_target_velocity,
             )
+            connect_row_inv_norm[k, 3 + i] = inv_norm
+            phi_peak = _finite_peak(phi_peak, phis[i], inv_norm)
+        _saturate_closure_phi(world, base_slot, rows, phi_peak, world_phi)
 
 
 # =============================================================================
@@ -4417,7 +4493,7 @@ def allocate_joint_velocity_limit_slots(
     """Allocate lower/upper velocity-limit rows for every finitely limited DOF.
 
     For each non-locked DOF of a PRISMATIC / REVOLUTE / D6 joint
-    with ``joint_velocity_limit[i] > 0``, two slots are reserved in
+    with a finite, positive ``joint_velocity_limit[i]``, two slots are reserved in
     the per-world counter. The sign encodes which side of the bilateral box
     ``[-qdot_max, +qdot_max]`` each row enforces:
 
@@ -4434,11 +4510,10 @@ def allocate_joint_velocity_limit_slots(
     with a positive fraction the lower/upper pair is reserved only when
     ``|joint_qd[dof]| >= fraction * qdot_max``, i.e. the DOF is close enough
     to the velocity box edge that the rows could act. A fraction of ``0.0``
-    short-circuits the gate (``joint_qd`` is not even read) so the default
-    allocation and slot ordering are bit-identical to the historical
-    always-allocate behavior. Because the gate samples the pre-solve
-    velocity, a DOF that crosses the threshold during a step is clamped one
-    step late.
+    skips the velocity check and reserves a pair for each eligible DOF.
+    Nonfinite limits leave no gaps in the slot sequence. Because the gate
+    samples the pre-solve velocity, a DOF that crosses the threshold
+    during a step is clamped one step late.
 
     ``skip_driven != 0`` (``fuse_joint_velocity_limits``) skips DOFs with a drive
     row (``drive_slot[dof] >= 0``): the solve clamps their velocity at the end of
@@ -4482,10 +4557,9 @@ def allocate_joint_velocity_limit_slots(
             dof = qd_start + axis
             qdot_max = joint_velocity_limit[dof]
 
-            # Guard against degenerate limits. PhysX pins ``recipResponse``
-            # off for ``unitResponse <= 0``; here we drop the row entirely if
-            # the stored limit is non-positive (treated as "unlimited").
-            if qdot_max <= 0.0:
+            # Match prescaling and the fused clamp. Unbounded DOFs must not
+            # consume slots needed by finite velocity limits or contacts.
+            if qdot_max <= 0.0 or not wp.isfinite(qdot_max):
                 continue
 
             # Fused clamp: driven DOFs are limited inside the solve.
@@ -4493,10 +4567,8 @@ def allocate_joint_velocity_limit_slots(
                 if drive_slot[dof] >= 0:
                     continue
 
-            # Proximity gate: only reserve the row pair when the DOF speed is
-            # within ``fraction * qdot_max`` of the box edge. The fraction==0
-            # branch short-circuits before reading ``joint_qd`` so the default
-            # path allocates exactly as before (same slots, same order).
+            # A zero activation fraction skips the joint_qd read. Only DOFs
+            # that passed the limit and drive checks above reserve slots.
             if velocity_limit_activation_fraction > 0.0:
                 if wp.abs(joint_qd[dof]) < velocity_limit_activation_fraction * qdot_max:
                     continue
