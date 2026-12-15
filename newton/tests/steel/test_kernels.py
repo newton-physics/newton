@@ -2526,7 +2526,7 @@ def _solve_momentum_chain(
     """Run one serial momentum sweep launch on bilateral rows from zero impulses and return velocity and impulses.
 
     ``deferred`` adds an independent dense block at rest, so the same chain exercises the deferred rebuild.
-    A bool ``velocity_limit`` emits the velocity-limit pass; ``True`` also appends a never-active limit on every DOF.
+    A bool ``velocity_limit`` emits the velocity-limit pass; ``True`` also appends one never-active limit row on all DOFs.
     """
     connect, contact = steel_kernels.PGS_CONSTRAINT_TYPE_CONNECT, steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT
     chain_rows, n = J.shape
