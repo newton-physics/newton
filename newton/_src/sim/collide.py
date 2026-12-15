@@ -3112,13 +3112,14 @@ class CollisionPipeline:
 
         The pipeline records the use of each buffer on the device in every :meth:`collide` call, also
         under CUDA graph replay. To size a large batch of worlds, run a few worlds through the whole
-        scenario with automatic capacities, then scale each ``peak`` by the world ratio and add a margin.
+        scenario with automatic capacities. If any ``overflow_passes`` count is nonzero, increase the
+        corresponding capacity and repeat with a new pipeline. Dropped candidates can make downstream
+        peaks too low. Scale the overflow-free peaks by the world ratio and add a margin.
         Keep the contact-reduction hashtable below half full: fuller tables make mesh contact slow.
         This method forces a device sync; call it outside CUDA graph capture.
 
-        A buffer that overflowed drops collision data, so contacts are missing. This method, and
-        :meth:`collide` every 120 passes outside graph capture, warn once per buffer when that happens.
-        The hydroelastic stage reports overflows of its own buffers itself.
+        The hydroelastic stage reports its own overflows. For other buffers, this method and
+        :meth:`collide` (every 120 passes outside graph capture) warn once per overflowing buffer.
 
         Returns:
             A dict that maps each buffer this pipeline allocates to a dict of ints:
