@@ -643,6 +643,10 @@ def run(example, args):
 
     Test, headless, benchmark, and noninteractive runs propagate failures to
     the caller so automated jobs retain their normal failure exit status.
+    A test run in a window is the one exception for ``test_post_step``: the
+    first failed assertion is logged, the simulation stops stepping and is
+    marked paused so the failing state stays on screen, and the assertion is
+    raised after the window closes. ``test_final`` is skipped in that case.
     """
     viewer = example.viewer
     example_class = type(example)
@@ -658,14 +662,17 @@ def run(example, args):
     if perform_test and not test_final:
         raise NotImplementedError("Examples must implement test_final() to run in test mode")
 
-    interactive = (
-        not perform_test
-        and not getattr(args, "headless", False)
+    windowed = (
+        not getattr(args, "headless", False)
         and not getattr(viewer, "_headless", False)
         and getattr(args, "benchmark", False) is False
         and not getattr(viewer, "benchmark", False)
         and (hasattr(viewer, "register_ui_callback") or hasattr(viewer, "_configure_example_browser"))
     )
+    interactive = windowed and not perform_test
+    # A windowed test run keeps the first failed per-step check on screen instead of raising it.
+    hold_failure = windowed and test_post_step
+    held_failure = None
     browser = _ExampleBrowser(viewer, args) if interactive else None
     _attach_example(viewer, example)
 
@@ -690,11 +697,20 @@ def run(example, args):
             continue
 
         try:
-            if viewer.should_step():
-                with wp.ScopedTimer("step", active=False):
-                    example.step()
-            if test_post_step:
-                example.test_post_step()
+            if held_failure is None:
+                if viewer.should_step():
+                    with wp.ScopedTimer("step", active=False):
+                        example.step()
+                try:
+                    if test_post_step:
+                        example.test_post_step()
+                except AssertionError as error:
+                    if not hold_failure:
+                        raise
+                    held_failure = error
+                    logger.error("Test check failed; the simulation is paused on the failing state", exc_info=True)
+                    if hasattr(viewer, "_paused"):
+                        viewer._paused = True
 
             with wp.ScopedTimer("render", active=False):
                 example.render()
@@ -707,6 +723,10 @@ def run(example, args):
             browser.report_error(error, module_path, phase="run")
 
         _throttle_render_fps(frame_start_time, render_fps)
+
+    if held_failure is not None:
+        viewer.close()
+        raise held_failure
 
     if perform_test:
         example.test_final()

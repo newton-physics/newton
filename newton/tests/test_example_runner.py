@@ -122,5 +122,105 @@ class TestExampleRunnerLifecycle(unittest.TestCase):
             newton.examples.run(example, args)
 
 
+class _WindowedViewer(_RecordingViewer):
+    """Stub of a windowed viewer that runs a fixed number of frames."""
+
+    def __init__(self, frames):
+        super().__init__()
+        self._frames = frames
+        self._paused = False
+
+    def register_ui_callback(self, *args, **kwargs):
+        pass
+
+    def is_running(self):
+        self._frames -= 1
+        return self._frames >= 0
+
+    def should_step(self):
+        return not self._paused
+
+
+class TestExampleRunnerFailedCheck(unittest.TestCase):
+    """Test how the runner reports a failed per-step test check."""
+
+    def _example(self, viewer, fail_on_step=3):
+        counts = {"step": 0, "render": 0, "final": 0}
+
+        def step():
+            counts["step"] += 1
+
+        def render():
+            counts["render"] += 1
+
+        def test_post_step():
+            if counts["step"] >= fail_on_step:
+                raise AssertionError("box fell through the floor")
+
+        def test_final():
+            counts["final"] += 1
+
+        example = SimpleNamespace(
+            viewer=viewer, step=step, render=render, test_post_step=test_post_step, test_final=test_final
+        )
+        return example, counts
+
+    def test_windowed_run_holds_failed_check_until_window_closes(self):
+        """Verify a windowed test run pauses on the failing state and raises after the window closes."""
+        viewer = _WindowedViewer(frames=8)
+        example, counts = self._example(viewer)
+        args = SimpleNamespace(test=True, headless=False, benchmark=False)
+
+        with self.assertLogs("newton.examples", level="ERROR"), self.assertRaisesRegex(AssertionError, "floor"):
+            newton.examples.run(example, args)
+
+        self.assertEqual(counts["step"], 3)
+        self.assertEqual(counts["render"], 8)
+        self.assertEqual(counts["final"], 0)
+        self.assertTrue(viewer._paused)
+        self.assertIn(("close",), viewer.calls)
+
+    def test_headless_run_raises_failed_check_immediately(self):
+        """Verify a headless test run still raises at the failing step."""
+        viewer = _WindowedViewer(frames=8)
+        example, counts = self._example(viewer)
+        args = SimpleNamespace(test=True, headless=True, benchmark=False)
+
+        with self.assertRaisesRegex(AssertionError, "floor"):
+            newton.examples.run(example, args)
+
+        self.assertEqual(counts["step"], 3)
+        self.assertEqual(counts["render"], 2)
+        self.assertFalse(viewer._paused)
+
+    def test_windowed_run_raises_assertion_from_step(self):
+        """Verify an assertion raised by step() is not held, only failed checks are."""
+        viewer = _WindowedViewer(frames=8)
+        example, counts = self._example(viewer, fail_on_step=99)
+
+        def step():
+            raise AssertionError("step failed")
+
+        example.step = step
+        args = SimpleNamespace(test=True, headless=False, benchmark=False)
+
+        with self.assertRaisesRegex(AssertionError, "step failed"):
+            newton.examples.run(example, args)
+
+        self.assertEqual(counts["render"], 0)
+        self.assertFalse(viewer._paused)
+
+    def test_windowed_run_without_failure_runs_final_check(self):
+        """Verify a passing windowed test run still calls the final check."""
+        viewer = _WindowedViewer(frames=4)
+        example, counts = self._example(viewer, fail_on_step=99)
+        args = SimpleNamespace(test=True, headless=False, benchmark=False)
+
+        newton.examples.run(example, args)
+
+        self.assertEqual(counts["step"], 4)
+        self.assertEqual(counts["final"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
