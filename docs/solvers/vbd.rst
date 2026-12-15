@@ -165,11 +165,7 @@ with the shape values (:ref:`vbd-energy-terms`). The Model Parameters table of
 
 Rigid constraint rows use the compliant ALM formulation: the authored
 stiffness is the physical stiffness of the row and the solver picks the
-metric :math:`\rho` itself (:ref:`vbd-rigid-joints`). The legacy AVBD path,
-deprecated in 1.6, has been removed together with its penalty-ramp controls,
-the hard-contact switch ``rigid_contact_hard``, and the hard/soft joint API
-(``vbd:joint_is_hard``, ``SolverVBD.set_joint_constraint_mode()``, and
-``SolverVBD.JointSlot``).
+metric :math:`\rho` itself (:ref:`vbd-rigid-joints`).
 
 Scene-authored settings
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -476,10 +472,7 @@ as compliant augmented-Lagrangian (ALM) rows. A row has a residual :math:`C`,
 a material stiffness :math:`k`, an internal metric :math:`\rho` that the solver
 sets when it initialises the row (once per step for joints, at every rigid
 contact detection for body-body contacts), and a multiplier :math:`\lambda`.
-With the deprecated ``rigid_avbd_alpha`` above zero the residual is stabilised
-to :math:`C - \alpha C_0`; the default under compliant ALM is zero, and the
-formulas below use that default. Its force along the row and the dual update
-after every iteration are
+The force along the row and the dual update after every iteration are
 
 .. math::
 
@@ -719,12 +712,22 @@ and :math:`\mu = \sqrt{\mathtt{soft\_contact\_mu}\;\mathtt{mu}_{\text{shape}}}`.
 The normal law is the plain
 quadratic penalty :math:`E = \tfrac{k}{2}(r - d)^2` for :math:`d < r`;
 ``rigid_soft_contact_use_log_barrier=True`` switches it to the self-contact
-barrier law. Damping and friction have the same form as for self-contact,
-written in world space (``compute_projected_isotropic_friction``): the damping force
-:math:`-k_d\,\dot d\,\mathbf{n}`, with :math:`\dot d =
-\mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}}/h` the normal rate of the point
-relative to the shape, acts only while the point approaches the shape.
-The friction force is :math:`-\mu\, f_n\,
+barrier law. The normal damper acts on the compression gained after touch.
+With current penetration :math:`C = r - d` and signed substep-start
+penetration :math:`C_{\text{start}} = C + \mathbf{n}\cdot\Delta\mathbf{x}_{\text{rel}}`,
+where :math:`\Delta\mathbf{x}_{\text{rel}}` is the point's displacement relative
+to the shape over the substep, the damping stroke is
+
+.. math::
+
+   \Delta C_d = \max\!\big(C - \max(C_{\text{start}}, 0),\, 0\big).
+
+The damping force is :math:`k_d\,(\Delta C_d/h)\,\mathbf{n}`. If the contact
+starts separated, the stroke excludes the motion that closes the initial gap.
+If the contact is already touching, the damper still uses the full closing
+displacement. Self-contact damping continues to use the gap rate described above.
+
+The friction force (``compute_projected_isotropic_friction``) is :math:`-\mu\, f_n\,
 f_1(\lVert\mathbf{u}_t\rVert)\,\hat{\mathbf{u}}_t`, with :math:`\mathbf{u}_t`
 the tangential slip of the point relative to the shape surface over the step.
 The force is distributed to the particles by their barycentric weights, and
@@ -799,9 +802,17 @@ onto the disk of radius :math:`\mu_{\text{roll}} f_n`, with the pair's
 :attr:`~newton.ModelBuilder.ShapeConfig.mu_rolling` [m], each the geometric
 mean of the two shapes' values, so a zero on either shape removes that
 resistance for the pair. Each bound only acts on contacts whose
-:class:`~newton.ShapeFrictionMode` enables it. Damping is
-:math:`-k_d\,(\mathbf{n}\cdot\mathbf{v}_{\text{rel}})\,\mathbf{n}` while the row
-carries load and the bodies approach.
+:class:`~newton.ShapeFrictionMode` enables it.
+
+While the row carries load, the normal damping force is
+:math:`k_d\,(\Delta C_d/h)\,\mathbf{n}`, using the same clipped stroke
+:math:`\Delta C_d = \max(C - \max(C_{\text{start}}, 0), 0)` as for rigid-soft
+contact. Both :math:`C` and :math:`C_{\text{start}}` are geometric penetrations
+computed from the support points with the same contact normal and thicknesses.
+Any stabilization offset affects the elastic row and leaves the damping stroke
+unchanged. Contacts already touching at substep start still use the full closing
+displacement, and contacts that start separated are damped only after touch.
+
 The multipliers start from zero in
 every step unless ``rigid_contact_history=True`` warm-starts them from the
 matched contacts of the previous step.
