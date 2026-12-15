@@ -4,6 +4,7 @@
 """Exercise large-world Steel contact and standalone joint paths."""
 
 import unittest
+from itertools import pairwise
 from unittest.mock import patch
 
 import numpy as np
@@ -1177,6 +1178,44 @@ class TestSteelLargeWorld(unittest.TestCase):
                 first, second = m.state(), m.state()
                 solver.step(first, second, None, None, 1 / 480)
                 np.testing.assert_allclose(second.body_qd.numpy(), 0.0, atol=1.0e-5)
+
+    def test_batched_tree_closures(self):
+        """Preserve ordered reactions through shared ancestors, including a disabled closure."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        closures = []
+        for _ in range(2):
+            links = [b.add_link() for _ in range(6)]
+            for link in links:
+                b.add_shape_sphere(link, radius=0.1)
+            joints = [b.add_joint_free(child=links[0])]
+            for parent, child in pairwise(links):
+                joints.append(b.add_joint_revolute(parent, child, axis=(0.0, 0.0, 1.0)))
+                if child != links[1]:
+                    closures.append((links[0], child))
+            b.add_articulation(joints)
+        for i, (a, c) in enumerate(closures):
+            axes = [b.JointDofConfig(axis=(0.0, 0.0, 1.0), target_kd=0.5)] if i == 2 else []
+            b.add_joint_d6(a, c, angular_axes=axes, enabled=i != 1)
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                m = b.finalize(device=device)
+                solver = SolverSteel(m, articulated_contact_response="propagation", local_d6=True, iterations=2)
+                first, batched, serial = m.state(), m.state(), m.state()
+                load = np.zeros((m.body_count, 6), dtype=np.float32)
+                load[:, 5] = np.arange(m.body_count)
+                first.body_f.assign(load)
+                solver.step(first, batched, None, None, 1 / 480)
+                local = solver._local_joints
+                self.assertEqual(len(local.schedule), 1)
+                start, width, trees, colors = local.schedule[0]
+                self.assertEqual((width, colors), (2, 4))
+                # Propagate each color separately as the numerical reference.
+                local.schedule = [(start + i * width, width, trees, 1) for i in range(colors)]
+                solver.step(first, serial, None, None, 1 / 480)
+                for field in ("body_q", "body_qd", "joint_q", "joint_qd"):
+                    np.testing.assert_allclose(
+                        getattr(batched, field).numpy(), getattr(serial, field).numpy(), atol=2e-6, rtol=1e-5
+                    )
 
     def test_tree_closure(self):
         # Lock the inner rotation in a two-link chain. The joint reaction cannot

@@ -346,7 +346,9 @@ def _refine(
     scratch: wp.array3d[float],
     projected: wp.array2d[float],
     blocks: wp.array[_Block],
+    runs: wp.array[wp.vec3i],
     responses: wp.array3d[wp.spatial_vector],
+    cross: wp.array3d[wp.spatial_vector],
 ):
     # Each direction has its own workspace. Closures on the same tree
     # share it in sequence, independent trees use disjoint indices.
@@ -376,6 +378,15 @@ def _refine(
         )
         responses[k, r, 0] = _spatial_row(scratch[r], b.parent)
         responses[k, r, 1] = _spatial_row(scratch[r], b.child)
+        # The same tree pass also gives the motion at every subsequent closure.
+        if runs:
+            i = items[k]
+            width = runs[i][0]
+            for h in range(1, runs[i][1]):
+                other = blocks[i + width * h]
+                if other.child >= 0:
+                    cross[runs[i][2] + h - 1, 0, r] = _spatial_row(scratch[r], other.parent)
+                    cross[runs[i][2] + h - 1, 1, r] = _spatial_row(scratch[r], other.child)
 
 
 @wp.kernel
@@ -523,7 +534,7 @@ def _apply(
 
 
 @cache
-def _get_solve_kernel(min_locked: int):
+def _get_solve_kernel(min_locked: int, closures: bool = False):
     """Skip drive and limit code for rows locked on every joint in the batch."""
 
     @wp.kernel(module="unique", enable_backward=False, module_options=WARP_DETERMINISM_OFF)
@@ -550,6 +561,9 @@ def _get_solve_kernel(min_locked: int):
         velocity: wp.array2d[float],
         impulses: wp.array2d[float],
         accumulated: wp.array[wp.spatial_vector],
+        loop_runs: wp.array[wp.vec3i],
+        cross: wp.array3d[wp.spatial_vector],
+        changes: wp.array[wp.spatial_vector],
     ):
         first = start + wp.tid()
         end = stop
@@ -564,6 +578,18 @@ def _get_solve_kernel(min_locked: int):
                 continue
             va = _load(b.parent, velocity)
             vb = _load(b.child, velocity)
+            if wp.static(closures):
+                # Keep the original body velocities until the combined tree pass.
+                # Each lane visits one tree and owns all of its changes.
+                base_a = va
+                base_b = vb
+                for j in range(first, i, stride):
+                    if blocks[j].child >= 0:
+                        slot = loop_runs[j][2] + (i - j) // stride - 1
+                        prior_delta = changes[j]
+                        for r in range(6):
+                            va += cross[slot, 0, r] * prior_delta[r]
+                            vb += cross[slot, 1, r] * prior_delta[r]
             delta = wp.spatial_vector()
             previous = accumulated[i]
             # Scalar stops on the free axes. The locked block corrects their coupled motion.
@@ -653,6 +679,10 @@ def _get_solve_kernel(min_locked: int):
                     va += b.ra[r] * val
                     vb += b.rb[r] * val
             accumulated[i] = previous
+            if wp.static(closures):
+                changes[i] = delta
+                va = base_a
+                vb = base_b
             _apply(b.parent, va, wp.transpose(b.ja) * delta, velocity, impulses)
             _apply(b.child, vb, wp.transpose(b.jb) * delta, velocity, impulses)
 
@@ -762,6 +792,37 @@ class LocalD6:
             )
             if len(runs) < len(groups):
                 self.fused = [(start, width, {}, count) for start, width, count in runs]
+        self.cross = self.changes = self.loop_runs = None
+        loops = {}
+        for i, idx in enumerate(ordered):
+            a, b = pairs[idx]
+            if a >= 0 and owner[a] == owner[b]:
+                loops.setdefault(int(owner[b]), []).append(i)
+        if loops:
+            # A closure retains its tree through rebind. A unique negative ID
+            # for every other joint prevents merging across its color.
+            lanes = [-i - 1 for i in ordered]
+            for tree, members in loops.items():
+                for slot in members:
+                    lanes[slot] = tree
+            batches = island_color_runs(
+                (lanes[start : start + count] for start, count, _, _ in self.schedule), max_colors=4
+            )
+            if len(batches) < len(self.schedule):
+                trees_by_start = {start: trees for start, _, trees, _ in self.schedule}
+                self.schedule = [(start, width, trees_by_start[start], n) for start, width, n in batches]
+                self.closure_kernel = _get_solve_kernel(6 - max_axes, True)
+                # Store six responses at both endpoints for each forward pair.
+                runs = [(0, 0, 0)] * len(ordered)
+                pair_count = 0
+                for start, width, colors in batches:
+                    for j in range(width * (colors - 1)):
+                        remaining = colors - j // width
+                        runs[start + j] = (width, remaining, pair_count)
+                        pair_count += remaining - 1
+                self.loop_runs = wp.array(runs, dtype=wp.vec3i, device=m.device)
+                self.cross = wp.empty((pair_count, 2, 6), dtype=wp.spatial_vector, device=m.device)
+                self.changes = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
         self.offsets = self.candidates = None
         if targets:
             offsets = [0]
@@ -772,11 +833,6 @@ class LocalD6:
                 offsets.append(len(candidates))
             self.offsets = wp.array(offsets, dtype=int, device=m.device)
             self.candidates = wp.array(candidates, dtype=int, device=m.device)
-        loops = {}
-        for i, idx in enumerate(ordered):
-            a, b = pairs[idx]
-            if a >= 0 and owner[a] == owner[b]:
-                loops.setdefault(int(owner[b]), []).append(i)
         self.loop_count = len(loops)
         if loops:
             offsets = [0]
@@ -847,7 +903,10 @@ class LocalD6:
         if endpoints is None:
             return None
         self.runs.build(
-            self.joints, m.joint_parent, m.joint_child, ((start, count) for start, count, _, _ in self.schedule)
+            self.joints,
+            m.joint_parent,
+            m.joint_child,
+            ((start, count * colors) for start, count, _, colors in self.schedule),
         )
         return self.accepted
 
@@ -929,8 +988,9 @@ class LocalD6:
                     self.scratch,
                     self.projected,
                     self.blocks,
+                    self.loop_runs,
                 ],
-                outputs=[self.responses],
+                outputs=[self.responses, self.cross],
                 device=m.device,
             )
             wp.launch(
@@ -1025,20 +1085,22 @@ class LocalD6:
         schedule = self.fused or self.schedule
         backward = reverse and self.mirror
         for index, (offset, count, trees, colors) in enumerate(reversed(schedule) if backward else schedule):
-            stride = 1 if self.runs is not None else count
+            closures = colors > 1 and self.cross is not None
+            runs = None if closures else self.runs
+            stride = 1 if runs is not None else count
             start, stop = offset, offset + count * colors
             if backward and colors > 1:
                 start, stop, stride = stop - count, start - 1, -count
             wp.launch(
-                self.solve_kernel,
+                self.closure_kernel if closures else self.solve_kernel,
                 dim=count,
                 block_dim=32,
                 inputs=[
                     start,
                     stop,
                     stride,
-                    self.runs.keys if self.runs is not None else None,
-                    self.runs.order if self.runs is not None else None,
+                    runs.keys if runs is not None else None,
+                    runs.order if runs is not None else None,
                     self.blocks,
                     m.joint_limit_lower,
                     m.joint_limit_upper,
@@ -1056,6 +1118,9 @@ class LocalD6:
                     s._propagation_body_qd,
                     s._propagation_body_impulses,
                     self.accumulated,
+                    self.loop_runs,
+                    self.cross,
+                    self.changes,
                 ],
                 device=m.device,
             )

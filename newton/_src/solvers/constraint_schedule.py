@@ -31,13 +31,14 @@ def color_constraints(resources: Iterable[Iterable[int]]) -> list[list[int]]:
     return groups
 
 
-def island_color_runs(colors: Iterable[Iterable[int]]) -> list[tuple[int, int, int]]:
+def island_color_runs(colors: Iterable[Iterable[int]], *, max_colors: int | None = None) -> list[tuple[int, int, int]]:
     """Group consecutive colors with the same independent islands in the same lanes.
 
     Each color supplies the island ID per work item in execution order.
     Return (first item, lane count, color count) for each launch. A lane
     walks its colors at a stride of lane count without a global barrier.
     Multiple lanes for one island require a barrier after that color.
+    Set max_colors to bound per-launch workspace for dependent colors.
     """
     runs = []
     previous = None
@@ -46,7 +47,7 @@ def island_color_runs(colors: Iterable[Iterable[int]]) -> list[tuple[int, int, i
         lanes = tuple(color)
         if not lanes:
             continue
-        if lanes == previous:
+        if lanes == previous and (max_colors is None or runs[-1][2] < max_colors):
             start, width, count = runs[-1]
             runs[-1] = (start, width, count + 1)
         else:

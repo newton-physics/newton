@@ -49,6 +49,7 @@ class TestSolverScheduling(unittest.TestCase):
         colors = [(1, 2), (1, 2), (2, 1), (1, 1), (1, 1), (1,), (1,), (1,)]
         self.assertEqual(island_color_runs(colors), [(0, 2, 2), (4, 2, 1), (6, 2, 1), (8, 2, 1), (10, 1, 3)])
         self.assertEqual(island_color_runs([]), [])
+        self.assertEqual(island_color_runs([[1, 2]] * 5, max_colors=4), [(0, 2, 4), (8, 2, 1)])
 
     def test_world_row_schedule(self):
         """Replay with changing counts, unassigned elements and empty worlds."""
