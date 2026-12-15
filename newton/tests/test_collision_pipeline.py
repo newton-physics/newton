@@ -5015,6 +5015,49 @@ for broad_phase in ("explicit", "nxn", "sap"):
     )
 
 
+def test_explicit_warp_convex_launch_uses_collision_pairs(test, device):
+    """Launch the unsplit warp kernel only for a non-plane pair with a warp-sized collision hull."""
+    builder = newton.ModelBuilder()
+    plane = builder.add_ground_plane()
+    large_mesh = newton.Mesh.create_sphere(0.4, num_latitudes=8, num_longitudes=16)
+    large_body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.2)))
+    large_hull = builder.add_shape_convex_hull(large_body, mesh=large_mesh)
+    box_mesh = newton.Mesh.create_box(0.3, duplicate_vertices=False, compute_inertia=False)
+    vertices = box_mesh.vertices[box_mesh.indices]
+    small_mesh = newton.Mesh(vertices, np.arange(len(vertices), dtype=np.int32))
+    small_body = builder.add_body(xform=wp.transform(wp.vec3(0.1, 0.0, 0.2)))
+    small_hull = builder.add_shape_convex_hull(small_body, mesh=small_mesh)
+    box_body = builder.add_body(xform=wp.transform(wp.vec3(0.2, 0.0, 0.2)))
+    box = builder.add_shape_box(box_body, hx=0.3, hy=0.3, hz=0.3)
+    model = builder.finalize(device=device)
+    state = model.state()
+
+    for pair, use_warp in (((plane, large_hull), False), ((small_hull, box), False), ((large_hull, box), True)):
+        with test.subTest(pair=pair):
+            pipeline = newton.CollisionPipeline(
+                model, broad_phase="explicit", shape_pairs_filtered=wp.array([pair], dtype=wp.vec2i, device=device)
+            )
+            test.assertEqual(pipeline.narrow_phase._warp_convex_pairs, use_warp)
+            test.assertEqual(pipeline.narrow_phase._split_refine_stream is not None, use_warp)
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            eager_count = int(contacts.rigid_contact_count.numpy()[0])
+            test.assertGreater(eager_count, 0)
+            with wp.ScopedCapture(device=device) as capture:
+                pipeline.collide(state, contacts)
+            wp.capture_launch(capture.graph)
+            test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), eager_count)
+
+
+add_function_test(
+    TestDeterministicPipeline,
+    "test_explicit_warp_convex_launch_uses_collision_pairs",
+    test_explicit_warp_convex_launch_uses_collision_pairs,
+    devices=get_cuda_test_devices(),
+    check_output=False,
+)
+
+
 def test_split_gjk_mpr_matches_fused_under_graph_capture(test, device):
     """Match fused convex contacts when replaying the split work queues."""
     builder = newton.ModelBuilder()
