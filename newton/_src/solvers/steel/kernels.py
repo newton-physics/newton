@@ -988,36 +988,33 @@ def jcalc_integrate(
 
 
 @wp.func
-def compute_link_kinematics(
-    i: int,
+def compute_link_kinematics_values(
     parent: int,
     child: int,
     parent_v_s: wp.spatial_vector,
     parent_a_s: wp.spatial_vector,
     origin: wp.vec3,
-    root_joint: int,
-    joint_type: wp.array[int],
-    joint_q_start: wp.array[int],
-    joint_qd_start: wp.array[int],
+    is_root: bool,
+    type: int,
+    q_start: int,
+    qd_start: int,
+    lin_axis_count: int,
+    ang_axis_count: int,
+    X_pj: wp.transform,
     joint_q: wp.array[float],
     joint_qd: wp.array[float],
     joint_axis: wp.array[wp.vec3],
-    joint_dof_dim: wp.array2d[int],
     body_q: wp.array[wp.transform],
     body_q_com: wp.array[wp.transform],
-    joint_X_p: wp.array[wp.transform],
     # outputs
     joint_S_s: wp.array[wp.spatial_vector],
     body_v_s: wp.array[wp.spatial_vector],
     body_a_s: wp.array[wp.spatial_vector],
 ):
-    type = joint_type[i]
-    q_start = joint_q_start[i]
-    qd_start = joint_qd_start[i]
+    """Propagate a link's velocity and acceleration across its joint, with the joint's model data passed by value.
 
-    X_pj = joint_X_p[i]
-    # X_cj = joint_X_c[i]
-
+    ``is_root`` marks the articulation's first joint. The per-articulation and shared-layout kernels both call this.
+    """
     # parent anchor frame in world space
     X_wpj = X_pj
     if parent >= 0:
@@ -1029,8 +1026,6 @@ def compute_link_kinematics(
     )
 
     # compute motion subspace and velocity across the joint (also stores S_s to global memory)
-    lin_axis_count = joint_dof_dim[i, 0]
-    ang_axis_count = joint_dof_dim[i, 1]
     X_sc = X_wpj_local
     free_like = type == JointType.FREE or type == JointType.DISTANCE
     if free_like:
@@ -1038,9 +1033,9 @@ def compute_link_kinematics(
         # rotation columns pivot about the child COM. For an articulation's root that point is the
         # solve origin; for any other FREE joint (a second root, or one below a body) it is not, and
         # pivoting about the origin would read the linear coordinate as the velocity of the origin.
-        # ``root_joint`` is the articulation's first joint, whose child COM is the origin: skip its load.
+        # The articulation's root joint's child COM is the origin: skip its load.
         pivot = wp.vec3()
-        if i != root_joint:
+        if not is_root:
             pivot = wp.transform_get_translation(body_q_com[child]) - origin
         X_sc = wp.transform(pivot, wp.transform_get_rotation(X_wpj_local))
     v_j_s, c_app_s = jcalc_motion(
@@ -1076,6 +1071,55 @@ def compute_link_kinematics(
     body_v_s[child] = v_s
     body_a_s[child] = a_s
     return v_s, a_s
+
+
+@wp.func
+def compute_link_kinematics(
+    i: int,
+    parent: int,
+    child: int,
+    parent_v_s: wp.spatial_vector,
+    parent_a_s: wp.spatial_vector,
+    origin: wp.vec3,
+    root_joint: int,
+    joint_type: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_axis: wp.array[wp.vec3],
+    joint_dof_dim: wp.array2d[int],
+    body_q: wp.array[wp.transform],
+    body_q_com: wp.array[wp.transform],
+    joint_X_p: wp.array[wp.transform],
+    # outputs
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_v_s: wp.array[wp.spatial_vector],
+    body_a_s: wp.array[wp.spatial_vector],
+):
+    """:func:`compute_link_kinematics_values` with joint ``i``'s model data read from the model arrays."""
+    return compute_link_kinematics_values(
+        parent,
+        child,
+        parent_v_s,
+        parent_a_s,
+        origin,
+        i == root_joint,
+        joint_type[i],
+        joint_q_start[i],
+        joint_qd_start[i],
+        joint_dof_dim[i, 0],
+        joint_dof_dim[i, 1],
+        joint_X_p[i],
+        joint_q,
+        joint_qd,
+        joint_axis,
+        body_q,
+        body_q_com,
+        joint_S_s,
+        body_v_s,
+        body_a_s,
+    )
 
 
 @wp.func
@@ -1128,6 +1172,79 @@ def write_body_dynamics(
 
 
 @wp.func
+def compute_link_velocity_values(
+    parent: int,
+    child: int,
+    parent_v_s: wp.spatial_vector,
+    parent_a_s: wp.spatial_vector,
+    origin: wp.vec3,
+    is_root: bool,
+    gravity: wp.vec3,
+    type: int,
+    q_start: int,
+    qd_start: int,
+    lin_axis_count: int,
+    ang_axis_count: int,
+    X_pj: wp.transform,
+    mass: float,
+    inertia: wp.mat33,
+    write_body_inertia: int,
+    write_body_inertia_terms: int,
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    joint_axis: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    body_q_com: wp.array[wp.transform],
+    # outputs
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_I_s: wp.array[wp.spatial_matrix],
+    body_inertia_terms: wp.array2d[float],
+    body_v_s: wp.array[wp.spatial_vector],
+    body_f_s: wp.array[wp.spatial_vector],
+    body_a_s: wp.array[wp.spatial_vector],
+):
+    """:func:`compute_link_kinematics_values`, then :func:`write_body_dynamics` with mass and inertia by value."""
+    v_s, a_s = compute_link_kinematics_values(
+        parent,
+        child,
+        parent_v_s,
+        parent_a_s,
+        origin,
+        is_root,
+        type,
+        q_start,
+        qd_start,
+        lin_axis_count,
+        ang_axis_count,
+        X_pj,
+        joint_q,
+        joint_qd,
+        joint_axis,
+        body_q,
+        body_q_com,
+        joint_S_s,
+        body_v_s,
+        body_a_s,
+    )
+    write_body_dynamics(
+        child,
+        origin,
+        gravity,
+        body_q_com[child],
+        mass,
+        inertia,
+        v_s,
+        a_s,
+        write_body_inertia,
+        write_body_inertia_terms,
+        body_I_s,
+        body_inertia_terms,
+        body_f_s,
+    )
+    return v_s, a_s
+
+
+@wp.func
 def compute_link_velocity(
     i: int,
     parent: int,
@@ -1159,45 +1276,37 @@ def compute_link_velocity(
     body_f_s: wp.array[wp.spatial_vector],
     body_a_s: wp.array[wp.spatial_vector],
 ):
-    v_s, a_s = compute_link_kinematics(
-        i,
+    """:func:`compute_link_velocity_values` with joint ``i``'s and its child's model data read from the model arrays."""
+    return compute_link_velocity_values(
         parent,
         child,
         parent_v_s,
         parent_a_s,
         origin,
-        root_joint,
-        joint_type,
-        joint_q_start,
-        joint_qd_start,
+        i == root_joint,
+        gravity,
+        joint_type[i],
+        joint_q_start[i],
+        joint_qd_start[i],
+        joint_dof_dim[i, 0],
+        joint_dof_dim[i, 1],
+        joint_X_p[i],
+        body_mass[child],
+        body_inertia[child],
+        write_body_inertia,
+        write_body_inertia_terms,
         joint_q,
         joint_qd,
         joint_axis,
-        joint_dof_dim,
         body_q,
         body_q_com,
-        joint_X_p,
         joint_S_s,
-        body_v_s,
-        body_a_s,
-    )
-
-    write_body_dynamics(
-        child,
-        origin,
-        gravity,
-        body_q_com[child],
-        body_mass[child],
-        body_inertia[child],
-        v_s,
-        a_s,
-        write_body_inertia,
-        write_body_inertia_terms,
         body_I_s,
         body_inertia_terms,
+        body_v_s,
         body_f_s,
+        body_a_s,
     )
-    return v_s, a_s
 
 
 @wp.kernel(module=_KINEMATICS_KERNEL_MODULE, enable_backward=False)
@@ -1476,59 +1585,6 @@ def compute_link_transform_at(
 
 
 @wp.func
-def compute_link_kinematics_values(
-    parent: int,
-    child: int,
-    parent_v_s: wp.spatial_vector,
-    parent_a_s: wp.spatial_vector,
-    origin: wp.vec3,
-    type: int,
-    q_start: int,
-    qd_start: int,
-    lin_axis_count: int,
-    ang_axis_count: int,
-    X_pj: wp.transform,
-    joint_q: wp.array[float],
-    joint_qd: wp.array[float],
-    joint_axis: wp.array[wp.vec3],
-    body_q: wp.array[wp.transform],
-    # outputs
-    joint_S_s: wp.array[wp.spatial_vector],
-    body_v_s: wp.array[wp.spatial_vector],
-    body_a_s: wp.array[wp.spatial_vector],
-):
-    """:func:`compute_link_kinematics` with the joint's model data passed by value."""
-    X_wpj = X_pj
-    if parent >= 0:
-        X_wp = body_q[parent]
-        X_wpj = X_wp * X_wpj
-    X_wpj_local = wp.transform(
-        wp.transform_get_translation(X_wpj) - origin,
-        wp.transform_get_rotation(X_wpj),
-    )
-    X_sc = X_wpj_local
-    if type == JointType.FREE or type == JointType.DISTANCE:
-        X_sc = wp.transform(wp.vec3(), wp.transform_get_rotation(X_wpj_local))
-    v_j_s, c_app_s = jcalc_motion(
-        type,
-        joint_axis,
-        joint_q,
-        lin_axis_count,
-        ang_axis_count,
-        X_sc,
-        joint_qd,
-        q_start,
-        qd_start,
-        joint_S_s,
-    )
-    v_s = parent_v_s + v_j_s
-    a_s = parent_a_s + spatial_cross(v_s, v_j_s) + c_app_s
-    body_v_s[child] = v_s
-    body_a_s[child] = a_s
-    return v_s, a_s
-
-
-@wp.func
 def shared_joint_frame_index(k: int, joint_base: int, source_joint: int):
     """Return the parent-frame index of template joint ``k``: the copy's own root frame, else the source's joint ``k``."""
     if k == 0:
@@ -1731,6 +1787,7 @@ def eval_rigid_fk_kinematics_shared(
             parent_v_s,
             parent_a_s,
             origin,
+            k == 0,
             t_joint_type[k],
             t_joint_q_start[k] + q_base,
             t_joint_qd_start[k] + qd_base,
@@ -1741,6 +1798,7 @@ def eval_rigid_fk_kinematics_shared(
             joint_qd,
             joint_axis,
             body_q,
+            body_q_com,
             joint_S_s,
             body_v_s,
             body_a_s,
@@ -2102,76 +2160,6 @@ def _get_tree_fk_kernel(lanes: int, mode: str):
     return tree_fk_id
 
 
-@wp.func
-def compute_link_velocity_values(
-    parent: int,
-    child: int,
-    parent_v_s: wp.spatial_vector,
-    parent_a_s: wp.spatial_vector,
-    origin: wp.vec3,
-    gravity: wp.vec3,
-    type: int,
-    q_start: int,
-    qd_start: int,
-    lin_axis_count: int,
-    ang_axis_count: int,
-    X_pj: wp.transform,
-    mass: float,
-    inertia: wp.mat33,
-    write_body_inertia: int,
-    write_body_inertia_terms: int,
-    joint_q: wp.array[float],
-    joint_qd: wp.array[float],
-    joint_axis: wp.array[wp.vec3],
-    body_q: wp.array[wp.transform],
-    body_q_com: wp.array[wp.transform],
-    # outputs
-    joint_S_s: wp.array[wp.spatial_vector],
-    body_I_s: wp.array[wp.spatial_matrix],
-    body_inertia_terms: wp.array2d[float],
-    body_v_s: wp.array[wp.spatial_vector],
-    body_f_s: wp.array[wp.spatial_vector],
-    body_a_s: wp.array[wp.spatial_vector],
-):
-    """:func:`compute_link_velocity` with the joint's and body's model data passed by value."""
-    v_s, a_s = compute_link_kinematics_values(
-        parent,
-        child,
-        parent_v_s,
-        parent_a_s,
-        origin,
-        type,
-        q_start,
-        qd_start,
-        lin_axis_count,
-        ang_axis_count,
-        X_pj,
-        joint_q,
-        joint_qd,
-        joint_axis,
-        body_q,
-        joint_S_s,
-        body_v_s,
-        body_a_s,
-    )
-    write_body_dynamics(
-        child,
-        origin,
-        gravity,
-        body_q_com[child],
-        mass,
-        inertia,
-        v_s,
-        a_s,
-        write_body_inertia,
-        write_body_inertia_terms,
-        body_I_s,
-        body_inertia_terms,
-        body_f_s,
-    )
-    return v_s, a_s
-
-
 @cache
 def _get_tree_fk_id_shared_kernel(lanes: int):
     """Build the ``"id"`` traversal of :func:`_get_tree_fk_kernel` for articulations that all share one layout.
@@ -2334,6 +2322,7 @@ def _get_tree_fk_id_shared_kernel(lanes: int):
                             parent_v_s,
                             parent_a_s,
                             origin,
+                            k == 0,
                             gravity_s,
                             t_joint_type[k],
                             t_joint_q_start[k] + q_base,

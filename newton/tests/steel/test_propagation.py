@@ -2850,7 +2850,8 @@ def _build_looped_fingers(device="cpu", *, worlds=2, free_root=False):
     Each finger starts with a BALL joint, so the tree has 1- and 3-DOF joints. Neighbouring fingertips are
     joined by BALL closures and the last tip to the palm by a REVOLUTE closure. The closure anchors need
     not coincide: the tests compare single passes, not trajectories. The palm hangs from a REVOLUTE
-    joint, or with ``free_root`` from a FREE joint; the worlds are spaced apart either way.
+    joint; with ``free_root`` the palm and the first finger hang from FREE joints instead. The worlds are
+    spaced apart either way.
     """
     template = newton.ModelBuilder(gravity=(0.7, -1.2, -9.1))
     inertia = wp.mat33(0.3, 0.02, 0.01, 0.02, 0.4, 0.03, 0.01, 0.03, 0.5)
@@ -2875,7 +2876,9 @@ def _build_looped_fingers(device="cpu", *, worlds=2, free_root=False):
         for level in range(3):
             child = template.add_link(mass=0.5 + 0.1 * level, inertia=inertia, com=wp.vec3(0.02, 0.01, -0.03))
             xform = wp.transform(wp.vec3(0.05, 0.04 * finger, 0.08), wp.quat_rpy(0.1, -0.2, 0.05))
-            if level == 0:
+            if level == 0 and free_root and finger == 0:
+                joints.append(template.add_joint_free(parent=parent, child=child, parent_xform=xform))
+            elif level == 0:
                 joints.append(template.add_joint_ball(parent=parent, child=child, parent_xform=xform))
             else:
                 joints.append(
@@ -3395,7 +3398,8 @@ def test_shared_model_matches_per_articulation_bitwise(test, device):
     """Match the per-articulation forward kinematics and inverse dynamics bit for bit.
 
     The worlds are spaced apart, so the copies' root frames differ (REVOLUTE root) or their replicated root
-    positions do (FREE root); the serial and the tree traversal both read the first articulation's model data by default.
+    positions do (FREE root, which also hangs a finger from a non-root FREE joint); the serial and the tree
+    traversal both read the first articulation's model data by default.
     """
     for free_root, parallel in itertools.product((False, True), _shared_model_variants(device)):
         with test.subTest(free_root=free_root, parallel_tree=parallel):
