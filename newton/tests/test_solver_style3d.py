@@ -10,8 +10,12 @@ import warp as wp
 
 import newton
 from newton import NewtonDeprecationWarning
+from newton._src.solvers.style3d import contact as contact_kernels
+from newton._src.solvers.style3d import kernels as style3d_kernels
 from newton._src.solvers.style3d.affine_body import AffineBody
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
+from newton._src.solvers.style3d.collision import Collision
+from newton._src.solvers.style3d.collision import kernels as collision_kernels
 from newton._src.solvers.style3d.linear_solver import PcgSolver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -320,6 +324,70 @@ def test_high_valence_pd_matrix(test, device):
 
 
 class TestSolverStyle3D(unittest.TestCase):
+    @mock.patch.object(Collision, "_BROAD_PHASE_BUFFER_ROWS", 64)
+    def test_deterministic_kernel_options(self):
+        """Restore deterministic options through steps with increased candidate capacity."""
+        builder = newton.ModelBuilder()
+        newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+        newton.solvers.style3d.add_cloth_grid(
+            builder,
+            pos=(0.0, 0.0, 0.0),
+            rot=wp.quat_identity(),
+            vel=(0.0, 0.0, 0.0),
+            dim_x=1,
+            dim_y=1,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+        )
+        model = builder.finalize(device="cpu")
+        config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
+        solver = newton.solvers.SolverStyle3D(
+            model,
+            config=config,
+            dynamics=newton.solvers.SolverStyle3D.Dynamics.ALL,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
+        )
+
+        expected_records = 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
+        module_record_bounds = (
+            (style3d_kernels, 0),
+            (contact_kernels, 0),
+            (collision_kernels.eval_body_contact_kernel.module, 0),
+            (collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
+            (collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
+            (collision_kernels.solve_untangling_kernel.module, expected_records),
+        )
+        for module, record_bound in module_record_bounds:
+            options = wp.get_module_options(module=module)
+            self.assertEqual(options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
+            self.assertEqual(options["deterministic_max_records"], record_bound)
+        for candidates in (
+            solver.collision.broad_phase_vf,
+            solver.collision.broad_phase_ee,
+            solver.collision.broad_phase_ef,
+        ):
+            self.assertEqual(candidates.shape[0], Collision._BROAD_PHASE_BUFFER_ROWS)
+
+        default_solver = newton.solvers.SolverStyle3D(
+            model, config=config, deterministic=wp.DeterministicMode.NOT_GUARANTEED
+        )
+        contacts = newton.CollisionPipeline(model).contacts()
+        control = model.control()
+        default_state_in, default_state_out = model.state(), model.state()
+        default_solver.step(default_state_in, default_state_out, control, contacts, 1.0 / 60.0)
+        for module, _ in module_record_bounds:
+            options = wp.get_module_options(module=module)
+            self.assertEqual(options["deterministic"], wp.DeterministicMode.NOT_GUARANTEED)
+            self.assertEqual(options["deterministic_max_records"], 0)
+
+        state_in, state_out = model.state(), model.state()
+        solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+        for module, record_bound in module_record_bounds:
+            options = wp.get_module_options(module=module)
+            self.assertEqual(options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
+            self.assertEqual(options["deterministic_max_records"], record_bound)
+
     def test_capacity_matches_repeated_vertex_assembly(self):
         """Count self-target slots from repeated stencil positions as the kernels do."""
         self.assertEqual(_compute_max_neighbors(0, [], []), 0)
