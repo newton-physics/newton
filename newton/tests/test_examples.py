@@ -930,7 +930,27 @@ add_example_test(
 
 
 class TestClothExamples(unittest.TestCase):
-    pass
+    def test_cloth_hanging_width_and_height_mapping(self):
+        """Verify the cloth_hanging grid spans the requested width across the pinned edge and height along the cloth."""
+        from newton.examples.cloth.example_cloth_hanging import Example  # noqa: PLC0415
+
+        args = SimpleNamespace(solver="vbd", width=12, height=24)
+        with wp.ScopedDevice("cpu"):
+            example = Example(ViewerNull(num_frames=0), args)
+            positions = example.state_0.particle_q.numpy()
+        span_x = positions[:, 0].max() - positions[:, 0].min()
+        span_y = positions[:, 1].max() - positions[:, 1].min()
+        np.testing.assert_allclose(span_x / span_y, args.width / args.height, rtol=1.0e-5)
+        np.testing.assert_allclose(span_x / args.width, span_y / args.height, rtol=1.0e-5)
+
+    def test_cloth_hanging_defaults_reach_the_ground(self):
+        """Verify the default cloth_hanging cloth is long enough to reach the ground."""
+        from newton.examples.cloth.example_cloth_hanging import Example  # noqa: PLC0415
+
+        args = Example.create_parser().parse_args([])
+        self.assertEqual((args.width, args.height), (32, 64))
+        # The cloth hangs from z=4 m, so its length has to span at least that far.
+        self.assertGreaterEqual(args.height * 0.1, 4.0)
 
 
 add_example_test(
