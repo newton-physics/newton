@@ -2403,6 +2403,22 @@ def test_momentum_chain_keeps_accuracy_at_intermediate_budgets(test, device):
             test.assertLess(np.abs(J @ v[: len(entry)]).max(), 2.0e-5)
 
 
+def test_idle_velocity_limit_row_keeps_a_sparse_momentum_solve(test, device):
+    """A velocity-limit row that never projects leaves independent three-slider drives bitwise unchanged.
+
+    The rebuild never sums velocity-limit rows, so a limit spanning the world does not make its response dense.
+    """
+    for drives in (16, 17):
+        J = np.kron(np.eye(drives), _CHAIN_J)
+        mass = np.tile([2.0, 2.0, 0.5], drives)
+        entry = np.tile([5.0, 0.0, 6.0], drives)
+        with test.subTest(drives=drives):
+            v, impulses = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=False)
+            v_limit, impulses_limit = _solve_momentum_chain(device, mass, entry, 60, J=J, velocity_limit=True)
+            np.testing.assert_array_equal(v_limit, v)
+            np.testing.assert_array_equal(impulses_limit, impulses)
+
+
 # Two bilateral rows that make the adjacent velocities of a three-DOF chain agree.
 _CHAIN_J = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
 # Padded (rows, dofs) capacities of the momentum sweep tests, so that they compile two kernels: one within a warp,
@@ -2410,15 +2426,18 @@ _CHAIN_J = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]])
 _MOMENTUM_CAPACITIES = ((32, 32), (64, 64))
 
 
-def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False):
+def _solve_momentum_chain(
+    device, inverse_mass, v_in, iterations, free_body=False, J=_CHAIN_J, deferred=False, velocity_limit=None
+):
     """Run one serial momentum sweep launch on bilateral rows from zero impulses and return velocity and impulses.
 
     ``deferred`` adds an independent dense block at rest, so the same chain exercises the deferred rebuild.
+    A bool ``velocity_limit`` emits the velocity-limit pass; ``True`` also appends a never-active limit on every DOF.
     """
     connect, contact = steel_kernels.PGS_CONSTRAINT_TYPE_CONNECT, steel_kernels.PGS_CONSTRAINT_TYPE_CONTACT
     chain_rows, n = J.shape
     idle_dofs = 33 if deferred else 0  # One more than a CUDA warp.
-    rows = chain_rows + idle_dofs
+    rows = chain_rows + idle_dofs + int(velocity_limit is True)
     used_dofs = n + 6 * free_body + idle_dofs
     # Rows past the world's count are never visited, and padded DOFs map to no velocity.
     row_capacity, dofs = next((r, d) for r, d in _MOMENTUM_CAPACITIES if rows <= r and used_dofs <= d)
@@ -2434,7 +2453,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         1,
         dofs,
         wp.get_device(device).arch,
-        has_dense_velocity_limit_rows=False,
+        has_dense_velocity_limit_rows=velocity_limit is not None,
         shared_metadata=True,
         nesterov_momentum=True,
     )
@@ -2443,8 +2462,14 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
     if deferred:
         block = np.eye(idle_dofs) + 1 / idle_dofs
         idle = slice(used_dofs - idle_dofs, used_dofs)
-        world_J[0, chain_rows:rows, idle], world_Y[0, chain_rows:rows, idle] = block, block
+        block_rows = slice(chain_rows, chain_rows + idle_dofs)
+        world_J[0, block_rows, idle], world_Y[0, block_rows, idle] = block, block
     row_types = np.full((1, row_capacity), connect, np.int32)
+    rhs = np.zeros((1, row_capacity), np.float32)
+    if velocity_limit is True:
+        world_J[0, rows - 1, :n], world_Y[0, rows - 1, :n] = 1.0, inverse_mass
+        row_types[0, rows - 1] = steel_kernels.PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT
+        rhs[0, rows - 1] = 1.0e6
     velocity = np.zeros(dofs)
     velocity[:n] = v_in
     dof_indices = np.full((1, dofs), -1, np.int32)
@@ -2463,7 +2488,7 @@ def _solve_momentum_chain(device, inverse_mass, v_in, iterations, free_body=Fals
         inputs=[
             arr([rows], int),
             arr(dof_indices, int),
-            zeros((1, row_capacity)),
+            arr(rhs),
             arr(np.einsum("wrd,wrd->wr", world_J, world_Y).astype(np.float32)),
             impulses,
             arr(world_J.astype(np.float32)),
