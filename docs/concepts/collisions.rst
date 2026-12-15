@@ -1682,6 +1682,13 @@ Example (mesh SDF workflow):
 
 The builder's ``rigid_gap`` (default 0.1) applies to shapes without explicit ``gap``. Alternatively, use ``builder.default_shape_cfg.gap``.
 
+For small parts, the default pair gap of 0.2 m can trigger expensive BVH
+queries between many separated meshes. Choose the gap based on the detection
+distance you need and how far the surfaces can move toward each other between
+collision updates. For example, if a 4 mm pair gap is sufficient, set
+``builder.rigid_gap = 0.002`` before adding both shapes. For varying speeds,
+consider :ref:`speculative-contacts`.
+
 .. _speculative-contacts:
 
 Speculative contacts (velocity-adapted gaps)

@@ -1545,6 +1545,9 @@ BROAD_PHASE_MODES = ("nxn", "sap", "tree", "explicit")
 # launches amortize: from about 4k lean or 8k full-support pairs.
 _SPLIT_GJK_MPR_LEAN_PAIR_COUNT_THRESHOLD = 4_096
 _SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD = 8_192
+# An exhaustive scan this long benefits from sharing the portal and manifold
+# scans as well as refinement (see the penetrating_large_hulls benchmarks).
+_WARP_EXHAUSTIVE_HULL_MIN_VERTICES = 512
 
 
 def _compute_generic_convex_pair_stats(
@@ -2464,11 +2467,13 @@ class CollisionPipeline:
             # Keep mesh and heightfield flags independent: heightfield-only scenes
             # should not trigger mesh-only kernel setup/launches.
             has_meshes = False
+            mesh_only = False
             has_heightfields = model.heightfield_count > 0
             use_lean_gjk_mpr = False
             tetrahedron_separation = False
             warp_shared_pairs = True
             warp_shared_non_plane_pairs = True
+            exhaustive_hulls_only = False
             mesh_sdf_texture_only = False
             mesh_sdf_identity_scale_only = False
             mesh_sdf_max_edges = None
@@ -2667,6 +2672,9 @@ class CollisionPipeline:
                     int(GeoType.CONE),
                 }
                 route_type_set = set(route_shape_types.tolist())
+                # Include all reachable variants. Mesh-mesh pairs bypass triangle
+                # generation and register contacts directly in the reducer.
+                mesh_only = route_type_set == {int(GeoType.MESH)}
                 use_lean_gjk_mpr = not bool(lean_unsupported & route_type_set)
                 warp_shared_pairs = device.is_cuda and int(GeoType.CONVEX_MESH) in route_type_set
                 if warp_shared_pairs:
@@ -2681,6 +2689,13 @@ class CollisionPipeline:
                         route_rows & (route_types == int(GeoType.CONVEX_MESH)) & ~np.isin(sources, small_sources)
                     )
                     warp_shared_pairs = bool(np.any(large_hulls))
+                    if route_type_set == {int(GeoType.CONVEX_MESH)} and model._convex_support_lut.shape[0] == 1:
+                        long_scans = [
+                            mesh.id
+                            for mesh in model._mesh_keep_alive
+                            if len(mesh.points) >= _WARP_EXHAUSTIVE_HULL_MIN_VERTICES
+                        ]
+                        exhaustive_hulls_only = bool(np.all(np.isin(sources[route_rows], long_scans)))
                     if warp_shared_pairs and explicit_pairs_host is not None:
                         # Split refinement can use a box proxy for a plane. The unsplit
                         # warp kernel only accepts non-plane pairs.
@@ -2740,6 +2755,15 @@ class CollisionPipeline:
                 if use_lean_gjk_mpr
                 else _SPLIT_GJK_MPR_FULL_PAIR_COUNT_THRESHOLD
             )
+            # The all-pairs bound can overstate the workload in sparse worlds.
+            # Fuse moderate batches of long scans, but keep the split path for
+            # large populations and for explicit lists with known pair counts.
+            if (
+                exhaustive_hulls_only
+                and self.broad_phase_mode != "explicit"
+                and shape_count_routed <= split_pair_count_threshold
+            ):
+                split_pair_count_threshold *= _WARP_EXHAUSTIVE_HULL_MIN_VERTICES // _WARP_PAIR_BLOCK_DIM
             split_gjk_mpr = (
                 device.is_cuda
                 and has_generic_convex_pairs
@@ -2784,10 +2808,12 @@ class CollisionPipeline:
                 shape_voxel_resolution=model._shape_voxel_resolution,
                 hydroelastic_sdf=hydroelastic_sdf,
                 has_meshes=has_meshes,
+                mesh_only=mesh_only,
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
                 warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
+                exhaustive_hulls_only=exhaustive_hulls_only,
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
                 has_generic_convex_pairs=has_generic_convex_pairs,
                 split_gjk_mpr=split_gjk_mpr,

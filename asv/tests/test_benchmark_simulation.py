@@ -184,6 +184,8 @@ class TestSimulationBenchmarks(unittest.TestCase):
                 ("mixed_plane", 64),
                 ("penetrating_hulls", 8),
                 ("penetrating_large_hulls", 8),
+                ("penetrating_large_hulls", 32),
+                ("penetrating_large_hulls", 512),
                 ("large_hulls", 8),
             ),
         )
@@ -241,7 +243,10 @@ class TestSimulationBenchmarks(unittest.TestCase):
         )
         self.assertFalse(bench_contacts.BroadPhaseCollision.__name__.startswith("Fast"))
         self.assertFalse(bench_contacts.ComplexContactCollision.__name__.startswith("Fast"))
-        self.assertEqual(tuple(bench_contacts.ComplexContactCollision.params[0]), ("mesh_convex", "mesh_sdf"))
+        self.assertEqual(
+            tuple(bench_contacts.ComplexContactCollision.params[0]),
+            ("mesh_convex", "mesh_sdf", "mesh_sparse", "mesh_flyby", "parallel_cylinders"),
+        )
 
         benchmark_names = (
             "simulation.bench_contacts.BroadPhaseCollision.time_collide",

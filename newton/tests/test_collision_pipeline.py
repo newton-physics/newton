@@ -3698,6 +3698,9 @@ class TestShapePairsMaxScaling(unittest.TestCase):
                 contacts = pipeline.contacts()
 
                 self.assertEqual(pipeline.narrow_phase.max_mesh_mesh_pairs, 1)
+                # A mesh-only pipeline still needs reducer capacity, but can skip
+                # the mesh-versus-convex triangle buffer and its kernels.
+                self.assertIsNone(pipeline.narrow_phase.triangle_pairs)
                 pipeline.collide(model.state(), contacts)
                 self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
 
