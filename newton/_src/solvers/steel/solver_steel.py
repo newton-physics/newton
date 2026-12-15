@@ -2320,6 +2320,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     propagation_cached_response_body_max = _ConstructionOption()
     propagation_color_order = _ConstructionOption()
     parallel_contact_rows = _ConstructionOption()
+    reduce_contact_patches = _ConstructionOption()
     deterministic = _ConstructionOption()
     nesterov_momentum = _ConstructionOption()
     drive_stiffness_theta = _ConstructionOption()
@@ -2546,6 +2547,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
         parallel_contact_rows: bool = False,
+        reduce_contact_patches: bool = False,
         drive_stiffness_theta: float = 1.0,
     ):
         """Create a Steel solver for a finalized model.
@@ -2805,8 +2807,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 ``contact_compliance`` is enabled or ``friction_mode`` is not ``"fixed_normal"``. With a positive gain, the contacts of a body
                 pair whose normals, contact planes and friction coefficients agree and whose
                 shapes touch form a region. Each region's friction acts at up to two anchors
-                along its principal extent, which share the region's total normal impulse;
-                every contact keeps its own normal row. An anchor carries its tangential
+                along its principal extent, which share the region's total normal impulse.
+                By default every contact keeps its own normal row. An anchor carries its tangential
                 displacement across steps, following the pose increments of both bodies,
                 and the tangent rows add ``friction_anchor_beta * displacement / dt``, so a
                 held object does not creep under a static load. Anchors are released when
@@ -3146,6 +3148,13 @@ class SolverSteel(SolverBase, CouplingInterface):
             propagation_cached_response_body_max: Capacity of the cached responses in
                 contact-active bodies of cache-eligible articulations per world; free bodies
                 do not count. At least 1.
+            reduce_contact_patches: Experimental reduction of propagation rows within large
+                friction patches. For two-anchor patches with at least 16 contacts, retain both
+                friction anchors, the deepest eligible contact and the extremes along six
+                tangent directions. Contacts outside the friction footprint keep their
+                rows. This preserves collision matching but changes compliance, contact
+                forces and tipping behavior. Requires patch friction and propagation
+                without contact torsion.
             parallel_contact_rows: Experimental CUDA optimization for large single worlds with
                 frequency-based contacts and patch friction. Solve up to eight rows per
                 pair in parallel from the same velocities for pairs with at least 64 rows
@@ -3495,6 +3504,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                 f"propagation_color_order must be 'contact' or 'longest_first', got {propagation_color_order!r}"
             )
         self._propagation_color_order = propagation_color_order
+        self._reduce_contact_patches = bool(reduce_contact_patches)
+        if self._reduce_contact_patches and (
+            articulated_contact_response != "propagation"
+            or not self._friction_anchors_enabled
+            or self._contact_torsion_enabled
+        ):
+            raise ValueError(
+                "reduce_contact_patches requires propagation with patch friction and without contact torsion"
+            )
         self._parallel_contact_rows = bool(parallel_contact_rows)
         if self._parallel_contact_rows and (
             solve_mode != "colored"
@@ -7476,6 +7494,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_contacts,
             self._friction_anchors_enabled,
             wp.zeros(max_contacts, dtype=wp.vec2, device=device),
+            reduce_normals=self._reduce_contact_patches,
         )
         if self._contact_warmstart:
             # Previous step's first row of each (sorted) contact per row family, and its normal.

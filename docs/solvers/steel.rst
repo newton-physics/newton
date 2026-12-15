@@ -82,6 +82,20 @@ under load and sliding speeds on moving surfaces before enabling it in
 production. Smaller scenes and schedules without grouped pairs retain
 their ordinary sweep.
 
+For compound bodies with many coplanar contacts, the experimental
+``reduce_contact_patches=True`` option reduces the number of normal rows
+in the propagation solve. It requires patch friction without contact
+torsion. The collision pipeline keeps all contact points, so sticky
+matching remains available. Omitted rows contribute no impulse.
+
+For a patch with two anchors and at least 16 contacts, Steel keeps the
+anchors, the deepest eligible contact and the extreme eligible contacts
+along six directions in the tangent plane. Contacts outside the friction
+footprint retain their rows. Smaller patches retain all rows. The reduced
+footprint can miss a supporting corner and change compliance, drift and
+tilt. Check these quantities under representative loads before enabling
+reduction. The default keeps all normal rows.
+
 The schedule can be reused when the same contact IDs, endpoints and uniform
 row widths recur. Contact geometry and response are rebuilt every step.
 

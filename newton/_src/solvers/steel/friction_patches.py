@@ -3,8 +3,8 @@
 
 """Solver-owned friction regions, independent of collision contact identities.
 
-Normal contacts are never reduced here. Each compatible region selects up to two
-friction locations, with an equal share of the region's total normal impulse.
+By default all contact normals survive. Each compatible region selects up
+to two friction locations with equal shares of the total normal impulse.
 Locations sit at the footprint's axial extremes along its principal axis, with
 the transverse offset and height of the members near each end, avoiding a
 diagonal friction couple on symmetric narrow footprints. Isotropic footprints
@@ -36,6 +36,7 @@ capture: all buffers and the radix-sort workspace have fixed capacity.
 import warp as wp
 
 from ...core.reset import reset_world_selected
+from ...geometry.contact_reduction import NUM_SPATIAL_DIRECTIONS, get_spatial_direction_2d
 from ...math.spatial import velocity_at_point
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_TORSIONAL_BIT, ShapeFrictionMode
 from ..solver import contact_friction_mode
@@ -47,11 +48,16 @@ WARP_DETERMINISM_OFF = {"deterministic": wp.DeterministicMode.NOT_GUARANTEED}
 wp.set_module_options(WARP_DETERMINISM_OFF)
 
 
+_SupportIndices = wp.types.vector(length=NUM_SPATIAL_DIRECTIONS, dtype=wp.int32)
+_SupportDistances = wp.types.vector(length=NUM_SPATIAL_DIRECTIONS, dtype=wp.float32)
+
+
 @wp.struct
 class FrictionPatches:
     """Per-contact view consumed by the existing contact row builders."""
 
     enabled: int
+    omit_normal: wp.array[bool]
     weight: wp.array[float]
     next_contact: wp.array[int]
     point_a: wp.array[wp.vec3]
@@ -180,6 +186,8 @@ def _prepare(
     frame.eligible[c] = 0
     frame.tangent_impulse[c] = wp.vec3(0.0)
     frame.carry_failed[c] = 0
+    if patches.omit_normal:
+        patches.omit_normal[c] = False
     patches.weight[c] = 0.0
     patches.next_contact[c] = -1
     patches.phi[c] = wp.vec2(0.0)
@@ -905,6 +913,12 @@ def _build(
             sum_xy = wp.float64(0.0)
             sum_yy = wp.float64(0.0)
             sum_center = wp.vec3d(0.0)
+            # Reuse the footprint scan. Points outside the friction gate
+            # retain their rows independently of the footprint extremes.
+            reduce = patches.omit_normal.shape[0] > 0 and member_stop - member_start >= 16
+            support = _SupportIndices(first)
+            best = _SupportDistances(-1.0e30)
+            deepest = first
             members = int(0)
             for j in range(member_start, member_stop):
                 c = frame.members[j]
@@ -912,6 +926,16 @@ def _build(
                     offset = frame.center[c] - origin
                     x = wp.float64(wp.dot(offset, t0))
                     y = wp.float64(wp.dot(offset, t1))
+                    if reduce:
+                        patches.omit_normal[c] = True
+                        if frame.gap[c] < frame.gap[deepest]:
+                            deepest = c
+                        plane = wp.vec2(float(x), float(y))
+                        for k in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
+                            extent = wp.dot(plane, get_spatial_direction_2d(k))
+                            if extent > best[k]:
+                                best[k] = extent
+                                support[k] = c
                     sum_x += x
                     sum_y += y
                     sum_xx += x * x
@@ -985,6 +1009,12 @@ def _build(
                 location1 = location1 + wp.dot(end1 - centroid, across) * across
                 location0 = location0 + wp.dot(end0 - centroid, normal) * normal
                 location1 = location1 + wp.dot(end1 - centroid, normal) * normal
+            if reduce:
+                patches.omit_normal[first] = False
+                patches.omit_normal[second] = False
+                patches.omit_normal[deepest] = False
+                for k in range(wp.static(NUM_SPATIAL_DIRECTIONS)):
+                    patches.omit_normal[support[k]] = False
         for aidx in range(anchors):
             c = first
             if aidx == 1:
@@ -1482,13 +1512,14 @@ def _copy_carried_history(
 class _FrictionPatchState:
     """Own preallocated patch frames; never read device counters on the host."""
 
-    def __init__(self, model, capacity, enabled, phi):
+    def __init__(self, model, capacity, enabled, phi, *, reduce_normals=False):
         self.view = FrictionPatches()
         self.view.enabled = int(enabled)
         self.view.phi = phi
         self.capacity = capacity
         device = model.device
         n = capacity if enabled else 0
+        self.view.omit_normal = wp.zeros(n, dtype=bool, device=device) if reduce_normals else None
         self.view.weight = wp.zeros(n, dtype=float, device=device)
         self.view.next_contact = wp.full(n, -1, dtype=int, device=device)
         self.view.point_a = wp.zeros(n, dtype=wp.vec3, device=device)

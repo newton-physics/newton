@@ -5117,7 +5117,12 @@ def _allocate_world_contact_slot(
         if (a_non_free or b_non_free) and (propagation_same_articulation != 0 or not same_articulation):
             is_propagation = True
 
-    # Every normal row survives; only the selected patch anchors receive friction rows.
+    if is_propagation and friction_patches.omit_normal and friction_patches.omit_normal[c]:
+        contact_slot[c] = -1
+        contact_path[c] = -1
+        return
+
+    # Only the selected patch anchors receive friction rows.
     slots_needed = 1
     add_friction = phi <= contact_friction_gap_limit
     if friction_patches.enabled != 0:
