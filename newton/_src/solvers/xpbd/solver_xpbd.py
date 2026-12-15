@@ -73,6 +73,13 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         computed using the harmonic mean of the two bodies' contact counts,
         which is symmetric but not exact.
 
+        **Heightfield push-out speed** -- Heightfield contacts separate a
+        penetrating body at a target speed of at most 1 m/s instead of
+        removing the full penetration in one step, so a deeply buried body
+        rises gradually rather than being launched. The limit applies per
+        contact; with ``rigid_contact_con_weighting`` disabled, several
+        contacts on one body add up and can exceed it.
+
         **Reported parent-joint forces** (request
         :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F`) are
         approximate.  XPBD applies relaxation factors
@@ -902,6 +909,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             self.body_inv_mass_effective,
                             self.body_inv_inertia_effective,
                             model.shape_body,
+                            model.shape_type,
                             contacts.rigid_contact_count,
                             contacts.rigid_contact_point0,
                             contacts.rigid_contact_point1,

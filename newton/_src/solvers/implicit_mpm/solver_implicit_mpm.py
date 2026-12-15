@@ -3257,12 +3257,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             point_environment = self._particle_environment
         with self._timer("Allocate grid"):
             if self.grid_type == "sparse":
+                point_mask = self._update_grid_point_mask(positions, particle_flags)
                 if self._separate_worlds:
                     if self._sparse_rebuildable:
                         if self._grid_status is None:
                             self._grid_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
                             self._grid_accumulated_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
-                        point_mask = self._update_grid_point_mask(positions, particle_flags)
                         guard_cells = 3
                         capacity_kwargs = _rebuild_capacity(
                             positions,
@@ -3297,6 +3297,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                                 positions[begin * particle_range_scale : end * particle_range_scale],
                                 voxel_size,
                                 padding_voxels=padding_voxels,
+                                point_mask=point_mask[begin * particle_range_scale : end * particle_range_scale],
                             )
                             if begin != end
                             else wp.empty(0, dtype=wp.vec3i, device=positions.device)
@@ -3317,6 +3318,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                                 )
                                 cell_environment[cell_offset : cell_offset + environment_cell_count].fill_(environment)
                             cell_offset += environment_cell_count
+                        if cell_count == 0:
+                            # Exact Nanogrids require a cell even when the whole material is inactive.
+                            cell_ijk = wp.zeros(1, dtype=wp.vec3i, device=positions.device)
+                            cell_environment = wp.zeros(1, dtype=wp.int32, device=positions.device)
                         grid = fem.Nanogrid.from_environment_voxels(
                             cell_ijk,
                             cell_environment,
@@ -3326,12 +3331,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                             device=positions.device,
                         )
                 else:
-                    point_mask = None
                     if self._sparse_rebuildable:
                         if self._grid_status is None:
                             self._grid_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
                             self._grid_accumulated_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
-                        point_mask = self._update_grid_point_mask(positions, particle_flags)
                     volume = allocate_by_voxels(
                         positions,
                         voxel_size,
@@ -3348,6 +3351,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         self.check_sparse_grid_rebuild_status()
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store, rebuildable=True)
                     else:
+                        if volume.get_voxel_count() == 0:
+                            volume = wp.Volume.allocate_by_voxels(
+                                wp.zeros(1, dtype=wp.vec3i, device=positions.device), voxel_size=voxel_size
+                            )
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store)
             else:
                 # Compute bounds and transfer to host
@@ -3641,7 +3648,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         positions: wp.array,
         particle_environment: wp.array | None,
     ):
-        """Bin particle centers to the cells containing them; particles outside every cell are left unbinned."""
+        """Bin active particle centers to the cells containing them."""
 
         cell_lookup = domain.element_partition_lookup
         cell_coordinates = domain.element_coordinates
@@ -3653,18 +3660,22 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             domain_index_arg_value: domain.ElementIndexArg,
             positions: wp.array[wp.vec3],
             particle_environment: wp.array[int],
+            particle_flags: wp.array[int],
             cell_index: wp.array[fem.ElementIndex],
             cell_coords: wp.array[fem.Coords],
         ):
             p = wp.tid()
+            cell_index[p] = fem.NULL_ELEMENT_INDEX
+            cell_coords[p] = fem.Coords(fem.OUTSIDE)
+            if (particle_flags[p] & newton.ParticleFlags.ACTIVE) == 0:
+                return
+
             domain_arg = domain.DomainArg(cell_arg_value, domain_index_arg_value)
             if wp.static(separate_worlds):
                 sample = cell_lookup(domain_arg, positions[p], int(particle_environment[p]))
             else:
                 sample = cell_lookup(domain_arg, positions[p])
 
-            cell_index[p] = fem.NULL_ELEMENT_INDEX
-            cell_coords[p] = fem.Coords(fem.OUTSIDE)
             if sample.element_index != fem.NULL_ELEMENT_INDEX:
                 # Grid lookups clamp outside points to boundary cells, where coordinates extrapolate.
                 coords = cell_coordinates(cell_arg_value, sample.element_index, positions[p])
@@ -3683,6 +3694,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 domain.element_index_arg_value(device=device),
                 positions,
                 particle_environment,
+                self._mpm_model.particle_flags,
             ],
             outputs=[cell_indices, cell_coords],
             device=device,
@@ -3715,12 +3727,16 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             positions: wp.array[wp.vec3],
             particle_radius: wp.array[float],
             particle_environment: wp.array[int],
+            particle_flags: wp.array[int],
             voxel_size: float,
             cell_index: wp.array2d[fem.ElementIndex],
             cell_coords: wp.array2d[fem.Coords],
             cell_fractions: wp.array2d[float],
         ):
             p = wp.tid()
+            if (particle_flags[p] & newton.ParticleFlags.ACTIVE) == 0:
+                return
+
             domain_arg = domain.DomainArg(cell_arg_value, domain_index_arg_value)
             center = positions[p]
 
@@ -3814,6 +3830,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 positions,
                 particle_radius,
                 particle_environment,
+                self._mpm_model.particle_flags,
                 voxel_size,
                 cell_indices,
                 cell_coords,
