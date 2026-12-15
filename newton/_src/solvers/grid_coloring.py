@@ -253,6 +253,7 @@ def _scatter(
 class IslandColors:
     """One block per island. Each color ends at abs(ends[start]), negative for the last color."""
 
+    keys: wp.array[wp.int64]  # Sorted by island root in the high 32 bits.
     starts: wp.array[int]
     jobs: wp.array[int]
     ends: wp.array[int]
@@ -296,7 +297,8 @@ def _tail_keys(
 
 
 @wp.kernel
-def _tail_ranges(keys: wp.array[wp.int64], overflow: int, plan: IslandColors):
+def _tail_ranges(overflow: int, plan: IslandColors):
+    keys = plan.keys
     i = wp.tid()
     if keys[i] == wp.int64(9223372036854775807):
         return
@@ -360,6 +362,7 @@ class GridColoring:
             self.parent = wp.empty(nodes, dtype=int, device=device)
             self.islands = IslandColors()
             self.islands.starts = wp.empty(nodes + 1, dtype=int, device=device)
+            self.islands.keys = self.keys
             self.islands.jobs = self.values
             self.islands.ends = self.queues[0]
 
@@ -533,6 +536,6 @@ class GridColoring:
             wp.launch(
                 _tail_ranges,
                 dim=self.capacity,
-                inputs=[self.keys, self.colors, self.islands],
+                inputs=[self.colors, self.islands],
                 device=self.device,
             )

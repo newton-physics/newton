@@ -3033,10 +3033,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 do not count. At least 1.
             parallel_contact_rows: Experimental CUDA optimization for large single worlds with
                 frequency-based contacts and patch friction. Keep the first two colors in
-                Gauss-Seidel order. Within each later body pair, solve batches of up to
-                eight rows in parallel using the same initial velocities. This changes
-                convergence at a fixed iteration count. Smaller scenes without grouped
-                CUDA scheduling retain the ordinary colored sweep.
+                Gauss-Seidel order. For islands with at least 32 remaining body pairs,
+                solve up to eight rows per pair in parallel from the same velocities.
+                This changes convergence at a fixed iteration count. Smaller scenes
+                without grouped CUDA scheduling retain the ordinary colored sweep.
             propagation_color_order: Order in which ``solve_mode="colored"`` colors a world's
                 contacts and runs those left without a batch: ``"contact"`` (default) by contact
                 index, or ``"longest_first"`` by row count, longest first, then contact index. A batch takes as long as its longest
@@ -20700,11 +20700,6 @@ def _get_pgs_solve_propagation_colored_block_kernel(
             }}{rest}
 """
 
-    lanes = 8 if parallel_pairs else 1
-    if parallel_pairs:
-        assert island_tail and grouped and friction_patches
-        unit_solve_body = pair_load + _parallel_pair_rows(lanes, pair_projection) + pair_store
-
     body = unit_solve_body_staged if use_staging else unit_solve_body
     # Grouped colors are sorted longest first. Give each block one of the
     # longest pairs before assigning a second lane in any block. Retain
@@ -20773,6 +20768,28 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 
     schedule_type = IslandColors if island_tail else int
     if island_tail:
+
+        def solve_jobs(lanes, rows):
+            return f"""
+            for (int j = start + t / {lanes}; j < abs(stop); j += {B // lanes}) {{
+                const int w = schedule.jobs.data[j];
+                const int start_slot = world_row_order.data[w];
+{rows}
+            }}
+"""
+
+        jobs = solve_jobs(1, body)
+        select = ""
+        if parallel_pairs:
+            assert grouped and friction_patches
+            # Preserve sequential row updates for small contact islands.
+            select = """
+        const bool large = start + 31 < schedule.ends.shape[0] &&
+            (schedule.keys.data[start] >> 32) == (schedule.keys.data[start + 31] >> 32);
+"""
+            parallel = solve_jobs(8, pair_load + _parallel_pair_rows(8, pair_projection) + pair_store)
+            jobs = f"if (large) {{{parallel}}} else {{{jobs}}}"
+
         snippet = f"""
 #if defined(__CUDA_ARCH__)
         if (tile >= schedule.starts.data[0]) return;
@@ -20781,13 +20798,10 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         const int m = min(propagation_constraint_count.data[0], {M});
         const int n_units = world_color_offsets.data[{NE}-1];
         int start = schedule.starts.data[tile + 1];
+{select}
         while (true) {{
             const int stop = schedule.ends.data[start];
-            for (int j = start + t / {lanes}; j < abs(stop); j += {B // lanes}) {{
-                const int w = schedule.jobs.data[j];
-                const int start_slot = world_row_order.data[w];
-{body}
-            }}
+{jobs}
             if (stop < 0) break;
             __syncthreads();
             start = stop;

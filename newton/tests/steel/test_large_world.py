@@ -1283,12 +1283,16 @@ class TestSteelLargeWorld(unittest.TestCase):
     def test_parallel_contact_rows(self):
         """A sliding load exchanges momentum with its own support in every island."""
         b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        for island in range(128):
-            x = 4.0 * island
+        b.rigid_gap = 0.01
+        b.default_shape_cfg.density = 100.0
+        for island in range(32):
+            x = 16.0 * island
             pose = wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity())
-            b.add_shape_box(b.add_body(xform=pose), hx=1.4, hy=0.3, hz=0.1)
-            for j in range(-3, 4):
-                pose = wp.transform(wp.vec3(x + 0.375 * j, 0.0, 0.199), wp.quat_identity())
+            b.add_shape_box(b.add_body(xform=pose), hx=6.75, hy=0.3, hz=0.1)
+            for j in range(-17, 18):
+                # Alternate short and long islands in one captured launch.
+                height = 0.199 if island % 2 or j < -10 else 1.0
+                pose = wp.transform(wp.vec3(x + 0.375 * j, 0.0, height), wp.quat_identity())
                 body = b.add_body(xform=pose)
                 for y in (-0.1, 0.1):
                     foot = wp.transform(wp.vec3(0.0, y, 0.0), wp.quat_identity())
@@ -1296,18 +1300,17 @@ class TestSteelLargeWorld(unittest.TestCase):
         m = b.finalize(device="cuda:0")
         pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768)
         contacts = pipe.contacts()
-        solver = SolverSteel(
-            m,
-            solve_mode="colored",
-            articulated_contact_response="propagation",
-            contact_hertz=80.0,
-            parallel_contact_rows=True,
-            propagation_constraint_max=131072,
-            articulation_constraint_max=32,
-            iterations=3,
-        )
+        options = {
+            "solve_mode": "colored",
+            "articulated_contact_response": "propagation",
+            "contact_hertz": 80.0,
+            "propagation_constraint_max": 131072,
+            "articulation_constraint_max": 32,
+            "iterations": 3,
+        }
+        solver = SolverSteel(m, parallel_contact_rows=True, **options)
         a, z, ctrl = m.state(), m.state(), m.control()
-        velocities = a.body_qd.numpy().reshape(128, 8, 6)
+        velocities = a.body_qd.numpy().reshape(32, 36, 6)
         velocities[:, 1:, 0] = 0.1
         velocities[:, 1:, 2] = -0.2
         a.body_qd.assign(velocities.reshape(-1, 6))
@@ -1318,12 +1321,19 @@ class TestSteelLargeWorld(unittest.TestCase):
             solver.step(a, z, ctrl, contacts, 1.0 / 240)
         wp.capture_launch(capture.graph)
         solver.check_constraint_capacity()
-        self.assertEqual(solver._grid_coloring.islands.starts.numpy()[0], 128)
-        delta = z.body_qd.numpy().reshape(128, 8, 6) - velocities
-        self.assertTrue(np.all(delta[:, 1:, 2] > 0.0))
-        self.assertTrue(np.all(delta[:, 1:, 0] < 0.0))
-        impulse = m.body_mass.numpy().reshape(128, 8, 1) * delta[:, :, :3]
+        self.assertEqual(solver._grid_coloring.islands.starts.numpy()[0], 32)
+        delta = z.body_qd.numpy().reshape(32, 36, 6) - velocities
+        self.assertTrue(np.all(delta[1::2, 1:, 2] > 0.0))
+        self.assertTrue(np.all(delta[1::2, 1:, 0] < 0.0))
+        impulse = m.body_mass.numpy().reshape(32, 36, 1) * delta[:, :, :3]
         np.testing.assert_allclose(impulse.sum(axis=1), 0.0, atol=1.0e-5)
+
+        reference = m.state()
+        SolverSteel(m, **options).step(a, reference, ctrl, contacts, 1.0 / 240)
+        expected = reference.body_qd.numpy().reshape(32, 36, 6)
+        actual = z.body_qd.numpy().reshape(32, 36, 6)
+        np.testing.assert_allclose(actual[::2], expected[::2], atol=1.0e-6)
+        self.assertGreater(np.max(np.abs(actual[1::2] - expected[1::2])), 1.0e-5)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_sparse_grid_replay(self):
