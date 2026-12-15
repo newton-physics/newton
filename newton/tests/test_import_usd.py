@@ -61,9 +61,6 @@ class TestImportUsdPhysics(unittest.TestCase):
         """Reject imported non-finite contact materials while preserving finite values and shape labels."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-        if not wp.is_cuda_available():
-            self.skipTest("NewtonSDFCollisionAPI texture SDF build requires CUDA")
-
         stage = Usd.Stage.CreateInMemory()
         UsdGeom.SetStageMetersPerUnit(stage, 1.0)
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -72,12 +69,12 @@ class TestImportUsdPhysics(unittest.TestCase):
         friction = physics_material.CreateDynamicFrictionAttr(0.4)
         restitution = physics_material.CreateRestitutionAttr(0.2)
         for path in ("/World/Valid", "/World/Invalid"):
-            cube = UsdGeom.Cube.Define(stage, path)
-            UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+            sphere = UsdGeom.Sphere.Define(stage, path)
+            UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
             if path == "/World/Invalid":
-                UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(material, materialPurpose="physics")
-                cube.GetPrim().AddAppliedSchema("NewtonSDFCollisionAPI")
-                kh = cube.GetPrim().CreateAttribute("newton:hydroelasticStiffness", Sdf.ValueTypeNames.Float)
+                UsdShade.MaterialBindingAPI.Apply(sphere.GetPrim()).Bind(material, materialPurpose="physics")
+                sphere.GetPrim().AddAppliedSchema("NewtonSDFCollisionAPI")
+                kh = sphere.GetPrim().CreateAttribute("newton:hydroelasticStiffness", Sdf.ValueTypeNames.Float)
                 kh.Set(1.0e5)
 
         builder = newton.ModelBuilder()

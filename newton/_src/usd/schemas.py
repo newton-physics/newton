@@ -363,6 +363,8 @@ class SchemaResolverNewton(SchemaResolver):
 
     def collect_prim_attrs(self, prim: Usd.Prim) -> dict[str, object]:
         attrs = super().collect_prim_attrs(prim)
+        if not attrs:
+            return attrs
         for specs in self.mapping.values():
             for spec in specs.values():
                 if spec.owning_schema and not usd.has_applied_api_schema(prim, spec.owning_schema):

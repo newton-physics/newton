@@ -1022,7 +1022,7 @@ When multiple physics solvers define conflicting attributes for the same propert
 
 The attribute resolution process follows a three-layer fallback hierarchy to determine which value to use:
 
-1. **Authored Values**: Resolvers are queried in priority order; the first resolver that finds an authored value on the prim returns it and remaining resolvers are not consulted.
+1. **Authored Values**: Resolvers are queried in priority order; the first resolver that finds an authored value on the prim returns it and remaining resolvers are not consulted. Newton schema attributes are considered only when their owning API schema is applied to the prim.
 2. **Importer Defaults**: If no authored value is found, Newton's importer uses a property-specific fallback (e.g. ``builder.default_joint_cfg.armature`` for joint armature). This takes precedence over schema-level defaults.
 3. **Approximated Schema Defaults**: If neither an authored value nor an importer default is available, Newton falls back to a hardcoded approximation of each solver's schema default, defined in Newton's resolver mapping. These approximations will be replaced by actual USD schema defaults in a future release.
 
@@ -1032,7 +1032,9 @@ The order of resolvers in the ``schema_resolvers`` list determines priority, wit
 
 .. code-block:: usda
 
-   def RevoluteJoint "shoulder_joint" {
+   def RevoluteJoint "shoulder_joint" (
+       prepend apiSchemas = ["NewtonJointAPI"]
+   ) {
        float newton:armature = 0.01
        float physxJoint:armature = 0.02
        float mjc:armature = 0.03

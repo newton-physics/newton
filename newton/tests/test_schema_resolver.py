@@ -80,6 +80,7 @@ class TestSchemaResolver(unittest.TestCase):
         self.assertTrue(self.ant_usda_path.exists(), f"Ant USDA file not found: {self.ant_usda_path}")
 
     def test_newton_schema_attributes_require_owning_api(self):
+        """Check lookup, collection, and fallback before and after applying each owning API."""
         import newton_usd_schemas  # noqa: F401, PLC0415
 
         stage = Usd.Stage.CreateInMemory()
@@ -123,6 +124,7 @@ class TestSchemaResolver(unittest.TestCase):
         )
         resolver = SchemaResolverNewton()
         manager = SchemaResolverManager([resolver])
+        self.assertEqual(resolver.collect_prim_attrs(None), {})
         for prim, prim_type, key, name, value_type, value, schema in cases:
             with self.subTest(key=key):
                 prim.CreateAttribute(name, value_type).Set(value)
