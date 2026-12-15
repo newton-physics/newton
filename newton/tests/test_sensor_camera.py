@@ -545,6 +545,27 @@ class TestSensorCamera(unittest.TestCase):
         np.testing.assert_allclose(tinted, white * np.array([0.5, 1.0, 2.0]), rtol=1.0e-5)
         self.assertEqual(len(camera._render_context._kernel_cache), kernel_count)
 
+    def test_exposure_scales_lit_radiance_without_recompiling(self) -> None:
+        """Exposure maps physically scaled lights to the radiance of unit lights, in HDR and color outputs."""
+        model, camera = self._build_sphere_scene()
+        camera.create_default_light()
+        unit_hdr = self._center_hdr(camera, model)
+        kernel_count = len(camera._render_context._kernel_cache)
+
+        camera.set_ambient_light((250.0, 250.0, 281.25))
+        camera.create_default_light(color=(1250.0, 1250.0, 1250.0))
+        exposed = camera.RenderConfig(exposure=1.0 / 1250.0)
+        np.testing.assert_allclose(self._center_hdr(camera, model, render_config=exposed), unit_hdr, rtol=1.0e-5)
+        self.assertEqual(len(camera._render_context._kernel_cache), kernel_count)
+
+        rays = SensorCamera.compute_camera_rays_pinhole(1, 1, fov=0.8, device="cpu")
+        color = camera.allocate_image_color(1, 1, 1)
+        camera.update(model.state(), self._identity_transforms(1), rays, color_image=color)
+        overexposed = color.numpy().reshape(-1)[0]
+        camera.update(model.state(), self._identity_transforms(1), rays, color_image=color, render_config=exposed)
+        self.assertEqual(overexposed & 0xFFFFFF, 0xFFFFFF)
+        self.assertNotEqual(color.numpy().reshape(-1)[0] & 0xFFFFFF, 0xFFFFFF)
+
     def test_lighting_follows_model_up_axis(self) -> None:
         """A Y-up scene rotated from a Z-up one renders the same image with default lighting."""
         rot = newton.Axis.Z.quat_between_axes(newton.Axis.Y)

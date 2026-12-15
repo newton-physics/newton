@@ -653,13 +653,13 @@ class RenderContext:
 
             # Key the cache on the value tuple itself (dict hashes AND compares by
             # equality), so two configs that merely share a hash cannot collide onto
-            # one kernel. ``block_dim`` is a launch-only parameter that does not
-            # affect codegen, so normalize it out of the key: configs differing only
-            # in block_dim must reuse the same compiled kernel. ``replace`` also
+            # one kernel. ``block_dim`` and ``exposure`` are launch-only parameters
+            # that do not affect codegen, so normalize them out of the key: configs
+            # differing only in them must reuse the same compiled kernel. ``replace`` also
             # snapshots the mutable config so a later mutation cannot alter a stored
             # key (state/clear_data are snapshotted the same way on insert).
             # OptiX pipelines are cached on the shapes they trace, so a rebuild releases them.
-            key_config = replace(config, block_dim=0)
+            key_config = replace(config, block_dim=0, exposure=1.0)
             cache = self._kernel_cache if optix is None else optix.pipelines
             render_kernel = cache.get((key_config, self._render_state, clear_data))
             if render_kernel is None:
@@ -747,6 +747,7 @@ class RenderContext:
                     self._lights_orientation,
                     self._lights_color,
                     self._ambient_lighting,
+                    float(config.exposure),
                     # Outputs
                     color_image,
                     depth_image,

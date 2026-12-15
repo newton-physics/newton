@@ -307,6 +307,7 @@ def create_kernel(
         light_orientations: wp.array[wp.vec3f],
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
+        exposure: wp.float32,
     ) -> ShadeResult:
         result = ShadeResult()
         result.albedo = wp.vec3f(0.0)
@@ -413,6 +414,7 @@ def create_kernel(
                     hit_point,
                 )
                 shaded_color = shaded_color + wp.cw_mul(albedo_color, light_colors[light_index]) * light_contribution
+            shaded_color = shaded_color * exposure
 
         result.color = shaded_color
         return result
@@ -461,6 +463,7 @@ def create_kernel(
         light_orientations: wp.array[wp.vec3f],
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
+        exposure: wp.float32,
     ) -> RenderSample:
         result = RenderSample()
         result.hit = wp.bool(False)
@@ -553,6 +556,7 @@ def create_kernel(
             light_orientations,
             light_colors,
             ambient_lighting,
+            exposure,
         )
         result.albedo = shade.albedo
         result.color = shade.color
@@ -615,6 +619,7 @@ def create_kernel(
         light_orientations: wp.array[wp.vec3f],
         light_colors: wp.array[wp.vec3f],
         ambient_lighting: wp.array[wp.vec3f],
+        exposure: wp.float32,
         # Outputs
         out_color: wp.array[wp.uint32],
         out_depth: wp.array[wp.float32],
@@ -743,6 +748,7 @@ def create_kernel(
                 light_orientations,
                 light_colors,
                 ambient_lighting,
+                exposure,
             )
             if not sample.hit:
                 write_clear_outputs(
@@ -859,6 +865,7 @@ def create_kernel(
                     light_orientations,
                     light_colors,
                     ambient_lighting,
+                    exposure,
                 )
                 if not sample.hit:
                     if wp.static(state.render_color):
@@ -1058,6 +1065,7 @@ def create_kernel(
                             light_orientations,
                             light_colors,
                             ambient_lighting,
+                            exposure,
                         )
                         sample_color = shade.color
                         sample_albedo = shade.albedo

@@ -187,6 +187,14 @@ class RenderConfig:
     max_distance: float = 1000.0
     """Maximum ray distance [m]."""
 
+    exposure: float = 1.0
+    """Linear scale from shaded radiance to the color and HDR outputs, like a camera's exposure.
+
+    Scene lights authored in physical units need a camera exposure to stay within the displayable
+    range, e.g. ``1 / 1250`` for a camera at f/5, 1/50 s and ISO 100 (``time * iso / (100 * f_stop**2)``).
+    Gaussian splat colors are not scaled. Launch-time only: changing it never recompiles the render kernel.
+    """
+
     gaussians_mode: GaussianRenderMode = GaussianRenderMode.FAST
     """Gaussian splatting render mode (see :class:`GaussianRenderMode`)."""
 

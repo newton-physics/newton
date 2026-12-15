@@ -1,0 +1,1 @@
+Add `SensorCamera.RenderConfig.exposure`, a launch-time linear scale from shaded radiance to the color and HDR outputs, so scenes lit in physical units, such as USD lights with RTX-scale intensities, render within range.
