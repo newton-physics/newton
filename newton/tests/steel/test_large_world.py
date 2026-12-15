@@ -537,6 +537,29 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertLess(np.max(np.linalg.norm(poses[:, :3] - anchors, axis=1)), 0.01)
         self.assertLess(poses[-1, 2], -0.9)
 
+    def test_local_joint_island_sweeps(self):
+        """Compare unequal welded fans with the per-color schedule used after endpoint edits."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for _ in range(10):
+            b.add_shape_sphere(b.add_body(), radius=0.1)
+        for root, end in ((0, 4), (4, 10)):
+            for child in range(root + 1, end):
+                b.add_joint_d6(root, child, collision_filter_parent=False)
+        for device in wp.get_devices():
+            with self.subTest(device=device):
+                m = b.finalize(device=device)
+                solver = SolverSteel(m, local_d6=True, articulated_contact_response="propagation", iterations=6)
+                state, fused, reference = m.state(), m.state(), m.state()
+                forces = np.zeros((10, 6), np.float32)
+                forces[:, 0] = np.arange(10)
+                state.body_f.assign(forces)
+                solver.step(state, fused, None, None, 0.01)
+                pairs = np.column_stack((m.joint_parent.numpy(), m.joint_child.numpy()))
+                solver.set_local_joint_endpoints(state, wp.array(pairs, dtype=wp.vec2i, device=device))
+                solver.step(state, reference, None, None, 0.01)
+                np.testing.assert_array_equal(fused.body_qd.numpy(), reference.body_qd.numpy())
+                np.testing.assert_array_equal(fused.body_q.numpy(), reference.body_q.numpy())
+
     def test_retarget_carton(self):
         """Two grippers can exchange articulated payloads and share one under graph replay."""
         for device in wp.get_devices():

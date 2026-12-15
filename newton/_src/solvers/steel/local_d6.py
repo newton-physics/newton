@@ -12,7 +12,7 @@ from ...geometry.utils import WARP_DETERMINISM_OFF
 from ...math import orthonormal_basis
 from ...sim import BodyFlags
 from ...sim.articulation import eval_angular_coordinates, eval_articulation_ik
-from ..constraint_schedule import color_constraints
+from ..constraint_schedule import color_constraints, island_color_runs
 from ..islands import IslandRuns, constraint_islands, island_run_end
 from .kernels import propagate_link_pair
 
@@ -478,6 +478,7 @@ def _get_solve_kernel(min_locked: int):
     def _solve(
         start: int,
         stop: int,
+        stride: int,
         keys: wp.array[wp.int64],
         order: wp.array[int],
         blocks: wp.array[_Block],
@@ -499,7 +500,10 @@ def _get_solve_kernel(min_locked: int):
         accumulated: wp.array[wp.spatial_vector],
     ):
         first = start + wp.tid()
-        for cursor in range(first, island_run_end(keys, first, stop)):
+        end = stop
+        if keys:
+            end = island_run_end(keys, first, stop)
+        for cursor in range(first, end, stride):
             i = cursor
             if order:
                 i = order[cursor]
@@ -696,8 +700,16 @@ class LocalD6:
             for art in sorted({art for i in group for art in resources[i] if art >= 0}):
                 if not plan.is_free_rigid[art] and plan.response_dof_count[art] > 0:
                     trees.setdefault(int(plan.response_dof_count[art]), []).append(art)
-            self.schedule.append((len(ordered), len(group), trees))
+            self.schedule.append((len(ordered), len(group), trees, 1))
             ordered.extend(sorted(group, key=lambda i: islands[resources[i][1]]))
+        self.fused = None
+        if self.mirror:
+            runs = island_color_runs(
+                (islands[resources[i][1]] for i in ordered[start : start + count])
+                for start, count, _, _ in self.schedule
+            )
+            if len(runs) < len(groups):
+                self.fused = [(start, width, {}, count) for start, width, count in runs]
         self.offsets = self.candidates = None
         if targets:
             offsets = [0]
@@ -733,16 +745,23 @@ class LocalD6:
 
     def batch_trees(self, keys: dict[int, int], device: wp.Device) -> None:
         """Propagate independent trees with compatible kernels together within a color."""
-        for i, (start, count, by_size) in enumerate(self.schedule):
+        for i, (start, count, by_size, colors) in enumerate(self.schedule):
             trees = {}
             for size, arts in by_size.items():
                 trees.setdefault(keys[size], []).extend(arts)
-            self.schedule[i] = (start, count, {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()})
+            self.schedule[i] = (
+                start,
+                count,
+                {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()},
+                colors,
+            )
 
     def rebind(self, s, state, endpoints=None):
         """Edit endpoints or, without targets, detach joints incident to inactive bodies."""
         m = s.model
         if endpoints is not None and self.runs is None:
+            # Retargeting can move a dependency to a different lane.
+            self.fused = None
             self.runs = IslandRuns(len(self.joints), m.body_count, m.device)
             self.accepted = wp.zeros(m.joint_count, dtype=bool, device=m.device)
         wp.launch(
@@ -771,7 +790,7 @@ class LocalD6:
         if endpoints is None:
             return None
         self.runs.build(
-            self.joints, m.joint_parent, m.joint_child, ((start, count) for start, count, _ in self.schedule)
+            self.joints, m.joint_parent, m.joint_child, ((start, count) for start, count, _, _ in self.schedule)
         )
         return self.accepted
 
@@ -924,15 +943,21 @@ class LocalD6:
 
     def solve(self, s, biased, flush, *, reverse):
         m = s.model
-        schedule = reversed(self.schedule) if reverse and self.mirror else self.schedule
-        for index, (start, count, trees) in enumerate(schedule):
+        schedule = self.fused or self.schedule
+        backward = reverse and self.mirror
+        for index, (offset, count, trees, colors) in enumerate(reversed(schedule) if backward else schedule):
+            stride = 1 if self.runs is not None else count
+            start, stop = offset, offset + count * colors
+            if backward and colors > 1:
+                start, stop, stride = stop - count, start - 1, -count
             wp.launch(
                 self.solve_kernel,
                 dim=count,
                 block_dim=32,
                 inputs=[
                     start,
-                    start + count,
+                    stop,
+                    stride,
                     self.runs.keys if self.runs is not None else None,
                     self.runs.order if self.runs is not None else None,
                     self.blocks,
@@ -955,6 +980,6 @@ class LocalD6:
                 ],
                 device=m.device,
             )
-            flush_free = flush and index + 1 == len(self.schedule)
+            flush_free = flush and index + 1 == len(schedule)
             if trees or flush_free:
                 s._propagation_propagate_impulses(tree_groups=trees, flush_free=flush_free)

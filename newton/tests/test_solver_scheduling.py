@@ -13,6 +13,7 @@ from newton._src.solvers.constraint_schedule import (
     WorldRowSchedule,
     color_constraints,
     get_constraint_coloring_kernel,
+    island_color_runs,
 )
 from newton._src.solvers.grid_coloring import GridColoring
 from newton._src.solvers.islands import IslandRuns, constraint_islands
@@ -41,6 +42,12 @@ def _claim_pairs(pool: slots.SlotPool, handles: wp.array[slots.SlotHandle], ok: 
 
 
 class TestSolverScheduling(unittest.TestCase):
+    def test_island_color_runs(self):
+        """Fuse equal lane assignments only when a single lane owns each island."""
+        colors = [(1, 2), (1, 2), (2, 1), (1, 1), (1, 1), (1,), (1,), (1,)]
+        self.assertEqual(island_color_runs(colors), [(0, 2, 2), (4, 2, 1), (6, 2, 1), (8, 2, 1), (10, 1, 3)])
+        self.assertEqual(island_color_runs([]), [])
+
     def test_world_row_schedule(self):
         """Replay with changing counts, unassigned elements and empty worlds."""
         worlds = np.tile([2, 0, 2, -1], 540)
