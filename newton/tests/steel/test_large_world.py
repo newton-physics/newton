@@ -1480,7 +1480,13 @@ class TestSteelLargeWorld(unittest.TestCase):
                     solver.check_constraint_capacity()
                     self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), n)
                     kept = solver._contact_slot.numpy()[:n] >= 0
-                    self.assertEqual(kept.sum(), 5 if reduce else n)
+                    if reduce:
+                        # Interior supports keep dense patches from collapsing
+                        # to a handful of springs under a distributed load.
+                        self.assertGreaterEqual(kept.sum(), (n + 2) // 3)
+                        self.assertLess(kept.sum(), n // 2)
+                    else:
+                        self.assertEqual(kept.sum(), n)
                     points = contacts.rigid_contact_point1.numpy()[:n][kept]
                     self.assertLess(points[:, 2].min(), -0.10005)
                     for x in (-0.2, 0.2):

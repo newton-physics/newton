@@ -3150,11 +3150,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 do not count. At least 1.
             reduce_contact_patches: Experimental reduction of propagation rows within large
                 friction patches. For two-anchor patches with at least 16 contacts, retain both
-                friction anchors, the deepest eligible contact and the extremes along six
-                tangent directions. Contacts outside the friction footprint keep their
-                rows. This preserves collision matching but changes compliance, contact
-                forces and tipping behavior. Requires patch friction and propagation
-                without contact torsion.
+                friction anchors, the deepest eligible contact, the extremes along six
+                tangent directions and every third patch member in contact order.
+                Contacts outside the friction footprint keep their rows. This preserves
+                collision matching but changes compliance, contact forces and tipping
+                behavior. Requires patch friction and propagation without contact torsion.
             parallel_contact_rows: Experimental CUDA optimization for large single worlds with
                 frequency-based contacts and patch friction. Solve up to eight rows per
                 pair in parallel from the same velocities for pairs with at least 64 rows

@@ -90,11 +90,14 @@ matching remains available. Omitted rows contribute no impulse.
 
 For a patch with two anchors and at least 16 contacts, Steel keeps the
 anchors, the deepest eligible contact and the extreme eligible contacts
-along six directions in the tangent plane. Contacts outside the friction
-footprint retain their rows. Smaller patches retain all rows. The reduced
-footprint can miss a supporting corner and change compliance, drift and
-tilt. Check these quantities under representative loads before enabling
-reduction. The default keeps all normal rows.
+along six directions in the tangent plane. To support distributed loads,
+it also keeps every third patch member in contact order, starting with
+the first. Changing contact order can therefore change which rows survive.
+Contacts outside the friction footprint retain their rows. Smaller patches
+retain all rows. The reduced footprint can miss a supporting corner and
+change compliance, drift and tilt. Check these quantities under
+representative loads before enabling reduction. The default keeps all
+normal rows.
 
 The schedule can be reused when the same contact IDs, endpoints and uniform
 row widths recur. Contact geometry and response are rebuilt every step.

@@ -927,7 +927,10 @@ def _build(
                     x = wp.float64(wp.dot(offset, t0))
                     y = wp.float64(wp.dot(offset, t1))
                     if reduce:
-                        patches.omit_normal[c] = True
+                        # Keep interior supports for distributed loads. A stride
+                        # of three samples different corners across consecutive
+                        # four-point manifolds without another footprint pass.
+                        patches.omit_normal[c] = (j - member_start) % 3 != 0
                         if frame.gap[c] < frame.gap[deepest]:
                             deepest = c
                         plane = wp.vec2(float(x), float(y))
