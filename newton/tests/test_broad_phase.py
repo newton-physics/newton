@@ -375,6 +375,18 @@ class TestBroadPhase(unittest.TestCase):
                     self.assertEqual(len(actual), len(expected))
                     self.assertEqual({tuple(pair) for pair in actual}, expected)
 
+                # Group zero disables arbitrary slots without changing world ranges.
+                for group in (0, 1):
+                    groups.assign(np.array([1, group, 1, 1, 1], dtype=np.int32))
+                    tree.launch(lower, upper, None, groups, 5, pairs, count)
+                    leaves = tree._leaf_shape.numpy()
+                    self.assertEqual(1 in leaves, bool(group))
+                    expected = {(0, 2), (3, 4)}
+                    if group:
+                        expected.update({(0, 1), (1, 2), (1, 3), (1, 4)})
+                    actual = pairs.numpy()[: int(count.numpy()[0])]
+                    self.assertEqual(sorted(map(tuple, actual)), sorted(expected))
+
     def test_tree_skips_invalid_bounds(self):
         """An invalid pose must not send spurious mesh pairs to the narrow phase."""
         for device in get_test_devices():

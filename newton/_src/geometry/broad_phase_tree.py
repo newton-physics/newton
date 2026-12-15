@@ -183,6 +183,7 @@ def _morton_keys(
     shape_index: wp.array[wp.int32],
     shape_run: wp.array[wp.int32],
     active_count: int,
+    collision_group: wp.array[wp.int32],
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     displacement: wp.array[wp.vec3],
@@ -196,7 +197,9 @@ def _morton_keys(
     # An invalid sweep can pass every separating-axis comparison and flood
     # the mesh midphase. Keep its world slot empty, as for inactive shapes.
     values[i] = -1
-    if shape < active_count:
+    # Group zero cannot produce a pair. Keep the world slot but leave the
+    # leaf empty so dormant templates contribute no subtrees to traverse.
+    if shape < active_count and collision_group[shape] != 0:
         center = _center(shape, lower, upper, displacement)
         valid = wp.isfinite(center)
         if valid:
@@ -539,6 +542,7 @@ class _BroadPhaseImplicitTree:
                 self.world_index_map,
                 self._shape_run,
                 shape_count,
+                shape_collision_group,
                 shape_lower,
                 shape_upper,
                 shape_displacement,
