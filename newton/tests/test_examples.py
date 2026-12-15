@@ -1168,6 +1168,14 @@ add_example_test(
     TestRobotExamples,
     name="robot.example_robot_g1",
     devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd",), "num-frames": 500, "world-count": 4, "solver": "style3d"},
+    use_viewer=True,
+    test_suffix="style3d",
+)
+add_example_test(
+    TestRobotExamples,
+    name="robot.example_robot_g1",
+    devices=cuda_test_devices,
     use_viewer=True,
     test_suffix="kamino",
     variants=[
