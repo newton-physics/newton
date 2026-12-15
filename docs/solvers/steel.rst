@@ -103,8 +103,8 @@ all contacts. The adaptive mode retains all contacts for mixed articulations,
 standalone joints, prescribed motion, surface velocities, warm starts, friction
 patches, compliance, mesh recovery or a zero speculative scale.
 
-Temporary joints
-~~~~~~~~~~~~~~~~
+Standalone and temporary joints
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Author a D6 joint after the owning trees. Leave it out of
 ``add_articulation`` and pass ``local_d6=True`` with propagation enabled.
@@ -121,6 +121,43 @@ Use the same world for both links. World anchors use parent index -1.
 For an enabled joint with one angular axis, initialize its coordinate in
 ``state.joint_q`` to select the turn count. Keep motion below half a turn per
 step. Multi-axis rotations follow the principal inverse-kinematics branch.
+
+For a flexible chain, give each segment its own free root with
+:meth:`~newton.ModelBuilder.add_body`. Connect adjacent segments **after**
+building the bodies. This keeps the chain out of the tree factorization
+without changing the coordinates of a robot holding one end. For example,
+these segments have three driven angular axes and coincident end frames
+at rest.
+
+.. code-block:: python
+
+    builder = newton.ModelBuilder()
+    segments = []
+    for i in range(12):
+        pose = wp.transform(wp.vec3(0.2 * i, 0.0, 1.0), wp.quat_identity())
+        body = builder.add_body(xform=pose)
+        builder.add_shape_box(body, hx=0.1, hy=0.02, hz=0.02)
+        segments.append(body)
+
+    axes = [
+        builder.JointDofConfig(axis=axis, target_ke=2.0, target_kd=0.1)
+        for axis in (newton.Axis.X, newton.Axis.Y, newton.Axis.Z)
+    ]
+    for parent, child in zip(segments[:-1], segments[1:], strict=True):
+        builder.add_joint_d6(
+            parent,
+            child,
+            angular_axes=axes,
+            parent_xform=wp.transform(wp.vec3(0.1, 0.0, 0.0), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(-0.1, 0.0, 0.0), wp.quat_identity()),
+        )
+    solver = newton.solvers.SolverSteel(
+        builder.finalize(), articulated_contact_response="propagation", local_d6=True
+    )
+
+The iterative solve can leave a gap between the two anchors under load.
+Measure that gap at the intended time step and loading. Keep joints in
+the tree when exact kinematic closure along the chain is essential.
 
 When requesting ``BODY_PARENT_F``, the reported wrench belongs to the body's
 inbound tree joint. A standalone joint contributes an external load to each
