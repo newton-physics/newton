@@ -3077,7 +3077,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 default contact order, see :ref:`Tuning Solver Reference`.
                 Sleeping is configured at construction. Rebuild captured graphs to change it.
                 With ``contact_warmstart``, contacts skipped during sleep lose their impulse history.
-                Construction raises :class:`ValueError` with ``velocity_iterations`` or for a model without articulations, and
+                Velocity-only iterations with sleeping require temporal contact iterations
+                and at least two biased sweeps. Construction raises :class:`ValueError`
+                for other velocity-only schedules or for a model without articulations, and
                 :class:`NotImplementedError` with ``articulated_contact_response="propagation"`` and
                 ``solve_mode="serial"``, and with ``solve_mode="colored"`` on CPU, where the colored
                 mode runs the serial propagation sweep; with ``solve_mode="colored"`` on CUDA

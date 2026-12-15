@@ -223,11 +223,25 @@ def test_warmstart_sleep_and_wake(test, device):
             _check_warmstart_sleep(test, device, response)
 
 
-def _check_warmstart_sleep(test, device, response):
+def test_temporal_relaxation_sleep(test, device):
+    """Keep sleeping contacts frozen through velocity relaxation and wake on a captured force."""
+    _check_warmstart_sleep(
+        test,
+        device,
+        "colored",
+        substeps=3,
+        iterations=3,
+        velocity_iterations=1,
+        temporal_iterations=True,
+        contact_hertz=80.0,
+    )
+
+
+def _check_warmstart_sleep(test, device, response, **options):
     model, _, _, states, control = _scene(device)
     pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, contact_matching="latest")
     solver = SolverSteel(
-        model, enable_sleeping=True, sleep_quiet_time=0.05, contact_warmstart=True, **_response(response)
+        model, enable_sleeping=True, sleep_quiet_time=0.05, contact_warmstart=True, **_response(response), **options
     )
     contacts = pipeline.contacts()
 
@@ -489,6 +503,9 @@ class TestSteelSleeping(unittest.TestCase):
     pass
 
 
+add_function_test(
+    TestSteelSleeping, "test_temporal_relaxation_sleep", test_temporal_relaxation_sleep, devices=get_cuda_test_devices()
+)
 add_function_test(TestSteelSleeping, "test_motion_sleep", test_motion_sleep, devices=get_test_devices())
 add_function_test(
     TestSteelSleeping, "test_warmstart_sleep_and_wake", test_warmstart_sleep_and_wake, devices=get_test_devices()

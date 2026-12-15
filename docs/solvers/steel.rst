@@ -159,6 +159,10 @@ substep. Steel divides the free-body load across the sweeps, applies
 the preceding contact impulses as a warm start, and integrates the mean
 velocity. The final velocity includes any velocity-only relaxation.
 Contact forces account for all sweeps of the last substep.
+With sleeping enabled, set ``temporal_iterations=True`` and use at least
+two biased iterations to enable a velocity-only pass. For example,
+``iterations=3`` and ``velocity_iterations=1`` advance contact gaps three
+times and then refine velocity without the penetration bias.
 
 The sweeps share collision geometry, joint factorization and Jacobians.
 Articulated loads and joint targets keep their substep timing. Keep enough
