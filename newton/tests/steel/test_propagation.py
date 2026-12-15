@@ -2900,7 +2900,7 @@ def _build_looped_fingers(device="cpu", *, worlds=2, free_root=False):
     builder = newton.ModelBuilder(gravity=(0.7, -1.2, -9.1))
     builder.replicate(template, worlds, spacing=(2.0, 0.0, 0.0))
     model = builder.finalize(device=device)
-    replicated = model.joint_q.numpy()
+    replicated = model.joint_q.numpy().copy()
     model.joint_q.assign(np.linspace(-0.3, 0.4, model.joint_coord_count, dtype=np.float32))
     model.joint_qd.assign(np.linspace(-0.7, 0.8, model.joint_dof_count, dtype=np.float32))
     if free_root:
