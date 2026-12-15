@@ -235,6 +235,7 @@ from .kernels import (
     solve_diagonal_mass,
     stash_body_velocities,
     subtract_arrays,
+    sweep_free_velocity_limits,
     trisolve_loop,
     update_body_qd_from_featherstone,
     update_qdd_from_velocity,
@@ -6922,13 +6923,15 @@ class SolverSteel(SolverBase, CouplingInterface):
         articulation_world_dof_offset = np.full(model.articulation_count, -1, dtype=np.int32)
         world_indices: list[list[int]] = [[] for _ in range(self._world_count)]
 
-        # Propagation reads and flushes free twists directly through v_out. When no
-        # velocity-limit rows use those coordinates, the dense sweep needs only
-        # the articulated groups. Mixed six-DOF groups still need grouped solves.
+        # Propagation stages free twists directly. Per-body limits use those
+        # twists too, so neither needs space in the dense articulation sweep.
         self._compact_free = (
-            self._articulated_contact_response == "propagation"
-            and not self._has_rigid_body_velocity_limits
-            and self._max_free_rigid_bodies_per_world >= 64
+            self._articulated_contact_response == "propagation" and self._max_free_rigid_bodies_per_world >= 64
+        )
+        self._compact_velocity_limits = (
+            self._compact_free
+            and self._has_rigid_body_velocity_limits
+            and not np.isinf(self._velocity_limit_activation_fraction)
         )
         self._propagation_only_sizes = self._free_body_inertia_sizes if self._compact_free else frozenset()
         self._compact_mixed = self._compact_free and not self._propagation_only_sizes
@@ -7304,7 +7307,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._rigid_velocity_limit_sign = None
             return
         self._mf_body_Hinv = wp.zeros((model.body_count,), dtype=wp.spatial_matrix, device=device)
-        if self._has_rigid_body_velocity_limits:
+        if self._has_rigid_body_velocity_limits and not self._compact_free:
             # Lower/upper rows for the three linear and three angular velocity components.
             count = 12 * self._free_rigid_body_count
             self._rigid_velocity_limit_slot = wp.full((count,), -1, dtype=wp.int32, device=device)
@@ -7974,7 +7977,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             (
                 self._enable_joint_velocity_limits
                 or self._velocity_limits_fused
-                or (self._has_rigid_body_velocity_limits and self._has_free_rigid_bodies)
+                or self._rigid_velocity_limit_slot is not None
             )
             and not np.isinf(self._velocity_limit_activation_fraction)
         )
@@ -10718,7 +10721,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if not self._ordered_rows:
             self._row_cursor = wp.zeros(cursor_size, dtype=wp.int32, device=device)
             return
-        if self._free_rigid_body_count:
+        if self._rigid_velocity_limit_slot is not None:
             body_art = self._body_to_articulation.numpy()[self._free_rigid_body_indices.numpy()]
             self._rigid_velocity_limit_world_index = world_index(
                 np.where(body_art >= 0, art_world[np.maximum(body_art, 0)], -1)
@@ -13774,12 +13777,36 @@ class SolverSteel(SolverBase, CouplingInterface):
                     block_dim=32 * wpb,
                     device=model.device,
                 )
-            flush = not self._propagation_only_sizes or iteration == iteration_offset + iterations - 1
+            last = iteration == iteration_offset + iterations - 1
+            flush = not self._propagation_only_sizes or last
             if self._local_joints is None:
                 self._propagation_propagate_impulses(flush_free=flush)
             else:
                 self._propagation_propagate_impulses(flush_free=False)
                 self._local_joints.solve(self, propagation_rhs is self._propagation_rhs, flush)
+            if self._compact_velocity_limits and (not contact_then_internal or last):
+                # In the split schedule all speed projections follow the contact
+                # sweeps. Independent bodies can do these iterations in one launch.
+                wp.launch(
+                    sweep_free_velocity_limits,
+                    dim=self._free_rigid_body_count,
+                    inputs=[
+                        self._free_rigid_body_indices,
+                        self._body_to_articulation,
+                        self._articulation_dof_start,
+                        model.body_flags,
+                        self._constraint_art_active,
+                        self._rigid_body_max_linear_velocity,
+                        self._rigid_body_max_angular_velocity,
+                        self._free_root_anchor,
+                        self._v_hat,
+                        self._mf_body_Hinv,
+                        self._velocity_limit_activation_fraction,
+                        iterations if contact_then_internal else 1,
+                    ],
+                    outputs=[self._propagation_body_qd, self._v_out],
+                    device=model.device,
+                )
             if has_velocity_limits and not contact_then_internal:
                 phase(5, iteration_offset=iteration)
         if contact_then_internal and (has_internal_rows or has_velocity_limits):

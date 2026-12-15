@@ -25,6 +25,60 @@ def _toggle(pool: slots.SlotPool, saved: wp.array[slots.SlotHandle], requested: 
 
 class TestSteelLargeWorld(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_compact_velocity_limits(self):
+        """Match signed rows on an asymmetric box with a rotated parent anchor."""
+
+        def run(count, schedule, fraction):
+            b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverSteel.register_custom_attributes(b)
+            for i in range(count):
+                pose = wp.transform(wp.vec3(float(i), 0.0, 0.24 + i), wp.quat_identity())
+                body = b.add_link(
+                    xform=pose,
+                    custom_attributes={
+                        "steel:rigid_body_max_linear_velocity": 0.5,
+                        "steel:rigid_body_max_angular_velocity": 0.7,
+                    },
+                )
+                b.add_shape_box(body, hx=0.1, hy=0.15, hz=0.25)
+                anchor = wp.transform(wp.vec3(float(i), 0.0, 0.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.6))
+                b.add_articulation([b.add_joint_free(child=body, parent_xform=anchor)])
+            b.add_ground_plane()
+            m = b.finalize(device="cuda:0")
+            m.joint_qd.assign(np.tile(np.array([4.0, -1.0, -0.2, 1.0, -2.0, 3.0], dtype=np.float32), count))
+            solver = SolverSteel(
+                m,
+                articulated_contact_response="propagation",
+                solve_mode="colored",
+                free_body_constraint_max=32,
+                articulation_constraint_max=32,
+                propagation_constraint_max=512,
+                iterations=4,
+                velocity_iterations=2,
+                row_schedule=schedule,
+                velocity_limit_activation_fraction=fraction,
+            )
+            a, z = m.state(), m.state()
+            newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+            pipeline = newton.CollisionPipeline(m)
+            contacts = pipeline.contacts()
+            pipeline.collide(a, contacts)
+            self.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 4)
+            solver.step(a, z, None, contacts, 0.001)
+            with wp.ScopedCapture(device=m.device) as capture:
+                solver.step(a, z, None, contacts, 0.001)
+            wp.capture_launch(capture.graph)
+            solver.check_constraint_capacity()
+            if count >= 64:
+                self.assertLess(solver._max_world_dofs, 6)
+            return z.body_qd.numpy()
+
+        for schedule, fraction in (("interleaved", 0.0), ("contact_then_internal", 0.5)):
+            reference = run(2, schedule, fraction)
+            expected = np.repeat(reference, [1, 63], axis=0)
+            np.testing.assert_allclose(run(64, schedule, fraction), expected, atol=5e-5)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_compact_propagation(self):
         """Keep a driven hinge's dense response independent of the free population."""
         b = newton.ModelBuilder()

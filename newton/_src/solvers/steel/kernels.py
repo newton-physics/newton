@@ -7156,6 +7156,66 @@ def accumulate_free_rigid_angular_wrenches_from_impulses(
 
 
 @wp.kernel
+def sweep_free_velocity_limits(
+    bodies: wp.array[int],
+    owner: wp.array[int],
+    starts: wp.array[int],
+    flags: wp.array[int],
+    active: wp.array[int],
+    linear: wp.array[float],
+    angular: wp.array[float],
+    anchors: wp.array[wp.quat],
+    predicted: wp.array[float],
+    mobility: wp.array[wp.spatial_matrix],
+    fraction: float,
+    iterations: int,
+    twist: wp.array2d[float],
+    velocity: wp.array[float],
+):
+    """Project the signed world-axis speed bounds in the free root's anchor frame."""
+    body = bodies[wp.tid()]
+    art = owner[body]
+    if active[art] == 0 or (flags[body] & BodyFlags.KINEMATIC) != 0:
+        return
+    if not (0.0 < linear[body] and wp.isfinite(linear[body])) and not (
+        0.0 < angular[body] and wp.isfinite(angular[body])
+    ):
+        return
+    first = starts[art]
+    anchor = anchors[art]
+    v = wp.spatial_vector()
+    for k in range(6):
+        v[k] = twist[body, k]
+    for _iteration in range(iterations):
+        for axis in range(6):
+            limit = wp.where(axis < 3, linear[body], angular[body])
+            if limit <= 0.0 or not wp.isfinite(limit):
+                continue
+            if fraction > 0.0:
+                d = first + 3 * (axis // 3)
+                initial = wp.vec3(predicted[d], predicted[d + 1], predicted[d + 2])
+                if wp.abs(_anchor_to_world(anchor, initial)[axis % 3]) < fraction * limit:
+                    continue
+            unit = wp.vec3()
+            unit[axis % 3] = 1.0
+            direction = wp.quat_rotate_inv(anchor, unit)
+            row = wp.spatial_vector()
+            for k in range(3):
+                row[3 * (axis // 3) + k] = direction[k]
+            speed = wp.dot(row, v)
+            if wp.abs(speed) > limit:
+                # Only one side can bind. Keep the full response because an
+                # angular impulse can change the next axis on an asymmetric body.
+                response = mobility[body] * row
+                diagonal = wp.dot(row, response)
+                if diagonal > 0.0:
+                    v += response * ((wp.clamp(speed, -limit, limit) - speed) / diagonal)
+    for k in range(6):
+        twist[body, k] = v[k]
+        velocity[first + k] = v[k]
+
+
+@wp.kernel
 def allocate_rigid_velocity_limit_slots(
     free_rigid_body_indices: wp.array[int],
     body_to_articulation: wp.array[int],

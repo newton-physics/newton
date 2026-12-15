@@ -42,8 +42,10 @@ or metres as appropriate. Joint velocity limits are a separate option
 (``enable_joint_velocity_limits``).
 
 A world with at least 64 free bodies can keep their velocities outside the
-dense response when rigid-body velocity limits are absent. Wide colors use
-multiple CUDA blocks in large worlds. A serial tail handles excess colors.
+dense response. The propagation solver projects rigid-body speed limits
+per body in world axes, including for rotated free roots. These limits
+use no slots in ``free_body_constraint_max`` on this path. Wide colors
+use multiple CUDA blocks in large worlds. A serial tail handles excess colors.
 For very large single worlds, deterministic parallel matching distributes
 coloring across the GPU. In dense scenes with fixed-normal friction and
 no torsion, a thread can solve all contacts of an ordered body pair in
