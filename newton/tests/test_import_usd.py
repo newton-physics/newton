@@ -7535,62 +7535,25 @@ def Xform "Articulation" (
             self.assertEqual({r.levelno for r in log_ctx.records if text in r.getMessage()}, {_logging.DEBUG})
 
     @requires("pxr.Usd")
-    def test_material_density_used_by_mass_properties(self):
-        """Test that physics material density contributes to imported body mass/inertia."""
-        from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
-
-        stage = Usd.Stage.CreateInMemory()
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-        UsdPhysics.Scene.Define(stage, "/physicsScene")
-
-        body = UsdGeom.Xform.Define(stage, "/World/Body")
-        body_prim = body.GetPrim()
-        UsdPhysics.RigidBodyAPI.Apply(body_prim)
-        # Ensure parse_usd enters the MassAPI override path.
-        UsdPhysics.MassAPI.Apply(body_prim)
-
-        collider = UsdGeom.Cube.Define(stage, "/World/Body/Collider")
-        collider.CreateSizeAttr().Set(2.0)  # side length = 2.0 -> volume = 8.0
-        collider_prim = collider.GetPrim()
-        UsdPhysics.CollisionAPI.Apply(collider_prim)
-
-        density = 250.0
-        material = UsdShade.Material.Define(stage, "/World/Materials/Dense")
-        material_prim = material.GetPrim()
-        UsdPhysics.MaterialAPI.Apply(material_prim).CreateDensityAttr().Set(density)
-        UsdShade.MaterialBindingAPI.Apply(collider_prim).Bind(material, "physics")
-
-        builder = newton.ModelBuilder()
-        result = builder.add_usd(stage)
-
-        body_idx = result["path_body_map"]["/World/Body"]
-        expected_mass = density * 8.0
-        self.assertAlmostEqual(builder.body_mass[body_idx], expected_mass, places=4)
-        body_com = np.array(builder.body_com[body_idx], dtype=np.float32)
-        np.testing.assert_allclose(body_com, np.zeros(3, dtype=np.float32), atol=1e-6, rtol=1e-6)
-
-        # For a solid cube with side length a: I = (1/6) * m * a^2 on each axis.
-        expected_diag = (1.0 / 6.0) * expected_mass * (2.0**2)
-        inertia = np.array(builder.body_inertia[body_idx]).reshape(3, 3)
-        np.testing.assert_allclose(np.diag(inertia), np.array([expected_diag, expected_diag, expected_diag]), rtol=1e-4)
-        np.testing.assert_allclose(
-            inertia - np.diag(np.diag(inertia)),
-            np.zeros((3, 3), dtype=np.float32),
-            atol=1e-6,
-        )
-
-    @requires("pxr.Usd")
     def test_massapi_openusd_parity(self):
-        """Compare mass, center of mass and the full tensor against OpenUSD on two shared stages."""
+        """Compare mass, center of mass and the full tensor with explicit and omitted stage units."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-        def box_information(prim):
-            # Bodies are untransformed. Derive the callback inputs from USD, independently of add_usd.
-            box = UsdGeom.Cube(prim)
-            transform = Gf.Transform(box.GetLocalTransformation())
-            half_extents = np.abs(transform.GetScale()) * (0.5 * box.GetSizeAttr().Get())
-            volume, center, tensor = newton.geometry.compute_inertia_shape(newton.GeoType.BOX, half_extents, None, 1.0)
+        def shape_information(prim):
+            # Bodies are untransformed. Derive callback inputs from USD independently of add_usd.
+            transform = Gf.Transform(UsdGeom.Xformable(prim).GetLocalTransformation())
+            if prim.IsA(UsdGeom.Capsule):
+                capsule = UsdGeom.Capsule(prim)
+                self.assertEqual(capsule.GetAxisAttr().Get(), UsdGeom.Tokens.x)
+                scale = (capsule.GetRadiusAttr().Get(), capsule.GetHeightAttr().Get() * 0.5, 0.0)
+                volume, center, tensor = newton.geometry.compute_inertia_shape(newton.GeoType.CAPSULE, scale, None, 1.0)
+                # The capsule's symmetry axis is +Z in Newton and +X in this prim.
+                tensor = np.asarray(tensor).reshape(3, 3)[::-1, ::-1]
+            else:
+                half_extents = np.abs(transform.GetScale()) * (0.5 * UsdGeom.Cube(prim).GetSizeAttr().Get())
+                volume, center, tensor = newton.geometry.compute_inertia_shape(
+                    newton.GeoType.BOX, half_extents, None, 1.0
+                )
             info = UsdPhysics.RigidBodyAPI.MassInformation()
             info.volume = volume
             info.centerOfMass = Gf.Vec3f(*center)
@@ -7619,11 +7582,13 @@ def Xform "Articulation" (
             "Roundoff": (0, 2, 2),  # Clamp negative roundoff on a rank-deficient tensor.
             "Negative": (1, 1, 1),  # Reject negative collider moments. A 6 kg unit cube has I = 1.
             "Complete": (1, 2, 3),  # No aggregate. OpenUSD can return uninitialized axes, use identity.
+            "NoUnits": (1000.0 / 6.0,) * 3,  # Newton assumes meters, so a unit cube weighs 1000 kg.
         }
 
         def check_stage(meters_per_unit):
             stage = Usd.Stage.CreateInMemory()
-            UsdGeom.SetStageMetersPerUnit(stage, meters_per_unit)
+            if meters_per_unit is not None:
+                UsdGeom.SetStageMetersPerUnit(stage, meters_per_unit)
             UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
             UsdPhysics.Scene.Define(stage, "/physicsScene")
             bodies = {}
@@ -7652,9 +7617,17 @@ def Xform "Articulation" (
                     api.CreateDensityAttr(density)
                 UsdShade.MaterialBindingAPI.Apply(prim).Bind(material, materialPurpose="physics")
 
-            add_box(add_body("Default"))
-            bind(add_box(add_body("Material")), "Dense", 250.0)
-            bind(add_box(add_body("NoDensity")), "Empty")
+            if meters_per_unit is None:
+                add_box(add_body("NoUnits"))
+                # An empty body MassAPI still inherits the material's authored stage density.
+                body = add_body("MaterialWithMassAPI")
+                author(body)
+                bind(add_box(body, scale=(2, 2, 2)), "Dense", 250.0)
+            else:
+                add_box(add_body("Default"))
+                bind(add_box(add_body("Material")), "Dense", 250.0)
+                bind(add_box(add_body("NoDensity")), "Empty")
+
             if meters_per_unit == 1.0:
                 # Two offset cubes give a non-diagonal aggregate. Each partial override must keep
                 # the missing quantity from the aggregate, including the order of principal moments.
@@ -7672,6 +7645,15 @@ def Xform "Articulation" (
                 # Descending moments ensure an ascending eigensolver cannot silently swap axes.
                 add_box(add_body("Unsorted", principalAxes=axes), scale=(1, 2, 3))
                 add_box(add_body("ColliderAxes"), scale=(1, 2, 3), principalAxes=axes)
+                # Use different prim and shape frames so applying the axes in the wrong frame is observable.
+                body = add_body("CapsuleAxes")
+                capsule = UsdGeom.Capsule.Define(stage, body.GetPath().AppendChild("Collider"))
+                capsule.CreateAxisAttr(UsdGeom.Tokens.x)
+                capsule.CreateRadiusAttr(0.5)
+                capsule.CreateHeightAttr(2.0)
+                UsdPhysics.CollisionAPI.Apply(capsule.GetPrim())
+                author(capsule.GetPrim(), principalAxes=axes, centerOfMass=offset)
+
                 add_box(add_body("ColliderDensity", density=500.0), density=250.0)
                 add_box(add_body("Scaled"), scale=(2, 3, 4), centerOfMass=offset, mass=3.0)
                 add_box(add_body("Reflected"), scale=(-2, 2, 2), centerOfMass=offset, mass=3.0)
@@ -7680,17 +7662,21 @@ def Xform "Articulation" (
                 add_box(add_body("Roundoff", diagonalInertia=Gf.Vec3f(-1e-10, 2, 2)))
                 add_box(add_body("Negative"), mass=6.0, diagonalInertia=Gf.Vec3f(-1, 2, 3))
                 add_box(add_body("Complete", mass=3.0, diagonalInertia=diagonal, centerOfMass=offset), mass=20.0)
-            else:
+            elif meters_per_unit == 0.01:
                 add_body("Bare", mass=3.0, principalAxes=Gf.Quatf(1.0))
                 partial = add_body("Partial")
                 author(partial)
                 add_box(partial)
 
             builder = newton.ModelBuilder()
-            warning = "diagonalInertia must have finite" if meters_per_unit == 1.0 else "non-unit linear units"
-            with self.assertWarnsRegex(newton.NewtonWarning, warning):
+            if meters_per_unit is None:
                 result = builder.add_usd(stage)
-            self.assertEqual(result["linear_unit"], meters_per_unit)
+                self.assertEqual(result["linear_unit"], 1.0)
+            else:
+                warning = "diagonalInertia must have finite" if meters_per_unit == 1.0 else "non-unit linear units"
+                with self.assertWarnsRegex(newton.NewtonWarning, warning):
+                    result = builder.add_usd(stage)
+                self.assertEqual(result["linear_unit"], meters_per_unit)
             for name, rigid in bodies.items():
                 with self.subTest(case=name, meters_per_unit=meters_per_unit):
                     idx = result["path_body_map"][f"/{name}"]
@@ -7698,7 +7684,14 @@ def Xform "Articulation" (
                         # Avoid reading an uninitialized GfQuatf even in the Python wrapper.
                         mass, center = 3.0, offset
                     else:
-                        mass, moments, center, rotation = rigid.ComputeMassProperties(box_information)
+                        mass, moments, center, rotation = rigid.ComputeMassProperties(shape_information)
+                    if name == "NoUnits":
+                        self.assertAlmostEqual(mass, 0.001)  # OpenUSD assumes centimeters.
+                        mass = 1000.0
+                    elif name == "MaterialWithMassAPI":
+                        # Independently check the analytic result for a solid cube of side 2.
+                        self.assertAlmostEqual(mass, 250.0 * 8.0)
+                        np.testing.assert_allclose(moments, [mass * 4.0 / 6.0] * 3, rtol=1e-6)
                     if name in expected_diagonals:
                         expected = np.diag(expected_diagonals[name])
                     else:
@@ -7712,6 +7705,7 @@ def Xform "Articulation" (
 
         check_stage(1.0)
         check_stage(0.01)
+        check_stage(None)
 
     @requires("pxr.Usd")
     def test_massapi_authored_mass_with_non_unit_mass_unit_warns(self):
