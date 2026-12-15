@@ -44,6 +44,7 @@ from . import (
     constraint_bwd,
     io_bwd,
     smooth_bwd,
+    smooth_flex_bwd,
     smooth_tendon_bwd,
     solver_bwd,
     util_bwd,
@@ -53,6 +54,7 @@ from .types_bwd import BackwardContext, BackwardFields, ModelInfo, SavedFwdKinem
 wp.set_module_options({"enable_backward": True})
 
 # Differentiable fields registered with diff.py.
+# Flex edge velocities also read qvel.
 FWDKINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
 FWDKINEMATICS_OUT_FIELDS = BackwardFields.POSE
 FWDKINEMATICS_MODEL_FIELDS = ("body_mass", "body_inertia", "body_ipos", "body_iquat")
@@ -79,6 +81,9 @@ STEP_MODEL_FIELDS = (
     *BackwardFields.CONSTRAINT_ROW,
     "geom_friction",
     "pair_friction",
+    *BackwardFields.FLEX_SMOOTH,
+    "flex_radius",
+    *BackwardFields.FLEX_MATERIAL,
 )
 
 
@@ -391,7 +396,7 @@ def _can_tile_advance(m: Model, d: Data, integration: SavedIntegration):
         and (m.nC == m.nv or m.qLD_block_total == m.Minv_block_total)
         and integration.Q is not None
         and integration.free_block is None
-        and not m.ntendon
+        and not (m.ntendon or m.nflex)
     )
 
 
@@ -535,7 +540,7 @@ def _model_info(m: Model) -> ModelInfo:
     actuator = None
     unsupported_parameters = set()
     if m.nflex:
-        reasons.append("deformable bodies")
+        reasons.extend(smooth_flex_bwd.model_reasons(m))
     if (
         m.nu != m.nactuator
         or np.any(m.actuator_ctrlnum.numpy() != 1)
@@ -679,8 +684,6 @@ def _assert_step_supported(m: Model):
 def _kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
     if m.opt.enableflags & EnableBit.SLEEP:
         return ("sleep",)
-    if m.nflex:
-        return ("flex kinematics",)
     return ()
 
 
@@ -749,7 +752,7 @@ def _write_inputs(m: Model, d_in: Data, d_out: Data, bc: BackwardContext):
 
 
 def _kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, bc: BackwardContext, *, step: bool = False):
-    """Map the recorded pose and tendon gradients to configuration and mocap inputs."""
+    """Map the recorded pose, tendon and flex gradients to configuration and mocap inputs."""
     smooth_bwd.kinematics_backward(m, d_in, d_out, d_bwd)
     if m.ntendon:
         if step:
@@ -762,6 +765,11 @@ def _kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, bc: Bac
             smooth_tendon_bwd.kinematics_vjp(m, d_bwd, d_out.ten_length.grad, d_out.ten_J.grad, d_in.qpos.grad, bc)
         for field in (d_out.ten_length, d_out.ten_J):
             if field.grad is not None:
+                field.grad.zero_()
+    if m.nflex:
+        for field, nodes in ((d_out.flexvert_xpos, False), (d_out.flexnode_xpos, True)):
+            if field.grad is not None and field.size:
+                smooth_flex_bwd.scatter_vertex_gradients(m, d_bwd, bc, field.grad, d_in.qpos.grad, nodes=nodes)
                 field.grad.zero_()
 
 
@@ -892,19 +900,19 @@ def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recordin
 )
 @event_scope
 def fwd_kinematics_backward(fk: SavedFwdKinematics):
-    """Project body, site and tendon output gradients at the recorded configuration."""
+    """Project body, site, tendon and flex output gradients at the recorded configuration."""
     m, d, bc = fk.m, fk.d_out, fk.context
     d_bwd = fk.d_bwd
     step = fk.previous_step
     if step and d_bwd is d and step.shared_fields:
-        if m.ntendon:
+        if m.ntendon or m.nflex:
             # Attachment buffers can be shared even when the joint frames are retained.
             d_bwd = io_bwd.replay_kinematics(m, d, d_bwd, bc)
         elif not step.shared_fields.isdisjoint(BackwardFields.KINEMATICS_SAVED):
             # A rigid pose VJP reads only body poses and joint frames.
             d_bwd = io_bwd.kinematics_data(m, d, d_bwd, bc)
             smooth.kinematics1(m, d_bwd)
-    if not m.ntendon:
+    if not (m.ntendon or m.nflex):
         smooth_bwd.kinematics_backward(m, d, d, d_bwd)
         return
     io_bwd.prepare_kinematics(m, d, bc)
@@ -921,7 +929,7 @@ def _replay_dynamics(step: SavedStep) -> Data:
     """Reconstruct the inputs to the step VJP when steps share forward workspaces."""
     m, d, bc = step.m, step.d_bwd, step.context
     shared = step.shared_fields
-    if step.replay_poses or not shared.isdisjoint(BackwardFields.KINEMATICS_SCRATCH) or m.ntendon:
+    if step.replay_poses or not shared.isdisjoint(BackwardFields.KINEMATICS_SCRATCH) or m.ntendon or m.nflex:
         d = io_bwd.replay_kinematics(m, step.d_out, d, bc)
 
     # Inertia and velocity depend on the poses, independently of contact detection
@@ -992,8 +1000,8 @@ def step_backward(step: SavedStep):
     d_bwd = io_bwd.solver_data(d_bwd, bc)
     uses_velocity_solve = integration.Q is not None
     stream = None
-    # Tendon residuals share scratch with their force derivatives.
-    if bc.solver_ctx is not None and not m.ntendon and smooth_bwd.use_fused_rne(m, bc.model_info):
+    # Tendon and flex residuals share scratch with their force derivatives.
+    if bc.solver_ctx is not None and not (m.ntendon or m.nflex) and smooth_bwd.use_fused_rne(m, bc.model_info):
         stream = side_stream(d_in.qpos.device)
 
     # Expand noncontact rows alongside integration. Both must finish before the Hessian solve.
@@ -1017,6 +1025,8 @@ def step_backward(step: SavedStep):
     if m.ntendon:
         bc.res_ten_length.zero_()
         bc.res_ten_J.zero_()
+    if m.nflex:
+        bc.res_flexvert_xpos.zero_()
     if step.poses_used:
         _kinematics_backward(m, d_in, d_out, d_bwd, bc, step=True)
     io_bwd.accumulate_copies(d_in, d_out, BackwardFields.USER)
@@ -1037,4 +1047,6 @@ def step_backward(step: SavedStep):
     if m.ntendon:
         smooth_tendon_bwd.forces_backward(m, d_bwd, integration.qacc_step, bc)
         smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
+    if m.nflex:
+        smooth_flex_bwd.flex_backward(m, d_bwd, bc)
     _write_inputs(m, d_in, d_out, bc)

@@ -51,6 +51,8 @@ class BackwardFields:
         "xquat",
         "ten_length",
         "ten_J",
+        "flexvert_xpos",
+        "flexnode_xpos",
     )
 
     # Retain the solved acceleration and actuator results for each step.
@@ -150,10 +152,31 @@ class BackwardFields:
         "cdof",
     )
 
-    # Tendon paths use additional attachment poses.
+    # Tendon paths and flex vertices use additional attachment poses.
     ATTACHMENT_SAVED = ("mocap_pos", "xipos", "xiquat", "subtree_com", "cdof")
     TENDON_SAVED = ("site_xpos", "geom_xpos", "geom_xquat")
+    FLEX_SAVED = ("flexvert_xpos", "flexnode_xpos")
     TENDON_SCRATCH = ("ten_length", "ten_J", "ten_wrapnum", "ten_wrapadr", "wrap_obj", "wrap_xpos")
+    FLEX_SCRATCH = (
+        "flexnode_xpos",
+        "flexvert_xpos",
+        "flexedge_J",
+        "flexedge_length",
+        "flexedge_velocity",
+        "face_xpos",
+        "face_quat",
+        "flex_hessian_valid",
+    )
+
+    FLEX_MATERIAL = ("flex_friction", "flex_solref", "flex_solimp", "flex_margin")
+    FLEX_SMOOTH = (
+        "flex_stiffness",
+        "flex_bending",
+        "flex_damping",
+        "flex_edgestiffness",
+        "flex_edgedamping",
+        "flexedge_length0",
+    )
 
     # When replaying dynamics, callers can retain these results independently.
     STEP_OPTIONAL = (
@@ -206,6 +229,7 @@ class CollisionBackwardContext:
 
     Feature and heightfield arrays are empty when their corresponding pair types are absent.
     EPA scratch is allocated only for pair types that require it.
+    Flex self-contact recovery reuses the same GJK/EPA buffers after rigid contact replay.
 
     For analytic heightfield replay, feature[0:2] are support IDs, feature[2] is the shared
     tangent dimension, and feature[3] packs three sampled cylinder IDs in two bits each.
@@ -233,6 +257,12 @@ class CollisionBackwardContext:
       overflow: overflow bitmask (OverflowType)                       (nworld,)
       gjk_iterations: GJK iteration limit, from opt.ccd_iterations
       epa_iterations: EPA iteration limit, from opt.ccd_iterations
+      flex_vertices: temporary element support points                    (nflexcontact * 8, 3)
+      flex_feature0: first mesh/element's active support vertex indices   (nflexcontact, 3)
+      flex_feature1: second element's active support vertex indices       (nflexcontact, 3)
+      flex_weight0: first mesh/element's reference witness barycentrics   (nflexcontact, 4)
+      flex_weight1: second element's reference witness barycentrics       (nflexcontact, 4)
+      flex_valid: whether flex contact feature recovery succeeded        (nflexcontact,)
     """
 
     # Non-heightfield convex contact features.
@@ -259,6 +289,13 @@ class CollisionBackwardContext:
     overflow: wp.array[int]
     gjk_iterations: int
     epa_iterations: int
+    # Triangle self-contact features; GJK/EPA scratch above is shared with rigid contacts.
+    flex_vertices: wp.array[wp.vec3]
+    flex_feature0: wp.array[wp.vec3i]
+    flex_feature1: wp.array[wp.vec3i]
+    flex_weight0: wp.array[wp.vec4]
+    flex_weight1: wp.array[wp.vec4]
+    flex_valid: wp.array[bool]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -362,9 +399,18 @@ class BackwardContext:
       ten_wrapadr: replayed tendon wrap address                   (nworld, ntendon)
       wrap_obj: replayed wrap object ids                          (nworld, nwrap, 2)
       wrap_xpos: replayed wrap points                             (nworld, nwrap, 6)
+      flexnode_xpos: replayed flex node position                  (nworld, nflexnode, 3)
+      flexvert_xpos: replayed flex vertex position                (nworld, nflexvert, 3)
+      flexedge_J: replayed flex edge Jacobian                     (nworld, nJfe)
+      flexedge_length: replayed flex edge length                  (nworld, nflexedge)
+      flexedge_velocity: replayed flex edge velocity              (nworld, nflexedge)
+      face_xpos: replayed flex face positions                     (nworld, nflexface, 9, 3)
+      face_quat: replayed flex face orientations                  (nworld, nflexface, 4)
+      flex_hessian_valid: validity of the replayed flex Hessian   (nworld, nflex)
       res_ten_length: tendon length residual derivative           (nworld, ntendon)
       res_ten_J: tendon Jacobian residual derivative              (nworld, nJten)
-      collision_ctx: convex contact feature recovery workspace
+      res_flexvert_xpos: flex vertex contact residual derivative  (nworld, nflexvert, 3)
+      collision_ctx: convex and flex contact feature recovery workspace
       layout: model and array layout used to identify compatible steps
       model_info: indices shared by steps of the same model
     """
@@ -432,8 +478,17 @@ class BackwardContext:
     ten_wrapadr: array("nworld", "ntendon", int) = None
     wrap_obj: array("nworld", "nwrap", wp.vec2i) = None
     wrap_xpos: array("nworld", "nwrap", wp.spatial_vector) = None
+    flexnode_xpos: array("nworld", "nflexnode", wp.vec3) = None
+    flexvert_xpos: array("nworld", "nflexvert", wp.vec3) = None
+    flexedge_J: array("nworld", "nJfe", float) = None
+    flexedge_length: array("nworld", "nflexedge", float) = None
+    flexedge_velocity: array("nworld", "nflexedge", float) = None
+    face_xpos: array("nworld", "nflexface", 9, wp.vec3) = None
+    face_quat: array("nworld", "nflexface", wp.quat) = None
+    flex_hessian_valid: array("nworld", "nflex", bool) = None
     res_ten_length: array("nworld", "ntendon", float) = None
     res_ten_J: array("nworld", "nJten", float) = None
+    res_flexvert_xpos: array("nworld", "nflexvert", wp.vec3) = None
     collision_ctx: CollisionBackwardContext | None = None
 
     layout: tuple = ()
@@ -519,7 +574,7 @@ class SavedFwdKinematics:
     Attributes:
       m: model and parameter bindings at the time of the call
       d_out: Data that receives the pose outputs and their gradients
-      context: shared scratch for tendon derivatives
+      context: shared scratch for tendon and flex derivatives
       d_bwd: Data with the configuration and poses used by the kinematics adjoint
       previous_step: step whose pose outputs this call overwrites, if any
       adjacent: whether the step immediately precedes this call on the tape

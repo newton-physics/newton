@@ -12,7 +12,7 @@ from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.types import MJ_MINVAL, CollisionType, Data, DeterminismType, DisableBit, GeomType, Model
 from mujoco_warp._src.warp_util import cache_kernel, event_scope
 
-from . import collision_convex_bwd, smooth_bwd
+from . import collision_convex_bwd, collision_flex_bwd, smooth_bwd
 from .types_bwd import BackwardContext
 
 wp.set_module_options({"enable_backward": True})
@@ -725,5 +725,7 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
         ],
         outputs=[bc.res_geom_xpos, bc.res_geom_xquat, d.contact.includemargin.grad],
     )
+    if m.nflex:
+        collision_flex_bwd.geometry(m, d, bc)
     # For v + omega x (p - com), the COM derivative cancels the origin shift in cdof.
     smooth_bwd.kinematics_qpos_vjp(m, d, bc, bc.res_qpos, contact=True, with_com=False)

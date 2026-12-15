@@ -642,7 +642,7 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool, translation_
 
 
 def clear_kinematic_grads(bc: BackwardContext):
-    """Clear the pose and Jacobian gradients used by tendons."""
+    """Clear the pose and Jacobian gradients shared by tendons and flexes."""
     for a in (bc.adj_xipos, bc.adj_xiquat, bc.adj_cdof, bc.adj_subtree_com):
         a.zero_()
 

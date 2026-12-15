@@ -8,14 +8,17 @@
 import warp as wp
 from mujoco_warp._src import (
     collision_core,
+    collision_flex,
     constraint,
     island,
     math,
     smooth,
     solver,
+    support,
     util_misc,
 )
 from mujoco_warp._src.types import (
+    MJ_MAXVAL,
     MJ_MINMU,
     MJ_MINVAL,
     ConeType,
@@ -26,6 +29,7 @@ from mujoco_warp._src.types import (
     EqType,
     JointType,
     Model,
+    mat43,
     vec5,
     vec10,
     vec12,
@@ -34,9 +38,12 @@ from mujoco_warp._src.warp_util import cache_kernel, event_scope
 
 from . import (
     collision_convex_bwd,
+    collision_flex_bwd,
     collision_primitive_bwd,
     math_bwd,
     smooth_bwd,
+    smooth_flex_bwd,
+    util_bwd,
 )
 from .types_bwd import BackwardContext, BackwardFields
 
@@ -1149,10 +1156,10 @@ def _contact_dof(
 def use_contact_projection(m: Model, d: Data) -> bool:
     """Direct projection is available for rigid primitive pairs without mocap.
 
-    Convex contacts recover additional witnesses before projecting poses.
+    Convex and flex contacts recover additional witnesses before projecting poses.
     Mocap bodies also need the contact point and frame cotangents for their VJP.
     """
-    return d.qpos.device.is_cuda and not (m.nmocap or collision_convex_bwd.convex_pairs(m))
+    return d.qpos.device.is_cuda and not (m.nmocap or m.nflex or collision_convex_bwd.convex_pairs(m))
 
 
 @wp.func
@@ -1600,6 +1607,595 @@ def _contact_residual(
     return kernel
 
 
+@wp.func
+def _flex_interpolation_vjp(
+    # Model:
+    flex_nodebodyid: wp.array[int],
+    flex_cellempty: wp.array[bool],
+    # In:
+    celladr: int,
+    coord: wp.vec3,
+    cells: wp.vec3i,
+    node_start: int,
+    shell: bool,
+    bodies: support.vec_interp_body,
+    seed: support.vec_interp_weight,
+) -> wp.vec3:
+    grid = wp.cw_mul(coord, wp.vec3(float(cells[0]), float(cells[1]), float(cells[2])))
+    ci = wp.clamp(int(wp.floor(grid[0])), 0, cells[0] - 1)
+    cj = wp.clamp(int(wp.floor(grid[1])), 0, cells[1] - 1)
+    ck = wp.clamp(int(wp.floor(grid[2])), 0, cells[2] - 1)
+    lo, hi = float(0.0), float(1.0)
+    if celladr >= 0:
+        if flex_cellempty[celladr + (ci * cells[1] + cj) * cells[2] + ck]:
+            best = float(MJ_MAXVAL)
+            for cell in range(cells[0] * cells[1] * cells[2]):
+                if not flex_cellempty[celladr + cell]:
+                    cx, cy, cz = cell // (cells[1] * cells[2]), (cell // cells[2]) % cells[1], cell % cells[2]
+                    lower = wp.vec3(float(cx), float(cy), float(cz))
+                    delta = grid - wp.max(lower, wp.min(grid, lower + wp.vec3(1.0)))
+                    if wp.length_sq(delta) < best:
+                        best, ci, cj, ck = wp.length_sq(delta), cx, cy, cz
+                        lo, hi = -0.02, 1.02
+    raw = grid - wp.vec3(float(ci), float(cj), float(ck))
+    local = wp.vec3(wp.clamp(raw[0], lo, hi), wp.clamp(raw[1], lo, hi), wp.clamp(raw[2], lo, hi))
+    result = wp.vec3()
+    for corner in range(8):
+        if support.eval_basis_trilinear(local, corner) != 0.0:
+            gi, gj, gk = ci + (corner >> 2), cj + ((corner >> 1) & 1), ck + (corner & 1)
+            interior = shell and gi > 0 and gi < cells[0] and gj > 0 and gj < cells[1] and gk > 0 and gk < cells[2]
+            ix, iy, iz = wp.vec3i(0, cells[0], gi), wp.vec3i(0, cells[1], gj), wp.vec3i(0, cells[2], gk)
+            sx, sy, sz = float(gi) / float(cells[0]), float(gj) / float(cells[1]), float(gk) / float(cells[2])
+            wx, wy, wz = wp.vec3(1.0 - sx, sx, -1.0), wp.vec3(1.0 - sy, sy, -1.0), wp.vec3(1.0 - sz, sz, -1.0)
+            start, corner_bar = int(0) if interior else int(2), float(0.0)
+            for a in range(start, 3):
+                for b in range(start, 3):
+                    for c in range(start, 3):
+                        if not (interior and a == 2 and b == 2 and c == 2):
+                            node = node_start + (ix[a] * (cells[1] + 1) + iy[b]) * (cells[2] + 1) + iz[c]
+                            body = flex_nodebodyid[node]
+                            for k in range(wp.static(support.MAX_INTERP_BODIES)):
+                                if bodies[k] == body:
+                                    corner_bar += seed[k] * (wx[a] * wy[b] * wz[c] if interior else 1.0)
+            bits = wp.vec3i(corner >> 2, (corner >> 1) & 1, corner & 1)
+            phi = wp.vec3(
+                support._phi(local[0], bits[0]), support._phi(local[1], bits[1]), support._phi(local[2], bits[2])
+            )
+            for axis in range(3):
+                if raw[axis] >= lo and raw[axis] <= hi:
+                    result[axis] += (
+                        corner_bar
+                        * float(cells[axis] * (2 * bits[axis] - 1))
+                        * phi[(axis + 1) % 3]
+                        * phi[(axis + 2) % 3]
+                    )
+    return result
+
+
+@wp.func
+def _flex_participants(
+    # Model:
+    geom_bodyid: wp.array[int],
+    flex_dim: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_elemdataadr: wp.array[int],
+    flex_vertbodyid: wp.array[int],
+    flex_elem: wp.array[int],
+    # Data in:
+    flexvert_xpos_in: wp.array2d[wp.vec3],
+    # In:
+    geom: int,
+    flex: int,
+    elem: int,
+    vert: int,
+    pos: wp.vec3,
+    world: int,
+) -> tuple[wp.vec4i, wp.vec4]:
+    """Body IDs and interpolation weights for one side of a flex contact."""
+    if geom >= 0:
+        return wp.vec4i(geom_bodyid[geom], -1, -1, -1), wp.vec4(1.0, 0.0, 0.0, 0.0)
+    if vert >= 0:
+        return wp.vec4i(flex_vertbodyid[flex_vertadr[flex] + vert], -1, -1, -1), wp.vec4(1.0, 0.0, 0.0, 0.0)
+    ids = collision_flex_bwd.element_indices(flex_dim, flex_vertadr, flex_elemdataadr, flex_elem, flex, elem, vert)
+    points = collision_flex_bwd.element_points(flexvert_xpos_in, world, ids)
+    bodies = wp.vec4i(-1)
+    for i in range(4):
+        if ids[i] >= 0:
+            bodies[i] = flex_vertbodyid[ids[i]]
+    return bodies, collision_flex_bwd.element_weights(points, pos, flex_dim[flex])
+
+
+@wp.func
+def _flex_weights_contract(points: mat43, point: wp.vec3, seed: wp.vec4, dim: int):
+    return wp.dot(collision_flex_bwd.element_weights(points, point, dim), seed)
+
+
+@wp.kernel
+def _flex_material_contract(
+    # Model:
+    opt_fricmix: int,
+    opt_solmix: int,
+    geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_friction: wp.array2d[wp.vec3],
+    flex_priority: wp.array[int],
+    flex_solref: wp.array[wp.vec2],
+    flex_solimp: wp.array[vec5],
+    flex_friction: wp.array[wp.vec3],
+    flex_margin: wp.array[float],
+    # Data in:
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_flex_in: wp.array[wp.vec2i],
+    contact_worldid_in: wp.array[int],
+    nacon_in: wp.array[int],
+    # In:
+    friction_bar: wp.array[vec5],
+    solref_bar: wp.array[wp.vec2],
+    solimp_bar: wp.array[vec5],
+    margin_bar: wp.array[float],
+    # Out:
+    phi_out: wp.array[float],
+):
+    cid = wp.tid()
+    if cid >= nacon_in[0] or contact_geom_in[cid][1] >= 0:
+        return
+    geom, flex, world = contact_geom_in[cid][0], contact_flex_in[cid], contact_worldid_in[cid]
+    f = flex[1]
+    margin = float(0.0)
+    if geom >= 0:
+        priority = geom_priority[geom]
+        ref = geom_solref[world % geom_solref.shape[0], geom]
+        imp = geom_solimp[world % geom_solimp.shape[0], geom]
+        friction = geom_friction[world % geom_friction.shape[0], geom]
+        margin = flex_margin[f]
+    else:
+        priority = flex_priority[flex[0]]
+        ref = flex_solref[flex[0]]
+        imp = flex_solimp[flex[0]]
+        friction = flex_friction[flex[0]]
+        if flex[0] != flex[1]:
+            margin = flex_margin[flex[0]] + flex_margin[flex[1]]
+    _dim, _gap, mixed_ref, mixed_imp, mixed_friction = collision_flex._mix_flex_contact_params(
+        opt_fricmix,
+        opt_solmix,
+        3,
+        priority,
+        ref,
+        imp,
+        friction,
+        0.0,
+        3,
+        flex_priority[f],
+        flex_solref[f],
+        flex_solimp[f],
+        flex_friction[f],
+        0.0,
+    )
+    phi_out[cid] = (
+        wp.dot(mixed_ref, solref_bar[cid])
+        + wp.dot(mixed_imp, solimp_bar[cid])
+        + wp.dot(mixed_friction, friction_bar[cid])
+        + margin * margin_bar[cid]
+    )
+
+
+@cache_kernel
+def _flex_contact_residual(interpolated: bool, sparse: bool):
+    count = support.MAX_INTERP_BODIES if interpolated else 4
+    body_matrix = wp.types.matrix(shape=(2, count), dtype=int)
+    weight_matrix = wp.types.matrix(shape=(2, count), dtype=float)
+    weight_vector = wp.types.vector(length=count, dtype=float)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def kernel(
+        # Model:
+        opt_timestep: wp.array[float],
+        opt_disableflags: int,
+        opt_impratio_invsqrt: wp.array[float],
+        body_rootid: wp.array[int],
+        body_weldid: wp.array[int],
+        body_dofnum: wp.array[int],
+        body_dofadr: wp.array[int],
+        body_simple: wp.array[int],
+        body_invweight0: wp.array2d[wp.vec2],
+        dof_parentid: wp.array[int],
+        geom_bodyid: wp.array[int],
+        flex_dim: wp.array[int],
+        flex_interp: wp.array[int],
+        flex_cellnum: wp.array[wp.vec3i],
+        flex_celladr: wp.array[int],
+        flex_nodeadr: wp.array[int],
+        flex_vertadr: wp.array[int],
+        flex_elemdataadr: wp.array[int],
+        flex_nodebodyid: wp.array[int],
+        flex_vertbodyid: wp.array[int],
+        flex_cellempty: wp.array[bool],
+        flex_elem: wp.array[int],
+        flex_vert0: wp.array[wp.vec3],
+        # Data in:
+        qvel_in: wp.array2d[float],
+        qacc_in: wp.array2d[float],
+        subtree_com_in: wp.array2d[wp.vec3],
+        cdof_in: wp.array2d[wp.spatial_vector],
+        flexvert_xpos_in: wp.array2d[wp.vec3],
+        contact_pos_in: wp.array[wp.vec3],
+        contact_frame_in: wp.array[wp.mat33],
+        contact_friction_in: wp.array[vec5],
+        contact_solref_in: wp.array[wp.vec2],
+        contact_solreffriction_in: wp.array[wp.vec2],
+        contact_solimp_in: wp.array[vec5],
+        contact_dim_in: wp.array[int],
+        contact_geom_in: wp.array[wp.vec2i],
+        contact_flex_in: wp.array[wp.vec2i],
+        contact_elem_in: wp.array[wp.vec2i],
+        contact_vert_in: wp.array[wp.vec2i],
+        contact_efc_address_in: wp.array2d[int],
+        contact_worldid_in: wp.array[int],
+        efc_pos_in: wp.array2d[float],
+        efc_margin_in: wp.array2d[float],
+        efc_force_in: wp.array2d[float],
+        efc_state_in: wp.array2d[int],
+        nacon_in: wp.array[int],
+        # In:
+        lam: wp.array2d[float],
+        elliptic: bool,
+        # Out:
+        res_qvel_out: wp.array2d[float],
+        res_cdof_out: wp.array2d[wp.spatial_vector],
+        res_subtree_com_out: wp.array2d[wp.vec3],
+        res_flexvert_xpos_out: wp.array2d[wp.vec3],
+        res_contact_pos_out: wp.array[wp.vec3],
+        res_contact_frame_out: wp.array[wp.mat33],
+        res_efc_pos_out: wp.array2d[float],
+        friction_bar_out: wp.array[vec5],
+        solref_bar_out: wp.array[wp.vec2],
+        solimp_bar_out: wp.array[vec5],
+        margin_bar_out: wp.array[float],
+    ):
+        cid = wp.tid()
+        if cid >= nacon_in[0]:
+            return
+        geom, flex = contact_geom_in[cid], contact_flex_in[cid]
+        if geom[0] >= 0 and geom[1] >= 0:
+            return
+        row = contact_efc_address_in[cid, 0]
+        if row < 0:
+            return
+        world = contact_worldid_in[cid]
+        dim, state = contact_dim_in[cid], efc_state_in[world, row]
+        force_ref = vec10()
+        active = int(0)
+        for k in range(10):
+            if k < contact_efc_address_in.shape[1]:
+                r = contact_efc_address_in[cid, k]
+                if r >= 0:
+                    force_ref[k] = efc_force_in[world, r]
+                    if efc_state_in[world, r] != ConstraintState.SATISFIED:
+                        active |= 1 << k
+        if (elliptic and state == ConstraintState.SATISFIED) or (not elliptic and active == 0):
+            return
+        elem, vert = contact_elem_in[cid], contact_vert_in[cid]
+        point = contact_pos_in[cid]
+        # The same participants and barycentric weights are used in both residual passes.
+        bodies, weights = body_matrix(-1), weight_matrix()
+        if wp.static(interpolated):
+            full_weights = weight_matrix()
+        for side in range(2):
+            if geom[side] >= 0 or flex_interp[flex[side]] == 0:
+                side_bodies, side_weights = _flex_participants(
+                    geom_bodyid,
+                    flex_dim,
+                    flex_vertadr,
+                    flex_elemdataadr,
+                    flex_vertbodyid,
+                    flex_elem,
+                    flexvert_xpos_in,
+                    geom[side],
+                    flex[side],
+                    elem[side],
+                    vert[side],
+                    point,
+                    world,
+                )
+                for k in range(4):
+                    bodies[side, k] = side_bodies[k]
+                    weights[side, k] = side_weights[k]
+            if wp.static(interpolated):
+                if geom[side] < 0 and flex_interp[flex[side]] != 0:
+                    _count, interp_bodies, interp_weights = support.add_flex_interp_weights(
+                        body_weldid,
+                        flex_dim,
+                        flex_interp,
+                        flex_cellnum,
+                        flex_celladr,
+                        flex_nodeadr,
+                        flex_vertadr,
+                        flex_elemdataadr,
+                        flex_nodebodyid,
+                        flex_cellempty,
+                        flex_elem,
+                        flex_vert0,
+                        flexvert_xpos_in,
+                        flex[side],
+                        elem[side],
+                        vert[side],
+                        point,
+                        world,
+                        1.0,
+                        False,
+                        0,
+                        support.vec_interp_body(-1),
+                        support.vec_interp_weight(),
+                    )
+                    bodies[side] = interp_bodies
+                    weights[side] = interp_weights
+                    full_weights[side] = interp_weights
+                    if wp.static(not sparse):
+                        # The dense forward Jacobian retains and renormalizes its top four bodies;
+                        # its impedance still uses the full interpolation. Differentiate both paths.
+                        top_bodies, top_weights = support._top4_interp(_count, interp_bodies, interp_weights)
+                        for k in range(wp.static(count)):
+                            weights[side, k] = 0.0
+                            for j in range(4):
+                                if bodies[side, k] >= 0 and bodies[side, k] == top_bodies[j]:
+                                    weights[side, k] = top_weights[j]
+        # Gather spatial motions at the contact point, including each participant's weight.
+        velocity, acceleration, z = wp.spatial_vector(), wp.spatial_vector(), wp.spatial_vector()
+        invweight = float(0.0)
+        weight_world = world % body_invweight0.shape[0]
+        for side in range(2):
+            sign = -1.0 if side == 0 else 1.0
+            for k in range(wp.static(count)):
+                body = bodies[side, k]
+                if body >= 0:
+                    weight = weights[side, k]
+                    impedance_weight = weight
+                    if wp.static(interpolated):
+                        if geom[side] < 0 and flex_interp[flex[side]] != 0:
+                            impedance_weight = full_weights[side, k]
+                    invweight += impedance_weight * body_invweight0[weight_world, body][0]
+                    weld = body_weldid[body]
+                    start = body_dofadr[weld]
+                    simple = body_simple[weld] == 2
+                    dof = start + body_dofnum[weld] - 1
+                    offset = point - subtree_com_in[world, body_rootid[body]]
+                    while dof >= 0:
+                        column = cdof_in[world, dof]
+                        angular = wp.spatial_top(column)
+                        motion = (
+                            sign
+                            * weight
+                            * wp.spatial_vector(angular, wp.spatial_bottom(column) + wp.cross(angular, offset))
+                        )
+                        velocity += motion * qvel_in[world, dof]
+                        acceleration += motion * qacc_in[world, dof]
+                        z += motion * lam[world, dof]
+                        if simple:
+                            dof = dof - 1 if dof > start else -1
+                        else:
+                            dof = dof_parentid[dof]
+        frame, friction = contact_frame_in[cid], contact_friction_in[cid]
+        # Differentiate both factors of -lambda.T J.T force at the saved solver solution.
+        jacobian_grad = wp.grad(_contact_jacobian_contract)(frame, friction, z, force_ref, dim, elliptic)
+        force_grad = wp.grad(_contact_force_contract)(
+            frame,
+            friction,
+            velocity,
+            acceleration,
+            efc_pos_in[world, row] - efc_margin_in[world, row],
+            opt_timestep[world % opt_timestep.shape[0]],
+            opt_impratio_invsqrt[world % opt_impratio_invsqrt.shape[0]],
+            invweight,
+            contact_solref_in[cid],
+            contact_solreffriction_in[cid],
+            contact_solimp_in[cid],
+            opt_disableflags,
+            dim,
+            state,
+            active,
+            jacobian_grad[3],
+            elliptic,
+        )
+        res_contact_frame_out[cid] += jacobian_grad[0] + force_grad[0]
+        if friction_bar_out:
+            friction_bar_out[cid] = jacobian_grad[1] + force_grad[1]
+            solref_bar_out[cid] = force_grad[8] + force_grad[9]
+            solimp_bar_out[cid] = force_grad[10]
+            margin_bar_out[cid] = -force_grad[4]
+        wp.atomic_add(res_efc_pos_out, world, row, force_grad[4])  # kernel_analyzer: ignore[atomic]
+        velocity_bar, acceleration_bar = force_grad[2], force_grad[3]
+        adjoint_bar, invweight_bar = jacobian_grad[2], force_grad[7]
+        # Scatter the motion cotangents, then differentiate the barycentric interpolation.
+        point_bar = wp.vec3()
+        for side in range(2):
+            sign = -1.0 if side == 0 else 1.0
+            weight_bar = weight_vector()
+            for k in range(wp.static(count)):
+                body = bodies[side, k]
+                if body >= 0:
+                    weight = weights[side, k]
+                    weld = body_weldid[body]
+                    root = body_rootid[body]
+                    start = body_dofadr[weld]
+                    simple = body_simple[weld] == 2
+                    dof = start + body_dofnum[weld] - 1
+                    offset = point - subtree_com_in[world, root]
+                    while dof >= 0:
+                        column = cdof_in[world, dof]
+                        angular = wp.spatial_top(column)
+                        motion = wp.spatial_vector(angular, wp.spatial_bottom(column) + wp.cross(angular, offset))
+                        motion_bar = (
+                            qvel_in[world, dof] * velocity_bar
+                            + qacc_in[world, dof] * acceleration_bar
+                            + lam[world, dof] * adjoint_bar
+                        )
+                        weight_bar[k] += sign * wp.dot(motion, motion_bar)
+                        wp.atomic_add(
+                            res_qvel_out, world, dof, sign * weight * wp.dot(motion, velocity_bar)
+                        )  # kernel_analyzer: ignore[atomic]
+                        motion_bar *= sign * weight
+                        angular_bar, linear_bar = wp.spatial_top(motion_bar), wp.spatial_bottom(motion_bar)
+                        wp.atomic_add(
+                            res_cdof_out,
+                            world,
+                            dof,
+                            wp.spatial_vector(angular_bar + wp.cross(offset, linear_bar), linear_bar),
+                        )  # kernel_analyzer: ignore[atomic]
+                        wp.atomic_add(
+                            res_subtree_com_out, world, root, wp.cross(angular, linear_bar)
+                        )  # kernel_analyzer: ignore[atomic]
+                        point_bar += wp.cross(linear_bar, angular)
+                        if simple:
+                            dof = dof - 1 if dof > start else -1
+                        else:
+                            dof = dof_parentid[dof]
+            if wp.static(interpolated and not sparse):
+                if geom[side] < 0 and flex_interp[flex[side]] != 0:
+                    selected, contraction = float(0.0), float(0.0)
+                    for k in range(wp.static(count)):
+                        if weights[side, k] != 0.0:
+                            selected += full_weights[side, k]
+                            contraction += weights[side, k] * weight_bar[k]
+                    for k in range(wp.static(count)):
+                        weight_bar[k] = (weight_bar[k] - contraction) / selected if weights[side, k] != 0.0 else 0.0
+            for k in range(wp.static(count)):
+                if bodies[side, k] >= 0:
+                    weight_bar[k] += invweight_bar * body_invweight0[weight_world, bodies[side, k]][0]
+            if geom[side] < 0 and vert[side] < 0:
+                ids = collision_flex_bwd.element_indices(
+                    flex_dim, flex_vertadr, flex_elemdataadr, flex_elem, flex[side], elem[side], vert[side]
+                )
+                points = collision_flex_bwd.element_points(flexvert_xpos_in, world, ids)
+                element_bar = wp.vec4(weight_bar[0], weight_bar[1], weight_bar[2], weight_bar[3])
+                if wp.static(interpolated):
+                    f = flex[side]
+                    if flex_interp[f] != 0:
+                        bary = collision_flex_bwd.element_weights(points, point, flex_dim[f])
+                        coord = wp.vec3()
+                        for k in range(4):
+                            if ids[k] >= 0:
+                                coord += bary[k] * flex_vert0[ids[k]]
+                        coord_bar = _flex_interpolation_vjp(
+                            flex_nodebodyid,
+                            flex_cellempty,
+                            flex_celladr[f],
+                            coord,
+                            flex_cellnum[f],
+                            flex_nodeadr[f],
+                            flex_interp[f] < 0,
+                            bodies[side],
+                            weight_bar,
+                        )
+                        for k in range(4):
+                            element_bar[k] = wp.dot(coord_bar, flex_vert0[ids[k]]) if ids[k] >= 0 else 0.0
+                points_bar, weight_point_bar, _seed_bar, _dim_bar = wp.grad(_flex_weights_contract)(
+                    points, point, element_bar, flex_dim[flex[side]]
+                )
+                for k in range(4):
+                    if ids[k] >= 0:
+                        wp.atomic_add(
+                            res_flexvert_xpos_out, world, ids[k], points_bar[k]
+                        )  # kernel_analyzer: ignore[atomic]
+                point_bar += weight_point_bar
+        res_contact_pos_out[cid] += point_bar
+
+    return kernel
+
+
+def _flex_contact_backward(m: Model, d: Data, bc: BackwardContext):
+    """Accumulates flex-contact residual cotangents at the recorded solver solution."""
+    material_fields = ("geom_friction", *BackwardFields.FLEX_MATERIAL)
+    material_grad = any(getattr(m, name).requires_grad for name in material_fields)
+    material_bars = [
+        wp.zeros(d.naconmax, dtype=dtype) if material_grad else None for dtype in (vec5, wp.vec2, vec5, float)
+    ]
+    wp.launch(
+        _flex_contact_residual(bool(m.nflexnode), m.is_sparse),
+        dim=d.naconmax,
+        inputs=[
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.opt.impratio_invsqrt,
+            m.body_rootid,
+            m.body_weldid,
+            m.body_dofnum,
+            m.body_dofadr,
+            m.body_simple,
+            m.body_invweight0,
+            m.dof_parentid,
+            m.geom_bodyid,
+            m.flex_dim,
+            m.flex_interp,
+            m.flex_cellnum,
+            m.flex_celladr,
+            m.flex_nodeadr,
+            m.flex_vertadr,
+            m.flex_elemdataadr,
+            m.flex_nodebodyid,
+            m.flex_vertbodyid,
+            m.flex_cellempty,
+            m.flex_elem,
+            m.flex_vert0,
+            d.qvel,
+            d.qacc,
+            d.subtree_com,
+            d.cdof,
+            d.flexvert_xpos,
+            d.contact.pos,
+            d.contact.frame,
+            d.contact.friction,
+            d.contact.solref,
+            d.contact.solreffriction,
+            d.contact.solimp,
+            d.contact.dim,
+            d.contact.geom,
+            d.contact.flex,
+            d.contact.elem,
+            d.contact.vert,
+            d.contact.efc_address,
+            d.contact.worldid,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.force,
+            d.efc.state,
+            d.nacon,
+            bc.lam,
+            m.opt.cone == ConeType.ELLIPTIC,
+        ],
+        outputs=[
+            bc.res_qvel,
+            bc.adj_cdof,
+            bc.adj_subtree_com,
+            bc.res_flexvert_xpos,
+            bc.adj_contact_pos,
+            bc.adj_contact_frame,
+            bc.adj_efc_pos,
+            *material_bars,
+        ],
+    )
+    if material_grad:
+        names = (
+            "geom_priority",
+            "geom_solref",
+            "geom_solimp",
+            "geom_friction",
+            "flex_priority",
+            "flex_solref",
+            "flex_solimp",
+            "flex_friction",
+            "flex_margin",
+        )
+        pairs = [(m.opt.fricmix, None), (m.opt.solmix, None)] + [
+            (getattr(m, name), getattr(m, name).grad if name in material_fields else None) for name in names
+        ]
+        pairs += [
+            (value, None) for value in (d.contact.geom, d.contact.flex, d.contact.worldid, d.nacon, *material_bars)
+        ]
+        phi = wp.empty(d.naconmax, dtype=float)
+        util_bwd.launch_vjp(_flex_material_contract, d.naconmax, pairs, [phi], [wp.full(d.naconmax, -1.0)])
+
+
 @event_scope
 def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool = False):
     """Accumulate contact derivatives directly or through the geometry pose gradients."""
@@ -1703,9 +2299,14 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool =
     )
 
     if not project:
+        if m.nflex:
+            _flex_contact_backward(m, d, bc)
         collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
         if m.nmocap:
             smooth_bwd.kinematics_mocap_backward(m, d, bc, contact=True)
+        if m.nflex:
+            # The vertex projection can now reuse the contact pose buffers.
+            smooth_flex_bwd.scatter_vertex_gradients(m, d, bc, bc.res_flexvert_xpos, bc.res_qpos, mocap_scale=-1.0)
 
 
 def constraint_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool = False):

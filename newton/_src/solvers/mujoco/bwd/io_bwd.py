@@ -221,6 +221,8 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
     if bc.lam is not None:
         return
     bc.adj_qpos = _empty(d.qpos)
+    if m.nflex:
+        bc.res_flexvert_xpos = _empty(d.flexvert_xpos)
     bc.adj_qvel = _empty(d.qvel)
     bc.adj_qacc = _empty(d.qacc)
     bc.adj_efc_Ma = _empty(d.qvel)
@@ -260,10 +262,10 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
         bc.adj_cinert = _empty(d.cinert)
         bc.adj_cfrc_body = _empty(d.cfrc_int)
 
-    # Fused RNE writes into joint coordinates. Tendons and staged
+    # Fused RNE writes into joint coordinates. Tendons, flexes and staged
     # geometry replay can still need the pose projection buffers.
     fused = smooth_bwd.use_fused_rne(m, bc.model_info)
-    if not fused or m.ntendon or bc.adj_contact_pos is not None:
+    if not fused or m.ntendon or m.nflex or bc.adj_contact_pos is not None:
         prepare_kinematics(m, d, bc)
     if bc.adj_contact_pos is not None or not fused:
         bc.res_geom_xpos = _empty(d.geom_xpos)
@@ -276,7 +278,7 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
 
 
 def prepare_kinematics(m: Model, d: Data, bc: BackwardContext):
-    """Share pose projection scratch between dynamics and tendons."""
+    """Share pose projection scratch between dynamics, tendons and flexes."""
     if bc.adj_cdof is not None:
         return
     bc.adj_mocap_pos = _empty(d.mocap_pos)
@@ -337,6 +339,8 @@ def kinematics_data(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) -> D
     fields = BackwardFields.KINEMATICS_SCRATCH
     if m.ntendon:
         fields += BackwardFields.TENDON_SCRATCH
+    if m.nflex:
+        fields += BackwardFields.FLEX_SCRATCH
     if bc.xpos is None:
         for name in fields:
             setattr(bc, name, _empty(getattr(d_in, name)))
@@ -362,6 +366,8 @@ def replay_kinematics(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) ->
     poses = kinematics_data(m, d_in, d_bwd, bc)
     smooth.kinematics(m, poses)
     smooth.com_pos(m, poses)
+    if m.nflex:
+        smooth.flex(m, poses)
     if m.ntendon:
         # fwd_kinematics overwrites the path and moment arms but leaves ten_velocity intact.
         smooth.tendon(m, poses)
@@ -475,7 +481,7 @@ def _shared_workspace(
                 shared[step] = common
             elif (
                 common
-                and not (m.eq_ten_adr.size or m.tendon_limited_adr.size)
+                and not (m.nflex or m.eq_ten_adr.size or m.tendon_limited_adr.size)
                 and solver_bwd.use_tiled_solve(step.m, d_out)
             ):
                 # The tiled reconstruction handles rigid contacts, joint rows and tendon friction.
@@ -556,10 +562,12 @@ def step_replays(m: Model, d_out: Data | None, *, d_in: Data | None = None) -> t
 def _save_poses(fk: SavedFwdKinematics):
     fields = ("qpos", "mocap_quat", *BackwardFields.KINEMATICS_SAVED)
     # A later FK call can overwrite these attachment poses before backward.
-    if fk.m.ntendon:
+    if fk.m.ntendon or fk.m.nflex:
         fields += BackwardFields.ATTACHMENT_SAVED
     if fk.m.ntendon:
         fields += BackwardFields.TENDON_SAVED
+    if fk.m.nflex:
+        fields += BackwardFields.FLEX_SAVED
     saved = {name: wp.clone(a, requires_grad=False) for name in fields if (a := vars(fk.d_out)[name]).size}
     fk.d_bwd = dataclasses.replace(fk.d_out, **saved)
 

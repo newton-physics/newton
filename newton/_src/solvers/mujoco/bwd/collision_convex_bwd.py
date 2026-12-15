@@ -495,12 +495,16 @@ def convex_pairs(m: Model) -> tuple:
 
 
 def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = None) -> CollisionBackwardContext | None:
-    """Allocate feature-recovery scratch for convex contacts."""
+    """Creates shared feature-recovery scratch for convex rigid and flex contacts."""
     pairs = convex_pairs(m)
-    if not pairs:
+    needs_flex_probe = bool(
+        m.nflex and (m.has_3d_flex or m.has_flex_selfcollide or m.nflex > 1 or m.nmesh or m.has_ellipsoid_geom)
+    )
+    if not pairs and not needs_flex_probe:
         return None
     naconmax = d.contact.pos.shape[0]
-    nconvex = naconmax if any(pair[0] != GeomType.HFIELD for pair in pairs) else 0
+    nflex = naconmax if needs_flex_probe else 0
+    nconvex = naconmax if needs_flex_probe or any(pair[0] != GeomType.HFIELD for pair in pairs) else 0
     nhfield = naconmax if any(pair[0] == GeomType.HFIELD for pair in pairs) else 0
     needs_convex_probe = any(
         first != GeomType.HFIELD and not _smooth_convex_pair(first, second) for first, second in pairs
@@ -512,6 +516,9 @@ def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = No
         nprobe = min(naconmax, max(maxconpair * d.naccdmax, 1)) if nhfield or needs_convex_probe else 0
         if (GeomType.CAPSULE, GeomType.CYLINDER) in pairs and not (m.opt.disableflags & DisableBit.MULTICCD):
             nprobe = naconmax  # Each retained clipped point recovers the pair's feature independently.
+        nprobe = max(nprobe, nflex)
+    if nprobe < nflex:
+        raise ValueError("flex feature recovery requires naconmax scratch rows")
     if needs_convex_probe and nprobe < min(naconmax, d.naccdmax):
         raise ValueError("convex feature recovery requires at least min(naconmax, naccdmax) scratch rows")
     return CollisionBackwardContext(
@@ -536,6 +543,12 @@ def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = No
         overflow=wp.zeros(d.nworld, dtype=int),
         gjk_iterations=gjk_iterations,
         epa_iterations=epa_iterations,
+        flex_vertices=wp.empty(nflex * 8, dtype=wp.vec3),
+        flex_feature0=wp.empty(nflex, dtype=wp.vec3i),
+        flex_feature1=wp.empty(nflex, dtype=wp.vec3i),
+        flex_weight0=wp.empty(nflex, dtype=wp.vec4),
+        flex_weight1=wp.empty(nflex, dtype=wp.vec4),
+        flex_valid=wp.zeros(nflex, dtype=bool),
     )
 
 
