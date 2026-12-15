@@ -202,6 +202,33 @@ def test_default_and_explicit_disabled_match(test, device):
         np.testing.assert_array_equal(getattr(states[0], field).numpy(), getattr(reference[0], field).numpy())
 
 
+def test_owned_pipeline(test, device):
+    """Detect once per outer step and preserve the external pipeline's trajectory."""
+    model, pipeline, _, states, control = _scene(device, stack=True)
+    other = [model.state(), model.state()]
+    owned = SolverSteel(model, collision_pipeline=pipeline, substeps=2)
+    external = SolverSteel(model, substeps=2)
+    contacts = pipeline.contacts()
+    with test.assertRaisesRegex(ValueError, "must be None"):
+        owned.step(*other, control, contacts, DT)
+    with patch.object(pipeline, "collide", wraps=pipeline.collide) as collide:
+        for _ in range(3):
+            pipeline.collide(states[0], contacts, dt=DT)
+            external.step(*states, control, contacts, DT)
+            owned.step(*other, control, None, DT)
+            states.reverse()
+            other.reverse()
+        test.assertEqual(collide.call_count, 6)
+        test.assertGreater(int(owned.contacts.rigid_contact_count.numpy()[0]), 0)
+        np.testing.assert_array_equal(other[0].body_q.numpy(), states[0].body_q.numpy())
+        np.testing.assert_array_equal(other[0].body_qd.numpy(), states[0].body_qd.numpy())
+        owned.set_collision_frequency(
+            collision_frequency_type={SolverBase.CollisionSlot.RIGID: SolverBase.CollisionFrequencyType.NONE}
+        )
+        owned.step(*other, control, None, DT)
+        test.assertEqual(collide.call_count, 6)
+
+
 def test_stack_wakes_together(test, device):
     """Wake the whole contacting stack when its top box is forced."""
     _model, pipeline, solver, states, control = _scene(device, stack=True)
@@ -520,6 +547,7 @@ for _name in (
     "test_free_flight_cannot_sleep",
     "test_invalid_options",
     "test_default_and_explicit_disabled_match",
+    "test_owned_pipeline",
     "test_stack_wakes_together",
     "test_cuda_graph_sleep_and_wake",
     "test_sleeping_body_keeps_its_parent_wrench",

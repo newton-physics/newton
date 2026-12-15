@@ -25,6 +25,7 @@ from ...geometry.flags import MeshProperties, ShapeFlags
 from ...geometry.utils import _scan_scratch_size, scan_with_total
 from ...sim import (
     BodyFlags,
+    CollisionPipeline,
     Contacts,
     Control,
     JointType,
@@ -2230,6 +2231,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 state_in, state_out = state_out, state_in
     """
 
+    supports_collision_pipeline = True
+
     class ObservableKind(SolverBase.ObservableKind):
         """Standard and Steel-specific observable kinds.
 
@@ -2489,6 +2492,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self,
         model: Model,
         *,
+        collision_pipeline: CollisionPipeline | None = None,
         solve_mode: Literal["serial", "colored"] = "serial",
         iterations: int = 12,
         substeps: int = 1,
@@ -2564,6 +2568,10 @@ class SolverSteel(SolverBase, CouplingInterface):
 
         Args:
             model: Model to simulate.
+            collision_pipeline: Optional solver-owned pipeline. Detect rigid contacts from the input
+                body poses once per outer step, before substeps. Pass ``contacts=None`` to :meth:`step`
+                and read :attr:`contacts` for the result. The rigid collision slot supports
+                ``AUTO``, ``PRE_INIT`` and ``NONE``.
             solve_mode: Gauss-Seidel sweep order of the matrix-free solve, which never assembles
                 the Delassus matrix: it recomputes ``J v`` every iteration and uses only the
                 diagonal for preconditioning. ``"serial"`` (default) sweeps each world's rows in
@@ -3311,7 +3319,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
         self._contact_compliance = bool(contact_compliance)
         self._compliance = None
-        super().__init__(model)
+        super().__init__(model, collision_pipeline=collision_pipeline)
         self._solve_mode = solve_mode
         if model.requires_grad:
             raise NotImplementedError("SolverSteel does not support gradients (model.requires_grad=True).")
@@ -7499,7 +7507,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._H_bufs = (self._H_by_size, {size: wp.zeros_like(h) for size, h in self._H_by_size.items()})
             self._J_bufs = (self._J_by_size, {size: wp.zeros_like(j) for size, j in self._J_by_size.items()})
 
-        max_contacts = model.rigid_contact_max
+        max_contacts = model.rigid_contact_max if self.contacts is None else self.contacts.rigid_contact_max
         if max_contacts is None:
             # No collision pipeline has published a capacity yet; use the pipeline's estimator.
             from ...sim.collide import _estimate_rigid_contact_max  # noqa: PLC0415
@@ -8511,6 +8519,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 :attr:`~newton.solvers.SolverBase.ObservableKind.BODY_PARENT_F` is requested.
             control: Control input; ``None`` uses the model's default control.
             contacts: Rigid contacts from :class:`~newton.CollisionPipeline`, or ``None``.
+                Pass ``None`` when the solver owns the pipeline.
                 The buffer must not hold more contacts than ``model.rigid_contact_max``
                 allowed when the solver was constructed.
             dt: Time step [s].
@@ -8522,6 +8531,8 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_compliance:
             # Reject unsupported state before any stage can launch work.
             _contact_compliance.validate_step(self)
+        if self.collision_pipeline is not None:
+            contacts = self._resolve_step_contacts(contacts)
         self.validate_observables(observables, contacts)
         if contacts is not None and contacts.rigid_contact_max > self._max_contacts_alloc:
             raise ValueError(
@@ -8534,6 +8545,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 "contact_warmstart=True matches contacts across steps and requires a Contacts buffer created "
                 'with contact matching; create the CollisionPipeline with contact_matching="latest".'
             )
+        if self.collision_pipeline is not None:
+            frequency = self._resolved_collision_frequency_type(SolverBase.CollisionSlot.RIGID)
+            if frequency == SolverBase.CollisionFrequencyType.PRE_INIT:
+                self._run_rigid_collision(state_in, dt)
+            elif frequency != SolverBase.CollisionFrequencyType.NONE:
+                raise ValueError("Steel supports only AUTO, PRE_INIT and NONE for rigid collision detection")
         body_parent_f = (
             observables.body_parent_f
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
