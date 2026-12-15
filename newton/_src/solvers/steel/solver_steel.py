@@ -13065,7 +13065,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         cache = max(self._propagation_cache_max_bodies, 1)
         cached = bool(self._propagation_cached_warps)
         self._propagation_cache_world_flag = wp.zeros((worlds,), dtype=wp.int32, device=device)
-        self._propagation_cache_guard_off = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._propagation_cache_body_count = wp.zeros((worlds,), dtype=wp.int32, device=device)
         self._propagation_cache_R = wp.zeros(
             (worlds, cache, max(self._articulation_max_dofs, 1), 6) if cached else (1, 1, 1, 6),
@@ -14042,11 +14041,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.joint_qd_start,
             ]
             if size in self._propagation_propagate_kernels:
-                guard = (
-                    self._propagation_cache_world_flag
-                    if size in self._propagation_cached_kernels
-                    else self._propagation_cache_guard_off
-                )
+                guard = self._propagation_cache_world_flag if size in self._propagation_cached_kernels else None
                 wp.launch_tiled(
                     self._propagation_propagate_kernels[size],
                     dim=[n_arts],
@@ -22775,7 +22770,7 @@ def _get_propagate_tree_impulses_kernel(
     const int art = {art};
     // Worlds whose response the cached GEMV already applied skip the tree walk.
     const int guard_world = art_to_world.data[art];
-    if (guard_world >= 0 && cache_world_flag.data[guard_world] != 0) return;
+    if (cache_world_flag.data && guard_world >= 0 && cache_world_flag.data[guard_world] != 0) return;
     const int joint_start = articulation_start.data[art];
     const int joint_end = articulation_start.data[art + 1];
     if (articulation_active.data && articulation_active.data[art] == 0) return;
