@@ -1339,8 +1339,8 @@ def _quadruped_model(device):
     return builder.finalize(device=device)
 
 
-def _three_foot_slider_model(device):
-    """One prismatic-Z DOF carrying three spheres on fixed-linked bodies above a plane."""
+def _three_foot_slider_model(device, *, extra_center_contact=False):
+    """One prismatic-Z DOF carrying three feet on fixed-linked bodies above a plane."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     builder.default_shape_cfg.mu = 0.0
     slider = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()))
@@ -1351,6 +1351,8 @@ def _three_foot_slider_model(device):
     for x in (-0.2, 0.0, 0.2):
         foot = builder.add_link(xform=wp.transform(wp.vec3(x, 0.0, 0.05), wp.quat_identity()))
         builder.add_shape_sphere(foot, radius=0.05)
+        if extra_center_contact and x == 0.0:
+            builder.add_shape_sphere(foot, radius=0.05, xform=wp.transform(wp.vec3(0.0, 0.15, 0.0), wp.quat_identity()))
         joints.append(
             builder.add_joint_fixed(
                 slider,
@@ -1458,6 +1460,18 @@ def test_shared_dof_feet_reach_rest(test, device):
                 solver = _coupled_solver(model, response, iterations, baumgarte=0.0, cfm=0.0)
                 (qd,) = _rollout(model, solver, np.array([-1.0], dtype=np.float32), 1)
                 test.assertLess(abs(float(qd[0])), 1.0e-3)
+
+
+def test_temporal_split_tracks_contact_count(test, device):
+    """Two contacts on the center foot should give it half the shared slider mobility budget."""
+    model = _three_foot_slider_model(device, extra_center_contact=True)
+    solver = _coupled_solver(
+        model, "propagation", 3, propagation_same_articulation_rows=True, temporal_iterations=True, contact_hertz=80.0
+    )
+    list(_rollout(model, solver, np.array([-1.0], dtype=np.float32), 1))
+    exact = solver._propagation_body_response.numpy()[1:, 2, 2]
+    split = solver._propagation_body_response_split.numpy()[1:, 2, 2]
+    np.testing.assert_allclose(exact / split, [0.25, 0.5, 0.25], rtol=1.0e-5)
 
 
 def test_shared_dof_feet_split_their_whole_response(test, device):
@@ -1594,6 +1608,7 @@ class TestSteelPropagationCoupledContacts(unittest.TestCase):
 
 
 for _fn in (
+    test_temporal_split_tracks_contact_count,
     test_shared_dof_feet_reach_rest,
     test_shared_dof_feet_split_their_whole_response,
     test_shared_root_split_matches_across_kernels,

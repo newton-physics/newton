@@ -165,6 +165,12 @@ for a free root whose descendants all have fixed joints. It applies
 the preceding contact impulses as a warm start, and integrates the mean
 velocity. The final velocity includes any velocity-only relaxation.
 Contact forces account for all sweeps of the last substep.
+
+With multiple temporal sweeps, links sharing a joint split its contact
+response in proportion to their constraint row counts. This lets a
+heavily loaded base respond more quickly when a lightly loaded attachment
+also touches another body. The physical joint response stays unchanged.
+
 With sleeping enabled, set ``temporal_iterations=True`` and use at least
 two biased iterations to enable a velocity-only pass. For example,
 ``iterations=3`` and ``velocity_iterations=1`` advance contact gaps three

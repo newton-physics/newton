@@ -9228,11 +9228,13 @@ def count_propagation_joint_split(
     body_to_joint: wp.array[int],
     joint_parent: wp.array[int],
     max_depth: int,
+    body_to_articulation: wp.array[int],
+    temporal_free_rigid: wp.array[int],
     # outputs
     propagation_body_split_seen: wp.array[int],
     propagation_joint_split: wp.array[int],
 ):
-    """Count, per joint, the distinct row-bearing bodies whose root path contains it."""
+    """Count descendants with rows per joint, weighted by row count for temporal sweeps."""
     tid = wp.tid()
     world = tid // propagation_max_constraints
     i = tid - world * propagation_max_constraints
@@ -9242,7 +9244,14 @@ def count_propagation_joint_split(
         body = propagation_body_a[world, i]
         if side == 1:
             body = propagation_body_b[world, i]
-        if body < 0 or wp.atomic_add(propagation_body_split_seen, body, 1) != 0:
+        if body < 0:
+            continue
+        if temporal_free_rigid:
+            art = body_to_articulation[body]
+            if art < 0 or temporal_free_rigid[art] != 0:
+                continue
+        previous = wp.atomic_add(propagation_body_split_seen, body, 1)
+        if previous != 0 and not temporal_free_rigid:
             continue
         joint = body_to_joint[body]
         for _depth in range(max_depth):
@@ -9253,6 +9262,18 @@ def count_propagation_joint_split(
             joint = -1
             if parent >= 0:
                 joint = body_to_joint[parent]
+
+
+@wp.kernel
+def normalize_propagation_split(body_rows: wp.array[int], split: wp.array3d[float]):
+    """Scale each shared joint term by subtree rows / link rows, leaving private terms unchanged."""
+    body, element = wp.tid()
+    rows = body_rows[body]
+    if rows > 1:
+        # The reciprocal factors sum to one per joint, preserving the simultaneous impulse bound.
+        r = element // 6
+        c = element % 6
+        split[body, r, c] = split[body, r, c] / float(rows)
 
 
 @wp.kernel

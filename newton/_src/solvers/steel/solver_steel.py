@@ -206,6 +206,7 @@ from .kernels import (
     local_solve_launch_gate,
     mark_propagation_bodies,
     mask_passive_spring_stiffness,
+    normalize_propagation_split,
     offset64,
     place_propagation_ring_overflow,
     populate_connect_J_for_size,
@@ -13735,6 +13736,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._body_to_joint,
                     model.joint_parent,
                     self._propagation_split_max_depth,
+                    self._body_to_articulation,
+                    self._is_free_rigid if self._temporal_steps > 1 else None,
                 ],
                 outputs=[self._propagation_body_split_seen, self._propagation_joint_split],
                 device=model.device,
@@ -13858,6 +13861,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                 dim=self._free_rigid_body_count,
                 inputs=[self._free_rigid_body_indices, self._mf_body_Hinv],
                 outputs=[self._propagation_body_response, self._propagation_body_response_split],
+                device=model.device,
+            )
+        if self._temporal_steps > 1 and not self._free_only_response:
+            wp.launch(
+                normalize_propagation_split,
+                dim=(model.body_count, 36),
+                inputs=[self._propagation_body_split_seen],
+                outputs=[self._propagation_body_response_split],
                 device=model.device,
             )
         self._propagation_refresh_twists(force=True)
