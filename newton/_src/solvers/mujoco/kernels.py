@@ -3089,6 +3089,25 @@ def update_jointless_body_transforms_kernel(
 
 
 @wp.kernel
+def update_standalone_static_root_body_q_kernel(
+    standalone_jnts: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+):
+    """Write world poses of standalone fixed roots into Newton body_q and body_qd."""
+    idx = wp.tid()
+    j = standalone_jnts[idx]
+    if j < 0:
+        return
+    child = joint_child[j]
+    body_q[child] = joint_X_p[j] * wp.transform_inverse(joint_X_c[j])
+    body_qd[child] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+@wp.kernel
 def update_model_properties_kernel(
     # Newton model properties
     gravity_src: wp.array[wp.vec3],

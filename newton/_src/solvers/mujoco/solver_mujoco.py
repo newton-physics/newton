@@ -145,6 +145,7 @@ from .kernels import (
     update_pair_properties_kernel,
     update_site_properties_kernel,
     update_solver_options_kernel,
+    update_standalone_static_root_body_q_kernel,
     update_tendon_limit_gains_kernel,
     update_tendon_properties_kernel,
     wake_changed_trees_kernel,
@@ -5084,6 +5085,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._jnt_mocap: wp.array[wp.int32] | None = None
         self._jointless_body_ids: wp.array[wp.int32] | None = None
         self._jointless_body_to_newton_jnt: wp.array2d[wp.int32] | None = None
+        self._standalone_static_root_jnts: wp.array[wp.int32] | None = None
         self._kinematic_mocap_root_bodies: np.ndarray | None = None
         # World twist of each mocap root at its origin [nworld, nmocap], when contact friction must see it.
         self._mocap_twist: wp.array2d[wp.spatial_vector] | None = None
@@ -7285,6 +7287,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
 
         eval_fk(model, state.joint_q, state.joint_qd, state)
+        if self._standalone_static_root_jnts is not None and state.body_q is not None and state.body_qd is not None:
+            wp.launch(
+                update_standalone_static_root_body_q_kernel,
+                dim=self._standalone_static_root_jnts.shape[0],
+                inputs=[
+                    self._standalone_static_root_jnts,
+                    model.joint_child,
+                    model.joint_X_p,
+                    model.joint_X_c,
+                ],
+                outputs=[state.body_q, state.body_qd],
+                device=model.device,
+            )
 
         if is_mjwarp:
             self._update_body_observables(model, state, mj_data, observables)
@@ -10434,13 +10449,17 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # joint so per-world body_pos/body_quat stay synchronized.
             jointless_body_ids = []
             jointless_jnt_template = []
+            standalone_static_jnt_template = []
             for mjc_body in range(1, nbody):
                 if self.mj_model.body_jntnum[mjc_body] == 0 and self.mj_model.body_mocapid[mjc_body] < 0:
                     newton_body = int(mjc_body_to_newton_np[0, mjc_body])
                     tree_jnt = body_to_tree_joint.get(newton_body, -1)
                     if tree_jnt >= 0:
+                        template_jnt = tree_jnt % joints_per_world if joints_per_world else tree_jnt
                         jointless_body_ids.append(mjc_body)
-                        jointless_jnt_template.append(tree_jnt % joints_per_world if joints_per_world else tree_jnt)
+                        jointless_jnt_template.append(template_jnt)
+                        if int(joint_articulation[tree_jnt]) == -1 and int(joint_parent[tree_jnt]) == -1:
+                            standalone_static_jnt_template.append(template_jnt)
             if jointless_body_ids:
                 self._jointless_body_ids = wp.array(jointless_body_ids, dtype=wp.int32)
                 jointless_jnt_np = self._tile_world_mapping(
@@ -10450,6 +10469,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             else:
                 self._jointless_body_ids = None
                 self._jointless_body_to_newton_jnt = None
+            if standalone_static_jnt_template:
+                standalone_jnt_np = self._tile_world_mapping(
+                    np.array(standalone_static_jnt_template, dtype=np.int32), nworld, joints_per_world
+                ).reshape(-1)
+                self._standalone_static_root_jnts = wp.array(standalone_jnt_np, dtype=wp.int32)
+            else:
+                self._standalone_static_root_jnts = None
 
             # Bodies that cannot be kinematic: all but fixed roots, mocap roots, and welded roots.
             self._root_bodies = np.zeros(model.body_count, dtype=bool)

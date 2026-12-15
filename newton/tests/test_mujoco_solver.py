@@ -17556,9 +17556,10 @@ class TestMuJoCoStaticBodyPlanes(unittest.TestCase):
                 world.add_shape_sphere(body=ball, radius=0.1)
                 scene.add_world(world)
 
+            floor_indices = (1, 4) if kind == "nested_fixed" else (0, 2)
             ball_indices = (2, 5) if kind == "nested_fixed" else (1, 3)
             model = scene.finalize()
-            native_solver = None
+            solvers: dict[bool, SolverMuJoCo] = {}
             for use_mujoco_contacts in (True, False):
                 with self.subTest(kind=kind, use_mujoco_contacts=use_mujoco_contacts):
                     if kind == "standalone_root":
@@ -17566,34 +17567,39 @@ class TestMuJoCoStaticBodyPlanes(unittest.TestCase):
                             solver = SolverMuJoCo(model, use_mujoco_contacts=use_mujoco_contacts)
                     else:
                         solver = SolverMuJoCo(model, use_mujoco_contacts=use_mujoco_contacts)
-                    if use_mujoco_contacts:
-                        native_solver = solver
+                    solvers[use_mujoco_contacts] = solver
                     state = self._step(model, solver, steps=80, use_newton_contacts=not use_mujoco_contacts)
                     body_q = state.body_q.numpy()
+                    self.assertAlmostEqual(float(body_q[floor_indices[0], 2]), 0.4, delta=1.0e-5)
+                    self.assertAlmostEqual(float(body_q[floor_indices[1], 2]), 0.9, delta=1.0e-5)
                     self.assertAlmostEqual(float(body_q[ball_indices[0], 2]), 0.5, delta=0.02)
                     self.assertAlmostEqual(float(body_q[ball_indices[1], 2]), 1.0, delta=0.02)
 
             if kind in ("nested_fixed", "standalone_root"):
-                with self.subTest(kind=kind, notify="JOINT_PROPERTIES"):
-                    joint_x_p = model.joint_X_p.numpy()
-                    if kind == "nested_fixed":
-                        # World 0 child fixed joint is index 1, world 1 child fixed joint is index 4.
-                        joint_x_p[1, 2] = 0.5  # total height 0.7
-                        joint_x_p[4, 2] = 1.0  # total height 1.2
-                    else:
-                        # World 0 standalone fixed root is index 0, world 1 is index 2.
-                        joint_x_p[0, 2] = 0.7
-                        joint_x_p[2, 2] = 1.2
-                    model.joint_X_p.assign(joint_x_p)
-                    native_solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
-                    q = model.joint_q.numpy()
-                    q[2] = 1.0
-                    q[9] = 1.5
-                    model.joint_q.assign(q)
-                    state = self._step(model, native_solver, steps=80)
-                    body_q = state.body_q.numpy()
-                    self.assertAlmostEqual(float(body_q[ball_indices[0], 2]), 0.8, delta=0.02)
-                    self.assertAlmostEqual(float(body_q[ball_indices[1], 2]), 1.3, delta=0.02)
+                joint_x_p = model.joint_X_p.numpy()
+                if kind == "nested_fixed":
+                    # World 0 child fixed joint is index 1, world 1 child fixed joint is index 4.
+                    joint_x_p[1, 2] = 0.5  # total height 0.7
+                    joint_x_p[4, 2] = 1.0  # total height 1.2
+                else:
+                    # World 0 standalone fixed root is index 0, world 1 is index 2.
+                    joint_x_p[0, 2] = 0.7
+                    joint_x_p[2, 2] = 1.2
+                model.joint_X_p.assign(joint_x_p)
+                q = model.joint_q.numpy()
+                q[2] = 1.0
+                q[9] = 1.5
+                model.joint_q.assign(q)
+                for use_mujoco_contacts in (True, False):
+                    with self.subTest(kind=kind, notify="JOINT_PROPERTIES", use_mujoco_contacts=use_mujoco_contacts):
+                        solver = solvers[use_mujoco_contacts]
+                        solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                        state = self._step(model, solver, steps=80, use_newton_contacts=not use_mujoco_contacts)
+                        body_q = state.body_q.numpy()
+                        self.assertAlmostEqual(float(body_q[floor_indices[0], 2]), 0.7, delta=1.0e-5)
+                        self.assertAlmostEqual(float(body_q[floor_indices[1], 2]), 1.2, delta=1.0e-5)
+                        self.assertAlmostEqual(float(body_q[ball_indices[0], 2]), 0.8, delta=0.02)
+                        self.assertAlmostEqual(float(body_q[ball_indices[1], 2]), 1.3, delta=0.02)
 
     def test_plane_on_kinematic_mocap_and_standalone_static_body(self):
         """Zero-DOF kinematic mocap roots and standalone fixed roots accept plane shapes."""
@@ -17647,6 +17653,7 @@ class TestMuJoCoStaticBodyPlanes(unittest.TestCase):
         with self.assertWarnsRegex(UserWarning, "standalone world roots"):
             solver = SolverMuJoCo(model)
         state = self._step(model, solver, steps=80)
+        self.assertAlmostEqual(float(state.body_q.numpy()[0, 2]), 0.3, delta=1.0e-5)
         self.assertAlmostEqual(float(state.body_q.numpy()[1, 2]), 0.4, delta=0.02)
 
     def test_plane_on_dynamic_body_rejected(self):
