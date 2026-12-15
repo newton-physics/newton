@@ -3,6 +3,8 @@
 
 """Standalone maximal D6 constraints for Steel's propagation sweep."""
 
+from functools import cache
+
 import warp as wp
 
 from ...geometry.utils import WARP_DETERMINISM_OFF
@@ -461,129 +463,137 @@ def _apply(
             impulses[body, k] += impulse[k]
 
 
-@wp.kernel
-def _solve(
-    start: int,
-    stop: int,
-    keys: wp.array[wp.int64],
-    order: wp.array[int],
-    blocks: wp.array[_Block],
-    lower: wp.array[float],
-    upper: wp.array[float],
-    effort: wp.array[float],
-    motor: wp.array[wp.spatial_vector],
-    reactions: wp.array[_AxisImpulses],
-    friction: wp.array[float],
-    speed_limit: wp.array[float],
-    use_friction: bool,
-    use_speed_limit: bool,
-    limits: bool,
-    dt: float,
-    beta: float,
-    biased: bool,
-    velocity: wp.array2d[float],
-    impulses: wp.array2d[float],
-    accumulated: wp.array[wp.spatial_vector],
-):
-    first = start + wp.tid()
-    for cursor in range(first, island_run_end(keys, first, stop)):
-        i = cursor
-        if order:
-            i = order[cursor]
-        b = blocks[i]
-        if b.child < 0:
-            continue
-        va = _load(b.parent, velocity)
-        vb = _load(b.child, velocity)
-        delta = wp.spatial_vector()
-        previous = accumulated[i]
-        # Scalar stops on the free axes. The locked block corrects their coupled motion.
-        applied = motor[i]
-        reaction = reactions[i]
-        # Fixed bounds keep the six row indices constant through compilation.
-        # The runtime lock count still selects the free axes and triangular block.
-        for r in range(6):
-            if r >= b.locked:
-                axis = b.first + r - b.locked
-                speed = wp.dot(b.ja[r], va) + wp.dot(b.jb[r], vb)
-                inv = b.factor[r, r]
-                if biased and inv > 0.0:
-                    # Backward Euler at the velocity after the incremental motor impulse.
-                    change = (b.drive[r] - b.softness[r] * speed - applied[r]) * inv / (inv + b.softness[r])
-                    cap = effort[axis] * dt
-                    total = wp.clamp(applied[r] + change, -cap, cap)
-                    step = total - applied[r]
-                    applied[r] = total
-                    va += b.ra[r] * step
-                    vb += b.rb[r] * step
-                    speed += step / inv
-                    delta[r] = step
-                    # Passive impedance and feed-forward loads are independent of drive saturation.
-                    force_step = (
-                        (b.preload[r] - b.resistance[r] * speed - reaction.passive[r]) * inv / (inv + b.resistance[r])
-                    )
-                    reaction.passive[r] += force_step
-                    va += b.ra[r] * force_step
-                    vb += b.rb[r] * force_step
-                    speed += force_step / inv
-                    delta[r] += force_step
-                if use_friction and inv > 0.0:
-                    bound = dt * wp.max(friction[axis], 0.0)
-                    drag = wp.clamp(reaction.friction[r] - speed * inv, -bound, bound)
-                    change_drag = drag - reaction.friction[r]
-                    reaction.friction[r] = drag
-                    va += b.ra[r] * change_drag
-                    vb += b.rb[r] * change_drag
-                    speed += change_drag / inv
-                    delta[r] += change_drag
-                if use_speed_limit and inv > 0.0:
-                    bound = wp.max(speed_limit[axis], 0.0)
-                    unconstrained = speed - reaction.speed[r] / inv
-                    correction = (wp.clamp(unconstrained, -bound, bound) - speed) * inv
-                    reaction.speed[r] += correction
-                    va += b.ra[r] * correction
-                    vb += b.rb[r] * correction
-                    speed += correction / inv
-                    delta[r] += correction
-                if limits:
-                    lo = lower[axis] - b.coord[r]
-                    hi = upper[axis] - b.coord[r]
-                    gain = wp.where(biased, beta, 0.0)
-                    vmin = wp.where(lo > 0.0, lo * gain, lo) / dt
-                    vmax = wp.where(hi < 0.0, hi * gain, hi) / dt
-                    updated = wp.max(0.0, previous[r] + (vmin - speed) * inv) + wp.min(
-                        0.0, previous[r] + (vmax - speed) * inv
-                    )
-                    step = updated - previous[r]
-                    previous[r] = updated
-                    va += b.ra[r] * step
-                    vb += b.rb[r] * step
-                    delta[r] += step
-        reactions[i] = reaction
-        motor[i] = applied
-        for r in range(6):
-            if r < b.locked:
-                val = -wp.dot(b.ja[r], va) - wp.dot(b.jb[r], vb)
-                if biased:
-                    val -= b.bias[r]
-                for c in range(r):
-                    val -= b.factor[r, c] * delta[c]
-                delta[r] = val
-        for k in range(6):
-            r = wp.static(5 - k)
-            if r < b.locked:
-                val = delta[r] * b.factor[r, r]
-                for c in range(r + 1, 6):
-                    if c < b.locked:
-                        val -= b.factor[c, r] * delta[c]
-                delta[r] = val
-                # Locked rows have no stops. Keep their reactions in those unused slots.
-                previous[r] += val
-                va += b.ra[r] * val
-                vb += b.rb[r] * val
-        accumulated[i] = previous
-        _apply(b.parent, va, wp.transpose(b.ja) * delta, velocity, impulses)
-        _apply(b.child, vb, wp.transpose(b.jb) * delta, velocity, impulses)
+@cache
+def _get_solve_kernel(min_locked: int):
+    """Skip drive and limit code for rows locked on every joint in the batch."""
+
+    @wp.kernel(module="unique", enable_backward=False, module_options=WARP_DETERMINISM_OFF)
+    def _solve(
+        start: int,
+        stop: int,
+        keys: wp.array[wp.int64],
+        order: wp.array[int],
+        blocks: wp.array[_Block],
+        lower: wp.array[float],
+        upper: wp.array[float],
+        effort: wp.array[float],
+        motor: wp.array[wp.spatial_vector],
+        reactions: wp.array[_AxisImpulses],
+        friction: wp.array[float],
+        speed_limit: wp.array[float],
+        use_friction: bool,
+        use_speed_limit: bool,
+        limits: bool,
+        dt: float,
+        beta: float,
+        biased: bool,
+        velocity: wp.array2d[float],
+        impulses: wp.array2d[float],
+        accumulated: wp.array[wp.spatial_vector],
+    ):
+        first = start + wp.tid()
+        for cursor in range(first, island_run_end(keys, first, stop)):
+            i = cursor
+            if order:
+                i = order[cursor]
+            b = blocks[i]
+            if b.child < 0:
+                continue
+            va = _load(b.parent, velocity)
+            vb = _load(b.child, velocity)
+            delta = wp.spatial_vector()
+            previous = accumulated[i]
+            # Scalar stops on the free axes. The locked block corrects their coupled motion.
+            applied = motor[i]
+            reaction = reactions[i]
+            # Fixed bounds keep the six row indices constant through compilation.
+            # The runtime lock count still selects the free axes and triangular block.
+            for r in range(min_locked, 6):
+                if r >= b.locked:
+                    axis = b.first + r - b.locked
+                    speed = wp.dot(b.ja[r], va) + wp.dot(b.jb[r], vb)
+                    inv = b.factor[r, r]
+                    if biased and inv > 0.0:
+                        # Backward Euler at the velocity after the incremental motor impulse.
+                        change = (b.drive[r] - b.softness[r] * speed - applied[r]) * inv / (inv + b.softness[r])
+                        cap = effort[axis] * dt
+                        total = wp.clamp(applied[r] + change, -cap, cap)
+                        step = total - applied[r]
+                        applied[r] = total
+                        va += b.ra[r] * step
+                        vb += b.rb[r] * step
+                        speed += step / inv
+                        delta[r] = step
+                        # Passive impedance and feed-forward loads are independent of drive saturation.
+                        force_step = (
+                            (b.preload[r] - b.resistance[r] * speed - reaction.passive[r])
+                            * inv
+                            / (inv + b.resistance[r])
+                        )
+                        reaction.passive[r] += force_step
+                        va += b.ra[r] * force_step
+                        vb += b.rb[r] * force_step
+                        speed += force_step / inv
+                        delta[r] += force_step
+                    if use_friction and inv > 0.0:
+                        bound = dt * wp.max(friction[axis], 0.0)
+                        drag = wp.clamp(reaction.friction[r] - speed * inv, -bound, bound)
+                        change_drag = drag - reaction.friction[r]
+                        reaction.friction[r] = drag
+                        va += b.ra[r] * change_drag
+                        vb += b.rb[r] * change_drag
+                        speed += change_drag / inv
+                        delta[r] += change_drag
+                    if use_speed_limit and inv > 0.0:
+                        bound = wp.max(speed_limit[axis], 0.0)
+                        unconstrained = speed - reaction.speed[r] / inv
+                        correction = (wp.clamp(unconstrained, -bound, bound) - speed) * inv
+                        reaction.speed[r] += correction
+                        va += b.ra[r] * correction
+                        vb += b.rb[r] * correction
+                        speed += correction / inv
+                        delta[r] += correction
+                    if limits:
+                        lo = lower[axis] - b.coord[r]
+                        hi = upper[axis] - b.coord[r]
+                        gain = wp.where(biased, beta, 0.0)
+                        vmin = wp.where(lo > 0.0, lo * gain, lo) / dt
+                        vmax = wp.where(hi < 0.0, hi * gain, hi) / dt
+                        updated = wp.max(0.0, previous[r] + (vmin - speed) * inv) + wp.min(
+                            0.0, previous[r] + (vmax - speed) * inv
+                        )
+                        step = updated - previous[r]
+                        previous[r] = updated
+                        va += b.ra[r] * step
+                        vb += b.rb[r] * step
+                        delta[r] += step
+            reactions[i] = reaction
+            motor[i] = applied
+            for r in range(6):
+                if r < b.locked:
+                    val = -wp.dot(b.ja[r], va) - wp.dot(b.jb[r], vb)
+                    if biased:
+                        val -= b.bias[r]
+                    for c in range(r):
+                        val -= b.factor[r, c] * delta[c]
+                    delta[r] = val
+            for k in range(6):
+                r = wp.static(5 - k)
+                if r < b.locked:
+                    val = delta[r] * b.factor[r, r]
+                    for c in range(r + 1, 6):
+                        if c < b.locked:
+                            val -= b.factor[c, r] * delta[c]
+                    delta[r] = val
+                    # Locked rows have no stops. Keep their reactions in those unused slots.
+                    previous[r] += val
+                    va += b.ra[r] * val
+                    vb += b.rb[r] * val
+            accumulated[i] = previous
+            _apply(b.parent, va, wp.transpose(b.ja) * delta, velocity, impulses)
+            _apply(b.child, vb, wp.transpose(b.jb) * delta, velocity, impulses)
+
+    return _solve
 
 
 @wp.kernel
@@ -626,6 +636,8 @@ class LocalD6:
 
     def __init__(self, solver, indices):
         m = solver.model
+        max_axes = int(m.joint_dof_dim.numpy()[indices].sum(axis=1).max())
+        self.solve_kernel = _get_solve_kernel(6 - max_axes)
         parents = m.joint_parent.numpy()[indices]
         children = m.joint_child.numpy()[indices]
         owner = solver._body_to_articulation.numpy()
@@ -873,7 +885,7 @@ class LocalD6:
         schedule = reversed(self.schedule) if reverse and self.mirror else self.schedule
         for index, (start, count, trees) in enumerate(schedule):
             wp.launch(
-                _solve,
+                self.solve_kernel,
                 dim=count,
                 block_dim=32,
                 inputs=[
