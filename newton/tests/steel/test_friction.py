@@ -1413,14 +1413,13 @@ def test_bisection_bounds_the_load_of_a_block_without_a_root(test, device):
             np.testing.assert_allclose(result, _first_load_reference(block, False), rtol=1.0e-4, atol=1.0e-5)
 
 
-# Blocks whose tangent directions barely respond, or not at all, but slip well above rounding: a heavy or locked link
-# pressed on a moving surface. Friction must oppose the slip on both routes. Values as in _STIFF_SLIPPING_BLOCKS.
+# Blocks whose tangent directions barely respond but slip well above rounding: a heavy or nearly locked link pressed
+# on a moving surface. Friction must oppose the slip on both routes. Values as in _STIFF_SLIPPING_BLOCKS.
 _WEAK_TANGENT_BLOCKS = {
     "both_directions_weak": (-1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0e-7, 0.0, 1.0e-7, 0.5),
     "both_directions_at_float32_rounding": (-1.0, 0.0, 0.01, 1.0, 0.0, 0.0, 2.0**-22, 0.0, 2.0**-22, 1.0),
     "one_direction_at_float32_rounding": (-1.0, 0.0, 2.0**-15, 1.0, 0.0, 0.0, 1.0, 0.0, 2.0**-22, 1.0),
     "one_locked_one_weak": (-1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 2.5e-7, 0.0, 0.0, 0.5),
-    "both_directions_locked": (-1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5),
 }
 
 
@@ -1441,6 +1440,23 @@ def test_bisection_keeps_friction_on_weak_tangent_slip(test, device):
                 with test.subTest(mode=mode, block=name, route=route):
                     result = solve(device, np.array(seeded, dtype=np.float32), mode)
                     np.testing.assert_allclose(result, reference, rtol=1.0e-4, atol=1.0e-5)
+
+
+def test_bisection_gives_a_locked_tangent_block_the_fixed_normal_pair(test, device):
+    """Give a slipping contact whose tangent block is zero the fixed_normal pair, which is zero, on both routes.
+
+    The axis clamp of a rank-one block divides by its tangent response, which here would set friction along the slip.
+    """
+    block = (-1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5)
+    for mode in ("bisection", "bisection_desaxce"):
+        load = 1.5 if mode == "bisection_desaxce" else 1.0
+        for route, solve, start, expected in (
+            ("serial", _mf_block, block, (load, 0.0, 0.0)),
+            ("colored", _colored_block, _with_normal_impulse(block, 1.0), (1.0, 0.0, 0.0)),
+        ):
+            with test.subTest(mode=mode, route=route):
+                result = solve(device, np.array(start, dtype=np.float32), mode)
+                np.testing.assert_allclose(result, expected, rtol=1.0e-5, atol=1.0e-6)
 
 
 def test_coulomb_newton_keeps_friction_on_weak_tangent_slip(test, device):
@@ -1620,6 +1636,7 @@ for _fn in (
     test_bisection_keeps_a_jammed_contact_near_the_frictionless_load,
     test_bisection_keeps_friction_on_a_stiff_slipping_direction,
     test_bisection_keeps_friction_on_weak_tangent_slip,
+    test_bisection_gives_a_locked_tangent_block_the_fixed_normal_pair,
     test_coulomb_newton_keeps_friction_on_weak_tangent_slip,
     test_bisection_reaches_the_root_of_a_slowly_rising_residual,
     test_bisection_bounds_the_load_of_a_block_without_a_root,

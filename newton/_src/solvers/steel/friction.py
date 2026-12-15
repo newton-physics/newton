@@ -343,7 +343,7 @@ BISECTION_BLOCK_CUDA = """
                 G_t1t1, G_t1t2, G_t2t2, pair_scale, pair_largest, pair_smallest, pair_vx, pair_vy);
             // A rank-one tangent block (a one-DoF link) moves only along its axis. While its slip off the axis stays at
             // rounding level at every load, the pair is the clamped axis impulse, since the disk solve would spend the
-            // budget on that slip. A zero block has no axis; the disk solve sets its pair against the slip.
+            // budget on that slip. A zero block has no axis and takes the disk solve, as fixed_normal does.
             const bool rank_one = !tangent_free && pair_largest > 0.0f && pair_smallest <= 1.0e-6f * pair_largest;
             const float axis_nt = pair_vx * G_nt1 + pair_vy * G_nt2;
             const float axis_tt = pair_scale * pair_largest;
