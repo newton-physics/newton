@@ -4665,7 +4665,7 @@ def _has_torsion_radius(shape_a: int, shape_b: int, shape_torsion_radius: wp.arr
     return radius > 0.0
 
 
-@wp.kernel(enable_backward=False, module="unique")
+@wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
 def adaptive_contact_reach(
     shape_body: wp.array[int],
     shape_transform: wp.array[wp.transform],
