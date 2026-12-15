@@ -1786,7 +1786,15 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         num_work_items = wp.min(query_results.shape[0], wp.min(candidate_pair.shape[0], candidate_pair_count[0]))
         block_dim = wp.block_dim()
         num_blocks = total_num_threads // block_dim
+        if wp.static(not accelerated_support):
+            if num_work_items >= _DENSE_GJK_PAIR_COUNT_THRESHOLD:
+                # Pack exhaustive support scans into full blocks while retaining
+                # enough independent blocks to hide latency on smaller queues.
+                packed_blocks = wp.max(num_blocks // 4, (num_work_items + block_dim - 1) // block_dim)
+                num_blocks = wp.min(num_blocks, packed_blocks)
         block_index = tid // block_dim
+        if block_index >= num_blocks:
+            return
         lane = tid - block_index * block_dim
         items_per_block = (num_work_items + num_blocks - 1) // num_blocks
         block_start = block_index * items_per_block
