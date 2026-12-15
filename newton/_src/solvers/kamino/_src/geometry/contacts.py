@@ -19,20 +19,19 @@ supporting both a Z-up and X-up convention.
 
 - The :class:`ContactsKamino` container which provides a high-level interface to
   manage contact data, including allocations, access, and common operations,
-  and fundamentally serves as the primary output of collision detectors
+  and fundamentally serves as the Kamino-side copy of Newton contacts
   as well as a cache of contact data to warm-start physics solvers.
 """
 
-from __future__ import annotations
-
 import functools
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from typing import Literal
 
 import warp as wp
 
+from .....geometry.materials import MaterialPairTable, material_pair_value, resolve_material_pair
 from .....math import safe_div
 from .....sim.contacts import Contacts, contact_surface_point, contact_surface_separation
 from .....sim.enums import FRICTION_ROLLING_BIT, FRICTION_SLIDING_BIT, FRICTION_TORSIONAL_BIT
@@ -40,7 +39,6 @@ from .....sim.model import Model
 from .....sim.state import State
 from ..core.bodies import is_immovable_for_kamino
 from ..core.materials import MaterialMixMode, make_get_mixed_material_pair_property
-from ..core.model import ModelKamino
 from ..core.types import (
     to_warp_int32_array,
 )
@@ -53,9 +51,6 @@ logger = logging.getLogger(__name__)
 ###
 
 __all__ = [
-    "DEFAULT_GEOM_PAIR_CONTACT_GAP",
-    "DEFAULT_GEOM_PAIR_MAX_CONTACTS",
-    "DEFAULT_TRIANGLE_MAX_PAIRS",
     "DEFAULT_WORLD_MAX_CONTACTS",
     "ContactMode",
     "ContactsKamino",
@@ -64,6 +59,7 @@ __all__ = [
     "convert_contacts_newton_to_kamino",
     "make_contact_frame_xnorm",
     "make_contact_frame_znorm",
+    "rebase_contacts_newton",
 ]
 
 
@@ -83,30 +79,6 @@ DEFAULT_WORLD_MAX_CONTACTS: int = 128
 The global default for maximum number of contacts per world.
 Used when allocating contact data without a specified capacity.
 Set to `128`.
-"""
-
-DEFAULT_GEOM_PAIR_MAX_CONTACTS: int = 12
-"""
-The global default for maximum number of contacts per geom-pair.
-Used when allocating contact data without a specified capacity.
-Ignored for mesh-based collisions.
-Set to `12` (with box-box collisions being a prototypical case).
-"""
-
-DEFAULT_TRIANGLE_MAX_PAIRS: int = 1_000_000
-"""
-The global default for maximum number of triangle pairs to consider in the narrow-phase.
-Used only when the model contains triangle meshes or heightfields.
-Defaults to `1_000_000`.
-"""
-
-DEFAULT_GEOM_PAIR_CONTACT_GAP: float = 1e-5
-"""
-The global default for the per-geometry detection gap [m].
-Applied as a floor to each per-geometry gap value during pipeline
-initialization so that every geometry has at least this detection
-threshold.
-Set to `1e-5`.
 """
 
 UNREACHABLE_CONTACT_SPEED_SCALE: float = 2.0
@@ -209,7 +181,7 @@ class ContactsKaminoData:
     """
     An SoA-based container to hold time-varying contact data of a set of contact elements.
 
-    This container is intended as the final output of collision detectors and as input to solvers.
+    This container is intended as the output of contact conversion and as input to solvers.
     """
 
     @staticmethod
@@ -249,6 +221,13 @@ class ContactsKaminoData:
     world_active_contacts: wp.array[wp.int32] | None = None
     """
     The number of active contacts detected in each world.
+    Shape of ``(num_worlds,)``.
+    """
+
+    world_contacts_dropped: wp.array[wp.int32] | None = None
+    """
+    The number of contacts dropped in each world because its capacity was full.
+    Accumulates over conversions; :meth:`clear` and :meth:`reset` leave it unchanged.
     Shape of ``(num_worlds,)``.
     """
 
@@ -333,12 +312,6 @@ class ContactsKaminoData:
     ``rigid_contact_damping``; used by compliant PADMM, SCC, and LOX contacts.
     """
 
-    margins: wp.array[wp.vec2f] | None = None
-    """
-    The shape-pair margins of each active contact.
-    Shape of ``(model_max_contacts_host,)``.
-    """
-
     key: wp.array[wp.uint64] | None = None
     """
     Integer key uniquely identifying each active contact.
@@ -381,8 +354,7 @@ class ContactsKaminoData:
     contact knows which original Newton contact it was generated from; entries
     default to ``-1`` for unmapped/inactive contacts.
 
-    Consumed by :func:`convert_contacts_kamino_to_newton` along the
-    existing-contacts path (``clear_output=False``) to write each contact's
+    Consumed by :func:`convert_contacts_kamino_to_newton` to write each contact's
     converted wrench back into the matching Newton slot. Only allocated when
     :class:`ContactsKamino` is constructed with ``remappable=True``.
     """
@@ -444,35 +416,44 @@ def make_contact_frame_xnorm(n: wp.vec3f) -> wp.mat33f:
     return wp.mat33f(n.x, t.x, o.x, n.y, t.y, o.y, n.z, t.z, o.z)
 
 
-@wp.func
-def _print_world_contact_capacity_warning():
-    wp.printf("Warning: Kamino per-world contact capacity exceeded. Increase the per-world contact capacity.\n")
+@wp.kernel(enable_backward=False)
+def _clear_masked_world_counts(world_mask: wp.array[wp.bool], counts: wp.array[wp.int32]):
+    wid = wp.tid()
+    if world_mask[wid]:
+        counts[wid] = 0
 
 
 @wp.func
-def _print_model_contact_capacity_warning():
-    wp.printf("Warning: Kamino model contact capacity exceeded. Increase the model contact capacity.\n")
+def _print_world_contact_capacity_warning(wid: wp.int32, world_max_contacts: wp.int32):
+    wp.printf(
+        "Warning: Kamino dropped contacts of world %d beyond its capacity of %d contacts. "
+        "Increase SolverKamino.Config.max_contacts_per_world, see SolverKamino.check_contact_capacity().\n",
+        wid,
+        world_max_contacts,
+    )
 
 
 @wp.func
 def reserve_contact_capacity(
-    model_max_contacts: wp.int32,
     world_max_contacts: wp.int32,
     wid: wp.int32,
     num_contacts: wp.int32,
     contact_model_num: wp.array[wp.int32],
     contact_world_num: wp.array[wp.int32],
+    world_contacts_dropped: wp.array[wp.int32],
     contact_overflow_warning_emitted: wp.array[wp.int32],
 ) -> wp.vec3i:
     """Reserve contact capacity atomically in the per-world and model counters.
 
+    The model buffer holds the sum of the world capacities, so only the world capacity is checked.
+
     Args:
-        model_max_contacts: Contact capacity of the model buffer.
         world_max_contacts: Contact capacity of world ``wid``.
         wid: World index of the contacts to reserve.
         num_contacts: Number of contacts requested.
         contact_model_num: Model-level active contact counter, shape ``(1,)``.
         contact_world_num: Per-world active contact counters, shape ``(num_worlds,)``.
+        world_contacts_dropped: Per-world counters of the contacts that did not fit, shape ``(num_worlds,)``.
         contact_overflow_warning_emitted: One-time overflow warning flag, shape ``(1,)``.
 
     Returns:
@@ -481,48 +462,20 @@ def reserve_contact_capacity(
         ``num_contacts``; callers requesting more than one contact must write only
         ``num_reserved`` contacts starting at ``world_contact_index`` and ``model_index``.
     """
-    # Note: the world counter must be incremented first to ensure that once
-    # a thread increments the global counter, it won't decrease it again after
-    # because its world is saturated (leading to potential non-unique
-    # mcid in other threads working on other worlds)
-    # The decrease to the world counter if the model is saturated is not
-    # problematic because the model is saturated for all threads in all worlds anyway.
+    # Reserve world capacity, keeping the world counter equal to the number of contacts retained
     wcio = wp.atomic_add(contact_world_num, wid, num_contacts)
-    if wcio >= world_max_contacts:
-        wp.atomic_sub(contact_world_num, wid, num_contacts)
+    num_reserved = wp.clamp(world_max_contacts - wcio, 0, num_contacts)
+    if num_reserved < num_contacts:
+        wp.atomic_sub(contact_world_num, wid, num_contacts - num_reserved)
+        wp.atomic_add(world_contacts_dropped, wid, num_contacts - num_reserved)
         if wp.atomic_exch(contact_overflow_warning_emitted, 0, 1) == 0:
-            _print_world_contact_capacity_warning()
+            _print_world_contact_capacity_warning(wid, world_max_contacts)
+    if num_reserved == 0:
         return wp.vec3i(0, -1, -1)
 
-    # Handle case where this thread saturated the world and only partial contacts can be written
-    max_num_contacts = wp.min(world_max_contacts - wcio, num_contacts)
-    if max_num_contacts < num_contacts:
-        # Keep the world counter equal to the number of contacts retained.
-        wp.atomic_sub(contact_world_num, wid, num_contacts - max_num_contacts)
-        if wp.atomic_exch(contact_overflow_warning_emitted, 0, 1) == 0:
-            _print_world_contact_capacity_warning()
-
-    # Reserve model capacity only after the world reservation has been capped.
-    mcio = wp.atomic_add(contact_model_num, 0, max_num_contacts)
-    if mcio >= model_max_contacts:
-        wp.atomic_sub(contact_model_num, 0, max_num_contacts)
-        # Model saturation applies to every world, so this rollback is safe.
-        wp.atomic_sub(contact_world_num, wid, max_num_contacts)
-        if wp.atomic_exch(contact_overflow_warning_emitted, 0, 1) == 0:
-            _print_model_contact_capacity_warning()
-        return wp.vec3i(0, -1, -1)
-
-    # Handle case where this thread saturated the model and only partial contacts can be written
-    max_num_contacts_prev = max_num_contacts
-    max_num_contacts = wp.min(model_max_contacts - mcio, max_num_contacts_prev)
-    if max_num_contacts < max_num_contacts_prev:
-        # Release capacity for contacts that cannot fit in the model buffer.
-        wp.atomic_sub(contact_model_num, 0, max_num_contacts_prev - max_num_contacts)
-        wp.atomic_sub(contact_world_num, wid, max_num_contacts_prev - max_num_contacts)
-        if wp.atomic_exch(contact_overflow_warning_emitted, 0, 1) == 0:
-            _print_model_contact_capacity_warning()
-
-    return wp.vec3i(max_num_contacts, wcio, mcio)
+    # Reserve the model buffer slots
+    mcio = wp.atomic_add(contact_model_num, 0, num_reserved)
+    return wp.vec3i(num_reserved, wcio, mcio)
 
 
 ###
@@ -535,13 +488,12 @@ class ContactsKamino:
     Provides a high-level interface to manage contact data,
     including allocations, access, and common operations.
 
-    This container provides the primary output of collision detectors
+    This container holds the contacts converted from Newton
     as well as a cache of contact data to warm-start physics solvers.
     """
 
     def __init__(
         self,
-        model: ModelKamino | None = None,
         capacity: int | list[int] | None = None,
         default_max_contacts: int | None = None,
         device: wp.DeviceLike = None,
@@ -551,20 +503,14 @@ class ContactsKamino:
         Initializes a new ContactsKamino container.
 
         Args:
-            model:
-                The model container holding the time-invariant data of the system being simulated.
-                If provided, the contacts will be finalized using the contact allocation meta-data of the model.
-                Cannot be specified together with `capacity`.
-                If `None``, and `capacity` is also `None`, the contacts will be created empty without
-                allocating data, and can be finalized later by providing model/capacity to `finalize`.
             capacity:
-                The maximum number of contacts to allocate if no model is provided.
+                The maximum number of contacts to allocate.
                 If an integer is provided, it specifies the capacity for a single world.
                 If a list of integers is provided, it specifies the capacity for each world.
-                Cannot be specified together with `model`.
+                If `None`, the contacts will be created empty without allocating data,
+                and can be finalized later by providing a capacity to `finalize`.
             default_max_contacts:
-                The default maximum number of contacts per world, if no model and no positive capacity
-                are provided.
+                The default maximum number of contacts of a single world given a zero capacity.
                 If `None`, uses the default value of 128.
             device:
                 The device on which to allocate the contacts data.
@@ -586,8 +532,8 @@ class ContactsKamino:
         self._data: ContactsKaminoData = ContactsKaminoData()
 
         # If a capacity is specified, finalize the contacts data allocation
-        if model is not None or capacity is not None:
-            self.finalize(model=model, capacity=capacity, device=device, remappable=remappable)
+        if capacity is not None:
+            self.finalize(capacity=capacity, device=device, remappable=remappable)
 
     ###
     # Properties
@@ -596,8 +542,8 @@ class ContactsKamino:
     @property
     def default_max_world_contacts(self) -> int:
         """
-        Returns the default maximum number of contacts per world.
-        This value is used when the capacity at allocation-time is unspecified or equals 0.
+        Returns the default maximum number of contacts of a single world.
+        This value is used when the integer capacity at allocation-time equals 0.
         """
         return self._default_max_world_contacts
 
@@ -633,8 +579,8 @@ class ContactsKamino:
         """
         Returns the host-side cache of the maximum number of contacts allocated across all worlds.
         Intended for managing data allocations and setting thread sizes in kernels.
+        Zero if no data was allocated.
         """
-        self._assert_has_data()
         return self._data.model_max_contacts_host
 
     @property
@@ -681,6 +627,15 @@ class ContactsKamino:
         """
         self._assert_has_data()
         return self._data.world_active_contacts
+
+    @property
+    def world_contacts_dropped(self) -> wp.array[wp.int32]:
+        """
+        Returns the number of contacts dropped in each world because its capacity was full.
+        Shape of ``(num_worlds,)``.
+        """
+        self._assert_has_data()
+        return self._data.world_contacts_dropped
 
     @property
     def wid(self) -> wp.array[wp.int32]:
@@ -786,15 +741,6 @@ class ContactsKamino:
         return self._data.damping
 
     @property
-    def margins(self) -> wp.array[wp.vec2f]:
-        """
-        Returns the effective shape-pair margins of each active contact.
-        Shape of ``(model_max_contacts_host,)``.
-        """
-        self._assert_has_data()
-        return self._data.margins
-
-    @property
     def key(self) -> wp.array[wp.uint64]:
         """
         Returns the integer key uniquely identifying each active contact.
@@ -852,59 +798,53 @@ class ContactsKamino:
     # Operations
     ###
 
+    def clear_contacts_dropped(self, world_mask: wp.array[wp.bool] | None = None):
+        """
+        Zeros the dropped-contact counters of all worlds, or of the worlds selected by ``world_mask``.
+
+        Args:
+            world_mask: Optional per-world selection, shape ``(num_worlds,)``.
+        """
+        if self._data.world_contacts_dropped is None:
+            return
+        if world_mask is None:
+            self._data.world_contacts_dropped.zero_()
+            return
+        wp.launch(
+            _clear_masked_world_counts,
+            dim=len(self._data.world_contacts_dropped),
+            inputs=[world_mask],
+            outputs=[self._data.world_contacts_dropped],
+            device=self._device,
+        )
+
     def finalize(
         self,
-        model: ModelKamino | None = None,
-        capacity: int | list[int] | None = None,
+        capacity: int | list[int],
         device: wp.DeviceLike = None,
         remappable: bool = False,
     ):
         """
-        Finalizes the contacts data allocations based on the specified model or capacity.
+        Finalizes the contacts data allocations based on the specified capacity.
+
+        The model capacity is the sum of the world capacities, so a contact that fits in
+        its world always fits in the model buffer. If it is zero, only the per-world
+        counters are allocated, which still count the dropped contacts.
 
         Args:
-            model:
-                The model container holding the time-invariant data of the system being simulated.
-                If provided, the contacts will be finalized using the contact allocation meta-data of the model.
-                Cannot be specified together with `capacity`.
             capacity:
-                The maximum number of contacts to allocate if no model is provided.
+                The maximum number of contacts to allocate.
                 If an integer is provided, it specifies the capacity for a single world.
                 If a list of integers is provided, it specifies the capacity for each world.
-                Cannot be specified together with `model`.
             device:
-                The device on which to allocate the contacts data, if no model is provided.
+                The device on which to allocate the contacts data.
             remappable:
                 Whether to allocate a buffer necessary for consistent mapping of Kamino and Newton
                 contacts during conversions. Defaults to `False`, to be set to `True` if these
                 contacts need to be converted from/to Newton contacts (e.g. if Kamino is used
                 through the Newton API).
         """
-        # Raise errors if both model and capacity are provided or both are None
-        if model is not None and capacity is not None:
-            raise ValueError("Expected either 'model' or 'capacity' argument to be provided, but not both.")
-        if model is None and capacity is None:
-            raise ValueError("Expected either 'model' or 'capacity' argument to be provided, but got neither")
-
-        # The memory allocation requires the total number of contacts (over multiple worlds)
-        # as well as the contacts capacities for each world. Corresponding sizes are defaulted to 0 (empty).
-        model_max_contacts = 0
-        world_max_contacts = [0]
-
-        # If a model is provided, extract the required contacts capacity from that
-        if model is not None:
-            model_max_contacts: int = 0
-            world_max_contacts: list[int] = [0 for _ in range(model.size.num_worlds)]
-            if model.geoms.model_minimum_contacts > 0:
-                model_max_contacts = model.geoms.model_minimum_contacts
-                world_max_contacts = model.geoms.world_minimum_contacts
-            else:
-                num_worlds = model.size.num_worlds
-                world_max_contacts = [model_max_contacts // num_worlds] * num_worlds
-            capacity = world_max_contacts
-            self._device = model.device
-        else:
-            self._device = device
+        self._device = device
 
         # If the capacity is a list, this means we are allocating for multiple worlds
         if isinstance(capacity, list):
@@ -913,10 +853,8 @@ class ContactsKamino:
             for i in range(len(capacity)):
                 if capacity[i] < 0:
                     raise ValueError(f"`capacity[{i}]` must be a non-negative integer")
-                if capacity[i] == 0:
-                    capacity[i] = self._default_max_world_contacts
-            model_max_contacts = sum(capacity)
-            world_max_contacts = capacity
+            world_max_contacts = list(capacity)
+            model_max_contacts = sum(world_max_contacts)
 
         # If the capacity is a single integer, this means we are allocating for a single world
         elif isinstance(capacity, int):
@@ -930,12 +868,7 @@ class ContactsKamino:
         else:
             raise TypeError("`capacity` must be an integer or a list of integers")
 
-        # Skip allocation if there are no contacts to allocate
-        if model_max_contacts == 0:
-            logger.debug("ContactsKamino: Skipping contact data allocations since total requested capacity was `0`.")
-            return
-
-        # Allocate the contacts data on the specified device
+        # Allocate the per-world counters on the specified device
         with wp.ScopedDevice(self._device):
             self._data = ContactsKaminoData(
                 model_max_contacts_host=model_max_contacts,
@@ -944,7 +877,19 @@ class ContactsKamino:
                 model_active_contacts=wp.zeros(shape=1, dtype=wp.int32),
                 world_max_contacts=to_warp_int32_array(world_max_contacts),
                 world_active_contacts=wp.zeros(shape=len(world_max_contacts), dtype=wp.int32),
+                world_contacts_dropped=wp.zeros(shape=len(world_max_contacts), dtype=wp.int32),
                 _contact_overflow_warning_emitted=wp.zeros(shape=1, dtype=wp.int32),
+            )
+
+        # Keep only the counters if every world has a zero capacity
+        if model_max_contacts == 0:
+            logger.debug("ContactsKamino: Skipping contact data allocations since total requested capacity was `0`.")
+            return
+
+        # Allocate the contacts data on the specified device
+        with wp.ScopedDevice(self._device):
+            self._data = replace(
+                self._data,
                 wid=wp.full(value=-1, shape=(model_max_contacts,), dtype=wp.int32),
                 cid=wp.full(value=-1, shape=(model_max_contacts,), dtype=wp.int32),
                 gid_AB=wp.full(value=wp.vec2i(-1, -1), shape=(model_max_contacts,), dtype=wp.vec2i),
@@ -957,7 +902,6 @@ class ContactsKamino:
                 angular_friction=wp.zeros(shape=(model_max_contacts,), dtype=wp.vec2f),
                 stiffness=wp.zeros(shape=(model_max_contacts,), dtype=wp.float32),
                 damping=wp.zeros(shape=(model_max_contacts,), dtype=wp.float32),
-                margins=wp.zeros(shape=(model_max_contacts,), dtype=wp.vec2f),
                 key=wp.zeros(shape=(model_max_contacts,), dtype=wp.uint64),
                 reaction=wp.zeros(shape=(model_max_contacts,), dtype=wp.vec3f),
                 velocity=wp.zeros(shape=(model_max_contacts,), dtype=wp.vec3f),
@@ -986,7 +930,7 @@ class ContactsKamino:
     ###
 
     def _assert_has_data(self):
-        if self._data.model_max_contacts_host == 0:
+        if self._data.world_max_contacts is None:
             raise RuntimeError("ContactsKaminoData has not been allocated. Call `finalize()` before accessing data.")
 
 
@@ -1001,6 +945,7 @@ def make_convert_contacts_newton_to_kamino(
     restitution_mix_mode: MaterialMixMode = MaterialMixMode.MIN,
     kinematic_only_immovable: bool = False,
     cull_unreachable: bool = False,
+    use_material_pairs: bool = False,
 ):
     """
     Generates a kernel to convert Newton contacts to the Kamino format.
@@ -1013,6 +958,7 @@ def make_convert_contacts_newton_to_kamino(
             close within the step, given the approach velocity of their points.
         kinematic_only_immovable: Whether only KINEMATIC bodies are immovable,
             see :func:`is_immovable_for_kamino`.
+        use_material_pairs: Whether to use authored material pair overrides.
 
     Returns:
         A kernel function that converts Newton contacts to the Kamino format.
@@ -1022,9 +968,7 @@ def make_convert_contacts_newton_to_kamino(
     def _convert_contacts_newton_to_kamino(
         # Inputs:
         num_worlds: wp.int32,
-        kamino_model_max_contacts: wp.array[wp.int32],
         kamino_world_max_contacts: wp.array[wp.int32],
-        contact_overflow_warning_emitted: wp.array[wp.int32],
         newton_count: wp.array[wp.int32],
         newton_shape0: wp.array[wp.int32],
         newton_shape1: wp.array[wp.int32],
@@ -1042,6 +986,8 @@ def make_convert_contacts_newton_to_kamino(
         shape_body: wp.array[wp.int32],
         shape_world: wp.array[wp.int32],
         shape_mu: wp.array[wp.float32],
+        material_pair_table: MaterialPairTable,
+        shape_material_id: wp.array[wp.int32],
         shape_restitution: wp.array[wp.float32],
         shape_mu_torsional: wp.array[wp.float32],
         shape_mu_rolling: wp.array[wp.float32],
@@ -1059,6 +1005,8 @@ def make_convert_contacts_newton_to_kamino(
         # Outputs:
         kamino_model_active: wp.array[wp.int32],
         kamino_world_active: wp.array[wp.int32],
+        kamino_world_dropped: wp.array[wp.int32],
+        contact_overflow_warning_emitted: wp.array[wp.int32],
         kamino_wid: wp.array[wp.int32],
         kamino_cid: wp.array[wp.int32],
         kamino_gid_AB: wp.array[wp.vec2i],
@@ -1071,7 +1019,6 @@ def make_convert_contacts_newton_to_kamino(
         kamino_angular_friction: wp.array[wp.vec2f],
         kamino_stiffness: wp.array[wp.float32],
         kamino_damping: wp.array[wp.float32],
-        kamino_margins: wp.array[wp.vec2f],
         kamino_key: wp.array[wp.uint64],
         kamino_reaction: wp.array[wp.vec3f],
         kamino_remap: wp.array[wp.int32],
@@ -1118,6 +1065,9 @@ def make_convert_contacts_newton_to_kamino(
 
         # Determine the world index.  Global shapes (shape_world == -1) can
         # collide with shapes from any world, so fall back to the other shape.
+        # Skip contacts between two worlds, which no world can solve.
+        if wid_0 >= 0 and wid_1 >= 0 and wid_0 != wid_1:
+            return
         wid = wid_0
         if wid_0 < 0:
             wid = wid_1
@@ -1126,9 +1076,8 @@ def make_convert_contacts_newton_to_kamino(
         if wid < 0 or wid >= num_worlds:
             return
 
-        # Retrieve per-world/global contact capacities
+        # Retrieve the per-world contact capacity
         world_max_contacts = kamino_world_max_contacts[wid]
-        model_max_contacts = kamino_model_max_contacts[0]
 
         # Body-local → world-space
         X_0 = wp.transform_identity()
@@ -1189,8 +1138,6 @@ def make_convert_contacts_newton_to_kamino(
             bid_B = bid_0
             pos_A = p1_surf
             pos_B = p0_surf
-            margin_A = margin_1
-            margin_B = margin_0
             normal = -normal
         else:
             # Both dynamic or shape0 is static → keep A=shape0, B=shape1.
@@ -1201,8 +1148,6 @@ def make_convert_contacts_newton_to_kamino(
             bid_B = bid_1
             pos_A = p0_surf
             pos_B = p1_surf
-            margin_A = margin_0
-            margin_B = margin_1
 
         # Skip contacts between two bodies that Kamino treats as immovable
         # (both masks are zero, so the Delassus row would be structurally zero).
@@ -1217,7 +1162,6 @@ def make_convert_contacts_newton_to_kamino(
                 return
 
         # Retrieve the material properties for this contact
-        # TODO: Integrate use of material manager to retrieve material properties
         mu_0 = shape_mu[sid_0]
         mu_1 = shape_mu[sid_1]
         epsilon_0 = shape_restitution[sid_0]
@@ -1230,12 +1174,12 @@ def make_convert_contacts_newton_to_kamino(
         q_frame = wp.quat_from_matrix(make_contact_frame_znorm(normal))
 
         reservation = reserve_contact_capacity(
-            model_max_contacts,
             world_max_contacts,
             wid,
             1,
             kamino_model_active,
             kamino_world_active,
+            kamino_world_dropped,
             contact_overflow_warning_emitted,
         )
         if reservation[0] == 0:
@@ -1252,21 +1196,25 @@ def make_convert_contacts_newton_to_kamino(
         kamino_position_B[mcid] = pos_B
         kamino_gapfunc[mcid] = gapfunc
         kamino_frame[mcid] = q_frame
-        kamino_material[mcid] = wp.vec2f(mu, epsilon)
-        kamino_angular_friction[mcid] = wp.vec2f(
-            wp.static(make_get_mixed_material_pair_property(friction_mix_mode))(
-                shape_mu_torsional[sid_0], shape_mu_torsional[sid_1]
-            ),
-            wp.static(make_get_mixed_material_pair_property(friction_mix_mode))(
-                shape_mu_rolling[sid_0], shape_mu_rolling[sid_1]
-            ),
+        torsional = wp.static(make_get_mixed_material_pair_property(friction_mix_mode))(
+            shape_mu_torsional[sid_0], shape_mu_torsional[sid_1]
         )
+        rolling = wp.static(make_get_mixed_material_pair_property(friction_mix_mode))(
+            shape_mu_rolling[sid_0], shape_mu_rolling[sid_1]
+        )
+        if wp.static(use_material_pairs):
+            pair = resolve_material_pair(material_pair_table, shape_material_id, sid_0, sid_1, wid)
+            mu = material_pair_value(pair.mu, mu)
+            epsilon = material_pair_value(pair.restitution, epsilon)
+            torsional = material_pair_value(pair.mu_torsional, torsional)
+            rolling = material_pair_value(pair.mu_rolling, rolling)
+        kamino_material[mcid] = wp.vec2f(mu, epsilon)
+        kamino_angular_friction[mcid] = wp.vec2f(torsional, rolling)
         kamino_stiffness[mcid] = 0.0
         kamino_damping[mcid] = 0.0
         if newton_stiffness:
             kamino_stiffness[mcid] = newton_stiffness[cid]
             kamino_damping[mcid] = newton_damping[cid]
-        kamino_margins[mcid] = wp.vec2f(margin_A, margin_B)
         kamino_key[mcid] = build_pair_key2(wp.uint32(gid_A), wp.uint32(gid_B))
 
         # Store the contact source index in the remap array if provided
@@ -1294,116 +1242,6 @@ def make_convert_contacts_newton_to_kamino(
 
 
 @wp.kernel
-def _convert_active_contacts_kamino_to_newton(
-    # Inputs:
-    max_converted_contacts: wp.int32,
-    model_active_contacts: wp.array[wp.int32],
-    kamino_gid_AB: wp.array[wp.vec2i],
-    kamino_position_A: wp.array[wp.vec3f],
-    kamino_position_B: wp.array[wp.vec3f],
-    kamino_gapfunc: wp.array[wp.vec4f],
-    kamino_frame: wp.array[wp.quatf],
-    kamino_reaction: wp.array[wp.vec3f],
-    kamino_margins: wp.array[wp.vec2f],
-    shape_body: wp.array[wp.int32],
-    body_com: wp.array[wp.vec3f],
-    body_q: wp.array[wp.transformf],
-    # Outputs:
-    newton_count: wp.array[wp.int32],
-    newton_shape0: wp.array[wp.int32],
-    newton_shape1: wp.array[wp.int32],
-    newton_margin0: wp.array[wp.float32],
-    newton_margin1: wp.array[wp.float32],
-    newton_point0: wp.array[wp.vec3f],
-    newton_point1: wp.array[wp.vec3f],
-    newton_normal: wp.array[wp.vec3f],
-    newton_force: wp.array[wp.spatial_vectorf],
-):
-    """
-    Converts Kamino's active contacts into a freshly-cleared Newton ``Contacts``.
-
-    This version assumes that the output Newton contacts have been cleared and
-    repopulates them with currently active Kamino contacts (which may have
-    passed additional solver-side filtering). Newton's ``shape0`` is written as
-    ``gid_AB[0]`` (Kamino A) and ``shape1`` as ``gid_AB[1]`` (Kamino B), so
-    Newton's ``force[cid_out]`` is the wrench on body A by body B at the CoM of
-    body A in world coordinates: it is the negation of ``quat_rotate(frame,
-    reaction)`` (which is Kamino's force on B by A in world).
-    """
-    # Retrieve the contact index for this thread
-    cid = wp.tid()
-
-    # Determine the total number of contacts to convert, which is the
-    # smaller of the number of active contacts and the output capacity.
-    num_active = wp.min(model_active_contacts[0], max_converted_contacts)
-
-    # Skip conversion if this contact index exceeds the
-    # number of active contacts or the output capacity
-    if cid >= num_active:
-        if newton_force:
-            newton_force[cid] = wp.spatial_vectorf()
-        return
-
-    # Retrieve contact-specific data
-    gid_01 = kamino_gid_AB[cid]
-    r_0 = kamino_position_A[cid]
-    r_1 = kamino_position_B[cid]
-    gapfunc = kamino_gapfunc[cid]
-    margins_01 = kamino_margins[cid]
-
-    # Retrieve the geometry indices for this contact and use
-    # them to look up the corresponding shapes and bodies.
-    shape_0 = gid_01[0]
-    shape_1 = gid_01[1]
-    body_0 = shape_body[shape_0]
-    body_1 = shape_body[shape_1]
-    margin_0 = margins_01[0]
-    margin_1 = margins_01[1]
-
-    # Transform the world-space contact positions
-    # back to body-local coordinates for Newton.
-    X_inv_0 = wp.transform_identity()
-    if body_0 >= 0:
-        X_inv_0 = wp.transform_inverse(body_q[body_0])
-    X_inv_1 = wp.transform_identity()
-    if body_1 >= 0:
-        X_inv_1 = wp.transform_inverse(body_q[body_1])
-
-    # Increment the number of active contacts in the Newton format
-    cid_out = wp.atomic_add(newton_count, 0, 1)
-
-    # Store the converted contact data in the Newton format
-    newton_shape0[cid_out] = shape_0
-    newton_shape1[cid_out] = shape_1
-    newton_normal[cid_out] = wp.vec3f(gapfunc[0], gapfunc[1], gapfunc[2])
-    newton_point0[cid_out] = wp.transform_point(X_inv_0, r_0)
-    newton_point1[cid_out] = wp.transform_point(X_inv_1, r_1)
-    newton_margin0[cid_out] = margin_0
-    newton_margin1[cid_out] = margin_1
-
-    # Optional contact wrench in Newton's convention: wrench on body0 by body1
-    # at the CoM of body0 in world. The active path writes body0 = Kamino A,
-    # so Newton's force on body0 is the negation of Kamino's "force on B by A".
-    if newton_force:
-        frame = kamino_frame[cid]
-        reaction = kamino_reaction[cid]
-        f_0_world = -wp.quat_rotate(frame, reaction)
-
-        # Torque is the moment of the linear force about body0's CoM. There is
-        # no intrinsic contact torque, only the moment arm from body0's CoM to
-        # the contact point on body0 (which is ``r_0 = position_A`` here).
-        if body_0 >= 0:
-            r_0_com = wp.transform_point(body_q[body_0], body_com[body_0])
-            dr_0_com = r_0 - r_0_com
-        else:
-            dr_0_com = wp.vec3f(0.0)
-        tau_0_world = wp.cross(dr_0_com, f_0_world)
-
-        # Store the converted contact data in the Newton format
-        newton_force[cid_out] = wp.spatial_vector(f_0_world, tau_0_world)
-
-
-@wp.kernel
 def _convert_existing_contacts_kamino_to_newton(
     # Inputs:
     max_converted_contacts: wp.int32,
@@ -1414,6 +1252,9 @@ def _convert_existing_contacts_kamino_to_newton(
     kamino_remap: wp.array[wp.int32],
     newton_shape0: wp.array[wp.int32],
     newton_point0: wp.array[wp.vec3f],
+    newton_offset0: wp.array[wp.vec3f],
+    newton_margin0: wp.array[wp.float32],
+    shape_margin: wp.array[wp.float32],
     shape_body: wp.array[wp.int32],
     body_com: wp.array[wp.vec3f],
     body_q: wp.array[wp.transformf],
@@ -1440,7 +1281,8 @@ def _convert_existing_contacts_kamino_to_newton(
       so ``f_world_on_body0 = +quat_rotate(frame, reaction)``.
 
     The torque is the moment of the linear force about Newton's body0 CoM,
-    using the body-local ``newton_point0[cid_out]`` transformed to world space.
+    using the surface point reconstructed from the body-local ``newton_point0[cid_out]``
+    and its offset, as in :func:`convert_contacts_newton_to_kamino`.
     """
     # Ensure that the remap array is provided for this kernel
     assert kamino_remap, "`kamino_remap` is required for existing contacts to be remapped"
@@ -1483,10 +1325,12 @@ def _convert_existing_contacts_kamino_to_newton(
 
     # Torque about Newton's body0 CoM is the moment arm from CoM to the contact
     # point on body0 crossed with the linear force. Use Newton's preserved
-    # body-local ``point0`` to obtain the contact point on body0 in world space.
+    # body-local ``point0`` and offset to obtain the surface point on body0 in world space.
     if body_0_n >= 0:
         X_0 = body_q[body_0_n]
-        r_pt_world = wp.transform_point(X_0, newton_point0[cid_out])
+        margin_0 = newton_margin0[cid_out]
+        offset_scale0 = safe_div(margin_0 - shape_margin[shape_0_n], margin_0)
+        r_pt_world = contact_surface_point(X_0, newton_point0[cid_out], newton_offset0[cid_out] * offset_scale0)
         r_com_world = wp.transform_point(X_0, body_com[body_0_n])
         dr = r_pt_world - r_com_world
     else:
@@ -1495,6 +1339,39 @@ def _convert_existing_contacts_kamino_to_newton(
 
     # Store the converted contact data in the Newton format
     newton_force[cid_out] = wp.spatial_vector(f_0_world, tau_0_world)
+
+
+@wp.kernel
+def _rebase_newton_contacts(
+    # Inputs:
+    contact_count: wp.array[wp.int32],
+    shape0: wp.array[wp.int32],
+    shape1: wp.array[wp.int32],
+    shape_body: wp.array[wp.int32],
+    body_q_from: wp.array[wp.transformf],
+    body_q_to: wp.array[wp.transformf],
+    # Outputs:
+    point0: wp.array[wp.vec3f],
+    point1: wp.array[wp.vec3f],
+    offset0: wp.array[wp.vec3f],
+    offset1: wp.array[wp.vec3f],
+):
+    """Re-expresses body-local contact witnesses from the ``body_q_from`` body frames in the ``body_q_to`` frames."""
+    cid = wp.tid()
+    if cid >= contact_count[0]:
+        return
+
+    # Keep each witness's world position and offset direction fixed
+    body_0 = shape_body[shape0[cid]]
+    if body_0 >= 0:
+        X_0 = wp.transform_inverse(body_q_to[body_0]) * body_q_from[body_0]
+        point0[cid] = wp.transform_point(X_0, point0[cid])
+        offset0[cid] = wp.transform_vector(X_0, offset0[cid])
+    body_1 = shape_body[shape1[cid]]
+    if body_1 >= 0:
+        X_1 = wp.transform_inverse(body_q_to[body_1]) * body_q_from[body_1]
+        point1[cid] = wp.transform_point(X_1, point1[cid])
+        offset1[cid] = wp.transform_vector(X_1, offset1[cid])
 
 
 ###
@@ -1579,8 +1456,9 @@ def convert_contacts_newton_to_kamino(
         reach_scale: The safety factor on the approach velocity of the contact points.
         reach_speed: The approach velocity margin [m/s].
     """
-    # Skip conversion if there are no contacts to convert or no capacity to store them.
-    if contacts_out.model_max_contacts_host == 0 or contacts_in.rigid_contact_max == 0:
+    # Skip conversion if there are no contacts to convert or no allocated output.
+    # NOTE: Output with zero capacity still counts the dropped contacts.
+    if contacts_out._data.world_max_contacts is None or contacts_in.rigid_contact_max == 0:
         return
 
     # Ensure that the model, state, contacts_in and
@@ -1598,21 +1476,12 @@ def convert_contacts_newton_to_kamino(
             f"contacts_out.device={contacts_out.device}"
         )
 
-    # Issue warning to the user if the number of contacts to
-    # convert exceeds the capacity of the output contacts.
-    if contacts_in.rigid_contact_max > contacts_out.model_max_contacts_host:
-        logger.warning(
-            "Newton `rigid_contact_max` (%d) exceeds Kamino `model_max_contacts_host` (%d); active contacts may be truncated.",
-            contacts_in.rigid_contact_max,
-            contacts_out.model_max_contacts_host,
-        )
-
     # Skip conversion of contact forces if not requested
     contacts_in_force = contact_f if convert_forces else None
 
     # Scan every Newton contact slot so saturated worlds cannot prevent later
     # worlds from filling their own capacity. The kernel skips inactive slots
-    # and enforces per-world and model limits.
+    # and enforces the per-world limits.
     max_converted_contacts = contacts_in.rigid_contact_max
 
     # Clear the output contacts to reset the active contact
@@ -1625,6 +1494,7 @@ def convert_contacts_newton_to_kamino(
         restitution_mix_mode=MaterialMixMode.from_string(restitution_mix_mode),
         kinematic_only_immovable=kinematic_only_immovable,
         cull_unreachable=cull_unreachable_contacts,
+        use_material_pairs=model._material_pair_table.keys is not None and model.shape_material_id is not None,
     )
 
     # Launch the conversion kernel to convert Newton contacts to Kamino's format.
@@ -1633,9 +1503,7 @@ def convert_contacts_newton_to_kamino(
         dim=max_converted_contacts,
         inputs=[
             wp.int32(model.world_count),
-            contacts_out.model_max_contacts,
             contacts_out.world_max_contacts,
-            contacts_out._data._contact_overflow_warning_emitted,
             contacts_in.rigid_contact_count,
             contacts_in.rigid_contact_shape0,
             contacts_in.rigid_contact_shape1,
@@ -1653,6 +1521,8 @@ def convert_contacts_newton_to_kamino(
             model.shape_body,
             model.shape_world,
             model.shape_material_mu,
+            model._material_pair_table,
+            model.shape_material_id,
             model.shape_material_restitution,
             model.shape_material_mu_torsional,
             model.shape_material_mu_rolling,
@@ -1671,6 +1541,8 @@ def convert_contacts_newton_to_kamino(
         outputs=[
             contacts_out.model_active_contacts,
             contacts_out.world_active_contacts,
+            contacts_out.world_contacts_dropped,
+            contacts_out._data._contact_overflow_warning_emitted,
             contacts_out.wid,
             contacts_out.cid,
             contacts_out.gid_AB,
@@ -1683,7 +1555,6 @@ def convert_contacts_newton_to_kamino(
             contacts_out.angular_friction,
             contacts_out.stiffness,
             contacts_out.damping,
-            contacts_out.margins,
             contacts_out.key,
             contacts_out.reaction,
             contacts_out.remap,
@@ -1740,60 +1611,35 @@ def convert_contacts_kamino_to_newton(
     state: State,
     contacts_in: ContactsKamino,
     contacts_out: Contacts,
-    clear_output: bool = False,
-    convert_forces: bool = False,
     contact_f: wp.array[wp.spatial_vector] | None = None,
 ) -> None:
     """
-    Converts Kamino :class:`ContactsKamino` to Newton's :class:`Contacts` format.
+    Converts the reactions of Kamino :class:`ContactsKamino` to wrenches on Newton's :class:`Contacts`.
 
-    Newton's conventions for contact data are:
-
-    - ``rigid_contact_normal[cid]`` points from ``shape0`` to ``shape1``.
-    - ``contact_f[cid]`` is the wrench applied on Newton's ``body0`` by Newton's
-      ``body1``, expressed at the CoM of ``body0`` in world coordinates.
-
-    This function operates in one of two modes selected by ``clear_output``:
-
-    - ``clear_output=True``: the active-contacts path. The output contacts are
-      cleared and repopulated from scratch with the currently active Kamino
-      contacts; Newton's ``shape0/shape1`` are written to match Kamino's A/B
-      ordering. If ``convert_forces`` is true, ``contact_f`` is
-      populated as well; otherwise it is left untouched.
-    - ``clear_output=False``: the existing-contacts path. The geometric data
-      already on ``contacts_out`` is preserved and only the per-contact
-      reaction is converted into ``contact_f``. This path requires
-      ``contacts_in.remap`` (allocated by setting ``remappable=True`` on the
-      :class:`ContactsKamino`) and ``contact_f``, so it is only valid
-      with ``convert_forces=True``.
+    The geometric data on ``contacts_out``, from which ``contacts_in`` was converted
+    by :func:`convert_contacts_newton_to_kamino`, is preserved. Each Kamino reaction is
+    written back to its source Newton contact through ``contacts_in.remap``, using
+    Newton's convention: ``contact_f[cid]`` is the wrench applied on Newton's ``body0``
+    by Newton's ``body1``, expressed at the CoM of ``body0`` in world coordinates.
 
     Args:
         model:
             The input :class:`Model` object providing shape and body information
-            used to interpret Kamino's contact data and populate Newton's contact data.
+            used to interpret Kamino's contact data.
         state:
             The input :class:`State` object providing ``body_q`` and ``body_com``
-            used to transform contact points between world and body-local coordinates.
+            used to compute the moment arms of the contact forces.
         contacts_in:
-            The input :class:`ContactsKamino` object containing contact information to be converted.
+            The input :class:`ContactsKamino` object, constructed with ``remappable=True``.
         contacts_out:
-            The output :class:`Contacts` object to populate with the converted contact data.
-        clear_output:
-            If ``True``, overwrite ``contacts_out`` from scratch with the active
-            contacts in ``contacts_in``. If ``False``, only the per-contact
-            reaction is converted and written into ``contact_f`` using
-            the preserved ``shape0``/``point0`` and the ``contacts_in.remap``.
-        convert_forces:
-            If ``True``, converts ``contacts_in.reaction`` into ``contact_f``
-            using Newton's wrench convention. Required when ``clear_output=False``;
-            with ``clear_output=False`` and ``convert_forces=False`` the call is a no-op.
+            The Newton :class:`Contacts` object that ``contacts_in`` was converted from.
         contact_f:
-            Optional destination for converted contact wrenches, indexed like
+            Destination for the converted contact wrenches, indexed like
             ``contacts_out``, such as :attr:`~newton.solvers.SolverBase.Observables.contact_f`.
-            When ``None``, no forces are written.
+            When ``None``, the call is a no-op.
     """
-    # Skip conversion if there are no contacts to convert or no capacity to store them.
-    if contacts_in.model_max_contacts_host == 0 or contacts_out.rigid_contact_max == 0:
+    # Skip conversion if there is no capacity to store contacts, or no forces requested.
+    if contacts_out.rigid_contact_max == 0 or contact_f is None:
         return
 
     # Ensure that the model, state, contacts_in and
@@ -1811,106 +1657,88 @@ def convert_contacts_kamino_to_newton(
             f"contacts_out.device={contacts_out.device}"
         )
 
-    # Only Kamino-generated contacts can be truncated during export.
-    if clear_output and contacts_in.model_max_contacts_host > contacts_out.rigid_contact_max:
-        logger.warning(
-            "Kamino `model_max_contacts_host` (%d) exceeds Newton `rigid_contact_max` (%d); active contacts may be truncated.",
-            contacts_in.model_max_contacts_host,
-            contacts_out.rigid_contact_max,
+    # Speculative-contact culling (and capacity truncation) can leave active
+    # Newton contacts without a matching Kamino contact, so the kernel below
+    # never writes their wrench. Zero the rigid force region first so those
+    # slots report zero instead of stale prior-frame data.
+    contact_f[: contacts_out.rigid_contact_max].zero_()
+    if contacts_in.model_max_contacts_host == 0:
+        return
+
+    # Recovering Newton's original body0/point0/shape0, and whether an A<->B
+    # swap occurred at N->K time, requires the ``ContactsKamino.remap`` array.
+    if contacts_in.remap is None:
+        raise ValueError(
+            "`ContactsKamino.remap` is required to convert contact forces; "
+            "construct `ContactsKamino` with `remappable=True`."
         )
 
-    # Skip conversion of contact forces if not requested
-    contacts_out_force = contact_f if convert_forces else None
-
-    # Set the maximum number of contacts to convert to the smallest of the
-    # number of contacts detected and the maximum capacity of the output contacts.
     # NOTE: To reduce overhead, the total thread count is set to the smallest of the
     # number of contacts detected and the maximum capacity of the output contacts.
     max_converted_contacts = min(contacts_in.model_max_contacts_host, contacts_out.rigid_contact_max)
 
-    # Launch the conversion operations to convert Kamino contacts to Newton's format
-    # depending on whether the output contacts are to be re-populated with only active
-    # contacts or fill in solver-specific contact attributes for existing contacts.
-    if clear_output:
-        # Clear the output contacts before conversion
-        # NOTE: This is necessary when we want to ensure that the
-        # output contacts are populated only with active contacts.
-        contacts_out.clear()
+    # Write the converted wrench of each Kamino contact at its source Newton contact
+    wp.launch(
+        kernel=_convert_existing_contacts_kamino_to_newton,
+        dim=max_converted_contacts,
+        inputs=[
+            wp.int32(max_converted_contacts),
+            contacts_in.model_active_contacts,
+            contacts_in.gid_AB,
+            contacts_in.frame,
+            contacts_in.reaction,
+            contacts_in.remap,
+            contacts_out.rigid_contact_shape0,
+            contacts_out.rigid_contact_point0,
+            contacts_out.rigid_contact_offset0,
+            contacts_out.rigid_contact_margin0,
+            model.shape_margin,
+            model.shape_body,
+            model.body_com,
+            state.body_q,
+        ],
+        outputs=[contact_f],
+        device=model.device,
+    )
 
-        # Launch the kernel to re-populate the output
-        # from scratch and only with active contacts.
-        wp.launch(
-            kernel=_convert_active_contacts_kamino_to_newton,
-            dim=max_converted_contacts,
-            inputs=[
-                wp.int32(max_converted_contacts),
-                contacts_in.model_active_contacts,
-                contacts_in.gid_AB,
-                contacts_in.position_A,
-                contacts_in.position_B,
-                contacts_in.gapfunc,
-                contacts_in.frame,
-                contacts_in.reaction,
-                contacts_in.margins,
-                model.shape_body,
-                model.body_com,
-                state.body_q,
-            ],
-            outputs=[
-                contacts_out.rigid_contact_count,
-                contacts_out.rigid_contact_shape0,
-                contacts_out.rigid_contact_shape1,
-                contacts_out.rigid_contact_margin0,
-                contacts_out.rigid_contact_margin1,
-                contacts_out.rigid_contact_point0,
-                contacts_out.rigid_contact_point1,
-                contacts_out.rigid_contact_normal,
-                contacts_out_force,
-            ],
-            device=model.device,
-        )
-    else:
-        # When ``clear_output=False`` we only fill in solver-specific contact
-        # attributes (currently the per-contact wrench) on top of pre-populated
-        # geometric contact data. If forces are not being converted, there is
-        # nothing to do, so this path becomes a no-op.
-        if contacts_out_force is None:
-            return
 
-        # Conversion of forces on existing contacts requires the
-        # ``ContactsKamino.remap`` array so we can recover Newton's original
-        # per-contact body0/point0/shape0; without it we cannot determine the
-        # destination index or whether an A<->B swap occurred at N->K time.
-        if contacts_in.remap is None:
-            raise ValueError(
-                "`ContactsKamino.remap` is required when `clear_output=False`; "
-                "construct `ContactsKamino` with `remappable=True`."
-            )
+def rebase_contacts_newton(
+    model: Model,
+    contacts: Contacts,
+    body_q_from: wp.array[wp.transformf],
+    body_q_to: wp.array[wp.transformf],
+) -> None:
+    """
+    Re-expresses the body-local witnesses of Newton contacts in other body frames.
 
-        # Speculative-contact culling (and capacity truncation) can leave active
-        # Newton contacts without a matching Kamino contact, so the kernel below
-        # never writes their wrench. Zero the rigid force region first so those
-        # slots report zero instead of stale prior-frame data.
-        contacts_out_force[: contacts_out.rigid_contact_max].zero_()
+    Each contact keeps the world-space position of its witness points and the world-space
+    direction of its offsets, but expresses them in the ``body_q_to`` frames instead of
+    the ``body_q_from`` frames in which they were detected.
 
-        # Launch the kernel to fill in solver-specific
-        # contact attributes for already populated contacts.
-        wp.launch(
-            kernel=_convert_existing_contacts_kamino_to_newton,
-            dim=max_converted_contacts,
-            inputs=[
-                wp.int32(max_converted_contacts),
-                contacts_in.model_active_contacts,
-                contacts_in.gid_AB,
-                contacts_in.frame,
-                contacts_in.reaction,
-                contacts_in.remap,
-                contacts_out.rigid_contact_shape0,
-                contacts_out.rigid_contact_point0,
-                model.shape_body,
-                model.body_com,
-                state.body_q,
-            ],
-            outputs=[contacts_out_force],
-            device=model.device,
-        )
+    Args:
+        model: The model providing ``shape_body``.
+        contacts: The Newton contacts to update in place.
+        body_q_from: Body poses at which the contacts were detected.
+        body_q_to: Body poses in which to express the contacts.
+    """
+    if contacts.rigid_contact_max == 0:
+        return
+    wp.launch(
+        kernel=_rebase_newton_contacts,
+        dim=contacts.rigid_contact_max,
+        inputs=[
+            contacts.rigid_contact_count,
+            contacts.rigid_contact_shape0,
+            contacts.rigid_contact_shape1,
+            model.shape_body,
+            body_q_from,
+            body_q_to,
+        ],
+        outputs=[
+            contacts.rigid_contact_point0,
+            contacts.rigid_contact_point1,
+            contacts.rigid_contact_offset0,
+            contacts.rigid_contact_offset1,
+        ],
+        device=model.device,
+    )

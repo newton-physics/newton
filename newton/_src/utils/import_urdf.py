@@ -814,6 +814,7 @@ def parse_urdf(
         builder.joint_q[start + 4] = xform.q[1]
         builder.joint_q[start + 5] = xform.q[2]
         builder.joint_q[start + 6] = xform.q[3]
+        builder.joint_target_q[start : start + 7] = builder.joint_q[start : start + 7]
     else:
         # Fixed joint to world or to parent_body
         # When parent_body is set, xform is interpreted as relative to the parent body
@@ -973,10 +974,10 @@ def parse_urdf(
                 continue
 
             # The composed relation uses URDF units. Convert it to the imported joint coordinates.
-            follower_scale = scale if joint["type"] == "prismatic" else 1.0
-            reference_scale = scale if joints_by_name[mimic_target_name]["type"] == "prismatic" else 1.0
+            follower_scale = scale if joint["type"] in ("prismatic", "planar") else 1.0
+            reference_scale = scale if joints_by_name[mimic_target_name]["type"] in ("prismatic", "planar") else 1.0
             if reference_scale == 0.0:
-                raise ValueError("URDF scale must be nonzero for a prismatic mimic reference.")
+                raise ValueError("URDF scale must be nonzero for a prismatic or planar mimic reference.")
             builder.set_joint_mimic(
                 joint=follower_idx,
                 reference_joint=joint_name_to_idx[mimic_target_name],

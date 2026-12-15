@@ -24,6 +24,7 @@ import newton
 import newton.utils
 from newton import ModelBuilder, NewtonDeprecationWarning
 from newton._src.geometry.utils import transform_points
+from newton._src.sim.builder import _ARRAY_BACKED_ATTRIBUTE_DTYPES, _ARRAY_BACKED_ATTRIBUTES_BY_FREQUENCY
 from newton._src.solvers.coupled.model_view import ModelView
 from newton._src.solvers.mujoco.equality import _add_equality_constraint
 from newton._src.viewer.viewer_file import depointer_as_key, pointer_as_key, transfer_to_model
@@ -337,6 +338,59 @@ class TestModelAttributeSpecs(unittest.TestCase):
         ):
             with self.subTest(attribute=name):
                 self.assertEqual(model.get_attribute_frequency(name), expected_frequency)
+
+    def test_finalize_converts_array_backed_attributes(self):
+        """Finalize array-backed attributes to their dtypes, with gradients only for differentiable ones."""
+        builder = ModelBuilder()
+        builder.add_cloth_grid(
+            pos=wp.vec3(0.0, 0.0, 1.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=2,
+            dim_y=2,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+            add_springs=True,
+        )
+        builder.add_soft_grid(
+            pos=wp.vec3(1.0, 0.0, 1.0),
+            rot=wp.quat_identity(),
+            vel=wp.vec3(0.0),
+            dim_x=1,
+            dim_y=1,
+            dim_z=1,
+            cell_x=0.1,
+            cell_y=0.1,
+            cell_z=0.1,
+            density=100.0,
+            k_mu=1.0e3,
+            k_lambda=1.0e3,
+            k_damp=0.0,
+        )
+        body = builder.add_link()
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        joint = builder.add_joint_revolute(-1, body, axis=(0.0, 1.0, 0.0))
+        builder.add_articulation([joint])
+        model = builder.finalize(device="cpu", requires_grad=True)
+
+        conversions = {
+            name: (dtype, differentiable)
+            for entries in _ARRAY_BACKED_ATTRIBUTES_BY_FREQUENCY.values()
+            for name, dtype, differentiable in entries
+        }
+        self.assertEqual(set(conversions), set(_ARRAY_BACKED_ATTRIBUTE_DTYPES))
+        for name, (dtype, differentiable) in conversions.items():
+            with self.subTest(attribute=name):
+                array = getattr(model, name)
+                self.assertIsNotNone(array)
+                self.assertEqual(array.dtype, dtype)
+                self.assertEqual(array.requires_grad, differentiable)
+        # Display colors opt out of gradients.
+        for name in ("shape_color", "tri_opacity"):
+            self.assertFalse(getattr(model, name).requires_grad)
+        self.assertTrue(model.body_q.requires_grad)
+        self.assertFalse(model.joint_parent.requires_grad)
 
 
 class TestParallelJointWarning(unittest.TestCase):
@@ -1527,15 +1581,19 @@ class TestModelMesh(unittest.TestCase):
 
     @requires("scipy")
     def test_mesh_approximation_empty_convex_decomposition_reaches_bounding_box_fallback(self):
-        """Reach the bounding-box fallback when an empty decomposition is followed by a hull failure."""
+        """Recover an oriented box when a failed remesh can still be bounded by an unrestricted hull."""
 
-        mesh = newton.Mesh.create_box(
+        box = newton.Mesh.create_box(
             1.0,
+            2.0,
+            3.0,
             duplicate_vertices=False,
             compute_normals=False,
             compute_uvs=False,
             compute_inertia=False,
         )
+        pose = wp.transform(wp.vec3(), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), wp.pi / 4.0))
+        mesh = newton.Mesh(transform_points(box.vertices, pose), box.indices, compute_inertia=False)
         for method in ("coacd", "vhacd"):
             with self.subTest(method=method):
                 builder = ModelBuilder()
@@ -1555,6 +1613,7 @@ class TestModelMesh(unittest.TestCase):
                 self.assertEqual(remeshed, {shape})
                 self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
                 self.assertIsNone(builder.shape_source[shape])
+                np.testing.assert_allclose(np.sort(builder.shape_scale[shape]), [1.0, 2.0, 3.0], rtol=1e-5)
 
     @requires("scipy")
     def test_mesh_approximation_ignores_non_mesh_shapes(self):
@@ -1574,21 +1633,38 @@ class TestModelMesh(unittest.TestCase):
         self.assertEqual(builder.shape_type[box_prim], newton.GeoType.BOX)
         self.assertEqual(builder.shape_type[mesh_shape], newton.GeoType.BOX)
 
-    @requires("scipy")
-    def test_mesh_approximation_convex_hull_failure_falls_back_to_bounding_box(self):
-        builder = ModelBuilder()
+    def test_mesh_approximation_falls_back_to_bounding_box_without_scipy(self):
+        """Bound the scaled vertices when both remeshing and the oriented fit lack a backend."""
         box = newton.Mesh.create_box(
             1.0, 1.0, 1.0, duplicate_vertices=False, compute_normals=False, compute_uvs=False, compute_inertia=False
         )
-        shape = builder.add_shape_mesh(body=-1, mesh=box)
+        builder = ModelBuilder()
         with (
-            mock.patch("newton._src.sim.builder.remesh_mesh", side_effect=RuntimeError("qhull failed")),
-            warnings.catch_warnings(),
+            patch_sys_module("scipy.spatial", None),
+            patch_sys_module("fast_simplification", None),
+            patch_sys_module("alphashape", None),
         ):
-            warnings.simplefilter("ignore")
-            builder.approximate_meshes(method="convex_hull", shape_indices=[shape])
-        self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
-        self.assertIsNone(builder.shape_source[shape])
+            shape = builder.add_shape_mesh(body=-1, mesh=box)
+            with self.assertRaises(ModuleNotFoundError):
+                builder.approximate_meshes("bounding_box", shape_indices=[shape])
+
+            for method in ("convex_hull", "quadratic", "alphashape"):
+                with self.subTest(method=method):
+                    shape = builder.add_shape_mesh(body=-1, mesh=box, scale=(2.0, 3.0, 4.0))
+                    with self.assertRaisesRegex(RuntimeError, method):
+                        builder.approximate_meshes(method, shape_indices=[shape], raise_on_failure=True)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", newton.NewtonWarning)
+                        remeshed = builder.approximate_meshes(method, shape_indices=[shape])
+                    self.assertEqual([w.category for w in caught], [newton.NewtonWarning] * 2)
+                    self.assertIn("Falling back to bounding_box", str(caught[0].message))
+                    self.assertRegex(str(caught[1].message), r"convex hull.*scipy\.spatial.*axis-aligned box")
+                    self.assertEqual(caught[1].filename, __file__)
+                    self.assertEqual(remeshed, {shape})
+                    self.assertEqual(builder.shape_type[shape], newton.GeoType.BOX)
+                    self.assertIsNone(builder.shape_source[shape])
+                    np.testing.assert_allclose(builder.shape_scale[shape], [2.0, 3.0, 4.0])
+                    np.testing.assert_allclose(builder.shape_transform[shape], wp.transform_identity())
 
     def test_mesh_approximation_convex_decomposition_preserves_visual_properties(self):
         builder = ModelBuilder()
@@ -3009,11 +3085,13 @@ class TestModelJoints(unittest.TestCase):
             np.array(expected_joint_q),
             tol=1.0e-6,
         )
+        assert_np_equal(np.array(builder.joint_target_q), np.array(builder.joint_q), tol=1.0e-6)
 
         model = builder.finalize()
         state = model.state()
         newton.eval_fk(model, state.joint_q, state.joint_qd, state)
         assert_np_equal(state.body_q.numpy()[child], np.array(child_body_xform), tol=1.0e-5)
+        assert_np_equal(model.control().joint_target_q.numpy(), model.joint_q.numpy(), tol=1.0e-6)
 
     def test_joint_target_q_qd_shape_with_free_and_ball_joints(self):
         """Match position targets to coordinates and velocity targets to DOFs.
@@ -4502,6 +4580,89 @@ class TestParticleInputTypes(unittest.TestCase):
 
 
 class TestModelWorld(unittest.TestCase):
+    def test_material_ids_allocate_on_first_assignment(self):
+        """Keep shape material IDs implicit until a shape acquires a material."""
+        template = newton.ModelBuilder()
+        template.add_shape_sphere(-1, radius=0.1)
+        scene = newton.ModelBuilder()
+        scene.replicate(template, copy_count=3)
+        material = scene.add_material("surface")
+
+        self.assertIsNone(template._shape_material_id)
+        self.assertIsNone(scene._shape_material_id)
+        self.assertIsNone(scene.finalize(device="cpu").shape_material_id)
+        # Configured pairs allocate IDs so that solver pair lookups have an array to read.
+        paired = newton.ModelBuilder()
+        paired.add_builder(scene)
+        paired.set_material_pair("surface", "surface", mu=0.1)
+        np.testing.assert_array_equal(paired.finalize(device="cpu").shape_material_id.numpy(), [-1, -1, -1])
+
+        scene.add_shape_sphere(-1, radius=0.1, cfg=scene.ShapeConfig(material_id=material))
+        scene.add_shape_sphere(-1, radius=0.1)
+        model = scene.finalize(device="cpu")
+        np.testing.assert_array_equal(model.shape_material_id.numpy(), [-1, -1, -1, material, -1])
+        self.assertIsNone(model.material_pair_values)
+
+    def test_material_pair_registry_reused_across_builder_copies(self):
+        """Resolve same-source pairs consistently across batched, sequential, and multi-world copies."""
+        template = newton.ModelBuilder()
+        material = template.add_material("surface")
+        template.set_material_pair(material, material, mu=0.25)
+        template.add_shape_sphere(-1, radius=0.1, cfg=template.ShapeConfig(material_id=material))
+
+        for separate_worlds in (False, True):
+            with self.subTest(separate_worlds=separate_worlds):
+                sequential = newton.ModelBuilder()
+                sequential.add_material("surface")
+                for _ in range(4):
+                    if separate_worlds:
+                        fresh = newton.ModelBuilder()
+                        fresh_id = fresh.add_material("surface")
+                        fresh.set_material_pair(fresh_id, fresh_id, mu=0.25)
+                        fresh.add_shape_sphere(-1, radius=0.1, cfg=fresh.ShapeConfig(material_id=fresh_id))
+                        sequential.add_world(fresh)
+                    else:
+                        sequential.add_builder(template)
+                batched = newton.ModelBuilder()
+                batched.add_material("surface")
+                batched.replicate(template, copy_count=4, separate_worlds=separate_worlds)
+                actual = sequential.finalize(device="cpu", material_pairs_per_world=True)
+                expected = batched.finalize(device="cpu", material_pairs_per_world=True)
+                self.assertEqual(actual.material_names, ("surface",))
+                np.testing.assert_array_equal(actual.shape_material_id.numpy(), [0, 0, 0, 0])
+                first, second = actual.shape_material_id.numpy()[:2]
+                self.assertEqual(actual.get_material_pair_index(first, second), 0)
+                self.assertEqual(actual.get_material_pair_index(0, first), 0)
+                self.assertEqual(actual.material_pair_values.shape, (4 if separate_worlds else 1, 1))
+                np.testing.assert_array_equal(
+                    actual.material_pair_values.numpy(), expected.material_pair_values.numpy()
+                )
+
+        scene = newton.ModelBuilder()
+        scene.add_builder(template)
+        template.set_material_pair(material, material, mu=0.75)
+        # Different values for a merged named pair usually indicate a name clash.
+        with self.assertWarnsRegex(newton.NewtonWarning, r"\('surface', 'surface'\)"):
+            scene.add_builder(template)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            scene.add_builder(template)
+        other = newton.ModelBuilder()
+        other.add_material("unused")
+        other_material = other.add_material("surface")
+        other.set_material_pair("surface", "surface", mu=0.75)
+        other.add_shape_sphere(-1, radius=0.1, cfg=other.ShapeConfig(material_id=other_material))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", newton.NewtonWarning)
+            scene.add_builder(other)
+        model = scene.finalize(device="cpu")
+        np.testing.assert_array_equal(model.shape_material_id.numpy(), [0, 0, 0, 0])
+        np.testing.assert_array_equal(model.material_pair_values.numpy()["mu"], [[0.75]])
+        self.assertEqual(model.get_material_pair_index("surface", "surface"), 0)
+        self.assertEqual(model.get_material_pair_index("surface", "unused"), -1)
+        self.assertEqual(model.get_material_pair_index("unknown", "surface"), -1)
+        self.assertEqual(scene.add_material("surface"), 0)
+
     def test_add_world_with_open_edges(self):
         builder = ModelBuilder()
 

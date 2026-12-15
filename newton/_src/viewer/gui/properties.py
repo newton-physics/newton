@@ -673,7 +673,7 @@ class PropertyInspector:
         act = actuators[index]
         with w.group("Actuator") as opened:
             if opened:
-                w.text_value("Drive", type(act.drive).__name__)
+                w.text_value("Control", type(act.control).__name__)
                 w.number("Actuators", act.num_actuators, integer=True)
                 if act.motor is not None:
                     w.text_value("Motor", type(act.motor).__name__)

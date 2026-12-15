@@ -32,9 +32,10 @@ from ..geometry.contact_reduction_body_pairs import (
     build_group_reduction_config,
     build_reduction_groups,
 )
-from ..geometry.contact_reduction_global import CONTACT_ID_BITS, MAX_GROUP_ID
+from ..geometry.contact_reduction_global import MAX_DETERMINISTIC_CONTACTS, MAX_GROUP_ID
 from ..geometry.contact_sort import ContactSorter
 from ..geometry.flags import MeshProperties, ShapeFlags
+from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
 from ..geometry.narrow_phase import NarrowPhase, _PipelineNarrowPhase
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
@@ -60,6 +61,7 @@ from ..geometry.tri_mesh_collision import TriMeshCollisionDetector
 from ..geometry.types import GeoType
 from ..geometry.utils import WARP_DETERMINISM_OFF, resolve_deterministic_mode
 from ..sim.contacts import GENERATION_SENTINEL, Contacts
+from ..sim.enums import BodyFlags
 from ..sim.model import Model
 from ..sim.shape_contact_pairs import (
     _shape_contact_pair_broad_phase_topology,
@@ -67,8 +69,10 @@ from ..sim.shape_contact_pairs import (
     _shape_contact_pair_counts,
     _shape_contact_pair_override,
     _shape_contact_pair_sums_per_shape,
+    _shape_contact_pair_topology,
 )
 from ..sim.state import State
+from ..utils.deprecation import warn_deprecation
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
 # option, which rejects some of them.
@@ -103,10 +107,8 @@ class _VariantOptions:
     """
 
     shape_count: int
-    row_shapes: np.ndarray
-    """Variant row of each option."""
-    variant_shapes: np.ndarray
-    """Variant shape of each option."""
+    set_options: list[tuple[np.ndarray, np.ndarray, np.ndarray]]
+    """Per variant set, its bodies' first rows and each option's row offset and variant shape."""
     variant_types: np.ndarray
     """Shape type of each variant shape."""
     variant_collides: np.ndarray
@@ -117,7 +119,8 @@ class _VariantOptions:
     def any(self, variant_mask: np.ndarray) -> np.ndarray:
         """Per shape, whether it is a variant row that can hold a variant shape in ``variant_mask``."""
         mask = np.zeros(self.shape_count, dtype=bool)
-        mask[self.row_shapes[variant_mask[self.variant_shapes]]] = True
+        for row_starts, offsets, options in self.set_options:
+            mask[row_starts[:, None] + np.unique(offsets[variant_mask[options]])] = True
         return mask
 
     def may_be(self, shape_types: np.ndarray, types: tuple[int, ...], colliding_only: bool = True) -> np.ndarray:
@@ -130,18 +133,23 @@ class _VariantOptions:
     def reachable(self, shape_mask: np.ndarray) -> np.ndarray:
         """Per variant shape, whether a variant row in ``shape_mask`` can hold it."""
         mask = np.zeros(len(self.variant_types), dtype=bool)
-        mask[self.variant_shapes[shape_mask[self.row_shapes]]] = True
+        for row_starts, offsets, options in self.set_options:
+            offset_values, option_offset = np.unique(offsets, return_inverse=True)
+            offset_in_mask = shape_mask[row_starts[:, None] + offset_values].any(axis=0)
+            mask[options[offset_in_mask[option_offset]]] = True
         return mask
 
     def type_bits(self) -> tuple[np.ndarray, np.ndarray]:
         """Variant rows and, for each, a bit per type of the colliding variant shapes it can hold."""
         bits = np.zeros(self.shape_count, dtype=np.int64)
-        option_bits = np.where(
-            self.variant_collides[self.variant_shapes],
-            np.left_shift(1, self.variant_types[self.variant_shapes].astype(np.int64)),
-            0,
-        )
-        np.bitwise_or.at(bits, self.row_shapes, option_bits)
+        for row_starts, offsets, options in self.set_options:
+            option_bits = np.where(
+                self.variant_collides[options], np.left_shift(1, self.variant_types[options].astype(np.int64)), 0
+            )
+            offset_values, option_offset = np.unique(offsets, return_inverse=True)
+            offset_bits = np.zeros(len(offset_values), dtype=np.int64)
+            np.bitwise_or.at(offset_bits, option_offset, option_bits)
+            bits[row_starts[:, None] + offset_values] |= offset_bits
         rows = np.flatnonzero(self.row_mask)
         return rows, bits[rows]
 
@@ -150,14 +158,14 @@ def _variant_options(model: Model) -> _VariantOptions | None:
     """The variant shapes the model's variant rows can hold, or ``None`` without variant rows."""
     if not model._has_variant_rows:
         return None
-    row_shapes, variant_shapes = model._variant_row_options()
+    set_options = model._variant_set_options()
     row_mask = np.zeros(model.shape_count, dtype=bool)
-    row_mask[row_shapes] = True
+    for row_starts, offsets, _options in set_options:
+        row_mask[row_starts[:, None] + np.unique(offsets)] = True
     geometry = model._variant_shape_geometry
     return _VariantOptions(
         shape_count=model.shape_count,
-        row_shapes=row_shapes,
-        variant_shapes=variant_shapes,
+        set_options=set_options,
         variant_types=geometry["shape_type"].numpy(),
         variant_collides=(geometry["shape_flags"].numpy() & int(ShapeFlags.COLLIDE_SHAPES)) != 0,
         row_mask=row_mask,
@@ -376,7 +384,7 @@ def _mesh_surface_velocity(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
 ) -> wp.vec3:
     """Interpolate a mesh shape's local surface velocity at a world-space point."""
@@ -384,7 +392,7 @@ def _mesh_surface_velocity(
         return wp.vec3(0.0)
 
     mesh_id = shape_source_ptr[shape]
-    if mesh_id == wp.uint64(0):
+    if not mesh_id:
         return wp.vec3(0.0)
 
     scale = shape_scale[shape]
@@ -410,7 +418,7 @@ def eval_rigid_contact_surface_velocities(
     shape_type: wp.array[int],
     shape_scale: wp.array[wp.vec3],
     shape_transform: wp.array[wp.transform],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     shape_mesh_properties: wp.array[int],
     contact_surface_velocity: wp.array[wp.vec3],
 ):
@@ -473,7 +481,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
         shape_collision_radius: wp.array[float],
-        shape_source_ptr: wp.array[wp.uint64],
+        shape_source_ptr: wp.array[wp.handle],
         shape_margin: wp.array[float],
         shape_gap: wp.array[float],
         shape_collision_aabb_lower: wp.array[wp.vec3],
@@ -656,6 +664,8 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             # so we only need to handle the rotation here.
             local_lo = shape_collision_aabb_lower[shape_id]
             local_hi = shape_collision_aabb_upper[shape_id]
+            if geo_type == GeoType.HFIELD:
+                local_lo[2] -= HEIGHTFIELD_RECOVERY_DEPTH
             # Pad rounded gap and margin sums before adding them to the bounds.
             rounding = (wp.abs(shape_gap[shape_id]) + wp.abs(margin)) * (2.0 * 1.1920928955078125e-7)
             margin_vec = wp.vec3(effective_gap + rounding)
@@ -690,7 +700,7 @@ def _create_shape_aabb_kernel(tight_tetrahedra: bool = False) -> wp.Kernel:
             shape_data.auxiliary = wp.vec3(0.0, 0.0, 0.0)
             shape_data.center = wp.vec3(0.0, 0.0, 0.0)
 
-            # For CONVEX_MESH, pack the mesh pointer
+            # For CONVEX_MESH, pack the mesh ID.
             if geo_type == GeoType.CONVEX_MESH:
                 shape_data.auxiliary = pack_mesh_ptr(shape_source_ptr[shape_id])
 
@@ -939,13 +949,28 @@ def _estimate_rigid_contact_details(model: Model) -> _RigidContactCountEstimate:
     )
 
 
-def _estimate_rigid_contact_from_pair_caps(
-    model: Model,
+@dataclasses.dataclass(frozen=True)
+class _RigidContactPairCaps:
+    """Per-pair contact caps and spatial-locality budgets, global pairs (slot zero) first, then each world."""
+
+    pairs: np.ndarray
+    """Number of contact pairs per slot."""
+    contacts: np.ndarray
+    """Sum of the per-pair contact caps per slot."""
+    locality: np.ndarray
+    """Per-pair caps of the plane pairs plus the neighbor budget of the non-plane shapes, per slot."""
+    routed_mask: np.ndarray
+    mesh_mask: np.ndarray
+    plane_mask: np.ndarray
+
+
+def _rigid_contact_pair_caps(
+    model: Model | ModelView,
     shape_types: np.ndarray,
     variant_options: _VariantOptions | None,
     colliding_mask: np.ndarray,
-) -> _RigidContactCountEstimate:
-    """Sum the per-pair contact caps over the model's contact pairs, capped by a spatial-locality budget."""
+) -> _RigidContactPairCaps:
+    """Sum the per-pair contact caps and the spatial-locality budget of the contact pairs of each slot."""
     shape_count = len(shape_types)
     _, supplied_pairs = _shape_contact_pair_override(model)
     supplied = supplied_pairs is not None
@@ -971,10 +996,10 @@ def _estimate_rigid_contact_from_pair_caps(
     )
 
     def count(mask):
-        return _shape_contact_pair_count_for_mask(model, mask)
+        return _shape_contact_pair_counts(model, shape_mask=mask).astype(np.int64)
 
     def pair_caps(within):
-        """Count the pairs with both shapes in ``within`` and sum their per-pair caps."""
+        """Count the pairs with both shapes in ``within`` and sum their per-pair caps, per slot."""
         pairs = count(within)
         # Pairs of two hydroelastic shapes take the hydroelastic path; other mesh-involved pairs are reduced.
         hydro = count(within & hydro_mask)
@@ -987,28 +1012,52 @@ def _estimate_rigid_contact_from_pair_caps(
         caps = convex * _CONVEX_PAIR_MAX_CONTACTS + mesh * _MESH_PAIR_MAX_CONTACTS + hydro * _HYDRO_PAIR_MAX_CONTACTS
         return pairs, caps
 
-    total_pairs, pair_contacts = pair_caps(np.ones(shape_count, dtype=bool))
+    pairs, pair_contacts = pair_caps(np.ones(shape_count, dtype=bool))
 
     # Dense pair graphs grow quadratically while a shape only touches a few neighbors at once. Plane pairs keep
     # their caps, since a ground plane can touch every shape on it; each non-plane shape gets
     # _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE neighbors at its own cap, halved because a pair has two shapes.
+    # A global shape's budget counts toward the global slot.
     plane_shape = shape_types == int(GeoType.PLANE)
-    nonplane_pairs, nonplane_pair_contacts = pair_caps(~plane_shape)
-    nonplane_locality = 0
-    if nonplane_pairs > 0:
-        active = routed_mask & ~plane_shape
-        shape_cap = np.full(int(np.count_nonzero(active)), _CONVEX_PAIR_MAX_CONTACTS, dtype=np.int64)
-        shape_cap[(mesh_mask | sdf_edge_mask)[active]] = _MESH_PAIR_MAX_CONTACTS
-        shape_cap[hydro_mask[active]] = _HYDRO_PAIR_MAX_CONTACTS
-        nonplane_locality = int(shape_cap.sum()) * _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE // 2
-    locality_cap = pair_contacts - nonplane_pair_contacts + nonplane_locality
+    _, nonplane_pair_contacts = pair_caps(~plane_shape)
+    shape_cap = np.full(shape_count, _CONVEX_PAIR_MAX_CONTACTS, dtype=np.int64)
+    shape_cap[mesh_mask | sdf_edge_mask] = _MESH_PAIR_MAX_CONTACTS
+    shape_cap[hydro_mask] = _HYDRO_PAIR_MAX_CONTACTS
+    active = routed_mask & ~plane_shape
+    slot_count = len(pairs)
+    # Bin by the worlds the pair counts use.
+    shape_world = model.shape_world.numpy() if supplied else _shape_contact_pair_topology(model).shape_world
+    shape_slot = np.clip(shape_world[:shape_count].astype(np.int64) + 1, 0, slot_count - 1)
+    shape_budget = np.bincount(shape_slot[active], weights=shape_cap[active], minlength=slot_count)[:slot_count]
+    nonplane_locality = shape_budget.astype(np.int64) * _RIGID_CONTACT_MAX_NEIGHBORS_PER_SHAPE // 2
+    return _RigidContactPairCaps(
+        pairs=pairs,
+        contacts=pair_contacts,
+        locality=pair_contacts - nonplane_pair_contacts + nonplane_locality,
+        routed_mask=routed_mask,
+        mesh_mask=mesh_mask,
+        plane_mask=plane_shape,
+    )
 
+
+def _estimate_rigid_contact_from_pair_caps(
+    model: Model,
+    shape_types: np.ndarray,
+    variant_options: _VariantOptions | None,
+    colliding_mask: np.ndarray,
+) -> _RigidContactCountEstimate:
+    """Sum the per-pair contact caps over the model's contact pairs, capped by a spatial-locality budget."""
+    caps = _rigid_contact_pair_caps(model, shape_types, variant_options, colliding_mask)
+    total_pairs = int(caps.pairs.sum())
+    pair_contacts = int(caps.contacts.sum())
+    locality_cap = int(caps.locality.sum())
     total_contacts = min(pair_contacts, locality_cap)
     source = "pair caps" if pair_contacts <= locality_cap else "pair locality"
     if total_contacts < _RIGID_CONTACT_MIN_CAPACITY:
         source = "minimum"
-    plane_count = int(np.count_nonzero(routed_mask & plane_shape))
-    mesh_count = int(np.count_nonzero(mesh_mask))
+    routed_mask = caps.routed_mask
+    plane_count = int(np.count_nonzero(routed_mask & caps.plane_mask))
+    mesh_count = int(np.count_nonzero(caps.mesh_mask))
     return _RigidContactCountEstimate(
         capacity=max(_RIGID_CONTACT_MIN_CAPACITY, total_contacts),
         world_count=int(getattr(model, "world_count", 0) or 0),
@@ -1079,6 +1128,38 @@ def _estimate_rigid_contact_max_per_world(model: Model | ModelView, rigid_contac
         return 0
     contacts = _estimate_rigid_contacts_per_pair_world(model)
     return min(rigid_contact_max, int(contacts[0] + np.max(contacts[1:], initial=0)))
+
+
+def _estimate_rigid_contact_upper_bound_per_world(
+    model: Model | ModelView, *, fold_globals: bool = False
+) -> np.ndarray:
+    """Bound the contacts of the shape pairs of each world, global pairs (slot zero) first.
+
+    Applies the per-pair caps and the spatial-locality budget of the automatic
+    :attr:`CollisionPipeline.rigid_contact_max` to each world separately. The
+    entries therefore sum to at most that capacity. Where the locality budget
+    binds, an entry is an estimate rather than a bound.
+
+    Args:
+        model: The simulation model.
+        fold_globals: Count the global pairs, and the locality budget of the
+            global shapes, toward every world. Each entry then covers the pairs
+            between its world and the global shapes, but the entries no longer
+            sum to at most the automatic capacity.
+
+    Returns:
+        Contacts of the global pairs, then of each world, shape ``(world_count + 1,)``,
+        or of each world with ``fold_globals``, shape ``(world_count,)``.
+    """
+    world_count = int(getattr(model, "world_count", 0) or 0)
+    if getattr(model, "shape_type", None) is None or model.shape_contact_pair_count == 0:
+        return np.zeros(world_count if fold_globals else world_count + 1, dtype=np.int64)
+    shape_types = model.shape_type.numpy()
+    colliding_mask = _shape_collide_mask(model, len(shape_types))
+    caps = _rigid_contact_pair_caps(model, shape_types, _variant_options(model), colliding_mask)
+    if fold_globals:
+        return np.minimum(caps.contacts[0] + caps.contacts[1:], caps.locality[0] + caps.locality[1:])
+    return np.minimum(caps.contacts, caps.locality)
 
 
 def _estimate_rigid_contacts_per_pair_world(
@@ -1324,8 +1405,8 @@ def _resolve_auto_triangle_pairs(
 ) -> int:
     """Apply route limits to an automatic estimate and warn about clipping or large allocations."""
     capacity = estimate.capacity
-    # Deterministic reduction packs reducer buffer indices into CONTACT_ID_BITS.
-    packing_limit = (1 << int(CONTACT_ID_BITS)) - 1
+    # Deterministic reduction packs reducer buffer indices into at most MAX_CONTACT_ID_BITS.
+    packing_limit = MAX_DETERMINISTIC_CONTACTS
     if has_reducer and deterministic and capacity > packing_limit:
         warnings.warn(
             f"CollisionPipeline estimated max_triangle_pairs={capacity:,} but deterministic contact reduction "
@@ -1768,6 +1849,38 @@ def _warn_full_surface_fallbacks(model: Model, capable: np.ndarray) -> None:
     )
 
 
+def _immovable_shapes(model: Model) -> np.ndarray | None:
+    """Return the mask of static and kinematic shapes, or ``None`` when no shape is kinematic."""
+    shape_body = model.shape_body.numpy()
+    attached = shape_body >= 0
+    kinematic = np.zeros(len(shape_body), dtype=bool)
+    if model.body_count:
+        kinematic[attached] = (model.body_flags.numpy()[shape_body[attached]] & int(BodyFlags.KINEMATIC)) != 0
+    return kinematic | ~attached if kinematic.any() else None
+
+
+def _immovable_shape_pair_count(
+    model: Model,
+    immovable: np.ndarray,
+    shape_pairs: np.ndarray | None,
+    broad_phase: BroadPhaseAllPairs | BroadPhaseSAP | None,
+) -> int:
+    """Count the pairs of two ``immovable`` shapes in the host list ``shape_pairs``, or that NXN and SAP test."""
+    if shape_pairs is None:
+        # The broad phases read collision groups and flags as they are now, not as finalized.
+        shape_flags = model.shape_flags.numpy()
+        if broad_phase is not None:
+            # A supplied broad phase tests the shapes it was built with, whatever the model's flags are.
+            shape_flags = np.zeros_like(shape_flags)
+            shape_flags[broad_phase.world_index_map.numpy()] = int(ShapeFlags.COLLIDE_SHAPES)
+        topology = _shape_contact_pair_broad_phase_topology(model, shape_flags=shape_flags)
+        return int(topology.count_pairs(immovable).sum())
+    first, second = shape_pairs.T
+    shape_body = model.shape_body.numpy()
+    both_immovable = immovable[first] & immovable[second] & (shape_body[first] != shape_body[second])
+    return int(np.count_nonzero(both_immovable))
+
+
 class CollisionPipeline:
     """
     Full-featured collision pipeline with GJK/MPR narrow phase and pluggable broad phase.
@@ -1868,7 +1981,7 @@ class CollisionPipeline:
         rigid_contact_max: int | None = None,
         max_triangle_pairs: int | None = None,
         shape_pairs_filtered: wp.array[wp.vec2i] | None = None,
-        include_static_kinematic_pairs: bool = True,
+        include_static_kinematic_pairs: bool | None = None,
         soft_contact_max: int | None = None,
         soft_contact_gap: float | None = None,
         enable_rigid_soft_full_surface_contact: bool = False,
@@ -1931,10 +2044,11 @@ class CollisionPipeline:
                 The estimate never falls below 1,000,000 and warns when its
                 buffers require at least 256 MiB. With deterministic contact
                 reduction (``deterministic=RUN_TO_RUN`` or contact matching) it is
-                limited to ``2**20 - 1`` and warns when that drops part of the
-                estimate. It is a heuristic that assumes small contact patches,
-                so dense meshes under convex shapes may still need an explicit
-                value. Ignored when ``narrow_phase`` is provided.
+                limited to ``2**24 - 1`` (16,777,215), the largest buffer that the
+                24-bit contact IDs of the deterministic packing can index, and warns
+                when that drops part of the estimate. It is a heuristic that assumes
+                small contact patches, so dense meshes under convex shapes may still
+                need an explicit value. Ignored when ``narrow_phase`` is provided.
             contact_reduction_hashtable_size_factor: Multiplier applied to
                 ``max_triangle_pairs`` when allocating the global contact
                 reduction hashtable. Increase this if hashtable fill/failure
@@ -1985,8 +2099,13 @@ class CollisionPipeline:
                 and specialize internal buffers at construction, so do not modify or resize the
                 array while the pipeline is in use. Rebuild the pipeline after changing the pairs.
             include_static_kinematic_pairs: Whether to generate contacts for static-kinematic and
-                kinematic-kinematic pairs. Set to ``False`` to filter those pairs. Static-static pairs are
-                always filtered. Defaults to ``True`` for backward compatibility.
+                kinematic-kinematic pairs, which contacts cannot move. Set to ``False`` to filter
+                those pairs. Static-static pairs are always filtered. ``None`` (default) generates them.
+
+                .. deprecated:: 1.9
+                    Omitting the argument is deprecated for a model that has such pairs when the
+                    pipeline is constructed: the default will change to ``False``. Pass ``True``
+                    to keep their contacts.
             sdf_hydroelastic_config: Configuration for hydroelastic collision
                 handling. Defaults to None.
             shape_pairs_max: Override for the broad-phase candidate-pair
@@ -2189,10 +2308,15 @@ class CollisionPipeline:
         self.reduce_contacts = reduce_contacts
         self._body_pair_reduction = body_pair_reduction
         self.requires_grad = requires_grad
-        self.include_static_kinematic_pairs = include_static_kinematic_pairs
+        self.include_static_kinematic_pairs = include_static_kinematic_pairs is None or include_static_kinematic_pairs
         self.speculative_contact_gap_max = speculative_contact_gap_max
         self._speculative_enabled = speculative_contact_gap_max is not None
         contact_writer = write_contact_speculative if self._speculative_enabled else write_contact
+
+        # Host copy of the explicit pair list, read at most once during setup.
+        explicit_pairs_host = None
+        # None unless include_static_kinematic_pairs is omitted and a shape is kinematic.
+        immovable_shapes = _immovable_shapes(model) if include_static_kinematic_pairs is None else None
 
         unit_scale_sdf_shapes = None
         if using_expert_components:
@@ -2223,7 +2347,13 @@ class CollisionPipeline:
                 self.shape_pairs_max = len(shape_pairs_filtered)
                 self.shape_pairs_excluded = None
                 self.shape_pairs_excluded_count = 0
-                self.broad_phase._warn_large_pair_count(shape_pairs_filtered, shape_world, model.world_count)
+                if immovable_shapes is not None:
+                    explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
+                self.broad_phase._warn_large_pair_count(
+                    shape_pairs_filtered if explicit_pairs_host is None else explicit_pairs_host,
+                    shape_world,
+                    model.world_count,
+                )
             else:
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _compute_per_world_shape_pairs_max(model)
@@ -2252,8 +2382,6 @@ class CollisionPipeline:
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
         else:
             self.broad_phase_mode = mode_from_broad_phase if mode_from_broad_phase is not None else "explicit"
-            # Host copy of the explicit pair list, read at most once during setup.
-            explicit_pairs_host = None
 
             if self.broad_phase_mode == "explicit":
                 if shape_pairs_filtered is None:
@@ -2335,6 +2463,7 @@ class CollisionPipeline:
             tetrahedron_separation = False
             mesh_sdf_texture_only = False
             mesh_sdf_identity_scale_only = False
+            mesh_sdf_max_edges = None
             max_mesh_mesh_pairs = self.shape_pairs_max
             max_mesh_plane_pairs = self.shape_pairs_max
             if hasattr(model, "shape_type") and model.shape_type is not None:
@@ -2416,6 +2545,7 @@ class CollisionPipeline:
                         (route_types != int(GeoType.HFIELD))
                         & ((route_types == int(GeoType.MESH)) | (shape_edge_range[:, 1] > 0))
                     )
+                    mesh_sdf_max_edges = int(shape_edge_range[mesh_sdf_shapes, 1].max(initial=0))
                     coarse_textures = getattr(model, "_texture_sdf_coarse_textures", None)
                     if coarse_textures is not None and len(coarse_textures) > 0:
                         has_texture_sdf = np.array(
@@ -2628,6 +2758,7 @@ class CollisionPipeline:
                 candidate_pair_work_estimate=candidate_pair_work_estimate,
                 mesh_sdf_identity_scale_only=mesh_sdf_identity_scale_only,
                 mesh_sdf_texture_only=mesh_sdf_texture_only,
+                _mesh_sdf_max_edges=mesh_sdf_max_edges,
                 sdf_texture_paired_samples=model._sdf_texture_paired_samples,
                 deterministic=deterministic_mode,
                 contact_max=rigid_contact_max,
@@ -2638,6 +2769,18 @@ class CollisionPipeline:
                 _group_reduction=group_reduction,
             )
             self.hydroelastic_sdf = self.narrow_phase.hydroelastic_sdf
+
+        if immovable_shapes is not None:
+            immovable_pair_count = _immovable_shape_pair_count(
+                model, immovable_shapes, explicit_pairs_host, broad_phase_instance
+            )
+            if immovable_pair_count:
+                warn_deprecation(
+                    "CollisionPipeline generates contacts for static-kinematic and kinematic-kinematic shape pairs "
+                    f"({immovable_pair_count} in this model) because include_static_kinematic_pairs was omitted, "
+                    "which is deprecated in Newton 1.9: the default will change to False. Pass "
+                    "include_static_kinematic_pairs=True to keep these contacts, or False to filter them."
+                )
 
         # Marks shapes whose texture SDF queries assume the unit scale they had at construction.
         shape_unit_scale_sdf = np.zeros(shape_count if unit_scale_sdf_shapes is not None else 0, dtype=np.int32)
@@ -3063,7 +3206,7 @@ class CollisionPipeline:
         rest_shape_exclusion_radius: float = 0.0,
         vertex_buffer_pre_alloc: int = 32,
         edge_buffer_pre_alloc: int = 64,
-        edge_edge_parallel_epsilon: float = 1e-5,
+        edge_edge_parallel_epsilon: float = 0.0,
         record_triangle_contacting_vertices: bool = False,
         topological_filter_threshold: int = 2,
         external_vertex_filter_map: dict | None = None,
@@ -3094,7 +3237,10 @@ class CollisionPipeline:
                 pairs beyond it are silently dropped during detection.
             edge_buffer_pre_alloc: Per-edge collision buffer capacity;
                 pairs beyond it are silently dropped during detection.
-            edge_edge_parallel_epsilon: Near-parallel edge-pair threshold.
+            edge_edge_parallel_epsilon: Squared length threshold [m²] for treating an edge as a point.
+                The default collapses only zero-length edges. Warp handles parallel edges separately.
+                For compatibility, a positive value also sets the sine threshold for choosing
+                rigid-soft mesh edge reference normals. A value of zero uses ``1e-5`` for that threshold.
             record_triangle_contacting_vertices: Also record per-triangle
                 contacting vertices.
             topological_filter_threshold: Ring distance under which candidate

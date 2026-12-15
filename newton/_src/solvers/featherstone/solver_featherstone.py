@@ -915,12 +915,6 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             outputs=[body_parent_f],
                             device=model.device,
                         )
-                    # print("joint_tau:")
-                    # print(state_aug.joint_tau.numpy())
-                    # print("body_q:")
-                    # print(state_in.body_q.numpy())
-                    # print("body_qd:")
-                    # print(state_in.body_qd.numpy())
 
                     if self._mass_matrix_dirty or self._step % self.update_mass_matrix_interval == 0:
                         armature = self._effective_armature(state_aug)
@@ -1066,15 +1060,6 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                                 outputs=[state_aug.L],
                                 device=model.device,
                             )
-
-                        # print("joint_target:")
-                        # print(control.joint_target.numpy())
-                        # print("joint_tau:")
-                        # print(state_aug.joint_tau.numpy())
-                        # print("H:")
-                        # print(state_aug.H.numpy())
-                        # print("L:")
-                        # print(state_aug.L.numpy())
                         self._mass_matrix_dirty = False
                         # the solve below (and any skipped-interval step) reads the
                         # matrices this chain run produced; remember where they live

@@ -56,8 +56,6 @@ GIMP_MIN_OVERLAP_FRACTION = wp.constant(1.0e-6)
 
 vec6 = wp.types.vector(length=6, dtype=wp.float32)
 mat66 = wp.types.matrix(shape=(6, 6), dtype=wp.float32)
-mat63 = wp.types.matrix(shape=(6, 3), dtype=wp.float32)
-mat36 = wp.types.matrix(shape=(3, 6), dtype=wp.float32)
 mat13 = wp.types.matrix(shape=(1, 3), dtype=wp.float32)
 mat31 = wp.types.matrix(shape=(3, 1), dtype=wp.float32)
 
@@ -1209,17 +1207,21 @@ def _rebuild_capacity(
     else:
         if environment_count is None:
             raise ValueError("environment_count is required with point_environment")
-        initial = fem.Nanogrid.from_environment_voxels(
-            particle_q,
-            point_environment,
-            environment_count,
-            point_mask=point_mask,
-            guard_cells=guard_cells,
-            voxel_size=voxel_size,
-            temporary_store=temporary_store,
-            device=particle_q.device,
-        )
-        ijk = initial.cell_grid.get_voxels().numpy()
+        # The exact Nanogrid used for this estimate requires at least one active cell.
+        if particle_q.shape[0] == 0 or (point_mask is not None and not np.any(point_mask.numpy())):
+            ijk = np.empty((0, 3), dtype=np.int32)
+        else:
+            initial = fem.Nanogrid.from_environment_voxels(
+                particle_q,
+                point_environment,
+                environment_count,
+                point_mask=point_mask,
+                guard_cells=guard_cells,
+                voxel_size=voxel_size,
+                temporary_store=temporary_store,
+                device=particle_q.device,
+            )
+            ijk = initial.cell_grid.get_voxels().numpy()
 
     if ijk.shape[0] == 0:
         automatic_lower = min(max_active_voxels, 8)
@@ -1291,10 +1293,14 @@ def allocate_by_voxels(
     volume = wp.Volume.allocate_by_voxels(
         voxel_points=particle_q.flatten(),
         voxel_size=voxel_size,
+        point_mask=point_mask,
     )
 
     for _pad_i in range(padding_voxels):
-        voxels = wp.empty((volume.get_voxel_count(),), dtype=wp.vec3i)
+        voxel_count = volume.get_voxel_count()
+        if voxel_count == 0:
+            break
+        voxels = wp.empty((voxel_count,), dtype=wp.vec3i)
         volume.get_voxels(voxels)
 
         padded_voxels = wp.zeros((voxels.shape[0], 3, 3, 3), dtype=wp.vec3i)
@@ -1308,11 +1314,17 @@ def allocate_by_voxels(
     return volume
 
 
-def voxel_coordinates(particle_q: wp.array[wp.vec3], voxel_size: float, padding_voxels: int = 0) -> wp.array[wp.vec3i]:
+def voxel_coordinates(
+    particle_q: wp.array[wp.vec3],
+    voxel_size: float,
+    padding_voxels: int = 0,
+    *,
+    point_mask: "wp.array[wp.int32] | None" = None,
+) -> wp.array[wp.vec3i]:
     if particle_q.shape[0] == 0:
         return wp.empty(0, dtype=wp.vec3i, device=particle_q.device)
 
-    volume = allocate_by_voxels(particle_q, voxel_size, padding_voxels=padding_voxels)
+    volume = allocate_by_voxels(particle_q, voxel_size, padding_voxels=padding_voxels, point_mask=point_mask)
     voxels = wp.empty(volume.get_voxel_count(), dtype=wp.vec3i, device=particle_q.device)
     volume.get_voxels(voxels)
     return voxels

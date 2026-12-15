@@ -3,8 +3,6 @@
 
 """Defines Types & Containers for Rigid Body Entities."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 import warp as wp

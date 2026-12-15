@@ -503,6 +503,20 @@ def _axis_rotmatn_from_vec3f(vec: wp.vec3f) -> wp.mat33f:
     return wp.matrix_from_cols(ax, ay, az)
 
 
+@wp.func
+def complete_joint_axis_basis(axes: mat63f, start: int, count: int) -> wp.mat33f:
+    """Complete a basis while preserving the order and signs of the supplied axes."""
+    if count == 0:
+        return wp.identity(3, dtype=wp.float32)
+    first = axes[start]
+    if count == 1:
+        return _axis_rotmatn_from_vec3f(first)
+    second = axes[start + 1]
+    if count == 3:
+        return wp.matrix_from_cols(first, second, axes[start + 2])
+    return wp.matrix_from_cols(first, second, wp.cross(first, second))
+
+
 class JointDoFType(IntEnum):
     """
     An enumeration of the supported joint Degrees-of-Freedom (DoF) types.
@@ -1234,12 +1248,12 @@ class JointDoFType(IntEnum):
         # Determine the joint axes matrix based on the DoF type and axes
         if dof_type == JointDoFType.FIXED or dof_type == JointDoFType.ROD:
             pass  # R_axis_j is already set to identity
-        elif dof_type == JointDoFType.REVOLUTE:
-            R_axis_j = _axis_rotmatn_from_vec3f(dof_axes[0])
-        elif dof_type == JointDoFType.PRISMATIC:
-            R_axis_j = _axis_rotmatn_from_vec3f(dof_axes[0])
-        elif dof_type == JointDoFType.CYLINDRICAL:
-            R_axis_j = _axis_rotmatn_from_vec3f(dof_axes[0])
+        elif (
+            dof_type == JointDoFType.REVOLUTE
+            or dof_type == JointDoFType.PRISMATIC
+            or dof_type == JointDoFType.CYLINDRICAL
+        ):
+            R_axis_j = complete_joint_axis_basis(dof_axes, 0, 1)
         elif dof_type == JointDoFType.UNIVERSAL:
             ax = dof_axes[0]
             ay = dof_axes[1]
@@ -2068,62 +2082,6 @@ class JointsData:
     """
 
     ###
-    # Per-Body Wrenches
-    ###
-
-    j_w_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Total wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction follows the convention that
-    joints act on the follower by the base body.
-    This is the sum of :attr:`j_w_a_j`, :attr:`j_w_c_j`,
-    :attr:`j_w_f_j`, and :attr:`j_w_l_j`.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_a_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Actuation wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_c_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Bilateral constraint wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    This includes the dynamic and kinematic constraint reactions only.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_f_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Joint friction wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_l_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Joint-limit wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    ###
     # Operations
     ###
 
@@ -2200,23 +2158,11 @@ class JointsData:
         """
         self.tau_j.zero_()
 
-    def clear_wrenches(self):
-        """
-        Resets all joint wrenches to zero.
-        """
-        if self.j_w_j is not None:
-            self.j_w_j.zero_()
-            self.j_w_c_j.zero_()
-            self.j_w_f_j.zero_()
-            self.j_w_a_j.zero_()
-            self.j_w_l_j.zero_()
-
     def clear_all(self):
         """
         Resets all joint state variables, constraint reactions,
-        actuation forces, and wrenches to zero.
+        and actuation forces to zero.
         """
         self.clear_residuals()
         self.clear_constraint_reactions()
         self.clear_actuation_forces()
-        self.clear_wrenches()

@@ -439,18 +439,6 @@ class Example:
             return "payload"
         return None
 
-    def _payload_ground_shape_pairs(self) -> wp.array:
-        payload_shapes = set(self.payload_shapes)
-        ground_shapes = set(self.ground_shapes)
-        pairs = [
-            (shape_a, shape_b)
-            for shape_a, shape_b in self.model.shape_contact_pairs.numpy()
-            if ({int(shape_a), int(shape_b)} & payload_shapes) and ({int(shape_a), int(shape_b)} & ground_shapes)
-        ]
-        if not pairs:
-            raise RuntimeError("No payload-ground contact pairs were generated")
-        return wp.array(np.asarray(pairs, dtype=np.int32), dtype=wp.vec2i, device=self.model.device)
-
     def _build_ik(self) -> None:
         # IK runs on a Franka-only model so payload coordinates do not enter the solve.
         ik_builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
