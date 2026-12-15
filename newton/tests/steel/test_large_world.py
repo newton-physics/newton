@@ -897,6 +897,13 @@ class TestSteelLargeWorld(unittest.TestCase):
         for link in (base, tip):
             b.add_shape_sphere(link, radius=0.08)
         b.add_articulation([b.add_joint_revolute(-1, base, axis="Y"), b.add_joint_revolute(base, tip, axis="X")])
+        # Include the floating-root specialization in the same color.
+        base = b.add_link()
+        wrist = b.add_link()
+        for link in (base, wrist):
+            b.add_shape_sphere(link, radius=0.08)
+        b.add_articulation([b.add_joint_free(base), b.add_joint_revolute(base, wrist, axis="Z")])
+        b.add_joint_d6(-1, wrist)
         b.add_joint_d6(-1, hinge)
         b.add_joint_d6(-1, tip)
         for link, x in zip(links, (-0.3, 0.3), strict=True):
@@ -910,13 +917,17 @@ class TestSteelLargeWorld(unittest.TestCase):
             a, z = m.state(), m.state()
             newton.eval_fk(m, a.joint_q, a.joint_qd, a)
             first_color = solver._local_joints.schedule[0][2]
-            self.assertEqual(sorted(map(len, first_color.values())), [1, 2] if kind == "auto" else [3])
-            load = np.zeros((6, 6), dtype=np.float32)
+            self.assertEqual(list(map(len, first_color.values())), [4])
+            if kind == "auto":
+                self.assertEqual(sorted(first_color[-1].numpy()[:, 1]), [0, 0, 1, 2])
+            load = np.zeros((m.body_count, 6), dtype=np.float32)
+            load[wrist, 1] = 2.0
             load[tip, 3] = 0.2
             load[hinge, 5] = 0.2
             load[0, 1:] = (12.0, 5.0, 1.0, 0.2, -0.1)
             a.body_f.assign(load)
             solver.step(a, z, None, None, 0.01)
+            self.assertAlmostEqual(float(z.body_qd.numpy()[wrist, 1]), 0.0, places=5)
             self.assertAlmostEqual(float(z.body_qd.numpy()[hinge, 5]), 0.0, places=5)
             self.assertAlmostEqual(float(z.body_qd.numpy()[tip, 3]), 0.0, places=5)
             results.append(np.concatenate((z.joint_qd.numpy(), z.body_qd.numpy().ravel())))

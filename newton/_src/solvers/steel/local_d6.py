@@ -743,18 +743,19 @@ class LocalD6:
         self.reactions = wp.empty(len(indices), dtype=_AxisImpulses, device=m.device)
         self.motor = wp.empty(len(indices), dtype=wp.spatial_vector, device=m.device)
 
-    def batch_trees(self, keys: dict[int, int], device: wp.Device) -> None:
+    def batch_trees(self, keys: dict[int, int], device: wp.Device, kinds: dict[int, int]) -> None:
         """Propagate independent trees with compatible kernels together within a color."""
         for i, (start, count, by_size, colors) in enumerate(self.schedule):
             trees = {}
             for size, arts in by_size.items():
                 trees.setdefault(keys[size], []).extend(arts)
-            self.schedule[i] = (
-                start,
-                count,
-                {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()},
-                colors,
-            )
+            if kinds and len(trees) > 1:
+                # Negative key selects the mixed kernel. One warp owns each tree.
+                entries = [(art, kinds[key]) for key, batch in trees.items() for art in batch]
+                groups = {-1: wp.array(entries, dtype=wp.vec2i, device=device)}
+            else:
+                groups = {k: wp.array(v, dtype=int, device=device) for k, v in trees.items()}
+            self.schedule[i] = (start, count, groups, colors)
 
     def rebind(self, s, state, endpoints=None):
         """Edit endpoints or, without targets, detach joints incident to inactive bodies."""

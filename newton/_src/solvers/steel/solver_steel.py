@@ -12398,6 +12398,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._propagation_native_tree[0] = False
             self._propagation_tree_arts[0] = wp.array(np.concatenate(generic), dtype=int, device=model.device)
 
+        self._mixed_tree_caps = ()
         self._sweep_tree_arts = self._propagation_tree_arts
         if self._local_joints is not None:
             # The sweep kernels walk actual joint ranges. Share the largest
@@ -12415,7 +12416,18 @@ class SolverSteel(SolverBase, CouplingInterface):
             for art in np.flatnonzero(responding_non_free):
                 trees.setdefault(keys[plan.response_dof_count[art]], []).append(art)
             self._sweep_tree_arts = {k: wp.array(v, dtype=int, device=model.device) for k, v in trees.items()}
-            self._local_joints.batch_trees(keys, model.device)
+            # Independent tree types in one color can run concurrently. Keep
+            # the separate kernels when their combined warp scratch is large.
+            scalar, floating = (self._propagation_max_joints.get(batches.get(k), 0) for k in (False, True))
+            multi = self._generic_max_joints
+            # Scalar trees stage 32 words per joint, multi-axis trees 144.
+            # Include the fixed root and multi-axis scratch in the budget.
+            words = 32 * (scalar + floating) + 144 * multi + 120 + 13
+            kinds = {}
+            if model.device.is_cuda and len(trees) > 1 and multi <= 64 and 4 * words <= _PROPAGATION_TREE_SHARED_BYTES:
+                self._mixed_tree_caps = (scalar, floating, multi)
+                kinds = {key: 2 if key == 0 else int(self._propagation_free_root_tree[key]) for key in trees}
+            self._local_joints.batch_trees(keys, model.device, kinds)
 
         if self._solve_mode == "colored" and model.device.is_cuda:
             # The colored sweep stages each world's twists by the bodies' local slots. The colored
@@ -12672,6 +12684,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             for size, native in self._propagation_native_tree.items():
                 if not native:
                     self._propagation_propagate_kernels[size] = kernel
+        if self._mixed_tree_caps:
+            self._propagation_propagate_kernels[-1] = _get_propagate_tree_impulses_kernel(
+                -1, 0, device_arch, mixed=self._mixed_tree_caps
+            )
         self._propagation_cached_kernels = {
             size: _get_propagation_tree_cached_response_kernel(
                 size,
@@ -21563,11 +21579,8 @@ def _get_propagation_tree_body_response_revolute_kernel(
     )
 
 
-@cache
-def _get_propagate_tree_impulses_kernel(
-    size: int, max_joints: int, device_arch: str, *, has_free_root: bool = False, multi_axis: bool = False
-) -> "wp.Kernel":
-    """Build a one-warp propagation tree propagation kernel for articulated trees.
+def _tree_impulse_body(max_joints: int, has_free_root: bool, multi_axis: bool) -> str:
+    """Emit the warp-local tree walk, preserving each joint layout's reduction order.
 
     With multi_axis, use the same warp launch and argument layout for
     trees with up to six DOFs per joint. Other cases specialize non-root
@@ -21674,24 +21687,8 @@ def _get_propagate_tree_impulses_kernel(
         root_backward = ""
         root_forward = ""
         root_recompute = ""
-    header = """
-#if defined(__CUDA_ARCH__)
-    const int lane = threadIdx.x & 31;
-    const unsigned mask = 0xffffffffu;
-    const int art = group_to_art.data[group_idx];
-    // Worlds whose response the cached GEMV already applied skip the tree walk.
-    const int guard_world = art_to_world.data[art];
-    if (guard_world >= 0 && cache_world_flag.data[guard_world] != 0) return;
-    const int joint_start = articulation_start.data[art];
-    const int joint_end = articulation_start.data[art + 1];
-    if (articulation_active.data && articulation_active.data[art] == 0) return;
-    const int n_joints = joint_end - joint_start;
-
-"""
     if multi_axis:
-        snippet = (
-            header
-            + f"""
+        return f"""
     // One warp per tree. The backward and forward passes use one lane per
     // active joint axis or spatial component, with shared intermediates.
     constexpr int N = {joints_cap};
@@ -21800,11 +21797,8 @@ def _get_propagate_tree_impulses_kernel(
         propagation_body_impulses.data[idx] = 0.0f;
     }}
 """
-        )
     else:
-        snippet = (
-            header
-            + f"""
+        return f"""
     __shared__ float s_pA[{joints_cap} * 6];
     __shared__ float s_bd[{joints_cap} * 6];
     __shared__ float s_u[{joints_cap}];
@@ -21973,13 +21967,54 @@ def _get_propagate_tree_impulses_kernel(
         }}
     }}
 """
-        )
+
+
+@cache
+def _get_propagate_tree_impulses_kernel(
+    size: int,
+    max_joints: int,
+    device_arch: str,
+    *,
+    has_free_root: bool = False,
+    multi_axis: bool = False,
+    mixed: tuple[int, ...] = (),
+) -> "wp.Kernel":
+    """Build a one-warp impulse propagation kernel for articulated trees.
+
+    A mixed batch stores (articulation, layout) for each warp. The three
+    capacities correspond to scalar, floating-root and multi-axis trees.
+    """
+    joints_cap = max(int(max_joints), 1)
+    entry_type = wp.vec2i if mixed else int
+    art = "group_to_art.data[group_idx][0]" if mixed else "group_to_art.data[group_idx]"
+    snippet = f"""
+#if defined(__CUDA_ARCH__)
+    const int lane = threadIdx.x & 31;
+    const unsigned mask = 0xffffffffu;
+    const int art = {art};
+    // Worlds whose response the cached GEMV already applied skip the tree walk.
+    const int guard_world = art_to_world.data[art];
+    if (guard_world >= 0 && cache_world_flag.data[guard_world] != 0) return;
+    const int joint_start = articulation_start.data[art];
+    const int joint_end = articulation_start.data[art + 1];
+    if (articulation_active.data && articulation_active.data[art] == 0) return;
+    const int n_joints = joint_end - joint_start;
+
+"""
+    if mixed:
+        for kind, count in enumerate(mixed):
+            if count:
+                snippet += f"if (group_to_art.data[group_idx][1] == {kind}) {{\n"
+                snippet += _tree_impulse_body(count, kind == 1, kind == 2)
+                snippet += "}\n"
+    else:
+        snippet += _tree_impulse_body(joints_cap, has_free_root, multi_axis)
     snippet += "#endif\n"
 
     @wp.func_native(snippet)
     def propagate_tree_impulses_native(
         group_idx: int,
-        group_to_art: wp.array[int],
+        group_to_art: wp.array[entry_type],
         articulation_active: wp.array[int],
         art_to_world: wp.array[int],
         cache_world_flag: wp.array[int],
@@ -21998,7 +22033,7 @@ def _get_propagate_tree_impulses_kernel(
     ): ...
 
     def propagate_tree_impulses_template(  # pragma: no cover - compiled by wp.kernel
-        group_to_art: wp.array[int],
+        group_to_art: wp.array[entry_type],
         articulation_active: wp.array[int],
         art_to_world: wp.array[int],
         cache_world_flag: wp.array[int],
@@ -22041,6 +22076,8 @@ def _get_propagate_tree_impulses_kernel(
         if multi_axis
         else f"propagate_tree_impulses_revolute_{size}_j{joints_cap}"
     )
+    if mixed:
+        name = "propagate_tree_impulses_mixed_" + "_".join(map(str, mixed))
     if has_free_root:
         name += "_fr"
     propagate_tree_impulses_template.__name__ = name
