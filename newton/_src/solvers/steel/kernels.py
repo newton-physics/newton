@@ -1599,7 +1599,7 @@ def same_float_bits(a: float, b: float):
         return False
     if a != 0.0:
         return True
-    return (1.0 / a) == (1.0 / b)
+    return wp.copysign(1.0, a) == wp.copysign(1.0, b)
 
 
 @wp.func
