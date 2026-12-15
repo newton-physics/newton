@@ -2296,9 +2296,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self, world_mask: wp.array[wp.bool] | None
     ) -> tuple[fem.SpacePartition | None, fem.SpacePartition | None]:
         reset_partitions = []
-        for name, field, scratch_field in (
-            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field),
-            ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field),
+        # Only grid and smoothed stress warm starts read a grid-backed stress field.
+        stress_field_read = self._stress_warmstart in ("grid", "smoothed")
+        for name, field, scratch_field, field_read in (
+            # Rebuildable sparse grids read keyed impulses instead of this field, but on a
+            # shared grid those keys carry no world either, so grid impulses always block.
+            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field, True),
+            ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field, stress_field_read),
         ):
             if field is None:
                 reset_partitions.append(None)
@@ -2314,6 +2318,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 reset_partitions.append(None)
                 continue
             if self._initial_world_count > 1 and not self._separate_worlds:
+                if not field_read:
+                    # The solver never reads this field, so leaving it uncleared is safe.
+                    reset_partitions.append(None)
+                    continue
                 raise RuntimeError(
                     "Masked reset cannot selectively clear grid-backed warm starts when "
                     "Config.separate_worlds=False for a multi-world model; set separate_worlds=True or reset all worlds."
@@ -2406,7 +2414,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         particle history is reset. Particle- and grid-backed warm starts are
         cleared for selected worlds. Grid-backed warm starts cannot be
         selectively cleared on a shared multi-world grid; use
-        :attr:`Config.separate_worlds` or a full reset. A full reset clears
+        :attr:`Config.separate_worlds` or a full reset. On a shared grid, masked
+        reset is therefore refused when :attr:`Config.collider_basis` is not a
+        ``pic`` basis, or when :attr:`Config.warmstart_mode` is ``"grid"`` or
+        ``"smoothed"`` (including ``"auto"`` when it resolves to ``"grid"``)
+        and :attr:`Config.strain_basis` is not a ``pic`` basis. A full reset clears
         every warm-start field. Sparse-grid rebuild status is always cleared at
         a valid reset boundary, and the previous-collider-pose cache is
         refreshed from ``state``. When present, the final mask entry selects
