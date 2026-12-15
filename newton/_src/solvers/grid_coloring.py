@@ -109,7 +109,7 @@ def _match(
                         masks[b] = masks[b] | (1 << color)
             wp.atomic_add(histogram, color, 1)
         colors[u] = color
-        # Within a parallel color, put similar amounts of work in the same warp.
+        # Keep the longest grouped jobs first so consumers can distribute them across blocks.
         rank = wp.where(longest or (grouped and win), 2047 - wp.min(2047, widths[u]), 0)
         keys[u] = (wp.int64(color) << wp.int64(42)) | (wp.int64(rank) << wp.int64(31)) | wp.int64(ids[u])
         if not win:

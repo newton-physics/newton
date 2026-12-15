@@ -12794,6 +12794,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                             contact_torsion=self._propagation_torsion_rows,
                             blocks_per_world=width,
                             grouped=self._grid_coloring is not None and self._grid_coloring.group_pairs,
+                            friction_patches=self._friction_anchors_enabled,
                         ),
                         width * self._world_count,
                     )
@@ -20001,6 +20002,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     contact_torsion: bool = False,
     blocks_per_world: int = 1,
     grouped: bool = False,
+    friction_patches: bool = False,
 ) -> "wp.Kernel":
     """Build the block-per-world colored sweep, one thread per contact unit.
 
@@ -20343,6 +20345,12 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 """
 
     body = unit_solve_body_staged if use_staging else unit_solve_body
+    # Grouped colors are sorted longest first. Give each block one of the
+    # longest pairs before assigning a second lane in any block. Retain
+    # adjacent loads for the shorter, more uniform point contacts.
+    lane_offset = f"t + (tile % {blocks_per_world}) * {B}"
+    if grouped and blocks_per_world > 1 and friction_patches:
+        lane_offset = f"(tile % {blocks_per_world}) + t * {blocks_per_world}"
     stage_prologue = ""
     stage_epilogue = ""
     if use_staging:
@@ -20383,7 +20391,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         const int seg_end = world_color_offsets.data[off_base + c + 1];
         if (c + 2 < {NE}) {{
             // The units of one color share no body.
-            for (int w = seg_start + t + (tile % {blocks_per_world}) * {B}; w < seg_end; w += {B * blocks_per_world}) {{
+            for (int w = seg_start + {lane_offset}; w < seg_end; w += {B * blocks_per_world}) {{
                 const int start_slot = world_row_order.data[world_base + w];
 {body}
             }}
@@ -20522,6 +20530,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         name += f"_b{blocks_per_world}"
     if grouped:
         name += "_pairs"
+        if friction_patches and blocks_per_world > 1:
+            name += "_patches"
     pgs_solve_propagation_colored_block_template.__name__ = name
     pgs_solve_propagation_colored_block_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
