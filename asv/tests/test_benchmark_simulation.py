@@ -322,6 +322,26 @@ class TestSimulationBenchmarks(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "bodies per world for kitchen"):
             benchmark._validate_workload(incomplete_kitchen_workload, world_count)
 
+    def test_random_init_stays_in_limits_and_matches_targets(self):
+        """Keep randomized poses from saturating the joint drives."""
+        world_count, root_coords, root_dofs = 3, 7, 6
+
+        def build_and_check(target_name, target_start):
+            builder = MuJoCoExample.create_model_builder("humanoid", world_count, randomize=True, seed=123)
+            joint_q = np.array(builder.joint_q).reshape(world_count, -1)[:, root_coords:]
+            target = np.array(getattr(builder, target_name)).reshape(world_count, -1)[:, target_start:]
+            lower = np.array(builder.joint_limit_lower).reshape(world_count, -1)[:, root_dofs:]
+            upper = np.array(builder.joint_limit_upper).reshape(world_count, -1)[:, root_dofs:]
+
+            self.assertTrue(np.all(joint_q >= lower) and np.all(joint_q <= upper))
+            np.testing.assert_array_equal(target, joint_q)
+            self.assertFalse(np.array_equal(joint_q[0], joint_q[1]))
+
+        build_and_check("joint_target_q", root_coords)
+        # Older Newton revisions keep the position targets in dof layout; the velocity targets stand in for them.
+        with patch("benchmark_mujoco._target_q", lambda owner: owner.joint_target_qd):
+            build_and_check("joint_target_qd", root_dofs)
+
     def test_mujoco_step_falls_back_when_cuda_graph_is_unavailable(self):
         """Fall back to eager MuJoCo stepping without a captured graph."""
         example = MuJoCoExample.__new__(MuJoCoExample)
@@ -605,11 +625,13 @@ class TestSimulationBenchmarks(unittest.TestCase):
         with (
             patch.dict(sys.modules, {"torch": None}),
             patch.object(benchmark_kamino.newton.solvers, "SolverKamino") as solver_cls,
+            patch.object(benchmark_kamino.newton, "CollisionPipeline") as pipeline_cls,
         ):
             solver_cls.Config = config_cls
             DRLegsBenchmarkWorkload.create_solver(Mock(), 0.005)
 
         solver_cls.assert_called_once()
+        self.assertIs(solver_cls.call_args.kwargs["collision_pipeline"], pipeline_cls.return_value)
 
     def test_g1_scc_remains_available_outside_pr_gate(self):
         """Keep small and large G1 batches outside the PR gate with bounded sampling."""
@@ -668,9 +690,8 @@ class TestSimulationBenchmarks(unittest.TestCase):
             "simulation.bench_viewer.FastViewerGL.time_rendering_frame",
             "simulation.bench_mujoco.FastAllegro.track_p95_step_time",
             "simulation.bench_mujoco.FastAllegro.track_simulate",
-            "simulation.bench_sensor_camera.FastSensorCamera.time_render_color_depth",
-            "simulation.bench_sensor_camera.FastSensorCamera.time_render_depth_only",
-            "simulation.bench_sensor_camera.FastSensorCameraPixel.time_render_color_depth",
+            "simulation.bench_sensor_camera.FastSensorCamera.track_render_color_depth",
+            "simulation.bench_sensor_camera.FastSensorCameraCloth.track_render_color_depth",
             "simulation.bench_inverse_dynamics.FastInverseDynamics.time_eval_inverse_dynamics_force",
         )
         dashboard_benchmarks = (
@@ -690,9 +711,6 @@ class TestSimulationBenchmarks(unittest.TestCase):
             "setup.bench_model.KpiInitializeSolver.track_initialize_solver",
             "simulation.bench_teleop_mujoco.TeleopMuJoCo.track_frame_overrun_pct",
             "simulation.bench_teleop_mujoco.FastTeleopMuJoCo.track_mean_loop_ms",
-            "simulation.bench_sensor_camera.FastSensorCamera.time_render_color_only",
-            "simulation.bench_sensor_camera.FastSensorCameraPixel.time_render_color_only",
-            "simulation.bench_sensor_camera.FastSensorCameraPixel.time_render_depth_only",
             "simulation.bench_actuators.ActuatorG1.time_step",
         )
 
@@ -772,65 +790,6 @@ class TestSimulationBenchmarks(unittest.TestCase):
         self.assertEqual(pr_config, expected_pr_config)
         self.assertFalse((ROOT / "asv-pr.conf.json").exists())
 
-    def test_pr_camera_warmup_matches_selected_outputs(self):
-        """Limit camera outputs and fixed repeats to the PR gate."""
-        prefix = "simulation.bench_sensor_camera.FastSensorCamera"
-        full = {
-            item["name"]: item for item in self._discover_benchmarks(pr_gate=False) if item["name"].startswith(prefix)
-        }
-        gated = {
-            item["name"]: item for item in self._discover_benchmarks(pr_gate=True) if item["name"].startswith(prefix)
-        }
-        self.assertEqual(len(full), 6)
-        self.assertEqual(
-            set(gated),
-            {
-                f"{prefix}.time_render_color_depth",
-                f"{prefix}.time_render_depth_only",
-                f"{prefix}Pixel.time_render_color_depth",
-            },
-        )
-        self.assertEqual({item["repeat"] for item in full.values()}, {0})
-        self.assertEqual({item["repeat"] for item in gated.values()}, {1})
-
-        with patch.dict("os.environ", {"NEWTON_ASV_PR_GATE": "1"}):
-            self.assertFalse(bench_sensor_camera._pr_gate_skips_output(True, True, ((True, True),)))
-            self.assertTrue(bench_sensor_camera._pr_gate_skips_output(True, False, ((True, True),)))
-        with patch.dict("os.environ", {}, clear=True):
-            self.assertFalse(bench_sensor_camera._pr_gate_skips_output(True, False, ((True, True),)))
-
-        cases = (
-            (bench_sensor_camera.FastSensorCamera, ((True, True), (False, True))),
-            (bench_sensor_camera.FastSensorCameraPixel, ((True, True),)),
-        )
-        for benchmark_cls, expected_modes in cases:
-            with (
-                self.subTest(benchmark=benchmark_cls.__name__),
-                patch.dict("os.environ", {"NEWTON_ASV_PR_GATE": "1"}),
-                patch.object(bench_sensor_camera, "_SensorCameraSceneRig") as rig_cls,
-                patch.object(bench_sensor_camera.wp, "synchronize"),
-            ):
-                rig = rig_cls.return_value
-                benchmark_cls().setup(64, 4096, 50)
-
-            self.assertEqual(
-                tuple((call.kwargs["color"], call.kwargs["depth"]) for call in rig.render.call_args_list),
-                expected_modes,
-            )
-
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            patch.object(bench_sensor_camera, "_SensorCameraSceneRig") as rig_cls,
-            patch.object(bench_sensor_camera.wp, "synchronize"),
-        ):
-            rig = rig_cls.return_value
-            bench_sensor_camera.FastSensorCameraPixel().setup(64, 4096, 50)
-
-        self.assertEqual(
-            tuple((call.kwargs["color"], call.kwargs["depth"]) for call in rig.render.call_args_list),
-            ((True, True), (True, False), (False, True)),
-        )
-
     def test_anymal_short_horizon_validation(self):
         """Validate short-horizon ANYmal posture and forward progress."""
         bench_anymal._validate_workload(self._make_anymal_workload(root_y=0.719, root_z=0.530))
@@ -840,6 +799,21 @@ class TestSimulationBenchmarks(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "base height"):
             bench_anymal._validate_workload(self._make_anymal_workload(root_y=0.719, root_z=0.200))
+
+    def test_camera_recordings_keep_every_frame(self):
+        """Recorded camera scenes keep a distinct snapshot of each frame on CPU, where ``numpy()`` returns a view."""
+        recorders = (
+            (bench_sensor_camera._build_cloth, bench_sensor_camera._simulate_cloth),
+            (bench_sensor_camera._build_particles, bench_sensor_camera._simulate_granular),
+        )
+        for build, record in recorders:
+            with (
+                self.subTest(record.__name__),
+                wp.ScopedDevice("cpu"),
+                patch.object(bench_sensor_camera, "MOTION_FRAME_COUNT", 3),
+            ):
+                _, frames = record(build())
+                self.assertEqual(len({frame.tobytes() for frame in frames}), 3)
 
 
 if __name__ == "__main__":
