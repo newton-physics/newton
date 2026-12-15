@@ -5956,9 +5956,6 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._diagonal_mass_sizes = frozenset()
         if not self._kernel_overrides.get("diagonal_mass", True):
             return
-        # The propagation response builds its responses from dense factors.
-        if self._articulated_contact_response != "immediate":
-            return
         if (self._cholesky_kernel, self._trisolve_kernel, self._hinv_jt_kernel) != ("auto", "auto", "auto"):
             return
         if not self._size_groups or not model.joint_count:
@@ -5971,6 +5968,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         free_rigid = plan.is_free_rigid != 0
         diagonal_sizes: set[int] = set()
         for size in self._size_groups:
+            # Propagation factors the contact tree separately. Replace only
+            # dense loop solves with off-diagonal work, preserving the
+            # arithmetic of existing tiled solves and single-DOF groups.
+            if self._articulated_contact_response == "propagation" and not 1 < size <= self._small_dof_threshold:
+                continue
             arts = np.flatnonzero(plan.response_dof_count == size)
             if not arts.size or np.any(free_rigid[arts]):
                 continue

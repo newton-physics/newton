@@ -251,6 +251,17 @@ def test_fixed_base_sibling_branches_use_diagonal_mass_path(test, device):
         np.testing.assert_allclose(diagonal[0], dense[0], rtol=0.0, atol=2.0e-6)
         np.testing.assert_allclose(diagonal[1], dense[1], rtol=0.0, atol=2.0e-6)
 
+    # Propagation keeps the tiled path above the small-group threshold.
+    options = {"articulated_contact_response": "propagation", "articulation_constraint_max": 64}
+    test.assertFalse(SolverSteel(model, **options)._execution_plan.use_diagonal_mass(16))
+    model = _build_fixed_base_star_model(device, num_branches=8, ground=True, armature=0.05, with_chain=True)
+    optimized = SolverSteel(model, **options)
+    test.assertEqual(optimized._diagonal_mass_sizes, frozenset((8,)))
+    reference = _star_solver(model, _DENSE_LOOP_KERNELS, **options)
+    np.testing.assert_array_equal(
+        _run_star(model, optimized, 40, contacts=True), _run_star(model, reference, 40, contacts=True)
+    )
+
 
 def test_diagonal_mass_rows_match_dense_and_sparse_factors(test, device):
     """Match the dense loop kernels bitwise, and the sparse factors, with contact and limit rows."""
