@@ -48,7 +48,7 @@ class TestEqualityConstraints(unittest.TestCase):
     def test_negative_body_sentinels_attach_to_world(self):
         """Treat every negative equality body index as the world, like the pose kernels do."""
         builder = newton.ModelBuilder()
-        bodies = [builder.add_body(label=label, mass=1.0) for label in ("a", "b", "c")]
+        bodies = [builder.add_body(label=label, mass=1.0, inertia=wp.mat33(np.eye(3))) for label in ("a", "b", "c")]
         for body1 in (-1, -2):
             _add_equality_constraint(
                 builder,

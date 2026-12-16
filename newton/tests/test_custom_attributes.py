@@ -3102,7 +3102,7 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
         ):
             with self.subTest(frequency=frequency.name):
                 builder = ModelBuilder()
-                builder.add_body(mass=1.0)
+                builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
                 builder.add_custom_attribute(
                     ModelBuilder.CustomAttribute(
                         name="anchor_body",
@@ -3121,7 +3121,7 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
 
         with self.subTest("WORLD global default"):
             builder = ModelBuilder()
-            builder.add_body(mass=1.0)
+            builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
             builder.add_custom_attribute(
                 ModelBuilder.CustomAttribute(
                     name="anchor_body",
@@ -3140,7 +3140,7 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
 
         with self.subTest("unsigned vector reference"):
             builder = ModelBuilder()
-            builder.add_body(mass=1.0)
+            builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
             builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="pair", namespace="test"))
             builder.add_custom_attribute(
                 ModelBuilder.CustomAttribute(
