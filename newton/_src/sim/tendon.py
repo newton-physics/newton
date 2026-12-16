@@ -93,3 +93,7 @@ class TendonGuide:
 
     With ``None``, the roller uses its signed short arc and normal engagement rule.
     """
+    wrap_split_count: int | None = None
+    """Fixed number of elastic arc pieces; zero keeps the wrap rigid. Omit to split by ratio."""
+    wrap_split_ratio: float | None = None
+    """Target tension ratio between neighboring arc pieces during resizing; finite and greater than one (default 1.65)."""

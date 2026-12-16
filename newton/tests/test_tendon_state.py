@@ -16,7 +16,7 @@ from newton.examples.tendon.utils import (
     get_tendon_total_lengths,
 )
 from newton.tests.test_tendon_capstan import (
-    _loaded_route_arc_length,
+    _route_material_length,
     build_explicit_inactive_dynamic_route,
     build_kinematic_rolling_transport,
 )
@@ -277,11 +277,7 @@ class TestTendonState(unittest.TestCase):
                         a, b = b, a
                         self.assertEqual(bool(a.tendon_guide_active.numpy()[1]), active)
                         self.assertTrue(np.isfinite(a.tendon_segment_material_length.numpy()).all())
-                        # Inactive spans hold placeholders, not material; the wrap also holds material.
-                        active_segments = solver.tendon_segment_active.numpy().astype(bool)
-                        material = float(np.sum(a.tendon_segment_material_length.numpy()[active_segments]))
-                        if active:
-                            material += _loaded_route_arc_length(solver, model, 1)
+                        material = _route_material_length(solver, model, a)
                         self.assertAlmostEqual(material, initial_material, delta=1.0e-6)
                     solver.reset(a)
                     np.testing.assert_allclose(a.tendon_segment_material_length.numpy(), initial_rest)
