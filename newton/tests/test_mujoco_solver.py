@@ -9464,6 +9464,8 @@ class TestMuJoCoOptions(unittest.TestCase):
             solver.step(state_in, state_out, None, None, 1.0e-3, observables=observables)
             results[disable_sensors] = [getattr(observables, observable_flag).numpy()]
             self.assertTrue(solver.mjw_model.opt.run_rne_postconstraint)
+            solver.step(state_out, state_in, None, None, 1.0e-3)
+            self.assertFalse(solver.mjw_model.opt.run_rne_postconstraint)
 
         for result, reference in zip(results[True], results[False], strict=True):
             self.assertGreater(np.linalg.norm(reference), 0.1)

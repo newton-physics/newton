@@ -1,0 +1,1 @@
+Launch the mesh-SDF contact kernels with one-warp blocks on CUDA when no mesh has more than 1,024 edges. In benchmarks of small meshes, such as piles of box meshes, this kernel ran about 1.9x faster. Contacts match the previous launch in deterministic mode. In nondeterministic mode, the reducer can select different contact points.
