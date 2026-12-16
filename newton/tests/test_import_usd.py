@@ -11,6 +11,9 @@ import tempfile
 import types
 import unittest
 import warnings
+from functools import partial
+from http.server import HTTPServer, SimpleHTTPRequestHandler
+from threading import Thread
 from typing import ClassVar
 from unittest import mock
 from urllib.parse import urlparse
@@ -31,7 +34,8 @@ from newton._src.solvers.mujoco.constants import (
 )
 from newton._src.solvers.mujoco.utils import MjcEqualityTargetKind
 from newton._src.usd import utils as usd_utils
-from newton._src.utils.color import color_linear_to_srgb
+from newton._src.usd._mesh_loading import _UdimTexture
+from newton._src.utils.color import ColorSpace, color_linear_to_srgb
 from newton.math import quat_between_axes
 from newton.solvers import SolverMuJoCo
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
@@ -1300,8 +1304,9 @@ def Xform "World" {{
         I_principal = np.diag([2.0, 4.0, 6.0])
         I_body_expected = R @ I_principal @ R.T
 
-        # Verify the parsed inertia matches our calculated body frame inertia
-        np.testing.assert_allclose(inertia_parsed.reshape(3, 3), I_body_expected, rtol=1e-5, atol=1e-8)
+        # Verify the parsed inertia matches our calculated body frame inertia. The expected
+        # tensor uses a float32 rotation, so its off-diagonal zeros carry float32 rounding.
+        np.testing.assert_allclose(inertia_parsed.reshape(3, 3), I_body_expected, rtol=1e-5, atol=1e-6)
 
     @requires("pxr.Usd")
     def test_force_limits(self):
@@ -1314,7 +1319,16 @@ def Xform "World" {{
         self.assertTrue(stage)
 
         bodies = {}
-        for name, is_root in [("A", True), ("B", False), ("C", False), ("D", False)]:
+        for name, is_root in [
+            ("A", True),
+            ("B", False),
+            ("C", False),
+            ("D", False),
+            ("E", False),
+            ("F", False),
+            ("G", False),
+            ("H", False),
+        ]:
             path = f"/{name}"
             body = UsdGeom.Xform.Define(stage, path)
             UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
@@ -1350,6 +1364,22 @@ def Xform "World" {{
                 "drive_type": "transX",
                 "max_force": 30.0,
             },
+            # Unlimited effort: a drive without maxForce, or a D6 axis without a drive.
+            "/joint_AE": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "E"], "drive_type": "angular"},
+            "/joint_AF": {
+                "type": UsdPhysics.Joint,
+                "bodies": ["A", "F"],
+                "limits": {"transX": {"low": -1.0, "high": 1.0}},
+                "drive_type": "transX",
+            },
+            "/joint_AG": {
+                "type": UsdPhysics.Joint,
+                "bodies": ["A", "G"],
+                "limits": {"transX": {"low": -1.0, "high": 1.0}},
+            },
+            # Two joints between the same bodies merge into one D6 joint.
+            "/joint_AH1": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "H"], "axis": "X"},
+            "/joint_AH2": {"type": UsdPhysics.RevoluteJoint, "bodies": ["A", "H"], "axis": "Y"},
         }
 
         joints = {}
@@ -1369,11 +1399,12 @@ def Xform "World" {{
             joint.CreateBody0Rel().SetTargets([bodies[config["bodies"][0]].GetPrim().GetPath()])
             joint.CreateBody1Rel().SetTargets([bodies[config["bodies"][1]].GetPrim().GetPath()])
 
-            # Apply drive with default stiffness/damping
-            drive_api = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), config["drive_type"])
-            drive_api.CreateStiffnessAttr().Set(default_stiffness)
-            drive_api.CreateDampingAttr().Set(default_damping)
-            drive_api.CreateMaxForceAttr().Set(config["max_force"])
+            if "drive_type" in config:
+                drive_api = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), config["drive_type"])
+                drive_api.CreateStiffnessAttr().Set(default_stiffness)
+                drive_api.CreateDampingAttr().Set(default_damping)
+                if "max_force" in config:
+                    drive_api.CreateMaxForceAttr().Set(config["max_force"])
 
             joints[path] = joint
 
@@ -1399,6 +1430,14 @@ def Xform "World" {{
         self.assertEqual(model.joint_type.numpy()[joint_idx_AD], newton.JointType.D6)
         joint_dof_idx_AD = model.joint_qd_start.numpy()[joint_idx_AD]
         self.assertEqual(model.joint_effort_limit.numpy()[joint_dof_idx_AD], 30.0)
+
+        qd_start = model.joint_qd_start.numpy()
+        for path in ("/joint_AE", "/joint_AF", "/joint_AG", "/joint_AH1"):
+            with self.subTest(joint=path):
+                j = model.joint_label.index(path)
+                np.testing.assert_array_equal(
+                    model.joint_effort_limit.numpy()[qd_start[j] : qd_start[j + 1]], np.float32(newton.MAXVAL)
+                )
 
     @requires("pxr.Usd")
     def test_solimplimit_parsing(self):
@@ -4659,6 +4698,144 @@ def Xform "NotPSD" (
         self.assertTrue(any("not positive semidefinite" in m and "NotPSD" in m for m in warning_messages))
 
     @requires("pxr.Usd")
+    def test_newton_inertia_tolerance_matches_schema_validator(self):
+        """newton:inertia accepts rounding noise within 1e-9 of its largest element, like newton-usd-schemas."""
+        from pxr import Usd
+
+        usd_content = """#usda 1.0
+(
+    upAxis = "Z"
+)
+
+def PhysicsScene "physicsScene"
+{
+}
+
+def Xform "RoundingDiag" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (0, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, -1e-12, 0.0, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "RoundingEigenvalue" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (2, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, 1.0, 1.000000000001, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "NegativeDiagBeyondTolerance" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (4, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, -1e-6, 0.0, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "NegativeEigenvalueBeyondTolerance" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (6, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1.0, 1.0, 1.0, 1.000001, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+
+def Xform "TinyScaleNegativeDiag" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "NewtonMassAPI"]
+)
+{
+    double3 xformOp:translate = (8, 0, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    float physics:mass = 2.0
+    double[] newton:inertia = [1e-6, 1e-6, -1e-12, 0.0, 0.0, 0.0]
+
+    def Sphere "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double radius = 0.5
+    }
+}
+"""
+        stage = Usd.Stage.CreateInMemory()
+        stage.GetRootLayer().ImportFromString(usd_content)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            builder = newton.ModelBuilder()
+            builder.add_usd(stage)
+
+        warning_messages = [str(w.message) for w in caught]
+
+        def inertia_of(name):
+            return np.array(builder.body_inertia[builder.body_label.index(name)]).reshape(3, 3)
+
+        # Within tolerance: the authored tensor is used and nothing is warned about.
+        np.testing.assert_allclose(inertia_of("/RoundingDiag"), np.diag([1.0, 1.0, -1e-12]), rtol=0.0, atol=1e-14)
+        np.testing.assert_allclose(
+            inertia_of("/RoundingEigenvalue"),
+            np.array([[1.0, 1.000000000001, 0.0], [1.000000000001, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            rtol=0.0,
+            atol=1e-6,
+        )
+        for name in ("RoundingDiag", "RoundingEigenvalue"):
+            self.assertFalse(any(f"/{name}:" in m for m in warning_messages), name)
+
+        # Beyond tolerance, including a small tensor where an absolute 1e-9 would wrongly accept: warned and ignored.
+        for name, text in (
+            ("NegativeDiagBeyondTolerance", "negative diagonal"),
+            ("NegativeEigenvalueBeyondTolerance", "not positive semidefinite"),
+            ("TinyScaleNegativeDiag", "negative diagonal"),
+        ):
+            self.assertTrue(any(text in m and f"/{name}:" in m for m in warning_messages), name)
+            self.assertGreater(builder.body_mass[builder.body_label.index(f"/{name}")], 0.0)
+            self.assertGreaterEqual(np.linalg.eigvalsh(inertia_of(f"/{name}")).min(), 0.0, name)
+
+    @requires("pxr.Usd")
     def test_newton_inertia_empty_is_no_opinion(self):
         """An authored empty newton:inertia defers to physics:diagonalInertia without a warning."""
         from pxr import Usd
@@ -5262,6 +5439,61 @@ def Xform "Articulation" (
         # Find the values - one should be 1, one should be 0
         self.assertTrue(np.any(geom_priority == 1))
         self.assertTrue(np.any(geom_priority == 0))
+
+    @requires("pxr.Usd")
+    def test_shape_solref_mode_from_usd(self):
+        """Explicit USD contact modes override inference without discarding the raw pair."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        cases = (
+            ("/ImplicitDefault", None, False, SOLREF_MODE_MJCF_DEFAULT),
+            ("/ImplicitRaw", None, True, SOLREF_MODE_RAW),
+            ("/ForceSpace", SOLREF_MODE_FORCE_SPACE, False, SOLREF_MODE_FORCE_SPACE),
+            ("/ForceOverRaw", SOLREF_MODE_FORCE_SPACE, True, SOLREF_MODE_FORCE_SPACE),
+            ("/ExplicitRaw", SOLREF_MODE_RAW, True, SOLREF_MODE_RAW),
+            ("/DefaultOverRaw", SOLREF_MODE_MJCF_DEFAULT, True, SOLREF_MODE_MJCF_DEFAULT),
+        )
+        raw_solref = [0.01, 0.5]
+        for path, mode, has_raw, _ in cases:
+            prim = UsdGeom.Cube.Define(stage, path).GetPrim()
+            UsdPhysics.CollisionAPI.Apply(prim)
+            if mode is not None:
+                prim.CreateAttribute("newton:mujoco:solref_mode", Sdf.ValueTypeNames.Int).Set(mode)
+            if has_raw:
+                prim.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set(raw_solref)
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        shapes = builder.add_usd(stage, load_visual_shapes=False)["path_shape_map"]
+        model = builder.finalize(device="cpu")
+        modes = model.mujoco.solref_mode.numpy()
+        solrefs = model.mujoco.solref.numpy()
+        for path, _, has_raw, expected in cases:
+            with self.subTest(path=path):
+                self.assertEqual(modes[shapes[path]], expected)
+                if has_raw:
+                    np.testing.assert_array_equal(solrefs[shapes[path]], np.float32(raw_solref))
+
+    @requires("pxr.Usd")
+    def test_invalid_shape_solref_mode_from_usd(self):
+        """Reject unsupported contact modes and raw mode without a per-shape solref."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        for usd_type, value in (
+            (Sdf.ValueTypeNames.Int, 3),
+            (Sdf.ValueTypeNames.Float, 0.0),
+            (Sdf.ValueTypeNames.Int, SOLREF_MODE_RAW),
+        ):
+            with self.subTest(value=value, usd_type=usd_type):
+                stage = Usd.Stage.CreateInMemory()
+                prim = UsdGeom.Cube.Define(stage, "/Box").GetPrim()
+                UsdPhysics.CollisionAPI.Apply(prim)
+                prim.CreateAttribute("newton:mujoco:solref_mode", usd_type).Set(value)
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                with self.assertRaisesRegex(ValueError, r"/Box\.newton:mujoco:solref_mode"):
+                    builder.add_usd(stage, load_visual_shapes=False)
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_geom_group_parsing_and_conversion(self):
@@ -6695,6 +6927,130 @@ def Xform "Articulation" (
 
         return stage, shape_path
 
+    @requires("pxr.Usd", "PIL")
+    def test_horizontal_udim_texture(self):
+        """Pack the referenced layer's tiles and compose the atlas transform for both mesh import paths."""
+        from PIL import Image
+        from pxr import Sdf, Usd, UsdGeom, UsdShade
+
+        stage, shape_path = self._build_uvless_textured_visual_mesh_stage(material_subset=False)
+        mesh = UsdGeom.Mesh.Get(stage, shape_path)
+        coords = [(0, 0), (1, 0), (1, 1), (0, 1)]
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex).Set(
+            coords
+        )
+        albedo = UsdShade.Shader.Get(stage, "/Materials/Textured/Albedo")
+        albedo.GetInput("file").Set(Sdf.AssetPath("albedo.<UDIM>.png"))
+        albedo.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("raw")
+        transform = UsdShade.Shader.Define(stage, "/Materials/Textured/Transform")
+        transform.CreateIdAttr("UsdTransform2d")
+        transform.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set((0.5, 2))
+        transform.CreateInput("rotation", Sdf.ValueTypeNames.Float).Set(90)
+        transform.CreateInput("translation", Sdf.ValueTypeNames.Float2).Set((3, 0.25))
+        albedo.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            transform.CreateOutput("result", Sdf.ValueTypeNames.Float2)
+        )
+        layer = stage.GetRootLayer()
+        Sdf.CopySpec(layer, mesh.GetPath(), layer, "/Body/Other")
+        other = UsdGeom.Mesh.Get(stage, "/Body/Other")
+        UsdGeom.PrimvarsAPI(other).GetPrimvar("st").Set([(0, 0.5), (1, 0.5), (1, 1), (0, 1)])
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = os.path.join(directory, "source")
+            os.mkdir(source)
+            stage.GetRootLayer().Export(os.path.join(source, "mesh.usda"))
+            for tile, red in ((1002, 0), (1003, 128)):
+                Image.new("RGBA", (4, 2), (red, 0, 255, 127)).save(os.path.join(source, f"albedo.{tile}.png"))
+            composed = Usd.Stage.CreateNew(os.path.join(directory, "scene.usda"))
+            composed.GetRootLayer().subLayerPaths.append("source/mesh.usda")
+            composed.GetAttributeAtPath(albedo.GetInput("file").GetAttr().GetPath()).SetDocumentation(
+                "Metadata override"
+            )
+            builder = newton.ModelBuilder()
+            result = builder.add_usd(composed)
+            full = builder.shape_source[result["path_shape_map"][shape_path]]
+            self.assertIs(full.texture, builder.shape_source[result["path_shape_map"]["/Body/Other"]].texture)
+            # Mesh approximation copies meshes; the read-only atlas must stay shared.
+            self.assertIs(full.copy().texture, full.texture)
+            prim = composed.GetPrimAtPath(shape_path)
+            material_color = color_linear_to_srgb((0.25, 0.5, 0.75))
+            # get_mesh() chooses the tiles from the material's UVs even when it does not return them, and
+            # keeps the material's color instead of the importer's white display color.
+            for imported, expected_uvs, expected_color in (
+                (full, coords, (1.0, 1.0, 1.0)),
+                (usd.get_mesh(prim, load_uvs=True), coords, material_color),
+                (usd.get_mesh(prim), None, material_color),
+            ):
+                self.assertIsInstance(imported.texture, np.ndarray)
+                self.assertEqual(imported.texture.shape, (2, 8, 4))
+                np.testing.assert_array_equal(imported.texture[0, [1, 5]], [[0, 0, 255, 127], [188, 0, 255, 127]])
+                np.testing.assert_allclose(imported.texture_transform, ((0, -1, 1), (0.5, 0, 0.25)), atol=1e-7)
+                if expected_uvs is None:
+                    self.assertIsNone(imported.uvs)
+                else:
+                    np.testing.assert_allclose(imported.uvs, expected_uvs)
+                np.testing.assert_allclose(imported.color, expected_color, rtol=1e-6)
+
+            # UVs just inside a tile's right edge select that tile, and small outer overshoot is admitted.
+            Image.new("RGBA", (2, 2), (255, 0, 0, 255)).save(os.path.join(source, "edge.1001.png"))
+            edge = _UdimTexture(os.path.join(source, "edge.<UDIM>.png"), ColorSpace.SRGB)
+            for edge_uvs in ([(0.99992, 0), (0.99994, 0), (0.99994, 1)], [(-1e-5, 0), (1, 0), (1, 1)]):
+                triangle = newton.Mesh(
+                    np.eye(3, dtype=np.float32), np.array([0, 1, 2]), uvs=np.array(edge_uvs), compute_inertia=False
+                )
+                self.assertEqual(edge.apply_to([triangle]), {id(triangle)}, edge_uvs)
+
+            os.remove(os.path.join(source, "albedo.1003.png"))
+            with self.assertLogs("newton", level="WARNING") as logs:
+                builder = newton.ModelBuilder()
+                result = builder.add_usd(composed)
+            self.assertTrue(any("albedo.1003.png" in line for line in logs.output))
+            skipped = result["path_shape_map"][shape_path]
+            other = result["path_shape_map"]["/Body/Other"]
+            self.assertIsNone(builder.shape_source[skipped].texture)
+            np.testing.assert_array_equal(builder.shape_source[other].texture[0, 0], (0, 0, 255, 127))
+            # Shapes take their color from the atlas pass: the material's base color without the texture,
+            # white with it.
+            np.testing.assert_allclose(builder.shape_color[skipped], color_linear_to_srgb((0.25, 0.5, 0.75)), rtol=1e-6)
+            np.testing.assert_allclose(builder.shape_color[other], (1.0, 1.0, 1.0))
+
+    @requires("pxr.Usd", "PIL")
+    def test_horizontal_udim_http_subset(self):
+        """Load numbered HTTP tiles for a material subset and bound the resulting atlas size."""
+        from PIL import Image
+        from pxr import Sdf, UsdGeom, UsdShade
+
+        stage, shape_path = self._build_uvless_textured_visual_mesh_stage(material_subset=True)
+        mesh = UsdGeom.Mesh.Get(stage, "/Body/VisualMesh")
+        uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+        uv.Set([(0, 0), (2, 0), (2, 1), (0, 1)])
+        with tempfile.TemporaryDirectory() as directory:
+            for tile, color in ((1001, "red"), (1002, "blue")):
+                Image.new("RGB", (2050, 4), color).save(os.path.join(directory, f"tile.{tile}.png"))
+            handler = partial(SimpleHTTPRequestHandler, directory=directory)
+            with HTTPServer(("127.0.0.1", 0), handler) as server:
+                albedo = UsdShade.Shader.Get(stage, "/Materials/Textured/Albedo")
+                albedo.GetInput("file").Set(Sdf.AssetPath(f"http://127.0.0.1:{server.server_port}/tile.<UDIM>.png"))
+                thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                thread.start()
+                try:
+                    builder = newton.ModelBuilder()
+                    result = builder.add_usd(stage)
+                finally:
+                    server.shutdown()
+                    thread.join()
+        imported = builder.shape_source[result["path_shape_map"][shape_path]]
+        self.assertEqual(imported.texture.shape[1], 4096)
+        np.testing.assert_array_equal(imported.texture[0, [0, 4095]], [[255, 0, 0, 255], [0, 0, 255, 255]])
+        np.testing.assert_allclose(imported.texture_transform, ((0.5, 0, 0), (0, 1, 0)))
+
+        uv.Set([(0, 0), (2, 0), (2, 2), (0, 2)])
+        with self.assertLogs("newton", level="WARNING") as logs:
+            builder = newton.ModelBuilder()
+            result = builder.add_usd(stage)
+        self.assertTrue(any("1001-1010" in line for line in logs.output))
+        self.assertIsNone(builder.shape_source[result["path_shape_map"][shape_path]].texture)
+
     @requires("pxr.Usd")
     def test_uvless_textured_visual_mesh_disables_uv_sampling(self):
         """Verify a full visual mesh retains its texture when UVs are unavailable."""
@@ -7213,95 +7569,182 @@ def Xform "Articulation" (
             self.assertEqual({r.levelno for r in log_ctx.records if text in r.getMessage()}, {_logging.DEBUG})
 
     @requires("pxr.Usd")
-    def test_material_density_used_by_mass_properties(self):
-        """Test that physics material density contributes to imported body mass/inertia."""
-        from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
+    def test_massapi_openusd_parity(self):
+        """Compare mass, center of mass and the full tensor with explicit and omitted stage units."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdShade
 
-        stage = Usd.Stage.CreateInMemory()
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-        UsdPhysics.Scene.Define(stage, "/physicsScene")
+        def shape_information(prim):
+            # Bodies are untransformed. Derive callback inputs from USD independently of add_usd.
+            transform = Gf.Transform(UsdGeom.Xformable(prim).GetLocalTransformation())
+            if prim.IsA(UsdGeom.Capsule):
+                capsule = UsdGeom.Capsule(prim)
+                self.assertEqual(capsule.GetAxisAttr().Get(), UsdGeom.Tokens.x)
+                scale = (capsule.GetRadiusAttr().Get(), capsule.GetHeightAttr().Get() * 0.5, 0.0)
+                volume, center, tensor = newton.geometry.compute_inertia_shape(newton.GeoType.CAPSULE, scale, None, 1.0)
+                # The capsule's symmetry axis is +Z in Newton and +X in this prim.
+                tensor = np.asarray(tensor).reshape(3, 3)[::-1, ::-1]
+            else:
+                half_extents = np.abs(transform.GetScale()) * (0.5 * UsdGeom.Cube(prim).GetSizeAttr().Get())
+                volume, center, tensor = newton.geometry.compute_inertia_shape(
+                    newton.GeoType.BOX, half_extents, None, 1.0
+                )
+            info = UsdPhysics.RigidBodyAPI.MassInformation()
+            info.volume = volume
+            info.centerOfMass = Gf.Vec3f(*center)
+            info.inertia = Gf.Matrix3f(*np.asarray(tensor).flatten().tolist())
+            info.localPos = Gf.Vec3f(transform.GetTranslation())
+            info.localRot = Gf.Quatf(transform.GetRotation().GetQuat())
+            return info
 
-        body = UsdGeom.Xform.Define(stage, "/World/Body")
-        body_prim = body.GetPrim()
-        UsdPhysics.RigidBodyAPI.Apply(body_prim)
-        # Ensure parse_usd enters the MassAPI override path.
-        UsdPhysics.MassAPI.Apply(body_prim)
+        def author(prim, **attributes):
+            UsdPhysics.MassAPI.Apply(prim)
+            for name, value in attributes.items():
+                prim.GetAttribute(f"physics:{name}").Set(value)
 
-        collider = UsdGeom.Cube.Define(stage, "/World/Body/Collider")
-        collider.CreateSizeAttr().Set(2.0)  # side length = 2.0 -> volume = 8.0
-        collider_prim = collider.GetPrim()
-        UsdPhysics.CollisionAPI.Apply(collider_prim)
+        axes = Gf.Quatf(Gf.Rotation(Gf.Vec3d.ZAxis(), 30.0).GetQuat())
+        diagonal = Gf.Vec3f(1, 2, 3)
+        offset = Gf.Vec3f(0.25, 0.125, 0)
+        # Unsafe inputs are tested separately, without calling OpenUSD on uninitialized data.
+        # Blocked attributes: https://github.com/PixarAnimationStudios/OpenUSD/issues/4155
+        # Rejected colliders: https://github.com/PixarAnimationStudios/OpenUSD/issues/4246
+        # Instance proxies: https://github.com/PixarAnimationStudios/OpenUSD/issues/3845
+        # Expected differences from OpenUSD. Assert Newton's result instead of skipping these cases.
+        # Tiny (discarded inertia): https://github.com/PixarAnimationStudios/OpenUSD/issues/4410
+        # Complete (uninitialized axes): https://github.com/PixarAnimationStudios/OpenUSD/issues/4411
+        expected_diagonals = {
+            "Tiny": (1e-6, 2e-6, 3e-6),  # Only exact zero is the schema sentinel, not a norm below 1e-5.
+            "Roundoff": (0, 2, 2),  # Clamp negative roundoff on a rank-deficient tensor.
+            "Negative": (1, 1, 1),  # Reject negative collider moments. A 6 kg unit cube has I = 1.
+            "Complete": (1, 2, 3),  # No aggregate. OpenUSD can return uninitialized axes, use identity.
+            "NoUnits": (1000.0 / 6.0,) * 3,  # Newton assumes meters, so a unit cube weighs 1000 kg.
+        }
 
-        density = 250.0
-        material = UsdShade.Material.Define(stage, "/World/Materials/Dense")
-        material_prim = material.GetPrim()
-        UsdPhysics.MaterialAPI.Apply(material_prim).CreateDensityAttr().Set(density)
-        UsdShade.MaterialBindingAPI.Apply(collider_prim).Bind(material, "physics")
+        def check_stage(meters_per_unit):
+            stage = Usd.Stage.CreateInMemory()
+            if meters_per_unit is not None:
+                UsdGeom.SetStageMetersPerUnit(stage, meters_per_unit)
+            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+            UsdPhysics.Scene.Define(stage, "/physicsScene")
+            bodies = {}
 
-        builder = newton.ModelBuilder()
-        result = builder.add_usd(stage)
+            def add_body(name, **values):
+                prim = UsdGeom.Xform.Define(stage, f"/{name}").GetPrim()
+                bodies[name] = UsdPhysics.RigidBodyAPI.Apply(prim)
+                if values:
+                    author(prim, **values)
+                return prim
 
-        body_idx = result["path_body_map"]["/World/Body"]
-        expected_mass = density * 8.0
-        self.assertAlmostEqual(builder.body_mass[body_idx], expected_mass, places=4)
-        body_com = np.array(builder.body_com[body_idx], dtype=np.float32)
-        np.testing.assert_allclose(body_com, np.zeros(3, dtype=np.float32), atol=1e-6, rtol=1e-6)
+            def add_box(body, x=0, y=0, scale=(1, 1, 1), **values):
+                box = UsdGeom.Cube.Define(stage, body.GetPath().AppendChild("B" if x else "A"))
+                box.CreateSizeAttr(1.0)
+                box.AddTranslateOp().Set(Gf.Vec3d(x, y, 0))
+                box.AddScaleOp().Set(Gf.Vec3f(*scale))
+                UsdPhysics.CollisionAPI.Apply(box.GetPrim())
+                if values:
+                    author(box.GetPrim(), **values)
+                return box.GetPrim()
 
-        # For a solid cube with side length a: I = (1/6) * m * a^2 on each axis.
-        expected_diag = (1.0 / 6.0) * expected_mass * (2.0**2)
-        inertia = np.array(builder.body_inertia[body_idx]).reshape(3, 3)
-        np.testing.assert_allclose(np.diag(inertia), np.array([expected_diag, expected_diag, expected_diag]), rtol=1e-4)
-        np.testing.assert_allclose(
-            inertia - np.diag(np.diag(inertia)),
-            np.zeros((3, 3), dtype=np.float32),
-            atol=1e-6,
-        )
+            def bind(prim, name, density=None):
+                material = UsdShade.Material.Define(stage, f"/Materials/{name}")
+                api = UsdPhysics.MaterialAPI.Apply(material.GetPrim())
+                if density is not None:
+                    api.CreateDensityAttr(density)
+                UsdShade.MaterialBindingAPI.Apply(prim).Bind(material, materialPurpose="physics")
 
-    @requires("pxr.Usd")
-    def test_material_density_mass_properties_with_stage_linear_scale(self):
-        """Test mass/inertia parsing when stage metersPerUnit is not 1.0."""
-        from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
+            if meters_per_unit is None:
+                add_box(add_body("NoUnits"))
+                # An empty body MassAPI still inherits the material's authored stage density.
+                body = add_body("MaterialWithMassAPI")
+                author(body)
+                bind(add_box(body, scale=(2, 2, 2)), "Dense", 250.0)
+            else:
+                add_box(add_body("Default"))
+                bind(add_box(add_body("Material")), "Dense", 250.0)
+                bind(add_box(add_body("NoDensity")), "Empty")
 
-        stage = Usd.Stage.CreateInMemory()
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        UsdGeom.SetStageMetersPerUnit(stage, 0.01)
-        UsdPhysics.Scene.Define(stage, "/physicsScene")
+            if meters_per_unit == 1.0:
+                # The native shape descriptor can omit a material inherited from the body (OpenUSD #4309).
+                for body in (add_body("Inherited"), add_body("InheritedWithCOM", centerOfMass=offset)):
+                    bind(body, "Dense", 250.0)
+                    add_box(body)
 
-        body = UsdGeom.Xform.Define(stage, "/World/Body")
-        body_prim = body.GetPrim()
-        UsdPhysics.RigidBodyAPI.Apply(body_prim)
-        UsdPhysics.MassAPI.Apply(body_prim)
+                # Two offset cubes give a non-diagonal aggregate. Each partial override must keep
+                # the missing quantity from the aggregate, including the order of principal moments.
+                for name, values in (
+                    ("Axes", {"principalAxes": axes}),
+                    ("Diagonal", {"diagonalInertia": diagonal}),
+                    ("Shift", {"mass": 10.0, "centerOfMass": offset}),
+                    ("Density", {"density": 500.0}),
+                    ("MassDensity", {"mass": 10.0, "density": 500.0}),
+                ):
+                    body = add_body(name, **values)
+                    bind(add_box(body), "First", 1000.0)
+                    bind(add_box(body, 1, 1), "Second", 4000.0)
 
-        collider = UsdGeom.Cube.Define(stage, "/World/Body/Collider")
-        collider.CreateSizeAttr().Set(2.0)  # side length in stage units
-        collider_prim = collider.GetPrim()
-        UsdPhysics.CollisionAPI.Apply(collider_prim)
+                # Descending moments ensure an ascending eigensolver cannot silently swap axes.
+                add_box(add_body("Unsorted", principalAxes=axes), scale=(1, 2, 3))
+                add_box(add_body("ColliderAxes"), scale=(1, 2, 3), principalAxes=axes)
+                # Use different prim and shape frames so applying the axes in the wrong frame is observable.
+                body = add_body("CapsuleAxes")
+                capsule = UsdGeom.Capsule.Define(stage, body.GetPath().AppendChild("Collider"))
+                capsule.CreateAxisAttr(UsdGeom.Tokens.x)
+                capsule.CreateRadiusAttr(0.5)
+                capsule.CreateHeightAttr(2.0)
+                UsdPhysics.CollisionAPI.Apply(capsule.GetPrim())
+                author(capsule.GetPrim(), principalAxes=axes, centerOfMass=offset)
 
-        density = 250.0
-        material = UsdShade.Material.Define(stage, "/World/Materials/Dense")
-        UsdPhysics.MaterialAPI.Apply(material.GetPrim()).CreateDensityAttr().Set(density)
-        UsdShade.MaterialBindingAPI.Apply(collider_prim).Bind(material, "physics")
+                add_box(add_body("ColliderDensity", density=500.0), density=250.0)
+                add_box(add_body("Scaled"), scale=(2, 3, 4), centerOfMass=offset, mass=3.0)
+                add_box(add_body("Reflected"), scale=(-2, 2, 2), centerOfMass=offset, mass=3.0)
+                add_box(add_body("Rescaled", mass=3.0), mass=2.0, diagonalInertia=diagonal, principalAxes=axes)
+                add_box(add_body("Tiny", mass=0.01, diagonalInertia=Gf.Vec3f(1e-6, 2e-6, 3e-6)))
+                add_box(add_body("Roundoff", diagonalInertia=Gf.Vec3f(-1e-10, 2, 2)))
+                add_box(add_body("Negative"), mass=6.0, diagonalInertia=Gf.Vec3f(-1, 2, 3))
+                add_box(add_body("Complete", mass=3.0, diagonalInertia=diagonal, centerOfMass=offset), mass=20.0)
+            elif meters_per_unit == 0.01:
+                add_body("Bare", mass=3.0, principalAxes=Gf.Quatf(1.0))
+                partial = add_body("Partial")
+                author(partial)
+                add_box(partial)
 
-        builder = newton.ModelBuilder()
-        with self.assertWarnsRegex(UserWarning, "non-unit linear units are not supported"):
-            result = builder.add_usd(stage)
+            builder = newton.ModelBuilder()
+            if meters_per_unit is None:
+                result = builder.add_usd(stage)
+                self.assertEqual(result["linear_unit"], 1.0)
+            else:
+                warning = "diagonalInertia must have finite" if meters_per_unit == 1.0 else "non-unit linear units"
+                with self.assertWarnsRegex(newton.NewtonWarning, warning):
+                    result = builder.add_usd(stage)
+                self.assertEqual(result["linear_unit"], meters_per_unit)
+            for name, rigid in bodies.items():
+                with self.subTest(case=name, meters_per_unit=meters_per_unit):
+                    idx = result["path_body_map"][f"/{name}"]
+                    if name == "Complete":
+                        # Avoid reading an uninitialized GfQuatf even in the Python wrapper.
+                        mass, center = 3.0, offset
+                    else:
+                        mass, moments, center, rotation = rigid.ComputeMassProperties(shape_information)
+                    if name == "NoUnits":
+                        self.assertAlmostEqual(mass, 0.001)  # OpenUSD assumes centimeters.
+                        mass = 1000.0
+                    elif name == "MaterialWithMassAPI":
+                        # Independently check the analytic result for a solid cube of side 2.
+                        self.assertAlmostEqual(mass, 250.0 * 8.0)
+                        np.testing.assert_allclose(moments, [mass * 4.0 / 6.0] * 3, rtol=1e-6)
+                    if name in expected_diagonals:
+                        expected = np.diag(expected_diagonals[name])
+                    else:
+                        frame = np.asarray(Gf.Matrix3f(rotation))
+                        expected = frame.T @ np.diag(moments) @ frame
+                    np.testing.assert_allclose(builder.body_mass[idx], mass, rtol=1e-6)
+                    np.testing.assert_allclose(builder.body_com[idx], center, atol=1e-6)
+                    np.testing.assert_allclose(
+                        np.asarray(builder.body_inertia[idx]).reshape(3, 3), expected, rtol=2e-6, atol=1e-12
+                    )
 
-        self.assertAlmostEqual(result["linear_unit"], 0.01, places=7)
-
-        body_idx = result["path_body_map"]["/World/Body"]
-        expected_mass = density * 8.0  # 2^3 stage units
-        self.assertAlmostEqual(builder.body_mass[body_idx], expected_mass, places=4)
-
-        # For a solid cube: I = (1/6) * m * a^2 on each axis.
-        expected_diag = (1.0 / 6.0) * expected_mass * (2.0**2)
-        inertia = np.array(builder.body_inertia[body_idx]).reshape(3, 3)
-        np.testing.assert_allclose(np.diag(inertia), np.array([expected_diag, expected_diag, expected_diag]), rtol=1e-4)
-        np.testing.assert_allclose(
-            inertia - np.diag(np.diag(inertia)),
-            np.zeros((3, 3), dtype=np.float32),
-            atol=1e-6,
-        )
+        check_stage(1.0)
+        check_stage(0.01)
+        check_stage(None)
 
     @requires("pxr.Usd")
     def test_massapi_authored_mass_with_non_unit_mass_unit_warns(self):
@@ -7325,55 +7768,22 @@ def Xform "Articulation" (
         collider_prim = collider.GetPrim()
         UsdPhysics.CollisionAPI.Apply(collider_prim)
 
+        default = UsdGeom.Cube.Define(stage, "/World/Default")
+        default.CreateSizeAttr(0.1)
+        UsdPhysics.RigidBodyAPI.Apply(default.GetPrim())
+        UsdPhysics.CollisionAPI.Apply(default.GetPrim())
+
         builder = newton.ModelBuilder()
         with self.assertWarnsRegex(UserWarning, "non-unit mass units are not supported"):
             result = builder.add_usd(stage)
 
+        # A 0.1 m cube at 1000 kg/m^3 weighs 1 kg, or 1000 stage mass units.
+        self.assertAlmostEqual(builder.body_mass[result["path_body_map"]["/World/Default"]], 1000.0, places=3)
         self.assertAlmostEqual(result["mass_unit"], 0.001, places=7)
         body_idx = result["path_body_map"]["/World/Body"]
         self.assertAlmostEqual(builder.body_mass[body_idx], 3.0, places=6)
         inertia = np.array(builder.body_inertia[body_idx]).reshape(3, 3)
         np.testing.assert_allclose(np.diag(inertia), np.array([0.1, 0.2, 0.3]), atol=1e-6, rtol=1e-6)
-
-    @requires("pxr.Usd")
-    def test_collider_massapi_density_used_by_mass_properties(self):
-        """Test that collider MassAPI density contributes in ComputeMassProperties fallback."""
-        from pxr import Usd, UsdGeom, UsdPhysics
-
-        stage = Usd.Stage.CreateInMemory()
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-        UsdPhysics.Scene.Define(stage, "/physicsScene")
-
-        body = UsdGeom.Xform.Define(stage, "/World/Body")
-        body_prim = body.GetPrim()
-        UsdPhysics.RigidBodyAPI.Apply(body_prim)
-        # Partial body MassAPI -> triggers ComputeMassProperties callback path.
-        UsdPhysics.MassAPI.Apply(body_prim)
-
-        collider = UsdGeom.Cube.Define(stage, "/World/Body/Collider")
-        collider.CreateSizeAttr().Set(2.0)  # side length = 2.0 -> volume = 8.0
-        collider_prim = collider.GetPrim()
-        UsdPhysics.CollisionAPI.Apply(collider_prim)
-
-        density = 250.0
-        UsdPhysics.MassAPI.Apply(collider_prim).CreateDensityAttr().Set(density)
-
-        builder = newton.ModelBuilder()
-        result = builder.add_usd(stage)
-
-        body_idx = result["path_body_map"]["/World/Body"]
-        expected_mass = density * 8.0
-        self.assertAlmostEqual(builder.body_mass[body_idx], expected_mass, places=4)
-
-        expected_diag = (1.0 / 6.0) * expected_mass * (2.0**2)
-        inertia = np.array(builder.body_inertia[body_idx]).reshape(3, 3)
-        np.testing.assert_allclose(np.diag(inertia), np.array([expected_diag, expected_diag, expected_diag]), rtol=1e-4)
-        np.testing.assert_allclose(
-            inertia - np.diag(np.diag(inertia)),
-            np.zeros((3, 3), dtype=np.float32),
-            atol=1e-6,
-        )
 
     @requires("pxr.Usd")
     def test_collider_massapi_without_body_massapi(self):
@@ -7647,48 +8057,6 @@ def Xform "Articulation" (
         np.testing.assert_array_equal(np.array(builder.body_inv_inertia[body_idx]).reshape(3, 3), np.zeros((3, 3)))
 
     @requires("pxr.Usd")
-    def test_material_density_without_massapi_uses_shape_material(self):
-        """Test that non-MassAPI bodies use collider material density for mass accumulation."""
-        from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
-
-        stage = Usd.Stage.CreateInMemory()
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-        UsdPhysics.Scene.Define(stage, "/physicsScene")
-
-        body = UsdGeom.Xform.Define(stage, "/World/Body")
-        body_prim = body.GetPrim()
-        UsdPhysics.RigidBodyAPI.Apply(body_prim)
-        # Intentionally do NOT apply MassAPI here.
-
-        collider = UsdGeom.Cube.Define(stage, "/World/Body/Collider")
-        collider.CreateSizeAttr().Set(2.0)  # side length = 2.0 -> volume = 8.0
-        collider_prim = collider.GetPrim()
-        UsdPhysics.CollisionAPI.Apply(collider_prim)
-
-        density = 250.0
-        material = UsdShade.Material.Define(stage, "/World/Materials/Dense")
-        UsdPhysics.MaterialAPI.Apply(material.GetPrim()).CreateDensityAttr().Set(density)
-        UsdShade.MaterialBindingAPI.Apply(collider_prim).Bind(material, "physics")
-
-        builder = newton.ModelBuilder()
-        result = builder.add_usd(stage)
-
-        body_idx = result["path_body_map"]["/World/Body"]
-        expected_mass = density * 8.0
-        self.assertAlmostEqual(builder.body_mass[body_idx], expected_mass, places=4)
-
-        # For a solid cube with side length a: I = (1/6) * m * a^2 on each axis.
-        expected_diag = (1.0 / 6.0) * expected_mass * (2.0**2)
-        inertia = np.array(builder.body_inertia[body_idx]).reshape(3, 3)
-        np.testing.assert_allclose(np.diag(inertia), np.array([expected_diag, expected_diag, expected_diag]), rtol=1e-4)
-        np.testing.assert_allclose(
-            inertia - np.diag(np.diag(inertia)),
-            np.zeros((3, 3), dtype=np.float32),
-            atol=1e-6,
-        )
-
-    @requires("pxr.Usd")
     def test_material_without_density_uses_default_shape_density(self):
         """Test that bound materials without authored density fall back to default shape density."""
         from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
@@ -7799,79 +8167,6 @@ def Xform "Articulation" (
 
         body_idx = result["path_body_map"]["/World/Scaled/Body"]
         np.testing.assert_allclose(builder.body_com[body_idx], [0.6, 0.0, 0.0], atol=1e-6, rtol=1e-6)
-
-    @requires("pxr.Usd")
-    def test_massapi_authored_mass_and_inertia_short_circuits_compute(self):
-        """If body has authored mass+diagonalInertia, use them directly without compute fallback."""
-        from pxr import Gf, Usd, UsdGeom, UsdPhysics
-
-        stage = Usd.Stage.CreateInMemory()
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-        UsdPhysics.Scene.Define(stage, "/physicsScene")
-
-        body = UsdGeom.Xform.Define(stage, "/World/Body")
-        body_prim = body.GetPrim()
-        UsdPhysics.RigidBodyAPI.Apply(body_prim)
-        body_mass_api = UsdPhysics.MassAPI.Apply(body_prim)
-        body_mass_api.CreateMassAttr().Set(3.0)
-        body_mass_api.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(0.1, 0.2, 0.3))
-
-        # Add collider with conflicting authored mass props that would affect computed inertia.
-        collider = UsdGeom.Cube.Define(stage, "/World/Body/Collider")
-        collider.CreateSizeAttr().Set(2.0)
-        collider_prim = collider.GetPrim()
-        UsdPhysics.CollisionAPI.Apply(collider_prim)
-        collider_mass_api = UsdPhysics.MassAPI.Apply(collider_prim)
-        collider_mass_api.CreateMassAttr().Set(20.0)
-        collider_mass_api.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(13.333334, 13.333334, 13.333334))
-
-        builder = newton.ModelBuilder()
-        result = builder.add_usd(stage)
-        body_idx = result["path_body_map"]["/World/Body"]
-
-        self.assertAlmostEqual(builder.body_mass[body_idx], 3.0, places=6)
-        inertia = np.array(builder.body_inertia[body_idx]).reshape(3, 3)
-        np.testing.assert_allclose(np.diag(inertia), np.array([0.1, 0.2, 0.3]), atol=1e-6, rtol=1e-6)
-        np.testing.assert_allclose(inertia - np.diag(np.diag(inertia)), np.zeros((3, 3), dtype=np.float32), atol=1e-7)
-
-    @requires("pxr.Usd")
-    def test_massapi_partial_body_falls_back_to_compute(self):
-        """If body MassAPI is partial (missing inertia), compute fallback should provide inertia."""
-        from pxr import Gf, Usd, UsdGeom, UsdPhysics
-
-        stage = Usd.Stage.CreateInMemory()
-        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-        UsdPhysics.Scene.Define(stage, "/physicsScene")
-
-        body = UsdGeom.Xform.Define(stage, "/World/Body")
-        body_prim = body.GetPrim()
-        UsdPhysics.RigidBodyAPI.Apply(body_prim)
-        body_mass_api = UsdPhysics.MassAPI.Apply(body_prim)
-        body_mass_api.CreateMassAttr().Set(1.0)  # inertia intentionally omitted
-
-        collider = UsdGeom.Cube.Define(stage, "/World/Body/Collider")
-        collider.CreateSizeAttr().Set(2.0)
-        collider_prim = collider.GetPrim()
-        UsdPhysics.CollisionAPI.Apply(collider_prim)
-        collider_mass_api = UsdPhysics.MassAPI.Apply(collider_prim)
-        collider_mass_api.CreateMassAttr().Set(2.0)
-        # For side length 2 and mass 2: I_diag = (1/6) * m * a^2 = 4/3.
-        collider_mass_api.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(1.3333334, 1.3333334, 1.3333334))
-
-        builder = newton.ModelBuilder()
-        result = builder.add_usd(stage)
-        body_idx = result["path_body_map"]["/World/Body"]
-
-        # Body mass is authored and should still be honored.
-        self.assertAlmostEqual(builder.body_mass[body_idx], 1.0, places=6)
-        # Fallback computation should use collider information to derive inertia.
-        expected_diag = (1.0 / 6.0) * 1.0 * (2.0**2)  # => 2/3
-        inertia = np.array(builder.body_inertia[body_idx]).reshape(3, 3)
-        np.testing.assert_allclose(
-            np.diag(inertia), np.array([expected_diag, expected_diag, expected_diag]), atol=1e-5, rtol=1e-5
-        )
 
     @requires("pxr.Usd")
     def test_massapi_fallback_values_are_ignored(self):
@@ -8077,88 +8372,54 @@ def Xform "Articulation" (
 
     @requires("pxr.Usd")
     def test_massapi_invalid_diag_inertia_is_unspecified_and_warns(self):
-        """Negative or non-finite body diagonalInertia warns and falls back like unauthored."""
+        """Reject invalid body and collider moments, but clamp only relative rounding noise."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
-        for label, invalid_diag in (
-            ("Negative", Gf.Vec3f(-1e-6, 2e-6, 3e-6)),
-            ("Inf", Gf.Vec3f(math.inf, 2e-6, 3e-6)),
-            ("NaN", Gf.Vec3f(math.nan, 2e-6, 3e-6)),
-        ):
-            with self.subTest(value=label):
-                stage = Usd.Stage.CreateInMemory()
-                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-                UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-                UsdPhysics.Scene.Define(stage, "/physicsScene")
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        cases = {"Control": None, "Negative": -1e-6, "Inf": math.inf, "NaN": math.nan, "Roundoff": -1e-15}
+        invalid_paths = []
+        for owner in ("Body", "Collider"):
+            for name, moment in cases.items():
+                path = f"/{owner}{name}"
+                body = UsdGeom.Xform.Define(stage, path).GetPrim()
+                UsdPhysics.RigidBodyAPI.Apply(body)
+                api = UsdPhysics.MassAPI.Apply(body)
+                cube = UsdGeom.Cube.Define(stage, f"{path}/Box")
+                cube.CreateSizeAttr(0.2)
+                UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+                if owner == "Collider":
+                    api = UsdPhysics.MassAPI.Apply(cube.GetPrim())
+                else:
+                    api.CreateCenterOfMassAttr(Gf.Vec3f(0.01, 0.02, 0.03))
+                api.CreateMassAttr(5.0)
+                if moment is not None:
+                    api.CreateDiagonalInertiaAttr(Gf.Vec3f(moment, 2e-6, 2e-6))
+                    if name != "Roundoff":
+                        invalid_paths.append(str(api.GetPrim().GetPath()))
 
-                for name, author_invalid in (("Control", False), ("Invalid", True)):
-                    body_path = f"/World/{name}"
-                    body = UsdGeom.Xform.Define(stage, body_path)
-                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
-                    mass_api = UsdPhysics.MassAPI.Apply(body.GetPrim())
-                    mass_api.CreateMassAttr().Set(5.0)
-                    mass_api.CreateCenterOfMassAttr().Set(Gf.Vec3f(0.01, 0.02, 0.03))
-                    if author_invalid:
-                        mass_api.CreateDiagonalInertiaAttr().Set(invalid_diag)
-
-                    collider = UsdGeom.Cube.Define(stage, f"{body_path}/Collider")
-                    collider.CreateSizeAttr().Set(0.2)
-                    UsdPhysics.CollisionAPI.Apply(collider.GetPrim())
-
-                builder = newton.ModelBuilder()
-                with self.assertWarnsRegex(UserWarning, r"diagonalInertia must have finite, nonnegative components"):
-                    result = builder.add_usd(stage)
-
-                control = result["path_body_map"]["/World/Control"]
-                invalid = result["path_body_map"]["/World/Invalid"]
-                self.assertAlmostEqual(builder.body_mass[invalid], builder.body_mass[control], places=6)
-                np.testing.assert_allclose(
-                    builder.body_inertia[invalid], builder.body_inertia[control], atol=1e-6, rtol=1e-6
-                )
-
-    @requires("pxr.Usd")
-    def test_massapi_invalid_collider_diag_inertia_is_unspecified_and_warns(self):
-        """Negative or non-finite collider diagonalInertia warns and falls back like unauthored."""
-        from pxr import Gf, Usd, UsdGeom, UsdPhysics
-
-        for label, invalid_diag in (
-            ("Negative", Gf.Vec3f(-1e-6, 2e-6, 3e-6)),
-            ("Inf", Gf.Vec3f(math.inf, 2e-6, 3e-6)),
-            ("NaN", Gf.Vec3f(math.nan, 2e-6, 3e-6)),
-        ):
-            with self.subTest(value=label):
-                stage = Usd.Stage.CreateInMemory()
-                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-                UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-                UsdPhysics.Scene.Define(stage, "/physicsScene")
-
-                for name, author_invalid in (("Control", False), ("Invalid", True)):
-                    body_path = f"/World/{name}"
-                    body = UsdGeom.Xform.Define(stage, body_path)
-                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
-                    UsdPhysics.MassAPI.Apply(body.GetPrim())  # incomplete -> compute fallback
-
-                    collider = UsdGeom.Cube.Define(stage, f"{body_path}/Collider")
-                    collider.CreateSizeAttr().Set(0.2)
-                    UsdPhysics.CollisionAPI.Apply(collider.GetPrim())
-                    collider_mass_api = UsdPhysics.MassAPI.Apply(collider.GetPrim())
-                    collider_mass_api.CreateMassAttr().Set(5.0)
-                    if author_invalid:
-                        collider_mass_api.CreateDiagonalInertiaAttr().Set(invalid_diag)
-
-                builder = newton.ModelBuilder()
-                with self.assertWarnsRegex(UserWarning, r"diagonalInertia must have finite, nonnegative components"):
-                    result = builder.add_usd(stage)
-
-                control = result["path_body_map"]["/World/Control"]
-                invalid = result["path_body_map"]["/World/Invalid"]
-                self.assertAlmostEqual(builder.body_mass[invalid], builder.body_mass[control], places=6)
-                invalid_inertia = np.array(builder.body_inertia[invalid])
-                self.assertTrue(np.isfinite(invalid_inertia).all())
-                if label == "Negative":
-                    # Non-finite values also reach OpenUSD's aggregation directly from the
-                    # stage and alter its result; fixing that is a deferred follow-up.
-                    np.testing.assert_allclose(invalid_inertia, builder.body_inertia[control], atol=1e-6, rtol=1e-6)
+        builder = newton.ModelBuilder()
+        with self.assertWarnsRegex(
+            newton.NewtonWarning, "diagonalInertia must have finite, nonnegative components"
+        ) as w:
+            indices = builder.add_usd(stage)["path_body_map"]
+        self.assertCountEqual(
+            [str(item.message).split(":")[0] for item in w.warnings if "diagonalInertia" in str(item.message)],
+            invalid_paths,
+        )
+        for owner in ("Body", "Collider"):
+            control = indices[f"/{owner}Control"]
+            for name in cases:
+                with self.subTest(owner=owner, case=name):
+                    idx = indices[f"/{owner}{name}"]
+                    self.assertAlmostEqual(builder.body_mass[idx], 5.0)
+                    expected = np.diag([0, 2e-6, 2e-6]) if name == "Roundoff" else builder.body_inertia[control]
+                    np.testing.assert_allclose(
+                        np.asarray(builder.body_inertia[idx]).reshape(3, 3),
+                        np.asarray(expected).reshape(3, 3),
+                        rtol=1e-6,
+                    )
 
     @requires("pxr.Usd")
     def test_massapi_blocked_attributes_are_unspecified(self):
@@ -8237,13 +8498,7 @@ def Xform "Articulation" (
             UsdPhysics.CollisionAPI.Apply(collider.GetPrim())
 
         builder = newton.ModelBuilder()
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message=r"Body /World/(Control|Blocked): authored mass and density without authored diagonalInertia",
-                category=UserWarning,
-            )
-            result = builder.add_usd(stage)
+        result = builder.add_usd(stage)
 
         control = result["path_body_map"]["/World/Control"]
         blocked = result["path_body_map"]["/World/Blocked"]
@@ -8251,87 +8506,51 @@ def Xform "Articulation" (
         np.testing.assert_allclose(builder.body_inertia[blocked], builder.body_inertia[control], atol=1e-6, rtol=1e-6)
 
     @requires("pxr.Usd")
-    def test_massapi_invalid_body_values_warn(self):
-        """Invalid non-fallback body mass/density warn when the authored override is dropped."""
+    def test_massapi_invalid_scalar_values_warn(self):
+        """Warn once per invalid mass or density and fall back to the same unmodified geometry."""
         from pxr import Usd, UsdGeom, UsdPhysics
 
-        def make_stage(author):
-            stage = Usd.Stage.CreateInMemory()
-            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-            UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-            UsdPhysics.Scene.Define(stage, "/physicsScene")
-            body = UsdGeom.Xform.Define(stage, "/World/Body")
-            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
-            author(UsdPhysics.MassAPI.Apply(body.GetPrim()))
-            collider = UsdGeom.Cube.Define(stage, "/World/Body/Collider")
-            collider.CreateSizeAttr().Set(0.2)
-            UsdPhysics.CollisionAPI.Apply(collider.GetPrim())
-            return stage
-
-        for invalid_mass in (-5.0, math.inf, math.nan):
-            with self.subTest(mass=invalid_mass):
-                with self.assertWarnsRegex(UserWarning, r"authored mass is not positive and finite"):
-                    builder = newton.ModelBuilder()
-                    result = builder.add_usd(
-                        make_stage(lambda api, value=invalid_mass: api.CreateMassAttr().Set(value))
-                    )
-                body_idx = result["path_body_map"]["/World/Body"]
-                self.assertGreater(builder.body_mass[body_idx], 0.0)
-
-        control_builder = newton.ModelBuilder()
-        control_result = control_builder.add_usd(make_stage(lambda api: None))
-        control_idx = control_result["path_body_map"]["/World/Body"]
-        for invalid_density in (-1.0, math.inf, math.nan):
-            with self.subTest(density=invalid_density):
-                with self.assertWarnsRegex(UserWarning, r"MassAPI density must be positive and finite"):
-                    builder = newton.ModelBuilder()
-                    result = builder.add_usd(
-                        make_stage(lambda api, value=invalid_density: api.CreateDensityAttr().Set(value))
-                    )
-                body_idx = result["path_body_map"]["/World/Body"]
-                self.assertAlmostEqual(builder.body_mass[body_idx], control_builder.body_mass[control_idx], places=6)
-                np.testing.assert_allclose(
-                    builder.body_inertia[body_idx], control_builder.body_inertia[control_idx], atol=1e-6, rtol=1e-6
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        expected = {}
+        for owner, attribute in (("Body", "mass"), ("Body", "density"), ("Collider", "density")):
+            for label, value in (("Negative", -1.0), ("Inf", math.inf), ("NaN", math.nan)):
+                path = f"/{owner}_{attribute}_{label}"
+                body = UsdGeom.Xform.Define(stage, path).GetPrim()
+                UsdPhysics.RigidBodyAPI.Apply(body)
+                UsdPhysics.MassAPI.Apply(body)
+                cube = UsdGeom.Cube.Define(stage, f"{path}/Box")
+                cube.CreateSizeAttr(0.2)
+                UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+                prim = body if owner == "Body" else cube.GetPrim()
+                if owner == "Collider":
+                    UsdPhysics.MassAPI.Apply(prim)
+                prim.GetAttribute(f"physics:{attribute}").Set(value)
+                expected[path] = (
+                    f"Body {path}: authored mass is not positive and finite"
+                    if attribute == "mass"
+                    else f"{prim.GetPath()}: authored MassAPI density must be positive and finite"
                 )
 
-    @requires("pxr.Usd")
-    def test_massapi_invalid_collider_density_warns(self):
-        """Invalid collider density warns and falls back like an unspecified value."""
-        from pxr import Usd, UsdGeom, UsdPhysics
-
-        for invalid_density in (-1.0, math.inf, math.nan):
-            with self.subTest(density=invalid_density):
-                stage = Usd.Stage.CreateInMemory()
-                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-                UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-                UsdPhysics.Scene.Define(stage, "/physicsScene")
-
-                for name, density in (("Control", None), ("Invalid", invalid_density)):
-                    body_path = f"/World/{name}"
-                    body = UsdGeom.Xform.Define(stage, body_path)
-                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
-                    UsdPhysics.MassAPI.Apply(body.GetPrim())
-
-                    collider = UsdGeom.Cube.Define(stage, f"{body_path}/Collider")
-                    collider.CreateSizeAttr().Set(0.2)
-                    UsdPhysics.CollisionAPI.Apply(collider.GetPrim())
-                    if density is not None:
-                        UsdPhysics.MassAPI.Apply(collider.GetPrim()).CreateDensityAttr().Set(density)
-
-                builder = newton.ModelBuilder()
-                with self.assertWarnsRegex(UserWarning, r"MassAPI density must be positive and finite"):
-                    result = builder.add_usd(stage)
-
-                control = result["path_body_map"]["/World/Control"]
-                invalid = result["path_body_map"]["/World/Invalid"]
-                self.assertAlmostEqual(builder.body_mass[invalid], builder.body_mass[control], places=6)
+        builder = newton.ModelBuilder()
+        with self.assertWarns(newton.NewtonWarning) as caught:
+            indices = builder.add_usd(stage)["path_body_map"]
+        messages = [str(w.message) for w in caught.warnings if issubclass(w.category, newton.NewtonWarning)]
+        self.assertEqual(len(messages), len(expected))
+        mass = builder.default_shape_cfg.density * 0.2**3
+        for path, warning in expected.items():
+            with self.subTest(path=path):
+                self.assertTrue(any(warning in message for message in messages), warning)
+                idx = indices[path]
+                self.assertAlmostEqual(builder.body_mass[idx], mass, places=5)
                 np.testing.assert_allclose(
-                    builder.body_inertia[invalid], builder.body_inertia[control], atol=1e-6, rtol=1e-6
+                    np.asarray(builder.body_inertia[idx]).reshape(3, 3), np.eye(3) * mass * 0.2**2 / 6, rtol=1e-6
                 )
 
     @requires("pxr.Usd")
     def test_massapi_density_rescale_keeps_inverse_inertia_consistent(self):
-        """The accumulated-property fallback rescales inertia and its inverse together."""
+        """Keep inertia and its inverse consistent when falling back to body density."""
         from pxr import Usd, UsdGeom, UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()
@@ -8343,16 +8562,14 @@ def Xform "Articulation" (
         UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
         UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateDensityAttr().Set(2000.0)
 
-        # A non-finite collider mass drives ComputeMassProperties to a non-finite
-        # result, entering the accumulated-property fallback with a density rescale.
+        # An invalid collider mass must fall back to the inherited body density.
         collider = UsdGeom.Cube.Define(stage, "/World/Body/Collider")
         collider.CreateSizeAttr().Set(0.2)
         UsdPhysics.CollisionAPI.Apply(collider.GetPrim())
         UsdPhysics.MassAPI.Apply(collider.GetPrim()).CreateMassAttr().Set(math.inf)
 
         builder = newton.ModelBuilder()
-        with warnings.catch_warnings(record=True):
-            warnings.simplefilter("always")
+        with self.assertWarnsRegex(newton.NewtonWarning, "mass must be positive and finite"):
             result = builder.add_usd(stage)
 
         body_idx = result["path_body_map"]["/World/Body"]
@@ -8378,6 +8595,7 @@ def Xform "Articulation" (
             ("VisualOnly", 1.0, "visual", None),
             ("Cube", 1.0, "collider", None),
             ("Authored", 1.0, None, Gf.Vec3f(1.0, 2.0, 3.0)),
+            ("InvalidInertia", 1.0, None, Gf.Vec3f(-1.0, 1.0, 1.0)),
         ):
             body = UsdGeom.Xform.Define(stage, f"/World/{name}")
             UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
@@ -8392,7 +8610,8 @@ def Xform "Articulation" (
                     UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
 
         builder = newton.ModelBuilder()
-        result = builder.add_usd(stage)
+        with self.assertWarnsRegex(UserWarning, "diagonalInertia must have finite, nonnegative components"):
+            result = builder.add_usd(stage)
 
         def inertia(name):
             return np.array(builder.body_inertia[result["path_body_map"][f"/World/{name}"]]).reshape(3, 3)
@@ -8403,6 +8622,8 @@ def Xform "Articulation" (
         # Solid cube of unit mass and edge 2: I = m * s**2 / 6.
         np.testing.assert_allclose(inertia("Cube"), np.eye(3) * 2.0**2 / 6.0, rtol=1e-5)
         np.testing.assert_allclose(np.diag(inertia("Authored")), [1.0, 2.0, 3.0], rtol=1e-6)
+        # Invalid diagonal inertia is unspecified, as if only the mass were authored.
+        np.testing.assert_allclose(inertia("InvalidInertia"), np.eye(3) * 0.4 * 1.0 * 0.1**2, rtol=1e-6)
 
     @requires("pxr.Usd")
     def test_massapi_authored_mass_without_inertia_scales_to_uniform_density(self):
@@ -8502,7 +8723,7 @@ def Xform "Articulation" (
         body = UsdGeom.Xform.Define(stage, "/World/Body")
         body_prim = body.GetPrim()
         UsdPhysics.RigidBodyAPI.Apply(body_prim)
-        # Partial body MassAPI -> triggers ComputeMassProperties callback path.
+        # Partial body MassAPI requires geometry-derived properties.
         UsdPhysics.MassAPI.Apply(body_prim).CreateMassAttr().Set(1.0)
 
         # Cone inertia/computation is defined in the local +Z frame; use +X axis to require
@@ -8535,6 +8756,82 @@ def Xform "Articulation" (
         np.testing.assert_allclose(body_com, np.array([-0.5, 0.0, 0.0], dtype=np.float32), atol=1e-5, rtol=1e-5)
 
     @requires("pxr.Usd")
+    def test_massapi_body_mass_scales_collider_mass_properties(self):
+        """An authored body mass rescales the colliders' own mass properties.
+
+        Collider MassAPI values are in the collider prim's frame, also for axial shapes,
+        including when the collider inherits a reflection from its body.
+        """
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdPhysics.Scene.Define(stage, "/physicsScene")
+
+        axial = UsdGeom.Xform.Define(stage, "/World/Axial")
+        UsdPhysics.RigidBodyAPI.Apply(axial.GetPrim())
+        UsdPhysics.MassAPI.Apply(axial.GetPrim()).CreateMassAttr().Set(2.0)
+        capsule = UsdGeom.Capsule.Define(stage, "/World/Axial/Collider")
+        capsule.CreateRadiusAttr().Set(0.05)
+        capsule.CreateHeightAttr().Set(0.2)
+        capsule.CreateAxisAttr().Set(UsdGeom.Tokens.x)
+        UsdPhysics.CollisionAPI.Apply(capsule.GetPrim())
+        collider_mass = UsdPhysics.MassAPI.Apply(capsule.GetPrim())
+        collider_mass.CreateMassAttr().Set(1.0)
+        collider_mass.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(0.01, 0.02, 0.03))
+        collider_mass.CreateCenterOfMassAttr().Set(Gf.Vec3f(0.05, 0.0, 0.0))
+
+        # Collider newton:inertia overrides its diagonal inertia; a zero-thickness shell keeps
+        # its authored mass and inertia although its shell has no volume.
+        names = ("Tensor", "Shell", "Mirrored", "MirroredBody")
+        for name, geometry in zip(names, (UsdGeom.Cube, UsdGeom.Sphere, UsdGeom.Cube, UsdGeom.Cube), strict=True):
+            body_prim = UsdGeom.Xform.Define(stage, f"/World/{name}").GetPrim()
+            UsdPhysics.RigidBodyAPI.Apply(body_prim)
+            collider_prim = geometry.Define(stage, f"/World/{name}/Collider").GetPrim()
+            UsdPhysics.CollisionAPI.Apply(collider_prim)
+            collider_mass = UsdPhysics.MassAPI.Apply(collider_prim)
+            collider_mass.CreateMassAttr().Set(1.0)
+            collider_mass.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(0.5, 0.5, 0.5))
+            collider_prim.AddAppliedSchema("NewtonMassAPI")
+            if name == "Tensor":
+                collider_prim.CreateAttribute("newton:inertia", Sdf.ValueTypeNames.DoubleArray).Set(
+                    [0.1, 0.2, 0.3, 0.0, 0.0, 0.0]
+                )
+            elif name == "Shell":
+                collider_prim.CreateAttribute("newton:massModel", Sdf.ValueTypeNames.Token).Set("shell")
+                collider_prim.CreateAttribute("newton:shellThickness", Sdf.ValueTypeNames.Float).Set(0.0)
+            elif name == "Mirrored":
+                # A mirrored collider keeps its authored center of mass in its own frame.
+                UsdGeom.Xformable(collider_prim).AddScaleOp().Set(Gf.Vec3f(-1.0, 1.0, 1.0))
+                collider_mass.CreateCenterOfMassAttr().Set(Gf.Vec3f(0.0, 0.25, 0.0))
+            else:
+                # So does a collider that inherits a reflection and a scale from its body.
+                UsdGeom.Xformable(body_prim).AddScaleOp().Set(Gf.Vec3f(-2.0, -2.0, -2.0))
+                collider_mass.CreateCenterOfMassAttr().Set(Gf.Vec3f(0.25, 0.0, 0.0))
+
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(stage)
+
+        for name, com in (("Mirrored", [0.0, 0.25, 0.0]), ("MirroredBody", [-0.5, 0.0, 0.0])):
+            idx = result["path_body_map"][f"/World/{name}"]
+            np.testing.assert_allclose(np.array(builder.body_com[idx]), com, atol=1e-6, err_msg=name)
+        diagonals = {"Tensor": [0.1, 0.2, 0.3], "Shell": [0.5] * 3, "Mirrored": [0.5] * 3, "MirroredBody": [0.5] * 3}
+        for name, diagonal in diagonals.items():
+            idx = result["path_body_map"][f"/World/{name}"]
+            self.assertAlmostEqual(builder.body_mass[idx], 1.0, places=6, msg=name)
+            np.testing.assert_allclose(
+                np.array(builder.body_inertia[idx]).reshape(3, 3), np.diag(diagonal), atol=1e-6, err_msg=name
+            )
+
+        axial_idx = result["path_body_map"]["/World/Axial"]
+        self.assertAlmostEqual(builder.body_mass[axial_idx], 2.0, places=6)
+        np.testing.assert_allclose(np.array(builder.body_com[axial_idx]), [0.05, 0.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(
+            np.array(builder.body_inertia[axial_idx]).reshape(3, 3), np.diag([0.02, 0.04, 0.06]), atol=1e-6
+        )
+
+    @requires("pxr.Usd")
     def test_massapi_partial_body_mesh_uses_cached_mesh_loading(self):
         """Mesh collider mass fallback should not reload the same USD mesh multiple times."""
         from pxr import Usd, UsdGeom, UsdPhysics
@@ -8547,7 +8844,7 @@ def Xform "Articulation" (
         body = UsdGeom.Xform.Define(stage, "/World/Body")
         body_prim = body.GetPrim()
         UsdPhysics.RigidBodyAPI.Apply(body_prim)
-        # Partial body MassAPI -> triggers ComputeMassProperties callback path.
+        # Partial body MassAPI requires geometry-derived properties.
         UsdPhysics.MassAPI.Apply(body_prim).CreateMassAttr().Set(1.0)
 
         mesh = UsdGeom.Mesh.Define(stage, "/World/Body/Collider")
@@ -8906,7 +9203,7 @@ def Xform "Articulation" (
 
     @requires("pxr.Usd")
     def test_contact_response_solref_over_material(self):
-        """Test MuJoCo per-geom solref wins over material when MuJoCo resolver has priority."""
+        """Test per-geom mjc:solref fills ke/kd only when SolverMuJoCo would rebuild solref from them."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
         from newton._src.usd.schemas import SchemaResolverMjc, SchemaResolverNewton  # noqa: PLC0415
@@ -8933,20 +9230,51 @@ def Xform "Articulation" (
         UsdShade.MaterialBindingAPI.Apply(col_prim).Bind(mat, "physics")
         col_prim.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set([0.01, 0.5])
 
-        # MuJoCo resolver first -> solref wins over material ke/kd
+        bare = UsdGeom.Cube.Define(stage, "/Articulation/Body/Bare")
+        UsdPhysics.CollisionAPI.Apply(bare.GetPrim())
+        bare.GetPrim().CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set([0.01, 0.5])
+
+        # An explicit selector takes this collider out of raw mode despite its mjc:solref.
+        explicit = UsdGeom.Cube.Define(stage, "/Articulation/Body/ExplicitDefault").GetPrim()
+        UsdPhysics.CollisionAPI.Apply(explicit)
+        explicit.CreateAttribute("mjc:solref", Sdf.ValueTypeNames.DoubleArray).Set([0.01, 0.5])
+        explicit.CreateAttribute("newton:mujoco:solref_mode", Sdf.ValueTypeNames.Int).Set(SOLREF_MODE_MJCF_DEFAULT)
+
+        # With the MuJoCo attributes registered the shapes are in SOLREF_MODE_RAW: SolverMuJoCo
+        # uses the raw solref, and its per-unit-mass gains (40000 / 200) are not stored in the
+        # force-space fields. The material applies, or the builder defaults without one.
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
         result = builder.add_usd(stage, schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()])
         model = builder.finalize()
         idx = result["path_shape_map"]["/Articulation/Body/Col"]
+        bare_idx = result["path_shape_map"]["/Articulation/Body/Bare"]
 
-        expected_ke = 1.0 / (0.01**2 * 0.5**2)
-        expected_kd = 2.0 / 0.01
-        self.assertAlmostEqual(model.shape_material_ke.numpy()[idx], expected_ke, places=1)
-        self.assertAlmostEqual(model.shape_material_kd.numpy()[idx], expected_kd, places=1)
-        # kf/ka fall through to material (no MuJoCo per-shape kf/ka)
+        self.assertAlmostEqual(model.shape_material_ke.numpy()[idx], 4000.0, places=1)
+        self.assertAlmostEqual(model.shape_material_kd.numpy()[idx], 100.0, places=1)
+        self.assertAlmostEqual(model.shape_material_ke.numpy()[bare_idx], builder.default_shape_cfg.ke, places=1)
+        self.assertAlmostEqual(model.shape_material_kd.numpy()[bare_idx], builder.default_shape_cfg.kd, places=1)
+        for shape in (idx, bare_idx):
+            self.assertEqual(model.mujoco.solref_mode.numpy()[shape], SOLREF_MODE_RAW)
+            assert_np_equal(model.mujoco.solref.numpy()[shape], np.array([0.01, 0.5]), tol=1e-6)
         self.assertAlmostEqual(model.shape_material_kf.numpy()[idx], builder.default_shape_cfg.kf, places=1)
         self.assertAlmostEqual(model.shape_material_ka.numpy()[idx], builder.default_shape_cfg.ka, places=4)
+
+        # Outside raw mode SolverMuJoCo rebuilds solref from ke/kd, so they keep the solref-derived values.
+        explicit_idx = result["path_shape_map"]["/Articulation/Body/ExplicitDefault"]
+        self.assertEqual(model.mujoco.solref_mode.numpy()[explicit_idx], SOLREF_MODE_MJCF_DEFAULT)
+        self.assertAlmostEqual(model.shape_material_ke.numpy()[explicit_idx], 1.0 / (0.01**2 * 0.5**2), places=1)
+        self.assertAlmostEqual(model.shape_material_kd.numpy()[explicit_idx], 2.0 / 0.01, places=1)
+
+        # Without solref_mode, SolverMuJoCo rebuilds solref from ke/kd, so the solref-derived
+        # values of the MuJoCo resolver still win over the material.
+        builder_legacy = newton.ModelBuilder()
+        result_legacy = builder_legacy.add_usd(stage, schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()])
+        self.assertNotIn("mujoco:solref_mode", builder_legacy.custom_attributes)
+        for path in ("/Articulation/Body/Col", "/Articulation/Body/Bare"):
+            legacy_idx = result_legacy["path_shape_map"][path]
+            self.assertAlmostEqual(builder_legacy.shape_material_ke[legacy_idx], 1.0 / (0.01**2 * 0.5**2), places=1)
+            self.assertAlmostEqual(builder_legacy.shape_material_kd[legacy_idx], 2.0 / 0.01, places=1)
 
         # Newton resolver first -> material wins over solref
         builder2 = newton.ModelBuilder()
@@ -9431,6 +9759,111 @@ def Xform "Articulation" (
 
         self.assertEqual(model.mujoco.equality_constraint_count, 1)
         self.assertFalse(bool(model.mujoco.equality_constraint_enabled.numpy()[0]))
+
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
+    def test_mjc_equality_loop_collision_filtering(self):
+        """Apply USD joint and scene collision settings to converted equality loops."""
+        import mujoco
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        def build_stage(kind, torquescale, endpoint, collision_enabled, scene_filter_parent):
+            stage = Usd.Stage.CreateInMemory()
+            UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+            UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+            stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/World").GetPrim())
+            if scene_filter_parent is not None:
+                scene = UsdPhysics.Scene.Define(stage, "/physicsScene")
+                scene.GetPrim().CreateAttribute("mjc:flag:filterparent", Sdf.ValueTypeNames.Bool).Set(
+                    scene_filter_parent
+                )
+
+            if endpoint == "body":
+                for name, x in (("A", 0.0), ("B", 0.05)):
+                    body = UsdGeom.Xform.Define(stage, f"/World/{name}")
+                    body.AddTranslateOp().Set(Gf.Vec3d(x, 0.0, 0.0))
+                    UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                    sphere = UsdGeom.Sphere.Define(stage, f"/World/{name}/Shape")
+                    sphere.CreateRadiusAttr(0.1)
+                    UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+                targets = ("/World/A", "/World/B")
+            else:
+                static = UsdGeom.Sphere.Define(stage, "/World/Static")
+                static.CreateRadiusAttr(0.1)
+                UsdPhysics.CollisionAPI.Apply(static.GetPrim())
+                body = UsdGeom.Xform.Define(stage, "/World/Body")
+                body.AddTranslateOp().Set(Gf.Vec3d(0.05, 0.0, 0.0))
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                sphere = UsdGeom.Sphere.Define(stage, "/World/Body/Shape")
+                sphere.CreateRadiusAttr(0.1)
+                UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+                targets = ("/World", "/World/Body") if endpoint == "world0" else ("/World/Body", "/World")
+
+            if kind == "connect":
+                joint = UsdPhysics.SphericalJoint.Define(stage, "/World/Equality")
+                schema = "MjcEqualityConnectAPI"
+            else:
+                joint = UsdPhysics.FixedJoint.Define(stage, "/World/Equality")
+                schema = "MjcEqualityWeldAPI"
+                joint.GetPrim().CreateAttribute("mjc:torqueScale", Sdf.ValueTypeNames.Double).Set(torquescale)
+            joint.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[schema]))
+            joint.CreateBody0Rel().SetTargets([targets[0]])
+            joint.CreateBody1Rel().SetTargets([targets[1]])
+            joint.CreateExcludeFromArticulationAttr(True)
+            if collision_enabled is not None:
+                joint.CreateCollisionEnabledAttr(collision_enabled)
+            return stage
+
+        for kind, torquescale, expected_joint in (
+            ("connect", None, JointType.BALL),
+            ("weld", 1.0, JointType.FIXED),
+            ("weld", 0.0, JointType.BALL),
+        ):
+            # The scene flag affects unauthored BALL loops, but not FIXED loops.
+            cases = [
+                ("body", None, False, True, expected_joint == JointType.FIXED),
+                ("body", True, None, True, False),
+                ("body", False, False, True, True),
+            ]
+            if kind == "connect":
+                cases.extend(
+                    [
+                        ("body", None, None, True, True),
+                        ("body", None, False, False, True),
+                    ]
+                )
+            # World-facing loops never filter the body against unrelated static shapes.
+            endpoint = "world1" if torquescale == 0.0 else "world0"
+            world_collision = None if expected_joint == JointType.FIXED else False
+            cases.append((endpoint, world_collision, None, True, False))
+
+            for endpoint, collision_enabled, scene_filter_parent, parse_options, filtered in cases:
+                with self.subTest(
+                    kind=kind,
+                    torquescale=torquescale,
+                    endpoint=endpoint,
+                    collision_enabled=collision_enabled,
+                    scene_filter_parent=scene_filter_parent,
+                    parse_mujoco_options=parse_options,
+                ):
+                    stage = build_stage(kind, torquescale, endpoint, collision_enabled, scene_filter_parent)
+                    builder = newton.ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    if endpoint == "body":
+                        result = builder.add_usd(stage, enable_self_collisions=True, parse_mujoco_options=parse_options)
+                    else:
+                        with self.assertWarnsRegex(newton.NewtonWarning, "another joint already connects"):
+                            result = builder.add_usd(
+                                stage, enable_self_collisions=True, parse_mujoco_options=parse_options
+                            )
+                    joint_id = result["path_joint_map"]["/World/Equality"]
+                    self.assertEqual(builder.joint_type[joint_id], expected_joint)
+                    self.assertEqual(builder.joint_collision_filter_parent[joint_id], filtered)
+                    model = builder.finalize(device="cpu")
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=True, use_mujoco_contacts=True)
+                    eq_map = solver.mjc_eq_to_newton_eq.numpy()[0]
+                    self.assertEqual(sum(target >= 0 for target in eq_map), 1)
+                    mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                    self.assertEqual(solver.mj_data.ncon, 0 if filtered else 1)
 
     @requires("pxr.Usd")
     def test_mjc_equality_connect_site_parsing(self):

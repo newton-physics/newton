@@ -407,8 +407,7 @@ def _assert_model_geoms_conversion_consistency(
     atol = atol or {}
     geoms = model_kamino.geoms
 
-    # Pure aliases: label/type/flags/pointer/scale/collision-group/gap/margin
-    # and the collidable-pair list are pure aliases.
+    # Pure aliases: label/type/flags/pointer/scale/collision-group are pure aliases.
     aliases = [
         ("label", "shape_label"),
         ("type", "shape_type"),
@@ -416,9 +415,6 @@ def _assert_model_geoms_conversion_consistency(
         ("ptr", "shape_source_ptr"),
         ("params", "shape_scale"),
         ("group", "shape_collision_group"),
-        ("gap", "shape_gap"),
-        ("margin", "shape_margin"),
-        ("collidable_pairs", "shape_contact_pairs"),
         ("bid", "shape_body"),
     ]
     for kamino_attr, newton_attr in aliases:
@@ -488,7 +484,7 @@ def assert_model_conversion_consistency(
         model_newton: The source `newton.Model` the conversion was built from.
         model_kamino: The `ModelKamino` produced by `ModelKamino.from_newton(model_newton)`.
         excluded: Kamino-side field names to skip (e.g. ``"q_i_0"``, ``"X_Bj"``,
-            ``"material"``). A name is matched against whichever body/joint/geom
+            ``"offset"``). A name is matched against whichever body/joint/geom
             field of that name exists, so e.g. ``"wid"`` skips it in all three.
         rtol: Per-field relative tolerance overrides for the invertible-transform
             checks (e.g. ``{"q_i_0": 1e-4}``), keyed the same way as `excluded`.

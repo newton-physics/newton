@@ -11,7 +11,7 @@ import warp as wp
 from asv_runner.benchmarks.mark import SkipNotImplemented, skip_benchmark_if
 
 import newton
-from newton.actuators import Actuator, DrivePD, JointSpaceResponse
+from newton.actuators import Actuator, ActuatorControlPD, JointSpaceResponse
 
 wp.config.log_level = wp.LOG_WARNING
 wp.config.enable_backward = False
@@ -87,7 +87,7 @@ class _ActuatorBenchmark:
             self.actuator = Actuator(
                 indices=wp.array(dofs, dtype=wp.uint32),
                 pos_indices=wp.array(coords, dtype=wp.uint32),
-                drive=DrivePD(kp=wp.full(n, KP, dtype=float), kd=wp.full(n, KD, dtype=float)),
+                control=ActuatorControlPD(kp=wp.full(n, KP, dtype=float), kd=wp.full(n, KD, dtype=float)),
                 control_target_pos_attr="joint_target_q",
                 control_target_vel_attr="joint_target_qd",
             )

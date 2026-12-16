@@ -30,6 +30,7 @@ from pxr import Usd, UsdGeom
 import newton
 import newton.examples
 from newton import ParticleFlags
+from newton.examples.vbd._viewer import set_bag_view
 
 logger = logging.getLogger(__name__)
 
@@ -330,8 +331,7 @@ class Example:
         self.contacts = self.pipeline.contacts()
 
         self.viewer.set_model(self.model)
-        if hasattr(self.viewer, "renderer"):
-            self.viewer.renderer.draw_wireframe = True
+        set_bag_view(self.viewer)
         self.viewer.set_camera(wp.vec3(0.0, -0.8, 0.6), -20.0, 90.0)
 
     def simulate(self):

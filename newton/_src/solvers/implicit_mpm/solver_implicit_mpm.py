@@ -1045,7 +1045,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """
         collider_velocity_mode: Literal["forward", "backward"] = "forward"
         """Collider velocity computation mode. ``'forward'`` uses the current velocity,
-        ``'backward'`` uses the previous timestep position."""
+        ``'backward'`` uses the previous timestep position. Proxy bodies with a finite collider mass
+        (:attr:`~newton.BodyFlags.PROXY`) use their integrated ``body_qd`` in both modes."""
 
         # grid
         voxel_size: float = 0.1
@@ -1054,7 +1055,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Type of grid to use.
 
         A capacity-bounded ``"sparse"`` grid is rebuilt in place. Dense grids
-        read dynamic bounds on the host.
+        read dynamic bounds on the host. A fixed CUDA grid takes its bounds
+        from active particles at construction and requires at least one.
+        Activate all particles that may wake before constructing the solver.
         """
         grid_padding: int = 0
         """Number of empty cells to add around particles when allocating the grid."""
@@ -1553,8 +1556,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
     def register_custom_attributes(cls, builder: newton.ModelBuilder) -> None:
         """Register MPM-specific custom attributes in the 'mpm' namespace.
 
-        This method registers per-particle material parameters and state variables
-        for the implicit MPM solver.
+        This method registers particle material parameters, state variables, and shape collider materials.
+        Register before :meth:`~newton.ModelBuilder.add_usd` to import the per-shape attributes as
+        ``newton:mpm:collider_*`` custom USD properties; see :ref:`mpm-collider-materials`.
 
         Attributes registered on Model (per-particle):
             - ``mpm:young_modulus``: Young's modulus in Pa
@@ -1571,6 +1575,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             - ``mpm:viscosity``: Viscosity for plasticity [Pa·s]
 
         Attributes registered on Model (per-shape):
+            - ``mpm:collider_margin``: Collider margin in m; a negative value (default) uses the shape margin
+            - ``mpm:collider_friction``: Coulomb friction coefficient; a negative value (default) uses the shape
+              friction and its friction mode
             - ``mpm:collider_adhesion``: Collider adhesion in Pa, used when the shape is a collider
               (see :meth:`setup_collider`)
             - ``mpm:collider_projection_threshold``: Collider projection threshold in m; a negative value (default)
@@ -1718,6 +1725,26 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         )
 
         # Per-shape collider material
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="collider_margin",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=-1.0,
+                namespace="mpm",
+            )
+        )
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="collider_friction",
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                assignment=newton.Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=-1.0,
+                namespace="mpm",
+            )
+        )
         builder.add_custom_attribute(
             newton.ModelBuilder.CustomAttribute(
                 name="collider_adhesion",
@@ -1950,6 +1977,19 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         # Materialize graph-persistent topology and buffers before callers can capture step().
         self._last_step_data = LastStepData()
+        # Proxy-body collider impulses since the last proxy sync, summed over sub-steps.
+        self._proxy_body_impulse = None
+        self._proxy_body_step_impulse = None
+        self._proxy_collider_body_qd = None
+        self._backward_collider_body_qd = None
+        self._backward_collider_body_q_prev = None
+        if model.body_count > 0 and np.any(model.body_flags.numpy() & int(newton.BodyFlags.PROXY)):
+            self._proxy_body_impulse = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
+            self._proxy_body_step_impulse = wp.zeros_like(self._proxy_body_impulse)
+            self._proxy_collider_body_qd = wp.zeros_like(self._proxy_body_impulse)
+            # Allocated in either mode, since collider_velocity_mode may change after construction.
+            self._backward_collider_body_qd = wp.zeros_like(self._proxy_body_impulse)
+            self._backward_collider_body_q_prev = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
         with wp.ScopedDevice(model.device):
             self._scratchpad = ImplicitMPMScratchpad()
             pic = self._particles_to_cells(model.particle_q)
@@ -1991,7 +2031,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         By default, collisions are set up against all shapes in the model with
         ``newton.ShapeFlags.COLLIDE_PARTICLES``. Use this method to customize
-        collider sources, materials, or to read colliders from a different model.
+        collider sources, materials, or to read colliders from a different model. Per-shape MPM material
+        attributes are read during setup; call this method again to apply later changes.
 
         Convex-hull shapes (:attr:`newton.GeoType.CONVEX_MESH`) collide by the convex
         hull of their vertices. Building that hull requires ``scipy``, which the
@@ -2257,9 +2298,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self, world_mask: wp.array[wp.bool] | None
     ) -> tuple[fem.SpacePartition | None, fem.SpacePartition | None]:
         reset_partitions = []
-        for name, field, scratch_field in (
-            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field),
-            ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field),
+        # Only grid and smoothed stress warm starts read a grid-backed stress field.
+        stress_field_read = self._stress_warmstart in ("grid", "smoothed")
+        for name, field, scratch_field, field_read in (
+            # Rebuildable sparse grids read keyed impulses instead of this field, but on a
+            # shared grid those keys carry no world either, so grid impulses always block.
+            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field, True),
+            ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field, stress_field_read),
         ):
             if field is None:
                 reset_partitions.append(None)
@@ -2275,6 +2320,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 reset_partitions.append(None)
                 continue
             if self._initial_world_count > 1 and not self._separate_worlds:
+                if not field_read:
+                    # The solver never reads this field, so leaving it uncleared is safe.
+                    reset_partitions.append(None)
+                    continue
                 raise RuntimeError(
                     "Masked reset cannot selectively clear grid-backed warm starts when "
                     "Config.separate_worlds=False for a multi-world model; set separate_worlds=True or reset all worlds."
@@ -2367,7 +2416,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         particle history is reset. Particle- and grid-backed warm starts are
         cleared for selected worlds. Grid-backed warm starts cannot be
         selectively cleared on a shared multi-world grid; use
-        :attr:`Config.separate_worlds` or a full reset. A full reset clears
+        :attr:`Config.separate_worlds` or a full reset. On a shared grid, masked
+        reset is therefore refused when :attr:`Config.collider_basis` is not a
+        ``pic`` basis, or when :attr:`Config.warmstart_mode` is ``"grid"`` or
+        ``"smoothed"`` (including ``"auto"`` when it resolves to ``"grid"``)
+        and :attr:`Config.strain_basis` is not a ``pic`` basis. A full reset clears
         every warm-start field. Sparse-grid rebuild status is always cleared at
         a valid reset boundary, and the previous-collider-pose cache is
         refreshed from ``state``. When present, the final mask entry selects
@@ -2489,6 +2542,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             ):
                 last_step_data.gimp_stress[1].zero_()
             pic = self._particles_to_cells(state_in.particle_q)
+            collider_body_qd = self._proxy_collider_body_velocities(state_in, dt)
             if self.collider_basis[:3] == "pic" and self.collider_basis[3:].isdigit():
                 contact_pic = self._scratchpad.contact_pic if self.gimp else pic
                 if contact_pic is not None:
@@ -2508,13 +2562,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         motion,
                         self._mpm_model.collider,
                         state_in.body_q,
-                        state_in.body_qd,
+                        collider_body_qd,
                         dt,
                         self._mpm_model.voxel_size,
                         self.temporary_store,
                     )
             scratch = self._rebuild_scratchpad(pic)
-            self._step_impl(state_in, state_out, dt, pic, scratch)
+            self._step_impl(state_in, state_out, dt, pic, scratch, collider_body_qd)
+            self._apply_proxy_body_impulses(state_in, state_out, collider_body_qd)
             scratch.release_temporaries()
             if last_step_data.gimp_stress is not None:
                 last_step_data.gimp_warmstart_state = state_out
@@ -2562,9 +2617,24 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         out_body_acceleration: wp.array[wp.vec3] | None,
         out_particle_acceleration: wp.array[wp.vec3] | None,
     ) -> None:
-        """Evaluate gravity acceleration applied internally by the MPM solver."""
-        if out_body_acceleration is not None:
-            out_body_acceleration.zero_()
+        """Evaluate gravity acceleration applied internally by the MPM solver.
+
+        Bodies get gravity only if they are proxies with a finite collider mass, which the solver integrates.
+        """
+        if out_body_acceleration is not None and out_body_acceleration.shape[0] > 0:
+            wp.launch(
+                _eval_mpm_proxy_body_gravity_kernel,
+                dim=out_body_acceleration.shape[0],
+                inputs=[
+                    int(newton.BodyFlags.PROXY),
+                    self.model.body_flags,
+                    self._mpm_model.collider_body_mass,
+                    self.model.gravity,
+                    self.model.body_world,
+                    out_body_acceleration,
+                ],
+                device=self.model.device,
+            )
         if out_particle_acceleration is not None:
             super().coupling_eval_gravity_acceleration(None, out_particle_acceleration)
 
@@ -2576,9 +2646,16 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         iteration_restart: bool = False,
         dt: float = 0.0,
     ) -> None:
-        """Synchronize deformable collider meshes after particle input-state updates."""
+        """Synchronize deformable collider meshes after particle input-state updates.
+
+        A proxy body pose or velocity sync, or an iteration restart, drops the accumulated proxy-body impulses.
+        """
         del dt
         flags = int(flags)
+        if self._proxy_body_impulse is not None and (
+            iteration_restart or flags & int(StateFlags.BODY_Q | StateFlags.BODY_QD)
+        ):
+            self._proxy_body_impulse.zero_()
         update_points = bool(flags & StateFlags.PARTICLE_Q)
         update_velocities = bool(flags & StateFlags.PARTICLE_QD)
         if not (update_points or update_velocities) or not self._mpm_model.deformable_collider_vertex_ranges:
@@ -2635,7 +2712,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         body_gravity_acceleration: wp.array[wp.vec3],
         dt: float,
     ) -> None:
-        """Remove lagged velocity-level proxy wrenches from collider velocities."""
+        """Remove lagged proxy wrenches and gravity from the velocities of compliant proxy colliders.
+
+        The solver adds gravity back over its steps; see :meth:`coupling_eval_gravity_acceleration`.
+        Gravity is evaluated from the current collider masses, as in the steps, rather than from the cached
+        ``body_gravity_acceleration``.
+        """
         del body_gravity_acceleration
         if state.body_q is None or state.body_qd is None or body_local_to_proxy_global.shape[0] == 0:
             return
@@ -2647,6 +2729,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 float(dt),
                 body_local_to_proxy_global,
                 coupling_forces,
+                int(newton.BodyFlags.PROXY),
+                self.model.body_flags,
+                self.model.gravity,
+                self.model.body_world,
+                self._mpm_model.collider_body_mass,
                 state.body_q,
                 self.model.body_inv_inertia,
                 self.model.body_inv_mass,
@@ -2666,32 +2753,131 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         contacts: newton.Contacts | None,
         dt: float,
     ) -> None:
-        """Convert MPM collider grid impulses to proxy-body wrenches."""
+        """Convert the collider impulses on proxy bodies to proxy-body wrenches.
+
+        Returns the impulses of all steps since the last proxy sync divided by ``dt``, and consumes them.
+        """
         del body_qd_before, state_out, contacts
         if dt <= 0.0:
             raise ValueError("MPM proxy wrench harvesting requires a positive dt")
         out_body_f.zero_()
-
-        impulses, positions, collider_ids = self.collect_collider_impulses(state)
-        if collider_ids.shape[0] == 0:
+        if self._proxy_body_impulse is None or state.body_q is None:
             return
-        body_q = state.body_q if state.body_q is not None else self.model.body_q
 
         wp.launch(
             _harvest_mpm_proxy_wrenches_kernel,
-            dim=collider_ids.shape[0],
+            dim=min(body_local_to_proxy_global.shape[0], self._proxy_body_impulse.shape[0]),
             inputs=[
                 float(dt),
-                collider_ids,
-                impulses,
-                positions,
-                self.collider_body_index,
                 body_local_to_proxy_global,
                 int(newton.BodyFlags.PROXY),
                 self.model.body_flags,
+                self._mpm_model.collider.body_com,
                 self.model.body_com,
-                body_q,
+                state.body_q,
+                self._proxy_body_impulse,
                 out_body_f,
+            ],
+            device=self.model.device,
+        )
+
+    def _proxy_collider_body_velocities(self, state_in: newton.State, dt: float) -> wp.array[wp.spatial_vector] | None:
+        """Return the collider body velocities for one step, adding gravity to the integrated proxies."""
+        if self._proxy_collider_body_qd is None or state_in.body_qd is None:
+            return state_in.body_qd
+        wp.launch(
+            _apply_mpm_proxy_body_gravity_kernel,
+            dim=self._proxy_collider_body_qd.shape[0],
+            inputs=[
+                float(dt),
+                int(newton.BodyFlags.PROXY),
+                self.model.body_flags,
+                self._mpm_model.collider_body_mass,
+                self.model.gravity,
+                self.model.body_world,
+                state_in.body_qd,
+                self._proxy_collider_body_qd,
+            ],
+            device=self.model.device,
+        )
+        return self._proxy_collider_body_qd
+
+    def _collider_body_motion(
+        self,
+        state_in: newton.State,
+        last_step_data: LastStepData,
+        collider_body_qd: wp.array[wp.spatial_vector] | None,
+    ) -> tuple[wp.array[wp.spatial_vector] | None, wp.array[wp.transform] | None]:
+        """Return the body velocities and previous poses the collider rasterization differentiates.
+
+        In backward mode, integrated proxies keep their pose across sub-steps, so they use their velocity instead.
+        """
+        if self.collider_velocity_mode == "forward":
+            return collider_body_qd, None
+        if self._backward_collider_body_qd is None or collider_body_qd is None or state_in.body_q is None:
+            return None, last_step_data.body_q_prev
+        wp.launch(
+            _select_mpm_backward_collider_motion_kernel,
+            dim=self._backward_collider_body_qd.shape[0],
+            inputs=[
+                int(newton.BodyFlags.PROXY),
+                self.model.body_flags,
+                self._mpm_model.collider_body_mass,
+                state_in.body_q,
+                last_step_data.body_q_prev,
+                collider_body_qd,
+                self._backward_collider_body_qd,
+                self._backward_collider_body_q_prev,
+            ],
+            device=self.model.device,
+        )
+        return self._backward_collider_body_qd, self._backward_collider_body_q_prev
+
+    def _apply_proxy_body_impulses(
+        self,
+        state_in: newton.State,
+        state_out: newton.State,
+        collider_body_qd: wp.array[wp.spatial_vector] | None,
+    ) -> None:
+        """Accumulate this step's collider impulses on proxy bodies and write their velocity response.
+
+        Without the response, every sub-step would resolve the same approach of the proxy again.
+        """
+        if self._proxy_body_impulse is None or state_in.body_q is None or collider_body_qd is None:
+            return
+
+        step_impulse = self._proxy_body_step_impulse
+        step_impulse.zero_()
+        wp.launch(
+            _sum_mpm_proxy_body_impulses_kernel,
+            dim=state_out.collider_ids.shape[0],
+            inputs=[
+                -(self._mpm_model.voxel_size**3),
+                state_out.collider_ids,
+                state_out.impulse_field.dof_values,
+                state_out.collider_position_field.dof_values,
+                self.collider_body_index,
+                int(newton.BodyFlags.PROXY),
+                self.model.body_flags,
+                self._mpm_model.collider.body_com,
+                state_in.body_q,
+                step_impulse,
+            ],
+            device=self.model.device,
+        )
+        wp.launch(
+            _apply_mpm_proxy_body_impulses_kernel,
+            dim=step_impulse.shape[0],
+            inputs=[
+                step_impulse,
+                int(newton.BodyFlags.PROXY),
+                self.model.body_flags,
+                self._mpm_model.collider_body_mass,
+                self._mpm_model.collider_body_inv_inertia,
+                state_in.body_q,
+                collider_body_qd,
+                self._proxy_body_impulse,
+                state_out.body_qd,
             ],
             device=self.model.device,
         )
@@ -3085,12 +3271,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             point_environment = self._particle_environment
         with self._timer("Allocate grid"):
             if self.grid_type == "sparse":
+                point_mask = self._update_grid_point_mask(positions, particle_flags)
                 if self._separate_worlds:
                     if self._sparse_rebuildable:
                         if self._grid_status is None:
                             self._grid_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
                             self._grid_accumulated_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
-                        point_mask = self._update_grid_point_mask(positions, particle_flags)
                         guard_cells = 3
                         capacity_kwargs = _rebuild_capacity(
                             positions,
@@ -3125,6 +3311,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                                 positions[begin * particle_range_scale : end * particle_range_scale],
                                 voxel_size,
                                 padding_voxels=padding_voxels,
+                                point_mask=point_mask[begin * particle_range_scale : end * particle_range_scale],
                             )
                             if begin != end
                             else wp.empty(0, dtype=wp.vec3i, device=positions.device)
@@ -3145,6 +3332,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                                 )
                                 cell_environment[cell_offset : cell_offset + environment_cell_count].fill_(environment)
                             cell_offset += environment_cell_count
+                        if cell_count == 0:
+                            # Exact Nanogrids require a cell even when the whole material is inactive.
+                            cell_ijk = wp.zeros(1, dtype=wp.vec3i, device=positions.device)
+                            cell_environment = wp.zeros(1, dtype=wp.int32, device=positions.device)
                         grid = fem.Nanogrid.from_environment_voxels(
                             cell_ijk,
                             cell_environment,
@@ -3154,12 +3345,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                             device=positions.device,
                         )
                 else:
-                    point_mask = None
                     if self._sparse_rebuildable:
                         if self._grid_status is None:
                             self._grid_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
                             self._grid_accumulated_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
-                        point_mask = self._update_grid_point_mask(positions, particle_flags)
                     volume = allocate_by_voxels(
                         positions,
                         voxel_size,
@@ -3176,6 +3365,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         self.check_sparse_grid_rebuild_status()
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store, rebuildable=True)
                     else:
+                        if volume.get_voxel_count() == 0:
+                            volume = wp.Volume.allocate_by_voxels(
+                                wp.zeros(1, dtype=wp.vec3i, device=positions.device), voxel_size=voxel_size
+                            )
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store)
             else:
                 # Compute bounds and transfer to host
@@ -3206,12 +3399,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     wp.copy(src=max_dev, dest=max_host)
                     wp.synchronize_stream()
                     bbox_min, bbox_max = min_host.numpy(), max_host.numpy()
+                    empty = np.any(bbox_min > bbox_max)
+                    if empty and self.grid_type == "fixed":
+                        raise ValueError("A fixed CUDA grid needs active particles to establish its initial bounds.")
                 else:
                     bbox_min, bbox_max = np.min(positions.numpy(), axis=0), np.max(positions.numpy(), axis=0)
+                    empty = self.grid_type == "dense" and not np.any(
+                        particle_flags.numpy() & int(newton.ParticleFlags.ACTIVE)
+                    )
 
-                # Round to nearest voxel
-                grid_min = np.floor(bbox_min / voxel_size) - padding_voxels
-                grid_max = np.ceil(bbox_max / voxel_size) + padding_voxels
+                # An empty active set has no bounding box. Keep one valid voxel.
+                if empty:
+                    grid_min, grid_max = np.zeros(3), np.ones(3)
+                else:
+                    grid_min = np.floor(bbox_min / voxel_size) - padding_voxels
+                    grid_max = np.ceil(bbox_max / voxel_size) + padding_voxels
 
                 grid = fem.Grid3D(
                     bounds_lo=wp.vec3(grid_min * voxel_size),
@@ -3288,6 +3490,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             max_side_count=0,
             temporary_store=self.temporary_store,
         )
+        if partition.cell_count() == 0:
+            # Warp 1.20 needs a nonempty node partition even with no particles (NVIDIA/warp#2588).
+            active_cells[:1].fill_(1)
+            partition.rebuild(active_cells, temporary_store=self.temporary_store)
         active_cells.release()
 
         return partition
@@ -3469,7 +3675,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         positions: wp.array,
         particle_environment: wp.array | None,
     ):
-        """Bin particle centers to the cells containing them; particles outside every cell are left unbinned."""
+        """Bin active particle centers to the cells containing them."""
 
         cell_lookup = domain.element_partition_lookup
         cell_coordinates = domain.element_coordinates
@@ -3481,18 +3687,22 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             domain_index_arg_value: domain.ElementIndexArg,
             positions: wp.array[wp.vec3],
             particle_environment: wp.array[int],
+            particle_flags: wp.array[int],
             cell_index: wp.array[fem.ElementIndex],
             cell_coords: wp.array[fem.Coords],
         ):
             p = wp.tid()
+            cell_index[p] = fem.NULL_ELEMENT_INDEX
+            cell_coords[p] = fem.Coords(fem.OUTSIDE)
+            if (particle_flags[p] & newton.ParticleFlags.ACTIVE) == 0:
+                return
+
             domain_arg = domain.DomainArg(cell_arg_value, domain_index_arg_value)
             if wp.static(separate_worlds):
                 sample = cell_lookup(domain_arg, positions[p], int(particle_environment[p]))
             else:
                 sample = cell_lookup(domain_arg, positions[p])
 
-            cell_index[p] = fem.NULL_ELEMENT_INDEX
-            cell_coords[p] = fem.Coords(fem.OUTSIDE)
             if sample.element_index != fem.NULL_ELEMENT_INDEX:
                 # Grid lookups clamp outside points to boundary cells, where coordinates extrapolate.
                 coords = cell_coordinates(cell_arg_value, sample.element_index, positions[p])
@@ -3511,6 +3721,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 domain.element_index_arg_value(device=device),
                 positions,
                 particle_environment,
+                self._mpm_model.particle_flags,
             ],
             outputs=[cell_indices, cell_coords],
             device=device,
@@ -3543,12 +3754,16 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             positions: wp.array[wp.vec3],
             particle_radius: wp.array[float],
             particle_environment: wp.array[int],
+            particle_flags: wp.array[int],
             voxel_size: float,
             cell_index: wp.array2d[fem.ElementIndex],
             cell_coords: wp.array2d[fem.Coords],
             cell_fractions: wp.array2d[float],
         ):
             p = wp.tid()
+            if (particle_flags[p] & newton.ParticleFlags.ACTIVE) == 0:
+                return
+
             domain_arg = domain.DomainArg(cell_arg_value, domain_index_arg_value)
             center = positions[p]
 
@@ -3642,6 +3857,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 positions,
                 particle_radius,
                 particle_environment,
+                self._mpm_model.particle_flags,
                 voxel_size,
                 cell_indices,
                 cell_coords,
@@ -3659,6 +3875,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         dt: float,
         pic: fem.PicQuadrature,
         scratch: ImplicitMPMScratchpad,
+        collider_body_qd: wp.array[wp.spatial_vector] | None,
     ):
         """Single implicit MPM step: bin, rasterize, assemble, solve, advect.
 
@@ -3673,6 +3890,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             dt: Timestep length.
             pic: Particle-in-cell quadrature data.
             scratch: Scratchpad for temporary storage.
+            collider_body_qd: Collider body velocities for this step [m/s, rad/s].
         """
 
         cell_volume = self._mpm_model.voxel_size**3
@@ -3685,7 +3903,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._require_velocity_space_fields(scratch, mpm_model.enable_compliance)
 
         # Rasterize colliders to discrete space
-        self._rasterize_colliders(state_in, dt, last_step_data, scratch, pic, inv_cell_volume)
+        self._rasterize_colliders(state_in, dt, last_step_data, scratch, pic, inv_cell_volume, collider_body_qd)
 
         # Velocity right-hand side and inverse mass matrix
         self._compute_unconstrained_velocity(state_in, dt, pic, scratch, inv_cell_volume)
@@ -3802,6 +4020,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         scratch: ImplicitMPMScratchpad,
         pic: fem.PicQuadrature,
         inv_cell_volume: float,
+        collider_body_qd: wp.array[wp.spatial_vector] | None,
     ):
         # Rasterize collider to grid
         collider_node_count = scratch.collider_node_count
@@ -3841,11 +4060,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 )
 
             # rasterize sdf and properties to grid
+            body_qd, body_q_prev = self._collider_body_motion(state_in, last_step_data, collider_body_qd)
             rasterize_collider(
                 self._mpm_model.collider,
                 state_in.body_q,
-                state_in.body_qd if self.collider_velocity_mode == "forward" else None,
-                last_step_data.body_q_prev if self.collider_velocity_mode == "backward" else None,
+                body_qd,
+                body_q_prev,
                 self._mpm_model.voxel_size,
                 dt,
                 scratch.collider_fraction_test.space_restriction,
@@ -5543,6 +5763,11 @@ def _rewind_mpm_proxy_bodies_kernel(
     dt: float,
     body_local_to_proxy_global: wp.array[int],
     coupling_forces: wp.array[wp.spatial_vector],
+    proxy_flag: int,
+    body_flags: wp.array[wp.int32],
+    gravity: wp.array[wp.vec3],
+    body_world: wp.array[wp.int32],
+    collider_body_mass: wp.array[float],
     body_q: wp.array[wp.transform],
     body_inv_inertia: wp.array[wp.mat33],
     body_inv_mass: wp.array[float],
@@ -5550,11 +5775,13 @@ def _rewind_mpm_proxy_bodies_kernel(
 ):
     local_body = wp.tid()
     proxy_global = body_local_to_proxy_global[local_body]
-    if proxy_global < 0:
+    # Rigid (zero-mass) colliders, such as kinematic proxies, keep their prescribed velocity.
+    if proxy_global < 0 or _mpm_collider_body_mass(local_body, collider_body_mass) <= 0.0:
         return
 
     f = coupling_forces[proxy_global]
-    delta_v = dt * body_inv_mass[local_body] * wp.spatial_top(f)
+    g = _mpm_proxy_body_gravity(local_body, proxy_flag, body_flags, collider_body_mass, gravity, body_world)
+    delta_v = dt * (body_inv_mass[local_body] * wp.spatial_top(f) + g)
     rot = wp.transform_get_rotation(body_q[local_body])
     delta_w = dt * wp.quat_rotate(
         rot,
@@ -5564,19 +5791,94 @@ def _rewind_mpm_proxy_bodies_kernel(
     body_qd[local_body] = body_qd[local_body] - wp.spatial_vector(delta_v, delta_w)
 
 
+@wp.func
+def _mpm_collider_body_mass(body: int, collider_body_mass: wp.array[float]):
+    # Bodies missing from an external collider model act as rigid colliders.
+    if body >= collider_body_mass.shape[0]:
+        return 0.0
+    return collider_body_mass[body]
+
+
+@wp.func
+def _mpm_proxy_body_gravity(
+    body: int,
+    proxy_flag: int,
+    body_flags: wp.array[wp.int32],
+    collider_body_mass: wp.array[float],
+    gravity: wp.array[wp.vec3],
+    body_world: wp.array[wp.int32],
+):
+    if (body_flags[body] & proxy_flag) == 0 or _mpm_collider_body_mass(body, collider_body_mass) <= 0.0:
+        return wp.vec3(0.0)
+    return gravity[body_world[body]]
+
+
 @wp.kernel(enable_backward=False)
-def _harvest_mpm_proxy_wrenches_kernel(
+def _eval_mpm_proxy_body_gravity_kernel(
+    proxy_flag: int,
+    body_flags: wp.array[wp.int32],
+    collider_body_mass: wp.array[float],
+    gravity: wp.array[wp.vec3],
+    body_world: wp.array[wp.int32],
+    out_body_acceleration: wp.array[wp.vec3],
+):
+    body = wp.tid()
+    out_body_acceleration[body] = _mpm_proxy_body_gravity(
+        body, proxy_flag, body_flags, collider_body_mass, gravity, body_world
+    )
+
+
+@wp.kernel(enable_backward=False)
+def _apply_mpm_proxy_body_gravity_kernel(
     dt: float,
+    proxy_flag: int,
+    body_flags: wp.array[wp.int32],
+    collider_body_mass: wp.array[float],
+    gravity: wp.array[wp.vec3],
+    body_world: wp.array[wp.int32],
+    body_qd_in: wp.array[wp.spatial_vector],
+    body_qd_out: wp.array[wp.spatial_vector],
+):
+    body = wp.tid()
+    g = _mpm_proxy_body_gravity(body, proxy_flag, body_flags, collider_body_mass, gravity, body_world)
+    body_qd_out[body] = body_qd_in[body] + wp.spatial_vector(dt * g, wp.vec3(0.0))
+
+
+@wp.kernel(enable_backward=False)
+def _select_mpm_backward_collider_motion_kernel(
+    proxy_flag: int,
+    body_flags: wp.array[wp.int32],
+    collider_body_mass: wp.array[float],
+    body_q: wp.array[wp.transform],
+    body_q_prev: wp.array[wp.transform],
+    collider_body_qd: wp.array[wp.spatial_vector],
+    out_body_qd: wp.array[wp.spatial_vector],
+    out_body_q_prev: wp.array[wp.transform],
+):
+    body = wp.tid()
+    if (body_flags[body] & proxy_flag) != 0 and _mpm_collider_body_mass(body, collider_body_mass) > 0.0:
+        out_body_qd[body] = collider_body_qd[body]
+        out_body_q_prev[body] = body_q[body]
+    else:
+        out_body_qd[body] = wp.spatial_vector()
+        if body_q_prev and body < body_q_prev.shape[0]:
+            out_body_q_prev[body] = body_q_prev[body]
+        else:
+            out_body_q_prev[body] = body_q[body]
+
+
+@wp.kernel(enable_backward=False)
+def _sum_mpm_proxy_body_impulses_kernel(
+    impulse_scale: float,
     collider_ids: wp.array[int],
     collider_impulses: wp.array[wp.vec3],
     collider_impulse_pos: wp.array[wp.vec3],
     collider_body_ids: wp.array[int],
-    body_local_to_proxy_global: wp.array[int],
     proxy_flag: int,
     body_flags: wp.array[wp.int32],
     body_com: wp.array[wp.vec3],
     body_q: wp.array[wp.transform],
-    out_body_f: wp.array[wp.spatial_vector],
+    body_impulse: wp.array[wp.spatial_vector],
 ):
     i = wp.tid()
     cid = collider_ids[i]
@@ -5584,15 +5886,67 @@ def _harvest_mpm_proxy_wrenches_kernel(
     if cid < 0 or cid >= collider_body_ids.shape[0]:
         return
 
-    local_body = collider_body_ids[cid]
-    if local_body < 0 or local_body >= body_local_to_proxy_global.shape[0]:
+    body = collider_body_ids[cid]
+    if body < 0 or body >= body_impulse.shape[0] or body >= body_com.shape[0] or (body_flags[body] & proxy_flag) == 0:
         return
 
-    proxy_global = body_local_to_proxy_global[local_body]
-    if proxy_global < 0 or proxy_global >= out_body_f.shape[0] or (body_flags[local_body] & proxy_flag) == 0:
+    impulse = impulse_scale * collider_impulses[i]
+    r = collider_impulse_pos[i] - wp.transform_point(body_q[body], body_com[body])
+    wp.atomic_add(body_impulse, body, wp.spatial_vector(impulse, wp.cross(r, impulse)))
+
+
+@wp.kernel(enable_backward=False)
+def _apply_mpm_proxy_body_impulses_kernel(
+    step_impulse: wp.array[wp.spatial_vector],
+    proxy_flag: int,
+    body_flags: wp.array[wp.int32],
+    collider_body_mass: wp.array[float],
+    collider_body_inv_inertia: wp.array[wp.mat33],
+    body_q: wp.array[wp.transform],
+    body_qd_in: wp.array[wp.spatial_vector],
+    accumulated_impulse: wp.array[wp.spatial_vector],
+    body_qd_out: wp.array[wp.spatial_vector],
+):
+    body = wp.tid()
+    if (body_flags[body] & proxy_flag) == 0:
         return
 
-    f_world = collider_impulses[i] / dt
-    center = wp.transform_point(body_q[local_body], body_com[local_body])
-    r = collider_impulse_pos[i] - center
-    wp.atomic_add(out_body_f, proxy_global, wp.spatial_vector(f_world, wp.cross(r, f_world)))
+    impulse = step_impulse[body]
+    accumulated_impulse[body] = accumulated_impulse[body] + impulse
+
+    qd = body_qd_in[body]
+    mass = _mpm_collider_body_mass(body, collider_body_mass)
+    if mass > 0.0:
+        # Matches the collider compliance of the solve.
+        rot = wp.transform_get_rotation(body_q[body])
+        dw = wp.quat_rotate(rot, collider_body_inv_inertia[body] * wp.quat_rotate_inv(rot, wp.spatial_bottom(impulse)))
+        qd = qd + wp.spatial_vector(wp.spatial_top(impulse) / mass, dw)
+    body_qd_out[body] = qd
+
+
+@wp.kernel(enable_backward=False)
+def _harvest_mpm_proxy_wrenches_kernel(
+    dt: float,
+    body_local_to_proxy_global: wp.array[int],
+    proxy_flag: int,
+    body_flags: wp.array[wp.int32],
+    collider_body_com: wp.array[wp.vec3],
+    body_com: wp.array[wp.vec3],
+    body_q: wp.array[wp.transform],
+    body_impulse: wp.array[wp.spatial_vector],
+    out_body_f: wp.array[wp.spatial_vector],
+):
+    body = wp.tid()
+    proxy_global = body_local_to_proxy_global[body]
+    if proxy_global < 0 or proxy_global >= out_body_f.shape[0] or (body_flags[body] & proxy_flag) == 0:
+        return
+
+    # Impulses are summed about the collider COM; body_f is referenced to the model COM.
+    impulse = body_impulse[body]
+    linear = wp.spatial_top(impulse)
+    offset = wp.vec3(0.0)
+    if body < collider_body_com.shape[0]:
+        offset = wp.transform_vector(body_q[body], collider_body_com[body] - body_com[body])
+    torque = wp.spatial_bottom(impulse) + wp.cross(offset, linear)
+    wp.atomic_add(out_body_f, proxy_global, wp.spatial_vector(linear, torque) / dt)
+    body_impulse[body] = wp.spatial_vector()

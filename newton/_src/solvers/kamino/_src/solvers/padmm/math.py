@@ -3,8 +3,6 @@
 
 """Defines mathematical operations used by the Proximal-ADMM solver."""
 
-from __future__ import annotations
-
 import warp as wp
 
 ###

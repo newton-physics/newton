@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import logging
 import re
+import warnings
 from typing import Literal
 
 import numpy as np
 import warp as wp
 
+from ..exceptions import NewtonDeprecationWarning
 from ..sim import Contacts, Model, State
 from ..sim.contacts import contact_surface_point
 from ..solvers.solver import SolverBase
@@ -405,6 +407,7 @@ class SensorContact:
         counterpart_shapes: str | list[str] | re.Pattern[str] | list[int] | None = None,
         measure_total: bool = True,
         verbose: bool | None = None,
+        request_contact_attributes: bool | None = None,
     ):
         """Initialize the SensorContact.
 
@@ -427,7 +430,32 @@ class SensorContact:
                 If False, both are None.
             verbose: If True, log details. If False, suppress details. If None, log details when
                 ``wp.config.log_level`` is configured for debug logging.
+            request_contact_attributes: Has no effect; omit it.
+
+                .. deprecated:: 1.9
+                    Passing ``False`` emits a :class:`~newton.NewtonDeprecationWarning`.
+                    ``True`` requested ``Contacts.force``, which Newton 1.9 removes, and
+                    now raises :class:`ValueError`.
+
+        Raises:
+            ValueError: If the configuration of sensing/counterpart objects is invalid,
+                or if ``request_contact_attributes`` is True.
         """
+        if request_contact_attributes is not None:
+            if request_contact_attributes:
+                raise ValueError(
+                    "SensorContact(request_contact_attributes=True) is no longer supported because Contacts.force "
+                    "was removed in Newton 1.9. Allocate SolverBase.Observables with "
+                    "solver.observables(kinds=sensor.solver_observable_kinds, contacts=contacts), pass them to "
+                    "solver.step(observables=...), and pass them to update(..., observables=...)."
+                )
+            warnings.warn(
+                "SensorContact(request_contact_attributes=False) is deprecated and has no effect; "
+                "remove the argument. It will be removed in a future release.",
+                NewtonDeprecationWarning,
+                stacklevel=2,
+            )
+
         if (sensing_bodies is None) == (sensing_shapes is None):
             raise ValueError("Exactly one of `sensing_bodies` and `sensing_shapes` must be specified")
 

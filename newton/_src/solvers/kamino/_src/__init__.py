@@ -18,6 +18,7 @@ from .core.conversions import (
     StructuralUpdateViolation,
     convert_model_joint_actuation,
     convert_model_joint_transforms,
+    d6_axis_frame_error,
     refresh_masked_body_inertia,
     validate_model_structural_updates,
 )
@@ -28,8 +29,8 @@ from .geometry.contacts import (
     ContactsKamino,
     convert_contacts_kamino_to_newton,
     convert_contacts_newton_to_kamino,
+    rebase_contacts_newton,
 )
-from .geometry.detector import CollisionDetector
 from .solver_kamino_impl import SolverKaminoImpl
 
 ###
@@ -39,7 +40,6 @@ from .solver_kamino_impl import SolverKaminoImpl
 __all__ = [
     "JOINT_QMAX",
     "JOINT_QMIN",
-    "CollisionDetector",
     "ContactsKamino",
     "ControlKamino",
     "DofActuationPath",
@@ -57,6 +57,8 @@ __all__ = [
     "convert_geom_offset_origin_to_com",
     "convert_model_joint_actuation",
     "convert_model_joint_transforms",
+    "d6_axis_frame_error",
+    "rebase_contacts_newton",
     "refresh_masked_body_inertia",
     "reset_body_acceleration",
     "validate_model_structural_updates",

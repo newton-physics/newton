@@ -1365,43 +1365,6 @@ def compare_mjw_models(
 
 
 # =============================================================================
-# Randomization (placeholder for future implementation)
-# =============================================================================
-
-
-def apply_randomization(
-    newton_model: newton.Model,
-    mj_solver: SolverMuJoCo,
-    seed: int = 42,
-    mass_scale: tuple[float, float] | None = None,
-    friction_range: tuple[float, float] | None = None,
-    damping_scale: tuple[float, float] | None = None,
-    armature_scale: tuple[float, float] | None = None,
-) -> None:
-    """
-    Apply randomized properties to both Newton model and MuJoCo solver.
-
-    Uses the SolverMuJoCo remappings to ensure both sides get identical values.
-
-    Args:
-        newton_model: Newton model to randomize
-        mj_solver: MuJoCo solver (uses its remappings)
-        seed: Random seed
-        mass_scale: Scale range for masses, e.g., (0.8, 1.2)
-        friction_range: Range for friction coefficients, e.g., (0.3, 1.0)
-        damping_scale: Scale range for damping, e.g., (0.5, 2.0)
-        armature_scale: Scale range for armature, e.g., (0.5, 2.0)
-    """
-    # Skip if no randomization requested
-    if all(x is None for x in [mass_scale, friction_range, damping_scale, armature_scale]):
-        return
-
-    raise NotImplementedError(
-        "Randomization requires SolverMuJoCo remappings to ensure both sides receive identical randomized values"
-    )
-
-
-# =============================================================================
 # Base Test Class
 # =============================================================================
 
