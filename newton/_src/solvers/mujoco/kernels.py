@@ -1197,30 +1197,6 @@ def _sync_nacon_count(
     ncollision[0] = 0
 
 
-@wp.kernel(enable_backward=False)
-def copy_kinematic_joint_state_kernel(
-    joints_per_world: int,
-    joint_q_start: wp.array[wp.int32],
-    joint_qd_start: wp.array[wp.int32],
-    joint_child: wp.array[wp.int32],
-    body_flags: wp.array[wp.int32],
-    joint_q_in: wp.array[wp.float32],
-    joint_qd_in: wp.array[wp.float32],
-    # outputs
-    joint_q: wp.array[wp.float32],
-    joint_qd: wp.array[wp.float32],
-):
-    """Pass the joint state of kinematic bodies through, as :func:`convert_mj_coords_to_warp_kernel` does."""
-    worldid, jntid = wp.tid()
-    joint_id = joints_per_world * worldid + jntid
-    if (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) == 0:
-        return
-    for i in range(joint_q_start[joint_id], joint_q_start[joint_id + 1]):
-        joint_q[i] = joint_q_in[i]
-    for i in range(joint_qd_start[joint_id], joint_qd_start[joint_id + 1]):
-        joint_qd[i] = joint_qd_in[i]
-
-
 @wp.kernel
 def convert_mj_coords_to_warp_kernel(
     qpos: wp.array2d[wp.float32],
@@ -1547,8 +1523,6 @@ def convert_warp_coords_to_mj_kernel(
     mj_qd_start: wp.array[wp.int32],
     jnt_mocap: wp.array[wp.int32],
     write_state: bool,
-    body_flags: wp.array[wp.int32],
-    kinematic_only: bool,
     # outputs
     qpos: wp.array2d[wp.float32],
     qvel: wp.array2d[wp.float32],
@@ -1558,8 +1532,6 @@ def convert_warp_coords_to_mj_kernel(
     mocap_twist: wp.array2d[wp.spatial_vector],
 ):
     worldid, jntid = wp.tid()
-    if kinematic_only and (body_flags[joint_child[joints_per_world * worldid + jntid]] & BodyFlags.KINEMATIC) == 0:
-        return
     convert_warp_coords_to_mj_func(
         joint_q,
         joint_qd,
@@ -4572,7 +4544,6 @@ def convert_warp_particles_to_mj_kernel(
     particle_qpos_adr: wp.array[wp.int32],
     particle_qvel_adr: wp.array[wp.int32],
     particle_pinned_body: wp.array[wp.int32],
-    pinned_only: bool,
     # outputs
     qpos: wp.array2d[wp.float32],
     qvel: wp.array2d[wp.float32],
@@ -4587,7 +4558,7 @@ def convert_warp_particles_to_mj_kernel(
         particle_qpos_adr,
         particle_qvel_adr,
         particle_pinned_body,
-        pinned_only,
+        False,
         qpos,
         qvel,
         body_pos,
@@ -4623,15 +4594,6 @@ def convert_mj_particles_to_warp_kernel(
     va = particle_qvel_adr[p]
     particle_q[i] = particle_q0[p] + wp.vec3(qpos[world, qa], qpos[world, qa + 1], qpos[world, qa + 2])
     particle_qd[i] = wp.vec3(qvel[world, va], qvel[world, va + 1], qvel[world, va + 2])
-
-
-@wp.kernel(enable_backward=False)
-def set_timestep_and_clear_overflow_kernel(dt: float, opt_timestep: wp.array[float], overflow: wp.array[int]):
-    """The part of :func:`push_inputs_to_mjwarp_kernel` that every step needs."""
-    worldid = wp.tid()
-    if worldid < opt_timestep.shape[0]:
-        opt_timestep[worldid] = dt
-    overflow[worldid] = 0
 
 
 @wp.kernel

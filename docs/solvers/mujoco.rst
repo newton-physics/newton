@@ -1313,27 +1313,13 @@ same three-phase cycle:
    Kinematic roots pass through unchanged from ``state_in`` (see
    `Kinematic links and fixed roots`_).
 
-``step(..., state_in_flags=..., state_out_flags=...)`` skips the parts of this
-cycle that substeps don't need. ``state_out_flags`` names the attributes of
-``state_out`` that the caller or the next step reads; without ``BODY_Q`` or
-``BODY_QD`` the forward kinematics are skipped, and without the joint or
-particle state it is not pulled. ``state_in_flags`` names the attributes of
-``state_in`` the step reads; without the joint or particle state, MuJoCo
-continues from its own, and without the force inputs (``BODY_F``, ``JOINT_F``,
-``PARTICLE_F``, read together), MuJoCo applies the previous step's forces again,
-as forces written once before a sequence of substeps act on every substep.
-Newton contacts are placed at ``state_in.body_q``, so ``use_mujoco_contacts=False``
-requires ``BODY_Q`` in ``state_in_flags``, and thus the body state from the
-previous step. ``JOINT_Q`` and ``JOINT_QD`` are read and written together, as
-are ``PARTICLE_Q`` and ``PARTICLE_QD``, and writing the body state writes the
-joint state. Leave an input out only if nothing changed it since the
-previous step of this solver. The caller is responsible for consistency:
-before reading a skipped body state, for example for collision detection, run
-:func:`newton.eval_fk`, which needs the joint state written, or request the
-body state; and before editing or resetting the state or the model, write the
-state in the step before and read it in the step after. Kinematic joints,
-pinned particles and the control targets are always read. A step with nothing
-to read, for example in a model without actuators, launches no push at all.
+Substeps that only feed the next substep can skip parts of this cycle with
+``step(..., state_in_flags=..., state_out_flags=...)``: the joint and force
+push, the joint pull, and the forward kinematics. MuJoCo then continues from its
+own state, and the caller keeps the Newton state consistent. See
+:meth:`~newton.solvers.SolverMuJoCo.step` for what each flag skips and what the
+caller must provide. With MuJoCo contacts, a typical substep loop reads everything
+on its first substep and writes everything on its last:
 
 .. code-block:: python
 
