@@ -511,7 +511,9 @@ class GridColoring:
             match_range(0, 16)
             start = 16
             while start < self.colors:
-                stop = min(2 * start, self.colors) if start < 128 else self.colors
+                # Limit unused full-capacity passes on dense graphs without adding
+                # conditional nodes for every round of a high-degree tail.
+                stop = min(2 * start, start + 32, self.colors) if start < 128 else self.colors
                 wp.capture_if(self.counts[start : start + 1], on_true=functools.partial(match_range, start, stop))
                 start = stop
         else:
