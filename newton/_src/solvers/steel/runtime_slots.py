@@ -127,6 +127,7 @@ def apply_membership(solver, state, active):
         else:
             solver._slot_arts = wp.ones(m.articulation_count, dtype=int, device=m.device)
             solver._slot_bodies = wp.ones(m.body_count, dtype=int, device=m.device)
+        m._collision_body_active = solver._slot_bodies
     if m.shape_count:
         wp.launch(
             _filter,

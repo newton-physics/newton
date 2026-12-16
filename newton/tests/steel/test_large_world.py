@@ -1124,16 +1124,21 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertGreater(previous, 4.0 * np.pi)
 
     def test_runtime_membership(self):
+        for broad_phase in ("explicit", "sap"):
+            with self.subTest(broad_phase=broad_phase):
+                self._check_runtime_membership(broad_phase)
+
+    def _check_runtime_membership(self, broad_phase):
         b = newton.ModelBuilder()
         b.default_shape_cfg.gap = 0.005
-        for height in (0.1, 0.299):
+        for height in (0.1, 0.279):
             body = b.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_identity()))
             b.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         b.add_ground_plane()
         m = b.finalize(device="cpu")
         s = SolverSteel(m, articulated_contact_response="propagation")
         a, z = m.state(), m.state()
-        pipe = newton.CollisionPipeline(m, broad_phase="sap")
+        pipe = newton.CollisionPipeline(m, broad_phase=broad_phase)
         contacts = pipe.contacts()
         pipe.collide(a, contacts)
         self.assertGreater(contacts.rigid_contact_count.numpy()[0], 0)
@@ -1194,7 +1199,7 @@ class TestSteelLargeWorld(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_captured_membership(self):
         """Capture the first edit and repeatedly reuse slots without losing the collision group."""
-        for mode in ("sap", "bvh", "tree"):
+        for mode in ("explicit", "sap", "bvh", "tree"):
             with self.subTest(broad_phase=mode):
                 self._check_captured_membership(mode)
 

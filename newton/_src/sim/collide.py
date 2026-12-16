@@ -3656,11 +3656,11 @@ class CollisionPipeline:
             )
 
         # Run broad phase (AABBs are already expanded by effective gaps, so pass None)
-        broad_phase_speculative_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
+        broad_phase_kwargs = {"shape_displacement": self._shape_displacement} if speculative_active else {}
         if isinstance(self.broad_phase, BroadPhaseAllPairs | BroadPhaseSAP | BroadPhaseBVH | _BroadPhaseImplicitTree):
             world_args = () if isinstance(self.broad_phase, _BroadPhaseImplicitTree) else (model.shape_world,)
             if speculative_active and isinstance(self.broad_phase, BroadPhaseSAP):
-                broad_phase_speculative_kwargs["sort_axis_displacement_limit"] = max_speculative_extension
+                broad_phase_kwargs["sort_axis_displacement_limit"] = max_speculative_extension
             self.broad_phase.launch(
                 self.narrow_phase.shape_aabb_lower,
                 self.narrow_phase.shape_aabb_upper,
@@ -3677,9 +3677,11 @@ class CollisionPipeline:
                 filter_pairs=self.shape_pairs_excluded,
                 num_filter_pairs=self.shape_pairs_excluded_count,
                 skip_count_zero=True,  # Already zeroed by compute_shape_aabbs
-                **broad_phase_speculative_kwargs,
+                **broad_phase_kwargs,
             )
         else:  # BroadPhaseExplicit
+            if model._collision_body_active is not None:
+                broad_phase_kwargs["body_active"] = model._collision_body_active
             self.broad_phase.launch(
                 self.narrow_phase.shape_aabb_lower,
                 self.narrow_phase.shape_aabb_upper,
@@ -3693,7 +3695,7 @@ class CollisionPipeline:
                 include_static_kinematic_pairs=self.include_static_kinematic_pairs,
                 device=self.device,
                 skip_count_zero=True,  # Already zeroed by compute_shape_aabbs
-                **broad_phase_speculative_kwargs,
+                **broad_phase_kwargs,
             )
 
         # Create ContactWriterData struct for custom contact writing

@@ -1554,6 +1554,8 @@ class Model:
         """Rigid body mass [kg], shape [body_count], float."""
         self.body_inv_mass: wp.array[wp.float32] | None = None
         """Rigid body inverse mass [1/kg], shape [body_count], float."""
+        # Runtime membership for explicit shape pairs, which bypass collision groups.
+        self._collision_body_active: wp.array[wp.int32] | None = None
         self.body_flags: wp.array[wp.int32] | None = None
         """Rigid body flags (:class:`~newton.BodyFlags`), shape [body_count], int."""
         self.body_label: list[str] = []

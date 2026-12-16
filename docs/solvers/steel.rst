@@ -358,9 +358,9 @@ Initialize the selected joint coordinates, velocities and controls. Keep
 the handle with its original pool. Check ``slots.is_live(pool, handle)``
 before using a retained row index. In a separate launch, remove an instance
 with ``slots.release(pool, handle)``. Duplicate and stale releases return
-false. Commit the pool and apply the activity mask before the next SAP, BVH,
-implicit tree or all-pairs collision pass. Released rows are reusable after
-that boundary. Enable new attachments explicitly.
+false. Commit the pool and apply the activity mask before the next
+collision pass. Explicit pairs also respect the activity mask. Released rows
+are reusable after that boundary. Enable new attachments explicitly.
 
 Use a dedicated model because activation edits collision groups. Apply the
 first mask before capturing a solver step or include the edit in the graph.
