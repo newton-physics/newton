@@ -53,7 +53,11 @@ def _motor_dc_kernel(
             # duty * (duty * V - back_emf) / R = scale * requested.
             target = wp.max(scale, 0.0) * requested
             root = wp.sqrt(back_emf * back_emf + 4.0 * supply_voltage[i] * resistance[i] * target)
-            duty = (back_emf + wp.sign(duty) * root) / (2.0 * supply_voltage[i])
+            # Use the conjugate when duty opposes motion to avoid cancellation.
+            if back_emf * duty < 0.0:
+                duty = 2.0 * resistance[i] * target / (wp.sign(duty) * root - back_emf)
+            else:
+                duty = (back_emf + wp.sign(duty) * root) / (2.0 * supply_voltage[i])
             voltage = duty * supply_voltage[i]
             current = (voltage - back_emf) / resistance[i]
     forces[i] = kt[i] * current
@@ -85,7 +89,7 @@ class MotorDC:
     where d = u / V for positive V, and zero at zero supply voltage, and the
     slope d^2 / R of that current over V at a fixed duty, with which the
     power supply solves for its voltage. When the power supply limits its
-    current (``actuator_supply_current_scale`` below 1), the motor lowers
+    current (a supply current scale below 1), the motor lowers
     its duty until it draws that fraction of the current it would draw.
     Effort clamps cannot be combined with this motor.
 
@@ -256,12 +260,12 @@ class MotorDC:
                 voltage at a fixed duty [S], indexed like *supply_current*
                 (``actuator_supply_conductance``), or ``None`` to skip.
             supply_current_scale: Fraction of its requested supply current
-                each actuator may draw, indexed like *supply_current*
-                (``actuator_supply_current_scale``), written by
-                :meth:`PowerSupplyBase.step <newton.actuators.PowerSupplyBase.step>`,
+                each actuator may draw, indexed by *actuator_indices*,
                 or ``None`` for no limit. Below 1, a motor drawing current
                 from its supply lowers its duty until it draws that fraction.
         """
+        if supply_current_scale is not None and actuator_indices is None:
+            raise ValueError("supply_current_scale requires actuator_indices")
         wp.launch(
             kernel=_motor_dc_kernel,
             dim=len(voltage_command),

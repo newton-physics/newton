@@ -315,7 +315,11 @@ def _parse_power_supply_prim(prim) -> tuple[type[PowerSupplyBase], dict[str, Any
             )
         return None
     defn = Usd.SchemaRegistry().FindConcretePrimDefinition(type_name)
-    kwargs = _read_authored_attrs(prim, set(defn.GetPropertyNames()) if defn is not None else None)
+    properties = set(defn.GetPropertyNames()) if defn is not None else None
+    if power_supply_class is PowerSupplyBattery and properties is not None:
+        # Also accept the explicitly authored float on older NewtonBattery schemas.
+        properties.add("newton:maxDischargeCurrent")
+    kwargs = _read_authored_attrs(prim, properties)
     return power_supply_class, {_POWER_SUPPLY_PARAM_NAMES.get(name, name): value for name, value in kwargs.items()}
 
 

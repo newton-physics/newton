@@ -68,37 +68,6 @@ def _publish_bus_voltage(
 
 
 @wp.kernel
-def _publish_current_scale(
-    load_start: wp.array[wp.int32],
-    loads: wp.array[wp.int32],
-    max_current: wp.array[float],
-    load_current: wp.array[float],
-    scale: wp.array[float],
-    next_scale: wp.array[float],
-):
-    b = wp.tid()
-    start = load_start[b]
-    end = load_start[b + 1]
-    drawn = float(0.0)
-    returned = float(0.0)
-    for k in range(start, end):
-        current = load_current[loads[k]]
-        if current > 0.0:
-            drawn += current
-        else:
-            returned -= current
-    used = float(1.0)
-    if end > start:
-        used = scale[loads[start]]
-    limit = max_current[b]
-    s = float(1.0)
-    if drawn > 0.0 and wp.isfinite(limit):
-        s = wp.clamp(used * (limit + returned) / drawn, 0.0, 1.0)
-    for k in range(start, end):
-        next_scale[loads[k]] = s
-
-
-@wp.kernel
 def _reset_rows_1d(
     world: wp.array[wp.int32],
     world_count: int,
@@ -147,21 +116,6 @@ def _reset_load_voltage(
             load_voltage[loads[k]] = voltage[b]
 
 
-@wp.kernel
-def _reset_current_scale(
-    world: wp.array[wp.int32],
-    world_count: int,
-    world_mask: wp.array[wp.bool],
-    load_start: wp.array[wp.int32],
-    loads: wp.array[wp.int32],
-    scale: wp.array[float],
-):
-    b = wp.tid()
-    if _selected(b, world, world_count, world_mask):
-        for k in range(load_start[b], load_start[b + 1]):
-            scale[loads[k]] = 1.0
-
-
 class PowerSupplyBase:
     """Base class for the power supplies of actuators.
 
@@ -175,18 +129,6 @@ class PowerSupplyBase:
     whatever the resistance of the supply, as long as that voltage is
     positive, and only approximate while a current limit acts on the duty of
     a motor.
-
-    A supply with a finite :attr:`max_discharge_current`, see
-    :class:`~newton.actuators.PowerSupplyBattery`, limits its total current.
-    Each step it publishes ``actuator_supply_current_scale``, the fraction of
-    their requested current the loads that draw current may draw on the next
-    step, and each :class:`~newton.actuators.MotorDC` lowers its duty to draw
-    that fraction. With :math:`I_+` the current the loads drew at the
-    fraction :math:`s` and :math:`I_-` the current regenerating loads
-    returned, the fraction becomes
-    :math:`\\operatorname{clamp}(s\\, (I_{\\max} + I_-) / I_+,\\; 0,\\; 1)`,
-    and 1 when no load draws current. The limit acts one step late: the
-    current may exceed it for a step when the demand changes.
 
     As for an :class:`~newton.actuators.Actuator`, a supply that keeps no
     state between steps (see :meth:`is_stateful`) needs no :class:`State`.
@@ -301,12 +243,6 @@ class PowerSupplyBase:
         self._terminal_voltage = wp.zeros(count, dtype=float, device=self.device)
         self._total_conductance = wp.zeros(count, dtype=float, device=self.device)
         self._load_voltage = wp.zeros(count, dtype=float, device=self.device)
-        self.max_discharge_current: wp.array[float] | None = None
-        """Largest total current of each supply [A], shape (B,), or ``None`` for no limit.
-
-        Infinity leaves a supply unlimited.
-        """
-        self._limits_current = False
         self._reference: PowerSupplyBase.State | None = None
         self._stateless_states: tuple[PowerSupplyBase.State, PowerSupplyBase.State] | None = None
 
@@ -356,9 +292,7 @@ class PowerSupplyBase:
 
         Reads ``actuator_supply_current``, and ``actuator_supply_conductance``
         with ``actuator_supply_voltage`` if present, from *sim_control*, and
-        writes ``actuator_supply_voltage`` to *next_control*. With a
-        finite :attr:`max_discharge_current`, also reads ``actuator_supply_current_scale``
-        from *sim_control* and writes it to *next_control*. Call once per
+        writes ``actuator_supply_voltage`` to *next_control*. Call once per
         step, after the actuators have stepped.
 
         Args:
@@ -377,12 +311,7 @@ class PowerSupplyBase:
         load_current = _require_array(sim_control, "actuator_supply_current")
         load_conductance = _get_attribute(sim_control, "actuator_supply_conductance", None)
         supply_voltage = None if load_conductance is None else _require_array(sim_control, "actuator_supply_voltage")
-        target_control = sim_control if next_control is None else next_control
-        next_voltage = _require_array(target_control, "actuator_supply_voltage")
-        scale = next_scale = None
-        if self._limits_current:
-            scale = _require_array(sim_control, "actuator_supply_current_scale")
-            next_scale = _require_array(target_control, "actuator_supply_current_scale")
+        next_voltage = _require_array(sim_control if next_control is None else next_control, "actuator_supply_voltage")
         differentiable = self.requires_grad or any(
             a is not None and a.requires_grad for a in (load_current, load_conductance, supply_voltage)
         )
@@ -429,14 +358,6 @@ class PowerSupplyBase:
             outputs=[next_state.voltage, next_voltage],
             device=self.device,
         )
-        if self._limits_current:
-            wp.launch(
-                _publish_current_scale,
-                dim=self.num_power_supplies,
-                inputs=[self.load_start, self.loads, self.max_discharge_current, load_current, scale],
-                outputs=[next_scale],
-                device=self.device,
-            )
 
     def reset(
         self,
@@ -450,8 +371,6 @@ class PowerSupplyBase:
         Args:
             sim_control: Object carrying ``actuator_supply_voltage``, written
                 for the loads of the selected supplies, e.g. :class:`~newton.Control`.
-                With a finite :attr:`max_discharge_current`, their
-                ``actuator_supply_current_scale`` is set to 1.
             state: State to reset, i.e. the *current_state* of the next
                 :meth:`step`. ``None`` for a stateless supply.
             world_mask: Optional boolean mask of shape ``(world_count + 1,)``
@@ -482,14 +401,6 @@ class PowerSupplyBase:
             outputs=[_require_array(sim_control, "actuator_supply_voltage")],
             device=self.device,
         )
-        if self._limits_current:
-            wp.launch(
-                _reset_current_scale,
-                dim=self.num_power_supplies,
-                inputs=[*selection, self.load_start, self.loads],
-                outputs=[_require_array(sim_control, "actuator_supply_current_scale")],
-                device=self.device,
-            )
 
     def _states_of_stateless_step(self, requires_grad: bool) -> tuple[PowerSupplyBase.State, PowerSupplyBase.State]:
         """Return the buffers a stateless supply steps with: an unused current state and a next state."""

@@ -1,1 +1,1 @@
-Add `max_discharge_current` to `PowerSupplyBattery`: the battery publishes `Control.actuator_supply_current_scale` and `MotorDC` lowers its duty to keep the total current of the pack at the limit, one step late.
+Add `newton.actuators.ActuatorSystem` to solve motor currents and bus voltage in the same step. `PowerSupplyBattery.max_discharge_current` optionally limits net discharge by reducing motor duty before applying torque.

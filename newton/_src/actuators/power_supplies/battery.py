@@ -60,6 +60,13 @@ def _battery_initial(
     voltage[b] = _open_circuit_voltage(ocv_state_of_charge, ocv_voltage, b, s)
 
 
+@wp.func
+def _pair_decay(tau: float, dt: float) -> float:
+    if tau > 0.0:
+        return wp.exp(-dt / tau)
+    return 0.0
+
+
 @wp.kernel
 def _battery_advance(
     capacity: wp.array[float],
@@ -106,10 +113,7 @@ def _battery_advance(
         pair_resistance = polarization_resistance[b, k]
         v = float(0.0)
         if pair_resistance > 0.0:
-            tau = polarization_time_constant[b, k]
-            decay = float(0.0)
-            if tau > 0.0:
-                decay = wp.exp(-dt / tau)
+            decay = _pair_decay(polarization_time_constant[b, k], dt)
             v = decay * polarization_voltage_in[b, k] + pair_resistance * cell_current * (1.0 - decay)
             step_resistance += pair_resistance * (1.0 - decay)
         polarization_voltage_out[b, k] = v
@@ -122,6 +126,11 @@ def _battery_advance(
     used = wp.float64(efficiency * cell_current * dt / capacity[b])
     s_new = wp.clamp(s - used, wp.float64(0.0), wp.float64(1.0))
     state_of_charge_out[b] = s_new
+
+    if not terminal_voltage:
+        # The coupled solve already published the voltage and checked protection.
+        cutoff_out[b] = cutoff_in[b]
+        return
 
     open_circuit = _open_circuit_voltage(ocv_state_of_charge, ocv_voltage, b, wp.float32(s_new))
     settled = open_circuit - resistance[b] * cell_current - drop
@@ -169,9 +178,10 @@ class PowerSupplyBattery(PowerSupplyBase):
 
     The cell current is the total current of the loads, except that the pack
     accepts at most ``max_charge_current`` while charging, nothing once full,
-    and nothing while disconnected. With ``max_discharge_current``, the
-    motors of the pack draw at most that current, one step late, as
-    described in :class:`PowerSupplyBase`. The pack disconnects when its voltage falls
+    and nothing while disconnected. With :class:`ActuatorSystem`,
+    ``max_discharge_current`` models active power management. Motors reduce duty in the same step to
+    cap net discharge, with regenerative loads contributing to the budget.
+    A finite limit requires the coupled step. The pack disconnects when its voltage falls
     below ``min_voltage`` (``Cutoff.UNDERVOLTAGE``), rises above ``max_voltage``
     (``Cutoff.OVERVOLTAGE``) or runs empty while discharging (``Cutoff.EMPTY``,
     see :class:`~newton.actuators.PowerSupplyBattery.Cutoff`), and supplies 0 V
@@ -405,9 +415,16 @@ class PowerSupplyBattery(PowerSupplyBase):
         """Resistance of each polarization pair [Ω], shape (B, N)."""
         self.polarization_time_constant = polarization_time_constant
         """Time constant of each polarization pair [s], shape (B, N)."""
-        if max_discharge_current is not None:
-            self.max_discharge_current = max_discharge_current
-            self._limits_current = bool(np.isfinite(max_discharge_current.numpy()).any())
+        self.max_discharge_current = (
+            max_discharge_current
+            if max_discharge_current is not None
+            else wp.full_like(capacity, math.inf, requires_grad=False)
+        )
+        """Active net discharge limit [A], shape (B,). Infinity disables limiting."""
+        # Only the legacy step needs this guard. ActuatorSystem reads the live array every step.
+        self._requires_coupling = max_discharge_current is not None and bool(
+            np.isfinite(max_discharge_current.numpy()).any()
+        )
         scalars = (
             "capacity",
             "resistance",
@@ -415,11 +432,10 @@ class PowerSupplyBattery(PowerSupplyBase):
             "min_voltage",
             "max_voltage",
             "max_charge_current",
+            "max_discharge_current",
             "initial_state_of_charge",
         )
         self._check_shapes(*scalars)
-        if max_discharge_current is not None:
-            self._check_shapes("max_discharge_current")
         self._check_shapes(*_TABLE_KEYS, width=ocv_state_of_charge.shape[-1])
         self._check_shapes(*_PAIR_KEYS, width=polarization_resistance.shape[-1])
         self.requires_grad = any(getattr(self, name).requires_grad for name in (*scalars, *_TABLE_KEYS, *_PAIR_KEYS))
@@ -452,6 +468,22 @@ class PowerSupplyBattery(PowerSupplyBase):
         terminal_voltage: wp.array[float],
         dt: float,
     ) -> None:
+        if self._requires_coupling:
+            raise ValueError("A finite max_discharge_current requires ActuatorSystem.step()")
+        self._integrate(
+            total_current,
+            total_conductance,
+            load_voltage,
+            current_state,
+            next_state,
+            current_state.cutoff,
+            terminal_voltage,
+            dt,
+        )
+
+    def _integrate(
+        self, total_current, total_conductance, load_voltage, current_state, next_state, cutoff, terminal_voltage, dt
+    ):
         wp.launch(
             _battery_advance,
             dim=self.num_power_supplies,
@@ -472,7 +504,7 @@ class PowerSupplyBattery(PowerSupplyBase):
                 load_voltage,
                 current_state.state_of_charge,
                 current_state.polarization_voltage,
-                current_state.cutoff,
+                cutoff,
             ],
             outputs=[
                 next_state.state_of_charge,
