@@ -8376,17 +8376,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                     freeze_drive_rows=freeze_drive_rows,
                 )
             wp.copy(self._qd_work, self._v_out_snap)
+            # Integration can overwrite the input velocity. Reuse the consumed position-solve
+            # snapshot for the final acceleration and free-root transport on in-place steps.
+            start_qd = state_in.joint_qd
+            if start_qd.ptr == state_out.joint_qd.ptr:
+                wp.copy(self._v_out_snap, start_qd)
+                start_qd = self._v_out_snap
             self._integrate(state_in, state_aug, state_out, dt, self._qd_work)
             wp.launch(
                 update_qdd_from_velocity,
                 dim=model.joint_dof_count,
-                inputs=[state_in.joint_qd, self._kinematic_dof_mask, 1.0 / dt, self._dynamics_dof_active],
+                inputs=[start_qd, self._kinematic_dof_mask, 1.0 / dt, self._dynamics_dof_active],
                 outputs=[self._v_out, state_aug._joint_qdd],
                 device=model.device,
             )
             if computed_parent_f is not None:
                 # Measure the wrench from the final velocity, transport-corrected as _integrate does.
-                self._remove_free_root_transport(state_in, state_aug)
+                self._remove_free_root_transport(start_qd, state_aug)
             if self._free_root_joint_count:
                 # The integrator damped the position-solve velocity; damp the published one alike.
                 wp.launch(
@@ -8616,7 +8622,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
         # Invert the free-root transport of the integrator so it realizes the solved velocity.
-        self._remove_free_root_transport(state_in, state_aug)
+        self._remove_free_root_transport(state_in.joint_qd, state_aug)
         wp.launch(
             kernel=integrate_generalized_joints,
             dim=model.joint_count,
@@ -8642,7 +8648,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             device=model.device,
         )
 
-    def _remove_free_root_transport(self, state_in: State, state_aug: State) -> None:
+    def _remove_free_root_transport(self, start_qd: wp.array[float], state_aug: State) -> None:
         """Remove the integrator's free-root transport term from ``joint_qdd``."""
         if not self._free_root_joint_count:
             return
@@ -8654,7 +8660,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._free_root_joint_indices,
                 model.joint_qd_start,
                 self._kinematic_joint_mask,
-                state_in.joint_qd,
+                start_qd,
                 self._dynamics_joint_active,
             ],
             outputs=[state_aug._joint_qdd],
