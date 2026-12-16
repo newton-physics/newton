@@ -25,6 +25,7 @@ from newton._src.geometry.kernels import (
 )
 from newton._src.geometry.narrow_phase import _PipelineNarrowPhase
 from newton._src.geometry.sdf_contact import (
+    MESH_SDF_CLUSTER_MIN_EDGES,
     compute_mesh_boundary_flags,
     sample_sdf_grad_using_mesh,
     sample_sdf_using_mesh,
@@ -5636,6 +5637,45 @@ def test_dynamic_shape_scale_graph_replay_matches_rebuild(test, device):
     test.assertFalse(np.array_equal(points, initial_points))
 
 
+def test_mesh_edge_cluster_replay(test, device):
+    """Culling consecutive edge groups must preserve contacts across mesh and block boundaries."""
+    sphere = newton.Mesh.create_sphere(1.0, num_latitudes=64, num_longitudes=96, compute_inertia=False)
+    box = newton.Mesh.create_box(0.12, 0.12, 0.12)
+    for mesh in (box, sphere):
+        mesh.build_sdf(max_resolution=32, device=device, edge_lower_angle_threshold_rad=0.0)
+
+    builder = newton.ModelBuilder()
+    # The box offsets the sphere's first edge within the packed cluster.
+    body = builder.add_body(xform=wp.transform((1.24, 0.0, 0.0), wp.quat_identity()))
+    builder.add_shape_mesh(body, mesh=box)
+    builder.add_shape_mesh(-1, mesh=sphere, scale=(1.2, 1.0, 0.9))
+    model = builder.finalize(device=device)
+    state = model.state()
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN, dynamic_shape_scale=True)
+    phase = pipeline.narrow_phase
+    test.assertIsNotNone(phase._edge_cluster_bounds)
+    # Force more than one window per block with a partial cluster at their boundary.
+    phase.num_mesh_mesh_blocks = 2
+    contacts = pipeline.contacts()
+    pipeline.collide(state, contacts)
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
+
+    # The graph retains the original bounds. Eager collision walks every edge.
+    block_count = int(phase.mesh_mesh_block_offsets.numpy()[1])
+    test.assertEqual(block_count, 2)
+    test.assertGreater(int(model._shape_edge_range.numpy()[1, 1]), block_count * MESH_SDF_CLUSTER_MIN_EDGES)
+    with mock.patch.object(phase, "_edge_cluster_bounds", None):
+        for scale in (1.2, 1.16):
+            model.shape_scale.assign(np.array([[1.0, 1.0, 1.0], [scale, 1.0, 0.9]], dtype=np.float32))
+            wp.capture_launch(capture.graph)
+            actual = _sorted_contact_points(contacts)
+            pipeline.collide(state, contacts)
+            expected = _sorted_contact_points(contacts)
+            test.assertGreater(len(expected), 0)
+            np.testing.assert_array_equal(actual, expected)
+
+
 def test_packed_mesh_edges_use_mesh_coordinates(test, device):
     """Read caller-packed edges in unscaled mesh coordinates, matching edges read from the mesh."""
     scale = np.array((2.0, 1.6, 1.8), dtype=np.float32)
@@ -5735,6 +5775,12 @@ add_function_test(
     TestDeterministicPipeline,
     "test_dynamic_shape_scale_graph_replay_matches_rebuild",
     test_dynamic_shape_scale_graph_replay_matches_rebuild,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestDeterministicPipeline,
+    "test_mesh_edge_cluster_replay",
+    test_mesh_edge_cluster_replay,
     devices=get_cuda_test_devices(),
 )
 add_function_test(

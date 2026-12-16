@@ -75,6 +75,10 @@ MESH_SDF_BLOCK_DIM = 128
 MESH_SDF_CUDA_BLOCK_DIM = 32
 MESH_SDF_CUDA_BLOCK_MAX_EDGES = 1024
 
+# One block can test a window of this many edges in one cluster pass.
+_EDGE_CLUSTER_SIZE = 64
+MESH_SDF_CLUSTER_MIN_EDGES = MESH_SDF_BLOCK_DIM * _EDGE_CLUSTER_SIZE
+
 # Capacity of the cooperative edge-selection tile stack. Sized to
 # ``2 * MESH_SDF_BLOCK_DIM`` so that the inner push loop can never
 # overflow: the loop gate ``count < MESH_SDF_BLOCK_DIM`` caps pre-push
@@ -650,6 +654,56 @@ def _recover_flat_texture_contact(
             return offset
 
     return wp.vec3()
+
+
+@wp.kernel(enable_backward=False)
+def _bound_edge_clusters(edges: wp.array[wp.vec4], bounds: wp.array[wp.vec4]):
+    cluster = wp.tid()
+    start = cluster * _EDGE_CLUSTER_SIZE
+    end = wp.min(start + _EDGE_CLUSTER_SIZE, edges.shape[0])
+    lower = edges[start]
+    upper = lower
+    for i in range(start + 1, end):
+        lower = wp.min(lower, edges[i])
+        upper = wp.max(upper, edges[i])
+    center = 0.5 * (lower + upper)
+    radius = float(0.0)
+    for i in range(start, end):
+        offset = edges[i] - center
+        radius = wp.max(radius, wp.length(wp.vec3(offset[0], offset[1], offset[2])) + edges[i][3])
+    bounds[cluster] = wp.vec4(center[0], center[1], center[2], radius)
+
+
+def mesh_edge_cluster_bounds(edges: wp.array[wp.vec4]) -> wp.array[wp.vec4]:
+    """Bound consecutive edge spheres without changing edge IDs or endpoint ownership."""
+    # A cluster straddling two packed meshes has a looser bound. The
+    # contact kernel clips each surviving cluster to the pair's chunk.
+    count = (edges.shape[0] + _EDGE_CLUSTER_SIZE - 1) // _EDGE_CLUSTER_SIZE
+    bounds = wp.empty(count, dtype=wp.vec4, device=edges.device)
+    wp.launch(_bound_edge_clusters, dim=count, inputs=[edges, bounds], device=edges.device, record_tape=False)
+    return bounds
+
+
+@wp.func
+def _cluster_near_sdf(
+    bound: wp.vec4,
+    mesh_scale: wp.vec3,
+    mesh_to_sdf: wp.transform,
+    inv_sdf_scale: wp.vec3,
+    radius_scale: float,
+    lower: wp.vec3,
+    upper: wp.vec3,
+    threshold: float,
+):
+    """Apply the texture box test to a sphere enclosing all edge spheres in a cluster."""
+    local = wp.vec3(bound[0], bound[1], bound[2])
+    center = wp.cw_mul(wp.transform_point(mesh_to_sdf, wp.cw_mul(local, mesh_scale)), inv_sdf_scale)
+    # The same maximum scale bounds transformed center offsets and radii.
+    # Allow for rounding even when translation cancels a large local offset.
+    slack = 1.0e-4 * (1.0 + wp.length(center) + (wp.length(local) + bound[3]) * radius_scale)
+    reach = bound[3] * radius_scale + wp.abs(threshold) + slack
+    closest = wp.min(wp.max(center, lower), upper)
+    return wp.length_sq(center - closest) <= reach * reach
 
 
 @wp.func
@@ -1402,6 +1456,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     use_identity_sdf_scale: bool = False,
     deterministic_reduction: bool = False,
     flat_pass: bool | None = None,
+    cluster_edges: bool = False,
 ):
     """Create a mesh-mesh (or heightfield-mesh) SDF contact kernel.
 
@@ -1421,6 +1476,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
             use the mesh to recover their contact normal.
         use_identity_sdf_scale: Compile out SDF scale conversions; requires
             ``use_texture_sdf_only``.
+        cluster_edges: Test groups of consecutive edges against the texture SDF box.
         flat_pass: With split GPU reduction, process ordinary samples (False) or
             revisit blocks containing flat samples (True). None processes both together.
         deterministic_reduction: Use deterministic contact reduction. Only
@@ -1535,7 +1591,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
     _module = (
         f"sdf_contact_{writer_func.__name__}_{enable_heightfields}_{reduce_contacts}_"
         f"{speculative}_{use_precomputed_edge_data}_{use_texture_sdf_only}_{use_identity_sdf_scale}_"
-        f"{deterministic_reduction}_{flat_pass}"
+        f"{deterministic_reduction}_{flat_pass}_{cluster_edges}"
     )
 
     wp.set_module_options(WARP_DETERMINISM_OFF, module=_module)
@@ -2001,6 +2057,7 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         shape_edge_range: wp.array[wp.vec2i],
         block_offsets: wp.array[wp.int32],
         flat_blocks: wp.array[int],
+        clusters: wp.array[wp.vec4],
         reducer_data: GlobalContactReducerData,
         total_num_blocks: int,
     ):
@@ -2027,6 +2084,8 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
         total_combos = block_offsets[pair_count]
 
         edge_stack = wp.tile_stack(capacity=STACK_CAPACITY, dtype=EdgeCullResult)
+        if wp.static(cluster_edges):
+            surviving = wp.tile_zeros(shape=MESH_SDF_BLOCK_DIM, dtype=int, storage="shared")
         # ``progress[0]`` is the next edge index the upcoming cooperative
         # culling pass should start from (a high-water mark, not a count):
         # each thread ``t`` evaluates ``progress[0] + t`` and the counter
@@ -2174,20 +2233,66 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 sdf_aabb_lower = texture_sdf.sdf_box_lower
                 sdf_aabb_upper = texture_sdf.sdf_box_upper
 
+                cluster_start = int(0)
+                cluster_end = int(0)
+                if wp.static(cluster_edges):
+                    last_edge = edge_end
+                    grouped = (
+                        chunk_size >= MESH_SDF_CLUSTER_MIN_EDGES
+                        and not tri_is_hfield
+                        and not sdf_is_heightfield
+                        and clusters.shape[0] > 0
+                    )
+                    if grouped:
+                        cluster_start = (edge_range_tri[0] + edge_start) // _EDGE_CLUSTER_SIZE
+                        cluster_end = (edge_range_tri[0] + edge_end + _EDGE_CLUSTER_SIZE - 1) // _EDGE_CLUSTER_SIZE
+                        edge_end = int(0)
+
                 # Cooperative edge-culling + processing. See the matching
                 # loop in ``mesh_sdf_collision_kernel`` for the invariant
                 # discussion; the drain-until-empty pop is essential so
                 # that edges overflowing the prior push are not silently
                 # dropped. Keep this block in sync with its twin.
-                while wp.tile_extract(progress, 0) < edge_end:
+                while wp.tile_extract(progress, 0) < edge_end or cluster_start < cluster_end:
                     capacity = wp.block_dim()
+                    if wp.static(cluster_edges):
+                        if wp.tile_extract(progress, 0) >= edge_end:
+                            # The stack is empty between windows. Reuse its push
+                            # slots to pack surviving cluster IDs into shared memory.
+                            cluster = cluster_start + t
+                            keep = bool(False)
+                            if cluster < cluster_end:
+                                keep = _cluster_near_sdf(
+                                    clusters[cluster],
+                                    mesh_scale_tri,
+                                    X_mesh_to_sdf,
+                                    inv_sdf_scale,
+                                    edge_radius_scale,
+                                    sdf_aabb_lower,
+                                    sdf_aabb_upper,
+                                    contact_threshold_unscaled,
+                                )
+                            index = wp.tile_stack_push(edge_stack, EdgeCullResult(), keep)
+                            wp.tile_scatter_masked(surviving, wp.max(0, index), cluster, keep)
+                            edge_end = wp.tile_stack_count(edge_stack) * _EDGE_CLUSTER_SIZE
+                            cluster_start += capacity
+                            wp.tile_stack_clear(edge_stack)
+                            wp.tile_scatter_masked(progress, 0, 0, t == 0)
                     while wp.tile_extract(progress, 0) < edge_end and wp.tile_stack_count(edge_stack) < capacity:
                         base_edge_idx = wp.tile_extract(progress, 0)
                         edge_idx = base_edge_idx + t
                         add_edge = False
                         midpoint_sdf = float(0.0)
 
-                        if edge_idx < edge_end:
+                        valid = edge_idx < edge_end
+                        if wp.static(cluster_edges):
+                            if grouped:
+                                current = wp.tile_extract(surviving, edge_idx // _EDGE_CLUSTER_SIZE)
+                                edge_idx = (
+                                    current * _EDGE_CLUSTER_SIZE + edge_idx % _EDGE_CLUSTER_SIZE - edge_range_tri[0]
+                                )
+                                valid = valid and edge_idx >= edge_start and edge_idx < last_edge
+                        if valid:
                             if wp.static(enable_heightfields):
                                 if tri_type == GeoType.HFIELD:
                                     v0_scaled, v1_scaled = get_edge_from_heightfield(

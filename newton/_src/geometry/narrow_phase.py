@@ -84,6 +84,7 @@ from ..geometry.heightfield_recovery import (
 from ..geometry.mpr import create_solve_mpr, create_support_map_function
 from ..geometry.sdf_contact import (
     MESH_SDF_BLOCK_DIM,
+    MESH_SDF_CLUSTER_MIN_EDGES,
     MESH_SDF_CUDA_BLOCK_DIM,
     MESH_SDF_CUDA_BLOCK_MAX_EDGES,
     _mesh_bounds_overlap,
@@ -91,6 +92,7 @@ from ..geometry.sdf_contact import (
     compute_block_counts_from_weights,
     compute_mesh_mesh_block_offsets_scan,
     create_narrow_phase_process_mesh_mesh_contacts_kernel,
+    mesh_edge_cluster_bounds,
 )
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
@@ -3305,6 +3307,7 @@ class NarrowPhase:
         contact_writer_supports_speculative: bool = False,
         _group_reduction: GroupReductionConfig | None = None,
         _mesh_sdf_max_edges: int | None = None,
+        _mesh_edge_centers: wp.array[wp.vec4] | None = None,
     ) -> None:
         """
         Initialize NarrowPhase with pre-allocated buffers.
@@ -3642,6 +3645,16 @@ class NarrowPhase:
             # Replay only blocks that encountered a flat interior sample.
             split_flat = self.reduce_contacts and self.mesh_sdf_texture_only and device_obj.is_cuda
 
+            self._cluster_edges = None
+            self._edge_cluster_bounds = None
+            if (
+                split_flat
+                and _mesh_edge_centers is not None
+                and (_mesh_sdf_max_edges or 0) >= MESH_SDF_CLUSTER_MIN_EDGES
+            ):
+                self._cluster_edges = _mesh_edge_centers
+                self._edge_cluster_bounds = mesh_edge_cluster_bounds(_mesh_edge_centers)
+
             def mesh_kernel(precomputed, flat_pass):
                 return create_narrow_phase_process_mesh_mesh_contacts_kernel(
                     write_contact_to_reducer if self.reduce_contacts else writer_func,
@@ -3653,6 +3666,7 @@ class NarrowPhase:
                     use_identity_sdf_scale=self.mesh_sdf_identity_scale_only,
                     deterministic_reduction=deterministic,
                     flat_pass=flat_pass,
+                    cluster_edges=precomputed and self._edge_cluster_bounds is not None,
                 )
 
             self.mesh_mesh_contacts_kernel = mesh_kernel(False, False if split_flat else None)
@@ -4856,6 +4870,7 @@ class NarrowPhase:
                         shape_edge_range,
                         self.mesh_mesh_block_offsets,
                         self._flat_mesh_blocks,
+                        self._edge_cluster_bounds if mesh_edge_centers is self._cluster_edges else None,
                         reducer_data,
                         self.num_mesh_mesh_blocks,
                     ]
