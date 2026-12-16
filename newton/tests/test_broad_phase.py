@@ -1781,6 +1781,24 @@ class TestBroadPhase(unittest.TestCase):
                 f"Pair contains filtered geometry {body_b} with flag {flag_b}"
             )
 
+        # Switch to pre-expanded boxes on the same filtered world map.
+        # Exclusions must use global shape IDs even when the bounds are in sweep order.
+        excluded = sorted(pairs_np_set)[::2]
+        sap_broadphase.launch(
+            geom_lower,
+            geom_upper,
+            None,
+            collision_group,
+            *((shape_world,) if sort_type != "tree" else ()),
+            ngeom,
+            candidate_pair,
+            candidate_pair_count,
+            filter_pairs=wp.array(excluded, dtype=wp.vec2i),
+        )
+        count = int(candidate_pair_count.numpy()[0])
+        actual = sorted(tuple(pair) for pair in candidate_pair.numpy()[:count])
+        self.assertEqual(actual, sorted(pairs_np_set.difference(excluded)))
+
     def test_sap_broadphase_with_shape_flags_segmented(self):
         """Test SAP broad phase with ShapeFlags using segmented sort."""
         self._test_sap_broadphase_with_shape_flags_impl("segmented")
