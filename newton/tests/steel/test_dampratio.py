@@ -1,0 +1,224 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+
+"""SolverSteel resolves imported MJCF ``dampratio`` drives like MuJoCo's compiler."""
+
+import unittest
+
+import numpy as np
+
+import newton
+from newton.solvers import SolverSteel
+from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_test_devices, requires
+
+_FLOATING = """<mujoco><worldbody><body name="base" pos="0 0 1"><freejoint/>
+<geom type="box" size="0.1 0.1 0.1" mass="1"/>
+<body name="child" pos="0 0 0.5"><joint name="j1" type="hinge" axis="0 1 0" armature="0.01"/>
+<geom type="box" size="0.05 0.3 0.05" pos="0.2 0 0" mass="0.5"/></body></body></worldbody>
+<actuator><position joint="j1" kp="100" dampratio="0.7"/></actuator></mujoco>"""
+
+_CHAIN = """<mujoco><worldbody><body name="a" pos="0 0 1">
+<joint name="j1" type="hinge" axis="0 1 0" armature="0.02"/>
+<geom type="capsule" fromto="0 0 0 0.4 0 0" size="0.03" mass="1"/>
+<body name="b" pos="0.4 0 0"><joint name="j2" type="hinge" axis="0 1 0" ref="0.3"/>
+<geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="0.6"/></body></body></worldbody>
+<actuator><position joint="j1" kp="80" dampratio="1"/><position joint="j2" kp="30" dampratio="0.5" gear="2"/>
+</actuator></mujoco>"""
+
+
+_COMBINED = """<mujoco><worldbody><body name="a" pos="0 0 1">
+<joint name="jx" type="hinge" axis="1 0 0"/><joint name="jy" type="hinge" axis="0 1 0" armature="0.05"/>
+<geom type="box" size="0.3 0.1 0.05" pos="0.1 0 0" mass="1"/></body></worldbody>
+<actuator><position joint="jx" kp="40" dampratio="1"/><position joint="jy" kp="20" dampratio="0.3"/>
+</actuator></mujoco>"""
+
+
+def _native_kv(xml: str) -> np.ndarray:
+    import mujoco
+
+    return -mujoco.MjModel.from_xml_string(xml).actuator_biasprm[:, 2]
+
+
+def _model(xml: str, device, worlds: int = 1) -> newton.Model:
+    robot = newton.ModelBuilder()
+    robot.add_mjcf(xml)
+    builder = newton.ModelBuilder()
+    builder.replicate(robot, worlds)
+    return builder.finalize(device=device)
+
+
+def test_floating_base_matches_native_compile(test, device):
+    model = _model(_FLOATING, device)
+    SolverSteel(model)
+    kd = model.joint_target_kd.numpy()
+    np.testing.assert_allclose(kd[-1], _native_kv(_FLOATING)[0], rtol=1e-5)
+    np.testing.assert_allclose(kd[:6], 0.0)
+    # The placeholder is consumed, so a later solver keeps the gain.
+    np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[0, 2], -kd[-1], rtol=1e-6)
+
+
+def test_coupled_chain_with_gear_matches_native_compile_in_every_world(test, device):
+    model = _model(_CHAIN, device, worlds=2)
+    SolverSteel(model)
+    # Gear 2 folds into the joint drive as gear**2 times the actuator's gains.
+    expected = _native_kv(_CHAIN) * np.array([1.0, 4.0])
+    np.testing.assert_allclose(model.joint_target_kd.numpy().reshape(2, 2), [expected, expected], rtol=1e-5)
+
+
+def test_actuator_armature_in_coupled_chain(test, device):
+    """Include armature from geared joint transmissions before inverting the coupled mass matrix."""
+    for actuator in (
+        '<position joint="j2" kp="30" kv="5" gear="2" armature="1"/>',
+        '<motor joint="j2" gear="-2" armature="1"/>',
+    ):
+        with test.subTest(actuator=actuator):
+            xml = _CHAIN.replace('<position joint="j2" kp="30" dampratio="0.5" gear="2"/>', actuator)
+            model = _model(xml, device, worlds=2)
+            SolverSteel(model)
+            np.testing.assert_allclose(model.joint_target_kd.numpy()[::2], _native_kv(xml)[0], rtol=1e-5)
+
+
+def test_shared_target_damping_is_independent_of_solver_order(test, device):
+    """Resolve actuator armature and duplicate position drives identically in either construction order."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    fixed = _FLOATING.replace("<freejoint/>", "")
+    for xml, gear in (
+        (fixed.replace('dampratio="0.7"', 'dampratio="0.7" armature="1"'), 1.0),
+        (fixed.replace('dampratio="0.7"', 'dampratio="0.7" armature="1" gear="2"'), 2.0),
+        (fixed.replace("</actuator>", '<position name="second" joint="j1" kp="100" dampratio="0.2"/></actuator>'), 1.0),
+    ):
+        expected = _native_kv(xml)[-1] * gear**2
+        for order in ((SolverSteel, SolverMuJoCo), (SolverMuJoCo, SolverSteel)):
+            with test.subTest(xml=xml, first=order[0].__name__):
+                model = _model(xml, device)
+                for solver in order:
+                    solver(model)
+                    np.testing.assert_allclose(model.joint_target_kd.numpy(), expected, rtol=1e-5)
+                    np.testing.assert_allclose(model.mujoco.actuator_biasprm.numpy()[-1, 2], -expected, rtol=1e-5)
+
+
+def test_hinges_combined_into_one_joint_keep_their_own_ratio(test, device):
+    model = _model(_COMBINED, device)
+    test.assertEqual(model.joint_count, 1)
+    SolverSteel(model)
+    np.testing.assert_allclose(model.joint_target_kd.numpy(), _native_kv(_COMBINED), rtol=1e-5)
+
+
+def test_resolves_at_the_reference_pose_like_solver_mujoco(test, device):
+    """A start pose away from qpos0 does not change the gains, which match SolverMuJoCo's on a twin model."""
+    from newton.solvers import SolverMuJoCo  # noqa: PLC0415
+
+    models = []
+    for _ in range(2):
+        robot = newton.ModelBuilder()
+        robot.add_mjcf(_CHAIN)
+        robot.joint_q[:] = [0.4, 1.2]
+        models.append(robot.finalize(device=device))
+    SolverSteel(models[0])
+    SolverMuJoCo(models[1], disable_contacts=True)
+    expected = _native_kv(_CHAIN) * np.array([1.0, 4.0])
+    np.testing.assert_allclose(models[0].joint_target_kd.numpy(), expected, rtol=1e-5)
+    np.testing.assert_allclose(models[0].joint_target_kd.numpy(), models[1].joint_target_kd.numpy(), rtol=1e-5)
+
+
+def test_resolved_drive_steps_like_explicit_damping(test, device):
+    """Nothing reads the drive gains before they are resolved."""
+    resolved = _model(_FLOATING, device)
+    explicit = _model(_FLOATING.replace('dampratio="0.7"', f'kv="{_native_kv(_FLOATING)[0]:.9g}"'), device)
+    results = []
+    for model in (resolved, explicit):
+        solver = SolverSteel(model)
+        control = model.control()
+        target = control.joint_target_q.numpy()
+        target[-1] = 0.5
+        control.joint_target_q.assign(target)
+        state_0, state_1 = model.state(), model.state()
+        for _ in range(20):
+            solver.step(state_0, state_1, control, None, 0.002)
+            state_0, state_1 = state_1, state_0
+        results.append(state_0.joint_q.numpy())
+    np.testing.assert_allclose(results[0], results[1], atol=1e-6)
+
+
+def test_kinematic_root_is_held_fixed(test, device):
+    model = _model(_FLOATING, device)
+    flags = model.body_flags.numpy()
+    flags[0] |= int(newton.BodyFlags.KINEMATIC)
+    model.body_flags.assign(flags)
+    SolverSteel(model)
+    fixed = _FLOATING.replace("<freejoint/>", "")
+    np.testing.assert_allclose(model.joint_target_kd.numpy()[-1], _native_kv(fixed)[0], rtol=1e-5)
+
+
+def test_authored_damping_wins(test, device):
+    xml = _FLOATING.replace('dampratio="0.7"', 'kv="3" dampratio="0.7"')
+    model = _model(xml, device)
+    SolverSteel(model)
+    test.assertAlmostEqual(float(model.joint_target_kd.numpy()[-1]), 3.0, places=6)
+
+    model = _model(_FLOATING, device)
+    kd = model.joint_target_kd.numpy()
+    kd[-1] = 5.0
+    model.joint_target_kd.assign(kd)
+    SolverSteel(model)
+    test.assertAlmostEqual(float(model.joint_target_kd.numpy()[-1]), 5.0, places=6)
+
+
+def test_massless_joint_is_rejected(test, device):
+    """Reject a singular second world without consuming the first world's damping ratio."""
+    xml = """<mujoco><worldbody><body name="a"><joint name="j1" type="hinge" axis="0 1 0"/>
+    <geom type="sphere" size="0.05" mass="1"/></body></worldbody>
+    <actuator><position joint="j1" kp="10" dampratio="1"/></actuator></mujoco>"""
+    model = _model(xml, device, worlds=2)
+    # A point mass on its own hinge axis moves no inertia about that axis.
+    inertia = model.body_inertia.numpy().copy()
+    inertia[1] = 0.0
+    model.body_inertia.assign(inertia)
+    original_bias = model.mujoco.actuator_biasprm.numpy().copy()
+    with test.assertRaisesRegex(ValueError, "dampratio on .*j1"):
+        SolverSteel(model)
+    np.testing.assert_array_equal(model.joint_target_kd.numpy(), 0.0)
+    np.testing.assert_array_equal(model.mujoco.actuator_biasprm.numpy(), original_bias)
+
+    # Retry with a different inertia in both worlds. Neither may keep a stale gain.
+    inertia[:] = np.eye(3)
+    model.body_inertia.assign(inertia)
+    SolverSteel(model)
+    np.testing.assert_allclose(model.joint_target_kd.numpy(), 2.0 * np.sqrt(10.0), rtol=1e-6)
+
+
+@requires(*MUJOCO_MODULES)
+class TestSteelDampratio(unittest.TestCase):
+    pass
+
+
+for _name, _func in (
+    ("test_floating_base_matches_native_compile", test_floating_base_matches_native_compile),
+    (
+        "test_coupled_chain_with_gear_matches_native_compile_in_every_world",
+        test_coupled_chain_with_gear_matches_native_compile_in_every_world,
+    ),
+    (
+        "test_hinges_combined_into_one_joint_keep_their_own_ratio",
+        test_hinges_combined_into_one_joint_keep_their_own_ratio,
+    ),
+    (
+        "test_resolves_at_the_reference_pose_like_solver_mujoco",
+        test_resolves_at_the_reference_pose_like_solver_mujoco,
+    ),
+    ("test_resolved_drive_steps_like_explicit_damping", test_resolved_drive_steps_like_explicit_damping),
+    ("test_kinematic_root_is_held_fixed", test_kinematic_root_is_held_fixed),
+    ("test_actuator_armature_in_coupled_chain", test_actuator_armature_in_coupled_chain),
+    (
+        "test_shared_target_damping_is_independent_of_solver_order",
+        test_shared_target_damping_is_independent_of_solver_order,
+    ),
+    ("test_authored_damping_wins", test_authored_damping_wins),
+    ("test_massless_joint_is_rejected", test_massless_joint_is_rejected),
+):
+    add_function_test(TestSteelDampratio, _name, _func, devices=get_test_devices())
+
+
+if __name__ == "__main__":
+    unittest.main()
