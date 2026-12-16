@@ -1386,7 +1386,16 @@ def load_meshes_from_file(
             )
         vertices = np.array(tri_mesh.vertices, dtype=np.float32) * scale
         faces = np.array(tri_mesh.faces, dtype=np.int32)
+        if np.prod(scale) < 0.0:
+            # A mirroring scale reverses the triangle orientation; restore outward winding.
+            faces = faces[:, [0, 2, 1]]
         normals = np.array(tri_mesh.vertex_normals, dtype=np.float32) if tri_mesh.vertex_normals is not None else None
+        if normals is not None:
+            # Normals transform with the inverse transpose of the scale matrix.
+            with np.errstate(divide="ignore", invalid="ignore"):
+                normals = normals / scale
+                lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+                normals = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0.0)
         if normals is None or not np.isfinite(normals).all() or np.allclose(normals, 0.0):
             normals = compute_vertex_normals(vertices, faces)
 

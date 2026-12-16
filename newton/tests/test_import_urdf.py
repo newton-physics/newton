@@ -532,6 +532,27 @@ class TestImportUrdfBasic(unittest.TestCase):
             (mesh,) = load_meshes_from_file(str(mesh_path), maxhullvert=64)
         np.testing.assert_allclose(mesh.color, (0.2, 0.4, 0.6), atol=1e-3)
 
+    @requires("trimesh")
+    def test_mesh_scale_transforms_winding_and_normals(self):
+        """Keep faces outward and normals exact under mirroring and nonuniform mesh scales."""
+        import trimesh
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sphere.obj"
+            trimesh.creation.icosphere(subdivisions=2).export(path)
+            for scale in ((1.0, 1.0, 1.0), (-1.0, 1.0, 1.0), (-1.0, -1.0, 1.0), (1.0, 1.0, 3.0), (-2.0, 1.0, 0.5)):
+                with self.subTest(scale=scale):
+                    (mesh,) = load_meshes_from_file(str(path), scale=scale, maxhullvert=64)
+                    points = np.asarray(mesh.vertices, dtype=np.float64)
+                    triangles = points[mesh.indices.reshape(-1, 3)]
+                    signed_volume = np.einsum("ij,ij->i", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2]))
+                    self.assertGreater(signed_volume.sum(), 0.0)
+                    # the scaled unit sphere is an ellipsoid with outward normal p / scale**2
+                    expected = points / np.square(scale)
+                    expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+                    cosines = np.einsum("ij,ij->i", np.asarray(mesh.normals, dtype=np.float64), expected)
+                    self.assertGreater(cosines.min(), np.cos(np.radians(2.0)))
+
     @requires("trimesh", "collada")
     def test_empty_mesh_reports_filename(self):
         """Reject empty geometry before processing colors or material overrides."""

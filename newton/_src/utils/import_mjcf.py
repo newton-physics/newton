@@ -343,6 +343,14 @@ def _apply_mesh_ref_pose(
     return vertices, normals
 
 
+def _orient_mesh_faces(faces: np.ndarray, scaling: np.ndarray) -> np.ndarray:
+    """Reverse the triangle winding when ``scaling`` mirrors the mesh, keeping faces outward."""
+    if np.prod(scaling) >= 0.0:
+        return faces
+    faces = np.asarray(faces)
+    return faces.reshape(-1, 3)[:, [0, 2, 1]].reshape(faces.shape)
+
+
 def _undo_mesh_ref_pose(
     vertices: np.ndarray, refpos: np.ndarray, refquat: np.ndarray, scaling: np.ndarray
 ) -> np.ndarray:
@@ -1433,7 +1441,7 @@ def parse_mjcf(
                 transformed_meshes.append(
                     Mesh(
                         vertices=vertices,
-                        indices=mesh.indices,
+                        indices=_orient_mesh_faces(mesh.indices, scaling),
                         normals=normals,
                         uvs=mesh.uvs,
                         compute_inertia=mesh.has_inertia and compute_exact,
@@ -1456,7 +1464,9 @@ def parse_mjcf(
             vertices, normals, mesh_asset["refpos"], mesh_asset["refquat"], scaling
         )
 
-        if faces is None:
+        if faces is not None:
+            faces = _orient_mesh_faces(faces, scaling)
+        else:
             hull_vertices, faces = remesh_convex_hull(vertices, maxhullvert=maxhullvert)
             if normals is not None or texcoords is not None:
                 source_index_by_vertex = {}
