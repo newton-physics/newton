@@ -102,7 +102,7 @@ def _validate_primitive_sdf_inputs(
 #   centred-difference samples for the gradient. Far fewer texture fetches
 #   per query in principle; routes everything through the GPU's filter unit
 #   (8-bit fixed-point interpolation weights). Used by the mesh-SDF
-#   narrow phase, where the small extra jitter is absorbed by PGS.
+#   edge search. Accepted contacts use float32 interpolation for depth.
 #
 # Paired storage uses two-channel, ``LINEAR``-filtered textures: channel zero
 # stores the sample at X and channel one its +X neighbor. Scalar storage uses
@@ -1847,9 +1847,9 @@ def _texture_sample_sdf_hw_variant(
     coordinate; the texture unit returns the trilinearly filtered value
     using its 8-bit fixed-point interpolation weights. Eight times fewer
     texture fetches than :func:`texture_sample_sdf` for the value-only
-    path; the small interpolation-weight precision loss (~1/256
-    relative) is harmless in PGS / TGS contact solvers but should be
-    avoided in stress-integration paths like hydroelastic contact.
+    path. Use this for search and culling. For contact depths and stress
+    integration, use :func:`texture_sample_sdf` so displacements smaller
+    than 1/256 of a cell still affect the result.
 
     Args:
         sdf: Texture SDF data.
@@ -2044,9 +2044,9 @@ def texture_sample_sdf_grad_only_hw(
 ) -> wp.vec3:
     """Hardware FD gradient at ``local_pos``, no value sample.
 
-    For callers that already know the SDF value at ``local_pos`` (e.g. the
-    SDF narrow-phase reuses Brent's converged value): six HW samples, and
-    the centre value is computed by the caller from prior context.
+    Six hardware samples estimate the gradient. The mesh narrow phase
+    computes the depth separately with :func:`texture_sample_sdf` to
+    preserve small changes in separation.
 
     When ``local_pos`` is outside the SDF box, the gradient is the
     unit vector from the clamped boundary point to ``local_pos``. Unlike

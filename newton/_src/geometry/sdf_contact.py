@@ -13,6 +13,7 @@ from ..geometry.sdf_texture import (
     _texture_sample_sdf_hw_clamped,
     _texture_sample_sdf_hw_pair,
     _texture_sdf_cell_radius,
+    texture_sample_sdf,
     texture_sample_sdf_grad_only_hw,
     texture_sample_sdf_hw,
 )
@@ -1508,7 +1509,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
 
     @wp.func
     def contact_geometry(
-        dist_unscaled: float,
         point_unscaled: wp.vec3,
         texture_sdf: TextureSDFData,
         use_bvh_for_sdf: bool,
@@ -1540,6 +1540,10 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                 sdf_boundary_start,
             )
         else:
+            # Hardware interpolation quantizes the search depth in steps of
+            # 1/256 of a cell. Recompute only the accepted witness in float32
+            # so small pose changes also change the solver's contact gap.
+            dist_unscaled = texture_sample_sdf(texture_sdf, point_unscaled)
             direction_unscaled = wp.static(sample_grad)(texture_sdf, point_unscaled)
         if wp.static(use_identity_sdf_scale):
             dist = dist_unscaled
@@ -1962,7 +1966,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                             )
                             if dist_approx <= contact_threshold and inner_cull_consistent and owns_endpoint:
                                 dist, point_world, direction_world, _flat = contact_geometry(
-                                    dist_unscaled,
                                     point_unscaled,
                                     texture_sdf,
                                     use_bvh_for_sdf,
@@ -2451,7 +2454,6 @@ def create_narrow_phase_process_mesh_mesh_contacts_kernel(
                                 X_tri_ws = shape_transform[tri_shape]
                                 X_sdf_ws = shape_transform[sdf_shape]
                                 dist, point_world, direction_world, flat = contact_geometry(
-                                    dist_unscaled,
                                     point_unscaled,
                                     texture_sdf,
                                     use_bvh_for_sdf,

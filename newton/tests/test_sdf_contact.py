@@ -300,6 +300,37 @@ def test_mesh_mesh_sdf_surface_witnesses(test, device, box_sdf, *, probe_sdf=Fal
                     np.testing.assert_allclose(box_points[:, 2], 0.5, atol=sdf_tolerance)
 
 
+def test_mesh_sdf_depth_tracks_small_displacement(test, device):
+    """A sub-voxel translation changes the gap without moving the floor witness."""
+    floor = newton.Mesh.create_box(2.0, 2.0, 0.25)
+    floor.build_sdf(device=device, target_voxel_size=0.05, narrow_band_range=(-0.2, 0.2), margin=0.1)
+    box = newton.Mesh.create_box(0.1)
+    box.build_sdf(device=device, max_resolution=32)
+    builder = newton.ModelBuilder()
+    builder.add_shape_mesh(-1, mesh=floor, xform=wp.transform((0.0, 0.0, -0.25), wp.quat_identity()))
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.1), wp.quat_identity()))
+    builder.add_shape_mesh(body, mesh=box)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model)
+    state = model.state()
+    contacts = pipeline.contacts()
+
+    def minimum_gap():
+        pipeline.collide(state, contacts)
+        n = int(contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(n, 0)
+        np.testing.assert_array_equal(contacts.rigid_contact_shape0.numpy()[:n], 0)
+        floor_z = contacts.rigid_contact_point0.numpy()[:n, 2]
+        box_z = state.body_q.numpy()[body, 2] + contacts.rigid_contact_point1.numpy()[:n, 2]
+        return np.min(box_z - floor_z)
+
+    before = minimum_gap()
+    pose = state.body_q.numpy()
+    pose[body, 2] += 1.0e-4
+    state.body_q.assign(pose)
+    test.assertAlmostEqual(minimum_gap() - before, 1.0e-4, delta=1.0e-6)
+
+
 def test_mesh_mesh_contact_at_pair_gap(test, device):
     """Retain mesh contacts at the inclusive authored pair gap."""
     with wp.ScopedDevice(device):
@@ -1133,6 +1164,12 @@ add_function_test(
     devices=get_test_devices(),
 )
 
+add_function_test(
+    TestSDFContact,
+    "test_mesh_sdf_depth_tracks_small_displacement",
+    test_mesh_sdf_depth_tracks_small_displacement,
+    devices=get_cuda_test_devices(),
+)
 add_function_test(
     TestSDFContact,
     "test_mesh_mesh_contact_at_pair_gap",
