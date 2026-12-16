@@ -110,7 +110,7 @@ def eval_body_contact_kernel(
         wp.atomic_add(hessians, particle_idx, body_contact_hessian)
 
 
-@wp.kernel
+@wp.kernel(module="unique")
 def handle_vertex_triangle_contacts_kernel(
     thickness: float,
     stiff_factor: float,
@@ -169,7 +169,7 @@ def handle_vertex_triangle_contacts_kernel(
         wp.atomic_add(hessian_diags, vid, hess0)
 
 
-@wp.kernel
+@wp.kernel(module="unique")
 def handle_edge_edge_contacts_kernel(
     thickness: float,
     stiff_factor: float,
@@ -267,7 +267,7 @@ def intersection_gradient_vector(R: wp.vec3, E: wp.vec3, N: wp.vec3):
         return R
 
 
-@wp.kernel
+@wp.kernel(module="unique")
 def solve_untangling_kernel(
     thickness: float,
     stiff_factor: float,
