@@ -12,6 +12,7 @@ import warp as wp
 import newton
 import newton.examples
 from newton import JointType
+from newton._src.solvers.mujoco.equality import _add_equality_constraint
 from newton._src.usd.utils import get_transform
 from newton._src.utils.import_usd import _is_uniform_scale
 from newton.tests._usd_import_test_utils import _expect_jointless_articulation_warning
@@ -377,8 +378,6 @@ def Xform "Root" (
     def test_rootless_world_joint_connect_anchor(self):
         """Compute CONNECT anchors on the body of a rootless world joint from its world-side frame."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
-
-        from newton._src.solvers.mujoco.equality import _add_equality_constraint
 
         for joint_type in (UsdPhysics.FixedJoint, UsdPhysics.RevoluteJoint):
             with self.subTest(joint_type=joint_type.__name__):
