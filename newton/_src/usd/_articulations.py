@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import warp as wp
 
+from ..sim.articulation import compute_2d_rotational_dofs, compute_3d_rotational_dofs
+from ..sim.enums import JointType
 from . import utils as usd
 from ._joint_plan import _ArticulationJointPlan
 from .schema_resolver import PrimType
@@ -25,6 +27,51 @@ if TYPE_CHECKING:
     from .schema_resolver import SchemaResolverManager
 
 logger = logging.getLogger(__name__)
+
+
+def _initial_joint_motion(builder: ModelBuilder, joint: int) -> wp.transform | None:
+    """Match ``eval_joint_motion`` for a scalar or D6 joint's initial pose."""
+    q_start = builder.joint_q_start[joint]
+    axis_start = builder.joint_qd_start[joint]
+    linear_count, angular_count = builder.joint_dof_dim[joint]
+    # D6 FK uses at most three linear coordinates and no rotation when more
+    # than three angular coordinates are present.
+    fk_linear_count = min(linear_count, 3)
+    fk_angular_count = angular_count if angular_count <= 3 else 0
+    q = builder.joint_q
+    if not (
+        any(q[q_start + i] != 0.0 for i in range(fk_linear_count))
+        or any(q[q_start + linear_count + i] != 0.0 for i in range(fk_angular_count))
+    ):
+        return None
+
+    position = wp.vec3()
+    for i in range(fk_linear_count):
+        position += builder.joint_axis[axis_start + i] * q[q_start + i]
+    q_start += linear_count
+    axis_start += linear_count
+    axes = builder.joint_axis
+    if angular_count == 1:
+        rotation = wp.quat_from_axis_angle(axes[axis_start], q[q_start])
+    elif angular_count == 2:
+        rotation, _ = compute_2d_rotational_dofs(
+            axes[axis_start], axes[axis_start + 1], q[q_start], q[q_start + 1], 0.0, 0.0
+        )
+    elif angular_count == 3:
+        rotation, _ = compute_3d_rotational_dofs(
+            axes[axis_start],
+            axes[axis_start + 1],
+            axes[axis_start + 2],
+            q[q_start],
+            q[q_start + 1],
+            q[q_start + 2],
+            0.0,
+            0.0,
+            0.0,
+        )
+    else:
+        rotation = wp.quat_identity()
+    return wp.transform(position, rotation)
 
 
 def _parse_articulations(
@@ -258,10 +305,10 @@ def _parse_articulations(
 
             # insert the remaining joints in topological order
             for joint_id, i in enumerate(sorted_joints):
-                if joint_id == 0 and first_joint_parent == -1:
-                    # The root joint connects to the world (parent_id=-1).
-                    # If base_joint or floating is specified, override the USD's root joint.
-                    if base_joint is not None or floating is not None:
+                if joint_edges[i][0] == -1:
+                    # Each world-facing joint needs the import placement, but root
+                    # mobility overrides apply only to the first joint.
+                    if joint_id == 0 and (base_joint is not None or floating is not None):
                         # Get the child body of the root joint
                         root_joint_child = joint_edges[sorted_joints[0]][1]
                         if bodies_follow_joint_ordering:
@@ -311,9 +358,18 @@ def _parse_articulations(
                         # Defensive fallback; root joints should have exactly one side
                         # outside the articulation.
                         world_body_path = b0
+                    recovered_world_frame = False
                     world_body_prim = stage.GetPrimAtPath(world_body_path) if world_body_path else None
                     if world_body_prim is not None and world_body_prim.IsValid():
                         world_body_xform = usd.get_transform(world_body_prim, local=False, xform_cache=xform_cache)
+                    elif root_joint_desc.type in (
+                        UsdPhysics.ObjectType.SphericalJoint,
+                        UsdPhysics.ObjectType.DistanceJoint,
+                    ):
+                        # Relative rotation or separated anchors cannot determine a
+                        # joint's world frame from its child without changing zero.
+                        # Their coordinates are initialized from the imported poses.
+                        world_body_xform = wp.transform_identity()
                     else:
                         # body0/body1 can resolve to world with an empty path (""),
                         # leaving no world-side prim to query.
@@ -346,6 +402,7 @@ def _parse_articulations(
                         if child_prim is not None and child_prim.IsValid():
                             child_world_xform = usd.get_transform(child_prim, local=False, xform_cache=xform_cache)
                             world_body_xform = child_world_xform * child_tf * wp.transform_inverse(parent_tf)
+                            recovered_world_frame = True
                         else:
                             world_body_xform = wp.transform_identity()
                     root_frame_xform = (
@@ -362,6 +419,17 @@ def _parse_articulations(
                             joint_descriptions[joint_names[i]],
                             incoming_xform=root_incoming_xform,
                         )
+                    if (
+                        joint is not None
+                        and recovered_world_frame
+                        and builder.joint_parent[joint] == -1
+                        and builder.joint_type[joint] in (JointType.PRISMATIC, JointType.REVOLUTE, JointType.D6)
+                    ):
+                        motion = _initial_joint_motion(builder, joint)
+                        if motion is not None:
+                            # The recovered frame is at the child's initial pose, not
+                            # the joint's zero. Remove its motion before FK applies it.
+                            builder.joint_X_p[joint] = builder.joint_X_p[joint] * wp.transform_inverse(motion)
                 else:
                     group = merged_joint_groups.get(joint_names[i])
                     if group is not None and len(group) > 1:
