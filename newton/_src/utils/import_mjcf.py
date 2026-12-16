@@ -55,7 +55,7 @@ from .import_utils import (
     sanitize_xml_content,
     should_show_collider,
 )
-from .mesh import load_meshes_from_file
+from .mesh import _normalize_rows, _scale_mirrors, load_meshes_from_file
 
 logger = logging.getLogger(__name__)
 
@@ -356,15 +356,14 @@ def _apply_mesh_ref_pose(
     ).reshape(3, 3)
     vertices = ((vertices - refpos) @ rotation) * scaling
     if normals is not None:
-        normals = (normals @ rotation) / scaling
-        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
-        normals = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            normals = _normalize_rows((normals @ rotation) / np.asarray(scaling, dtype=np.float64))
     return vertices, normals
 
 
 def _orient_mesh_faces(faces: np.ndarray, scaling: np.ndarray) -> np.ndarray:
     """Reverse the triangle winding when ``scaling`` mirrors the mesh, keeping faces outward."""
-    if np.prod(scaling) >= 0.0:
+    if not _scale_mirrors(scaling):
         return faces
     faces = np.asarray(faces)
     return faces.reshape(-1, 3)[:, [0, 2, 1]].reshape(faces.shape)

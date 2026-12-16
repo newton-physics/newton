@@ -1151,6 +1151,31 @@ def _extract_trimesh_material_params(
     return roughness, metallic, base_color
 
 
+def _scale_mirrors(scale) -> bool:
+    """Return whether a per-axis ``scale`` reflects the mesh.
+
+    Counts negative components instead of multiplying them, so a product that
+    underflows to ``-0.0`` cannot hide a reflection. A zero component collapses
+    the mesh and is not treated as a reflection.
+    """
+    scale = np.broadcast_to(np.asarray(scale, dtype=np.float64), (3,))
+    if np.any(scale == 0.0):
+        return False
+    return bool(np.count_nonzero(scale < 0.0) % 2)
+
+
+def _normalize_rows(vectors: np.ndarray) -> np.ndarray:
+    """Normalize rows in float64 and return float32; zero rows stay zero and non-finite rows become NaN."""
+    vectors = np.asarray(vectors, dtype=np.float64)
+    finite = np.isfinite(vectors).all(axis=1, keepdims=True)
+    # Divide by the largest component first so the norm cannot overflow.
+    peak = np.max(np.abs(vectors), axis=1, keepdims=True)
+    unit = np.divide(vectors, peak, out=np.zeros_like(vectors), where=finite & (peak > 0.0))
+    lengths = np.linalg.norm(unit, axis=1, keepdims=True)
+    unit = np.divide(unit, lengths, out=np.zeros_like(unit), where=lengths > 0.0)
+    return np.where(finite, unit, np.nan).astype(np.float32)
+
+
 def load_meshes_from_file(
     filename: str,
     *,
@@ -1386,7 +1411,7 @@ def load_meshes_from_file(
             )
         vertices = np.array(tri_mesh.vertices, dtype=np.float32) * scale
         faces = np.array(tri_mesh.faces, dtype=np.int32)
-        if np.prod(scale) < 0.0:
+        if _scale_mirrors(scale):
             # A mirroring scale reverses the triangle orientation; restore outward winding.
             faces = faces[:, [0, 2, 1]]
         normals = np.array(tri_mesh.vertex_normals, dtype=np.float32) if tri_mesh.vertex_normals is not None else None
@@ -1394,9 +1419,7 @@ def load_meshes_from_file(
             # Normals transform with the inverse transpose of the scale matrix.
             # Non-finite normals skip this and fall through to the recomputation below.
             with np.errstate(divide="ignore", invalid="ignore"):
-                normals = normals / scale
-                lengths = np.linalg.norm(normals, axis=1, keepdims=True)
-                normals = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0.0)
+                normals = _normalize_rows(normals / np.asarray(scale, dtype=np.float64))
         if normals is None or not np.isfinite(normals).all() or np.allclose(normals, 0.0):
             normals = compute_vertex_normals(vertices, faces)
 

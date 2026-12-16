@@ -554,6 +554,29 @@ class TestImportUrdfBasic(unittest.TestCase):
                     self.assertGreater(cosines.min(), np.cos(np.radians(2.0)))
 
     @requires("trimesh", "scipy")
+    def test_mesh_scale_extreme_magnitudes_keep_winding_and_normals(self):
+        """Detect mirroring and normalize normals without float32 underflow or overflow at extreme scales."""
+        import trimesh
+
+        sphere = trimesh.creation.icosphere(subdivisions=1)
+        for values in ((-1e-16, 1e-16, 1e-16), (1e-20, 1.0, 1.0), (-1e-20, 1.0, 1.0)):
+            scale = np.array(values, dtype=np.float32)
+            # stretch the source by 1 / |scale| so the scaled mesh is the unit sphere again; the authored
+            # normals stay those of the unit sphere, so near-axis rows reach ~1e20 before normalization
+            magnitude = np.abs(scale.astype(np.float64))
+            authored = np.array(sphere.vertex_normals)
+            loaded = trimesh.Trimesh(sphere.vertices / magnitude, sphere.faces, vertex_normals=authored, process=False)
+            with self.subTest(scale=scale), patch("newton._src.utils.mesh._load_trimesh", return_value=loaded):
+                (mesh,) = load_meshes_from_file("sphere.obj", scale=scale, maxhullvert=0)
+                points = np.asarray(mesh.vertices, dtype=np.float64)
+                triangles = points[mesh.indices.reshape(-1, 3)]
+                signed_volume = np.einsum("ij,ij->i", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2]))
+                self.assertGreater(signed_volume.sum(), 0.0)
+                expected = authored / scale.astype(np.float64)
+                expected /= np.linalg.norm(expected, axis=1, keepdims=True)
+                np.testing.assert_allclose(np.asarray(mesh.normals, dtype=np.float64), expected, atol=1e-5)
+
+    @requires("trimesh", "scipy")
     def test_mesh_scale_recomputes_partially_invalid_normals(self):
         """Recompute normals when a loaded normal is non-finite instead of zeroing that row."""
         import trimesh
