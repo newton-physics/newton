@@ -5435,6 +5435,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # MuJoCo applies geom_surfacevel only with this flag.
         self.mjw_model.flg_surfacevel = True
         m.flg_surfacevel = True
+        if self._cpu is not None and self._mocap_geoms.shape[0]:
+            # Native MuJoCo derives the flag with its constants, in each world.
+            self._cpu.keep_surfacevel(self._mocap_geoms.numpy())
+            self._set_const_0()
 
     def _allocate_speculative_contact_buffers(self):
         count = self.mjw_data.naconmax
@@ -10470,10 +10474,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 )
             self.nvmax = self.mjw_data.nvmax
             if self.use_mujoco_cpu:
-                if self._use_mujoco_contacts and np.any(self._kinematic_mocap_root_bodies):
-                    # The batch copies the model's flags, so the one that lets contacts take the twist
-                    # of kinematic mocap roots from geom_surfacevel has to be set before it exists.
-                    self.mj_model.flg_surfacevel = True
                 self._cpu = MuJoCoCPUBackend(
                     mujoco, self.mj_model, self.mj_data, self.mjw_model, self.mjw_data, nworld, self._nthread or 0
                 )

@@ -3322,6 +3322,43 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
             np.testing.assert_allclose(mocap_qd, weld_qd, atol=1.0e-3)
             np.testing.assert_allclose(mocap_q[:3], weld_q[:3], atol=1.0e-4)
 
+    def test_mocap_mode_native_contacts_see_root_velocity_in_each_world(self):
+        """A mocap root that starts to move after the model constants were recomputed carries its contacts along."""
+        dt = 0.002
+        template = newton.ModelBuilder()
+        platform = template.add_link(is_kinematic=True)
+        template.add_articulation([template.add_joint_free(platform)])
+        template.add_shape_box(platform, hx=1.0, hy=0.8, hz=0.05)
+        body = template.add_body(xform=wp.transform((0.3, 0.0, 0.15), wp.quat_identity()))
+        template.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        builder = newton.ModelBuilder()
+        builder.replicate(template, 2)
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True, kinematic_root_mode="mocap")
+        # MuJoCo recomputes its constants here, while every platform is at rest.
+        solver.notify_model_changed(ModelFlags.BODY_INERTIAL_PROPERTIES)
+
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        linear = np.array((0.5, 0.2, 0.0))
+        # Only the second world's platform moves; its body starts with the platform's velocity.
+        qd = state_0.joint_qd.numpy().reshape(2, 12)
+        qd[1, 6:9] = linear
+        state_0.joint_qd.assign(qd.reshape(-1))
+        for i in range(50):
+            q = state_0.joint_q.numpy().reshape(2, 14)
+            qd = state_0.joint_qd.numpy().reshape(2, 12)
+            q[1, :3] = linear * i * dt
+            qd[1, :3] = linear
+            state_0.joint_q.assign(q.reshape(-1))
+            state_0.joint_qd.assign(qd.reshape(-1))
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            solver.step(state_0, state_1, control, None, dt)
+            state_0, state_1 = state_1, state_0
+        body_qd = state_0.body_qd.numpy().reshape(2, 2, 6)[:, 1, :3]
+        np.testing.assert_allclose(body_qd[0], 0.0, atol=1.0e-3)
+        # Friction against a platform without velocity would have stopped the body.
+        np.testing.assert_allclose(body_qd[1], linear, atol=2.0e-2)
+
     def test_kinematic_root_with_massive_fixed_descendant_is_welded(self):
         """A massless root takes the mass of bodies welded to it, so it stays switchable to dynamic."""
         builder = newton.ModelBuilder()

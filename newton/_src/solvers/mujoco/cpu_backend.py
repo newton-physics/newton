@@ -265,6 +265,8 @@ class MuJoCoCPUBackend:
         # Worlds whose model changed since its constants were computed, and the fields the constants depend on.
         self._const_stale = np.zeros(nworld, dtype=bool)
         self._const_inputs = frozenset(getattr(mujoco.MjModel, "_setconst_inputs", ()))
+        # Geoms whose surface velocity the solver sets at run time; see keep_surfacevel().
+        self._surfacevel_geoms: np.ndarray | None = None
         self._timestep: float | None = None
         # Newton only defines the size components that a geom's collision shape uses. MuJoCo compiles
         # the others for rendering, such as a plane's extent and grid spacing, or from mesh bounds.
@@ -384,10 +386,29 @@ class MuJoCoCPUBackend:
         self._recording(recordable=False)
         self.flush()
         if self._const_stale.any():
-            self.batch.set_const(np.flatnonzero(self._const_stale))
+            worlds = np.flatnonzero(self._const_stale)
+            if self._surfacevel_geoms is None:
+                self.batch.set_const(worlds)
+            else:
+                # mj_setConst turns flg_surfacevel off in a world whose surface velocities are all zero.
+                surfacevel = self.model_field("geom_surfacevel")
+                geom = self._surfacevel_geoms[0]
+                current = surfacevel[worlds, geom, 0].copy()
+                surfacevel[worlds, geom, 0] = 1.0
+                self.batch.set_const(worlds)
+                surfacevel[worlds, geom, 0] = current
             self._const_stale[:] = False
             self._model_changed()
         self.pull_model(_SET_CONST_FIELDS)
+
+    def keep_surfacevel(self, geoms: np.ndarray) -> None:
+        """Make MuJoCo apply ``geom_surfacevel`` in every world, also where it is zero for now.
+
+        Args:
+            geoms: Geoms whose surface velocity changes at run time; must not be empty.
+        """
+        self._surfacevel_geoms = geoms
+        self._const_stale[:] = True
 
     def _scratch_data(self) -> Any:
         if self._scratch is None:
