@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -44,7 +45,7 @@ def build_asv_command(config_path: Path, patterns: tuple[str, ...], revisions: l
         subcommand, options, targets = "run", ["--quick"], [f"{revision}^!"]
     else:
         subcommand = "continuous"
-        options = ["--interleave-rounds", "--append-samples", "--no-only-changed"]
+        options = ["--interleave-rounds", "--append-samples", "--no-only-changed", "--split"]
         targets = list(revisions)
 
     command = ["uvx", "--with", "virtualenv", "asv", subcommand, "--config", str(config_path)]
@@ -90,7 +91,14 @@ def main() -> int:
     command = build_asv_command(config_path, patterns, args.revisions, args.quick)
 
     try:
-        return subprocess.run(command, cwd=ROOT, check=False).returncode
+        status = subprocess.run(command, cwd=ROOT, check=False).returncode
+        if status == 2 and not args.quick:
+            print(
+                "ASV could not complete the comparison. Check for benchmark errors or timeouts. "
+                "A failure in an earlier round can be hidden by a successful final round.",
+                file=sys.stderr,
+            )
+        return status
     finally:
         config_path.unlink(missing_ok=True)
 

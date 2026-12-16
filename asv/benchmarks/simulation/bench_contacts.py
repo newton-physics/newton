@@ -556,6 +556,8 @@ class FastConvexCollision:
 
     params = (CONVEX_COLLISION_CASES,)
     param_names: ClassVar[list[str]] = ["case"]
+    # ASV includes setup. The two accelerated hull kernels take about 13 minutes to compile cold on sm89.
+    timeout = 1200
     repeat = pr_gate_repeat(5)
     number = 1
 
