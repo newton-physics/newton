@@ -1696,9 +1696,12 @@ def _mixed_problem():
 
 
 class TestSteelSparsePGS(unittest.TestCase):
-    @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
-    def test_cuda_free_velocity_limit_is_stateless(self):
-        """Apply free-body velocity limits without undoing old impulses or applying relaxation."""
+    def _free_velocity_limit_sweep(self, *, stateless, axis=0):
+        """Sweep one free velocity-limit row on twist component ``axis`` holding 3 N s in two worlds, once, relaxation 0.4.
+
+        World 0 moves at -2 m/s (violated lower limit), world 1 at +2 m/s (inside the limit). Returns the stored
+        impulses and the velocity change.
+        """
         device = "cuda:0"
 
         def array(value, dtype=float):
@@ -1709,13 +1712,13 @@ class TestSteelSparsePGS(unittest.TestCase):
         meta[:, 1] = np.float32(0.5).view(np.int32)
         meta[:, 3] = PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT | (-1 << MF_META_ROW_TYPE_BITS)
         rows = np.zeros((2, 1, 6), dtype=np.float32)
-        rows[:, 0, 0] = 1.0
+        rows[:, 0, axis] = 1.0
         velocity = np.zeros((2, 6), dtype=np.float32)
-        velocity[:, 0] = [-2.0, 2.0]
+        velocity[:, axis] = [-2.0, 2.0]
         impulses = array([[3.0], [3.0]])
         delta = wp.zeros((2, 6), device=device)
         wp.launch_tiled(
-            _get_pgs_solve_sparse_kernel(1, 6, 6, free_body_constraint_max=1),
+            _get_pgs_solve_sparse_kernel(1, 6, 6, free_body_constraint_max=1, stateless_velocity_limits=stateless),
             dim=[1],
             inputs=[
                 2,
@@ -1748,10 +1751,32 @@ class TestSteelSparsePGS(unittest.TestCase):
             block_dim=64,
             device=device,
         )
-        np.testing.assert_array_equal(impulses.numpy(), [[1.0], [0.0]])
+        return impulses.numpy(), delta.numpy()
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
+    def test_cuda_free_velocity_limit_is_stateless(self):
+        """Apply stateless free-body velocity limits without undoing old impulses or applying relaxation."""
+        impulses, delta = self._free_velocity_limit_sweep(stateless=True)
+        np.testing.assert_array_equal(impulses, [[1.0], [0.0]])
         expected = np.zeros((2, 6))
         expected[0, 0] = 1.0
-        np.testing.assert_array_equal(delta.numpy(), expected)
+        np.testing.assert_array_equal(delta, expected)
+
+    @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
+    def test_cuda_free_velocity_limit_releases_its_impulse(self):
+        """Add to a violated free velocity limit's impulse and release a satisfied one's, without relaxation.
+
+        One projection moves the impulse by half the residual speed (inverse diagonal 0.5, unit response): world 0
+        adds 1 N s, world 1 gives back 1 N s of the 3 N s it holds, so the two worlds mirror each other. Each twist
+        component is owned by a different lane of the sweep.
+        """
+        for axis in range(6):
+            with self.subTest(axis=axis):
+                impulses, delta = self._free_velocity_limit_sweep(stateless=False, axis=axis)
+                np.testing.assert_array_equal(impulses, [[4.0], [2.0]])
+                expected = np.zeros((2, 6))
+                expected[:, axis] = [1.0, -1.0]
+                np.testing.assert_array_equal(delta, expected)
 
     @unittest.skipUnless(wp.is_cuda_available(), "sparse PGS requires CUDA")
     def test_cuda_free_patch_friction_pools_the_linked_normal_load(self):

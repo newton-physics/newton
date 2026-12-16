@@ -2099,6 +2099,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     joint_limit_activation_gap = _ConstructionOption()
     enable_joint_velocity_limits = _ConstructionOption()
     velocity_limit_activation_fraction = _ConstructionOption()
+    velocity_limit_mode = _ConstructionOption()
     enable_joint_friction = _ConstructionOption()
     articulation_constraint_max = _ConstructionOption()
     free_body_constraint_max = _ConstructionOption()
@@ -2314,6 +2315,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         joint_limit_activation_gap: float = float("inf"),
         enable_joint_velocity_limits: bool = False,
         velocity_limit_activation_fraction: float = 0.0,
+        velocity_limit_mode: Literal["releasable", "stateless"] = "releasable",
         enable_joint_friction: bool = False,
         articulation_constraint_max: int | None = None,
         free_body_constraint_max: int = 512,
@@ -2446,6 +2448,19 @@ class SolverSteel(SolverBase, CouplingInterface):
                 samples the velocity before the solve, so a DOF that crosses the threshold
                 during a step is clamped one step later. The free-body velocity limits use the same
                 gate per axis. Must be in ``[0, 1]`` or ``inf``.
+            velocity_limit_mode: How the joint and free-body velocity-limit rows are solved.
+                ``"releasable"`` gives each row an accumulated impulse ``lambda >= 0``, projected like
+                the contact and joint-limit rows: an impulse applied while a DOF overshot its limit
+                early in the solve is released again when contacts, drives or other rows slow the DOF,
+                so the rows converge to the constrained step, where a limit carries impulse only while
+                its DOF is at the limit.
+                ``"stateless"`` is the behavior of earlier releases, a PhysX-style clamp: each visit
+                applies only the impulse that returns the current speed to the limit and nothing is
+                ever released, so the result depends on when the rows were visited and does not
+                converge to that step. Both visit the rows last in every iteration and project
+                each row without relaxation, so a row meets its limit right after its visit; on
+                coupled DOFs a later row can move it again until the sweep converges. The fused clamp of
+                ``fuse_joint_velocity_limits`` is stateless in either mode.
             enable_joint_friction: Enforce :attr:`~newton.Model.joint_friction` [N or N·m] as dry
                 joint friction (MuJoCo ``frictionloss``). Each PRISMATIC, REVOLUTE, BALL or D6 DOF with
                 positive friction adds one row whose impulse is bounded by ``joint_friction * dt``
@@ -2548,6 +2563,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 with a clamp of its velocity at the end of every iteration (after the
                 contact rows, like the velocity-limit rows it replaces) instead of two
                 velocity-limit rows, and exclude it from the pre-solve velocity scaling.
+                The clamp is PhysX's stateless joint-velocity clamp: unlike the rows of the
+                default ``velocity_limit_mode``, it never releases an impulse it applied.
                 Limited DOFs without a drive row keep their rows. In every other
                 configuration, including ``velocity_limit_activation_fraction=inf``, the
                 option has no effect; :attr:`velocity_limits_fused` reports whether
@@ -3072,6 +3089,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         if np.isnan(self._joint_limit_activation_gap) or self._joint_limit_activation_gap < 0.0:
             raise ValueError("joint_limit_activation_gap must be non-negative or inf")
         self._enable_joint_velocity_limits = bool(enable_joint_velocity_limits)
+        if velocity_limit_mode not in ("releasable", "stateless"):
+            raise ValueError(f"velocity_limit_mode must be 'releasable' or 'stateless', got {velocity_limit_mode!r}")
+        self._velocity_limit_mode = velocity_limit_mode
+        # Compile-time switch of every sweep that visits velocity-limit rows.
+        self._stateless_velocity_limits = velocity_limit_mode == "stateless"
         self._enable_joint_friction = bool(enable_joint_friction)
         self._velocity_limit_activation_fraction = float(velocity_limit_activation_fraction)
         frac = self._velocity_limit_activation_fraction
@@ -6649,6 +6671,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             max_support,
             free_body_constraint_max=mf_capacity,
             free_row_dofs=6 if self._has_free_rigid_bodies else 0,
+            stateless_velocity_limits=self._stateless_velocity_limits,
         )
 
     def _setup_world_mapping(self, model):
@@ -7443,6 +7466,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 torsion_links=self._mfgs_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
                 patch_anchors=self._momentum_patch_anchors,
+                stateless_velocity_limits=self._stateless_velocity_limits,
             )
             self._mf_gs_row_phases = row_phases
             # Per-world sweep history of nesterov_momentum; a (1, 1) stand-in when it is off.
@@ -10091,6 +10115,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 device_arch,
                 contact_triples=self._factor_coordinate_contact_triples,
                 contact_compliance=self._contact_compliance,
+                stateless_velocity_limits=self._stateless_velocity_limits,
             )
 
     def _populate_sparse_diagonal_contact_rows(
@@ -13356,6 +13381,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._row_parent,
                 int(self._has_drive_rows),
                 int(self._velocity_limits_fused),
+                int(self._stateless_velocity_limits),
                 self._drive_target_vel_bias,
                 self._drive_vel_multiplier,
                 self._drive_impulse_multiplier,
@@ -14848,6 +14874,7 @@ def _get_pgs_solve_paired_factor_kernel(
     device_arch: str,
     contact_triples: bool = False,
     contact_compliance: bool = False,
+    stateless_velocity_limits: bool = False,
 ) -> "wp.Kernel":
     """Build the dense PGS solve for a fixed articulation/free-body pair.
 
@@ -14871,6 +14898,17 @@ def _get_pgs_solve_paired_factor_kernel(
     friction_type = int(PGS_CONSTRAINT_TYPE_FRICTION)
     joint_limit_type = int(PGS_CONSTRAINT_TYPE_JOINT_LIMIT)
     joint_velocity_limit_type = int(PGS_CONSTRAINT_TYPE_JOINT_VELOCITY_LIMIT)
+    if stateless_velocity_limits:
+        velocity_limit_update = """                if (residual < 0.0f) {
+                    delta_impulse = raw_delta;
+                    new_impulse = raw_delta;
+                } else {
+                    new_impulse = 0.0f;
+                }"""
+    else:
+        # Unrelaxed projection of the accumulated impulse, which a satisfied row releases.
+        velocity_limit_update = """                new_impulse = fmaxf(old_impulse + raw_delta, 0.0f);
+                delta_impulse = new_impulse - old_impulse;"""
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     __shared__ float s_lam_storage[{W * M}];
@@ -15112,12 +15150,7 @@ def _get_pgs_solve_paired_factor_kernel(
                 if (new_impulse < 0.0f) new_impulse = 0.0f;
                 delta_impulse = new_impulse - old_impulse;
             }} else if (row_type == {joint_velocity_limit_type}) {{
-                if (residual < 0.0f) {{
-                    delta_impulse = raw_delta;
-                    new_impulse = raw_delta;
-                }} else {{
-                    new_impulse = 0.0f;
-                }}
+{velocity_limit_update}
             }} else if (row_type == {friction_type}) {{
                 // Paired tangent solve at the patch normal load, matching the general owner.
                 float lambda_n = s_lam[parent];
@@ -15302,6 +15335,8 @@ def _get_pgs_solve_paired_factor_kernel(
         name += "_contact3"
     if contact_compliance:
         name += "_compliance"
+    if stateless_velocity_limits:
+        name += "_vstateless"
     pgs_solve_paired_factor_template.__name__ = name
     pgs_solve_paired_factor_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
@@ -16589,6 +16624,7 @@ def _get_pgs_solve_mf_gs_kernel(
     torsion_links: bool = False,
     nesterov_momentum: bool = False,
     patch_anchors: bool = False,
+    stateless_velocity_limits: bool = False,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -16604,7 +16640,9 @@ def _get_pgs_solve_mf_gs_kernel(
        (``contact_torsion.torque_sweep_source``);
     4. the dense joint velocity-limit rows, the fused velocity clamp of driven DOFs and
        the free-body velocity-limit rows, so velocity limits have the last word in each
-       iteration.
+       iteration. A velocity-limit row accumulates its impulse ``lambda >= 0`` and is
+       projected without relaxation, so a visit can also release an impulse it holds;
+       ``stateless_velocity_limits`` instead applies only the current overshoot correction.
 
     A drive row's impulse is not projected: each visit replaces it with the force-drive
     update ``lambda * (1 - x) + (J v) * (-x a) + bias`` precomputed per row by
@@ -16669,6 +16707,9 @@ def _get_pgs_solve_mf_gs_kernel(
         free_rigid_angular_friction: Solve the rolling pair and spin row that follow free-body
             contacts' sliding pairs (a shape mode with torsional or rolling friction); requires
             ``"fixed_normal"`` and no factor coordinates.
+        stateless_velocity_limits: Solve the velocity-limit rows as stateless clamps
+            (``velocity_limit_mode="stateless"``): each visit stores and applies only the impulse
+            that returns the current speed to the limit.
     """
     if free_rigid_angular_friction and (friction_mode != "fixed_normal" or factor_coordinates):
         raise ValueError("free-rigid angular friction rows require the fixed-normal free-body solve")
@@ -16734,13 +16775,17 @@ def _get_pgs_solve_mf_gs_kernel(
     )
     dense_v_update = lanes("                if ({d} < " + str(D) + ") s_v[{d}] += cur_dY_{k} * delta_impulse;")
 
-    # Velocity limits are stateless. Exclude their applied change from the next
-    # velocity difference, so extrapolating it follows only the stored impulses.
+    # The fused clamp, and velocity-limit rows with stateless_velocity_limits, store no accumulated impulse.
+    # Exclude their applied change from the next velocity difference, so extrapolating it follows only the
+    # stored impulses. Releasable velocity-limit rows are extrapolated like the other projected rows.
     clamp_snapshot = clamp_adjustment = clamp_marker = ""
-    if nesterov_momentum:
+    if stateless_velocity_limits:
         has_limits = "true" if fuse_vel_limits else "m_mf > mf_contact_end"
         if has_dense_velocity_limit_rows:
             has_limits += " || vlim_lo < vlim_hi"
+    else:
+        has_limits = "true" if fuse_vel_limits else ""
+    if nesterov_momentum and has_limits:
         clamp_snapshot = f"""
         bool clamped = false;
         float before_limits[{ELEMS_PER_LANE}];
@@ -16756,6 +16801,38 @@ def _get_pgs_solve_mf_gs_kernel(
                 projected_limit = true;
             }}
         }}"""
+    if stateless_velocity_limits:
+        # Stateless projection onto the velocity box: each visit applies only the
+        # impulse needed for the current overshoot.
+        dense_velocity_limit_update = f"""
+            float delta_impulse = residual < 0.0f ? -residual / denom : 0.0f;
+            if (lane == 0) s_lam_dense[i] = delta_impulse;
+            if (delta_impulse != 0.0f) {{
+                iteration_changed = 1;
+                {clamp_marker}"""
+    else:
+        # Unrelaxed projection of the accumulated impulse: an overshoot adds impulse, and a row
+        # whose speed is inside the limit releases what it holds, down to zero.
+        dense_velocity_limit_update = """
+            const float old_impulse = s_lam_dense[i];
+            const float new_impulse = fmaxf(old_impulse - residual / denom, 0.0f);
+            const float delta_impulse = new_impulse - old_impulse;
+            // Every lane has read the row's old impulse before lane 0 overwrites it.
+            __syncwarp();
+            if (lane == 0) s_lam_dense[i] = new_impulse;
+            if (delta_impulse != 0.0f) {
+                iteration_changed = 1;"""
+    if stateless_velocity_limits:
+        mf_velocity_limit_update = """            float delta_impulse = residual < 0.0f ? -residual * mf_diag : 0.0f;
+            if (lane == 0) s_lam_mf[i] = delta_impulse;"""
+        mf_velocity_limit_marker = f"\n                {clamp_marker}"
+    else:
+        mf_velocity_limit_update = """            const float old_impulse = s_lam_mf[i];
+            const float new_impulse = fmaxf(old_impulse - residual * mf_diag, 0.0f);
+            const float delta_impulse = new_impulse - old_impulse;
+            __syncwarp();
+            if (lane == 0) s_lam_mf[i] = new_impulse;"""
+        mf_velocity_limit_marker = ""
     dense_velocity_limit_pass = (
         f"""
         for (int i = vlim_lo; i < vlim_hi; i++) {{
@@ -16766,14 +16843,7 @@ def _get_pgs_solve_mf_gs_kernel(
             float my_sum = 0.0f;
             for (int d = lane; d < {D}; d += 32) my_sum += J_world.data[row_base + d] * s_v[d];
             float jv = warp_sum(my_sum);
-            // Stateless projection onto the velocity box: each visit applies only the
-            // impulse needed for the current overshoot.
-            float residual = jv + s_rhs_dense[i];
-            float delta_impulse = residual < 0.0f ? -residual / denom : 0.0f;
-            if (lane == 0) s_lam_dense[i] = delta_impulse;
-            if (delta_impulse != 0.0f) {{
-                iteration_changed = 1;
-                {clamp_marker}
+            float residual = jv + s_rhs_dense[i];{dense_velocity_limit_update}
                 for (int d = lane; d < {D}; d += 32) s_v[d] += Y_world.data[row_base + d] * delta_impulse;
             }}
             __syncwarp();
@@ -17130,7 +17200,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     M_D,
                     True,
                     ("mom_prev_d[i]", "mom_e_d[i]"),
-                    f"(s_meta_dense[i] & {type_mask}) != {vlim_type}",
+                    f"(s_meta_dense[i] & {type_mask}) != {vlim_type}" if stateless_velocity_limits else "true",
                     patch_rows=(f"s_meta_dense[i] & {type_mask}", f"((s_meta_dense[{{row}}] >> {type_bits}) - 1)"),
                     torque=f"(s_meta_dense[i] & {type_mask}) == {int(PGS_CONSTRAINT_TYPE_TORSION)}"
                     if contact_torsion
@@ -17142,7 +17212,9 @@ def _get_pgs_solve_mf_gs_kernel(
                     M_MF,
                     True,
                     ("mom_prev_m[i]", "mom_e_m[i]"),
-                    f"(mf_meta.data[off_meta + i * 4 + 3] & {MF_META_ROW_TYPE_MASK}) != {vlim_type}",
+                    f"(mf_meta.data[off_meta + i * 4 + 3] & {MF_META_ROW_TYPE_MASK}) != {vlim_type}"
+                    if stateless_velocity_limits
+                    else "true",
                     patch_rows=(
                         f"mf_meta.data[off_meta + i * 4 + 3] & {MF_META_ROW_TYPE_MASK}",
                         f"mf_meta.data[off_meta + {{row}} * 4 + 3] >> {MF_META_ROW_TYPE_BITS}",
@@ -17156,6 +17228,14 @@ def _get_pgs_solve_mf_gs_kernel(
             restart="global_iter == friction_start_iteration",
         )
         momentum_init += declarations
+        # Stateless velocity-limit rows store only their last correction; the rebuild skips them.
+        rebuild_skip = (
+            f"\n                    if ((s_meta_dense[i] & {type_mask}) == {vlim_type}) continue;"
+            if stateless_velocity_limits
+            else ""
+        )
+        # Releasable free-body velocity-limit rows, after the contact rows, are extrapolated too.
+        mf_moved_end = "mf_contact_end" if stateless_velocity_limits else "m_mf"
         momentum_sweep = f"""
         {update}
         // The retained dense matrix and entry impulses determine the whole velocity
@@ -17166,8 +17246,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 const int dof = world_dof_indices.data[dof_map_base + d];
                 if (dof < 0) continue;
                 double v = v_out.data[dof];
-                for (int i = 0; i < m_dense; ++i) {{
-                    if ((s_meta_dense[i] & {type_mask}) == {vlim_type}) continue;
+                for (int i = 0; i < m_dense; ++i) {{{rebuild_skip}
                     const double e = (double)s_lam_dense[i] - world_impulses.data[off_dense + i];
                     v += Y_world.data[jy_world_base + i * {D} + d] * e;
                 }}
@@ -17188,10 +17267,10 @@ def _get_pgs_solve_mf_gs_kernel(
             __syncwarp();
             // Load a warp of free rows and visit its nonzero increments in row order.
             // The same lane writes each twist component, including on coincident endpoints.
-            for (int base = 0; base < mf_contact_end; base += 32) {{
+            for (int base = 0; base < {mf_moved_end}; base += 32) {{
                 const int i = base + lane;
-                const float e = i < mf_contact_end ? mom_e_m[i] : 0.0f;
-                const int pair = i < mf_contact_end ? mf_meta.data[off_meta + 4 * i] : -1;
+                const float e = i < {mf_moved_end} ? mom_e_m[i] : 0.0f;
+                const int pair = i < {mf_moved_end} ? mf_meta.data[off_meta + 4 * i] : -1;
                 unsigned active = __ballot_sync(MASK, e != 0.0f);
                 while (active) {{
                     const int source = __ffs(active) - 1;
@@ -17426,11 +17505,9 @@ def _get_pgs_solve_mf_gs_kernel(
             if (lane < 6 && dof_a >= 0) my_sum = mf_J_a.data[row_mf6 + lane] * s_v[dof_a + lane];
             if (lane >= 6 && lane < 12 && dof_b >= 0) my_sum = mf_J_b.data[row_mf6 + lane - 6] * s_v[dof_b + lane - 6];
             float residual = warp_sum(my_sum) + __int_as_float(meta.z);
-            float delta_impulse = residual < 0.0f ? -residual * mf_diag : 0.0f;
-            if (lane == 0) s_lam_mf[i] = delta_impulse;
+{mf_velocity_limit_update}
             if (delta_impulse != 0.0f) {{
-                iteration_changed = 1;
-                {clamp_marker}
+                iteration_changed = 1;{mf_velocity_limit_marker}
                 if (lane < 6 && dof_a >= 0) s_v[dof_a + lane] += mf_MiJt_a.data[row_mf6 + lane] * delta_impulse;
                 if (lane >= 6 && lane < 12 && dof_b >= 0)
                     s_v[dof_b + lane - 6] += mf_MiJt_b.data[row_mf6 + lane - 6] * delta_impulse;
@@ -17565,6 +17642,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 torsion_links,
                 nesterov_momentum,
                 patch_anchors,
+                stateless_velocity_limits,
             )
             + "_local",
         )
@@ -17718,6 +17796,7 @@ def _get_pgs_solve_mf_gs_kernel(
         torsion_links,
         nesterov_momentum,
         patch_anchors,
+        stateless_velocity_limits,
     ) + ("_stream" if stream_mf_lambda else "")
     pgs_solve_mf_gs.__name__ = name
     pgs_solve_mf_gs.__qualname__ = name
@@ -17744,6 +17823,7 @@ def _mf_gs_kernel_name(
     torsion_links: bool = False,
     nesterov_momentum: bool = False,
     patch_anchors: bool = False,
+    stateless_velocity_limits: bool = False,
 ) -> str:
     """Return the unique name of one matrix-free Gauss-Seidel kernel shape."""
     return (
@@ -17761,6 +17841,7 @@ def _mf_gs_kernel_name(
         f"{'_free_rigid_angular' if free_rigid_angular_friction else ''}"
         f"{'_momentum' if nesterov_momentum else ''}"
         f"{'_anchors' if nesterov_momentum and patch_anchors else ''}"
+        f"{'_vstateless' if stateless_velocity_limits else ''}"
     )
 
 
