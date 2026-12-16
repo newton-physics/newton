@@ -116,6 +116,15 @@ def _world_point(q: wp.array[wp.transform], body: int, point: wp.vec3):
 
 
 @wp.func
+def _surface_point(q: wp.array[wp.transform], body: int, point: wp.vec3, normal: wp.vec3, margin: float):
+    # Collision points are already local. Rotating only the margin avoids losing
+    # witness precision in a round trip through a distant world origin.
+    if body >= 0 and margin != 0.0:
+        normal = wp.quat_rotate_inv(wp.transform_get_rotation(q[body]), normal)
+    return point + margin * normal
+
+
+@wp.func
 def _local_point(q: wp.array[wp.transform], body: int, point: wp.vec3):
     result = point
     if body >= 0:
@@ -228,6 +237,8 @@ def _prepare(
     frame.support_gap_limit[c] = wp.max(support_gap_limit, 0.0)
     frame.eligible[c] = int(eligible)
     frame.gap[c] = gap
+    surface_a = _surface_point(q, a, point0[c], n, -margin0[c])
+    surface_b = _surface_point(q, b, point1[c], n, margin1[c])
     flip = int(ka > kb)
     if flip != 0:
         t = a
@@ -246,8 +257,8 @@ def _prepare(
     frame.shape_a[c] = sa
     frame.shape_b[c] = sb
     frame.flipped[c] = flip
-    frame.surface_a[c] = _local_point(q, a, pb if flip != 0 else pa)
-    frame.surface_b[c] = _local_point(q, b, pa if flip != 0 else pb)
+    frame.surface_a[c] = surface_b if flip != 0 else surface_a
+    frame.surface_b[c] = surface_a if flip != 0 else surface_b
     frame.center[c] = 0.5 * (pa + pb)
     frame.normal[c] = n
     mu_a = float(0.0)

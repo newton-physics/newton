@@ -1286,7 +1286,7 @@ class TestSteelLargeWorld(unittest.TestCase):
         for body in (a, c):
             b.add_shape_box(body, hx=0.05, hy=0.05, hz=0.05)
         axis = b.JointDofConfig(axis=(1.0, 0.0, 0.0), limit_lower=-0.002, limit_upper=0.002, velocity_limit=0.15)
-        b.add_joint_d6(a, c, linear_axes=[axis])
+        slider = b.add_joint_d6(a, c, linear_axes=[axis])
         m = b.finalize(device="cpu")
         solver = SolverSteel(
             m,
@@ -1303,6 +1303,12 @@ class TestSteelLargeWorld(unittest.TestCase):
             self.assertAlmostEqual(second.joint_q.numpy()[-1], expected, places=6)
             self.assertAlmostEqual(second.body_q.numpy()[:, 0].sum(), 0.0, places=6)
             first, second = second, first
+        # Release at the upper stop with the actuator still commanded. Only the
+        # external force should accelerate the child, even past the speed limit.
+        m.joint_enabled.numpy()[slider] = False
+        first.body_f.numpy()[c, 0] = 30.0 * m.body_mass.numpy()[c]
+        solver.step(first, second, ctrl, None, 0.01)
+        np.testing.assert_allclose(second.body_qd.numpy()[:, 0] - first.body_qd.numpy()[:, 0], [0.0, 0.3], atol=1e-6)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_multiaxis_attachment(self):

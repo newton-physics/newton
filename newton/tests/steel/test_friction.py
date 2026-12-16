@@ -1175,7 +1175,7 @@ add_function_test(
 )
 
 
-def _surface_belt(device, *, articulated=False, box_z=0.05, gap=0.0, restitution=0.0, **solver_kwargs):
+def _surface_belt(device, *, stack=False, articulated=False, box_z=0.05, gap=0.0, restitution=0.0, **solver_kwargs):
     """Place a box on a static mesh belt with surface velocity; return the belt mesh and a stepping closure.
 
     The closure steps ``count`` times at ``dt`` and returns the state after the last step.
@@ -1197,6 +1197,9 @@ def _surface_belt(device, *, articulated=False, box_z=0.05, gap=0.0, restitution
         )
         builder.add_articulation([joint])
     builder.add_shape_box(box, hx=0.1, hy=0.1, hz=0.05, cfg=cfg)
+    if stack:
+        top = builder.add_body(xform=wp.transform((0.0, 0.0, box_z + 0.1), wp.quat_identity()))
+        builder.add_shape_box(top, hx=0.1, hy=0.1, hz=0.05, cfg=cfg)
     model = builder.finalize(device=device)
     solver = SolverSteel(
         model,
@@ -1265,10 +1268,14 @@ def test_surface_velocity_anchor_history_follows_a_timestep_change(test, device)
 
 
 def test_surface_velocity_wakes_a_sleeping_box(test, device):
-    """Verify that a box asleep on a still mesh belt wakes and rides when the belt starts moving."""
-    belt, solver, box, step = _surface_belt(device, enable_sleeping=True, sleep_quiet_time=0.1)
+    """Wake the whole sleeping stack when the belt starts, then check that the lower box rides it."""
+    belt, solver, box, step = _surface_belt(device, stack=True, enable_sleeping=True, sleep_quiet_time=0.1)
     step(240)
-    test.assertEqual(int(solver._sleeping.body_awake.numpy()[box]), 0)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [0, 0])
+    # Only the bottom box touches the belt. A command below the sleep threshold must wake both immediately.
+    belt.mesh.velocities.fill_(wp.vec3(0.001, 0.0, 0.0))
+    step(1)
+    np.testing.assert_array_equal(solver._sleeping.body_awake.numpy(), [1, 1])
     belt.mesh.velocities.fill_(wp.vec3(0.5, 0.0, 0.0))
     state = step(120)
     test.assertEqual(int(solver._sleeping.body_awake.numpy()[box]), 1)
@@ -1831,9 +1838,18 @@ class TestFrictionPatchHistory(unittest.TestCase):
         contacts.rigid_contact_shape0.assign([0, 1])
         contacts.rigid_contact_shape1.assign([1, 0])
         contacts.rigid_contact_normal.assign([[0, 0, -1], [0, 0, 1]])
+        # Translating the pair must not quantize its body-local support witnesses.
+        state.body_q.fill_(wp.transform((73.0, 43.0, 20.0), wp.quat(1.0, 0.0, 0.0, 0.0)))
+        contacts.rigid_contact_margin0.fill_(0.001)
         patches.build(model, state, contacts, shape_material_mu=model.shape_material_mu)
         self.assertEqual(len(np.unique(patches.current.owner.numpy()[:2])), 1)
         np.testing.assert_allclose(patches.view.weight.numpy()[:2], [0.5, 0.5])
+        # The margin belongs to the first input shape, which changes sides on the second contact.
+        expected = contacts.rigid_contact_point0.numpy().copy()
+        expected[0, 2] = 0.001
+        np.testing.assert_array_equal(patches.current.surface_a.numpy()[:2], expected)
+        expected[:, 2] = (0.0, -0.001)
+        np.testing.assert_array_equal(patches.current.surface_b.numpy()[:2], expected)
 
     def test_saturation_only_releases_an_anchor_with_sliding_motion(self):
         """Keep history under impending slip; release it under motion against friction at or just inside the cone."""
