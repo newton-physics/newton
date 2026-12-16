@@ -8293,8 +8293,8 @@ class ModelBuilder:
             Index of this material in the builder.
 
         Raises:
-            ValueError: If a coefficient is negative or non-finite, or a relaxation input
-                does not have four components.
+            ValueError: If an input does not contain exactly four finite, nonnegative values
+                in the float32 range, or a positive value rounds to zero in float32.
         """
         coefficients = _normalize_rod_material(
             {
