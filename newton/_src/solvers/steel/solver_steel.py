@@ -13436,8 +13436,13 @@ class SolverSteel(SolverBase, CouplingInterface):
 
                 def make_pass(width):
                     split = self._split_tail if width == 1 else None
+                    free_pairs = self._split_tail is not None and self._friction_anchors_enabled
                     if split is not None:
                         width = passes[0]
+                    elif free_pairs:
+                        # Spread the ordered colors over roughly one warp per dynamic pair
+                        # so long anchor patches do not stall other pairs in the same warp.
+                        width *= 2
                     islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
                     parallel_pairs = island_start is not None and self._parallel_contact_rows
                     # Cover 24 pairs per block at eight lanes each without crowding out smaller islands.
@@ -13455,7 +13460,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         friction_mode=self._friction_mode,
                         contact_torsion=self._propagation_torsion_rows,
                         blocks_per_world=width,
-                        free_pairs=self._split_tail is not None and self._friction_anchors_enabled,
+                        free_pairs=free_pairs,
                         split_tail=split is not None,
                         island_tail=islands is not None,
                         parallel_pairs=parallel_pairs,
