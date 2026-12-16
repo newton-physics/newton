@@ -25,6 +25,31 @@ def test_empty_velocity_node(test, device):
             np.testing.assert_allclose(velocity.numpy(), momentum.numpy() * np.asarray(expected)[:, None])
 
 
+def test_empty_nodal_contact(test, device):
+    """A plane can activate Q1 nodes that receive no mass from a particle on a cell face."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    builder.add_particle(pos=(1.0, 1.25, 1.25), vel=(1.0, 0.0, 0.0), mass=1.0, radius=0.2)
+    builder.add_ground_plane(height=1.1)
+    model = builder.finalize(device=device)
+    config = SolverImplicitMPM.Config(
+        voxel_size=1.0,
+        grid_type="dense",
+        grid_padding=1,
+        velocity_basis="Q1",
+        collider_basis="Q1",
+        air_drag=0.0,
+        solver="gs",
+        max_iterations=5,
+    )
+    solver = SolverImplicitMPM(model, config)
+    state = model.state()
+    solver.step(state, state, None, None, 0.01)
+    test.assertTrue(np.isfinite(state.particle_q.numpy()).all())
+    test.assertTrue(np.isfinite(state.particle_qd.numpy()).all())
+    test.assertTrue(np.isfinite(solver._scratchpad.impulse_field.dof_values.numpy()).all())
+
+
 def test_massless_particle_advection(test, device):
     """Preserve prescribed boundary motion even when several particles share a grid cell."""
     builder = newton.ModelBuilder()
@@ -68,7 +93,7 @@ class TestImplicitMPMTransfers(unittest.TestCase):
     pass
 
 
-for func in (test_empty_velocity_node, test_massless_particle_advection):
+for func in (test_empty_velocity_node, test_empty_nodal_contact, test_massless_particle_advection):
     add_function_test(TestImplicitMPMTransfers, func.__name__, func, devices=get_test_devices(mode="basic"))
 
 
