@@ -175,9 +175,11 @@ The common pattern across formats is:
 
 For format-specific details, see:
 
-- **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade and
-  collider density priority, and :func:`newton.usd.resolve_mass_properties`, which
-  applies them.
+- **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade,
+  collider density priority, MuJoCo ``mjc:inertia`` mesh mass modes (via
+  :class:`~newton.usd.SchemaResolverMjc` on meshes with ``MjcMeshCollisionAPI``,
+  ``NewtonMeshCollisionAPI`` or ``NewtonMassAPI``), and
+  :func:`newton.usd.resolve_mass_properties`, which applies them.
 - **MJCF**: :meth:`~newton.ModelBuilder.add_mjcf` — follows MuJoCo semantics
   where ``<inertial>`` fully overrides geom-derived mass (via
   ``lock_inertia``), and geoms contribute via density when ``<inertial>`` is
