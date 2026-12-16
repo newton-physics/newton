@@ -268,11 +268,6 @@ own reference geometry and read the same solved vertex positions before updating
 their histories. Bending plasticity does not support hardening, fracture, or
 automatic differentiation.
 
-For USD deformable cloth, author a ``float newton:vbd:bendingYieldAngle`` in
-radians on the simulation mesh prim. It sets a uniform threshold for its
-generated hinges. Register the VBD attributes before calling ``add_usd``, and
-enable bending plasticity when constructing the solver.
-
 Coupling Modes
 ~~~~~~~~~~~~~~
 
@@ -387,11 +382,6 @@ yield. The default of positive infinity keeps the triangle elastic.
 ``vbd:tri_membrane_plastic_stretch_bounds`` optionally limits the cumulative
 principal plastic stretches. The dimensionless pair must contain unit stretch
 and defaults to ``(0, +inf)``. Rebuild the solver after changing these settings.
-
-For USD-imported cloth, author a ``float newton:vbd:membraneYieldStrain`` and an
-optional ``float2 newton:vbd:membranePlasticStretchBounds`` on the simulation
-mesh prim. Each mesh attribute applies uniformly to the triangles generated
-from that mesh. Register the attributes before calling ``add_usd``.
 
 VBD freezes the effective reference at the start of each substep. After the
 position solve it projects the trial principal log strains onto the yield

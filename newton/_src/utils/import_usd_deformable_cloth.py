@@ -385,13 +385,6 @@ def _deformable_import_cloth(ctx: _DeformableImportContext) -> None:
     resolver = ctx.resolver
     path_cloth_map = ctx.path_cloth_map
     path_cloth_attrs = ctx.path_cloth_attrs
-    membrane_attributes = [
-        builder.custom_attributes[key]
-        for key in ("vbd:tri_membrane_yield_strain", "vbd:tri_membrane_plastic_stretch_bounds")
-        if key in builder.custom_attributes
-    ]
-    bending_yield_angle = builder.custom_attributes.get("vbd:edge_bending_yield_angle")
-    bending_attributes = [bending_yield_angle] if bending_yield_angle is not None else []
 
     if not (root_prim and root_prim.IsValid()):
         return
@@ -621,7 +614,6 @@ def _deformable_import_cloth(ctx: _DeformableImportContext) -> None:
             opacity = opacity[tri_source_faces]
             opacity[np.isnan(opacity)] = 1.0
         p0, t0, e0 = builder.particle_count, builder.tri_count, builder.edge_count
-        membrane_settings = usd.get_custom_attribute_values(prim, membrane_attributes)
         builder.add_cloth_mesh(
             pos=wp.vec3(0.0, 0.0, 0.0),
             rot=wp.quat_identity(),
@@ -636,8 +628,6 @@ def _deformable_import_cloth(ctx: _DeformableImportContext) -> None:
             particle_radius=particle_radius,
             color=color,
             opacity=opacity,
-            custom_attributes_triangles={key: [value] * len(tri_faces) for key, value in membrane_settings.items()},
-            custom_attributes_edges=usd.get_custom_attribute_values(prim, bending_attributes),
             label=path,
         )
         if builder.tri_count - t0 != len(tri_faces):

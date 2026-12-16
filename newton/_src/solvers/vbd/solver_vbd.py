@@ -2482,9 +2482,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         solver after making them positive.
 
         Edge yield angles are material inputs indexed by generated bending hinges.
-        USD deformable cloth accepts a uniform ``newton:vbd:bendingYieldAngle``
-        in radians on the simulation mesh. Plastic offsets are runtime State
-        history. These attributes are used with ``particle_enable_bending_plasticity=True``.
+        Set them in radians and enable ``particle_enable_bending_plasticity=True``
+        to track plastic offsets in the simulation state.
         Registering them does not enable plasticity or change elastic defaults.
 
         Args:
@@ -2523,7 +2522,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 dtype=wp.float32,
                 default=float("inf"),
                 namespace="vbd",
-                usd_attribute_name="newton:vbd:bendingYieldAngle",
             )
         )
         builder.add_custom_attribute(
@@ -2557,14 +2555,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             )
         )
 
-        for name, dtype, default, usd_name in (
-            ("tri_membrane_yield_strain", wp.float32, np.inf, "newton:vbd:membraneYieldStrain"),
-            (
-                "tri_membrane_plastic_stretch_bounds",
-                wp.vec2,
-                wp.vec2(0.0, np.inf),
-                "newton:vbd:membranePlasticStretchBounds",
-            ),
+        for name, dtype, default in (
+            ("tri_membrane_yield_strain", wp.float32, np.inf),
+            ("tri_membrane_plastic_stretch_bounds", wp.vec2, wp.vec2(0.0, np.inf)),
         ):
             builder.add_custom_attribute(
                 ModelBuilder.CustomAttribute(
@@ -2573,7 +2566,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     frequency=Model.AttributeFrequency.TRIANGLE,
                     dtype=dtype,
                     default=default,
-                    usd_attribute_name=usd_name,
                 )
             )
         builder.add_custom_attribute(
