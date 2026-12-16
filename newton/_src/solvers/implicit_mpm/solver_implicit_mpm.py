@@ -299,6 +299,7 @@ def _make_pic_basis_space(pic: fem.PicQuadrature, basis_str: str):
 _RheologySolverName = Literal[
     "auto",
     "gs",
+    "tgs",
     "gauss-seidel",
     "gs-soa",
     "gauss-seidel-soa",
@@ -374,6 +375,7 @@ class ImplicitMPMScratchpad:
         self.color_indices = None
 
         self.inv_mass_matrix = None
+        self.incoming_momentum = None
 
         self.collider_fraction_test = None
 
@@ -789,6 +791,9 @@ class ImplicitMPMScratchpad:
     def release_temporaries(self):
         """Release previously allocated temporaries to the store."""
         self.inv_mass_matrix.release()
+        if self.incoming_momentum is not None:
+            self.incoming_momentum.release()
+            self.incoming_momentum = None
         self.collider_velocity.release()
         self.collider_friction.release()
         self.collider_adhesion.release()
@@ -1034,7 +1039,17 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         (or ``"cr"``), ``"generalized-minimal-residual"`` (or ``"gmres"``).
         Pass an ordered sequence to warmstart solvers left-to-right, e.g.
         ``("conjugate-residual", "gauss-seidel")`` or
-        ``("conjugate-gradient", "jacobi", "gauss-seidel")``."""
+        ``("conjugate-gradient", "jacobi", "gauss-seidel")``.
+
+        .. experimental::
+
+            ``"tgs"`` performs exactly :attr:`max_iterations` virtual temporal
+            Gauss-Seidel sweeps within one backward Euler step. It uses
+            colored strain updates followed by parallel subgrid contacts
+            with optional rigid feedback. It requires CUDA conditional
+            graphs, P0 strain and a standalone solver. It ignores
+            :attr:`tolerance` and skips Nesterov acceleration.
+        """
         warmstart_mode: Literal["none", "auto", "particles", "grid", "smoothed"] = "auto"
         """Warmstart mode to use for the rheology solver.
 
@@ -1410,6 +1425,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 solvers = tuple(str(item) for item in value)
                 solver_names = {
                     "auto": "auto",
+                    "tgs": "tgs",
                     "gauss-seidel": "gauss-seidel",
                     "gauss-seidel-soa": "gauss-seidel-soa",
                     "gauss-seidel-batched": "gauss-seidel-batched",
@@ -1972,6 +1988,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._stress_warmstart = "" if warmstart_mode == "none" else warmstart_mode
 
         self._use_cuda_graph = self.model.device.is_cuda and wp.is_conditional_graph_supported()
+        if "tgs" in self.solver:
+            if self.solver != ("tgs",) or not 1 <= self.max_iterations <= 2**31 - 1:
+                raise ValueError("TGS requires a standalone solver and a positive 32-bit sweep count.")
+            if not self._use_cuda_graph:
+                raise ValueError("TGS requires CUDA with conditional graph support.")
+            if self.strain_basis != "P0":
+                raise ValueError("TGS requires P0 strain.")
+            if self.collider_basis == self.velocity_basis:
+                raise ValueError("TGS requires subgrid contacts, for example S2 or pic8 with Q1 velocities.")
 
         self._timers_use_nvtx = False
 
@@ -3948,24 +3973,40 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         mpm_model = self._mpm_model
 
         with self._timer("Unconstrained velocity"):
+            velocity_values = {
+                "velocities": state_in.particle_qd,
+                "dt": dt,
+                "gravity": model.gravity,
+                "particle_world": model.particle_world,
+                "particle_f": state_in.particle_f,
+                "particle_inv_mass": model.particle_inv_mass,
+                "particle_density": mpm_model.particle_density,
+                "particle_flags": mpm_model.particle_flags,
+                "inv_cell_volume": inv_cell_volume,
+            }
             velocity_int = fem.integrate(
                 integrate_velocity,
                 quadrature=pic,
                 fields={"u": scratch.velocity_test},
-                values={
-                    "velocities": state_in.particle_qd,
-                    "dt": dt,
-                    "gravity": model.gravity,
-                    "particle_world": model.particle_world,
-                    "particle_f": state_in.particle_f,
-                    "particle_inv_mass": model.particle_inv_mass,
-                    "particle_density": mpm_model.particle_density,
-                    "particle_flags": mpm_model.particle_flags,
-                    "inv_cell_volume": inv_cell_volume,
-                },
+                values=velocity_values,
                 output_dtype=wp.vec3,
                 temporary_store=self.temporary_store,
             )
+
+            if self.solver == ("tgs",):
+                # Seed the virtual sweep with incoming particle momentum. The
+                # ballistic target also includes forces and the APIC correction.
+                scratch.incoming_momentum = fem.borrow_temporary(
+                    self.temporary_store, shape=scratch.velocity_node_count, dtype=wp.vec3
+                )
+                fem.integrate(
+                    integrate_velocity,
+                    quadrature=pic,
+                    fields={"u": scratch.velocity_test},
+                    values={**velocity_values, "dt": 0.0},
+                    output=scratch.incoming_momentum,
+                    temporary_store=self.temporary_store,
+                )
 
             if self.apic:
                 fem.integrate(
@@ -4914,6 +4955,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         with self._timer("Strain solve"):
             momentum_data = MomentumData(
+                incoming_momentum=scratch.incoming_momentum,
                 inv_volume=scratch.inv_mass_matrix,
                 velocity=scratch.velocity_field.dof_values,
                 velocity_environment_offsets=scratch.velocity_environment_offsets,

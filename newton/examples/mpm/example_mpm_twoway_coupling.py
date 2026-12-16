@@ -129,7 +129,8 @@ class Example:
         mpm_options.max_active_cell_count = 1 << 15
 
         mpm_options.strain_basis = "P0"
-        mpm_options.max_iterations = 50
+        mpm_options.solver = args.solver
+        mpm_options.max_iterations = args.max_iterations
         mpm_options.critical_fraction = 0.0
 
         self.mpm_solver = SolverImplicitMPM(self.sand_model, config=mpm_options)
@@ -383,10 +384,17 @@ class Example:
             custom_attributes={"mpm:friction": 0.75},
         )
 
+    @staticmethod
+    def create_parser():
+        parser = newton.examples.create_parser()
+        parser.add_argument("--solver", default="auto", help="Implicit MPM rheology solver.")
+        parser.add_argument("--max-iterations", type=int, default=50, help="MPM solver iteration budget.")
+        return parser
+
 
 if __name__ == "__main__":
     # Parse arguments and initialize viewer
-    viewer, args = newton.examples.init()
+    viewer, args = newton.examples.init(Example.create_parser())
 
     # Create example and run
     newton.examples.run(Example(viewer, args), args)
