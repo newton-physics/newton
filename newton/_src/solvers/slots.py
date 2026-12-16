@@ -6,6 +6,8 @@
 .. experimental::
 """
 
+import operator
+
 import numpy as np
 import warp as wp
 
@@ -119,6 +121,7 @@ class TemplatePool:
     """
 
     def __init__(self, start: int, capacity: int, device):
+        start, capacity = operator.index(start), operator.index(capacity)
         if start < 0 or capacity < 1 or start + capacity > np.iinfo(np.int32).max:
             raise ValueError("Expected a nonempty, nonnegative int32 row range")
         pool = SlotPool()

@@ -139,9 +139,11 @@ class TestSolverScheduling(unittest.TestCase):
                 np.testing.assert_array_equal(np.column_stack((keys >> 32, order)), expected)
 
     def test_pool(self):
+        with self.assertRaises(ValueError):
+            slots.TemplatePool(np.int32(2**31 - 1), np.int32(1), "cpu")
         for device in wp.get_devices():
             with self.subTest(device=device):
-                pool = slots.TemplatePool(1, 2, device)
+                pool = slots.TemplatePool(np.int32(1), np.int32(2), device)
                 active = wp.ones(3, dtype=bool, device=device)
                 rows = wp.empty(3, dtype=slots.SlotHandle, device=device)
                 next_row = wp.empty(1, dtype=slots.SlotHandle, device=device)
