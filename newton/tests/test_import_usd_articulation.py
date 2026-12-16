@@ -736,6 +736,73 @@ def Xform "Root" (
         self.assertEqual(model.joint_mimic_joint.numpy()[joints["/Rig/FollowerX"]], joints["/Rig/SecondY"])
 
     @requires("pxr.Usd")
+    def test_rootless_physx_mimic_covers_native_d6_axes(self):
+        """Require coverage and matching offsets for newly grouped native D6 joints."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        joints = {}
+        for name in ("Leader", "Follower"):
+            body = UsdGeom.Cube.Define(stage, f"/Rig/{name}")
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+            joint = UsdPhysics.Joint.Define(stage, f"/Rig/{name}Joint")
+            joint.CreateBody1Rel().SetTargets([body.GetPath()])
+            for axis in ("transX", "transY", "transZ", "rotX", "rotY", "rotZ"):
+                limit = UsdPhysics.LimitAPI.Apply(joint.GetPrim(), axis)
+                bound = 90.0 if axis in ("rotX", "rotY") else 0.0
+                limit.CreateLowAttr().Set(-bound)
+                limit.CreateHighAttr().Set(bound)
+            joints[name] = joint
+
+        follower = joints["Follower"].GetPrim()
+        limit_schemas = list(follower.GetAppliedSchemas())
+
+        def set_mimic_axes(*axes):
+            schemas = limit_schemas + [f"PhysxMimicJointAPI:{axis}" for axis in axes]
+            follower.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=schemas))
+            for axis in axes:
+                follower.CreateRelationship(f"physxMimicJoint:{axis}:referenceJoint").SetTargets(
+                    [joints["Leader"].GetPath()]
+                )
+
+        set_mimic_axes("rotX")
+        with self.subTest("partial coverage"), self.assertRaisesRegex(ValueError, "cover only 1 of 2 coordinates"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+
+        set_mimic_axes("rotX", "rotY")
+        with self.subTest("default reference axis"), self.assertRaisesRegex(ValueError, "different coordinate offsets"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+
+        reference_axis = follower.CreateAttribute("physxMimicJoint:rotY:referenceJointAxis", Sdf.ValueTypeNames.Token)
+        reference_axis.Set("rotZ")
+        with self.subTest("locked reference axis"), self.assertRaisesRegex(ValueError, "no active D6 coordinate"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+
+        reference_axis.Set("rotY")
+        builder = newton.ModelBuilder()
+        paths = builder.add_usd(stage, load_visual_shapes=False)["path_joint_map"]
+        self.assertEqual(builder.articulation_count, 1)
+        self.assertEqual(builder.joint_mimic_joint[paths["/Rig/FollowerJoint"]], paths["/Rig/LeaderJoint"])
+
+        # Preserve the behavior of joints that already share an authored articulation.
+        set_mimic_axes("rotX")
+        UsdPhysics.ArticulationRootAPI.Apply(UsdGeom.Xform.Define(stage, "/Rig").GetPrim())
+        base = UsdGeom.Cube.Define(stage, "/Rig/Base")
+        UsdPhysics.RigidBodyAPI.Apply(base.GetPrim())
+        UsdPhysics.MassAPI.Apply(base.GetPrim()).CreateMassAttr().Set(1.0)
+        root = UsdPhysics.FixedJoint.Define(stage, "/Rig/Root")
+        root.CreateBody1Rel().SetTargets([base.GetPath()])
+        for joint in joints.values():
+            joint.CreateBody0Rel().SetTargets([base.GetPath()])
+
+        builder = newton.ModelBuilder()
+        paths = builder.add_usd(stage, load_visual_shapes=False)["path_joint_map"]
+        self.assertEqual(builder.articulation_count, 1)
+        self.assertEqual(builder.joint_mimic_joint[paths["/Rig/FollowerJoint"]], paths["/Rig/LeaderJoint"])
+
+    @requires("pxr.Usd")
     def test_rootless_multi_joint_body_is_merged(self):
         """Retain all MJCF DOFs when merging multiple world joints on one orphan body."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics

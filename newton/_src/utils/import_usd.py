@@ -950,6 +950,7 @@ def parse_usd(
     path_cable_segments: dict[str, dict[int, tuple[int, float]]] = {}
     # DOF offset within a merged D6 joint for each original prim path (only populated for merged joints)
     merged_dof_offset: dict[str, int] = {}
+    path_d6_dof_axes: dict[str, list[str]] = {}
     # cache for TetMesh data loaded from USD prims
     tetmesh_cache: dict[str, TetMesh] = {}
 
@@ -1531,6 +1532,7 @@ def parse_usd(
             joint_properties=joint_properties,
             path_body_map=path_body_map,
             path_joint_map=path_joint_map,
+            path_d6_dof_axes=path_d6_dof_axes,
             builder_custom_attr_joint=builder_custom_attr_joint,
             physics_scene_prim=_units_scene_prim(),
             usd_axis_to_axis=usd_axis_to_axis,
@@ -3020,6 +3022,14 @@ def parse_usd(
             verbose=verbose,
         )
 
+    def physx_mimic_offset(joint_path: str, axis: str) -> int | None:
+        axes = path_d6_dof_axes.get(joint_path)
+        if axes is None:
+            return merged_dof_offset.get(joint_path)
+        if axis not in axes or axis not in ("rotX", "rotY", "rotZ"):
+            raise ValueError(f"PhysX mimic on '{joint_path}' has no active D6 coordinate for '{axis}'.")
+        return axes.index(axis)
+
     def set_imported_mimic(joint_path: str, joint_idx: int, leader_idx: int, coeffs: tuple[float, float]) -> None:
         existing_reference = builder.joint_mimic_joint[joint_idx]
         if existing_reference >= 0 and mimic_world_root_ids.intersection((joint_idx, existing_reference, leader_idx)):
@@ -3081,16 +3091,20 @@ def parse_usd(
             leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
             coeffs = (-offset * follower_scale, -gearing * follower_scale / leader_scale)
 
-            if joint_path in merged_dof_offset and (
-                joint_idx in mimic_world_root_ids or leader_idx in mimic_world_root_ids
-            ):
+            if joint_idx in mimic_world_root_ids or leader_idx in mimic_world_root_ids:
                 # Joint-owned mimic couples coordinates at the same offset in both joints.
-                coordinate = merged_dof_offset[joint_path]
-                if leader_path in merged_dof_offset and coordinate != merged_dof_offset[leader_path]:
-                    raise ValueError(
-                        f"PhysX mimic on '{joint_path}' and its reference '{leader_path}' have different coordinate offsets."
-                    )
-                physx_mimic_coordinates.setdefault(joint_idx, set()).add(coordinate)
+                coordinate = physx_mimic_offset(joint_path, axis_instance)
+                reference_axis = usd.get_attribute(
+                    joint_prim, f"physxMimicJoint:{axis_instance}:referenceJointAxis", default="rotX"
+                )
+                reference_offset = physx_mimic_offset(leader_path, reference_axis)
+                if coordinate is not None:
+                    if reference_offset is not None and coordinate != reference_offset:
+                        raise ValueError(
+                            f"PhysX mimic on '{joint_path}' and its reference '{leader_path}' "
+                            "have different coordinate offsets."
+                        )
+                    physx_mimic_coordinates.setdefault(joint_idx, set()).add(coordinate)
             mimic_assignments.append((joint_path, joint_idx, leader_idx, coeffs))
 
             if verbose:
@@ -3157,7 +3171,7 @@ def parse_usd(
         # Newton declares a whole-joint mimic, so partial PhysX aliases can agree with it.
         physx_mimic_coordinates.pop(joint_idx, None)
 
-    # A newly grouped merged follower driven by PhysX alone needs an alias for every coordinate.
+    # Newly grouped multi-axis followers driven by PhysX alone need every coordinate to have a mimic.
     for joint_idx, coordinates in physx_mimic_coordinates.items():
         coordinate_count = sum(builder.joint_dof_dim[joint_idx])
         if len(coordinates) < coordinate_count:
