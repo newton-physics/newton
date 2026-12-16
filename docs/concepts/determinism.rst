@@ -80,6 +80,13 @@ Collision pipeline
 contacts into a canonical order after the narrow phase, breaks
 contact-reduction ties with geometry-derived fingerprints, and accumulates
 hydroelastic aggregates in fixed point; see :ref:`Deterministic Contacts`.
+For rigid-soft contacts, the pipeline scans active producers in the order of
+the particle, edge and face pairs. This requires temporary storage per candidate
+pair, even with a smaller output capacity. Variable-length mesh queries are ordered by
+feature type, shape and feature IDs before geometry evaluation. Allocate
+sufficient contact capacity for all candidates. An overflowing mesh buffer
+contains an incomplete set of contacts and cannot guarantee repeatability.
+
 Contact matching (``contact_matching`` other than ``"disabled"``) implies
 ``RUN_TO_RUN``. Deterministic mode disables hydroelastic pre-pruning, so its
 contact set differs from the default. The pipeline does not support
