@@ -204,34 +204,44 @@ class TestUSDDeformableCable(unittest.TestCase):
                 self.assertFalse(self._filtered(builder, bodies[0], bodies[3]))
 
     def test_welded_cable_self_collision_flag(self):
-        """Verify that any welded member authoring self-collision off disables it for the whole graph."""
+        """Apply each welded member's schema-backed setting to the whole graph."""
         from pxr import Sdf
 
-        for author_a, author_b, default, expect_filtered in (
-            (False, None, True, True),
-            (False, True, True, True),
-            (True, None, False, False),
+        for author_a, author_b, a_has_api, default, expect_filtered in (
+            (False, None, True, True, True),
+            (False, True, True, False, True),
+            (False, True, False, False, False),
+            (True, None, True, False, False),
         ):
-            with self.subTest(author_a=author_a, author_b=author_b, default=default):
+            with self.subTest(author_a=author_a, author_b=author_b, a_has_api=a_has_api, default=default):
                 stage = self._author_attached_cable_pair(gap=0.0)
-                for path, authored in (("/World/CableA", author_a), ("/World/CableB", author_b)):
+                for suffix, authored, has_api in (("A", author_a, a_has_api), ("B", author_b, True)):
                     if authored is not None:
-                        stage.GetPrimAtPath(path).AddAppliedSchema("NewtonArticulationRootAPI")
-                        stage.GetPrimAtPath(path).CreateAttribute(
-                            "newton:selfCollisionEnabled", Sdf.ValueTypeNames.Bool
-                        ).Set(authored)
+                        prim = stage.GetPrimAtPath(f"/World/Cable{suffix}")
+                        if has_api:
+                            prim.AddAppliedSchema("NewtonArticulationRootAPI")
+                        prim.CreateAttribute("newton:selfCollisionEnabled", Sdf.ValueTypeNames.Bool).Set(authored)
                 builder = newton.ModelBuilder()
-                if author_b is None:
-                    with self.assertNoLogs("newton", level="WARNING"):
-                        result = builder.add_usd(stage, enable_self_collisions=default, return_deformable_results=True)
-                else:
-                    with self.assertLogs("newton", level="WARNING") as logs:
-                        result = builder.add_usd(stage, enable_self_collisions=default, return_deformable_results=True)
-                    self.assertIn("differing self-collision settings", "\n".join(logs.output))
+                log_check = (
+                    self.assertNoLogs("newton", level="WARNING")
+                    if author_b is None
+                    else self.assertLogs("newton", level="WARNING")
+                )
+                with log_check as logs:
+                    result = builder.add_usd(stage, enable_self_collisions=default, return_deformable_results=True)
                 self.assertEqual(builder.articulation_count, 1)
                 bodies_a = result["path_cable_map"]["/World/CableA"][0]
                 bodies_b = result["path_cable_map"]["/World/CableB"][0]
                 self.assertEqual(self._filtered(builder, bodies_a[2], bodies_b[2]), expect_filtered)
+
+                if logs is None:
+                    continue
+                if a_has_api:
+                    self.assertIn("differing self-collision settings", "\n".join(logs.output))
+                else:
+                    self.assertEqual(len(logs.records), 1)
+                    self.assertIn("newton:selfCollisionEnabled", logs.records[0].getMessage())
+                    self.assertIn("NewtonArticulationRootAPI", logs.records[0].getMessage())
 
     def test_rooted_cable_self_collision_flag(self):
         """Verify that a world-rooted cable honors its authored flag and a rigid-rooted one does not."""

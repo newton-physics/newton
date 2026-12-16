@@ -596,10 +596,12 @@ each of its curves keeps its own body range but shares that articulation. The im
 ready for :meth:`~newton.ModelBuilder.finalize` with no extra steps.
 
 A cable-owned articulation resolves self-collision from the curve prim (see the articulation
-remapping below), falling back to the ``enable_self_collisions`` argument. The attribute is read
-directly from the curve; no articulation API schema needs to be applied to it. In a welded graph,
-any member curve authoring self-collision off disables it for the whole graph. A cable joined to
-a rigid body's articulation follows that articulation's setting.
+remapping below). To preserve an existing ``newton:selfCollisionEnabled`` value, apply
+``NewtonArticulationRootAPI`` to each ``BasisCurves`` prim that authors it. Newton logs and
+ignores values without that API. In a welded graph, any curve whose resolved setting is
+``false`` disables self-collision for the whole graph. The ``enable_self_collisions``
+argument supplies the default when no member curve provides an applicable setting.
+A cable joined to a rigid body's articulation follows that articulation's setting.
 
 .. code-block:: python
 
@@ -997,7 +999,11 @@ On articulation root prims (with ``PhysicsArticulationRootAPI`` or ``NewtonArtic
      - ``self_collision_enabled``
      - Direct mapping
 
-The parser resolves ``self_collision_enabled`` from either ``newton:selfCollisionEnabled`` or ``physxArticulation:enabledSelfCollisions`` (in resolver priority order). The ``enable_self_collisions`` argument to :meth:`newton.ModelBuilder.add_usd` is used as the default when neither attribute is authored.
+The parser resolves ``self_collision_enabled`` from either ``newton:selfCollisionEnabled`` or
+``physxArticulation:enabledSelfCollisions`` in resolver priority order. The Newton attribute
+requires ``NewtonArticulationRootAPI`` on the prim that authors it. The
+``enable_self_collisions`` argument to :meth:`newton.ModelBuilder.add_usd` supplies the
+default when no applicable authored value is resolved.
 
 **Newton Joint Attribute Remapping:**
 
