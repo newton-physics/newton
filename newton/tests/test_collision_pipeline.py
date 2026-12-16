@@ -4370,6 +4370,12 @@ def test_mesh_convex_midphase_per_thread_matches_tiled(test, device):
     deferred = int(narrow._midphase_deferred_count.numpy()[0])
     test.assertGreater(deferred, 0)
     test.assertLess(deferred, pair_count)
+    # Give the narrow launch one warp per pair, including the slab.
+    ratio = narrow._midphase_narrow_ratio
+    direct_count, direct = triangles((pair_count + ratio - 1) // ratio)
+    test.assertEqual(direct_count, pair_count)
+    test.assertEqual(int(narrow._midphase_deferred_count.numpy()[0]), 0)
+    test.assertEqual(direct, per_thread)
     tiled_pair_count, tiled = triangles(pair_count)
     test.assertEqual(tiled_pair_count, pair_count)
     test.assertGreater(len(per_thread), 0)

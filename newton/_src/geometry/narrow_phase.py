@@ -2515,14 +2515,11 @@ def compute_shape_interior_points_kernel(
 def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool = False):
     """Create the mesh/heightfield-vs-convex midphase kernel.
 
-    The wide kernel (``narrow_ratio == 0``) runs a tile block per query while
-    there are at most as many queries as blocks. Beyond that, BVH traversal
-    latency bounds the midphase, and a kernel with one thread per query
-    (``narrow_ratio > 0``, launched with ``narrow_ratio`` times the wide
-    kernel's blocks) runs instead. That kernel defers queries that overlap
-    many triangles, which one thread would walk serially, to
-    ``deferred_pairs``; the ``deferred`` kernel then runs each of them on a
-    one-warp block.
+    Use a wide block per query for short queues. When the narrow launch
+    has a warp for every pair, it processes the full queue directly.
+    For longer queues, one thread starts each query and the warp kernel
+    processes only the heavy queries deferred by those threads.
+    Heightfield-only scenes have no deferred kernel.
     """
     per_thread = narrow_ratio > 0 and not deferred
 
@@ -2569,22 +2566,25 @@ def _create_find_mesh_triangle_overlaps_kernel(narrow_ratio: int, deferred: bool
             stride = total_num_threads * wp.block_dim()
 
         num_mesh_pairs = shape_pairs_mesh_count[0]
-        if wp.static(deferred):
-            # Only the per-thread kernel defers pairs, and only when it runs.
-            num_mesh_pairs = wp.min(deferred_pairs_count[0], deferred_pairs.shape[0])
-        elif wp.static(narrow_ratio == 0):
-            # The wide GPU launch gives each query a block; past one query per
-            # block, the per-thread launch takes over all of them.
+        use_deferred_pairs = num_mesh_pairs > total_num_threads
+        if wp.static(narrow_ratio == 0):
             if wp.block_dim() > _MIDPHASE_NARROW_TILE_SIZE and num_mesh_pairs > total_num_threads:
                 return
-        elif num_mesh_pairs <= total_num_threads // narrow_ratio:
-            return
+        else:
+            if num_mesh_pairs <= total_num_threads // narrow_ratio:
+                return
+            # When each pair has its own warp, skip the preliminary serial walk.
+            if wp.static(deferred):
+                if use_deferred_pairs:
+                    num_mesh_pairs = wp.min(deferred_pairs_count[0], deferred_pairs.shape[0])
+            elif deferred_pairs.shape[0] > 0 and not use_deferred_pairs:
+                return
 
-        # Strided loop over mesh pairs
         for k in range(tid, num_mesh_pairs, stride):
             i = k
             if wp.static(deferred):
-                i = deferred_pairs[k]
+                if use_deferred_pairs:
+                    i = deferred_pairs[k]
             pair = shape_pairs_mesh[i]
             shape_a = pair[0]
             shape_b = pair[1]
@@ -4679,13 +4679,12 @@ class NarrowPhase:
                 and self._midphase_narrow_kernel is not None
                 and self.max_candidate_pairs > self.num_tile_blocks
             ):
-                # Many queries: one thread each hides BVH latency; queries that
-                # overlap many triangles then run on one warp each.
+                # The warp kernel handles the full queue when it fits, otherwise
+                # it processes only queries deferred by the per-thread kernel.
                 narrow_blocks = self.num_tile_blocks * self._midphase_narrow_ratio
                 midphase_inputs[-3] = narrow_blocks
                 narrow_kernels = [self._midphase_narrow_kernel]
                 if self._midphase_deferred_kernel is not None:
-                    # Queries the per-thread kernel deferred: one warp each.
                     narrow_kernels.append(self._midphase_deferred_kernel)
                 for narrow_kernel in narrow_kernels:
                     wp.launch(
