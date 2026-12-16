@@ -2022,6 +2022,7 @@ def test_affine_joint_updates(test, device):
     dt = 0.01
     solver.step(state, out, None, None, dt)
     np.testing.assert_array_equal(out.body_qd.numpy(), 0.0)
+    test.assertEqual(solver._affine_body._joint_tangents.numpy()["pair_count"][ball], 0)
     graph = None
     if wp.get_device(device).is_cuda and wp.is_conditional_graph_supported() and not wp.config.verify_cuda:
         with wp.ScopedCapture(device=device) as capture:

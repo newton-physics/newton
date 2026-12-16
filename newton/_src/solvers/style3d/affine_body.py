@@ -349,6 +349,7 @@ class AffineJointTangent:
 class AffineJointPrimitives:
     """Reference geometry and mass coefficients, read only during force evaluation."""
 
+    world_fixed: bool
     pair_count: int
     anchors_a: _mat43f
     origins_b: _mat43f  # Parent point anchors or line/plane origins [m], or unit directions.
@@ -763,12 +764,21 @@ def update_joint_primitives_kernel(
     tangent = AffineJointTangent()
     tangent.body_a = child
     tangent.body_b = parent
+    # A world weld or a loop between two fixed bodies has no active DOFs.
+    # Reconsider it on the next step in case an upstream weld is released.
+    parent_fixed = parent < 0 or body_fixed[parent]
+    if parent_fixed and (weld or body_fixed[child]):
+        primitive.world_fixed = True
+        primitives[joint] = primitive
+        tangents[joint] = tangent
+        return
+
     # Leave the tangent inactive until eval; disabled joints can be enabled later.
     if kind == JointType.BALL:
         primitive.pair_count = 1
     elif kind == JointType.REVOLUTE:
         primitive.pair_count = 2
-    elif weld and parent >= 0:
+    elif weld:
         primitive.pair_count = 3
     elif kind == JointType.PRISMATIC:
         primitive.pair_count = 4
@@ -784,9 +794,7 @@ def update_joint_primitives_kernel(
         parent_com = body_com[parent]
     # World-fixed bodies contribute zero inverse mass, but retain their body-local geometry.
     mass_body_a = -1 if body_fixed[child] else child
-    mass_body_b = parent
-    if parent >= 0 and body_fixed[parent]:
-        mass_body_b = -1
+    mass_body_b = -1 if parent_fixed else parent
 
     axis = wp.vec3(0.0)
     transverse = wp.vec3(0.0)
@@ -946,14 +954,11 @@ def eval_affine_joints_kernel(
     # Only the structural bits survive; active limit slots may change order this iteration.
     tangent.direction_mask = previous.direction_mask & ((1 << primitive.pair_count) - 1)
     slot_start = joint * _JOINT_PAIR_CAPACITY
-    enabled = joint_enabled[joint]
+    enabled = joint_enabled[joint] and not primitive.world_fixed
     kind = joint_type[joint]
     linear_count = joint_dof_dim[joint, 0]
     angular_count = joint_dof_dim[joint, 1]
     weld = is_weld(kind, linear_count, angular_count)
-    if weld and tangent.body_b >= 0:
-        if body_fixed[tangent.body_b]:
-            enabled = False
     coordinate_count = int(0)
     if kind == JointType.D6:
         coordinate_count = linear_count + angular_count
@@ -1305,13 +1310,9 @@ def eval_affine_joints_kernel(
 
 @wp.kernel
 def update_affine_joint_multipliers_kernel(
-    joint_type: wp.array[int],
-    joint_dof_dim: wp.array2d[int],
     joint_qd_start: wp.array[int],
     joint_qd_count: int,
-    joint_parent: wp.array[int],
     joint_enabled: wp.array[bool],
-    body_fixed: wp.array[bool],
     primitives: wp.array[AffineJointPrimitives],
     pair_residuals: wp.array[wp.vec3],
     limit_errors: wp.array[wp.vec2],
@@ -1329,16 +1330,8 @@ def update_affine_joint_multipliers_kernel(
     if joint + 1 < joint_qd_start.shape[0]:
         qd_end = joint_qd_start[joint + 1]
 
-    enabled = joint_enabled[joint]
-    if (
-        is_weld(joint_type[joint], joint_dof_dim[joint, 0], joint_dof_dim[joint, 1])
-        and joint_parent[joint] >= 0
-        and body_fixed[joint_parent[joint]]
-    ):
-        enabled = False
-
     primitive = primitives[joint]
-    if not enabled or rho_scale <= 0.0:
+    if not joint_enabled[joint] or primitive.world_fixed or rho_scale <= 0.0:
         for index in range(_JOINT_PAIR_CAPACITY):
             pair_multipliers[slot_start + index] = wp.vec3(0.0)
         for dof in range(qd_start, qd_end):
@@ -1662,13 +1655,9 @@ class AffineBody:
             update_affine_joint_multipliers_kernel,
             dim=self.model.joint_count,
             inputs=[
-                self.model.joint_type,
-                self.model.joint_dof_dim,
                 self.model.joint_qd_start,
                 self.model.joint_dof_count,
-                self.model.joint_parent,
                 self.model.joint_enabled,
-                self._body_fixed,
                 self._joint_primitives,
                 self._joint_pair_residuals,
                 self._joint_limit_errors,
