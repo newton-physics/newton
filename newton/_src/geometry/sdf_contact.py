@@ -1255,6 +1255,9 @@ def compute_mesh_mesh_edge_counts(
     prefix and accumulate its total edge count.
     """
     pair_count = wp.min(shape_pairs_mesh_mesh_count[0], shape_pairs_mesh_mesh.shape[0])
+    # Dense piles can have millions of pairs contending for one counter.
+    # Accumulate each thread's strided work before the atomic update.
+    total = wp.int64(0)
     for i in range(wp.tid(), pair_count, total_num_threads):
         pair_encoded = shape_pairs_mesh_mesh[i]
         has_hfield = (pair_encoded[0] & SHAPE_PAIR_HFIELD_BIT) != 0
@@ -1269,7 +1272,9 @@ def compute_mesh_mesh_edge_counts(
             else:
                 pair_edges += shape_edge_range[shape_idx][1]
         edge_counts[i] = wp.int32(pair_edges)
-        wp.atomic_add(total_edge_count, 0, wp.int64(pair_edges))
+        total += wp.int64(pair_edges)
+    if total > wp.int64(0):
+        wp.atomic_add(total_edge_count, 0, total)
 
 
 @wp.kernel(enable_backward=False)

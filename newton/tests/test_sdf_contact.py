@@ -1113,7 +1113,7 @@ class TestSDFContact(unittest.TestCase):
                     block_offsets=offsets,
                     block_counts=wp.empty(4, dtype=int),
                     total_edge_count=total,
-                    total_num_threads=4,
+                    total_num_threads=2,  # Each thread accumulates 2**31 edges.
                 )
                 self.assertEqual(int(total.numpy()[0]), 1 << 32)
                 np.testing.assert_array_equal(offsets.numpy(), [0, 2, 4, 6, 8])
