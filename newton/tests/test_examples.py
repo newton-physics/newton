@@ -1049,6 +1049,15 @@ add_example_test(
 
 
 class TestRobotExamples(unittest.TestCase):
+    def test_style3d_rejects_mujoco_contacts(self):
+        """Reject incompatible contacts before building a model or downloading assets."""
+        for robot in ("anymal_d", "g1", "h1"):
+            with self.subTest(robot=robot), mock.patch.object(newton, "ModelBuilder", side_effect=AssertionError):
+                module = importlib.import_module(f"newton.examples.robot.example_robot_{robot}")
+                args = module.Example.create_parser().parse_args(["--solver", "style3d", "--use-mujoco-contacts"])
+                with self.assertRaisesRegex(ValueError, "--use-mujoco-contacts requires --solver mujoco"):
+                    module.Example(None, args)
+
     def test_g1_kamino_velocity_validation(self):
         """Reject moving bodies even when Warp extracts a lambda from source."""
         from newton.examples.robot.example_robot_g1 import Example  # noqa: PLC0415

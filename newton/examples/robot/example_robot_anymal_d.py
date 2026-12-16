@@ -39,6 +39,9 @@ class Example:
 
         self.world_count = args.world_count
         self.solver_type = args.solver
+        use_mujoco_contacts = getattr(args, "use_mujoco_contacts", False)
+        if use_mujoco_contacts and self.solver_type != "mujoco":
+            raise ValueError("--use-mujoco-contacts requires --solver mujoco")
         if self.solver_type != "kamino":
             configure_ldl(None, args)
 
@@ -104,7 +107,6 @@ class Example:
         builder.add_ground_plane(cfg=ground_cfg)
 
         self.model = builder.finalize()
-        use_mujoco_contacts = self.solver_type == "mujoco" and args.use_mujoco_contacts
         if self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
                 self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
