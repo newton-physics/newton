@@ -20812,13 +20812,22 @@ def _parallel_pair_rows(lanes: int) -> str:
             const bool friction = slot < pair_end && type == {int(PGS_CONSTRAINT_TYPE_FRICTION)} && slot == parent_idx + 1;
             float residual = propagation_rhs.data[off];
             float ja[6], jb[6], ma[6], mb[6];
+            // Six floats per row keep each vector aligned for three float2 loads.
+            const auto load_row = [&](const float* data, float* out, int body) {{
+                const float2* ptr = (const float2*)(data + off * 6);
+                #pragma unroll
+                for (int k = 0; k < 3; ++k) {{
+                    const float2 v = body >= 0 ? __ldg(ptr + k) : make_float2(0.f, 0.f);
+                    out[2 * k] = v.x;
+                    out[2 * k + 1] = v.y;
+                }}
+            }};
+            load_row(propagation_J_a.data, ja, ba);
+            load_row(propagation_J_b.data, jb, bb);
+            load_row(propagation_MiJt_a.data, ma, ba);
+            load_row(propagation_MiJt_b.data, mb, bb);
             #pragma unroll
             for (int k = 0; k < 6; ++k) {{
-                const int i = off * 6 + k;
-                ja[k] = ba >= 0 ? __ldg(propagation_J_a.data + i) : 0.f;
-                jb[k] = bb >= 0 ? __ldg(propagation_J_b.data + i) : 0.f;
-                ma[k] = ba >= 0 ? __ldg(propagation_MiJt_a.data + i) : 0.f;
-                mb[k] = bb >= 0 ? __ldg(propagation_MiJt_b.data + i) : 0.f;
                 if (ba >= 0) residual += ja[k] * va[k];
                 if (bb >= 0) residual += jb[k] * vb[k];
             }}
