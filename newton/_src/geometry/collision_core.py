@@ -209,6 +209,7 @@ def create_compute_gjk_mpr_contacts(
     support_func: Any = None,
     use_precomputed_center: bool = False,
     penetration_refiner: Any = None,
+    resolve_triangle_seams: bool = False,
 ):
     """
     Factory function to create a compute_gjk_mpr_contacts function with a specific writer function.
@@ -219,6 +220,7 @@ def create_compute_gjk_mpr_contacts(
         support_func: Support mapping function (defaults to support_map)
         use_precomputed_center: Whether the geometry data supplies a cached center.
         penetration_refiner: Optional physical-proxy result refinement function.
+        resolve_triangle_seams: Whether to resolve contacts at coplanar mesh seams.
 
     Returns:
         A compute_gjk_mpr_contacts function with the writer function baked in
@@ -298,6 +300,7 @@ def create_compute_gjk_mpr_contacts(
                 post_process_contact,
                 use_precomputed_center,
                 penetration_refiner,
+                resolve_triangle_seams,
             )
         )(
             shape_a_data,

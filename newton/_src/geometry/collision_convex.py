@@ -254,6 +254,7 @@ def create_solve_convex_multi_contact(
     post_process_contact: Any,
     use_precomputed_center: bool = False,
     penetration_refiner: Any = None,
+    resolve_triangle_seams: bool = False,
 ):
     """Create a fused MPR/GJK multi-contact solver.
 
@@ -263,8 +264,7 @@ def create_solve_convex_multi_contact(
         post_process_contact: Function that post-processes generated contacts.
         use_precomputed_center: Whether the geometry data supplies a cached center.
         penetration_refiner: Optional physical-proxy result refinement function.
-            Only mesh-triangle solvers pass one, and only those also resolve
-            contacts at coplanar mesh seams.
+        resolve_triangle_seams: Whether to resolve contacts at coplanar mesh seams.
 
     Returns:
         The specialized contact solver.
@@ -361,9 +361,8 @@ def create_solve_convex_multi_contact(
                 if triangle_prism_witness_on_proxy_face(geom_a, point_a):
                     return 0
 
-        if wp.static(has_penetration_refiner):
-            # Only mesh-triangle solvers carry a refiner and seam flags; keep
-            # the seam resolution out of every other convex kernel.
+        if wp.static(resolve_triangle_seams):
+            # Keep seam resolution out of convex kernels without mesh triangles.
             keep, point_a, point_b, normal, signed_distance = triangle_seam_contact(
                 geom_a,
                 geom_b,
