@@ -267,9 +267,11 @@ rules as :ref:`solver residuals <solver_residual_observable>`. It counts the
 iterations of the solver's main loop in the most recent step. Each solver defines
 an iteration, so compare counts only within one solver configuration.
 
-:class:`~newton.solvers.SolverMuJoCo` reports MuJoCo's ``solver_niter``. The C
-backend writes it from the host and reports the largest per-island count MuJoCo
-exposes.
+:class:`~newton.solvers.SolverMuJoCo` reports MuJoCo's ``solver_niter``. A model
+simulated as a single MuJoCo world reports in entry 0 when world 0 owns entities,
+and in the final entry otherwise. The C backend writes the array from the host, so
+graph replay does not update it, and it reports the largest per-island count
+MuJoCo exposes.
 
 .. _contact_force_observables:
 
