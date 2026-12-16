@@ -3078,8 +3078,15 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         for contacts in ({}, {"use_mujoco_cpu": True}, {"use_mujoco_contacts": False}):
             with self.subTest(contacts=contacts):
                 options = {"kinematic_switchable_roots": False, **contacts}
-                weld = SolverMuJoCo(model, **options)
-                self.assertEqual((weld.mj_model.nv, weld.mj_model.neq, weld.mj_model.nmocap), (12, 1, 0))
+                # Omitting the mode welds the root and warns that the default changes to "mocap"; "weld" doesn't warn.
+                with self.assertWarnsRegex(NewtonDeprecationWarning, r"1 kinematic root\(s\)") as caught:
+                    omitted = SolverMuJoCo(model, **options)
+                self.assertEqual(caught.filename, __file__)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", NewtonDeprecationWarning)
+                    weld = SolverMuJoCo(model, kinematic_root_mode="weld", **options)
+                for welded in (omitted, weld):
+                    self.assertEqual((welded.mj_model.nv, welded.mj_model.neq, welded.mj_model.nmocap), (12, 1, 0))
                 solver = SolverMuJoCo(model, kinematic_root_mode="mocap", **options)
                 self.assertEqual((solver.mj_model.nv, solver.mj_model.neq, solver.mj_model.nmocap), (6, 0, 1))
         with self.assertRaisesRegex(ValueError, "kinematic_root_mode must be"):
@@ -3189,8 +3196,11 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         )
         for build in couplings:
             with self.subTest(coupling=build.__name__):
-                # Fresh models: a solver consumes an imported springdamper.
-                weld = SolverMuJoCo(build().finalize(), disable_contacts=True)
+                # Fresh models: a solver consumes an imported springdamper. The mode makes no difference, so
+                # omitting it doesn't warn.
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", NewtonDeprecationWarning)
+                    weld = SolverMuJoCo(build().finalize(), disable_contacts=True)
                 solver = SolverMuJoCo(build().finalize(), disable_contacts=True, kinematic_root_mode="mocap")
                 self.assertEqual(solver.mj_model.nmocap, 0)
                 # The mode leaves the export of such a model alone.

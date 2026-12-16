@@ -1803,7 +1803,8 @@ Kinematic root mode
 The ``kinematic_root_mode`` argument of :class:`~newton.solvers.SolverMuJoCo`
 selects how kinematic roots with non-fixed joints are exported:
 
-- ``"weld"`` (default) keeps the root's joint and holds it with a weld; see
+- ``"weld"`` (used when the argument is omitted, which is deprecated: the
+  default will change to ``"mocap"``) keeps the root's joint and holds it with a weld; see
   `Kinematic welds`_. Each such root adds its degrees of freedom and the six
   constraint rows of its weld to MuJoCo. It can become dynamic at runtime, and
   contacts, jointed dynamic descendants, and constraints all see its velocity.
