@@ -325,7 +325,7 @@ class TestKaminoD6(unittest.TestCase):
         np.testing.assert_array_equal(state.body_q.numpy(), original_pose)
 
     def test_layouts_project_body_wrench(self):
-        """Project linear and angular axes in all 16 layouts on every backend."""
+        """Project D6 layouts and a scalar joint in one model on every backend."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         layouts = list(itertools.product(range(4), repeat=2))
         wrench = np.array((1.0, 2.0, 3.0, -2.0, 1.0, 3.0), dtype=np.float32)
@@ -350,13 +350,22 @@ class TestKaminoD6(unittest.TestCase):
             expected_rates.extend((*linear_rates, *angular_rates))
             expected_twists.append(np.concatenate((linear.T @ linear_rates, angular.T @ angular_rates)))
 
+        # Exercise scalar rows in the same model as the D6 rows.
+        builder.begin_world()
+        body = builder.add_link(mass=1.0, inertia=_INERTIA, lock_inertia=True)
+        joint = builder.add_joint_prismatic(-1, body, axis=newton.Axis.X, armature=0.0)
+        builder.add_articulation([joint])
+        builder.end_world()
+        expected_rates.append(wrench[0] * dt)
+        expected_twists.append((wrench[0] * dt, 0.0, 0.0, 0.0, 0.0, 0.0))
+
         model = builder.finalize(device=self.device)
         control = model.control()
         for backend in ("scc", "lox", "padmm"):
             with self.subTest(backend=backend):
                 solver = SolverKamino(model, SolverKamino.Config(dynamics_solver=backend))
                 state, result = model.state(), model.state()
-                state.body_f.assign(np.tile(wrench, (len(layouts), 1)))
+                state.body_f.assign(np.tile(wrench, (model.body_count, 1)))
                 solver.step(state, result, control, contacts=None, dt=dt)
                 np.testing.assert_allclose(result.body_qd.numpy(), expected_twists, atol=4.0e-4, rtol=0.0)
                 np.testing.assert_allclose(result.joint_qd.numpy(), expected_rates, atol=4.0e-4, rtol=0.0)
