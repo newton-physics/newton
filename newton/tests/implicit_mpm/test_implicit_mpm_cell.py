@@ -355,6 +355,18 @@ def test_cell_integration_contact_rows(test, device):
             test.assertGreater(np.count_nonzero(active), 0)
             np.testing.assert_allclose(row_sums[active], 1.0, atol=1.0e-4)
             test.assertGreater(np.max(np.diff(offsets)), 8)
+            if collider_basis == "pic8":
+                # A particle can touch at most 3 x 3 x 3 Q1 nodes. Its row
+                # must reproduce the position that was used to build contact.
+                scratch = solver._scratchpad
+                test.assertLessEqual(collider_matrix.values.size, 27 * state.particle_q.shape[0])
+                ids = scratch.velocity_field.space_partition.space_node_indices().numpy()
+                nodes = scratch.velocity_field.space.basis.node_positions().numpy()[ids]
+                cols = collider_matrix.columns.numpy()
+                contact_positions = scratch.collider_position_field.dof_values.numpy()
+                for row in np.flatnonzero(active):
+                    span = slice(offsets[row], offsets[row + 1])
+                    np.testing.assert_allclose(values[span] @ nodes[cols[span]], contact_positions[row], atol=1e-6)
 
             positions = state.particle_q.numpy()
             test.assertTrue(np.isfinite(positions).all())

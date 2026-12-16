@@ -279,7 +279,9 @@ def transfer_particle_history_to_points(
         return
 
     yield_parameters = get_yield_parameters(p, material_parameters, particle_Jp[p], dt)
-    stress = particle_stress[p]
+    stress = wp.mat33(0.0)
+    if point_stress:
+        stress = particle_stress[p]
     elastic_parameters = wp.vec3(0.0)
     hencky = wp.mat33(0.0)
     if transfer_elastic_history:
@@ -293,7 +295,8 @@ def transfer_particle_history_to_points(
         w = point_weight[p, k] * volume
         wp.atomic_add(point_volume, q, w)
         wp.atomic_add(point_yield_parameters, q, w * yield_parameters)
-        wp.atomic_add(point_stress, q, w * stress)
+        if point_stress:
+            wp.atomic_add(point_stress, q, w * stress)
         if transfer_elastic_history:
             stiffness = w * elastic_parameters[0]
             wp.atomic_add(point_stiffness, q, stiffness)
@@ -325,7 +328,8 @@ def normalize_point_history(
     inv_volume = 1.0 / volume
     point_flags[q] = newton.ParticleFlags.ACTIVE
     point_yield_parameters[q] = wp.max(YieldParamVec(0.0), point_yield_parameters[q] * inv_volume)
-    point_stress[q] = point_stress[q] * inv_volume
+    if point_stress:
+        point_stress[q] = point_stress[q] * inv_volume
     if transfer_elastic_history:
         point_elastic_parameters[q] = point_elastic_parameters[q] * inv_volume
         point_elastic_strain[q] = point_elastic_strain[q] / wp.max(point_stiffness[q], 1.0e-30)
@@ -529,11 +533,6 @@ def cell_stencil_points(
 
 
 @fem.integrand
-def point_trial_value(s: fem.Sample, trial: fem.Field):
-    return trial(s)
-
-
-@fem.integrand
 def node_cell_location(
     s: fem.Sample,
     nodal: fem.Field,
@@ -548,58 +547,19 @@ def node_cell_location(
     return 0.0
 
 
-_COLLIDER_TRIPLETS_PER_POINT = wp.constant(8)
-"""Velocity nodes per point for the Q1 velocity basis."""
+_CONTACT_NODES = wp.constant(27)
+"""The eight adjacent Q1 cells share a 3 x 3 x 3 block of grid nodes."""
 
 
 @wp.kernel
-def two_hop_collider_triplets(
+def count_contact_entries(
     collider_space_node: wp.array[int],
-    evaluation_particle: wp.array[int],
-    point_index: wp.array2d[int],
-    point_weight: wp.array2d[float],
-    point_node_offsets: wp.array[int],
-    point_node_columns: wp.array[int],
-    point_node_values: wp.array[float],
     collider_normals: wp.array[wp.vec3],
-    rows: wp.array[wp.int32],
-    columns: wp.array[wp.int32],
-    values: wp.array[float],
+    offsets: wp.array[int],
 ):
-    """Write collider-node rows that interpolate node velocities through the lattice points.
-
-    Particle collider nodes read the lattice weights of their ``evaluation_particle``; with an empty
-    ``evaluation_particle``, row ``n`` of the weights belongs to collider node ``n``.
-    """
     n = wp.tid()
-    base = n * POINT_STENCIL_SIZE * _COLLIDER_TRIPLETS_PER_POINT
-    for t in range(POINT_STENCIL_SIZE * _COLLIDER_TRIPLETS_PER_POINT):
-        rows[base + t] = -1
-        columns[base + t] = -1
-        values[base + t] = 0.0
-
-    space_node = collider_space_node[n]
-    if space_node < 0:
-        return
-    # A zero normal disables contact at this collider node
-    if wp.length_sq(collider_normals[n]) == 0.0:
-        return
-
-    p = n
-    if evaluation_particle:
-        p = evaluation_particle[space_node]
-    for k in range(POINT_STENCIL_SIZE):
-        q = point_index[p, k]
-        if q < 0:
-            continue
-        w = point_weight[p, k]
-        node_begin = point_node_offsets[q]
-        node_end = wp.min(point_node_offsets[q + 1], node_begin + _COLLIDER_TRIPLETS_PER_POINT)
-        for b in range(node_begin, node_end):
-            t = base + k * _COLLIDER_TRIPLETS_PER_POINT + (b - node_begin)
-            rows[t] = wp.int32(n)
-            columns[t] = wp.int32(point_node_columns[b])
-            values[t] = w * point_node_values[b]
+    if collider_space_node[n] >= 0 and wp.length_sq(collider_normals[n]) > 0.0:
+        offsets[n + 1] = _CONTACT_NODES
 
 
 class CellQuadrature:
@@ -704,7 +664,7 @@ class CellQuadrature:
         particle_flags: wp.array[wp.int32],
         particle_volume: wp.array[float],
         elastic_strain: wp.array[wp.mat33],
-        particle_stress: wp.array[wp.mat33],
+        particle_stress: wp.array[wp.mat33] | None,
         particle_Jp: wp.array[float],
         material_parameters: MaterialParameters,
         dt: float,
@@ -716,7 +676,7 @@ class CellQuadrature:
         """Average particle history at the cell centers with the trilinear weights and build the center quadrature.
 
         Each center's quadrature weight is the particle volume it receives, so
-        the transfer conserves particle volume.
+        the transfer conserves particle volume. Pass particle stress only for particle warm starts.
         """
         device = particle_volume.device
         point_count = self.point_count
@@ -726,9 +686,12 @@ class CellQuadrature:
         self.point_flags = self._borrow(temporary_store, point_count, wp.int32, device)
         self.point_volume = self._borrow(temporary_store, point_count, float, device)
         self.point_yield_parameters = self._borrow(temporary_store, point_count, YieldParamVec, device)
-        self.point_stress = self._borrow(temporary_store, point_count, wp.mat33, device)
+        self.point_stress = None
         point_fraction = self._borrow(temporary_store, self.point_coords.shape, float, device)
-        accumulators = [self.point_volume, self.point_yield_parameters, self.point_stress]
+        accumulators = [self.point_volume, self.point_yield_parameters]
+        if particle_stress is not None:
+            self.point_stress = self._borrow(temporary_store, point_count, wp.mat33, device)
+            accumulators.append(self.point_stress)
         point_stiffness = None
         self.point_elastic_strain = None
         self.point_elastic_parameters = None
@@ -919,22 +882,13 @@ class CellQuadrature:
         collider_node_count = collider_partition.node_count()
         collider_normals = collider_normal_field.dof_values
 
-        point_nodes = wps.bsr_zeros(self.point_count, velocity_node_count, block_type=float, device=device)
-        fem.interpolate(
-            point_trial_value,
-            at=self.transfer_quadrature,
-            dest=point_nodes,
-            fields={"trial": velocity_trial},
-            temporary_store=temporary_store,
-        )
-
+        domain = self.pic.domain
         if isinstance(collider_test.space.basis, fem.PointBasisSpace):
             evaluation_particle = self.pic.cell_particle_indices
             point_index = self.point_index
             point_weight = self.point_weight
         else:
             evaluation_particle = None
-            domain = self.pic.domain
             node_cell = self._borrow(temporary_store, collider_node_count, int, device)
             node_coords = self._borrow(temporary_store, collider_node_count, fem.Coords, device)
             node_cell.fill_(fem.NULL_ELEMENT_INDEX)
@@ -952,7 +906,6 @@ class CellQuadrature:
             )
             point_index = self._borrow(temporary_store, (collider_node_count, POINT_STENCIL_SIZE), int, device)
             point_weight = self._borrow(temporary_store, (collider_node_count, POINT_STENCIL_SIZE), float, device)
-            point_offset = self._borrow(temporary_store, (collider_node_count, POINT_STENCIL_SIZE), wp.vec3, device)
             wp.launch(
                 _make_node_weight_kernel(domain),
                 dim=collider_node_count,
@@ -966,36 +919,98 @@ class CellQuadrature:
                     self._use_geometry_index,
                     point_index,
                     point_weight,
-                    point_offset,
+                    None,  # Only particle APIC transfers need offsets.
+                    collider_normals,
                 ],
                 device=device,
             )
 
-        triplet_count = collider_node_count * POINT_STENCIL_SIZE * _COLLIDER_TRIPLETS_PER_POINT
-        rows = self._borrow(temporary_store, triplet_count, wp.int32, device)
-        columns = self._borrow(temporary_store, triplet_count, wp.int32, device)
-        values = self._borrow(temporary_store, triplet_count, float, device)
+        # A Q1 node receives one eighth of each incident center's weight. Sum
+        # those contributions first, then use any incident cell for the grid index.
+        trial = velocity_trial
+        partition = trial.space_partition
+
+        @fem.cache.dynamic_kernel(suffix=(trial.name, domain.name))
+        def fill_contact_rows(
+            geo: domain.ElementArg,
+            domain_index: domain.ElementIndexArg,
+            field: trial.EvalArg,
+            partition_arg: partition.PartitionArg,
+            use_geometry_index: bool,
+            space_nodes: wp.array[int],
+            particles: wp.array[int],
+            centers: wp.array2d[int],
+            weights: wp.array2d[float],
+            offsets: wp.array[int],
+            columns: wp.array[int],
+            values: wp.array[float],
+        ):
+            n, node = wp.tid()
+            if offsets[n] == offsets[n + 1]:
+                return
+            p = n
+            if particles:
+                p = particles[space_nodes[n]]
+            # The center corners and the local Q1 vertices both use z-fastest order.
+            x = node // 9
+            y = (node // 3) % 3
+            z = node % 3
+            q = int(-1)
+            local = int(0)
+            weight = float(0.0)
+            for k in range(POINT_STENCIL_SIZE):
+                dx = x - (k >> 2)
+                dy = y - ((k >> 1) & 1)
+                dz = z - (k & 1)
+                if dx < 0 or dx > 1 or dy < 0 or dy > 1 or dz < 0 or dz > 1 or centers[p, k] < 0:
+                    continue
+                weight += weights[p, k]
+                q = centers[p, k]
+                local = 4 * dx + 2 * dy + dz
+            col = int(-1)
+            if q >= 0:
+                element = q
+                if not use_geometry_index:
+                    element = domain.element_index(domain_index, q)
+                grid_node = trial.space.topology.element_node_index(geo, field.topo_arg, element, local)
+                col = partition.partition_node_index(partition_arg, grid_node)
+            columns[offsets[n] + node] = col
+            values[offsets[n] + node] = 0.125 * weight
+
+        wps.bsr_set_zero(collider_matrix, rows_of_blocks=collider_node_count, cols_of_blocks=velocity_node_count)
+        offsets = collider_matrix.offsets[: collider_node_count + 1]
+        space_nodes = collider_partition.space_node_indices()
         wp.launch(
-            two_hop_collider_triplets,
+            count_contact_entries,
             dim=collider_node_count,
+            inputs=[space_nodes, collider_normals],
+            outputs=[offsets],
+            device=device,
+        )
+        wp.utils.array_scan(offsets, offsets, inclusive=True)
+        # Each particle can own at most one row. Use this bound for graph
+        # replay and avoid a host readback of the active count in eager mode.
+        row_bound = min(collider_node_count, point_index.shape[0])
+        collider_matrix.notify_nnz_changed(nnz=row_bound * _CONTACT_NODES)
+        wp.launch(
+            fill_contact_rows,
+            dim=(collider_node_count, _CONTACT_NODES),
             inputs=[
-                collider_partition.space_node_indices(),
+                domain.element_arg_value(device),
+                domain.element_index_arg_value(device),
+                trial.eval_arg_value(device),
+                partition.partition_arg_value(device),
+                self._use_geometry_index,
+                space_nodes,
                 evaluation_particle,
                 point_index,
                 point_weight,
-                point_nodes.offsets,
-                point_nodes.columns,
-                point_nodes.values,
-                collider_normals,
-                rows,
-                columns,
-                values,
+                offsets,
             ],
+            outputs=[collider_matrix.columns, collider_matrix.values],
             device=device,
         )
-
-        wps.bsr_set_zero(collider_matrix, rows_of_blocks=collider_node_count, cols_of_blocks=velocity_node_count)
-        wps.bsr_set_from_triplets(collider_matrix, rows, columns, values, prune_numerical_zeros=True)
+        wps.bsr_compress(collider_matrix, inplace=True)
 
     def advect_particles(
         self,
@@ -1182,7 +1197,8 @@ def _make_center_weight_func(domain: fem.GeometryDomain):
         for k in range(POINT_STENCIL_SIZE):
             point_index[p, k] = -1
             point_weight[p, k] = 0.0
-            point_offset[p, k] = wp.vec3(0.0)
+            if point_offset:
+                point_offset[p, k] = wp.vec3(0.0)
 
         if own_cell == fem.NULL_ELEMENT_INDEX:
             return
@@ -1235,7 +1251,8 @@ def _make_center_weight_func(domain: fem.GeometryDomain):
 
             point_index[p, corner] = cell
             point_weight[p, corner] = w
-            point_offset[p, corner] = point_delta
+            if point_offset:
+                point_offset[p, corner] = point_delta
             weight_sum += w
 
         if weight_sum > 0.0:
@@ -1302,9 +1319,12 @@ def _make_node_weight_kernel(domain: fem.GeometryDomain):
         point_index: wp.array2d[int],
         point_weight: wp.array2d[float],
         point_offset: wp.array2d[wp.vec3],
+        normals: wp.array[wp.vec3],
     ):
         """Weights of grid nodes located by :func:`node_cell_location`, which stores geometry cell indices."""
         n = wp.tid()
+        if wp.length_sq(normals[n]) == 0.0:
+            return
         geometry_cell = node_cell[n]
         own_cell = geometry_cell
         if geometry_cell != fem.NULL_ELEMENT_INDEX and not use_geometry_index:

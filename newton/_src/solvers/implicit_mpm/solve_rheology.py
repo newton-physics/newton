@@ -2469,7 +2469,8 @@ def solve_rheology(
     else:
         compliance_variants = (bool(rheology.has_compliance),)
 
-    subgrid_collisions = collision.contact_group_offsets is not None or collision.collider_mat.nnz > 0
+    # An empty subgrid contact map still has collider rows. Only nodal contacts use a 0 x 0 map.
+    subgrid_collisions = collision.contact_group_offsets is not None or collision.collider_mat.nrow > 0
     if subgrid_collisions:
         contact_solver = _SubgridContactSolver(momentum, collision, temporary_store, gates)
     else:

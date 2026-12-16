@@ -3602,7 +3602,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 particle_flags=mpm_model.material_particle_flags,
                 particle_volume=mpm_model.material_particle_volume,
                 elastic_strain=state_in.mpm.particle_elastic_strain,
-                particle_stress=state_in.mpm.particle_stress,
+                particle_stress=state_in.mpm.particle_stress if self._stress_warmstart == "particles" else None,
                 particle_Jp=state_in.mpm.particle_Jp,
                 material_parameters=mpm_model.material_parameters,
                 dt=dt,
@@ -4333,7 +4333,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 )
 
             # Subgrid collisions
-            if contact_nodes is not None:
+            if (
+                contact_nodes is not None or self._cell_quadrature is not None
+            ) and self._mpm_model.collider.collider_mesh.shape[0] == 0:
+                wps.bsr_set_zero(
+                    scratch.collider_matrix, rows_of_blocks=collider_node_count, cols_of_blocks=vel_node_count
+                )
+            elif contact_nodes is not None:
                 self._build_gimp_contact_matrix(scratch, pic, contact_nodes)
             elif self._cell_quadrature is not None:
                 self._cell_quadrature.build_collider_matrix(
@@ -4454,8 +4460,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Map grid velocities to particle contacts with the same overlap quadrature as advection."""
         matrix = scratch.collider_matrix
         wps.bsr_set_zero(matrix, rows_of_blocks=scratch.collider_node_count, cols_of_blocks=scratch.velocity_node_count)
-        if self._mpm_model.collider.collider_mesh.shape[0] == 0:
-            return
 
         trial = scratch.fraction_trial
         space = trial.space
