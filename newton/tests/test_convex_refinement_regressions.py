@@ -986,11 +986,62 @@ def test_refinement_box_hull_depth(test, device):
                 test.assertAlmostEqual(max(depths), depth, delta=1.0e-4)
 
 
+def _boundary_contacts(builder, device):
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+    contacts = pipeline.contacts()
+    pipeline.collide(model.state(), contacts)
+    return contacts, int(contacts.rigid_contact_count.numpy()[0])
+
+
+def test_refinement_boundary_separated_box(test, device):
+    """Keep a tilted box clear when it crosses the plane outside the deck."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.001, margin=0.0)
+    vertices = [(x, y, 0) for x in (0, 0.02, 1) for y in (-1, 1)]
+    deck = newton.Mesh(vertices, [0, 2, 3, 0, 3, 1, 2, 4, 5, 2, 5, 3], compute_inertia=False)
+    builder.add_shape_mesh(-1, mesh=deck, cfg=cfg)
+    pose = wp.transform((-0.10, 0, 0.04), (0, 0.38268343, 0, 0.92387953))
+    builder.add_shape_box(builder.add_body(xform=pose), hx=0.30, hy=0.05, hz=0.01, cfg=cfg)
+    _, count = _boundary_contacts(builder, device)
+    test.assertEqual(count, 0)
+
+
+def test_refinement_boundary_cylinder_corner(test, device):
+    """Keep the mesh witness inside the square when a cylinder overlaps its corner."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0, margin=0)
+    vertices = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+    mesh = newton.Mesh(vertices, [0, 1, 2, 0, 2, 3], compute_inertia=False)
+    builder.add_shape_mesh(-1, mesh=mesh, cfg=cfg)
+    rotation = wp.quat_rpy(0.0, float(np.radians(82)), float(np.radians(140)))
+    body = builder.add_body(xform=wp.transform((-0.95, -0.92, 0.005), rotation))
+    builder.add_shape_cylinder(body, radius=0.08, half_height=0.18, cfg=cfg)
+    contacts, count = _boundary_contacts(builder, device)
+    test.assertGreater(count, 0)
+    test.assertLessEqual(np.abs(contacts.rigid_contact_point0.numpy()[:count, :2]).max(), 1.0 + 1e-5)
+
+
+def test_refinement_boundary_ellipsoid_cylinder(test, device):
+    """Require a unit normal after a deep ellipsoid-cylinder portal retry."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0, margin=0)
+    builder.add_shape_ellipsoid(-1, rx=0.137121558, ry=0.020760931, rz=0.018605815, cfg=cfg)
+    pose = wp.transform((0.049933568, 0.081350133, 0.070481054), (-0.712379754, 0.010555416, -0.600155711, 0.363616258))
+    builder.add_shape_cylinder(builder.add_body(xform=pose), radius=0.248540461, half_height=0.150299072, cfg=cfg)
+    contacts, count = _boundary_contacts(builder, device)
+    test.assertGreater(count, 0)
+    np.testing.assert_allclose(np.linalg.norm(contacts.rigid_contact_normal.numpy()[:count], axis=1), 1.0, atol=1e-5)
+
+
 class TestConvexRefinementRegressions(unittest.TestCase):
     pass
 
 
 for function in (
+    test_refinement_boundary_separated_box,
+    test_refinement_boundary_cylinder_corner,
+    test_refinement_boundary_ellipsoid_cylinder,
     test_refinement_signed_separation,
     test_refinement_source_topology,
     test_refinement_failed_query_separation,

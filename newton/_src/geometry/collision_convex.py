@@ -221,6 +221,10 @@ def _create_triangle_seam_contact(support_map_b: Any):
         deepest_depth = wp.dot(face, deepest)
         tolerance = triangle_witness_tolerance(point_a)
         if deepest_depth < signed_distance - tolerance:
+            # A separated triangle query cannot establish penetration against
+            # the infinite plane, even if a distant support point lies below it.
+            if signed_distance > 0.0:
+                return False, point_a, point_b, normal, signed_distance
             # A shape sunk through a flat triangulated surface reaches deepest
             # over the face, while the shallowest direction leans across a seam.
             # The face is the surface there only if B lies within the face's
@@ -232,6 +236,9 @@ def _create_triangle_seam_contact(support_map_b: Any):
             ):
                 return True, deepest - deepest_depth * face, deepest, face, deepest_depth
             return False, point_a, point_b, normal, signed_distance
+        # Preserve the finite triangle's original contact at an overhang.
+        if not triangle_contains_projection(geom_a, point_b, tolerance):
+            return True, point_a, point_b, normal, signed_distance
         depth = wp.dot(face, point_b)
         return True, point_b - depth * face, point_b, face, depth
 
