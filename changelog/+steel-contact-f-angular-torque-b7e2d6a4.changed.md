@@ -1,0 +1,1 @@
+Report the rolling and spin friction torque of free-body contacts in the torque part of `SolverSteel`'s `CONTACT_F` observable instead of zero. Code that reads only the linear part is unaffected; code that relied on a zero torque part should read `contact_f[:, :3]`.

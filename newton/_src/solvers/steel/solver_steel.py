@@ -44,6 +44,7 @@ from .contact_angular_friction import (
     free_rigid_angular_rows_supported,
     launch_free_rigid_angular_friction_rows,
     refresh_free_rigid_angular_friction,
+    report_free_rigid_angular_contact_torques,
     validate_free_rigid_angular_friction,
 )
 from .contact_torsion import (
@@ -2021,8 +2022,11 @@ class SolverSteel(SolverBase, CouplingInterface):
         :attr:`~newton.solvers.SolverBase.Observables.contact_f` is populated when
         :attr:`~newton.solvers.SolverBase.ObservableKind.CONTACT_F` is requested. Each live rigid
         contact row holds the force [N] on shape 0's body, in world frame, from the solved
-        normal and friction impulses of the step divided by ``dt``; the torque part is zero
-        (torsional friction is not reported). Contacts whose rows were dropped for capacity
+        normal and friction impulses of the step divided by ``dt``. The torque part [N·m] is the
+        couple of the contact's rolling and spin friction rows on that body (see
+        :attr:`~newton.Model.shape_material_friction_mode`), which only free-body contacts have; it is
+        zero for every other contact, and the torsional friction of articulated contacts
+        (``steel:min_torsional_patch_radius``) is not reported. Contacts whose rows were dropped for capacity
         report zero, as do rows beyond the contact count or the rigid capacity and the
         soft-contact rows.
 
@@ -8117,6 +8121,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[observables.contact_f],
                 device=self.model.device,
             )
+            if self._free_rigid_angular_rows and inv_dt > 0.0:
+                report_free_rigid_angular_contact_torques(self, contacts, inv_dt, observables.contact_f)
             if self._sleeping is not None and self._sleeping.contact_force_history is not None:
                 self._sleeping.latch_contact_forces(contacts, observables.contact_f, self._contact_stream(contacts))
         if observables is not None and observables.is_requested(self.ObservableKind.BODY_AWAKE):

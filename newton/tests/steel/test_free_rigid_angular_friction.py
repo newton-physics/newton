@@ -705,6 +705,43 @@ class TestFreeRigidAngularFriction(unittest.TestCase):
         reported_tangent = float(np.linalg.norm(seen["reported"][:2]))
         self.assertAlmostEqual(reported_tangent, seen["sliding"], delta=1.0e-4 + 1.0e-4 * seen["sliding"])
 
+    def test_contact_force_reports_the_torque_of_the_angular_rows(self):
+        """Report the spin and rolling torque of a contact in the torque part of its CONTACT_F row.
+
+        The torque is the rows' solved impulses over the step, about the contact normal for the spin row and
+        about the tangents for the rolling pair; without angular rows the torque part stays zero.
+        """
+        cases = (
+            (_rows(torsional=0.001), {"angular": (0.0, 0.0, 60.0)}, 2),
+            (_rows(rolling=0.002), {"linear": (0.5, 0.0, 0.0)}, 0),
+        )
+        for rows, motion, zero_axis in cases:
+            seen = {}
+
+            def observe(solver, contacts, observables, seen=seen):
+                slot = int(solver._contact_slot.numpy()[0])
+                needed = int(solver._contact_slots_needed.numpy()[0])
+                seen["angular"] = solver._mf_impulses.numpy()[0, slot + 3 : slot + needed] / _DT
+                seen["reported"] = observables.contact_f.numpy()[0, 3:].copy()
+
+            with self.subTest(rows=rows):
+                _simulate("sphere", 0.0, steps=3, contact_f=True, observe=observe, **motion, **rows)
+                solved = float(np.linalg.norm(seen["angular"]))
+                self.assertGreater(solved, 1.0e-5)
+                self.assertAlmostEqual(float(np.linalg.norm(seen["reported"])), solved, delta=1.0e-6 + 1.0e-4 * solved)
+                if zero_axis == 2:  # the spin row acts about the plane's normal only
+                    np.testing.assert_allclose(seen["reported"][:2], 0.0, atol=1.0e-6)
+                else:  # the rolling pair acts about the tangents only
+                    self.assertAlmostEqual(float(seen["reported"][2]), 0.0, delta=1.0e-6)
+
+        seen = {}
+
+        def observe_base(solver, contacts, observables):
+            seen["reported"] = observables.contact_f.numpy()[0, 3:].copy()
+
+        _simulate("sphere", 0.0, steps=3, angular=(0.0, 0.0, 60.0), contact_f=True, observe=observe_base)
+        np.testing.assert_array_equal(seen["reported"], 0.0)
+
     def test_free_joint_parent_wrench_balances_the_angular_rows(self):
         """Report a zero BODY_PARENT_F on a free joint while its spin or rolling rows slow the sphere.
 
