@@ -13455,12 +13455,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                     split = self._split_tail if width == 1 else None
                     free_pairs = self._split_tail is not None
                     threads = 32
-                    if split is not None:
-                        width = passes[0]
-                    elif free_pairs:
+                    if free_pairs:
                         # Give each pair in a dense color roughly one warp, even past
                         # the regular grid cap. Bound idle blocks in sparsely filled worlds.
-                        warps = min(32768, 16 * ((bodies + 31) // 32))
+                        warps = passes[0] if split is not None else min(32768, 16 * ((bodies + 31) // 32))
                         # Pack two independent patch jobs per block. Point contacts
                         # benefit from separate blocks for longer manifolds.
                         threads = 64 if self._friction_anchors_enabled else 32
@@ -21459,17 +21457,16 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 """
 
     body = unit_solve_body_staged if use_staging else unit_solve_body
-    # Grouped colors are sorted longest first. Give each warp one of the
-    # longest pairs before assigning a second pair to any warp. Retain
-    # adjacent loads for the shorter, more uniform point contacts.
+    # Grouped colors are longest first. Spread the longest jobs over warps.
+    # Packed patch blocks handle one pass without serial overflow. Their
+    # split tail mixes colors, so keep adjacent jobs together there.
+    packed = free_pairs and B == 64
     lane_offset = f"t + (tile % {blocks_per_world}) * {B}"
-    if grouped and blocks_per_world > 1 and (friction_patches or compact_pairs):
-        lane_offset = f"(tile % {blocks_per_world}) + (t / {lanes}) * {blocks_per_world}"
-    # Packed patch blocks handle a single regular color. They never need
-    # the serial overflow loop or a barrier between colors.
-    packed = free_pairs and not split_tail and B == 64
     if packed:
-        lane_offset = f"(tile % {blocks_per_world}) * 2 + t / 32 + (t % 32) * {blocks_per_world * 2}"
+        if not split_tail:
+            lane_offset = f"(tile % {blocks_per_world}) * 2 + t / 32 + (t % 32) * {blocks_per_world * 2}"
+    elif grouped and blocks_per_world > 1 and (friction_patches or compact_pairs):
+        lane_offset = f"(tile % {blocks_per_world}) + (t / {lanes}) * {blocks_per_world}"
     stage_prologue = ""
     stage_epilogue = ""
     if use_staging:
