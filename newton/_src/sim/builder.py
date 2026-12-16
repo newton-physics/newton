@@ -15313,7 +15313,16 @@ class ModelBuilder:
         unsigned = scalar_dtype in (wp.uint8, wp.uint16, wp.uint32, wp.uint64)
         try:
             array = np.asarray(values, dtype=np.uint64 if unsigned else np.int64).reshape(len(values), -1)
-        except (TypeError, ValueError, OverflowError):
+        except OverflowError:
+            # Some value exceeds the integer range; compare exactly with Python integers.
+            for row, value in sorted(zip(rows, values, strict=True), key=lambda item: item[0]):
+                too_large = [
+                    int(item) for item in np.ravel(np.asarray(value, dtype=object)) if int(item) >= entity_count
+                ]
+                if too_large:
+                    return row, too_large[0]
+            return None
+        except (TypeError, ValueError):
             # Unresolved values (e.g. not yet converted to indices) are not validated here.
             return None
         invalid = np.flatnonzero(np.any(array >= entity_count, axis=1))

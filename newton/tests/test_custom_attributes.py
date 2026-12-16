@@ -3156,6 +3156,19 @@ class TestCustomFrequencyAttributes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, f"references body {2**63}"):
                 builder.finalize(device=self.device)
 
+        with self.subTest("overflowing reference"):
+            builder = ModelBuilder()
+            builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="pair", namespace="test"))
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="pair_body", frequency="test:pair", namespace="test", dtype=wp.int64, references="body"
+                )
+            )
+            builder.add_custom_values_batch([{"test:pair_body": 0}, {"test:pair_body": 2**64}])
+            with self.assertRaisesRegex(ValueError, rf"'test:pair_body': row 1 .*references body {2**64}"):
+                builder.finalize(device=self.device)
+
         with self.subTest("vector reference on built-in frequency"):
             builder = make_builder()
             builder.custom_attributes["test:shape_pair"].values = {0: wp.vec2i(0, 3)}
