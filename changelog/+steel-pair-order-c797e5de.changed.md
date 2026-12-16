@@ -1,1 +1,0 @@
-Group both contact orientations for dynamic body pairs and share wide rows in smaller islands with `SolverSteel(parallel_contact_rows=True)`. Recheck convergence at fixed iteration counts or use the default `parallel_contact_rows=False` for sequential rows.
