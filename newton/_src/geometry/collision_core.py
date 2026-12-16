@@ -11,7 +11,6 @@ import warp as wp
 from .collision_convex import (
     create_plane_convex_query,
     create_solve_convex_multi_contact,
-    create_solve_convex_single_contact,
     create_write_convex_query_result,
 )
 from .contact_data import ContactData
@@ -292,52 +291,31 @@ def create_compute_gjk_mpr_contacts(
         contact_template.gap_sum = rigid_gap
         contact_template.sort_sub_key = sort_sub_key
 
-        if wp.static(ENABLE_MULTI_CONTACT):
-            wp.static(
-                create_solve_convex_multi_contact(
-                    support_func,
-                    writer_func,
-                    post_process_contact,
-                    use_precomputed_center,
-                    penetration_refiner,
-                )
-            )(
-                shape_a_data,
-                shape_b_data,
-                rot_a,
-                rot_b,
-                pos_a_adjusted,
-                pos_b_adjusted,
-                data_provider,
-                rigid_gap + radius_eff_a + radius_eff_b + margin_a + margin_b,
-                type_a == GeoType.SPHERE
-                or type_b == GeoType.SPHERE
-                or type_a == GeoType.ELLIPSOID
-                or type_b == GeoType.ELLIPSOID,
-                writer_data,
-                contact_template,
+        wp.static(
+            create_solve_convex_multi_contact(
+                support_func,
+                writer_func,
+                post_process_contact,
+                use_precomputed_center,
+                penetration_refiner,
             )
-        else:
-            wp.static(
-                create_solve_convex_single_contact(
-                    support_func,
-                    writer_func,
-                    post_process_contact,
-                    use_precomputed_center,
-                    penetration_refiner,
-                )
-            )(
-                shape_a_data,
-                shape_b_data,
-                rot_a,
-                rot_b,
-                pos_a_adjusted,
-                pos_b_adjusted,
-                data_provider,
-                rigid_gap + radius_eff_a + radius_eff_b + margin_a + margin_b,
-                writer_data,
-                contact_template,
-            )
+        )(
+            shape_a_data,
+            shape_b_data,
+            rot_a,
+            rot_b,
+            pos_a_adjusted,
+            pos_b_adjusted,
+            data_provider,
+            rigid_gap + radius_eff_a + radius_eff_b + margin_a + margin_b,
+            wp.static(not ENABLE_MULTI_CONTACT)
+            or type_a == GeoType.SPHERE
+            or type_b == GeoType.SPHERE
+            or type_a == GeoType.ELLIPSOID
+            or type_b == GeoType.ELLIPSOID,
+            writer_data,
+            contact_template,
+        )
 
     return compute_gjk_mpr_contacts
 
