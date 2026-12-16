@@ -16,7 +16,7 @@ from ..geometry.sdf_texture import (
     texture_sample_sdf_grad_only_hw,
     texture_sample_sdf_hw,
 )
-from ..geometry.types import GeoType
+from ..geometry.types import GeoType, Mesh
 from ..utils.heightfield import HeightfieldData, sample_sdf_grad_heightfield, sample_sdf_heightfield
 from .broad_phase_common import check_aabb_overlap, check_aabb_sweep
 from .collision_core import sat_box_intersection
@@ -28,6 +28,7 @@ from .contact_reduction_global import (
 from .flags import MeshSignMethod
 from .kernels import mesh_query_point_sign, resolve_mesh_sign_method, triangle_closest_point
 from .sdf_planar_recovery import MeshRecoveryData, pair_was_recovered
+from .support_function import _MESH_COPLANAR_EDGES
 from .utils import WARP_DETERMINISM_OFF, scan_with_total
 
 # Collision kernels follow the ``deterministic`` argument of the collision pipeline, not Warp's deterministic
@@ -302,6 +303,30 @@ def compute_mesh_boundary_flags(mesh: wp.Mesh) -> np.ndarray:
     """
     flags, _ = _compute_mesh_edge_flags(mesh.points.numpy(), mesh.indices.numpy(), mesh, compute_seams=False)
     return flags
+
+
+def _pack_mesh_seams(sources, mesh_indices, metadata, chunks, offset):
+    """Append one coplanar edge mask per triangle of each distinct mesh to the support topology."""
+    packed = {}
+    for index in mesh_indices:
+        source = sources[index]
+        if not isinstance(source, Mesh):
+            continue
+        key = hash(source)
+        if key not in packed:
+            # Collision meshes normally share the boundary sweep. An explicit
+            # pair can also route a mesh that needed no boundary data.
+            if source._coplanar_edge_masks is None:
+                _, source._coplanar_edge_masks = _compute_mesh_edge_flags(
+                    source.vertices, source.indices, None, compute_seams=True
+                )
+            masks = source._coplanar_edge_masks
+            packed[key] = (-1, -1, -1, 0)
+            if np.any(masks):
+                packed[key] = (-1, -1, offset, _MESH_COPLANAR_EDGES)
+                chunks.append(masks)
+                offset += len(masks)
+        metadata[index] = packed[key]
 
 
 def _compute_mesh_edge_flags(

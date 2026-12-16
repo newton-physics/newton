@@ -39,6 +39,7 @@ from ..geometry.flags import MeshProperties, ShapeFlags
 from ..geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_DEPTH
 from ..geometry.kernels import create_soft_contacts
 from ..geometry.narrow_phase import _WARP_PAIR_BLOCK_DIM, NarrowPhase, _PipelineNarrowPhase
+from ..geometry.sdf_contact import _pack_mesh_seams
 from ..geometry.sdf_hydroelastic import HydroelasticSDF
 from ..geometry.sdf_planar_recovery import (
     MeshRecoveryData,
@@ -81,6 +82,38 @@ wp.set_module_options(WARP_DETERMINISM_OFF)
 
 if TYPE_CHECKING:
     from ..solvers.coupled.model_view import ModelView
+
+
+def _explicit_shape_mask(pairs: np.ndarray, shape_count: int) -> np.ndarray:
+    """Mark the shapes reachable through the explicit pair list."""
+    listed = np.zeros(shape_count, dtype=bool)
+    shapes = pairs.ravel()
+    listed[shapes[(shapes >= 0) & (shapes < shape_count)]] = True
+    return listed
+
+
+def _explicit_mesh_support(
+    model: Model | ModelView, shape_types: np.ndarray, routed: np.ndarray, colliding: np.ndarray
+):
+    """Extend the pipeline's support tables for meshes normally excluded by their flags."""
+    # Variant models pack all mesh rows at finalize so a selection can
+    # update the model's live tables without invalidating a pipeline copy.
+    if model._has_variant_rows:
+        return None
+    mesh_indices = np.flatnonzero(routed & ~colliding & (shape_types == GeoType.MESH))
+    if not mesh_indices.size:
+        return None
+    neighbors = model._convex_support_neighbors
+    metadata = model._shape_support_data.numpy().copy()
+    chunks = []
+    _pack_mesh_seams(model.shape_source, mesh_indices.tolist(), metadata, chunks, len(neighbors))
+    if not chunks:
+        return None
+    extra = np.concatenate(chunks)
+    topology = wp.empty(len(neighbors) + len(extra), dtype=wp.int32, device=model.device)
+    wp.copy(topology, neighbors, count=len(neighbors))
+    topology[len(neighbors) :].assign(extra)
+    return wp.array(metadata, dtype=wp.vec4i, device=model.device), topology
 
 
 def _shape_collide_mask(model: Model, shape_count: int | None = None) -> np.ndarray:
@@ -2317,6 +2350,7 @@ class CollisionPipeline:
         self._compute_shape_aabbs = compute_shape_aabbs
         # Shapes whose AABB and narrow-phase data collide() updates; None updates every shape.
         self._updated_shapes: wp.array[wp.int32] | None = None
+        self._explicit_mesh_support = None
         self.reduce_contacts = reduce_contacts
         self._body_pair_reduction = body_pair_reduction
         self.requires_grad = requires_grad
@@ -2359,8 +2393,13 @@ class CollisionPipeline:
                 self.shape_pairs_max = len(shape_pairs_filtered)
                 self.shape_pairs_excluded = None
                 self.shape_pairs_excluded_count = 0
-                if immovable_shapes is not None:
+                if immovable_shapes is not None or narrow_phase.has_meshes:
                     explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
+                if narrow_phase.has_meshes:
+                    routed = _explicit_shape_mask(explicit_pairs_host, shape_count)
+                    self._explicit_mesh_support = _explicit_mesh_support(
+                        model, model.shape_type.numpy(), routed, _shape_collide_mask(model)
+                    )
                 self.broad_phase._warn_large_pair_count(
                     shape_pairs_filtered if explicit_pairs_host is None else explicit_pairs_host,
                     shape_world,
@@ -2410,11 +2449,9 @@ class CollisionPipeline:
                 self.shape_pairs_excluded_count = 0
                 explicit_pairs_host = shape_pairs_filtered.numpy().reshape(-1, 2)
                 self.broad_phase._warn_large_pair_count(explicit_pairs_host, shape_world, model.world_count)
+                listed = _explicit_shape_mask(explicit_pairs_host, shape_count)
                 # Rigid collision reads only listed shapes; particle contacts can read any shape.
                 if model.particle_count == 0:
-                    pair_shapes = explicit_pairs_host.ravel()
-                    listed = np.zeros(shape_count, dtype=bool)
-                    listed[pair_shapes[(pair_shapes >= 0) & (pair_shapes < shape_count)]] = True
                     # The kernel's first thread resets the counters, so an empty list keeps the full launch.
                     if 0 < np.count_nonzero(listed) < shape_count:
                         self._updated_shapes = wp.array(np.flatnonzero(listed), dtype=wp.int32, device=device)
@@ -2488,9 +2525,8 @@ class CollisionPipeline:
                 # authoritative: every listed shape reaches the narrow phase, including
                 # one with shape collision disabled, and an unlisted shape never does.
                 if self.broad_phase_mode == "explicit" and self.shape_pairs_filtered is not None:
-                    route_mask = np.zeros(len(shape_types), dtype=bool)
-                    pair_shapes = explicit_pairs_host.ravel()
-                    route_mask[pair_shapes[(pair_shapes >= 0) & (pair_shapes < len(shape_types))]] = True
+                    self._explicit_mesh_support = _explicit_mesh_support(model, shape_types, listed, route_mask)
+                    route_mask = listed
                 # Variant rows may change their source geometry at runtime.
                 # Keep their existing kernel, as well as CPU and tiny scenes.
                 if wp.get_device(device).is_cuda and variant_options is None:
@@ -3741,13 +3777,17 @@ class CollisionPipeline:
                     shape_body=model.shape_body,
                     body_q=state.body_q,
                 )
+            metadata, neighbors = self._explicit_mesh_support or (
+                model._shape_support_data,
+                model._convex_support_neighbors,
+            )
             narrow_phase_extension_kwargs.update(
                 mesh_edge_centers=model._mesh_edge_centers,
                 mesh_edge_halves=model._mesh_edge_halves,
-                shape_support_data=model._shape_support_data,
+                shape_support_data=metadata,
                 support_lut=model._convex_support_lut,
                 support_vertex_offsets=model._convex_support_vertex_offsets,
-                support_neighbors=model._convex_support_neighbors,
+                support_neighbors=neighbors,
                 hydroelastic_shape_sdf_data_prepared=self._hydro_shape_sdf_data_prepared,
             )
         if self._speculative_enabled:

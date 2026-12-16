@@ -87,7 +87,7 @@ from ..geometry.materials import MaterialPairProperties, material_pair_key
 from ..geometry.obb import compute_mesh_obb
 from ..geometry.rest_shape import _dihedral_angles, _tet_rest_geometry, _triangle_rest_geometry
 from ..geometry.sdf_utils import _resolve_paired_samples_flag
-from ..geometry.support_function import _CONVEX_HULL_VALID, _MESH_COPLANAR_EDGES
+from ..geometry.support_function import _CONVEX_HULL_VALID
 from ..geometry.types import Heightfield, _ConvexSupportData, _normalize_texture_input
 from ..geometry.utils import RemeshingMethod, remesh_convex_hull, remesh_mesh
 from ..math import quat_between_vectors_robust
@@ -16646,7 +16646,7 @@ class ModelBuilder:
 
             # Open-boundary bits for collision meshes queried with pseudo-normal
             # signs, packed once per unique finalized mesh.
-            from ..geometry.sdf_contact import _compute_mesh_edge_flags  # noqa: PLC0415
+            from ..geometry.sdf_contact import _compute_mesh_edge_flags, _pack_mesh_seams  # noqa: PLC0415
 
             finalized_meshes = {mesh.id: mesh for mesh in mesh_keep_alive}
             boundary_chunks = []
@@ -16693,7 +16693,6 @@ class ModelBuilder:
             support_offset_chunks = []
             support_neighbor_chunks = []
             support_cache = {}
-            triangle_cache = {}
             lut_offset = 0
             vertex_offset = 0
             neighbor_offset = 0
@@ -16728,21 +16727,18 @@ class ModelBuilder:
                         support_cache[source_key] = packed
                     shape_support_data[shape_idx] = support_cache[source_key]
 
-            # Triangle meshes store per-triangle coplanar-edge masks in the
-            # neighbor storage so contacts can skip artificial seam features.
-            for shape_idx in colliding_mesh_indices.tolist():
-                source = generated_shape_sources[shape_idx]
-                if isinstance(source, Mesh):
-                    source_key = hash(source)
-                    if source_key not in triangle_cache:
-                        masks = source._coplanar_edge_masks
-                        packed = (-1, -1, -1, 0)
-                        if np.any(masks):
-                            packed = (-1, -1, neighbor_offset, _MESH_COPLANAR_EDGES)
-                            support_neighbor_chunks.append(masks)
-                            neighbor_offset += len(masks)
-                        triangle_cache[source_key] = packed
-                    shape_support_data[shape_idx] = triangle_cache[source_key]
+            # Variant selection updates support metadata on the device. Include
+            # every selectable mesh here so explicit pairs can use those live rows.
+            seam_indices = (
+                np.flatnonzero(shape_type_arr == GeoType.MESH) if self._body_variants else colliding_mesh_indices
+            )
+            _pack_mesh_seams(
+                generated_shape_sources,
+                seam_indices.tolist(),
+                shape_support_data,
+                support_neighbor_chunks,
+                neighbor_offset,
+            )
 
             m._shape_support_data = wp.array(shape_support_data, dtype=wp.vec4i, device=device)
             m._convex_support_lut = wp.array(

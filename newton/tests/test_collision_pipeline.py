@@ -1926,15 +1926,22 @@ def test_explicit_pairs_reach_shapes_without_shape_collision(test, device):
         if scene == "heightfield_box":
             first = builder.add_shape_heightfield(heightfield=heightfield, cfg=cfg)
         elif scene == "mesh_box":
-            mesh = newton.Mesh.create_box(1.0, 1.0, 0.1)
-            first = builder.add_shape_mesh(-1, mesh=mesh, xform=wp.transform(wp.vec3(0.0, 0.0, -0.1)), cfg=cfg)
+            # A tilted box over the diagonal also exercises coplanar edge metadata.
+            vertices = [(-0.2, -0.2, 0), (0.2, -0.2, 0), (0.2, 0.2, 0), (-0.2, 0.2, 0)]
+            mesh = newton.Mesh(vertices, [0, 1, 2, 0, 2, 3], compute_inertia=False)
+            first = builder.add_shape_mesh(-1, mesh=mesh, cfg=cfg)
         elif scene == "plane_mesh":
             first = builder.add_ground_plane()
         else:
             first = builder.add_shape_capsule(-1, radius=0.1, half_height=0.5, xform=capsule_xform, cfg=cfg)
-        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09)))
+        pose = wp.transform(wp.vec3(0.0, 0.0, 0.09))
+        if scene == "mesh_box":
+            pose = wp.transform((0.0, 0.0, 0.002), wp.quat_rpy(0.0, 0.1, 0.0))
+        body = builder.add_body(xform=pose)
         if scene == "plane_mesh":
             second = builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1, 0.1, 0.1), cfg=cfg)
+        elif scene == "mesh_box":
+            second = builder.add_shape_box(body, hx=0.085, hy=0.03, hz=0.005)
         else:
             second = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
         model = builder.finalize(device=device)
@@ -1960,6 +1967,9 @@ def test_explicit_pairs_reach_shapes_without_shape_collision(test, device):
                 contacts = pipeline.contacts()
                 pipeline.collide(model.state(), contacts)
                 contact_counts.append(int(contacts.rigid_contact_count.numpy()[0]))
+                if scene == "mesh_box":
+                    normals = contacts.rigid_contact_normal.numpy()[: contact_counts[-1]]
+                    np.testing.assert_allclose(normals[:, :2], 0.0, atol=1e-5)
             test.assertGreater(contact_counts[0], 0)
             test.assertEqual(contact_counts[1], contact_counts[0])
 
