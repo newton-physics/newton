@@ -2560,6 +2560,10 @@ def test_affine_joint_drive_step(test, device):
         angular_axes=[builder.JointDofConfig(axis=newton.Axis.Y)],
     )
     builder.add_articulation([d6])
+    # A planar body's second moment vanishes along its normal. All four
+    # slider markers lie off the plane and must still constrain translation.
+    thin = builder.add_link(mass=1.0, inertia=wp.mat33(np.diag([1.0, 1.0, 2.0])))
+    builder.add_articulation([builder.add_joint_prismatic(-1, thin, axis=newton.Axis.Z)])
     model = builder.finalize(device=device)
     qd_starts = model.joint_qd_start.numpy()
     armatures = model.joint_armature.numpy().copy()
@@ -2649,7 +2653,13 @@ def test_affine_joint_drive_step(test, device):
     reset(0.1, 0.2)
     model.joint_qd.zero_()
     state_out.joint_qd.zero_()
+    forces = np.zeros((model.body_count, 6), dtype=np.float32)
+    forces[thin, :3] = (100.0, 0.0, 100.0)
+    state_in.body_f.assign(forces)
     solver.step(state_in, state_out, control, None, dt)
+    with test.subTest(case="thin slider"):
+        # Identical impulses along a locked axis and the free axis.
+        np.testing.assert_allclose(state_out.body_qd.numpy()[thin, :3], (0.0, 0.0, 1.0), atol=0.01)
     state_out.clear_forces()
     solver.step(state_out, state_in, control, None, dt)
     newton.eval_ik(model, state_in, state_in.joint_q, state_in.joint_qd)

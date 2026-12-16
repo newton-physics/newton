@@ -370,7 +370,7 @@ def affine_body_frame(body: int, x: wp.array[wp.vec3], x_inertia: wp.array[wp.ve
 
 @wp.func
 def affine_point_inverse_mass(mass: float, inertia: wp.mat33, weights: wp.vec4) -> float:
-    """Return the scalar J M^-1 J^T [1/kg] for one body's affine point Jacobian."""
+    """Return the reference inverse mass [1/kg] used to scale an affine joint row."""
     inverse_mass = weights[0] * weights[0] / mass
     anchor = wp.vec3(weights[1], weights[2], weights[3])
     if wp.length_sq(anchor) == 0.0:
@@ -383,15 +383,14 @@ def affine_point_inverse_mass(mass: float, inertia: wp.mat33, weights: wp.vec4) 
     if wp.determinant(moment) > 1.0e-7:
         return inverse_mass + wp.dot(anchor, wp.inverse(moment) * anchor) / scale
 
-    # A thin or degenerate body may have a massless affine direction. Take the
-    # zero-inertia limit if the anchor couples to it; otherwise use the remaining modes.
+    # Off-plane markers on a thin body couple to a massless affine direction.
+    # Use the mean second moment trace(I)/6 for that mode in the penalty
+    # metric only. An infinite inverse mass would disable the entire row.
     axes, moments = wp.eig3(moment)
     r = wp.transpose(axes) * anchor
     for axis in range(3):
-        if moments[axis] > 1.0e-7:
-            inverse_mass += r[axis] * r[axis] / (scale * moments[axis])
-        elif wp.abs(r[axis]) > 1.0e-6 * wp.length(anchor):
-            return wp.inf
+        normalized = moments[axis] if moments[axis] > 1.0e-7 else 1.0 / 6.0
+        inverse_mass += r[axis] * r[axis] / (scale * normalized)
     return inverse_mass
 
 

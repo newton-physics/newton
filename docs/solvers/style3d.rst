@@ -271,6 +271,11 @@ multiplier with ``lambda <- lambda + rho * C``. The same formulation applies to
 structural point, line, and plane rows and active coordinate limits. Motor
 drives and armature remain independent.
 
+For thin bodies with a singular COM second moment, the joint penalty and
+AL terms use the mean second moment :math:`\mathrm{tr}(I)/6` along null
+directions. This keeps off-plane markers active without changing the body's
+inertia.
+
 For a REVOLUTE joint, the anchor constraint uses the effective point mass.
 A separate direction constraint aligns the hinge axes while leaving twist
 free. For each dynamic body, the solver uses the mean COM inertia about
