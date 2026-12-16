@@ -14,11 +14,17 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import warp as wp
 
+try:
+    import warp.tasks as wt
+except ModuleNotFoundError as exc:
+    if exc.name != "warp.tasks":
+        raise
+    from . import _serial_tasks as wt
+
 from ...geometry.flags import ShapeFlags
 from ...math import quat_between_vectors_robust
 from ...sim import BodyFlags, JointType, ModelFlags, StateFlags
 from ..solver import warn_unsupported_friction_modes
-from ..tasks import scope_token, solver_step, warp_task
 from .admm_contact_stream import (
     AdmmContactStream,
     AdmmContactType,
@@ -431,7 +437,7 @@ class SolverCoupledADMM(SolverCoupled):
     """Couple multiple solvers with linearized ADMM over model-derived constraints."""
 
     #: The step records its independent phases as tasks of a Warp task group while it is
-    #: recorded in a CUDA graph (see :mod:`newton._src.solvers.tasks`). Set to ``False``
+    #: recorded in a CUDA graph (see ``warp.tasks``). Set to ``False``
     #: on an instance to record the sequential step.
     records_tasks = True
 
@@ -2958,11 +2964,10 @@ class SolverCoupledADMM(SolverCoupled):
         del state_out
         coupling = self._coupling
         iters = int(coupling.iterations)
-        # In a Warp task group every launch belongs to a task (newton._src.solvers.tasks).
-        # The consensus phases take the scope token read-write and form the sequence of the step;
+        # The consensus phases take the step token read-write and form the sequence of the step;
         # the per-entry phases touch one entry each, read it, and may overlap.
-        seq = scope_token()
-        with warp_task(seq.rw()):
+        seq = wt.Token()
+        with wt.Task(seq.rw()):
             self._refresh_collision_contact_groups(state_in)
             if float(coupling.gamma) > 0.0:
                 self._refresh_admm_proximal_masks()
@@ -2987,7 +2992,7 @@ class SolverCoupledADMM(SolverCoupled):
 
         for k in range(iters):
             for name, entry in self._entries.items():
-                with warp_task(seq.read()):
+                with wt.Task(seq.read()):
                     self._prepare_admm_iteration_state(
                         entry,
                         self._admm_buffers[name],
@@ -2996,26 +3001,22 @@ class SolverCoupledADMM(SolverCoupled):
                         iteration_restart=k > 0,
                     )
 
-            with warp_task(seq.rw()):
+            with wt.Task(seq.rw()):
                 self._accumulate_admm_forces(k, dt, refresh_jv=k == 0, initialize_contact_u=k == 0)
 
             for name, entry in self._entries.items():
-                # One task, or a scope of its own for a solver that records its tasks.
-                with solver_step(entry.solver, seq.read()):
-                    entry_seq = scope_token()
-                    with warp_task(entry_seq.rw()):
-                        self._apply_admm_force_inputs(entry, self._admm_buffers[name], dt)
+                with wt.Task(seq.read()):
+                    self._apply_admm_force_inputs(entry, self._admm_buffers[name], dt)
                     self._step_entry(entry, control, contacts, dt)
-                    with warp_task(entry_seq.rw()):
-                        buf = self._admm_buffers[name]
-                        if buf.body_qd_k is not None:
-                            wp.copy(buf.body_qd_k, entry.state_1.body_qd)
-                        if buf.particle_qd_k is not None:
-                            wp.copy(buf.particle_qd_k, entry.state_1.particle_qd)
-                        if buf.joint_qd_k is not None:
-                            wp.copy(buf.joint_qd_k, entry.state_1.joint_qd)
+                    buf = self._admm_buffers[name]
+                    if buf.body_qd_k is not None:
+                        wp.copy(buf.body_qd_k, entry.state_1.body_qd)
+                    if buf.particle_qd_k is not None:
+                        wp.copy(buf.particle_qd_k, entry.state_1.particle_qd)
+                    if buf.joint_qd_k is not None:
+                        wp.copy(buf.joint_qd_k, entry.state_1.joint_qd)
 
-            with warp_task(seq.rw()):
+            with wt.Task(seq.rw()):
                 self._update_admm_dual(k, dt)
 
     def _refresh_collision_contact_groups(self, state_in: State) -> None:

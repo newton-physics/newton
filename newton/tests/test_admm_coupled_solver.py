@@ -883,7 +883,7 @@ class TestAdmmGraphCapture(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(q)))
 
     @unittest.skipUnless(wp.is_cuda_available(), "Recording tasks requires CUDA")
-    @unittest.skipUnless(hasattr(wp, "ScopedTaskGroup"), "Requires Warp task groups")
+    @requires("warp.tasks")
     def test_step_recorded_in_task_group_matches_sequential_step(self):
         device = "cuda:0"
         dt = 1.0 / 120.0
@@ -946,14 +946,14 @@ class TestAdmmGraphCapture(unittest.TestCase):
         self.assertTrue(solver.records_tasks)
         groups = []  # whether each task group opened during the step was recording
 
-        class spy(wp.ScopedTaskGroup):
+        class spy(wp.tasks.TaskGroup):
             def __enter__(self):
                 group = super().__enter__()
                 groups.append(group.recording)
                 return group
 
         with wp.ScopedDevice(device):
-            with unittest.mock.patch.object(wp, "ScopedTaskGroup", spy):
+            with unittest.mock.patch.object(wp.tasks, "TaskGroup", spy):
                 with wp.ScopedCapture() as capture:
                     solver.step(state_in, state_out, control, contacts=None, dt=dt)
             wp.capture_launch(capture.graph)
@@ -963,16 +963,18 @@ class TestAdmmGraphCapture(unittest.TestCase):
         np.testing.assert_array_equal(state_out.body_q.numpy(), expected_q)
         np.testing.assert_array_equal(state_out.body_qd.numpy(), expected_qd)
 
-        # Opted out, the recorded step opens no group and is the sequential one.
+        # Opting out must keep the solver's tasks out of the caller's recording group.
         solver, state_in, state_out, control = warmed_up()
         solver.records_tasks = False
-        groups.clear()
         with wp.ScopedDevice(device):
-            with unittest.mock.patch.object(wp, "ScopedTaskGroup", spy):
-                with wp.ScopedCapture() as capture:
-                    solver.step(state_in, state_out, control, contacts=None, dt=dt)
+            with wp.ScopedCapture() as capture, wp.tasks.TaskGroup():
+                solver.step(state_in, state_out, control, contacts=None, dt=dt)
+                after_step = wp.capture_get_dependencies()
+                self.assertTrue(after_step)
+                with wp.tasks.Task():
+                    # A token-free caller task must still wait for the sequential step.
+                    self.assertEqual(wp.capture_get_dependencies(), after_step)
             wp.capture_launch(capture.graph)
-        self.assertFalse(groups)
 
         np.testing.assert_array_equal(state_out.body_q.numpy(), expected_q)
         np.testing.assert_array_equal(state_out.body_qd.numpy(), expected_qd)
