@@ -809,6 +809,9 @@ def parse_mjcf(
             See :ref:`custom_attributes` for details on custom attributes. If False (default), position/velocity
             actuators use :attr:`~newton.solvers.SolverMuJoCo.CtrlSource.JOINT_TARGET` mode where control comes
             from :attr:`newton.Control.joint_target_q` and :attr:`newton.Control.joint_target_qd`.
+            When multiple position actuators share one joint target, the last supplies both gains.
+            A velocity actuator takes precedence for damping regardless of order. Use ``ctrl_direct=True``
+            to keep independent actuator controls in MuJoCo.
             A scalar ``gear`` on a one-DOF (hinge or slide) position/velocity actuator is folded into the
             joint-target drive, so the targets stay in joint units: the actuator is imported with unit gear, ``kp``,
             ``kv``, ``damping`` and ``armature`` are scaled by ``gear**2``, ``forcerange`` by ``gear`` and ``ctrlrange``
@@ -4517,7 +4520,7 @@ def parse_mjcf(
                             # overwriting it with this position actuator's kv, since the velocity actuator's
                             # kv takes precedence for velocity control.
                             builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION_VELOCITY)
-                        elif current_mode == int(JointTargetMode.NONE):
+                        elif current_mode in (int(JointTargetMode.NONE), int(JointTargetMode.POSITION)):
                             builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION)
                             builder.joint_target_kd[dof_idx] = kv
 

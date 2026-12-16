@@ -11566,6 +11566,15 @@ class TestMjcfPositionDampratioParsing(unittest.TestCase):
         builder.add_mjcf(cls.MJCF, ctrl_direct=True)
         cls.model = builder.finalize()
 
+    def test_last_position_drive_sets_both_joint_gains(self):
+        """Keep the last position actuator's gains together unless a velocity actuator owns damping."""
+        for velocity, expected_kd in (("", 3.0), ('<velocity joint="j1" kv="7"/>', 7.0)):
+            with self.subTest(velocity=velocity):
+                builder = newton.ModelBuilder()
+                builder.add_mjcf(self.MJCF.replace("<actuator>", f"<actuator>{velocity}"))
+                self.assertEqual(builder.joint_target_ke[-1], 50.0)
+                self.assertEqual(builder.joint_target_kd[-1], expected_kd)
+
     def test_dampratio_encoded_in_biasprm(self):
         """dampratio should be stored as unresolved biasprm[2] > 0."""
         biasprm = self.model.mujoco.actuator_biasprm.numpy()
