@@ -892,6 +892,16 @@ def update_joint_primitives_kernel(
     tangents[joint] = tangent
 
 
+@wp.func
+def project_limit_reactions(multipliers: wp.vec2, rhos: wp.vec2, gaps: wp.vec2) -> wp.vec2:
+    """Project each bound independently, including iterates just inside the interval."""
+    reactions = wp.vec2(0.0)
+    for side in range(2):
+        if rhos[side] > 0.0 and gaps[side] > -MAXVAL:
+            reactions[side] = wp.max(0.0, multipliers[side] + rhos[side] * gaps[side])
+    return reactions
+
+
 @wp.kernel
 def eval_affine_joints_kernel(
     x: wp.array[wp.vec3],
@@ -937,8 +947,7 @@ def eval_affine_joints_kernel(
     pair_hessians: wp.array[wp.vec4],
     pair_residuals: wp.array[wp.vec3],
     limit_errors: wp.array[wp.vec2],
-    limit_rhos: wp.array[float],
-    limit_stiffnesses: wp.array[float],
+    limit_rhos: wp.array[wp.vec2],
     rhs: wp.array[wp.vec3],
     hessian_diag: wp.array[wp.mat33],
 ):
@@ -987,8 +996,8 @@ def eval_affine_joints_kernel(
         qd_end = joint_qd_start[joint + 1]
     for dof in range(qd_start, qd_end):
         limit_errors[dof] = wp.vec2(-MAXVAL, -MAXVAL)
-        limit_rhos[dof] = 0.0
-        limit_stiffnesses[dof] = 0.0
+        if assemble:
+            limit_rhos[dof] = wp.vec2(0.0)
     if not enabled or (primitive.pair_count == 0 and coordinate_count == 0):
         # Clear both count and cached Hessians so PCG cannot reuse an inactive joint.
         tangents[joint] = tangent
@@ -1208,7 +1217,13 @@ def eval_affine_joints_kernel(
                     lower_gap = (lower - coordinate) / scale
                 if upper < MAXVAL:
                     upper_gap = (coordinate - upper) / scale
-            limit_errors[dof] = wp.vec2(lower_gap, upper_gap)
+            gaps = wp.vec2(lower_gap, upper_gap)
+            limit_errors[dof] = gaps
+            if not assemble:
+                # Use the active set and metric from the solve. A newly
+                # crossed bound has not yet resisted the load, so feeding its
+                # free displacement into the multiplier would overshoot.
+                continue
             if kind == JointType.PRISMATIC or kind == JointType.REVOLUTE or kind == JointType.D6:
                 target = float(0.0)
                 target_velocity = float(0.0)
@@ -1255,35 +1270,30 @@ def eval_affine_joints_kernel(
                 body_flags,
             )
             base_stiffness = effective_mass * stiffness_ratio * inv_dt_sq
-            active_limit = lower_gap >= 0.0 or upper_gap >= 0.0
-            stiffness = base_stiffness if active_limit else 0.0
-            support = rho_scale * effective_mass * inv_dt_sq
-            rho = support if active_limit else 0.0
-            if rho_scale > 0.0 and active_limit:
-                stiffness += rho
-            limit_rhos[dof] = rho
-            limit_stiffnesses[dof] = stiffness if active_limit else 0.0
-            lower_multiplier = float(0.0)
-            upper_multiplier = float(0.0)
-            lambda_pair = limit_multipliers[dof]
-            if rho_scale > 0.0:
-                if lower_gap >= 0.0:
-                    lower_multiplier = lambda_pair[0]
-                if upper_gap >= 0.0:
-                    upper_multiplier = lambda_pair[1]
+            rho = rho_scale * effective_mass * inv_dt_sq
+            reactions = project_limit_reactions(limit_multipliers[dof], wp.vec2(rho), gaps)
             if (
                 error == 0.0
-                and lower_multiplier == 0.0
-                and upper_multiplier == 0.0
+                and reactions[0] == 0.0
+                and reactions[1] == 0.0
                 and drive_effort == 0.0
                 and drive_tangent == 0.0
             ):
                 continue
+            # The base penalty follows the gap. The AL tangent follows the
+            # projected reaction, which can persist after crossing the bound.
+            stiffness = base_stiffness if lower_gap >= 0.0 or upper_gap >= 0.0 else 0.0
+            active_rhos = wp.vec2(0.0)
+            for side in range(2):
+                if reactions[side] > 0.0:
+                    stiffness += rho
+                    active_rhos[side] = rho
+            limit_rhos[dof] = active_rhos
             if translation_weight == 0.0:
                 tangent.direction_mask = tangent.direction_mask | (1 << tangent.pair_count)
             # The pair has unit normal (and a 1 m angular lever): J_q = scale J_pair.
             # Preserve the authored N/m or N*m/rad gain through both mappings.
-            force += (lower_multiplier - upper_multiplier - stiffness * error + scale * drive_effort) * plane_normal
+            force += (reactions[0] - reactions[1] - base_stiffness * error + scale * drive_effort) * plane_normal
             stiffness += scale * scale * drive_tangent
             pair_residuals[slot] = wp.vec3(0.0)
         tangent.pair_count += 1
@@ -1340,8 +1350,7 @@ def update_affine_joint_multipliers_kernel(
     primitives: wp.array[AffineJointPrimitives],
     pair_residuals: wp.array[wp.vec3],
     limit_errors: wp.array[wp.vec2],
-    limit_rhos: wp.array[float],
-    limit_stiffnesses: wp.array[float],
+    limit_rhos: wp.array[wp.vec2],
     rho_scale: float,
     inv_dt_sq: float,
     pair_multipliers: wp.array[wp.vec3],
@@ -1380,19 +1389,7 @@ def update_affine_joint_multipliers_kernel(
         else:
             pair_multipliers[slot_start + index] = wp.vec3(0.0)
     for dof in range(qd_start, qd_end):
-        gaps = limit_errors[dof]
-        multipliers = limit_multipliers[dof]
-        rho = limit_rhos[dof]
-        stiffness = limit_stiffnesses[dof]
-        if gaps[0] < 0.0 or stiffness <= 0.0 or rho <= 0.0:
-            multipliers[0] = 0.0
-        else:
-            multipliers[0] = wp.max(0.0, multipliers[0] + rho * gaps[0])
-        if gaps[1] < 0.0 or stiffness <= 0.0 or rho <= 0.0:
-            multipliers[1] = 0.0
-        else:
-            multipliers[1] = wp.max(0.0, multipliers[1] + rho * gaps[1])
-        limit_multipliers[dof] = multipliers
+        limit_multipliers[dof] = project_limit_reactions(limit_multipliers[dof], limit_rhos[dof], limit_errors[dof])
 
 
 @wp.kernel
@@ -1472,8 +1469,7 @@ def init_joint_primitives(affine: "AffineBody") -> None:
     affine._joint_pair_residuals = wp.zeros(pair_capacity, dtype=wp.vec3, device=model.device)
     affine._joint_limit_multipliers = wp.zeros(model.joint_dof_count, dtype=wp.vec2, device=model.device)
     affine._joint_limit_errors = wp.zeros(model.joint_dof_count, dtype=wp.vec2, device=model.device)
-    affine._joint_limit_rhos = wp.zeros(model.joint_dof_count, dtype=float, device=model.device)
-    affine._joint_limit_stiffnesses = wp.zeros(model.joint_dof_count, dtype=float, device=model.device)
+    affine._joint_limit_rhos = wp.zeros(model.joint_dof_count, dtype=wp.vec2, device=model.device)
     update_joint_primitives(affine)
 
 
@@ -1687,7 +1683,6 @@ class AffineBody:
                 self._joint_pair_residuals,
                 self._joint_limit_errors,
                 self._joint_limit_rhos,
-                self._joint_limit_stiffnesses,
                 rhs,
                 hessian_diag,
             ],
@@ -1713,7 +1708,6 @@ class AffineBody:
                 self._joint_pair_residuals,
                 self._joint_limit_errors,
                 self._joint_limit_rhos,
-                self._joint_limit_stiffnesses,
                 rho_scale,
                 1.0 / (dt * dt),
             ],

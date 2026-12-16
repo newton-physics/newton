@@ -2244,6 +2244,55 @@ def test_affine_joint_limits(test, device):
             test.assertGreater(np.linalg.norm(force[4 * child]), 0.0)
 
 
+def test_affine_loaded_joint_limits(test, device):
+    """Upper and lower reactions must converge even when an iterate crosses back inside."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    axis = builder.JointDofConfig(axis=(1.0, 0.0, 0.0), limit_lower=-0.01, limit_upper=0.01)
+    joint = builder.add_joint_d6(-1, body, linear_axes=[axis])
+    builder.add_articulation([joint])
+    free_body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    distance = builder.add_joint_distance(-1, free_body, min_distance=-1.0, max_distance=-1.0)
+    builder.add_articulation([distance])
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(
+        model,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+        config=newton.solvers.SolverStyle3D.Config(joint_stiffness_ratio=1.0),
+    )
+    state, out = model.state(), model.state()
+    # Without a limit, the load moves the body 2 cm. A unit penalty alone
+    # halves the 1 cm overshoot, while AL drives it to zero.
+    for sign in (-1.0, 1.0):
+        state.body_f.fill_(wp.spatial_vector(200.0 * sign, 0.0, 0.0, 0.0, 0.0, 0.0))
+        for rho, expected in ((0.0, 0.015), (10.0, 0.01)):
+            solver.config.augmented_lagrangian_rho_scale = rho
+            for iterations in (8, 9):
+                with test.subTest(sign=sign, rho=rho, iterations=iterations):
+                    solver.config.iterations = iterations
+                    solver.step(state, out, None, None, 0.01)
+                    # Negative distance bounds must never feed back an AL reaction.
+                    np.testing.assert_allclose(out.body_q.numpy()[:, 0], [sign * expected, sign * 0.02], atol=1e-6)
+
+    # A unit upper reaction with rho = 100 N/m survives 2 mm of
+    # inward motion. Its force and tangent disappear together at zero.
+    affine = solver._affine_body
+    affine.begin_augmented_lagrangian()
+    positions = wp.zeros(4 * model.body_count, dtype=wp.vec3, device=device)
+    rhs = wp.zeros_like(positions)
+    diagonal = wp.zeros(len(positions), dtype=wp.mat33, device=device)
+    for x, force, stiffness in ((0.02, -1.0, 100.0), (0.008, -0.8, 100.0), (0.0, 0.0, 0.0)):
+        state.body_q.fill_(wp.transform((x, 0.0, 0.0), wp.quat_identity()))
+        affine.to_internal_state(state, positions, wp.zeros_like(positions), 0.1)
+        rhs.zero_()
+        diagonal.zero_()
+        affine.eval_joints(positions, positions, rhs, diagonal, 0.0, 0.1, rho_scale=1.0)
+        test.assertAlmostEqual(float(rhs.numpy()[0, 0]), force, delta=1e-6)
+        test.assertAlmostEqual(float(diagonal.numpy()[0, 0, 0]), stiffness, delta=1e-4)
+        affine.update_joint_multipliers(0.1, rho_scale=1.0)
+        test.assertAlmostEqual(float(affine._joint_limit_multipliers.numpy()[0, 1]), -force, delta=1e-6)
+
+
 def test_affine_augmented_lagrangian_multipliers(test, device):
     """Apply SO(3) and point-pair AL multipliers on the next inner solve."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2972,6 +3021,14 @@ add_function_test(
     check_output=False,
 )
 
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_loaded_joint_limits",
+    test_affine_loaded_joint_limits,
+    devices=devices,
+    check_output=False,
+)
 
 add_function_test(
     TestSolverStyle3D,

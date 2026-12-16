@@ -267,10 +267,16 @@ only user-facing penalty controls. The solver derives each row's AL metric
 ``Config.augmented_lagrangian_rho_scale``. The scale defaults to ``10`` and must
 be finite and nonnegative. A zero scale disables both augmented curvature and
 multiplier updates. A positive scale adds augmented curvature even when the
-corresponding stiffness ratio is zero. Each nonlinear iteration updates the
-multiplier with ``lambda <- lambda + rho * C``. The same formulation applies to
-structural point, line, and plane rows and active coordinate limits. Motor
-drives and armature remain independent.
+corresponding stiffness ratio is zero. Between nonlinear iterations, structural
+rows use the update ``lambda <- lambda + rho * C``.
+
+Each lower and upper coordinate limit uses a signed gap that is positive
+outside the allowed interval. Its reaction is ``max(0, lambda + rho * gap)``.
+The solver uses this projection to update the multiplier and adds AL
+curvature only while the reaction is positive. A newly crossed bound first
+participates in the next solve. Its multiplier then uses the gap after
+that solve. The base penalty depends on the gap alone. Motor drives and
+armature remain independent.
 
 For thin bodies with a singular COM second moment, the joint penalty and
 AL terms use the mean second moment :math:`\mathrm{tr}(I)/6` along null
