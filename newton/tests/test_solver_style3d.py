@@ -1120,8 +1120,13 @@ def test_rigid_contact_linear_system(test, device):
     config = newton.solvers.SolverStyle3D.Config(
         iterations=1, linear_iterations=0, affine_rigidity_ratio=0.0, augmented_lagrangian_rho_scale=0.0
     )
+    # Two contacts scatter into the same rows. Fix the accumulation order
+    # so the export and in-place checks can still require bitwise equality.
     solver = newton.solvers.SolverStyle3D(
-        model, config=config, dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY
+        model,
+        config=config,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
     )
     state_in, state_out = model.state(), model.state()
     contacts = newton.Contacts(
@@ -1257,12 +1262,14 @@ def test_rigid_contact_linear_system(test, device):
             expected[:active_size] += corrected
             np.testing.assert_allclose(solver._x.numpy().reshape(-1), expected, atol=3e-6)
             if mode == "prescribed_slip":
-                solved_q, solved_qd = state_out.body_q.numpy(), state_out.body_qd.numpy()
-                rhs_before_export = solver._rhs.numpy()
-                diagonal_before_export = solver._A_diag.numpy()
+                solved_q = state_out.body_q.numpy().copy()
+                solved_qd = state_out.body_qd.numpy().copy()
+                rhs_before_export = solver._rhs.numpy().copy()
+                diagonal_before_export = solver._A_diag.numpy().copy()
                 config.iterations = 3
                 solver.step(state_in, state_out, None, contacts, dt)
-                final_q, final_qd = state_out.body_q.numpy(), state_out.body_qd.numpy()
+                final_q = state_out.body_q.numpy().copy()
+                final_qd = state_out.body_qd.numpy().copy()
                 solver.step(state_in, state_out, None, contacts, dt, observables=observables)
                 np.testing.assert_array_equal(state_out.body_q.numpy(), final_q)
                 np.testing.assert_array_equal(state_out.body_qd.numpy(), final_qd)
@@ -1290,7 +1297,7 @@ def test_rigid_contact_linear_system(test, device):
                     )
                 inplace = model.state()
                 inplace.assign(state_in)
-                final_forces = observables.contact_f.numpy()
+                final_forces = observables.contact_f.numpy().copy()
                 solver.step(inplace, inplace, None, contacts, dt, observables=observables)
                 np.testing.assert_array_equal(inplace.body_q.numpy(), final_q)
                 np.testing.assert_array_equal(inplace.body_qd.numpy(), final_qd)
@@ -1616,9 +1623,10 @@ def test_deformable_contact_observables(test, device):
             contacts.soft_contact_body_pos.fill_(point)
             state_out.body_q.fill_(wp.transform((0.1, 0.0, 0.005), wp.quat_identity()))
             solver.step(state_in, state_out, None, contacts, dt)
-            expected_q, expected_qd = state_out.particle_q.numpy(), state_out.particle_qd.numpy()
-            expected_rhs = solver._rhs.numpy()
-            expected_hessian = solver.collision.contact_hessian_diags.numpy()
+            expected_q = state_out.particle_q.numpy().copy()
+            expected_qd = state_out.particle_qd.numpy().copy()
+            expected_rhs = solver._rhs.numpy().copy()
+            expected_hessian = solver.collision.contact_hessian_diags.numpy().copy()
             observables.contact_f.fill_(wp.spatial_vector(17.0))
             solver.step(state_in, state_out, None, contacts, dt, observables=observables)
             np.testing.assert_array_equal(state_out.particle_q.numpy(), expected_q)
