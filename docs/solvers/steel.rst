@@ -224,6 +224,14 @@ the velocity-derived gap. Larger authored gaps still apply. Steel then
 filters the reported contacts with ``contact_gap_gate``. A small fixed gate
 can discard contacts needed to stop fast bodies before impact.
 
+To keep normal response while reducing friction work on separated pairs,
+set ``contact_friction_gap_max``. For example, with point friction and a limit
+of ``0.002`` m, contacts more than 2 mm apart get only a normal row. When
+Steel reuses rows across substeps, a gap that closes during the step can
+delay friction until Steel rebuilds the rows. Check sliding and settling
+at the intended step size. The default ``None`` applies no distance limit
+to friction.
+
 For large piles of free bodies with point friction (``friction_anchor_beta=0.0``),
 ``contact_gap_gate="adaptive"`` can reduce work when collision detection reports
 many separated pairs. Each step Steel estimates surface travel from current
