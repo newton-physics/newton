@@ -4537,8 +4537,46 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
         with mock.patch.object(source, "step", side_effect=fail_correction):
             with self.assertRaisesRegex(RuntimeError, "source correction failed"):
                 coupled.step(state, output, None, None, dt=0.5)
+        self.assertFalse(coupled.entry_output_state_valid())
+        self.assertIs(coupled.entry_state("src"), coupled.entry_state("src", phase="input"))
         coupled.step(state, output, None, None, dt=0.5)
+        self.assertTrue(coupled.entry_output_state_valid())
         np.testing.assert_allclose(source.input_particle_f[-3][0], [0.0, 5.25, 0.0])
+
+    def test_correct_source_retry_preserves_collision_cadence(self):
+        """Retry cached and fresh steps without advancing the collision provider twice."""
+        pipeline = _FakeProxyCollisionPipeline(self.model.device)
+        proxy = SolverCoupledProxy.Proxy(
+            "src", "dst", particles=[0], collision_pipeline=lambda view: pipeline, collide_interval=2
+        )
+        coupled = SolverCoupledProxy(
+            model=self.model,
+            entries=[
+                SolverCoupled.Entry("src", _ParticleForceRecordingSolver, particles=[0]),
+                SolverCoupled.Entry("dst", _ZeroingProxyParticleHookSolver, particles=[1]),
+            ],
+            coupling=SolverCoupledProxy.Config(proxies=[proxy], correct_source=True),
+        )
+        state, output = self.model.state(), self.model.state()
+        source = coupled.solver("src")
+        step = source.step
+
+        def fail_replay(*args, **kwargs):
+            if len(source.input_particle_f) > before:
+                raise RuntimeError("replay failed")
+            step(*args, **kwargs)
+
+        coupled.step(state, output, None, None, dt=0.5)
+        for counter in (1, 2):
+            before = len(source.input_particle_f)
+            with mock.patch.object(source, "step", side_effect=fail_replay):
+                with self.assertRaisesRegex(RuntimeError, "replay failed"):
+                    coupled.step(state, output, None, None, dt=0.5)
+            self.assertEqual(coupled.get_proxy_collision_state(), {("src", "dst"): counter})
+            self.assertEqual(pipeline.collide_calls, counter)
+            coupled.step(state, output, None, None, dt=0.5)
+            self.assertEqual(coupled.get_proxy_collision_state(), {("src", "dst"): counter + 1})
+            self.assertEqual(pipeline.collide_calls, counter)
 
     def test_correct_source_rejects_unsupported_mappings(self):
         """Only one direction of lagged particle feedback can be replayed."""

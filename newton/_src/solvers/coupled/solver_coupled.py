@@ -3019,6 +3019,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
         """
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
+        # The entries reuse their output buffers while computing this step.
+        # Only publish them after a successful reconciliation.
+        self._entry_output_state_valid = False
         self._distribute_state(state_in, dt=dt)
         self._active_observables = observables
         try:

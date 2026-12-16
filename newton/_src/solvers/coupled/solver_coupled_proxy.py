@@ -91,6 +91,7 @@ class _ProxyCollisionConfig:
     pipeline: object | None = None
     contacts: Contacts | None = None
     collide_counter: int = 0
+    refresh_pending: bool = False
 
 
 class _ProxyMode(IntEnum):
@@ -1042,9 +1043,13 @@ class SolverCoupledProxy(SolverCoupled):
             return config.contacts, False
 
         contacts_freshly_detected = config.collide_counter % config.collide_interval == 0
-        if contacts_freshly_detected:
+        if contacts_freshly_detected and not config.refresh_pending:
             config.pipeline.collide(state, config.contacts)
-        config.collide_counter += 1
+            # The provider may already have advanced contact-matching history.
+            # Keep this detection for an identical retry if source replay fails.
+            config.refresh_pending = self._coupling.correct_source
+        if not self._coupling.correct_source:
+            config.collide_counter += 1
         return config.contacts, contacts_freshly_detected
 
     def get_proxy_contacts(self, source: str, destination: str) -> Contacts | None:
@@ -1062,6 +1067,7 @@ class SolverCoupledProxy(SolverCoupled):
             config = self._proxy_collision_configs.get(key)
             if config is not None:
                 config.collide_counter = int(collide_counter)
+                config.refresh_pending = False
 
     def _after_entry_states_created(self) -> None:
         super()._after_entry_states_created()
@@ -1153,6 +1159,7 @@ class SolverCoupledProxy(SolverCoupled):
                     )
 
         for config in self._proxy_collision_configs.values():
+            config.refresh_pending = False
             if world_mask is None:
                 config.collide_counter = 0
             if config.pipeline is not None:
@@ -1383,6 +1390,9 @@ class SolverCoupledProxy(SolverCoupled):
                 self._step_proxy(state_in, control, contacts, dt, iteration_restart=k > 0)
             if self._coupling.correct_source:
                 self._step_proxy(state_in, control, contacts, dt, source_only=True)
+                for config in self._proxy_collision_configs.values():
+                    config.collide_counter += 1
+                    config.refresh_pending = False
         except Exception:
             if self._coupling.correct_source:
                 for proxy in self._proxy_particle_mappings:
