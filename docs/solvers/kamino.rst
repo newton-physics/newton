@@ -626,6 +626,20 @@ mode requires derivative gain, while position-based modes require proportional
 or derivative gain. Coulomb friction supports all non-free joint types, while
 joint dynamics and implicit PD support revolute, prismatic, and D6 joints.
 
+On revolute joints, the experimental per-DoF ``joint_friction_load`` model
+attribute [m], registered by
+:meth:`~newton.solvers.SolverKamino.register_custom_attributes`, makes the
+Coulomb friction bound grow with the pin's radial load, as for a pin of radius
+``r`` turning in a bushing with friction coefficient ``mu``
+(``joint_friction_load = mu * r``). The bound of a step adds
+``joint_friction_load`` times the joint's reaction force normal to its axis in
+the previous step, capped at ``joint_friction_radial_force_limit`` [N]. A
+positive value creates the friction constraint even without
+:attr:`~newton.Model.joint_friction`. PADMM and SCC support it; LOX rejects a
+nonzero value. This bearing model is separate from SolverSteel's
+``steel:joint_friction_load_coefficient``, and neither solver reads the other's
+attribute.
+
 The forward-kinematics solver still partitions each joint as entirely passive
 or entirely actuated. Different non-passive target modes are allowed within a
 joint, but mixing passive and actuated DoFs within one joint is not yet

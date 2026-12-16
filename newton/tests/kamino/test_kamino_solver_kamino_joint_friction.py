@@ -803,11 +803,19 @@ class TestSolverKaminoJointFrictionLoad(NewtonTestCase):
         self.assertTrue(np.all(velocities > 0.0))
         np.testing.assert_allclose(friction_torques[:, 0], -bound, atol=1.0e-2, rtol=0.0)
 
-    def test_friction_load_needs_a_friction_constraint(self):
-        """Reject a positive load coefficient when the joint has no friction constraint."""
-        model = _build_loaded_pin(0.0, 0.1)
-        with self.assertRaisesRegex(ValueError, "joint_friction_load"):
-            SolverKamino(model, make_padmm_dense_config())
+    def test_friction_load_alone_creates_the_friction_constraint(self):
+        """A load coefficient without base friction bounds the torque by the load term alone."""
+        friction_load = 0.1
+        bound = friction_load * _BODY_MASS * 9.81
+        model = _build_loaded_pin(0.0, friction_load)
+        solver = SolverKamino(model, make_padmm_dense_config())
+        state = _initialize_state(model)
+        state, *_ = _rollout(solver, model, state, steps=5, dt=DT, joint_force=0.0)
+        state, _, velocities, _ = _rollout(solver, model, state, steps=5, dt=DT, joint_force=0.5 * bound)
+        np.testing.assert_allclose(velocities, 0.0, atol=1.0e-6)
+        _, _, velocities, friction_torques = _rollout(solver, model, state, steps=5, dt=DT, joint_force=bound + 0.2)
+        self.assertTrue(np.all(velocities > 0.0))
+        np.testing.assert_allclose(friction_torques[:, 0], -bound, atol=1.0e-2, rtol=0.0)
 
     def test_friction_load_rejects_negative_and_nonfinite_coefficients(self):
         """Only finite, non-negative coefficients can contribute to the torque bound."""
@@ -835,6 +843,20 @@ class TestSolverKaminoJointFrictionLoad(NewtonTestCase):
         SolverKamino(_build_loaded_pin(0.1, 0.0), config)
         with self.assertRaisesRegex(ValueError, r"LOX.*joint_friction_load"):
             SolverKamino(_build_loaded_pin(0.1, 0.1), config)
+
+    def test_runtime_friction_load_edits_are_validated(self):
+        """notify_model_changed refuses invalid values and a load on a DoF built without a friction row."""
+        model = _build_loaded_pin(0.1, 0.1)
+        solver = SolverKamino(model, make_padmm_dense_config())
+        model.joint_friction_load.assign([-0.1])
+        with self.assertRaisesRegex(ValueError, r"joint_friction_load.*finite and non-negative"):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+
+        model = _build_loaded_pin(0.0, 0.0)
+        solver = SolverKamino(model, make_padmm_dense_config())
+        model.joint_friction_load.assign([0.1])
+        with self.assertRaises(RuntimeError):
+            solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
 
 if __name__ == "__main__":

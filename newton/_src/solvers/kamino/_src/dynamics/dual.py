@@ -61,7 +61,6 @@ import warp as wp
 from .....core.types import override
 from ...config import ConfigBase, ConstrainedDynamicsConfig, ConstraintStabilizationConfig
 from ..core.data import DataKamino
-from ..core.joints import JointDoFType
 from ..core.math import FLOAT32_EPS, compute_gyroscopic_torque
 from ..core.model import ModelKamino
 from ..core.size import SizeKamino
@@ -672,7 +671,6 @@ def _build_joint_friction_bounds(
     model_joints_f_j: wp.array[wp.float32],
     model_joints_f_load_j: wp.array[wp.float32],
     model_joints_f_load_force_max_j: wp.array[wp.float32],
-    model_joints_dof_type: wp.array[wp.int32],
     model_joints_kinematic_cts_offset: wp.array[wp.int32],
     data_joints_lambda_kin_j: wp.array[wp.float32],
     # Outputs:
@@ -681,9 +679,9 @@ def _build_joint_friction_bounds(
 ):
     """Build per-row Coulomb joint friction impulse bounds.
 
-    A revolute joint's bound adds its load-dependent friction times the radial force of the step
-    before, its kinematic constraint forces along the two axes normal to the rotation axis, capped at
-    the DoF's radial force limit.
+    A DoF with load-dependent friction ``f_load_j`` adds it times the joint's radial force of the
+    previous step, capped at ``f_load_force_max_j``. Only revolute DoFs set ``f_load_j``; their
+    kinematic rows 1 and 2 hold the reaction forces normal to the rotation axis (joint-frame Y, Z).
     """
     jid = wp.tid()
     wid = model_joints_wid[jid]
@@ -698,7 +696,7 @@ def _build_joint_friction_bounds(
         dof = dof_start + axis
         friction = model_joints_f_j[dof]
         load_coefficient = model_joints_f_load_j[dof]
-        if load_coefficient != 0.0 and model_joints_dof_type[jid] == JointDoFType.REVOLUTE:
+        if load_coefficient > 0.0:
             kin = model_joints_kinematic_cts_offset[jid]
             radial_y = data_joints_lambda_kin_j[kin + 1]
             radial_z = data_joints_lambda_kin_j[kin + 2]
@@ -1967,7 +1965,6 @@ class DualProblem:
                         model.joints.f_j,
                         model.joints.f_load_j,
                         model.joints.f_load_force_max_j,
-                        model.joints.dof_type,
                         model.joints.kinematic_cts_offset,
                         data.joints.lambda_kin_j,
                         # Outputs:

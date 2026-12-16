@@ -1378,6 +1378,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             flags: Bitmask of :class:`~newton.ModelFlags` or custom ``int`` bits indicating which properties changed.
         """
         self._validate_rod_joint_properties(flags)
+        self._validate_joint_friction_load(flags)
         self._validate_structural_invariants(flags)
         self._solver_kamino.validate_model_changed(flags)
 
@@ -1529,13 +1530,30 @@ class SolverKamino(SolverBase, CouplingInterface):
         - ``joint_lambdas_f``: joint Coulomb friction forces, one entry per joint DoF.
         - ``joint_lambdas_tau``: effort-limited actuator forces, one entry per joint DoF.
 
-        This method also registers ``joint_friction_load`` on the model. For PADMM and SCC,
-        a revolute DoF with positive :attr:`~newton.Model.joint_friction` can use this coefficient
-        [m] to add the previous step's radial pin force times the coefficient to its Coulomb
-        friction torque bound. The coefficient must be finite and non-negative, and defaults
-        to zero, which leaves the bound unchanged. LOX only accepts the default zero coefficient.
-        ``joint_friction_radial_force_limit`` caps the radial force [N] used in this
-        calculation; it must be positive and defaults to infinity (no cap).
+        This method also registers two per-DoF model attributes for load-dependent Coulomb
+        friction on revolute joints, which the PADMM and SCC backends support:
+
+        - ``joint_friction_load`` [m], default ``0``: friction torque per unit radial force,
+          e.g. ``mu * r`` for a pin of radius ``r`` turning in a bushing with friction
+          coefficient ``mu``. It must be finite and nonnegative. A step's friction bound is
+          ``joint_friction + joint_friction_load * min(F_r, joint_friction_radial_force_limit)``,
+          where ``F_r`` is the magnitude of the joint's reaction force normal to its axis in the
+          previous step. Axial force and bending moments do not contribute. A positive value
+          creates the friction constraint even when :attr:`~newton.Model.joint_friction` is zero.
+        - ``joint_friction_radial_force_limit`` [N], default ``inf``: largest radial force that
+          ``joint_friction_load`` multiplies. It must be positive.
+
+        This is a bearing model with a coefficient in meters, separate from
+        ``steel:joint_friction_load_coefficient`` of :class:`~newton.solvers.SolverSteel`, which
+        follows the PhysX articulation law ``c (|F| + |T|)`` over the full transmitted force and
+        torque; each solver reads only its own attribute. Importers do not read these attributes;
+        assign them on the finalized model. The LOX backend only accepts a zero
+        ``joint_friction_load``.
+
+        .. experimental::
+
+            ``joint_friction_load``, ``joint_friction_radial_force_limit`` and their load law may
+            change without the normal deprecation period.
 
         Args:
             builder: The model builder to register the custom attributes to.
@@ -1695,8 +1713,7 @@ class SolverKamino(SolverBase, CouplingInterface):
             if len(unsupported_joint_types) > 0:
                 joint_desc = [f"{name} ({count} instances)" for name, count in unsupported_joint_types.items()]
                 unsupported_features.append("joint types: " + ", ".join(joint_desc))
-            if use_lox and hasattr(model, "joint_friction_load") and np.any(model.joint_friction_load.numpy() != 0.0):
-                unsupported_features.append("LOX with nonzero joint_friction_load (supported by PADMM and SCC)")
+            unsupported_features.extend(SolverKamino._find_unsupported_joint_friction_load(model, use_lox))
 
         if not use_lox:
             singular_bodies = SolverKamino._find_unsupported_singular_inertia_bodies(model)
@@ -1731,6 +1748,30 @@ class SolverKamino(SolverBase, CouplingInterface):
         unsupported = SolverKamino._find_unsupported_rod_joint_properties(self.model, self._rod_joints)
         if len(unsupported) > 0:
             raise ValueError("SolverKamino does not support " + ", ".join(unsupported) + ".")
+
+    def _validate_joint_friction_load(self, flags: ModelFlags | int) -> None:
+        """Raise if a runtime edit sets load-dependent joint friction that Kamino cannot honor.
+
+        Raises:
+            ValueError: If ``joint_friction_load`` is invalid or unsupported by the backend.
+        """
+        if not flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES):
+            return
+        unsupported = SolverKamino._find_unsupported_joint_friction_load(
+            self.model, self._config.dynamics_solver == "lox"
+        )
+        if len(unsupported) > 0:
+            raise ValueError("SolverKamino does not support " + ", ".join(unsupported) + ".")
+        self._kamino.validate_joint_friction_load(self.model, self._model_kamino.joints.dof_type.numpy())
+
+    @staticmethod
+    def _find_unsupported_joint_friction_load(model: Model, use_lox: bool) -> list[str]:
+        """Finds load-dependent joint friction that the selected backend does not model."""
+        if not use_lox or not hasattr(model, "joint_friction_load") or model.joint_dof_count == 0:
+            return []
+        if np.any(model.joint_friction_load.numpy() != 0.0):
+            return ["LOX with nonzero joint_friction_load (supported by PADMM and SCC)"]
+        return []
 
     @staticmethod
     def _find_unsupported_rod_joint_properties(model: Model, rod_joints: np.ndarray) -> list[str]:

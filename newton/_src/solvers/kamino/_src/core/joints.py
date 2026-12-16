@@ -358,9 +358,9 @@ def _has_dynamic_cts(act_type: int, k_p: float, k_d: float, tau_max: float, arma
     return armature > 0.0 or damping > 0.0 or _has_unbounded_implicit_pd(act_type, k_p, k_d, tau_max)
 
 
-def _has_friction_cts(dof_type: JointDoFType, f_j: float) -> bool:
+def _has_friction_cts(dof_type: JointDoFType, f_j: float, f_load_j: float = 0.0) -> bool:
     """Returns whether an axis has a Coulomb-friction constraint row."""
-    return dof_type != JointDoFType.FREE and f_j > 0.0
+    return dof_type != JointDoFType.FREE and (f_j > 0.0 or f_load_j > 0.0)
 
 
 @wp.func
@@ -416,9 +416,12 @@ def has_rod_dynamic_cts_wp(k_p: float, k_d: float) -> bool:
 
 
 @wp.func
-def has_friction_cts_wp(dof_type: int, f_j: float) -> bool:
-    """Returns whether one joint DoF has a Coulomb-friction constraint row."""
-    return dof_type != JointDoFType.FREE and f_j > 0.0
+def has_friction_cts_wp(dof_type: int, f_j: float, f_load_j: float) -> bool:
+    """Returns whether one joint DoF has a Coulomb-friction constraint row.
+
+    A row exists when the DoF has constant friction ``f_j`` or load-dependent friction ``f_load_j``.
+    """
+    return dof_type != JointDoFType.FREE and (f_j > 0.0 or f_load_j > 0.0)
 
 
 class JointCorrectionMode(IntEnum):
@@ -1483,14 +1486,16 @@ class JointsModel:
 
     f_load_j: wp.array[wp.float32] | None = None
     """
-    Load-dependent Coulomb friction per joint DoF [m], i.e. friction torque per unit radial force
-    (e.g. ``mu * r`` for a pin in a bushing). Added to ``f_j`` using the previous step's radial force.
-    Only revolute DoFs with ``f_j > 0`` may set it. Shape: ``(sum_of_num_joint_dofs,)``.
+    Load-dependent Coulomb friction of each joint DoF [m], i.e. friction torque per unit radial
+    force (e.g. ``mu * r`` for a pin in a bushing). Its product with the radial constraint force of
+    the previous step is added to ``f_j``. Nonzero only on revolute DoFs.
+    Shape of ``(sum_of_num_joint_dofs,)``.
     """
 
     f_load_force_max_j: wp.array[wp.float32] | None = None
     """
-    Largest radial force [N] that ``f_load_j`` multiplies. Shape: ``(sum_of_num_joint_dofs,)``.
+    Largest radial force [N] that :attr:`f_load_j` multiplies; ``inf`` leaves it unbounded.
+    Shape of ``(sum_of_num_joint_dofs,)``.
     """
 
     k_p_j: wp.array[wp.float32] | None = None
