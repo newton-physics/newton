@@ -30,7 +30,7 @@ current viewer session, or a persistent artifact:
       - pyglet, imgui_bundle
     * - :class:`~newton.viewer.ViewerOptix`
       - Interactive path tracing on NVIDIA RTX GPUs
-      - DLSS Ray Reconstruction, frame capture, and MP4 recording
+      - DLSS Ray Reconstruction; frame capture
       - Warp OptiX (``uv sync --extra optix``)
     * - :class:`~newton.viewer.ViewerRTX`
       - Path-traced visualization on NVIDIA GPUs
@@ -591,12 +591,6 @@ Run an example with the ``optix`` viewer:
 .. code-block:: bash
 
     uv run --extra examples --extra optix -m newton.examples basic_shapes --viewer optix
-
-Press **R** to start an MP4 recording, or **Shift+R** to include the current
-viewer FPS in the upper-left corner. Press **T** to save the recording in
-``~/Videos/NewtonRecordings/``. The recorder targets 60 video frames per simulated
-second and repeats available frames to preserve the timeline when the encoder falls
-behind. Recording uses FFmpeg on PATH or the optional ``imageio-ffmpeg`` package.
 
 Or construct it directly, using your simulation's step size ``sim_dt``:
 

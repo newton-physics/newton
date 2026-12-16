@@ -18,7 +18,6 @@ from ..geometry.types import GeoType
 from .camera import Camera
 from .gui.viewer_gui import ViewerGui
 from .kernels import pack_rgb8_frame, update_shape_xforms
-from .optix_recording import LiveMp4Recorder
 from .picking import Picking
 from .viewer import Layer, ViewerBase, _normalize_geo_scale, _plane_dimensions
 
@@ -238,8 +237,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._overlay_depth_pbo = None
         self._overlay_depth_cuda = None
         self._overlay_depth_size = (0, 0)
-        # Shift+R includes the current viewer FPS in the recording.
-        self._recorder = LiveMp4Recorder()
         render_device = wp.get_device("cuda" if device is None else device)
         if _api is None and not render_device.is_cuda:
             raise ValueError("ViewerOptix requires a CUDA device.")
@@ -1092,18 +1089,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         if self.gui is not None and self.gui.should_ignore_keyboard_input():
             return
         key = self._presenter.pyglet.window.key if self._presenter is not None else None
-        if key is not None:
-            if symbol == key.R:
-                path = self._recorder.start(self.width, self.height, show_fps=bool(modifiers & key.MOD_SHIFT))
-                if path is not None:
-                    logger.info("Recording to %s (press T to stop)", path)
-                return
-            if symbol == key.T:
-                path = self._recorder.stop()
-                if path is not None:
-                    dropped = f" ({self._recorder.dropped} frames dropped)" if self._recorder.dropped else ""
-                    logger.info("Recording saved to %s%s", path, dropped)
-                return
         if self.gui is not None:
             if symbol in (key.SPACE, key.PERIOD, key.H, key.F, key.ESCAPE):
                 self.gui.handle_key_press(symbol, close_fn=self.close, modifiers=modifiers)
@@ -1124,12 +1109,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._has_rendered_frame = False
         self._rendered_output = None
         super()._on_resize(width, height)
-        if getattr(self, "_recorder", None) is not None and self._recorder.is_recording:
-            # The recording size is fixed at start; finalize the clip instead of dropping frames.
-            path = self._recorder.stop()
-            logger.warning("Recording stopped because the window was resized.")
-            if path is not None:
-                logger.info("Recording saved to %s", path)
         if hasattr(self, "camera"):
             self.camera.update_screen_size(width, height)
             self._camera_dirty = True
@@ -1361,11 +1340,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                 self._has_rendered_frame = False
                 return
         self._has_rendered_frame = True
-        if self._recorder.is_recording:
-            # Use the public Renderer.render_stream once the warp-optix pin includes it.
-            self._recorder.capture(
-                renderer.tonemapped_output, renderer._render_stream, float(self.time), viewer_fps=self.get_fps()
-            )
 
     @override
     def set_rendering_paused(self, paused: bool) -> None:
@@ -1428,9 +1402,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         """Release the shared UI and OptiX presentation resources."""
         if self._closed:
             return
-        path = self._recorder.stop()
-        if path is not None:
-            logger.info("Recording saved to %s", path)
         ui = self.ui
         if ui is not None:
             ui.shutdown()
