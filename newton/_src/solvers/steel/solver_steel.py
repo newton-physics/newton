@@ -13454,16 +13454,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 def make_pass(width):
                     split = self._split_tail if width == 1 else None
                     free_pairs = self._split_tail is not None
+                    threads = 32
                     if split is not None:
                         width = passes[0]
                     elif free_pairs:
                         # Give each pair in a dense color roughly one warp, even past
                         # the regular grid cap. Bound idle blocks in sparsely filled worlds.
-                        width = min(32768, 16 * ((bodies + 31) // 32))
+                        warps = min(32768, 16 * ((bodies + 31) // 32))
+                        # Pack two independent patch jobs per block. Point contacts
+                        # benefit from separate blocks for longer manifolds.
+                        threads = 64 if self._friction_anchors_enabled else 32
+                        width = warps // (threads // 32)
                     islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
                     parallel_pairs = island_start is not None and self._parallel_contact_rows
                     # Cover 24 pairs per block at eight lanes each without crowding out smaller islands.
-                    threads = 32
                     if islands is not None:
                         threads = 192 if parallel_pairs else 128
                     tiles = model.body_count if islands is not None else width * self._world_count
@@ -21455,12 +21459,17 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 """
 
     body = unit_solve_body_staged if use_staging else unit_solve_body
-    # Grouped colors are sorted longest first. Give each block one of the
-    # longest pairs before assigning a second pair to any block. Retain
+    # Grouped colors are sorted longest first. Give each warp one of the
+    # longest pairs before assigning a second pair to any warp. Retain
     # adjacent loads for the shorter, more uniform point contacts.
     lane_offset = f"t + (tile % {blocks_per_world}) * {B}"
     if grouped and blocks_per_world > 1 and (friction_patches or compact_pairs):
         lane_offset = f"(tile % {blocks_per_world}) + (t / {lanes}) * {blocks_per_world}"
+    # Packed patch blocks handle a single regular color. They never need
+    # the serial overflow loop or a barrier between colors.
+    packed = free_pairs and not split_tail and B == 64
+    if packed:
+        lane_offset = f"(tile % {blocks_per_world}) * 2 + t / 32 + (t % 32) * {blocks_per_world * 2}"
     stage_prologue = ""
     stage_epilogue = ""
     if use_staging:
@@ -21500,7 +21509,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     int seg_start = world_color_offsets.data[off_base + first_color];
     for (int c = first_color; c < {stop_color} && seg_start < n_units; ++c) {{
         const int seg_end = {"n_units" if split_tail else "world_color_offsets.data[off_base + c + 1]"};
-        if (c + 2 < {NE}) {{
+        if ({"true" if packed else f"c + 2 < {NE}"}) {{
             // A regular color owns its endpoints. Split pairs merge their changes atomically.
             for (int w = seg_start + {lane_offset}; w < seg_end; w += {B * blocks_per_world // lanes}) {{
                 const int start_slot = world_row_order.data[world_base + w];
@@ -21513,7 +21522,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 {body}
             }}
         }}
-        __syncthreads();
+        {"" if packed else "__syncthreads();"}
         seg_start = seg_end;
     }}
 {stage_epilogue}
