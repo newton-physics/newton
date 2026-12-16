@@ -168,6 +168,9 @@ def test_config_constructor_options(test, device):
 
     solver = newton.solvers.SolverStyle3D(model, config=config)
     test.assertIs(solver.config, config)
+    with test.assertRaises(AttributeError):
+        solver.dynamics = newton.solvers.SolverStyle3D.Dynamics.ALL
+    test.assertEqual(solver.dynamics, newton.solvers.SolverStyle3D.Dynamics.DEFORMABLE)
     with test.assertWarnsRegex(NewtonDeprecationWarning, "config=SolverStyle3D.Config") as warning:
         legacy_solver = newton.solvers.SolverStyle3D(
             model,
@@ -729,6 +732,17 @@ def test_dynamics_with_empty_ranges(test, device):
     dynamics = solver_type.Dynamics
     dt = 0.01
     gravity = -2.0
+    # The kinematic-particle restriction applies even when cloth is not advanced.
+    builder = newton.ModelBuilder()
+    builder.add_particle(
+        pos=(0.0, 0.0, 0.0),
+        vel=(0.0, 0.0, 0.0),
+        mass=1.0,
+        flags=newton.ParticleFlags.ACTIVE | newton.ParticleFlags.KINEMATIC,
+    )
+    with test.assertRaisesRegex(NotImplementedError, "ParticleFlags.KINEMATIC"):
+        solver_type(builder.finalize(device=device), dynamics=dynamics.AFFINE_BODY)
+
     for scene in ("cloth", "rigid", "empty"):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, gravity))
         if scene == "cloth":

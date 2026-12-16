@@ -32,6 +32,11 @@ Choose which parts of the model to advance when constructing the solver:
    * - ``NONE``
      - Advance neither particles nor bodies.
 
+The solver allocates buffers for the selected dynamics at construction.
+To change the read-only ``solver.dynamics`` selection, construct a new solver.
+All modes reject models with active :attr:`~newton.ParticleFlags.KINEMATIC`
+particles, including ``AFFINE_BODY``.
+
 For cloth, call :meth:`~newton.solvers.SolverStyle3D.register_custom_attributes`
 before adding cloth to the builder with
 :func:`~newton.solvers.style3d.add_cloth_grid` or

@@ -186,7 +186,10 @@ class SolverStyle3D(SolverBase):
         """Advance deformable particles, including cloth."""
 
         AFFINE_BODY = 1 << 1
-        """Advance rigid bodies using affine body dynamics."""
+        """Advance rigid bodies using affine body dynamics.
+
+        The model-wide restriction on active kinematic particles still applies.
+        """
 
         ALL = DEFORMABLE | AFFINE_BODY
         """Enable all supported dynamics.
@@ -256,6 +259,11 @@ class SolverStyle3D(SolverBase):
     Edit fields or replace this object with a :class:`Config` between calls
     to :meth:`step`. Captured CUDA graphs must be recaptured after changes.
     """
+
+    @property
+    def dynamics(self) -> Dynamics:
+        """Dynamics selected at construction. Create a new solver to change the selection."""
+        return self._dynamics
 
     @property
     def linear_iterations(self) -> int:
@@ -507,6 +515,8 @@ class SolverStyle3D(SolverBase):
                 a configuration is combined with legacy keyword options.
             AttributeError: If deformable dynamics are selected for a model with
                 particles and the model is missing Style3D custom attributes.
+            NotImplementedError: If any active particle in the model has
+                :attr:`~newton.ParticleFlags.KINEMATIC`, even with :attr:`Dynamics.AFFINE_BODY`.
             ValueError: If ``dynamics`` contains unsupported flags, or affine body dynamics
                 are selected for a model with ROD joints or D6 joints with more than
                 three linear or three angular axes.
@@ -548,7 +558,7 @@ class SolverStyle3D(SolverBase):
         self._configure_determinism(deterministic)
         self._raise_if_kinematic_particles()
         self._style3d_attr = getattr(model, "style3d", None)
-        self.dynamics = dynamics
+        self._dynamics = dynamics
         self.config = config
 
         # Number of DOF blocks in the linear system, with three scalar DOFs per block.
