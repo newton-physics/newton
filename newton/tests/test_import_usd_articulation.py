@@ -676,6 +676,11 @@ def Xform "Root" (
         follower_y = stage.GetPrimAtPath("/Rig/FollowerY")
         reference_x = follower_x.GetRelationship("physxMimicJoint:rotX:referenceJoint")
         reference_y = follower_y.GetRelationship("physxMimicJoint:rotY:referenceJoint")
+        follower_y.ClearMetadata("apiSchemas")
+        with self.subTest("partial axis coverage"), self.assertRaisesRegex(ValueError, "cover only 1 of 2 coordinates"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+        follower_y.SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["PhysxMimicJointAPI:rotY"]))
+
         gearing_y = follower_y.CreateAttribute("physxMimicJoint:rotY:gearing", Sdf.ValueTypeNames.Float)
         gearing_y.Set(2.0)
         with self.subTest("different coefficients"), self.assertRaisesRegex(ValueError, "different coefficients"):

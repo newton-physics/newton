@@ -3034,6 +3034,9 @@ def parse_usd(
                 )
         builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=coeffs)
 
+    mimic_assignments: list[tuple[str, int, int, tuple[float, float]]] = []
+    physx_mimic_coordinates: dict[int, set[int]] = {}
+
     # Mimic constraints from PhysxMimicJointAPI (run after collapse so joint indices are final).
     # PhysxMimicJointAPI is an instance-applied schema (e.g. PhysxMimicJointAPI:rotZ)
     # that couples a follower joint to a leader (reference) joint with a gearing ratio.
@@ -3078,21 +3081,21 @@ def parse_usd(
             leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
             coeffs = (-offset * follower_scale, -gearing * follower_scale / leader_scale)
 
-            # Joint-owned mimic couples coordinates at the same offset in both joints.
-            if (
-                (joint_idx in mimic_world_root_ids or leader_idx in mimic_world_root_ids)
-                and joint_path in merged_dof_offset
-                and leader_path in merged_dof_offset
-                and merged_dof_offset[joint_path] != merged_dof_offset[leader_path]
+            if joint_path in merged_dof_offset and (
+                joint_idx in mimic_world_root_ids or leader_idx in mimic_world_root_ids
             ):
-                raise ValueError(
-                    f"PhysX mimic on '{joint_path}' and its reference '{leader_path}' have different coordinate offsets."
-                )
-            set_imported_mimic(joint_path, joint_idx, leader_idx, coeffs)
+                # Joint-owned mimic couples coordinates at the same offset in both joints.
+                coordinate = merged_dof_offset[joint_path]
+                if leader_path in merged_dof_offset and coordinate != merged_dof_offset[leader_path]:
+                    raise ValueError(
+                        f"PhysX mimic on '{joint_path}' and its reference '{leader_path}' have different coordinate offsets."
+                    )
+                physx_mimic_coordinates.setdefault(joint_idx, set()).add(coordinate)
+            mimic_assignments.append((joint_path, joint_idx, leader_idx, coeffs))
 
             if verbose:
                 logger.info(
-                    "Added PhysxMimicJointAPI constraint: '%s' follows '%s' (gearing=%s, offset=%s, axis=%s)",
+                    "Read PhysxMimicJointAPI constraint: '%s' follows '%s' (gearing=%s, offset=%s, axis=%s)",
                     joint_path,
                     leader_path,
                     gearing,
@@ -3150,7 +3153,21 @@ def parse_usd(
                 stacklevel=2,
             )
         leader_idx = path_joint_map[leader_path_str]
-        set_imported_mimic(joint_path, joint_idx, leader_idx, (coef0, coef1))
+        mimic_assignments.append((joint_path, joint_idx, leader_idx, (coef0, coef1)))
+        # Newton declares a whole-joint mimic, so partial PhysX aliases can agree with it.
+        physx_mimic_coordinates.pop(joint_idx, None)
+
+    # A newly grouped merged follower driven by PhysX alone needs an alias for every coordinate.
+    for joint_idx, coordinates in physx_mimic_coordinates.items():
+        coordinate_count = sum(builder.joint_dof_dim[joint_idx])
+        if len(coordinates) < coordinate_count:
+            raise ValueError(
+                f"PhysX mimic aliases on '{builder.joint_label[joint_idx]}' "
+                f"cover only {len(coordinates)} of {coordinate_count} coordinates."
+            )
+
+    for assignment in mimic_assignments:
+        set_imported_mimic(*assignment)
 
     # Parse Newton actuator prims from the USD stage.
     from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415
