@@ -1666,6 +1666,7 @@ _ITERATIVE_LINEAR_SOLVERS = {
 _USE_GRAPH_KWARG = "use_graph" if "use_graph" in inspect.signature(cg).parameters else "use_cuda_graph"
 
 _RHEOLOGY_SOLVERS = {
+    "tgs": _GaussSeidelSolver,
     "gauss-seidel": _GaussSeidelSolver,
     "gauss-seidel-soa": _ReorderedGaussSeidelSolver,
     "gauss-seidel-batched": _BatchedGaussSeidelSolver,
@@ -2084,54 +2085,57 @@ class _SubgridContactSolver(_ContactSolver):
         super().release()
 
 
-def _solve_tgs(
-    momentum: MomentumData,
-    rheology: RheologyData,
-    collision: CollisionData,
-    scale: wp.array,
-    count: int,
-    store: fem.TemporaryStore | None,
-):
-    """Run fixed-budget virtual sweeps on a private copy of the grid inverse mass."""
-    if collision.colored_cell_offsets is not None or collision.collider_mat.ncol != len(momentum.velocity):
-        raise ValueError("TGS requires uncolored subgrid contacts.")
-    if momentum.incoming_momentum is None:
-        raise ValueError("TGS requires incoming grid momentum.")
-    full_im = momentum.inv_volume
-    work = replace(momentum, inv_volume=wp.clone(full_im))
-    op = _DelassusOperator(rheology, work, scale, store)
-    op.require_strain_mat_transpose()
-    contact = _SubgridContactSolver(work, collision, store)
-    gs = _GaussSeidelSolver(op, store, compliance_variants=(bool(rheology.compliance_mat.values.size),))
-    try:
-        # Keep the projected reactions in physical units. The first predictor
-        # applies their velocity contribution with weight 1 / count.
-        contact.project_initial_guess()
-        free = wp.clone(work.velocity)
-        wp.launch(tgs.seed, len(full_im), inputs=[full_im, work.incoming_momentum, work.velocity])
-        remaining = wp.full(1, count, dtype=int)
-        sweep, finish = tgs.prepare_sweeps(op, contact, gs, free, full_im, remaining)
+def _capture_solver_graph(device, record):
+    """Record in an enclosing graph or launch a local graph and keep it alive for the caller."""
+    with _ScopedDisableGC():
+        if device.is_capturing:
+            record()
+            return None
+        with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+            record()
+    wp.capture_launch(capture.graph)
+    return capture.graph
 
-        def advance():
+
+def _validate_tgs(solvers: tuple[str, ...], count: int) -> None:
+    """Accept the same optional linear and Jacobi warm starts as GS."""
+    stages = solvers[1:] if solvers[0] in _ITERATIVE_LINEAR_SOLVERS else solvers
+    if stages not in (("tgs",), ("jacobi", "tgs")):
+        raise ValueError("TGS must be the final solver after optional linear and Jacobi warm starts.")
+    if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or not 1 <= count <= np.iinfo(np.int32).max:
+        raise ValueError("TGS requires a positive 32-bit sweep count.")
+
+
+def _run_tgs_loop(gs, contact, free, full_im, count, use_graph):
+    """Run the same fixed number of sweeps with or without a conditional graph."""
+    op = gs.delassus_operator
+    op.require_strain_mat_transpose()
+    wp.launch(tgs.seed, len(full_im), inputs=[full_im, gs.momentum.incoming_momentum, gs.momentum.velocity])
+    remaining = wp.full(1, count, dtype=int)
+    sweep, finish = tgs.prepare_sweeps(op, contact, gs, free, full_im, remaining)
+
+    def advance(n):
+        for _ in range(n):
             sweep()
             wp.launch(tgs.next_stage, 1, inputs=[remaining])
 
-        graph = None
-        with _ScopedDisableGC():
-            if work.velocity.device.is_capturing:
-                wp.capture_while(remaining, advance)
-            else:
-                with wp.ScopedCapture(force_module_load=False) as capture:
-                    wp.capture_while(remaining, advance)
-                graph = capture.graph
-                wp.capture_launch(graph)
-        finish()
-        op.postprocess_stress_and_strain()
-        return graph
-    finally:
-        gs.release()
-        contact.release()
-        op.release()
+    def record():
+        # Match the GS graph batch size without rounding up the sweep budget.
+        # Run the short batch first so the last full batch ends at zero.
+        if count <= _GRAPH_SOLVE_GRANULARITY:
+            advance(count)
+        else:
+            advance(count % _GRAPH_SOLVE_GRANULARITY)
+            wp.capture_while(remaining, lambda: advance(_GRAPH_SOLVE_GRANULARITY))
+
+    graph = None
+    if use_graph:
+        graph = _capture_solver_graph(gs.device, record)
+    else:
+        # The count is known on the host. Never read the device counter back.
+        advance(count)
+    finish()
+    return graph
 
 
 def _nonlinear_solver_result_norms(residual, l2_tolerance_scale: float | np.ndarray) -> tuple[float, float]:
@@ -2401,7 +2405,8 @@ def solve_rheology(
             ``"conjugate-residual"`` (or ``"cr"``), and
             ``"generalized-minimal-residual"`` (or ``"gmres"``).
             ``"tgs"`` runs a fixed number of virtual strain and contact sweeps
-            on CUDA, with no acceleration or convergence checks.
+            without Nesterov acceleration or early stopping. It accepts the
+            same optional linear and Jacobi warm starts as Gauss-Seidel.
             Chained solvers run left-to-right as warmstarts for the
             final solver, e.g. ``("cr", "gs")`` runs CR then Gauss-Seidel,
             ``("cg", "jacobi", "gs-batched")`` runs CG, then a Jacobi smoother,
@@ -2451,13 +2456,20 @@ def solve_rheology(
         raise ValueError(f"Invalid acceleration {acceleration!r}. Accepted values: ['none', 'nesterov'].")
     device = momentum.velocity.device
     solvers = (solver,) if isinstance(solver, str) else tuple(solver)
-    if "tgs" in solvers:
-        if solvers != ("tgs",) or not use_graph or not device.is_cuda or max_iterations < 1:
-            raise ValueError("TGS requires standalone CUDA graph execution and a positive sweep count.")
-        with wp.ScopedDevice(device):
-            return _solve_tgs(momentum, rheology, collision, delassus_scale, max_iterations, temporary_store)
+    use_tgs = "tgs" in solvers
+    if use_tgs:
+        _validate_tgs(solvers, max_iterations)
+        if collision.colored_cell_offsets is not None or collision.collider_mat.ncol != len(momentum.velocity):
+            raise ValueError("TGS requires uncolored subgrid contacts.")
+        if momentum.incoming_momentum is None:
+            raise ValueError("TGS requires incoming grid momentum.")
+        use_graph = use_graph and device.is_cuda and wp.is_conditional_graph_supported()
+        # Preserve the physical mass and free velocity across warm starts.
+        full_im = momentum.inv_volume
+        momentum = replace(momentum, inv_volume=wp.clone(full_im))
+        free = wp.clone(momentum.velocity)
     environment_status = None
-    if tolerance > 0.0 and rheology.strain_environment_offsets is not None:
+    if not use_tgs and tolerance > 0.0 and rheology.strain_environment_offsets is not None:
         environment_status = fem.borrow_temporary(
             temporary_store, shape=rheology.strain_environment_offsets.shape[0] - 1, dtype=int, device=device
         )
@@ -2472,7 +2484,10 @@ def solve_rheology(
 
     # Select the compliance kernel variants: on the host when known, on the device during graph capture.
     compliance_flag = None
-    if rheology.compliance_mat.nnz == 0:
+    if use_tgs:
+        # TGS always runs its full budget. Avoid synchronizing to select a variant.
+        compliance_variants = (bool(rheology.compliance_mat.values.size),)
+    elif rheology.compliance_mat.nnz == 0:
         compliance_variants = (False,)
     elif isinstance(rheology.has_compliance, wp.array):
         if use_graph and device.is_capturing:
@@ -2483,17 +2498,24 @@ def solve_rheology(
     else:
         compliance_variants = (bool(rheology.has_compliance),)
 
-    subgrid_collisions = collision.colored_cell_offsets is not None or collision.collider_mat.nnz > 0
+    subgrid_collisions = use_tgs or collision.colored_cell_offsets is not None or collision.collider_mat.nnz > 0
     if subgrid_collisions:
         contact_solver = _SubgridContactSolver(momentum, collision, temporary_store, gates)
     else:
         contact_solver = _NodalContactSolver(momentum, collision, temporary_store, gates)
 
-    contact_solver.apply_initial_guess()
+    if use_tgs:
+        # Prefix solvers need the warm impulse on the grid. TGS itself blends
+        # both sides of the contact from the free state on the first sweep.
+        contact_solver.project_initial_guess()
+        if len(solvers) > 1:
+            contact_solver.apply_collider_impulse_launch.launch()
+    else:
+        contact_solver.apply_initial_guess()
 
     delassus_operator = _DelassusOperator(rheology, momentum, delassus_scale, temporary_store)
     batch_tolerance_scales = None
-    if rheology.strain_environment_offsets is None:
+    if rheology.strain_environment_offsets is None or (use_tgs and solvers[0] not in _ITERATIVE_LINEAR_SOLVERS):
         tolerance_scale = math.sqrt(1 + delassus_operator.size)
     else:
         environment_count = rheology.strain_environment_offsets.shape[0] - 1
@@ -2587,28 +2609,31 @@ def solve_rheology(
             compliance_variants=compliance_variants,
             environment_gates=gates,
         )
-    rheology_solver.apply_initial_guess()
+    if use_tgs:
+        with wp.ScopedDevice(device):
+            solve_graph = _run_tgs_loop(rheology_solver, contact_solver, free, full_im, max_iterations, use_graph)
+    else:
+        rheology_solver.apply_initial_guess()
+        nesterov = None
+        if acceleration == "nesterov":
+            nesterov = _NesterovAcceleration(momentum, rheology, collision, gates, temporary_store)
+            nesterov.reset()
 
-    nesterov = None
-    if acceleration == "nesterov":
-        nesterov = _NesterovAcceleration(momentum, rheology, collision, gates, temporary_store)
-        nesterov.reset()
-
-    solve_graph = _run_solver_loop(
-        rheology_solver,
-        contact_solver,
-        max_iterations,
-        tolerance,
-        tolerance_scale,
-        use_graph,
-        verbose,
-        temporary_store,
-        environment_status=environment_status,
-        acceleration=nesterov,
-        compliance_flag=compliance_flag,
-    )
-    if nesterov is not None:
-        nesterov.release()
+        solve_graph = _run_solver_loop(
+            rheology_solver,
+            contact_solver,
+            max_iterations,
+            tolerance,
+            tolerance_scale,
+            use_graph,
+            verbose,
+            temporary_store,
+            environment_status=environment_status,
+            acceleration=nesterov,
+            compliance_flag=compliance_flag,
+        )
+        if nesterov is not None:
+            nesterov.release()
 
     # release temporary storage
     rheology_solver.release()

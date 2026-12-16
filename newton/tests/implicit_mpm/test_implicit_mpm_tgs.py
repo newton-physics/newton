@@ -16,7 +16,10 @@ from newton.tests.test_implicit_mpm import (
     _make_mpm_config,
     _make_mpm_particle_builder,
 )
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+from newton.tests.test_implicit_mpm import (
+    test_multiworld_fixed_outer_graph_matches_eager as _check_multiworld_graph,
+)
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
 def test_tgs_strain_sweep(test, device):
@@ -44,10 +47,10 @@ def test_tgs_strain_sweep(test, device):
         np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=1e-5)
 
 
-def test_tgs_rigid_feedback(test, device):
+def test_tgs_rigid_feedback(test, device, capture=False):
     """Compare truncated sweeps with two normal contacts sharing one moving body."""
-    if not wp.is_mempool_enabled(device) or not wp.is_conditional_graph_supported():
-        test.skipTest("TGS requires CUDA conditional graphs and memory pools.")
+    if capture and (not wp.is_mempool_enabled(device) or not wp.is_conditional_graph_supported()):
+        test.skipTest("Capturing TGS requires CUDA conditional graphs and memory pools.")
     with _coupled_rheology(device) as (op, store):
         # Isolate contact from the flow law. The two grid nodes have different
         # masses and closing speeds, so the shared body couples unequal impulses.
@@ -80,19 +83,39 @@ def test_tgs_rigid_feedback(test, device):
         data[:2, 2] = incoming / inv
         m.incoming_momentum = wp.array(data, dtype=wp.vec3)
 
-        with wp.ScopedCapture(device=device, force_module_load=False) as captured:
-            solve_rheology("tgs", 3, 0.0, m, op.rheology, collision, op.delassus_scale, temporary_store=store)
+        # Include a partial graph batch. Rounding up changes the reactions.
+        count = 7
+
+        def solve():
+            return solve_rheology(
+                "tgs",
+                count,
+                0.0,
+                m,
+                op.rheology,
+                collision,
+                op.delassus_scale,
+                temporary_store=store,
+                use_graph=capture,
+            )
+
+        if capture:
+            with wp.ScopedCapture(device=device, force_module_load=False) as captured:
+                solve()
         for warm in ([0.0, 0.0], [0.2, 0.8]):
             data[:2, 2] = free
             m.velocity.assign(data)
             collision.collider_velocities.fill_(wp.vec3(0, 0, 0.1))
             collision.collider_impulse.assign(np.array([[0, 0, q] for q in warm], dtype=np.float32))
-            wp.capture_launch(captured.graph)
+            if capture:
+                wp.capture_launch(captured.graph)
+            else:
+                test.assertIsNone(solve())
 
             # Advance the rigid velocity directly, independently of the GPU
             # implementation's accumulated virtual impulse.
             u, body, impulse = incoming.copy(), 0.1, np.array(warm)
-            for k in (3, 2, 1):
+            for k in range(count, 0, -1):
                 u += (free + inv * impulse - u) / k
                 body += (0.1 - 0.5 * impulse.sum() - body) / k
                 # Both contacts share the rigid mass, so its diagonal is split in two.
@@ -110,8 +133,25 @@ class TestImplicitMPMTGS(unittest.TestCase):
     pass
 
 
-for func in (test_tgs_rigid_feedback, test_tgs_strain_sweep):
-    add_function_test(TestImplicitMPMTGS, func.__name__, func, devices=get_cuda_test_devices(mode="basic"))
+basic_cuda_devices = get_cuda_test_devices(mode="basic")
+add_function_test(TestImplicitMPMTGS, "test_tgs_strain_sweep", test_tgs_strain_sweep, devices=basic_cuda_devices)
+add_function_test(
+    TestImplicitMPMTGS, "test_tgs_rigid_feedback", test_tgs_rigid_feedback, devices=get_test_devices(mode="basic")
+)
+add_function_test(
+    TestImplicitMPMTGS,
+    "test_tgs_rigid_feedback_capture",
+    test_tgs_rigid_feedback,
+    devices=basic_cuda_devices,
+    capture=True,
+)
+add_function_test(
+    TestImplicitMPMTGS,
+    "test_tgs_warmstart_whole_step_graph_capture",
+    _check_multiworld_graph,
+    devices=basic_cuda_devices,
+    solver_name=("cr", "jacobi", "tgs"),
+)
 
 
 if __name__ == "__main__":

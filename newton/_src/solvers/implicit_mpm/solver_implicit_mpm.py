@@ -64,7 +64,7 @@ from .rasterized_collisions import (
     stabilize_collider_velocity,
 )
 from .render_grains import sample_render_grains, update_render_grains
-from .solve_rheology import CollisionData, MomentumData, RheologyData, YieldParamVec, solve_rheology
+from .solve_rheology import CollisionData, MomentumData, RheologyData, YieldParamVec, _validate_tgs, solve_rheology
 
 __all__ = ["SolverImplicitMPM"]
 
@@ -1046,9 +1046,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             ``"tgs"`` performs exactly :attr:`max_iterations` virtual temporal
             Gauss-Seidel sweeps within one backward Euler step. It uses
             colored strain updates followed by parallel subgrid contacts
-            with optional rigid feedback. It requires CUDA conditional
-            graphs, P0 strain and a standalone solver. It ignores
-            :attr:`tolerance` and skips Nesterov acceleration.
+            with optional rigid feedback. TGS requires P0 strain and accepts
+            the same optional linear and Jacobi warm starts as GS. The TGS
+            sweeps ignore :attr:`tolerance` and skip Nesterov acceleration.
+            They run in a fixed host loop when CUDA conditional graphs
+            are unavailable.
         """
         warmstart_mode: Literal["none", "auto", "particles", "grid", "smoothed"] = "auto"
         """Warmstart mode to use for the rheology solver.
@@ -1989,10 +1991,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         self._use_cuda_graph = self.model.device.is_cuda and wp.is_conditional_graph_supported()
         if "tgs" in self.solver:
-            if self.solver != ("tgs",) or not 1 <= self.max_iterations <= 2**31 - 1:
-                raise ValueError("TGS requires a standalone solver and a positive 32-bit sweep count.")
-            if not self._use_cuda_graph:
-                raise ValueError("TGS requires CUDA with conditional graph support.")
+            _validate_tgs(self.solver, self.max_iterations)
             if self.strain_basis != "P0":
                 raise ValueError("TGS requires P0 strain.")
             if self.collider_basis == self.velocity_basis:
@@ -3993,7 +3992,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 temporary_store=self.temporary_store,
             )
 
-            if self.solver == ("tgs",):
+            if self.solver[-1] == "tgs":
                 # Seed the virtual sweep with incoming particle momentum. The
                 # ballistic target also includes forces and the APIC correction.
                 scratch.incoming_momentum = fem.borrow_temporary(

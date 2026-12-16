@@ -1222,7 +1222,7 @@ def test_multiworld_nonlinear_convergence_is_independent(test, device):
             test.assertGreater(np.linalg.norm(results[0][0]["particle_stress"]), 1.0e-4)
 
 
-def _make_multiworld_fixed_outer_graph_case(device, max_active_cell_count=16):
+def _make_multiworld_fixed_outer_graph_case(device, max_active_cell_count=16, solver_name="jacobi"):
     local_builder = _make_mpm_particle_builder(gravity=(0.0, 0.0, 0.0))
     builder = newton.ModelBuilder(up_axis=newton.Axis.Y, gravity=(0.0, 0.0, 0.0))
     SolverImplicitMPM.register_custom_attributes(builder)
@@ -1239,7 +1239,7 @@ def _make_multiworld_fixed_outer_graph_case(device, max_active_cell_count=16):
         initial_qd[world_slice, 0] += translation
     model.particle_qd.assign(initial_qd)
 
-    config = _make_mpm_config(grid_type="fixed", integration_scheme="pic", solver="jacobi")
+    config = _make_mpm_config(grid_type="fixed", integration_scheme="pic", solver=solver_name)
     config.grid_padding = 2
     config.max_active_cell_count = max_active_cell_count
     config.max_iterations = 5
@@ -1311,7 +1311,7 @@ def test_multiworld_fixed_capped_jacobi_matches_uncapped(test, device):
         test.assertTrue(np.isfinite(array.numpy()).all(), f"Padded {name} contains non-finite values")
 
 
-def test_multiworld_fixed_outer_graph_matches_eager(test, device, convergence=False):
+def test_multiworld_fixed_outer_graph_matches_eager(test, device, convergence=False, solver_name="jacobi"):
     """Verify multi-world fixed outer graph matches eager."""
     if (
         not device.is_cuda
@@ -1322,10 +1322,10 @@ def test_multiworld_fixed_outer_graph_matches_eager(test, device, convergence=Fa
         test.skipTest("Implicit MPM CUDA capture requires memory pools and conditional graphs.")
 
     eager_model, eager_solver, eager_state_0, eager_state_1, world_starts = _make_multiworld_fixed_outer_graph_case(
-        device
+        device, solver_name=solver_name
     )
     captured_model, captured_solver, captured_state_0, captured_state_1, captured_world_starts = (
-        _make_multiworld_fixed_outer_graph_case(device)
+        _make_multiworld_fixed_outer_graph_case(device, solver_name=solver_name)
     )
     if convergence:
         for solver in (eager_solver, captured_solver):
