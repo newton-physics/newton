@@ -19,6 +19,8 @@ def test_sleeping(test, device):
     for x in (0.02, 0.12, 0.42):
         builder.add_particle((x, 0.025, 0.025), (0.001, 0.0, 0.0), mass=1.0, radius=0.02)
     model = builder.finalize(device=device)
+    with test.assertRaisesRegex(ValueError, "dense"):
+        ParticleSleeping(model, SolverImplicitMPM.Config(grid_type="dense"))
     cfg = SolverImplicitMPM.Config(voxel_size=0.05, max_active_cell_count=32, collider_basis="Q1", max_iterations=2)
     state, reference = model.state(), model.state()
     solver = SolverImplicitMPM(model, cfg)
@@ -68,10 +70,20 @@ def test_sleeping(test, device):
     np.testing.assert_array_equal(model.particle_mass.numpy(), [1, 0, 1])
     for a, values in zip(fields, before, strict=True):
         np.testing.assert_array_equal(a.numpy()[1:], values[1:])
+
+    # Wake the distant particle by force alone, including during captured replay.
+    wake.zero_()
+    state.particle_qd.zero_()
+    forces = np.zeros((3, 3), dtype=np.float32)
+    forces[2, 0] = 10.0
+    state.particle_f.assign(forces)
+    replay()
+    test.assertGreater(state.particle_q.numpy()[2, 0], before[0][2, 0])
+    state.particle_f.zero_()
     sleeping.restore()
     np.testing.assert_array_equal(model.particle_inv_mass.numpy(), [1, 1, 1])
     np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
-    wake.zero_()
+    sleeping.reset()
     state.particle_qd.fill_(wp.vec3(1.0, 0.0, 0.0))
     replay()
     np.testing.assert_array_equal(model.particle_flags.numpy(), [1, 1, 1])
