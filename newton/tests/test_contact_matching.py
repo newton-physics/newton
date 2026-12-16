@@ -59,7 +59,7 @@ def _collide_once(pipeline, state, contacts):
     return contacts.rigid_contact_count.numpy()[0]
 
 
-def _build_two_world_contact_scene(device):
+def _build_two_world_contact_scene(device, *, reuse=False):
     """Build two local sphere-plane contacts sharing one global ground."""
     world = newton.ModelBuilder()
     body = world.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1)))
@@ -75,6 +75,7 @@ def _build_two_world_contact_scene(device):
         broad_phase="nxn",
         contact_matching="latest",
         contact_report=True,
+        reuse_stationary_contacts=reuse,
     )
     return model, state, pipeline, pipeline.contacts()
 
@@ -237,10 +238,10 @@ def test_save_initializes_next_frame_claims(test, device):
         test.assertEqual(_collide_once(pipeline, state, contacts), count)
 
 
-def test_masked_reset_restarts_only_selected_contact_history(test, device):
+def test_masked_reset_restarts_only_selected_contact_history(test, device, reuse=False):
     """Restart local or global contact pairs while preserving other matches."""
     with wp.ScopedDevice(device):
-        model, state, pipeline, contacts = _build_two_world_contact_scene(device)
+        model, state, pipeline, contacts = _build_two_world_contact_scene(device, reuse=reuse)
 
         count = _collide_once(pipeline, state, contacts)
         test.assertEqual(_collide_once(pipeline, state, contacts), count)
@@ -1660,6 +1661,13 @@ add_function_test(
     "test_masked_reset_restarts_only_selected_contact_history",
     test_masked_reset_restarts_only_selected_contact_history,
     devices=devices,
+)
+add_function_test(
+    TestContactMatching,
+    "test_masked_reset_with_stationary_reuse",
+    test_masked_reset_restarts_only_selected_contact_history,
+    devices=devices,
+    reuse=True,
 )
 add_function_test(
     TestContactMatching,
