@@ -325,7 +325,7 @@ class SolverCoupledProxy(SolverCoupled):
 
         proxies: Sequence[SolverCoupledProxy.Proxy]
         iterations: int = 1
-        correct_source: bool = False
+        correct_source: bool = field(default=False, kw_only=True)
 
     def __init__(
         self,
