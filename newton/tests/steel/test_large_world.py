@@ -1487,23 +1487,39 @@ class TestSteelLargeWorld(unittest.TestCase):
         contacts = pipeline.contacts()
         pipeline.collide(a, contacts)
         self.assertGreater(contacts.rigid_contact_count.numpy()[0], 2 * m.body_count)
-        results = []
-        for rows in (32768, 131072):
+
+        def run(rows, order="contact", anchor_beta=None):
             solver = SolverSteel(
                 m,
                 articulated_contact_response="propagation",
                 solve_mode="colored",
                 propagation_constraint_max=rows,
+                propagation_color_order=order,
+                friction_anchor_beta=anchor_beta,
                 articulation_constraint_max=32,
                 iterations=4,
             )
             out = m.state()
             solver.step(a, out, None, contacts, 1.0 / 240)
             solver.check_constraint_capacity()
-            results.append(out.body_qd.numpy())
-        self.assertLess(results[0][:, 0].max(), 1.0)
-        np.testing.assert_allclose(results[0], results[1], atol=2e-5, rtol=1e-5)
-        self.assertEqual(solver._color_world_offsets.numpy()[-1], m.body_count)
+            if rows == 131072:
+                self.assertEqual(solver._color_world_offsets.numpy()[-1], m.body_count)
+            return out.body_qd.numpy()
+
+        reference = run(32768)
+        self.assertLess(reference[:, 0].max(), 1.0)
+        np.testing.assert_allclose(reference, run(131072), atol=2e-5, rtol=1e-5)
+
+        # Half the contacts unload while the others slide. Compaction must
+        # preserve the point-friction response of these independent pairs.
+        qd[::2, 2] = 1.0
+        a.joint_qd.assign(qd.ravel())
+        newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+        ordered = run(131072, anchor_beta=0.0)
+        compact = run(131072, order="compact", anchor_beta=0.0)
+        np.testing.assert_array_equal(compact, ordered)
+        np.testing.assert_array_equal(compact[::2, 0], 1.0)
+        self.assertLess(compact[1::2, 0].max(), 1.0)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_contact_island_replay(self):

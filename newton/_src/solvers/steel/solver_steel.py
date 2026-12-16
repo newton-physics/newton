@@ -13334,15 +13334,15 @@ class SolverSteel(SolverBase, CouplingInterface):
                         island_start=island_start,
                     )
                     head = min(entries - 2, 24 if grouped else max(8, 4 * rows // bodies))
-                # Compaction can place long patches throughout the prefix.
-                variable_colors = 0
-                if grouped and self._friction_anchors_enabled:
-                    variable_colors = head if self._propagation_color_order == "compact" else 4
+                # Compaction can place long runs throughout the prefix, including
+                # point contacts on dense mesh pairs.
+                compact = grouped and self._propagation_color_order == "compact"
+                variable_colors = 4 if grouped and self._friction_anchors_enabled else 0
                 passes = wide_color_blocks(
                     bodies,
                     block_size=32,
                     parallel_colors=island_start or head,
-                    variable_colors=variable_colors,
+                    variable_colors=head if compact else variable_colors,
                 )
 
                 def make_pass(width):
@@ -13367,6 +13367,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         parallel_pairs=parallel_pairs,
                         grouped=grouped,
                         friction_patches=self._friction_anchors_enabled,
+                        compact_points=compact and not self._friction_anchors_enabled,
                     )
                     return kernel, tiles, threads, islands
 
@@ -20917,6 +20918,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     blocks_per_world: int = 1,
     grouped: bool = False,
     friction_patches: bool = False,
+    compact_points: bool = False,
     island_tail: bool = False,
     parallel_pairs: bool = False,
 ) -> "wp.Kernel":
@@ -21046,6 +21048,16 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 const int b{side} = __ldg(&propagation_body_{side}.data[off]);
                 float* v{side} = propagation_body_qd.data + (size_t)max(0, b{side}) * 6;
                 float* p{side} = propagation_body_impulses.data + (size_t)max(0, b{side}) * 6;
+            """
+    if compact_points:
+        # A point's two tangents follow their sole normal. The first tangent
+        # solves both. A stale warm start must still be removed at zero load.
+        row_load = f"""
+                if (row_type == {friction_type} && propagation_impulses.data[off - 1] == 0.f &&
+                    propagation_impulses.data[off] == 0.f && propagation_impulses.data[off + 1] == 0.f) {{
+                    ++rr;
+                    continue;
+                }}
             """
     unit_rows = f"""
             {row_loop} {{
@@ -21242,7 +21254,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     # longest pairs before assigning a second pair to any block. Retain
     # adjacent loads for the shorter, more uniform point contacts.
     lane_offset = f"t + (tile % {blocks_per_world}) * {B}"
-    if grouped and blocks_per_world > 1 and friction_patches:
+    if grouped and blocks_per_world > 1 and (friction_patches or compact_points):
         lane_offset = f"(tile % {blocks_per_world}) + (t / {lanes}) * {blocks_per_world}"
     stage_prologue = ""
     stage_epilogue = ""
@@ -21481,6 +21493,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
             name += "_parallel"
         if friction_patches and blocks_per_world > 1:
             name += "_patches"
+        if compact_points:
+            name += "_points"
     pgs_solve_propagation_colored_block_template.__name__ = name
     pgs_solve_propagation_colored_block_template.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(
