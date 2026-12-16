@@ -781,12 +781,12 @@ class TestSimulationBenchmarks(unittest.TestCase):
             name, repeat = benchmark["name"], benchmark["repeat"]
             if ".time_" not in name or not any(pattern.search(name) for pattern in patterns):
                 continue
-            if not isinstance(repeat, int) or repeat <= 0:
-                continue  # ASV picks the sample count at run time.
-            checked += 1
             with self.subTest(benchmark=name):
                 if "ViewerGL." in name:
-                    self.assertGreater(benchmark["rounds"], 1)
+                    self.assertEqual((benchmark["rounds"], repeat), (2, 2))
+                if not isinstance(repeat, int) or repeat <= 0:
+                    continue  # ASV picks the sample count at run time.
+                checked += 1
                 # At 6 vs 6 the smallest Mann-Whitney p-value, 2/924, exceeds ASV's 0.002 threshold.
                 self.assertNotEqual(repeat * benchmark["rounds"], 6)
         self.assertGreater(checked, 0)
