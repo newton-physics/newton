@@ -20115,6 +20115,18 @@ def _colored_prefetch_unit_body(
 """
 
 
+_PROPAGATION_FRICTION_RADIUS_CUDA = """
+    const int parent_idx = propagation_row_parent.data[off];
+    // A patch's normal rows form a cycle through their parent links and share its load.
+    float lambda_n = propagation_impulses.data[world_base + parent_idx];
+    for (int patch_row = propagation_row_parent.data[world_base + parent_idx];
+         patch_row >= 0 && patch_row != parent_idx;
+         patch_row = propagation_row_parent.data[world_base + patch_row])
+        lambda_n += propagation_impulses.data[world_base + patch_row];
+    const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.0f);
+"""
+
+
 @cache
 def _get_pgs_solve_propagation_colored_warp_kernel(
     propagation_max_constraints: int,
@@ -20171,51 +20183,10 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
         rhs_term = f"({rhs_term} + compliance_gamma.data[off] * propagation_impulses.data[off])"
         tail_rhs_term = f"({tail_rhs_term} + compliance_gamma.data[off] * propagation_impulses.data[off])"
 
-    coop_pair = """                            sib = parent_idx + 2;
-                            const int sib_off = world_base + sib;
-                            const float other = propagation_impulses.data[sib_off];
-                            float sibling_residual = propagation_rhs.data[sib_off];
-                            float cross = 0.0f;
-                            for (int k = 0; k < 6; ++k) {
-                                if (la >= 0) sibling_residual += propagation_J_a.data[sib_off * 6 + k] * s_qd[la * 6 + k];
-                                if (la >= 0) cross += propagation_J_a.data[off * 6 + k] * propagation_MiJt_a.data[sib_off * 6 + k];
-                                if (lb >= 0) sibling_residual += propagation_J_b.data[sib_off * 6 + k] * s_qd[lb * 6 + k];
-                                if (lb >= 0) cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
-                            }
-                            const float inv_sib = propagation_eff_mass_inv.data[sib_off];
-                            float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
-                                residual, sibling_residual, old_impulse, other, radius, omega);
-                            new_impulse = pair.x;
-                            const float trial_sib = pair.y;
-                            const float mag = sqrtf(new_impulse * new_impulse + trial_sib * trial_sib);
-                            const float scale = mag > radius ? radius / mag : 1.0f;
-                            new_impulse *= scale;
-                            const float sib_new = trial_sib * scale;
-                            sib_delta = sib_new - other;
-                            propagation_impulses.data[sib_off] = sib_new;
-"""
-    tail_pair = """                        int sib = parent_idx + 2;
-                        const int sib_off = world_base + sib;
-                        const float other = propagation_impulses.data[sib_off];
-                        float sibling_residual = propagation_rhs.data[sib_off];
-                        float cross = 0.0f;
-                        for (int k = 0; k < 6; ++k) {
-                            if (la >= 0) sibling_residual += propagation_J_a.data[sib_off * 6 + k] * s_qd[la * 6 + k];
-                            if (la >= 0) cross += propagation_J_a.data[off * 6 + k] * propagation_MiJt_a.data[sib_off * 6 + k];
-                            if (lb >= 0) sibling_residual += propagation_J_b.data[sib_off * 6 + k] * s_qd[lb * 6 + k];
-                            if (lb >= 0) cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
-                        }
-                        const float inv_sib = propagation_eff_mass_inv.data[sib_off];
-                        float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
-                            residual, sibling_residual, old_impulse, other, radius, omega);
-                        new_impulse = pair.x;
-                        const float trial_sib = pair.y;
-                        const float mag = sqrtf(new_impulse * new_impulse + trial_sib * trial_sib);
-                        const float scale = mag > radius ? radius / mag : 1.0f;
-                        new_impulse *= scale;
-                        const float sib_new = trial_sib * scale;
-                        const float sib_delta = sib_new - other;
-                        propagation_impulses.data[sib_off] = sib_new;
+    coop_pair = _tangent_projection(staged=True, cooperative=True)
+    tail_pair = (
+        _tangent_projection(staged=True)
+        + """
                         for (int e = 0; e < 6; ++e) {
                             if (la >= 0) {
                                 s_qd[la * 6 + e] += propagation_MiJt_a.data[sib_off * 6 + e] * sib_delta;
@@ -20227,6 +20198,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
                             }
                         }
 """
+    )
     coop_parent_decl = ""
     coop_parent = ""
     if friction_mode != "fixed_normal":
@@ -20290,11 +20262,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
                     if (row_type == {contact_type}) {{
                         if (new_impulse < 0.0f) new_impulse = 0.0f;
                     }} else if (row_type == {friction_type}) {{
-                        const int parent_idx = propagation_row_parent.data[off];
-                        float lambda_n = propagation_impulses.data[world_base + parent_idx];
-                        for (int patch_row = propagation_row_parent.data[world_base + parent_idx]; patch_row >= 0 && patch_row != parent_idx; patch_row = propagation_row_parent.data[world_base + patch_row])
-                            lambda_n += propagation_impulses.data[world_base + patch_row];
-                        const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.0f);
+                        {_PROPAGATION_FRICTION_RADIUS_CUDA}
                         if (slot != parent_idx + 1) {{
                             new_impulse = old_impulse;
                         }} else {{
@@ -20362,11 +20330,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
                 if (row_type == {contact_type}) {{
                     if (new_impulse < 0.0f) new_impulse = 0.0f;
                 }} else if (row_type == {friction_type}) {{
-                    const int parent_idx = propagation_row_parent.data[off];
-                    float lambda_n = propagation_impulses.data[world_base + parent_idx];
-                    for (int patch_row = propagation_row_parent.data[world_base + parent_idx]; patch_row >= 0 && patch_row != parent_idx; patch_row = propagation_row_parent.data[world_base + patch_row])
-                        lambda_n += propagation_impulses.data[world_base + patch_row];
-                    const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.0f);
+                    {_PROPAGATION_FRICTION_RADIUS_CUDA}
                     if (slot != parent_idx + 1) {{
                         new_impulse = old_impulse;
                     }} else {{
@@ -20749,10 +20713,13 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     )
 
 
-def _tangent_projection(*, staged: bool = False, parallel: bool = False) -> str:
+def _tangent_projection(*, staged: bool = False, parallel: bool = False, cooperative: bool = False) -> str:
     """Project a fixed-normal tangent pair using the sweep's velocity storage."""
     sibling = "off + 1" if parallel else "world_base + (parent_idx + 2)"
-    source = f"""
+    # A cooperative warp broadcasts the sibling row and its impulse change
+    # to the lanes that update the two bodies.
+    source = "sib = parent_idx + 2;" if cooperative else ""
+    source += f"""
         const int sib_off = {sibling};
         const float other = propagation_impulses.data[sib_off];
     """
@@ -20773,12 +20740,20 @@ def _tangent_projection(*, staged: bool = False, parallel: bool = False) -> str:
     """
     for side in ("a", "b"):
         body = f"l{side}" if staged else f"b{side}"
-        velocity = f"s_qd[{body} * 6 + k]" if staged else f"v{side}[k]"
+        if staged:
+            velocity = f"s_qd[{body} * 6 + k]"
+        elif cooperative:
+            velocity = f"propagation_body_qd.data[{body} * 6 + k]"
+        else:
+            velocity = f"v{side}[k]"
         jacobian = f"j{side}[k]" if parallel else f"propagation_J_{side}.data[off * 6 + k]"
-        source += f"""
-            if ({body} >= 0) sibling_residual += propagation_J_{side}.data[sib_off * 6 + k] * {velocity};
-            if ({body} >= 0) cross += {jacobian} * propagation_MiJt_{side}.data[sib_off * 6 + k];
-        """
+        residual = f"sibling_residual += propagation_J_{side}.data[sib_off * 6 + k] * {velocity};"
+        cross = f"cross += {jacobian} * propagation_MiJt_{side}.data[sib_off * 6 + k];"
+        # Combining the two guards changes register use in shared and register-backed sweeps.
+        if cooperative and not staged:
+            source += f"if ({body} >= 0) {{ {residual} {cross} }}\n"
+        else:
+            source += f"if ({body} >= 0) {residual}\nif ({body} >= 0) {cross}\n"
     source += f"""
         }}
         const float inv_sib = propagation_eff_mass_inv.data[sib_off];
@@ -20791,7 +20766,7 @@ def _tangent_projection(*, staged: bool = False, parallel: bool = False) -> str:
         const float scale = mag > radius ? radius / mag : 1.0f;
         new_impulse *= scale;
         const float sib_new = trial_sib * scale;
-        {"" if parallel else "const float "}sib_delta = sib_new - other;
+        {"" if parallel or cooperative else "const float "}sib_delta = sib_new - other;
         propagation_impulses.data[sib_off] = sib_new;
     """
     return source + ("}" if parallel else "")
@@ -21101,11 +21076,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 if (row_type == {contact_type}) {{
                     if (new_impulse < 0.0f) new_impulse = 0.0f;
                 }} else if (row_type == {friction_type}) {{
-                    const int parent_idx = propagation_row_parent.data[off];
-                    float lambda_n = propagation_impulses.data[world_base + parent_idx];
-                    for (int patch_row = propagation_row_parent.data[world_base + parent_idx]; patch_row >= 0 && patch_row != parent_idx; patch_row = propagation_row_parent.data[world_base + patch_row])
-                        lambda_n += propagation_impulses.data[world_base + patch_row];
-                    const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.0f);
+                    {_PROPAGATION_FRICTION_RADIUS_CUDA}
                     if (slot != parent_idx + 1) {{
                         new_impulse = old_impulse;
                     }} else {{
@@ -21206,11 +21177,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 if (row_type == {contact_type}) {{
                     if (new_impulse < 0.0f) new_impulse = 0.0f;
                 }} else if (row_type == {friction_type}) {{
-                    const int parent_idx = propagation_row_parent.data[off];
-                    float lambda_n = propagation_impulses.data[world_base + parent_idx];
-                    for (int patch_row = propagation_row_parent.data[world_base + parent_idx]; patch_row >= 0 && patch_row != parent_idx; patch_row = propagation_row_parent.data[world_base + patch_row])
-                        lambda_n += propagation_impulses.data[world_base + patch_row];
-                    const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.0f);
+                    {_PROPAGATION_FRICTION_RADIUS_CUDA}
                     if (slot != parent_idx + 1) {{
                         new_impulse = old_impulse;
                     }} else {{
@@ -21633,43 +21600,12 @@ def _get_pgs_solve_propagation_contact_kernel(
             if (row_type == {contact_type}) {{
                 if (new_impulse < 0.0f) new_impulse = 0.0f;
             }} else if (row_type == {friction_type}) {{
-                const int parent_idx = propagation_row_parent.data[off];
-                // A patch's normal rows form a cycle through their parent links and share its load.
-                float lambda_n = propagation_impulses.data[world_base + parent_idx];
-                for (int patch_row = propagation_row_parent.data[world_base + parent_idx];
-                     patch_row >= 0 && patch_row != parent_idx;
-                     patch_row = propagation_row_parent.data[world_base + patch_row])
-                    lambda_n += propagation_impulses.data[world_base + patch_row];
-                const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.0f);
+                {_PROPAGATION_FRICTION_RADIUS_CUDA}
                 if (i != parent_idx + 1) {{
                     // The first tangent row solves both tangents of its contact.
                     new_impulse = old_impulse;
                 }} else {{
-                    sib = parent_idx + 2;
-                    const int sib_off = world_base + sib;
-                    const float other = propagation_impulses.data[sib_off];
-                    float sibling_residual = propagation_rhs.data[sib_off];
-                    float cross = 0.0f;
-                    for (int k = 0; k < 6; ++k) {{
-                        if (ba >= 0) {{
-                            sibling_residual += propagation_J_a.data[sib_off * 6 + k] * propagation_body_qd.data[ba * 6 + k];
-                            cross += propagation_J_a.data[off * 6 + k] * propagation_MiJt_a.data[sib_off * 6 + k];
-                        }}
-                        if (bb >= 0) {{
-                            sibling_residual += propagation_J_b.data[sib_off * 6 + k] * propagation_body_qd.data[bb * 6 + k];
-                            cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
-                        }}
-                    }}
-                    const float inv_sib = propagation_eff_mass_inv.data[sib_off];
-                    float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross,
-                        inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, residual, sibling_residual, old_impulse, other,
-                        radius, omega);
-                    const float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
-                    const float scale = mag > radius ? radius / mag : 1.0f;
-                    new_impulse = pair.x * scale;
-                    const float sib_new = pair.y * scale;
-                    sib_delta = sib_new - other;
-                    propagation_impulses.data[sib_off] = sib_new;
+                    {_tangent_projection(cooperative=True)}
                 }}
             }}
             delta_impulse = new_impulse - old_impulse;

@@ -5448,6 +5448,26 @@ def contact_restitution_fires(
 
 
 @wp.func
+def contact_normal_bias(
+    phi: float,
+    beta: float,
+    speculative_scale: float,
+    dt: float,
+    bounds: wp.array2d[float],
+    world: int,
+    row: int,
+):
+    """Limit separation speed for penetrating rows and allow closing across a positive gap."""
+    if phi < 0.0:
+        bias = beta * phi / dt
+        bound = bounds[world, row]
+        if wp.isfinite(bound):
+            bias = wp.max(bias, -bound)
+        return bias
+    return speculative_scale * phi / dt
+
+
+@wp.func
 def world_contact_row_dot(
     world_dof_count: wp.array[int],
     world_dof_indices: wp.array2d[int],
@@ -7764,13 +7784,9 @@ def compute_mf_effective_mass_and_rhs(
             # Speculative rows stay rigid so a closing contact reaches the surface
             # instead of leaking closing speed into penetration.
             row_w = contact_w
-        if phi_val < 0.0:
-            bias = pgs_beta * phi_val / dt
-            bound = mf_row_max_depenetration_velocity[world, i]
-            if wp.isfinite(bound):
-                bias = wp.max(bias, -bound)
-        else:
-            bias = contact_speculative_scale * phi_val / dt
+        bias = contact_normal_bias(
+            phi_val, pgs_beta, contact_speculative_scale, dt, mf_row_max_depenetration_velocity, world, i
+        )
         rebound_velocity = mf_row_rebound_velocity[world, i]
         if rebound_velocity > 0.0:
             relative_incident = float(0.0)
@@ -9190,13 +9206,9 @@ def compute_propagation_effective_mass_and_rhs(
         if phi <= 0.0 or temporal:
             # Temporal sweeps need the split spring weight if a speculative row closes later.
             row_w = contact_w
-        if phi < 0.0:
-            bias = pgs_beta * phi / dt
-            bound = propagation_row_max_depenetration_velocity[world, i]
-            if wp.isfinite(bound):
-                bias = wp.max(bias, -bound)
-        else:
-            bias = contact_speculative_scale * phi / dt
+        bias = contact_normal_bias(
+            phi, pgs_beta, contact_speculative_scale, dt, propagation_row_max_depenetration_velocity, world, i
+        )
         rebound_velocity = propagation_row_rebound_velocity[world, i]
         if rebound_velocity > 0.0 and not temporal:
             relative_incident = (
