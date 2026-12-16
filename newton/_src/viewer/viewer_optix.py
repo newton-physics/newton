@@ -830,9 +830,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._optix_ground_meshes = {
             shapes.mesh for shapes in self._shape_instances.values() if int(shapes.geo_type) == int(GeoType.PLANE)
         }
-        self._optix_ground_subdivisions = {
-            mesh: self._checker_subdivisions_for_mesh(mesh) for mesh in self._optix_ground_meshes
-        }
+        self._optix_ground_subdivisions = self._ground_checker_subdivisions()
         self._optix_default_material_meshes = {
             shapes.mesh
             for shapes in self._shape_instances.values()
@@ -840,16 +838,21 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         }
         self._packed_shape_updates.pop(self._active_layer_id, None)
 
-    def _checker_subdivisions_for_mesh(self, mesh: str) -> tuple[float, float]:
-        """Return subdivisions that produce world-meter checkers on a plane mesh."""
-        mesh_id = self._mesh_ids.get(mesh)
-        if mesh_id is None:
-            return 0.0, 0.0
-        vertices = np.asarray(self._api.scene._meshes[mesh_id].vertices, dtype=np.float32)
-        if len(vertices) == 0:
-            return 0.0, 0.0
-        extents = np.ptp(vertices, axis=0)
-        return float(extents[0] / self._GROUND_CHECKER_SIZE), float(extents[1] / self._GROUND_CHECKER_SIZE)
+    def _ground_checker_subdivisions(self) -> dict[str, tuple[float, float]]:
+        """Return checker subdivisions that give 1 m cells on each model plane mesh.
+
+        Plane geometry bakes the shape scale, so every shape of a plane batch shares it.
+        """
+        planes = [shapes for shapes in self._shape_instances.values() if shapes.mesh in self._optix_ground_meshes]
+        if not planes:
+            return {}
+        scales = self.model.shape_scale.numpy()
+        subdivisions = {}
+        for shapes in planes:
+            if shapes.model_shapes:
+                width, length = _plane_dimensions(tuple(float(v) for v in scales[shapes.model_shapes[0]][:2]))
+                subdivisions[shapes.mesh] = (width / self._GROUND_CHECKER_SIZE, length / self._GROUND_CHECKER_SIZE)
+        return subdivisions
 
     @override
     def log_shapes(
@@ -1148,6 +1151,8 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         )
         instance_id = self._standalone_mesh_instances.get(name)
         scene = self._api.scene
+        # warp-optix 0.4 ignores log_mesh(backface_culling=...); a later release applies it per mesh
+        # through Scene.set_instance_double_sided(), which replaces these Instance writes.
         double_sided = not backface_culling
         if double_sided != (name in self._double_sided_meshes):
             if double_sided:
@@ -1452,6 +1457,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                 raise RuntimeError(f"OptiX returned image shape {image.shape}, expected {expected_shape[:2]}")
             if output is None:
                 output = wp.empty(expected_shape, dtype=wp.uint8, device=self.device)
+            # Use the public Renderer.render_stream once the warp-optix pin includes it.
             stream = renderer._render_stream
             wp.launch(pack_rgb8_frame, dim=image.shape, inputs=[image, 0.0], outputs=[output], stream=stream)
             wp.synchronize_stream(stream)

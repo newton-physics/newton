@@ -361,23 +361,18 @@ class TestViewerOptix(unittest.TestCase):
             viewer.close()
 
     def test_ground_checker_subdivisions_use_metric_plane_extents(self):
-        """Size plane checker subdivisions in meters."""
+        """Size plane checker subdivisions in meters from the plane shape scale."""
+        builder = newton.ModelBuilder()
+        ground = builder.add_ground_plane()
+        plane = builder.add_shape_plane(body=-1, width=10.0, length=6.0)
         viewer = ViewerOptix.__new__(ViewerOptix)
-        viewer._mesh_ids = {"ground": 0}
-        viewer._api = SimpleNamespace(
-            scene=SimpleNamespace(
-                _meshes=[
-                    SimpleNamespace(
-                        vertices=np.asarray(
-                            ((-5.0, -3.0, 0.0), (5.0, -3.0, 0.0), (5.0, 3.0, 0.0), (-5.0, 3.0, 0.0)),
-                            dtype=np.float32,
-                        )
-                    )
-                ]
-            )
-        )
-
-        self.assertEqual(viewer._checker_subdivisions_for_mesh("ground"), (10.0, 6.0))
+        viewer.model = builder.finalize(device="cpu")
+        viewer._shape_instances = {
+            name: SimpleNamespace(mesh=name, model_shapes=[shape])
+            for name, shape in (("ground", ground), ("plane", plane))
+        }
+        viewer._optix_ground_meshes = {"ground", "plane"}
+        self.assertEqual(viewer._ground_checker_subdivisions(), {"ground": (1000.0, 1000.0), "plane": (10.0, 6.0)})
 
     @requires("warp_optix")
     def test_manually_logged_plane_uses_metric_checkers(self):
