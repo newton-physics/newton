@@ -18,7 +18,7 @@ from ..solver import SolverBase
 from . import affine_body as affine_body_kernels
 from . import contact as contact_kernels
 from . import kernels as style3d_kernels
-from .affine_body import AffineBody, update_fixed_bodies
+from .affine_body import AffineBody, update_joint_primitives
 from .builder import PDMatrixBuilder, _compute_max_neighbors
 from .collision import Collision
 from .collision import kernels as collision_kernels
@@ -1104,7 +1104,7 @@ class SolverStyle3D(SolverBase):
     def _to_internal_state(self, state: State, dt: float):
         """Populate internal solver state and refresh flags for all DOF blocks."""
         if self._affine_body is not None:
-            update_fixed_bodies(self._affine_body)
+            update_joint_primitives(self._affine_body)
         if self._particle_count > 0:
             wp.copy(self._x, state.particle_q, count=self._particle_count)
             wp.copy(self._v, state.particle_qd, count=self._particle_count)

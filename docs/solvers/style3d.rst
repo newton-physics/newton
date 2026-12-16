@@ -109,8 +109,9 @@ controller or diagnostic.
 
 The structural constraints and limits use ``Config.joint_stiffness_ratio``
 and the augmented Lagrangian settings below. Per-axis ``joint_limit_ke``
-and ``joint_limit_kd`` do not set the penalty. Recreate the solver after
-changing prismatic travel limits, which are part of the cached geometry.
+and ``joint_limit_kd`` do not set the penalty. Each step reads the current
+joint frames, axes, travel limits, and enabled flags. In-place changes to
+these arrays also take effect when replaying a captured CUDA graph.
 
 Joint drives
 ------------

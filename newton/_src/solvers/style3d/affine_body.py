@@ -762,7 +762,7 @@ def propagate_world_fixed_bodies_kernel(
 
 
 @wp.kernel
-def init_joint_primitives_kernel(
+def update_joint_primitives_kernel(
     body_fixed: wp.array[bool],
     joint_type: wp.array[int],
     joint_dof_dim: wp.array2d[int],
@@ -814,15 +814,10 @@ def init_joint_primitives_kernel(
     if parent >= 0:
         parent_com = body_com[parent]
     # World-fixed bodies contribute zero inverse mass, but retain their body-local geometry.
-    mass_body_a = child
+    mass_body_a = -1 if body_fixed[child] else child
     mass_body_b = parent
-    # A weld anchored to the world is skipped during assembly. Cache its
-    # free-body coefficients for the step when the upstream weld is released.
-    if not weld and body_fixed[child]:
-        mass_body_a = -1
-    if not weld and parent >= 0:
-        if body_fixed[parent]:
-            mass_body_b = -1
+    if parent >= 0 and body_fixed[parent]:
+        mass_body_b = -1
 
     axis = wp.vec3(0.0)
     transverse = wp.vec3(0.0)
@@ -1458,8 +1453,32 @@ def affine_joint_off_diag_multiply_kernel(
                 wp.atomic_add(Ax, 4 * bodies[side] + block, products[4 * side + block])
 
 
-def update_fixed_bodies(affine: "AffineBody") -> None:
-    """Refresh the world-fixed mask and anchor poses without host transfers."""
+def init_joint_primitives(affine: "AffineBody") -> None:
+    """Allocate structural joint data and fixed-capacity scratch space for nonlinear iterations."""
+    model = affine.model
+    affine._body_fixed = wp.zeros(model.body_count, dtype=bool, device=model.device)
+    affine._fixed_pose = wp.empty(model.body_count, dtype=wp.transform, device=model.device)
+    affine._joint_primitives = wp.empty(model.joint_count, dtype=AffineJointPrimitives, device=model.device)
+    affine._joint_tangents = wp.empty(model.joint_count, dtype=AffineJointTangent, device=model.device)
+    pair_capacity = _JOINT_PAIR_CAPACITY * model.joint_count
+    # Separate slot arrays keep the joint header small and let PCG load only active pairs.
+    # Anchors are COM-local [m], or body-local direction markers when the mask is set.
+    # Body -1 uses world coordinates. Hessians store (k, v), representing k I - v v^T
+    # when k > 0, or v v^T when k == 0 (plane); units are N/m and sqrt(N/m).
+    affine._joint_pair_anchors_a = wp.empty(pair_capacity, dtype=wp.vec3, device=model.device)
+    affine._joint_pair_anchors_b = wp.empty(pair_capacity, dtype=wp.vec3, device=model.device)
+    affine._joint_pair_hessians = wp.zeros(pair_capacity, dtype=wp.vec4, device=model.device)
+    affine._joint_pair_multipliers = wp.zeros(pair_capacity, dtype=wp.vec3, device=model.device)
+    affine._joint_pair_residuals = wp.zeros(pair_capacity, dtype=wp.vec3, device=model.device)
+    affine._joint_limit_multipliers = wp.zeros(model.joint_dof_count, dtype=wp.vec2, device=model.device)
+    affine._joint_limit_errors = wp.zeros(model.joint_dof_count, dtype=wp.vec2, device=model.device)
+    affine._joint_limit_rhos = wp.zeros(model.joint_dof_count, dtype=float, device=model.device)
+    affine._joint_limit_stiffnesses = wp.zeros(model.joint_dof_count, dtype=float, device=model.device)
+    update_joint_primitives(affine)
+
+
+def update_joint_primitives(affine: "AffineBody") -> None:
+    """Cache geometry and effective masses for this step after propagating world welds on the device."""
     model = affine.model
     if model.joint_count:
         affine._body_fixed.zero_()
@@ -1480,37 +1499,8 @@ def update_fixed_bodies(affine: "AffineBody") -> None:
             outputs=[affine._body_fixed, affine._fixed_pose],
             device=model.device,
         )
-
-
-def init_joint_primitives(affine: "AffineBody") -> None:
-    """Allocate reference primitives and inactive tangents directly from the model's joint count.
-
-    Ball, revolute, prismatic, D6, and non-world-fixed weld joints are evaluated.
-    Prismatic limits are read at initialization; recreate the solver after changing them.
-    """
-    model = affine.model
-    affine._body_fixed = wp.zeros(model.body_count, dtype=bool, device=model.device)
-    affine._fixed_pose = wp.empty(model.body_count, dtype=wp.transform, device=model.device)
-    update_fixed_bodies(affine)
-    affine._joint_primitives = wp.empty(model.joint_count, dtype=AffineJointPrimitives, device=model.device)
-    affine._joint_tangents = wp.empty(model.joint_count, dtype=AffineJointTangent, device=model.device)
-    pair_capacity = _JOINT_PAIR_CAPACITY * model.joint_count
-    # Separate slot arrays keep the joint header small and let PCG load only active pairs.
-    # Anchors are COM-local [m], or body-local direction markers when the mask is set.
-    # Body -1 uses world coordinates. Hessians store (k, v), representing k I - v v^T
-    # when k > 0, or v v^T when k == 0 (plane); units are N/m and sqrt(N/m).
-    affine._joint_pair_anchors_a = wp.empty(pair_capacity, dtype=wp.vec3, device=model.device)
-    affine._joint_pair_anchors_b = wp.empty(pair_capacity, dtype=wp.vec3, device=model.device)
-    affine._joint_pair_hessians = wp.zeros(pair_capacity, dtype=wp.vec4, device=model.device)
-    affine._joint_pair_multipliers = wp.zeros(pair_capacity, dtype=wp.vec3, device=model.device)
-    affine._joint_pair_residuals = wp.zeros(pair_capacity, dtype=wp.vec3, device=model.device)
-    affine._joint_limit_multipliers = wp.zeros(model.joint_dof_count, dtype=wp.vec2, device=model.device)
-    affine._joint_limit_errors = wp.zeros(model.joint_dof_count, dtype=wp.vec2, device=model.device)
-    affine._joint_limit_rhos = wp.zeros(model.joint_dof_count, dtype=float, device=model.device)
-    affine._joint_limit_stiffnesses = wp.zeros(model.joint_dof_count, dtype=float, device=model.device)
-    if model.joint_count:
         wp.launch(
-            init_joint_primitives_kernel,
+            update_joint_primitives_kernel,
             dim=model.joint_count,
             inputs=[
                 affine._body_fixed,

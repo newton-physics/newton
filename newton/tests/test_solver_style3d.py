@@ -1957,6 +1957,63 @@ def test_affine_world_welds(test, device):
         np.testing.assert_allclose(state.body_qd.numpy()[:, 0], 0.5, atol=0.02)
 
 
+def test_affine_joint_updates(test, device):
+    """Keep joint mass and anchor data current across steps and CUDA graph replays."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    root = builder.add_joint_fixed(-1, parent)
+    ball = builder.add_joint_ball(parent, child)
+    builder.add_articulation([root, ball])
+    # Close the loop so both ends of the ball joint start out fixed.
+    lock = builder.add_joint_fixed(-1, child)
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(
+        model,
+        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+        config=newton.solvers.SolverStyle3D.Config(
+            iterations=1, joint_stiffness_ratio=1.0, augmented_lagrangian_rho_scale=0.0
+        ),
+    )
+    state, out = model.state(), model.state()
+    forces = np.zeros((2, 6), dtype=np.float32)
+    forces[child, 0] = 100.0
+    state.body_f.assign(forces)
+    dt = 0.01
+    solver.step(state, out, None, None, dt)
+    np.testing.assert_array_equal(out.body_qd.numpy(), 0.0)
+    graph = None
+    if wp.get_device(device).is_cuda and wp.is_conditional_graph_supported() and not wp.config.verify_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            solver.step(state, out, None, None, dt)
+        graph = capture.graph
+
+    def step():
+        if graph is None:
+            solver.step(state, out, None, None, dt)
+        else:
+            wp.capture_launch(graph)
+
+    enabled = model.joint_enabled.numpy().copy()
+    enabled[[root, lock]] = False
+    model.joint_enabled.assign(enabled)
+    step()
+    with test.subTest(case="release both bodies"):
+        # Two unit masses and a penalty of reduced_mass / dt^2 halve the relative speed.
+        np.testing.assert_allclose(out.body_qd.numpy()[:, 0], [0.25, 0.75], atol=1e-5)
+
+    enabled[root] = True
+    model.joint_enabled.assign(enabled)
+    state.body_f.zero_()
+    frames = model.joint_X_p.numpy().copy()
+    frames[ball, 0] = 0.1
+    model.joint_X_p.assign(frames)
+    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+    step()
+    with test.subTest(case="move the ball anchor on a fixed parent"):
+        np.testing.assert_allclose(out.body_q.numpy()[:, 0], [0.0, 0.05], atol=1e-6)
+
+
 def test_affine_joint_limits(test, device):
     """Check limit forces and PCG nullspaces in FK coordinates, including changing active sets."""
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -2895,6 +2952,14 @@ add_function_test(
     TestSolverStyle3D,
     "test_affine_world_welds",
     test_affine_world_welds,
+    devices=devices,
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_affine_joint_updates",
+    test_affine_joint_updates,
     devices=devices,
     check_output=False,
 )
