@@ -5393,6 +5393,12 @@ f 4 5 8
                     f.write(struct.pack("<fff", *v))
                 f.write(struct.pack("<H", 0))
 
+    @staticmethod
+    def _fitted_world_half_extents(builder, shape):
+        """Return the half-extents of a fitted box or ellipsoid along the body axes."""
+        rot = np.array(wp.quat_to_matrix(builder.shape_transform[shape].q)).reshape(3, 3)
+        return np.abs(rot) @ np.array(builder.shape_scale[shape])
+
     @requires("trimesh")
     def test_fit_box_to_mesh_aabb(self):
         """type='box' mesh='...' with fitaabb='true' produces a box matching the mesh AABB."""
@@ -5413,9 +5419,10 @@ f 4 5 8
             builder = newton.ModelBuilder()
             builder.add_mjcf(mjcf)
             self.assertEqual(builder.shape_type[0], GeoType.BOX)
-            # shape_scale stores (hx, hy, hz)
+            # MuJoCo fits the box in the mesh's principal-axis frame, longest axis last.
             s = builder.shape_scale[0]
-            np.testing.assert_allclose([s[0], s[1], s[2]], [1.0, 0.5, 2.0], atol=1e-4)
+            np.testing.assert_allclose([s[0], s[1], s[2]], [0.5, 1.0, 2.0], atol=1e-4)
+            np.testing.assert_allclose(self._fitted_world_half_extents(builder, 0), [1.0, 0.5, 2.0], atol=1e-4)
 
     @requires("trimesh")
     def test_fit_box_applies_mesh_reference_pose(self):
@@ -5474,7 +5481,8 @@ f 4 5 8
             builder.add_mjcf(mjcf)
 
         scale = builder.shape_scale[0]
-        np.testing.assert_allclose([scale[0], scale[1], scale[2]], [2.0, 1.0, 4.0], atol=1e-4)
+        np.testing.assert_allclose([scale[0], scale[1], scale[2]], [1.0, 2.0, 4.0], atol=1e-4)
+        np.testing.assert_allclose(self._fitted_world_half_extents(builder, 0), [2.0, 1.0, 4.0], atol=1e-4)
 
     @requires("trimesh")
     def test_fit_sphere_to_mesh_aabb(self):
@@ -5640,7 +5648,8 @@ f 4 5 8
             builder.add_mjcf(mjcf)
             self.assertEqual(builder.shape_type[0], GeoType.BOX)
             s = builder.shape_scale[0]
-            np.testing.assert_allclose([s[0], s[1], s[2]], [2.0, 1.0, 4.0], atol=1e-4)
+            np.testing.assert_allclose([s[0], s[1], s[2]], [1.0, 2.0, 4.0], atol=1e-4)
+            np.testing.assert_allclose(self._fitted_world_half_extents(builder, 0), [2.0, 1.0, 4.0], atol=1e-4)
 
     @requires("trimesh")
     def test_fit_cylinder_to_mesh_aabb(self):
@@ -5688,8 +5697,48 @@ f 4 5 8
             builder.add_mjcf(mjcf)
             self.assertEqual(builder.shape_type[0], GeoType.ELLIPSOID)
             s = builder.shape_scale[0]
-            # Ellipsoid uses AABB half-extents directly: (1.0, 0.5, 2.0)
-            np.testing.assert_allclose([s[0], s[1], s[2]], [1.0, 0.5, 2.0], atol=1e-4)
+            # Ellipsoid uses the AABB half-extents in the principal-axis frame.
+            np.testing.assert_allclose([s[0], s[1], s[2]], [0.5, 1.0, 2.0], atol=1e-4)
+            np.testing.assert_allclose(self._fitted_world_half_extents(builder, 0), [1.0, 0.5, 2.0], atol=1e-4)
+
+    @requires("scipy", "mujoco")
+    def test_fit_to_mesh_matches_mujoco(self):
+        """Fitted primitives match MuJoCo's size, position and axes for an irregular mesh."""
+        import mujoco
+
+        vertices = "0 0 0 1 0 0 0 1 0 0 0 1 0.3 0.4 1.2 0.8 0.9 0.1"
+        types = {"sphere": 1, "capsule": 2, "cylinder": 2, "box": 3, "ellipsoid": 3}
+        # The small mesh's volume is below compute_inertia_box()'s cutoff but above MuJoCo's.
+        for scale in (1.0, 5e-5):
+            for fitaabb in ("true", "false"):
+                for geom_type, size_count in types.items():
+                    with self.subTest(scale=scale, fitaabb=fitaabb, geom_type=geom_type):
+                        mjcf = f"""\
+<mujoco>
+    <compiler fitaabb="{fitaabb}"/>
+    <asset><mesh name="m" vertex="{vertices}" scale="{scale} {scale} {scale}"/></asset>
+    <worldbody>
+        <body name="b">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <geom name="g" type="{geom_type}" mesh="m" pos="0.1 0.2 0.3" euler="10 20 30"/>
+        </body>
+    </worldbody>
+</mujoco>"""
+                        reference = mujoco.MjModel.from_xml_string(mjcf)
+                        builder = newton.ModelBuilder()
+                        builder.add_mjcf(mjcf)
+                        s = np.array(builder.shape_scale[0])
+                        np.testing.assert_allclose(s[:size_count], reference.geom_size[0, :size_count], rtol=1e-4)
+                        t = builder.shape_transform[0]
+                        np.testing.assert_allclose([t.p[0], t.p[1], t.p[2]], reference.geom_pos[0], rtol=1e-5)
+                        if geom_type != "sphere":
+                            rot = np.array(wp.quat_to_matrix(t.q)).reshape(3, 3)
+                            reference_rot = np.zeros(9)
+                            mujoco.mju_quat2Mat(reference_rot, reference.geom_quat[0])
+                            # Principal-axis signs are arbitrary; compare corresponding axes as lines.
+                            reference_rot = reference_rot.reshape(3, 3)
+                            for axis in range(3):
+                                self.assertAlmostEqual(abs(rot[:, axis] @ reference_rot[:, axis]), 1.0, places=4)
 
     @requires("trimesh", *MUJOCO_MODULES)
     def test_mesh_geom_type_defaults(self):
