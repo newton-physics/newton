@@ -2795,6 +2795,9 @@ class CollisionPipeline:
                 has_heightfields=has_heightfields,
                 use_lean_gjk_mpr=use_lean_gjk_mpr,
                 tetrahedron_separation=tetrahedron_separation,
+                # Reuse shortens the queue as objects settle. Keep moving hulls on
+                # the same support search and edge order across that transition.
+                ordered_refinement=reuse_stationary_contacts and split_gjk_mpr,
                 warp_shared_pairs=warp_shared_pairs and (split_gjk_mpr or warp_shared_non_plane_pairs),
                 convex_support_acceleration=model._convex_support_lut.shape[0] > 1,
                 has_generic_convex_pairs=has_generic_convex_pairs,
@@ -3032,9 +3035,6 @@ class CollisionPipeline:
                     "reuse_stationary_contacts requires packed keys, fixed geometry and no hydroelastic contacts"
                 )
             self._stationary_contacts = StationaryContacts(model, self.broad_phase_shape_pairs)
-            # Reuse shortens the refinement queue. Keep moving hulls on the same
-            # long-queue algorithm even when nearby objects come to rest.
-            self.narrow_phase._refine_shared_limit = 0
 
         self.contact_matching = contact_matching
         self._matching_enabled = matching_enabled

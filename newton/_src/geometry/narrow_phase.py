@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from typing import Any
 
 import warp as wp
@@ -1574,11 +1574,14 @@ def create_narrow_phase_kernels_gjk_mpr_split(
     post_process_contact: Any = None,
     speculative: bool = False,
     warp_shared: bool = True,
+    ordered_refinement: bool = False,
 ):
     """Create graph-capturable MPR, GJK/refinement, and manifold work-queue kernels.
 
     Without ``warp_shared`` no pair is solved by a whole warp, and the
-    refine kernel compiles only the per-lane refinement.
+    refine kernel compiles only the per-lane refinement. With
+    ``ordered_refinement`` a short queue shares only the box-hull axis scan,
+    keeping support queries and tie breaking independent of queue length.
     """
     if support_func is None:
         support_func = support_map
@@ -1587,12 +1590,14 @@ def create_narrow_phase_kernels_gjk_mpr_split(
 
     support_funcs = create_support_map_function(support_func, use_precomputed_center=True)
     solve_mpr = create_solve_mpr(
-        support_func, _support_funcs=support_funcs, depth_certificate=create_solve_box_penetration
+        support_func,
+        _support_funcs=support_funcs,
+        depth_certificate=partial(create_solve_box_penetration, serial_order=ordered_refinement),
     )
     solve_gjk = create_solve_closest_distance(support_func, _support_funcs=support_funcs)
     # Warp-cooperative solvers handle one pair per warp: the many support
     # queries of a pair scan its hull vertices across all lanes.
-    if warp_shared:
+    if warp_shared and not ordered_refinement:
         warp_support = create_warp_cooperative_support(support_func)
         warp_support_funcs = create_support_map_function(warp_support, use_precomputed_center=True)
         warp_solve_mpr = create_solve_mpr(
@@ -2126,7 +2131,13 @@ def create_narrow_phase_kernels_gjk_mpr_split(
         # Compile refinement separately: its retries and raycast would raise
         # register pressure for every ordinary separated GJK query.
         kernel_module = f"narrow_phase_gjk_{suffix}_{refine_overlap}"
-        wp.set_module_options(WARP_DETERMINISM_OFF, module=kernel_module)
+        options = WARP_DETERMINISM_OFF
+        if refine_overlap and ordered_refinement:
+            kernel_module += "_ordered"
+            # Different FMA contractions in the serial and warp scans can
+            # change a near-tied normal and invalidate a warm-start match.
+            options = {**options, "fuse_fp": False}
+        wp.set_module_options(options, module=kernel_module)
 
         @wp.kernel(enable_backward=False, module=kernel_module)
         def narrow_phase_gjk_kernel(
@@ -2218,6 +2229,8 @@ def create_narrow_phase_kernels_gjk_mpr_split(
                         hull = _warp_sized_hull(pair[0], shape_types, shape_source) or _warp_sized_hull(
                             pair[1], shape_types, shape_source
                         )
+                        if wp.static(ordered_refinement):
+                            hull = hull and (shape_types[pair[0]] == GeoType.BOX or shape_types[pair[1]] == GeoType.BOX)
                         if wp.static(warp_shared) and shared and hull:
                             own_hull = 1
                     hull_lanes = _warp_ballot(own_hull)
@@ -3257,6 +3270,7 @@ class NarrowPhase:
     _tetrahedron_separation = False
     # Whether a pair for the warp-per-pair kernel can occur (see _warp_shared_pair).
     _warp_shared_pairs = True
+    _ordered_refinement = False
 
     def __init__(
         self,
@@ -3593,6 +3607,7 @@ class NarrowPhase:
                 post_process_contact=split_post_process,
                 speculative=speculative,
                 warp_shared=self._warp_shared_pairs,
+                ordered_refinement=self._ordered_refinement and self._warp_shared_pairs,
             )
         else:
             self.narrow_phase_mpr_kernel = None
@@ -5332,7 +5347,10 @@ class NarrowPhase:
 class _PipelineNarrowPhase(NarrowPhase):
     """Build kernel variants selected from the pipeline's collision topology."""
 
-    def __init__(self, *, tetrahedron_separation: bool, warp_shared_pairs: bool, **kwargs):
+    def __init__(
+        self, *, tetrahedron_separation: bool, warp_shared_pairs: bool, ordered_refinement: bool = False, **kwargs
+    ):
         self._tetrahedron_separation = tetrahedron_separation
         self._warp_shared_pairs = warp_shared_pairs
+        self._ordered_refinement = ordered_refinement
         super().__init__(**kwargs)
