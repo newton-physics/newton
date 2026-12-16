@@ -26,6 +26,9 @@ from newton.solvers import SolverBase, SolverSteel
 CONTACT_MAX = 8192
 
 
+IGNORED_JOINT_LIMITS_WARNING = "SolverSteel ignores the finite position limits"
+
+
 def printf_capture_is_reliable() -> bool:
     """Whether a test may assert on stdout captured around a kernel's ``wp.printf``.
 
@@ -137,15 +140,15 @@ def _build_four_bar():
     return b
 
 
-def _loop_anchor_gap(model, state) -> float:
-    """World-space distance between the loop joint's parent and child anchors [m]."""
+def _loop_anchor_gap(model, state, joint_type=newton.JointType.BALL) -> float:
+    """World-space distance between the parent and child anchors of the last loop joint of ``joint_type`` [m]."""
     bq = state.body_q.numpy().reshape(-1, 7).astype(np.float64)
     jt = model.joint_type.numpy()
     jp = model.joint_parent.numpy()
     jc = model.joint_child.numpy()
     Xp = model.joint_X_p.numpy()
     Xc = model.joint_X_c.numpy()
-    j = int(np.nonzero(jt == int(newton.JointType.BALL))[0][-1])
+    j = int(np.nonzero(jt == int(joint_type))[0][-1])
 
     def anchor(body, X):
         t = wp.transform(wp.vec3(*bq[body, :3]), wp.quat(*bq[body, 3:]))
@@ -249,7 +252,7 @@ def run_fixture(
             flags = model.body_flags.numpy()
             flags[body] |= int(newton.BodyFlags.KINEMATIC)
             model.body_flags.assign(flags)
-        pipeline = newton.CollisionPipeline(model, rigid_contact_max=32)
+        pipeline = newton.CollisionPipeline(model, rigid_contact_max=32, include_static_kinematic_pairs=True)
         model.rigid_contact_max = 32
         contacts = pipeline.contacts()
         for name in ("rigid_contact_stiffness", "rigid_contact_damping", "rigid_contact_friction"):
@@ -546,6 +549,7 @@ def _build_v_jaws(tilt_deg: float, geometry: str = "box", device=None):
 # Few iterations and a soft normal law leave the velocity-only point friction rows
 # under-converged, so the tilted pinch leaks drift unless anchors correct it.
 _SQUEEZE_SOLVER = {
+    "enable_joint_limits": False,
     "iterations": 8,
     "velocity_iterations": 0,
     "baumgarte": 0.05,
@@ -585,7 +589,7 @@ def _patch_fixture(
         shape_transform=wp.array([wp.transform_identity()] * len(shape_bodies), dtype=wp.transform, device=device),
         shape_scale=wp.ones(len(shape_bodies), dtype=wp.vec3, device=device),
         shape_type=wp.zeros(len(shape_bodies), dtype=int, device=device),
-        shape_source_ptr=wp.zeros(len(shape_bodies), dtype=wp.uint64, device=device),
+        shape_source_ptr=wp.zeros(len(shape_bodies), dtype=wp.handle, device=device),
         shape_margin=wp.zeros(len(shape_bodies), dtype=float, device=device),
         shape_gap=wp.zeros(len(shape_bodies), dtype=float, device=device),
         shape_is_solid=wp.ones(len(shape_bodies), dtype=bool, device=device),
@@ -611,8 +615,11 @@ def _patch_fixture(
     return model, state, contacts, patches
 
 
-def _tree(device, links, *, branched=False, worlds=2, loop=False):
-    """Driven revolute chains (or a two-branch tree) hanging above the ground."""
+def _tree(device, links, *, branched=False, worlds=2, loop=False, loop_hinge=False, loop_anchor=(0.0, 0.0, -0.1)):
+    """Driven revolute chains (or a two-branch tree) hanging above the ground.
+
+    ``loop`` closes the first and last links with a BALL, or with a REVOLUTE about z when ``loop_hinge`` is set.
+    """
     template = newton.ModelBuilder()
     joints = []
     bodies = []
@@ -638,9 +645,11 @@ def _tree(device, links, *, branched=False, worlds=2, loop=False):
         bodies.append(link)
     template.add_articulation(joints)
     if loop:
-        template.add_joint_ball(
-            bodies[0], bodies[-1], child_xform=wp.transform(wp.vec3(0.0, 0.0, -0.1), wp.quat_identity())
-        )
+        child_xform = wp.transform(wp.vec3(*loop_anchor), wp.quat_identity())
+        if loop_hinge:
+            template.add_joint_revolute(bodies[0], bodies[-1], axis=wp.vec3(0.0, 0.0, 1.0), child_xform=child_xform)
+        else:
+            template.add_joint_ball(bodies[0], bodies[-1], child_xform=child_xform)
     builder = newton.ModelBuilder()
     builder.replicate(template, worlds)
     return builder.finalize(device=device)
@@ -1266,7 +1275,7 @@ def _articulations(device, tiles=False, profile=None, torsion_radius=None):
     if torsion_radius is not None:
         set_torsion_radius(model, torsion_radius)
     # Deterministic contact order, as in production, so A/B trajectories compare bitwise.
-    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=512, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     solver = newton.solvers.SolverSteel(model, **(profile or PROFILE))
     return model, pipeline, solver, [model.state(), model.state()], model.control()
 

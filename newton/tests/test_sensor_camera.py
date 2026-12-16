@@ -4,6 +4,7 @@
 import inspect
 import math
 import unittest
+import weakref
 
 import numpy as np
 import warp as wp
@@ -485,6 +486,34 @@ class TestSensorCamera(unittest.TestCase):
         np.testing.assert_allclose(tinted, default_hdr * np.array([1.0, 2.0, 4.0]), rtol=1.0e-5)
         self.assertEqual(len(camera._render_context._kernel_cache), kernel_count)
 
+    def test_ambient_light_survives_first_render_capture(self) -> None:
+        """Preserve ambient lighting and subsequent color changes when the first render is captured."""
+        devices = [device for device in get_test_devices() if device.is_cuda]
+        if not devices:
+            self.skipTest("Requires CUDA graph capture")
+        srgb = np.array([0.25, 0.5, 0.75])
+        albedo = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
+
+        for device in devices:
+            with self.subTest(device=device):
+                model = self._sphere_world_builder().finalize(device=device)
+                camera = SensorCamera(model)
+                state = model.state()
+                transforms = self._identity_transforms(1, device=device)
+                rays = self._rays(1, 1, device=device)
+                hdr = camera.allocate_image_color_hdr(1, 1, 1)
+
+                with wp.ScopedCapture(device=device) as capture:
+                    camera.update(state, transforms, rays, hdr_color_image=hdr)
+
+                wp.capture_launch(capture.graph)
+                np.testing.assert_allclose(hdr.numpy().reshape(-1)[:3], albedo * (0.2, 0.2, 0.225), rtol=1.0e-5)
+
+                for sky in ((0.4, 0.2, 0.1), (0.1, 0.3, 0.6)):
+                    camera.set_ambient_light(sky, ground_color=(0.0, 0.0, 0.0))
+                    wp.capture_launch(capture.graph)
+                    np.testing.assert_allclose(hdr.numpy().reshape(-1)[:3], albedo * sky, rtol=1.0e-5)
+
     def test_set_ambient_light_uniform_ground(self) -> None:
         """``ground_color=None`` gives the same ambient for every surface orientation."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -763,17 +792,18 @@ class TestSensorCamera(unittest.TestCase):
         self.assertAlmostEqual(float(depth.numpy()[0, 4, 4]), 2.5, delta=0.05)
 
     def test_camera_inside_box_sees_its_walls(self, device: str = "cpu", backend: str = "warp") -> None:
-        """A camera inside a box sees the box's walls with the default backface culling."""
+        """See the box's walls from inside and release old OptiX shapes after rebuilding."""
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         box = builder.add_shape_box(body=-1, hx=1.0, hy=1.0, hz=1.0)
         model = builder.finalize(device=device)
+        state = model.state()
         if backend == "optix":
-            model.bvh_build_shapes(model.state(), backend="optix")
+            model.bvh_build_shapes(state, backend="optix")
         camera = SensorCamera(model, backend=backend)
         depth = wp.zeros((1, 8, 8), dtype=wp.float32, device=device)
         shape_index = wp.zeros((1, 8, 8), dtype=wp.uint32, device=device)
         camera.update(
-            model.state(),
+            state,
             self._identity_transforms(1, device),
             self._rays(8, 8, fov=math.radians(40.0), device=device),
             depth_image=depth,
@@ -782,6 +812,11 @@ class TestSensorCamera(unittest.TestCase):
 
         np.testing.assert_array_equal(shape_index.numpy(), box)
         self.assertAlmostEqual(float(depth.numpy()[0, 4, 4]), 1.0, delta=0.05)
+
+        if backend == "optix":
+            old_shapes = weakref.ref(model.optix_shapes)
+            model.bvh_build_shapes(state, backend="optix")
+            self.assertIsNone(old_shapes(), "A cached camera kernel retained the previous OptiX shapes")
 
     def test_update_renders_from_camera_transforms(self) -> None:
         """Verify SensorCamera renders from the camera transforms passed to update."""

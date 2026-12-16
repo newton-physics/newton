@@ -64,6 +64,7 @@ class Example:
 
         # setup training parameters
         self.train_iter = 0
+        self.rendered_iter = 0
 
         # Factor by which the rest lengths of the springs are adjusted after each
         # iteration, relatively to the corresponding gradients. Lower values
@@ -232,7 +233,11 @@ class Example:
         self.train_iter += 1
 
     def render(self):
-        if self.viewer.is_paused():
+        # A single step while paused trains an iteration that is not shown yet.
+        stepped = self.train_iter != self.rendered_iter
+        self.rendered_iter = self.train_iter
+
+        if self.viewer.is_paused() and not stepped:
             self.viewer.begin_frame(self.viewer.time)
             self.viewer.end_frame()
             return

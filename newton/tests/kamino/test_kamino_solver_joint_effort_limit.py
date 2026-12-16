@@ -91,7 +91,15 @@ def _step(
     """Advance the model by one step from rest."""
     state_in = _initial_state(model)
     state_out = model.state()
-    solver.step(state_in, state_out, control=control, contacts=None, dt=DT)
+    observables = solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
+    solver.step(state_in, state_out, control=control, contacts=None, dt=DT, observables=observables)
+    acceleration = (state_out.body_qd.numpy()[:, 4] - state_in.body_qd.numpy()[:, 4]) / DT
+    np.testing.assert_allclose(
+        observables.body_parent_f.numpy()[:, 4],
+        model.body_inertia.numpy()[:, 1, 1] * acceleration,
+        rtol=2.0e-3,
+        atol=1.0e-4,
+    )
     return state_out
 
 
@@ -301,14 +309,21 @@ class TestSolverKaminoJointEffortLimitWarmstart(NewtonTestCase):
             state_in, state_out = _initial_state(model), model.state()
             control = model.control()
             control.joint_target_q.assign(targets)
-            solver.step(state_in, state_out, control, None, DT)
+            observables = solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
+            solver.step(state_in, state_out, control, None, DT, observables=observables)
             with wp.ScopedCapture() as capture:
-                solver.step(state_in, state_out, control, None, DT)
+                solver.step(state_in, state_out, control, None, DT, observables=observables)
             for limit in (10.0, 0.5):
                 model.joint_effort_limit.fill_(limit)
                 solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_PROPERTIES)
                 solver.reset(state=state_in)
                 wp.capture_launch(capture.graph)
+                np.testing.assert_allclose(
+                    observables.body_parent_f.numpy()[:, 4],
+                    1.0e-4 * state_out.body_qd.numpy()[:, 4] / DT,
+                    rtol=2.0e-3,
+                    atol=1.0e-4,
+                )
                 efforts = state_out.joint_lambdas_tau.numpy()
                 velocities = state_out.joint_qd.numpy()
                 for world, target in enumerate(targets):
@@ -419,7 +434,16 @@ class TestSolverKaminoJointEffortLimitDominantArmature(NewtonTestCase):
                 control = model.control()
                 control.joint_target_q.assign([target] * len(cases))
                 state_out = model.state()
-                solver.step(_initial_state(model), state_out, control=control, contacts=None, dt=dt)
+                observables = solver.observables({SolverKamino.ObservableKind.BODY_PARENT_F})
+                solver.step(
+                    _initial_state(model), state_out, control=control, contacts=None, dt=dt, observables=observables
+                )
+                np.testing.assert_allclose(
+                    observables.body_parent_f.numpy()[:, 5],
+                    inertia * state_out.joint_qd.numpy() / dt,
+                    rtol=2.0e-3,
+                    atol=1.0e-8,
+                )
                 efforts = state_out.joint_lambdas_tau.numpy()
                 velocities = state_out.joint_qd.numpy()
                 for world, (limit, friction) in enumerate(cases):

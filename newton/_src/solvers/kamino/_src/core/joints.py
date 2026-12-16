@@ -67,6 +67,24 @@ Values at or above this threshold are treated as unbounded for implicit-PD
 effort-row allocation (equivalent to ``inf`` for :func:`_has_effort_cts`).
 """
 
+JOINT_MIN_INERTIA = wp.constant(wp.float32(1.0e-18))
+"""
+Lower bound on the effective inertia of joint dynamic and effort rows [kg or kg·m²].
+
+It only keeps the compliance ``1 / m`` and its square finite in float32. The dual problem
+bounds the compliance further with :data:`JOINT_MIN_RELATIVE_INERTIA`.
+"""
+
+JOINT_MIN_RELATIVE_INERTIA = wp.constant(wp.float32(1.0e-4))
+"""
+Lower bound on the effective inertia ``m`` of joint dynamic and effort rows in the dual
+problem, relative to the inertia ``1 / d`` that the bodies present along the row, where ``d``
+is the diagonal entry of ``J M^-1 J^T``.
+
+Bounding the compliance ``1 / m`` by ``d / JOINT_MIN_RELATIVE_INERTIA`` keeps the body term
+``d`` resolved in float32 Delassus entries ``d + 1 / m``.
+"""
+
 
 ###
 # Enumerations
@@ -483,6 +501,20 @@ def _axis_rotmatn_from_vec3f(vec: wp.vec3f) -> wp.mat33f:
     ay = wp.normalize(ay)
     az = wp.cross(ax, ay)
     return wp.matrix_from_cols(ax, ay, az)
+
+
+@wp.func
+def complete_joint_axis_basis(axes: mat63f, start: int, count: int) -> wp.mat33f:
+    """Complete a basis while preserving the order and signs of the supplied axes."""
+    if count == 0:
+        return wp.identity(3, dtype=wp.float32)
+    first = axes[start]
+    if count == 1:
+        return _axis_rotmatn_from_vec3f(first)
+    second = axes[start + 1]
+    if count == 3:
+        return wp.matrix_from_cols(first, second, axes[start + 2])
+    return wp.matrix_from_cols(first, second, wp.cross(first, second))
 
 
 class JointDoFType(IntEnum):
@@ -1216,12 +1248,12 @@ class JointDoFType(IntEnum):
         # Determine the joint axes matrix based on the DoF type and axes
         if dof_type == JointDoFType.FIXED or dof_type == JointDoFType.ROD:
             pass  # R_axis_j is already set to identity
-        elif dof_type == JointDoFType.REVOLUTE:
-            R_axis_j = _axis_rotmatn_from_vec3f(dof_axes[0])
-        elif dof_type == JointDoFType.PRISMATIC:
-            R_axis_j = _axis_rotmatn_from_vec3f(dof_axes[0])
-        elif dof_type == JointDoFType.CYLINDRICAL:
-            R_axis_j = _axis_rotmatn_from_vec3f(dof_axes[0])
+        elif (
+            dof_type == JointDoFType.REVOLUTE
+            or dof_type == JointDoFType.PRISMATIC
+            or dof_type == JointDoFType.CYLINDRICAL
+        ):
+            R_axis_j = complete_joint_axis_basis(dof_axes, 0, 1)
         elif dof_type == JointDoFType.UNIVERSAL:
             ax = dof_axes[0]
             ay = dof_axes[1]
@@ -1892,21 +1924,28 @@ class JointsData:
     Joint dynamics sharing an axis with an effort-limit implicit-PD constraint are passive and
     use ``m_j := m_j_0``.
 
-    A non-zero minimum mass is enforced to avoid a
-    division-by-zero failure.
+    ``m_j`` is bounded below by :data:`JOINT_MIN_INERTIA` only to keep its reciprocal finite.
+
+    Shape of ``(sum_of_num_dynamic_joint_cts,)``.
+    """
+
+    h_j: wp.array[wp.float32] | None = None
+    """
+    Momentum of each joint dynamic constraint (as flat array), see :attr:`dq_b_j`.
 
     Shape of ``(sum_of_num_dynamic_joint_cts,)``.
     """
 
     inv_m_j: wp.array[wp.float32] | None = None
     """
-    Internal effective inverse inertia of each joint (as flat
-    array), used for implicit integration of joint dynamics.
+    Compliance of each joint dynamic constraint (as flat array).
 
-    ``inv_m_j := 1 / m_j``, computed element-wise.
+    ``inv_m_j := 1 / m_j``, computed element-wise and bounded by ``d / JOINT_MIN_RELATIVE_INERTIA``,
+    where ``d`` is the diagonal entry of ``J M^-1 J^T`` of the constraint
+    (see :data:`JOINT_MIN_RELATIVE_INERTIA`).
 
-    Note that all ``inv_m_j>0`` due to a minimum non-zero mass
-    being enforced.
+    Written with :attr:`dq_b_j` when the dual problem is built, since ``d`` depends on the
+    constraint Jacobian, whereas :attr:`m_j` and :attr:`h_j` are written with the joint states.
 
     Shape of ``(sum_of_num_dynamic_joint_cts,)``.
     """
@@ -1941,6 +1980,14 @@ class JointsData:
     h_j := a_j * dq_j^{-} + dt * tau_j_tot
     dq_b_j := inv_m_j * h_j
     ```
+    When the dual problem bounds ``inv_m_j`` below ``1 / m_j``, it adds the momentum of the
+    extra inertia at the pre-step constraint velocity ``J_q_j * u^{-}``, so that the bound adds
+    inertia to the constraint but no damping:
+    ```
+    dq_b_j := inv_m_j * (h_j + (1 / inv_m_j - m_j) * J_q_j * u^{-})
+    ```
+    The stored :attr:`h_j` remains the physical momentum.
+
     For DoFs with armature, viscous damping or unbounded implicit PD, this path
     assembles ``tau_j_tot`` as follows according to the actuation type:
 
@@ -1962,15 +2009,32 @@ class JointsData:
     Shape of ``(sum_of_num_dynamic_joint_cts,)``.
     """
 
+    m_a: wp.array[wp.float32] | None = None
+    """
+    Effective actuator inertia of each effort-limit implicit-PD row [N·s, N·m·s].
+
+    ``m_a := dt * k_d_j`` for ``VELOCITY`` actuation and ``m_a := dt * k_d_j + dt^2 * k_p_j``
+    otherwise, bounded below by :data:`JOINT_MIN_INERTIA` only to keep its reciprocal finite.
+
+    Shape of ``(sum_of_num_effort_cts,)``.
+    """
+
+    h_a: wp.array[wp.float32] | None = None
+    """
+    Actuator impulse of each effort-limit implicit-PD row [N·s, N·m·s].
+
+    ``h_a := dt * tau_j_tot``, where ``tau_j_tot`` includes ``tau_j``, the feed-forward
+    command when selected, and the position and velocity reference terms for the DoF
+    actuation type.
+
+    Shape of ``(sum_of_num_effort_cts,)``.
+    """
+
     inv_m_a: wp.array[wp.float32] | None = None
     """
-    Inverse effective actuator inertia of each effort-limit implicit-PD row
-    [1/(N·s), 1/(N·m·s)].
+    Compliance of each effort-limit implicit-PD row [1/(N·s), 1/(N·m·s)].
 
-    ``inv_m_a := 1 / m_a`` with ``m_a = dt * k_d_j`` for
-    ``VELOCITY`` actuation and ``m_a = dt * k_d_j + dt^2 * k_p_j``
-    otherwise. A non-zero minimum ``m_a`` is enforced to avoid
-    division by zero.
+    ``inv_m_a := 1 / m_a``, bounded and written with :attr:`dq_b_a` like :attr:`inv_m_j`.
 
     Shape of ``(sum_of_num_effort_cts,)``.
     """
@@ -1979,9 +2043,8 @@ class JointsData:
     """
     Velocity bias of each effort-limit implicit-PD row [m/s, rad/s].
 
-    ``dq_b_a := inv_m_a * dt * tau_j_tot``, where ``tau_j_tot`` includes
-    ``tau_j``, the feed-forward command when selected, and the position and
-    velocity reference terms for the DoF actuation type.
+    ``dq_b_a := inv_m_a * h_a``, or ``dq_b_a := inv_m_a * (h_a + (1 / inv_m_a - m_a) * J_a * u^{-})``
+    when the dual problem bounds ``inv_m_a`` below ``1 / m_a``, as for :attr:`dq_b_j`.
 
     Shape of ``(sum_of_num_effort_cts,)``.
     """
@@ -2016,62 +2079,6 @@ class JointsData:
     """
     Array of reference feed-forward generalized joint forces for implicit PD control.
     Shape of ``(sum_of_num_joint_dofs,)``.
-    """
-
-    ###
-    # Per-Body Wrenches
-    ###
-
-    j_w_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Total wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction follows the convention that
-    joints act on the follower by the base body.
-    This is the sum of :attr:`j_w_a_j`, :attr:`j_w_c_j`,
-    :attr:`j_w_f_j`, and :attr:`j_w_l_j`.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_a_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Actuation wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_c_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Bilateral constraint wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    This includes the dynamic and kinematic constraint reactions only.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_f_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Joint friction wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
-    """
-
-    j_w_l_j: wp.array[wp.spatial_vectorf] | None = None
-    """
-    Joint-limit wrench applied by each joint, expressed
-    in and about the corresponding joint frame.
-    Its direction is defined by the convention that positive wrenches
-    in the joint frame are those inducing a positive change in the
-    twist of the follower body relative to the base body.
-    Shape of ``(num_joints,)``.
     """
 
     ###
@@ -2151,23 +2158,11 @@ class JointsData:
         """
         self.tau_j.zero_()
 
-    def clear_wrenches(self):
-        """
-        Resets all joint wrenches to zero.
-        """
-        if self.j_w_j is not None:
-            self.j_w_j.zero_()
-            self.j_w_c_j.zero_()
-            self.j_w_f_j.zero_()
-            self.j_w_a_j.zero_()
-            self.j_w_l_j.zero_()
-
     def clear_all(self):
         """
         Resets all joint state variables, constraint reactions,
-        actuation forces, and wrenches to zero.
+        and actuation forces to zero.
         """
         self.clear_residuals()
         self.clear_constraint_reactions()
         self.clear_actuation_forces()
-        self.clear_wrenches()

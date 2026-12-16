@@ -647,7 +647,7 @@ def build_stacked_cubes_scene(
         rigid_contact_max=rigid_contact_max,
         broad_phase="explicit",
         sdf_hydroelastic_config=sdf_hydroelastic_config,
-        deterministic=deterministic,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
     )
 
     return model, solver, state_0, state_1, control, collision_pipeline, initial_positions, cube_half
@@ -1209,6 +1209,27 @@ def _build_cube_sphere_scene(device, cube_half=0.1, sphere_radius=0.1):
     return model, state, sphere_body, rest_z
 
 
+def test_capture_on_a_poll_step(test, device):
+    """Capture collide() on a pass that would run the periodic overflow poll, which reads device memory."""
+    model, state, _, _ = _build_cube_sphere_scene(device)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=500)
+    contacts = pipeline.contacts()
+    hydro = pipeline.hydroelastic_sdf
+    hydro._host_warning_poll_interval = 2
+    pipeline.collide(state, contacts)
+    expected = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(expected, 0)
+    with wp.ScopedCapture(device=device) as capture:
+        pipeline.collide(state, contacts)
+    contacts.rigid_contact_count.zero_()
+    wp.capture_launch(capture.graph)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), expected)
+    # The captured pass is not counted, so the next eager pass runs the poll.
+    test.assertEqual(hydro._launch_counter, 1)
+    pipeline.collide(state, contacts)
+    test.assertEqual(hydro._launch_counter, 2)
+
+
 def _make_pipelines(model, configs, rigid_contact_maxes=None, deterministic=False):
     """Create collision pipelines and contacts for a list of HydroelasticSDF.Configs.
 
@@ -1219,7 +1240,10 @@ def _make_pipelines(model, configs, rigid_contact_maxes=None, deterministic=Fals
     result = []
     for cfg, rcm in zip(configs, rigid_contact_maxes, strict=True):
         pipe = newton.CollisionPipeline(
-            model, rigid_contact_max=rcm, sdf_hydroelastic_config=cfg, deterministic=deterministic
+            model,
+            rigid_contact_max=rcm,
+            sdf_hydroelastic_config=cfg,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
         )
         result.append((pipe, pipe.contacts()))
     return result
@@ -1308,7 +1332,7 @@ def test_deterministic_hydroelastic_speculative_contacts(test, device):
             reduce_contacts=True,
             buffer_fraction=1.0,
         ),
-        deterministic=True,
+        deterministic=wp.DeterministicMode.RUN_TO_RUN,
     )
     contacts = pipeline.contacts()
     reducer = pipeline.hydroelastic_sdf.contact_reduction.reducer
@@ -3869,6 +3893,13 @@ add_function_test(
     test_hydroelastic_traversal_buffers_have_headroom,
     devices=cuda_devices,
     check_output=False,
+)
+
+add_function_test(
+    TestHydroelastic,
+    "test_capture_on_a_poll_step",
+    test_capture_on_a_poll_step,
+    devices=cuda_devices,
 )
 
 

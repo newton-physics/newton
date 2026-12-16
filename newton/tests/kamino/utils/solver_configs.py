@@ -35,7 +35,6 @@ def make_single_iteration_config(
             max_iterations=1,
             primal_tolerance=0.0,
             dual_tolerance=0.0,
-            compl_tolerance=0.0,
             use_acceleration=use_acceleration,
             warmstart_mode=warmstart_mode,
         )
@@ -56,7 +55,6 @@ def make_padmm_dense_config(**kwargs: Any) -> SolverKamino.Config:
         use_fk_solver=False,
         sparse_jacobian=False,
         sparse_dynamics=False,
-        use_collision_detector=False,
         **kwargs,
     )
 
@@ -68,7 +66,6 @@ def make_padmm_sparse_config(**kwargs: Any) -> SolverKamino.Config:
         use_fk_solver=False,
         sparse_jacobian=True,
         sparse_dynamics=True,
-        use_collision_detector=False,
         dynamics=kamino_config.ConstrainedDynamicsConfig(linear_solver_type="CR"),
         **kwargs,
     )
@@ -81,7 +78,6 @@ def make_padmm_sparse_fused_config(**kwargs: Any) -> SolverKamino.Config:
         use_fk_solver=False,
         sparse_jacobian=True,
         sparse_dynamics=True,
-        use_collision_detector=False,
         dynamics=kamino_config.ConstrainedDynamicsConfig(linear_solver_type="CRF"),
         **kwargs,
     )
@@ -94,7 +90,6 @@ def make_scc_dense_config(**kwargs: Any) -> SolverKamino.Config:
         use_fk_solver=False,
         sparse_jacobian=False,
         sparse_dynamics=False,
-        use_collision_detector=False,
         **kwargs,
     )
 
@@ -106,7 +101,6 @@ def make_scc_sparse_config(**kwargs: Any) -> SolverKamino.Config:
         use_fk_solver=False,
         sparse_jacobian=True,
         sparse_dynamics=True,
-        use_collision_detector=False,
         **kwargs,
     )
 

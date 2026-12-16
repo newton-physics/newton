@@ -35,7 +35,7 @@ def sample_texture_mesh(
     bary_u: wp.float32,
     bary_v: wp.float32,
     face_id: wp.int32,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     mesh_data: MeshData,
     texture_data: TextureData,
 ) -> wp.vec3f:
@@ -47,7 +47,7 @@ def sample_texture_mesh_uvs(
     bary_u: wp.float32,
     bary_v: wp.float32,
     face_id: wp.int32,
-    mesh_id: wp.uint64,
+    mesh_id: wp.handle,
     uvs: wp.array[wp.vec2f],
     texture_data: TextureData,
 ) -> wp.vec3f:
@@ -135,7 +135,7 @@ def create_sample_texture_function(config: RenderConfig) -> wp.Function:
         shape_transform: wp.transformf,
         texture_data: wp.array[TextureData],
         texture_index: wp.int32,
-        mesh_id: wp.uint64,
+        mesh_id: wp.handle,
         mesh_data: wp.array[MeshData],
         mesh_data_index: wp.int32,
         hit_point: wp.vec3f,

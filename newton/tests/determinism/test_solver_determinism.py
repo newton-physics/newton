@@ -17,10 +17,13 @@ import newton
 import newton.tests.unittest_utils
 from newton._src.solvers.semi_implicit import kernels_particle as semi_implicit_particle_kernels
 from newton._src.solvers.solver import _set_module_options_if_changed
+from newton._src.solvers.style3d import contact as style3d_contact_kernels
+from newton._src.solvers.style3d import kernels as style3d_kernels
+from newton._src.solvers.style3d.collision import kernels as style3d_collision_kernels
 from newton._src.solvers.vbd import particle_vbd_kernels, vbd_coupling_kernels
 from newton._src.solvers.xpbd import kernels as xpbd_kernels
 from newton._src.solvers.xpbd import tendon_kernels as xpbd_tendon_kernels
-from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices
+from newton.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 DETERMINISTIC_MODE = wp.DeterministicMode.RUN_TO_RUN
 
@@ -154,6 +157,164 @@ def test_particle_determinism(test, device, solver_name):
     _run_isolated(test, "_check_particle_determinism", str(device), solver_name)
 
 
+def _build_style3d_contact_scene(device, dynamics):
+    """Exercise self-contact and particle-shape contact on separate cloth patches."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    for height in (0.0, 0.004):
+        newton.solvers.style3d.add_cloth_grid(
+            builder,
+            pos=(0.0, 0.0, height),
+            rot=wp.quat_identity(),
+            vel=(0.0, 0.0, 0.0),
+            dim_x=3,
+            dim_y=3,
+            cell_x=0.1,
+            cell_y=0.1,
+            mass=0.1,
+        )
+    # Keep the collider patch away from the layered sheets so their responses
+    # independently prove that both contact paths ran.
+    body_contact_start = builder.particle_count
+    newton.solvers.style3d.add_cloth_grid(
+        builder,
+        pos=(1.0, 0.0, 0.002),
+        rot=wp.quat_identity(),
+        vel=(0.0, 0.0, 0.0),
+        dim_x=1,
+        dim_y=1,
+        cell_x=0.1,
+        cell_y=0.1,
+        mass=0.1,
+        particle_radius=0.005,
+    )
+    # Two overlapping colliders generate competing updates to each particle.
+    # In ALL mode they also exchange forces with the cloth and a static support.
+    body = -1
+    if dynamics == newton.solvers.SolverStyle3D.Dynamics.ALL:
+        body = builder.add_body()
+        builder.add_shape_box(
+            body=-1, xform=wp.transform((1.05, 0.05, -0.151), wp.quat_identity()), hx=0.15, hy=0.15, hz=0.05
+        )
+    for height in (-0.05, -0.052):
+        builder.add_shape_box(
+            body=body, xform=wp.transform((1.05, 0.05, height), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.05
+        )
+    return builder.finalize(device=device), body_contact_start
+
+
+def _assert_style3d_deterministic_options(solver):
+    expected_records = 3 * (solver.collision.broad_phase_ef.shape[0] - 1) + 2
+    for module, record_bound in (
+        (style3d_kernels, 0),
+        (style3d_contact_kernels, 0),
+        (style3d_collision_kernels.eval_body_contact_kernel.module, 0),
+        (style3d_collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
+        (style3d_collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
+        (style3d_collision_kernels.solve_untangling_kernel.module, expected_records),
+    ):
+        options = wp.get_module_options(module=module)
+        if options["deterministic"] != DETERMINISTIC_MODE:
+            raise AssertionError(f"Style3D module {module} runs with {options['deterministic']!r}")
+        if options["deterministic_max_records"] != record_bound:
+            raise AssertionError(f"Style3D module {module} has record bound {options['deterministic_max_records']}")
+
+
+def _run_style3d_contact_rollout(device, use_graph, dynamics):
+    model, body_contact_start = _build_style3d_contact_scene(device, dynamics)
+    config = newton.solvers.SolverStyle3D.Config(iterations=1, linear_iterations=1)
+    solver = newton.solvers.SolverStyle3D(model, config=config, dynamics=dynamics, deterministic=DETERMINISTIC_MODE)
+    default_solver = newton.solvers.SolverStyle3D(
+        model, config=config, dynamics=dynamics, deterministic=wp.DeterministicMode.NOT_GUARANTEED
+    )
+    pipeline = newton.CollisionPipeline(model, deterministic=DETERMINISTIC_MODE)
+    contacts = pipeline.contacts()
+    control = model.control()
+    state_in, state_out = model.state(), model.state()
+    default_state_in, default_state_out = model.state(), model.state()
+    fields = ("particle_q", "particle_qd")
+    if model.body_count:
+        fields += ("body_q", "body_qd")
+
+    def default_step():
+        nonlocal default_state_in, default_state_out
+        pipeline.collide(default_state_in, contacts)
+        default_solver.step(default_state_in, default_state_out, control, contacts, 1.0 / 60.0)
+        default_state_in, default_state_out = default_state_out, default_state_in
+
+    def deterministic_step():
+        nonlocal state_in, state_out
+        pipeline.collide(state_in, contacts)
+        solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+        state_in, state_out = state_out, state_in
+        _assert_style3d_deterministic_options(solver)
+
+    def assert_contact_response():
+        hessians = solver.collision.contact_hessian_diags.numpy()
+        if not np.any(hessians[:body_contact_start]):
+            raise AssertionError("the layered cloth scene produced no self-contact Hessian")
+        if solver._contact is not None:
+            soft_tangents = solver._contact._soft_tangents.numpy()
+            contact_hessians = soft_tangents["hessian"][soft_tangents["active"] != 0]
+            if not np.any((soft_tangents["active"] != 0) & (soft_tangents["body"] >= 0)):
+                raise AssertionError("the collider patch produced no coupled particle-body contact")
+            if not np.any(solver._contact._tangents.numpy()["active"]):
+                raise AssertionError("the collider body produced no rigid contact")
+            if np.array_equal(state_in.body_q.numpy(), model.body_q.numpy()):
+                raise AssertionError("the collider body produced no contact response")
+        else:
+            contact_hessians = hessians[body_contact_start:]
+        if int(contacts.soft_contact_count.numpy()[0]) == 0 or not np.any(contact_hessians):
+            raise AssertionError("the collider patch produced no particle-shape contact Hessian")
+        positions = state_in.particle_q.numpy()
+        initial_positions = model.particle_q.numpy()
+        if np.array_equal(positions[:body_contact_start], initial_positions[:body_contact_start]):
+            raise AssertionError("the layered cloth scene produced no self-contact response")
+        if not np.any(positions[body_contact_start:, 2] > initial_positions[body_contact_start:, 2]):
+            raise AssertionError("the collider patch produced no upward contact response")
+
+    if use_graph:
+        # Exercise eager overflow checks before capture, with a default-mode step
+        # between the two deterministic steps to verify option restoration.
+        default_step()
+        deterministic_step()
+        assert_contact_response()
+
+        default_step()
+        with wp.ScopedCapture() as capture:
+            # Keep the same input buffer at the start of every graph replay.
+            for _ in range(2):
+                pipeline.collide(state_in, contacts)
+                solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+                state_in, state_out = state_out, state_in
+        _assert_style3d_deterministic_options(solver)
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+        return _snapshot(state_in, fields)
+
+    for step_index in range(3):
+        default_step()
+        deterministic_step()
+        if step_index == 0:
+            assert_contact_response()
+    return _snapshot(state_in, fields)
+
+
+def _check_style3d_contact_determinism(device, use_graph, dynamics_name):
+    dynamics = newton.solvers.SolverStyle3D.Dynamics[dynamics_name]
+    with wp.ScopedDevice(device):
+        first = _run_style3d_contact_rollout(device, use_graph, dynamics)
+        second = _run_style3d_contact_rollout(device, use_graph, dynamics)
+    _assert_snapshots_equal(first, second)
+
+
+def test_style3d_contact_determinism(test, device, use_graph, dynamics_name):
+    """Repeat cloth and rigid contact bitwise with eager steps and CUDA graph replay."""
+    if use_graph and not wp.get_device(device).is_cuda:
+        test.skipTest("CUDA graph capture requires a CUDA device")
+    _run_isolated(test, "_check_style3d_contact_determinism", str(device), use_graph, dynamics_name)
+
+
 def _build_branching_articulation(device):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
@@ -257,6 +418,55 @@ def test_articulation_determinism(test, device, solver_name):
     _run_isolated(test, "_check_articulation_determinism", str(device), solver_name)
 
 
+def _check_featherstone_mimic_determinism(device):
+    """Check replicated mimic reductions and graph replay in an isolated process."""
+    chain = newton.ModelBuilder()
+    parent = -1
+    joints = []
+    for i in range(12):
+        link = chain.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        joints.append(chain.add_joint_revolute(parent, link, axis=newton.Axis.X if i % 2 else newton.Axis.Y))
+        parent = link
+    chain.add_articulation(joints)
+    chain.set_joint_mimic(joints[-1], joints[-3], coeffs=(0.0, -1.0))
+    chain.set_joint_mimic(joints[-2], joints[-3], coeffs=(0.1, 0.5))
+    builder = newton.ModelBuilder()
+    # 64 worlds expose inertia overflow, but forces still fit the minimum
+    # record allocation. 256 worlds expose both reductions independently.
+    builder.replicate(chain, 256)
+    model = builder.finalize(device=device)
+    model.joint_q.assign(np.tile(np.linspace(0.05, 0.2, 12, dtype=np.float32), 256))
+    state_in, state_out = model.state(), model.state()
+    newton.eval_mimic(model, state_in)
+    newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+    control = model.control()
+    control.joint_f.assign(np.linspace(-1.0, 1.0, model.joint_dof_count, dtype=np.float32))
+    fields = ("joint_q", "joint_qd")
+    reference = newton.solvers.SolverFeatherstone(model, deterministic=wp.DeterministicMode.NOT_GUARANTEED)
+    reference.step(state_in, state_out, control, None, 1.0e-3)
+    expected = _snapshot(state_out, fields)
+
+    solver = newton.solvers.SolverFeatherstone(model, deterministic=DETERMINISTIC_MODE)
+    solver.step(state_in, state_out, control, None, 1.0e-3)
+    first = _snapshot(state_out, fields)
+    for field in fields:
+        np.testing.assert_allclose(first[field], expected[field], atol=1.0e-6, rtol=1.0e-5)
+        if not np.isfinite(first[field]).all():
+            raise AssertionError(f"Mimic reduction produced non-finite {field}")
+    with wp.ScopedCapture(device=device) as capture:
+        solver.step(state_in, state_out, control, None, 1.0e-3)
+    for _ in range(2):
+        state_out.joint_q.fill_(float("nan"))
+        state_out.joint_qd.fill_(float("nan"))
+        wp.capture_launch(capture.graph)
+        _assert_snapshots_equal(first, _snapshot(state_out, fields))
+
+
+def test_featherstone_mimic_determinism(test, device):
+    """Avoid inertia and force record overflow in replicated mimic articulations."""
+    _run_isolated(test, "_check_featherstone_mimic_determinism", str(device))
+
+
 def _build_rigid_pile(device, requires_grad=False):
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
@@ -291,7 +501,7 @@ def _make_rigid_solver(model, solver_name):
 def _run_rigid_pile_rollout(device, solver_name, use_graph):
     model = _build_rigid_pile(device)
     solver = _make_rigid_solver(model, solver_name)
-    pipeline = newton.CollisionPipeline(model, deterministic=True)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
     contacts = pipeline.contacts()
     observables = None
     if solver_name == "xpbd":
@@ -337,6 +547,74 @@ def _check_rigid_pile_determinism(device, solver_name, use_graph):
         first = _run_rigid_pile_rollout(device, solver_name, use_graph)
         second = _run_rigid_pile_rollout(device, solver_name, use_graph)
     _assert_snapshots_equal(first, second)
+
+
+def _global_mode_collision_scene(device):
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.09), wp.quat_identity()))
+    builder.add_shape_mesh(body, mesh=newton.Mesh.create_box(0.1, 0.1, 0.1))
+    for i in range(2):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.3 * (i + 1), 0.0, 0.09), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    state = model.state()
+    newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+    return model, state
+
+
+def _check_collision_inherits_global_mode(device):
+    """Collide under a process-wide RUN_TO_RUN with an inherited and an explicit mode."""
+    with wp.ScopedDevice(device):
+        model, state = _global_mode_collision_scene(device)
+        results = []
+        for deterministic in (None, wp.DeterministicMode.RUN_TO_RUN):
+            pipeline = newton.CollisionPipeline(model, deterministic=deterministic)
+            if pipeline.deterministic != wp.DeterministicMode.RUN_TO_RUN:
+                raise AssertionError(f"pipeline runs {pipeline.deterministic!r}")
+            contacts = pipeline.contacts()
+            pipeline.collide(state, contacts)
+            count = int(contacts.rigid_contact_count.numpy()[0])
+            if count == 0:
+                raise AssertionError("scene produced no contacts")
+            results.append({"count": np.array(count), **_snapshot(contacts, ("rigid_contact_normal",))})
+    _assert_snapshots_equal(*results)
+    # Only the collision kernels opt out; other geometry utilities keep Warp's option.
+    from newton._src.geometry import bvh, inertia, sdf_utils  # noqa: PLC0415
+
+    for module in (bvh, inertia, sdf_utils):
+        mode = wp.get_module_options(module)["deterministic"]
+        if mode != wp.DeterministicMode.RUN_TO_RUN:
+            raise AssertionError(f"{module.__name__} compiles with {mode!r} after collision")
+
+
+def test_collision_inherits_global_mode(test, device):
+    _run_isolated(
+        test, "_check_collision_inherits_global_mode", str(device), deterministic_mode=wp.DeterministicMode.RUN_TO_RUN
+    )
+
+
+def _check_collision_after_global_mode_reset(device):
+    """Collide with the default mode after the global RUN_TO_RUN active at import is cleared."""
+    wp.config.deterministic = wp.DeterministicMode.NOT_GUARANTEED
+    with wp.ScopedDevice(device):
+        model, state = _global_mode_collision_scene(device)
+        pipeline = newton.CollisionPipeline(model)
+        if pipeline.deterministic != wp.DeterministicMode.NOT_GUARANTEED:
+            raise AssertionError(f"pipeline runs {pipeline.deterministic!r}")
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        if int(contacts.rigid_contact_count.numpy()[0]) == 0:
+            raise AssertionError("scene produced no contacts")
+
+
+def test_collision_after_global_mode_reset(test, device):
+    _run_isolated(
+        test,
+        "_check_collision_after_global_mode_reset",
+        str(device),
+        deterministic_mode=wp.DeterministicMode.RUN_TO_RUN,
+    )
 
 
 def test_rigid_pile_determinism(test, device, solver_name, use_graph):
@@ -434,7 +712,7 @@ def _check_rigid_contact_backward(device, solver_name):
     with wp.ScopedDevice(device):
         model = _build_rigid_pile(device, requires_grad=True)
         solver = _make_rigid_solver(model, solver_name)
-        pipeline = newton.CollisionPipeline(model, deterministic=True)
+        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
         contacts = pipeline.contacts()
         state_0, state_1 = model.state(), model.state()
         newton.eval_fk(model, model.joint_q, model.joint_qd, state_0)
@@ -488,12 +766,14 @@ class TestSolverDeterminismOptions(unittest.TestCase):
             xpbd_kernels,
             xpbd_tendon_kernels,
             particle_vbd_kernels,
+            particle_vbd_kernels.apply_planar_truncation_parallel_by_collision.module,
             semi_implicit_particle_kernels,
             vbd_coupling_kernels,
         )
         self._saved_config = wp.config.deterministic
         self._saved_options = {
             module: {
+                "fast_math": wp.get_module_options(module=module)["fast_math"],
                 "deterministic": wp.get_module_options(module=module)["deterministic"],
                 "deterministic_max_records": wp.get_module_options(module=module)["deterministic_max_records"],
             }
@@ -583,6 +863,7 @@ class TestSolverDeterminismOptions(unittest.TestCase):
                     self.assertEqual(options["deterministic_max_records"], 0)
 
     def test_vbd_resets_inherited_module_options(self):
+        """Keep the bounded minimum independent of the particle sum recording budget."""
         with wp.ScopedDevice("cpu"):
             model = _build_soft_body("cpu")
             newton.solvers.SolverVBD(
@@ -598,7 +879,11 @@ class TestSolverDeterminismOptions(unittest.TestCase):
             records_per_buffer = (64 + particle_vbd_kernels.NUM_THREADS_PER_COLLISION_PRIMITIVE - 1) // (
                 particle_vbd_kernels.NUM_THREADS_PER_COLLISION_PRIMITIVE
             )
-            self.assertEqual(options["deterministic_max_records"], 8 * records_per_buffer)
+            self.assertEqual(options["deterministic_max_records"], 6 * records_per_buffer)
+            minimum = particle_vbd_kernels.apply_planar_truncation_parallel_by_collision.module
+            min_options = wp.get_module_options(module=minimum)
+            self.assertEqual(min_options["deterministic"], wp.DeterministicMode.NOT_GUARANTEED)
+            self.assertEqual(min_options["fast_math"], options["fast_math"])
 
             wp.config.deterministic = wp.DeterministicMode.NOT_GUARANTEED
             newton.solvers.SolverVBD(
@@ -642,6 +927,13 @@ class TestSolverDeterminismOptions(unittest.TestCase):
 
 
 devices = get_cuda_test_devices(mode="basic")
+add_function_test(
+    TestSolverDeterminism,
+    "test_featherstone_mimic_determinism",
+    test_featherstone_mimic_determinism,
+    devices=devices,
+    check_output=False,
+)
 for solver_name in ("xpbd", "semi_implicit", "vbd"):
     add_function_test(
         TestSolverDeterminism,
@@ -661,6 +953,18 @@ for solver_name in ("xpbd", "semi_implicit", "featherstone"):
             devices=devices,
             solver_name=solver_name,
             use_graph=use_graph,
+            check_output=False,
+        )
+
+for dynamics_name in ("DEFORMABLE", "ALL"):
+    for use_graph in (False, True):
+        add_function_test(
+            TestSolverDeterminism,
+            f"test_style3d_contact_determinism_{dynamics_name.lower()}{'_graph' if use_graph else ''}",
+            test_style3d_contact_determinism,
+            devices=devices,
+            use_graph=use_graph,
+            dynamics_name=dynamics_name,
             check_output=False,
         )
 
@@ -694,6 +998,22 @@ for solver_name in ("featherstone", "mujoco"):
         check_output=False,
         requires=("mujoco", "mujoco_warp") if solver_name == "mujoco" else (),
     )
+
+add_function_test(
+    TestSolverDeterminism,
+    "test_collision_inherits_global_mode",
+    test_collision_inherits_global_mode,
+    devices=get_test_devices(mode="basic"),
+    check_output=False,
+)
+
+add_function_test(
+    TestSolverDeterminism,
+    "test_collision_after_global_mode_reset",
+    test_collision_after_global_mode_reset,
+    devices=get_test_devices(mode="basic"),
+    check_output=False,
+)
 
 add_function_test(
     TestSolverDeterminism,

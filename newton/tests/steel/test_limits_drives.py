@@ -31,6 +31,8 @@ from newton._src.solvers.steel.kernels import (
 )
 from newton._src.solvers.steel.solver_steel import _get_joint_limit_warp_kernel, _use_resident_mfgs_metadata
 from newton.solvers import SolverBase, SolverSteel
+from newton.solvers.experimental.coupled import SolverCoupled
+from newton.tests.steel._fixtures import IGNORED_JOINT_LIMITS_WARNING, _trajectory, _tree
 from newton.tests.unittest_utils import (
     MUJOCO_MODULES,
     add_function_test,
@@ -276,9 +278,86 @@ def test_limit_holds_a_driven_joint(test, device):
 
 def test_disabled_joint_limits_are_not_enforced(test, device):
     """Leave finite joint limits unenforced by default, so the drive reaches its target."""
-    test.assertAlmostEqual(_driven_limited_joint_position(device), 1.0, delta=2.0e-3)
+    with test.assertWarnsRegex(newton.NewtonWarning, IGNORED_JOINT_LIMITS_WARNING):
+        test.assertAlmostEqual(_driven_limited_joint_position(device), 1.0, delta=2.0e-3)
     position = _driven_limited_joint_position(device, enable_joint_limits=False)
     test.assertAlmostEqual(position, 1.0, delta=2.0e-3)
+
+
+def test_disabled_finite_joint_limits_warn_at_construction(test, device):
+    """Warn once per default construction, counting each tree DOF with a finite bound; explicit options are silent."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent, joints = -1, []
+    for kind, lower, upper in (
+        ("revolute", -0.5, 0.5),
+        ("revolute", -MAXVAL, 0.5),
+        ("revolute", -MAXVAL, MAXVAL),
+        ("revolute", -float("inf"), float("inf")),
+        ("prismatic", 0.0, 0.04),
+    ):
+        link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+        add = builder.add_joint_revolute if kind == "revolute" else builder.add_joint_prismatic
+        joints.append(add(parent, link, axis=newton.Axis.Z, limit_lower=lower, limit_upper=upper))
+        parent = link
+    link = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+    joints.append(
+        builder.add_joint_d6(
+            parent,
+            link,
+            angular_axes=[
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.X, limit_lower=-1.0, limit_upper=1.0),
+                newton.ModelBuilder.JointDofConfig(axis=newton.Axis.Y),
+            ],
+        )
+    )
+    builder.add_articulation(joints)
+    model = builder.finalize(device=device)
+    test.assertEqual(model.joint_dof_count, 7)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        solver = SolverSteel(model)
+    ignored = [w for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]
+    test.assertEqual(len(ignored), 1, [str(w.message) for w in caught])
+    test.assertIs(ignored[0].category, newton.NewtonWarning)
+    test.assertIn("of 4 joint DOF(s)", str(ignored[0].message))
+    test.assertIn("enable_joint_limits=True", str(ignored[0].message))
+    test.assertIn("enable_joint_limits=False", str(ignored[0].message))
+    test.assertEqual(ignored[0].filename, __file__)
+    test.assertIs(solver.enable_joint_limits, False)
+
+    for options in ({"enable_joint_limits": False}, {"enable_joint_limits": True}):
+        with test.subTest(**options), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            solver = SolverSteel(model, **options)
+        test.assertFalse([w for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)])
+        test.assertIs(solver.enable_joint_limits, options["enable_joint_limits"])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        SolverSteel(_build_default_limit_chain(device, 3))
+    test.assertFalse([w for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)])
+
+
+def test_ignored_limits_warning_skips_kinematic_dofs(test, device):
+    """Leave the DOFs of kinematic bodies out of the ignored-limits warning."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    free = builder.add_joint_free(root)
+    hinge = builder.add_joint_revolute(root, child, axis=newton.Axis.Z, limit_lower=-0.1, limit_upper=0.1)
+    builder.add_articulation([free, hinge])
+    kinematic = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)), is_kinematic=True)
+    pin = builder.add_joint_revolute(-1, kinematic, axis=newton.Axis.Z, limit_lower=-0.1, limit_upper=0.1)
+    builder.add_articulation([pin])
+    model = builder.finalize(device=device)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        SolverSteel(model)
+    ignored = [str(w.message) for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]
+    test.assertEqual(len(ignored), 1, ignored)
+    test.assertIn("of 1 joint DOF(s)", ignored[0])
 
 
 def _build_default_limit_chain(device, count: int):
@@ -337,6 +416,7 @@ def test_disabled_joint_limits_build_no_rows(test, device, **mode_kwargs):
         )
     # The 34 rows of the +/-1e10 defaults would exceed the default capacity of 32 if limits were enabled.
     test.assertFalse([w for w in caught if "joint position limits" in str(w.message)])
+    test.assertEqual(len([w for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]), 0)
     for solver in solvers:
         test.assertFalse(solver.enable_joint_limits)
         solver.step(model.state(), model.state(), model.control(), None, 0.01)
@@ -350,7 +430,7 @@ def test_disabled_joint_limits_build_no_rows(test, device, **mode_kwargs):
     builder.add_articulation([joint])
     builder.joint_q[0] = 0.2
     model = builder.finalize(device=device)
-    solver = SolverSteel(model, joint_limit_activation_gap=0.5, **mode_kwargs)
+    solver = SolverSteel(model, enable_joint_limits=False, joint_limit_activation_gap=0.5, **mode_kwargs)
     state_0, state_1 = model.state(), model.state()
     solver.step(state_0, state_1, model.control(), None, 0.01)
     test.assertEqual(int(solver._constraint_count.numpy()[0]), 0)
@@ -468,6 +548,8 @@ for _name, _func in (
     ("test_limit_holds_a_driven_joint", test_limit_holds_a_driven_joint),
     ("test_disabled_joint_limits_are_not_enforced", test_disabled_joint_limits_are_not_enforced),
     ("test_disabled_joint_limits_build_no_rows", test_disabled_joint_limits_build_no_rows),
+    ("test_disabled_finite_joint_limits_warn_at_construction", test_disabled_finite_joint_limits_warn_at_construction),
+    ("test_ignored_limits_warning_skips_kinematic_dofs", test_ignored_limits_warning_skips_kinematic_dofs),
 ):
     add_function_test(TestSteelJointLimitActivationGap, _name, _func, devices=all_devices)
 
@@ -745,13 +827,20 @@ def test_dedicated_rows_hold_limit_through_impact(test, device):
 
 
 def test_fraction_zero_allocates_every_joint_row(test, device):
-    """Allocate both rows of every limited DOF regardless of its velocity when the fraction is zero."""
+    """Allocate both rows only for finitely limited DOFs when the activation fraction is zero."""
     for qd in (0.0, 0.5, -2.0):
         with test.subTest(qd=qd):
             slots, signs, count = _allocated_joint_velocity_slots(device, qd, fraction=0.0)
             test.assertEqual(slots, [0, 1])
             test.assertEqual(signs, [1.0, -1.0])
             test.assertEqual(count, 2)
+
+    for limit in (np.inf, np.nan):
+        with test.subTest(limit=limit):
+            slots, signs, count = _allocated_joint_velocity_slots(device, 0.5, fraction=0.0, qdot_max=limit)
+            test.assertEqual(slots, [-1, -1])
+            test.assertEqual(signs, [0.0, 0.0])
+            test.assertEqual(count, 0)
 
 
 def test_fraction_gates_static_joint_dof_to_zero_rows(test, device):
@@ -830,6 +919,228 @@ def test_free_body_velocity_limits_hold(test, device):
     test.assertLessEqual(float(np.max(np.abs(final[3:6]))), 1.0 * LIMIT_TOL)
 
 
+def _free_boxes(device, limits, *, register=True):
+    """Free boxes without gravity, one per ``(max linear, max angular)`` pair, all moving at 5 m/s and 5 rad/s."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    if register:
+        SolverSteel.register_custom_attributes(builder)
+    for i, (linear, angular) in enumerate(limits):
+        attributes = {}
+        if linear is not None:
+            attributes = {
+                "steel:rigid_body_max_linear_velocity": linear,
+                "steel:rigid_body_max_angular_velocity": angular,
+            }
+        body = builder.add_body(
+            xform=wp.transform(wp.vec3(float(i), 0.0, 1.0), wp.quat_identity()), custom_attributes=attributes
+        )
+        builder.add_shape_box(body, hx=0.1, hy=0.2, hz=0.3)
+    return builder.finalize(device=device)
+
+
+def _step_free_boxes(model, solver, steps):
+    """Return the joint velocities after ``steps`` steps from 5 m/s along x and 5 rad/s about z."""
+    state_0, state_1 = model.state(), model.state()
+    qd = state_0.joint_qd.numpy().reshape(-1, 6)
+    qd[:, 0] = 5.0
+    qd[:, 5] = 5.0
+    state_0.joint_qd.assign(qd.reshape(-1))
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    for _ in range(steps):
+        solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
+        state_0, state_1 = state_1, state_0
+    return state_0.joint_q.numpy(), state_0.joint_qd.numpy().reshape(-1, 6)
+
+
+def test_unbounded_rigid_velocity_limits_add_no_rows(test, device):
+    """Registered limits left at their unbounded default add no rows and step like an unregistered model."""
+    model = _free_boxes(device, [(None, None), (np.inf, np.inf)])
+    solver = SolverSteel(model)
+    test.assertFalse(solver._has_rigid_body_velocity_limits)
+    test.assertIsNone(solver._rigid_velocity_limit_slot)
+    test.assertFalse(solver._internal_row_phases()[1])
+    q, qd = _step_free_boxes(model, solver, 5)
+    plain = _free_boxes(device, [(None, None), (None, None)], register=False)
+    q_plain, qd_plain = _step_free_boxes(plain, SolverSteel(plain), 5)
+    np.testing.assert_array_equal(q, q_plain)
+    np.testing.assert_array_equal(qd, qd_plain)
+
+
+def test_one_finite_rigid_velocity_limit_adds_rows(test, device):
+    """Bound the one box with a finite limit and leave the unbounded box at its speed."""
+    model = _free_boxes(device, [(np.inf, np.inf), (0.5, 1.0)])
+    solver = SolverSteel(model)
+    test.assertTrue(solver._has_rigid_body_velocity_limits)
+    _, qd = _step_free_boxes(model, solver, 10)
+    # The unbounded box keeps its speed under the default angular damping of 0.05.
+    np.testing.assert_allclose(qd[0, [0, 5]], [5.0, 5.0 * (1.0 - 0.05 / 60.0) ** 10], rtol=1.0e-5)
+    test.assertLessEqual(float(np.max(np.abs(qd[1, 0:3]))), 0.5 * LIMIT_TOL)
+    test.assertLessEqual(float(np.max(np.abs(qd[1, 3:6]))), 1.0 * LIMIT_TOL)
+
+
+def test_rigid_velocity_limit_edits_follow_body_notifications(test, device):
+    """Apply a notified edit of finite limits and reject a first finite limit on a solver built without one."""
+    model = _free_boxes(device, [(0.5, 1.0)])
+    for name in ("steel:rigid_body_max_linear_velocity", "steel:rigid_body_max_angular_velocity"):
+        test.assertEqual(model.get_attribute_notify_flags(name), newton.ModelFlags.BODY_PROPERTIES)
+    solver = SolverSteel(model)
+    model.steel.rigid_body_max_linear_velocity.fill_(2.0)
+    model.steel.rigid_body_max_angular_velocity.fill_(3.0)
+    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    _, qd = _step_free_boxes(model, solver, 10)
+    test.assertGreater(float(qd[0, 0]), 1.0)
+    test.assertLessEqual(float(np.max(np.abs(qd[0, 0:3]))), 2.0 * LIMIT_TOL)
+    test.assertLessEqual(float(np.max(np.abs(qd[0, 3:6]))), 3.0 * LIMIT_TOL)
+
+    unbounded = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(unbounded)
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    with test.assertRaisesRegex(ValueError, "velocity limits"):
+        solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+
+    # An infinite activation fraction turns the limits off, so a later finite limit is accepted and not enforced.
+    unbounded = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(unbounded, velocity_limit_activation_fraction=float("inf"))
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+    _, qd = _step_free_boxes(unbounded, solver, 10)
+    np.testing.assert_allclose(qd[0, 0], 5.0, rtol=1.0e-5)
+
+
+def test_unnotified_finite_rigid_velocity_limit_flags_status_check(test, device):
+    """Writing a first finite velocity limit without notification latches check_constraint_capacity() until reset."""
+    unbounded = _free_boxes(device, [(np.inf, np.inf), (np.inf, np.inf)])
+    solver = SolverSteel(unbounded)
+    state_0, state_1 = unbounded.state(), unbounded.state()
+    ctrl = unbounded.control()
+    newton.eval_fk(unbounded, state_0.joint_q, state_0.joint_qd, state_0)
+
+    # Clean eager step leaves status clear.
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.check_constraint_capacity()
+
+    # Unnotified finite linear limits across multiple bodies latch until reset, even after a later clean step.
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
+    unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
+    solver.reset(state_0)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.check_constraint_capacity()
+
+    # Unnotified finite angular limit is also reported through snapshot_constraint_status().
+    unbounded.steel.rigid_body_max_angular_velocity.fill_(1.0)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.snapshot_constraint_status()
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity(snapshot=True)
+    unbounded.steel.rigid_body_max_angular_velocity.fill_(np.inf)
+    solver.reset(state_0)
+    solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+    solver.snapshot_constraint_status()
+    solver.check_constraint_capacity(snapshot=True)
+
+    # Captured CUDA graph replay latches both direct and snapshot status checks until reset.
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as cap:
+            solver.step(state_0, state_1, ctrl, None, 1.0 / 60.0)
+        wp.capture_launch(cap.graph)
+        solver.check_constraint_capacity()
+        unbounded.steel.rigid_body_max_linear_velocity.fill_(0.5)
+        wp.capture_launch(cap.graph)
+        solver.snapshot_constraint_status()
+        with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+            solver.check_constraint_capacity(snapshot=True)
+        with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+            solver.check_constraint_capacity()
+        unbounded.steel.rigid_body_max_linear_velocity.fill_(np.inf)
+        solver.reset(state_0)
+        wp.capture_launch(cap.graph)
+        solver.check_constraint_capacity()
+
+    # Any reset clears the solver-wide flag, whatever its mask; a limit that is still there latches it again.
+    masked = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(masked)
+    state_0, state_1 = masked.state(), masked.state()
+    masked.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    solver.step(state_0, state_1, masked.control(), None, 1.0 / 60.0)
+    no_world = wp.zeros(masked.world_count + 1, dtype=wp.bool, device=device)
+    solver.reset(state_0, world_mask=no_world)
+    solver.check_constraint_capacity()
+    solver.step(state_0, state_1, masked.control(), None, 1.0 / 60.0)
+    with test.assertRaisesRegex(RuntimeError, "velocity limits"):
+        solver.check_constraint_capacity()
+
+    # An infinite activation fraction turns the limits off, so an unnotified finite limit is not flagged.
+    off = _free_boxes(device, [(np.inf, np.inf)])
+    solver = SolverSteel(off, velocity_limit_activation_fraction=float("inf"))
+    off.steel.rigid_body_max_linear_velocity.fill_(0.5)
+    state_0, state_1 = off.state(), off.state()
+    solver.step(state_0, state_1, off.control(), None, 1.0 / 60.0)
+    solver.check_constraint_capacity()
+
+
+def _kinematic_box_worlds(device, companion, *, second_world):
+    """A kinematic free box with unbounded limits, optionally with a ``"dynamic"`` or ``"link"`` companion."""
+    template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(template)
+    unbounded = {
+        "steel:rigid_body_max_linear_velocity": np.inf,
+        "steel:rigid_body_max_angular_velocity": np.inf,
+    }
+    box = template.add_body(
+        xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), is_kinematic=True, custom_attributes=unbounded
+    )
+    template.add_shape_box(box, hx=0.1, hy=0.2, hz=0.3)
+    if companion == "dynamic":
+        other = template.add_body(
+            xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()), custom_attributes=unbounded
+        )
+        template.add_shape_box(other, hx=0.1, hy=0.1, hz=0.1)
+    elif companion == "link":
+        link = template.add_link(xform=wp.transform(wp.vec3(1.0, 0.0, 1.0), wp.quat_identity()))
+        template.add_shape_box(link, hx=0.1, hy=0.1, hz=0.1)
+        template.add_articulation([template.add_joint_revolute(-1, link, axis=(0.0, 0.0, 1.0))])
+    if not second_world:
+        return template.finalize(device=device), box
+    first = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(first)
+    body = first.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()), custom_attributes=unbounded)
+    first.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverSteel.register_custom_attributes(builder)
+    builder.add_world(first)
+    builder.add_world(template)
+    return builder.finalize(device=device), first.body_count + box
+
+
+def test_kinematic_body_velocity_limit_edits_are_accepted(test, device):
+    """Accept a finite limit written on a kinematic free body, which has no velocity-limit rows."""
+    for companion, second_world in ((None, False), (None, True), ("dynamic", False), ("link", False)):
+        with test.subTest(companion=companion, second_world=second_world):
+            model, box = _kinematic_box_worlds(device, companion, second_world=second_world)
+            solver = SolverSteel(model)
+            test.assertFalse(solver._has_rigid_body_velocity_limits)
+            limits = model.steel.rigid_body_max_linear_velocity.numpy()
+            limits[box] = 0.5
+            model.steel.rigid_body_max_linear_velocity.assign(limits)
+            solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
+            state_0, state_1 = model.state(), model.state()
+            solver.step(state_0, state_1, model.control(), None, 1.0 / 60.0)
+            solver.check_constraint_capacity()
+
+
+def test_negative_infinite_activation_fraction_raises(test, device):
+    """Reject a negative infinite velocity_limit_activation_fraction; only positive inf turns the limits off."""
+    model = _free_boxes(device, [(0.5, 1.0)])
+    with test.assertRaisesRegex(ValueError, "velocity_limit_activation_fraction"):
+        SolverSteel(model, velocity_limit_activation_fraction=-np.inf)
+
+
 class TestSteelVelocityLimitActivationFraction(unittest.TestCase):
     pass
 
@@ -866,12 +1177,16 @@ for _name, _func in (
     )
 
 
-add_function_test(
-    TestSteelVelocityLimitActivationFraction,
-    "test_free_body_velocity_limits_hold",
+for _func in (
     test_free_body_velocity_limits_hold,
-    devices=get_test_devices(),
-)
+    test_unbounded_rigid_velocity_limits_add_no_rows,
+    test_one_finite_rigid_velocity_limit_adds_rows,
+    test_rigid_velocity_limit_edits_follow_body_notifications,
+    test_unnotified_finite_rigid_velocity_limit_flags_status_check,
+    test_kinematic_body_velocity_limit_edits_are_accepted,
+    test_negative_infinite_activation_fraction_raises,
+):
+    add_function_test(TestSteelVelocityLimitActivationFraction, _func.__name__, _func, devices=get_test_devices())
 
 
 def _max_arm_speed_and_fused_over_impact(
@@ -1251,7 +1566,7 @@ def test_undriven_dofs_get_no_drive_rows(test, device):
     kd[1] = 0.0
     model.joint_target_ke.assign(ke)
     model.joint_target_kd.assign(kd)
-    solver = SolverSteel(model, drive_mode="rows", joint_limit_activation_gap=0.0)
+    solver = SolverSteel(model, enable_joint_limits=False, drive_mode="rows", joint_limit_activation_gap=0.0)
     solver.step(model.state(), model.state(), model.control(), None, DT)
     test.assertEqual(int(solver._constraint_count.numpy()[0]), 2)
     np.testing.assert_array_equal(solver._drive_slot.numpy(), [0, -1, 1])
@@ -1480,7 +1795,7 @@ add_function_test(
 )
 
 
-def _build_slider_augmented_drives(device, *, effort_limit=1.0e6, damping=0.0):
+def _build_slider_augmented_drives(device, *, effort_limit=1.0e6, damping=0.0, kd=KD, target_vel=TARGET_VEL):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     body = builder.add_link(mass=MASS, inertia=wp.mat33(np.eye(3)))
     joint = builder.add_joint_prismatic(
@@ -1488,9 +1803,9 @@ def _build_slider_augmented_drives(device, *, effort_limit=1.0e6, damping=0.0):
         body,
         axis=newton.Axis.X,
         target_ke=KE,
-        target_kd=KD,
+        target_kd=kd,
         target_q=TARGET_POS,
-        target_qd=TARGET_VEL,
+        target_qd=target_vel,
         armature=ARMATURE,
         effort_limit=effort_limit,
         damping=damping,
@@ -1499,14 +1814,17 @@ def _build_slider_augmented_drives(device, *, effort_limit=1.0e6, damping=0.0):
     return builder.finalize(device=device)
 
 
-def _reference_trajectory(steps, *, effort_limit=1.0e6, damping=0.0):
-    """Backward-Euler drive and damping: ``(m + a + dt (kd + c) + dt^2 ke) qdd = clamp(u0) - c qd``."""
+def _reference_trajectory(steps, *, effort_limit=1.0e6, damping=0.0, theta=1.0):
+    """Theta-weighted drive stiffness, implicit damping: ``(m + a + dt (kd + c) + theta dt^2 ke) qdd = clamp(u0) - c qd``.
+
+    ``u0 = -(ke (q - q* + theta dt qd) + kd (qd - qd*))``; ``theta = 1`` is backward Euler.
+    """
     q = 0.0
     qd = 0.0
     history = []
-    effective_mass = MASS + ARMATURE + DT * (KD + damping) + DT * DT * KE
+    effective_mass = MASS + ARMATURE + DT * (KD + damping) + theta * DT * DT * KE
     for _ in range(steps):
-        u0 = -(KE * (q - TARGET_POS + DT * qd) + KD * (qd - TARGET_VEL))
+        u0 = -(KE * (q - TARGET_POS + theta * DT * qd) + KD * (qd - TARGET_VEL))
         u0 = float(np.clip(u0, -effort_limit, effort_limit))
         qdd = (u0 - damping * qd) / effective_mass
         qd = qd + DT * qdd
@@ -1515,8 +1833,8 @@ def _reference_trajectory(steps, *, effort_limit=1.0e6, damping=0.0):
     return np.asarray(history)
 
 
-def _solver_trajectory(model, steps):
-    solver = SolverSteel(model)
+def _solver_trajectory(model, steps, **solver_options):
+    solver = SolverSteel(model, **solver_options)
     state_0, state_1 = model.state(), model.state()
     control = model.control()
     history = []
@@ -1550,13 +1868,68 @@ def test_drive_force_is_clamped_to_the_effort_limit(test, device):
 
 
 def test_passive_joint_damping_is_applied(test, device):
-    """Apply Model.joint_damping as a passive joint force."""
-    np.testing.assert_allclose(
-        _solver_trajectory(_build_slider_augmented_drives(device, damping=3.0), 120),
-        _reference_trajectory(120, damping=3.0),
-        rtol=1.0e-4,
-        atol=1.0e-5,
-    )
+    """Apply Model.joint_damping as a passive joint force; an explicit ``drive_stiffness_theta=1`` is bit-identical."""
+    model = _build_slider_augmented_drives(device, damping=3.0)
+    default = _solver_trajectory(model, 120)
+    np.testing.assert_allclose(default, _reference_trajectory(120, damping=3.0), rtol=1.0e-4, atol=1.0e-5)
+    np.testing.assert_array_equal(default, _solver_trajectory(model, 120, drive_stiffness_theta=1.0))
+
+
+def test_drive_stiffness_theta_matches_theta_reference(test, device):
+    """Weight only the drive stiffness by theta; drive and passive damping stay implicit."""
+    for theta in (0.0, 0.5):
+        with test.subTest(theta=theta):
+            np.testing.assert_allclose(
+                _solver_trajectory(
+                    _build_slider_augmented_drives(device, damping=3.0), 120, drive_stiffness_theta=theta
+                ),
+                _reference_trajectory(120, damping=3.0, theta=theta),
+                rtol=1.0e-4,
+                atol=1.0e-5,
+            )
+
+
+def test_drive_stiffness_theta_in_the_parallel_tree(test, device):
+    """Weight the drive stiffness by theta in the parallel tree's drive pass bit for bit with the serial pass."""
+    model = _tree(device, 7, branched=True)
+    target_kd = model.joint_target_kd.numpy()
+    for theta in (0.0, 0.5, 1.0):
+        # Without drive damping a theta of 0 leaves a drive row with a zero diagonal, which stays in the row list.
+        for undamped in (False, True):
+            with test.subTest(theta=theta, undamped=undamped):
+                model.joint_target_kd.assign(np.zeros_like(target_kd) if undamped else target_kd)
+                solver, q, qd = _trajectory(model, drive_stiffness_theta=theta, parallel_tree=True)
+                test.assertIsNotNone(solver._tree_plan)
+                _, q_serial, qd_serial = _trajectory(model, drive_stiffness_theta=theta)
+                np.testing.assert_array_equal(q, q_serial)
+                np.testing.assert_array_equal(qd, qd_serial)
+
+
+def test_undamped_drive_matches_closed_form_discrete_response(test, device):
+    """Follow the closed-form response of an undamped PD drive for every theta.
+
+    With ``x = q - q*``, ``w^2 = ke / (m + a)`` and ``c = 1 + theta (w dt)^2``, one step maps
+    ``(x, v)`` by a matrix of determinant ``1 / c`` and trace ``(2 + (theta - 1) (w dt)^2) / c``, so
+    ``x_n = r^n (x_0 cos(n phi) + b sin(n phi))`` with ``r = c^(-1/2)`` and ``cos(phi) = trace / (2 r)``:
+    the amplitude decays by ``c^(-1/2)`` per step (backward Euler at ``theta = 1``) and stays constant
+    (symplectic Euler) at ``theta = 0``. The eigenvalues are complex here: ``w dt < 2 / (1 - theta)``.
+    """
+    steps = 360  # 3 s, 6.6 periods
+    x0 = -TARGET_POS  # the slider starts at rest at q = 0
+    w2dt2 = KE / (MASS + ARMATURE) * DT * DT
+    n = np.arange(1, steps + 1)
+    model = _build_slider_augmented_drives(device, kd=0.0, target_vel=0.0)
+    for theta in (1.0, 0.5, 0.0):
+        with test.subTest(theta=theta):
+            c = 1.0 + theta * w2dt2
+            r = c**-0.5
+            phi = np.arccos((2.0 + (theta - 1.0) * w2dt2) / c / (2.0 * r))
+            x1 = x0 * (1.0 - w2dt2 / c)
+            b = (x1 / r - x0 * np.cos(phi)) / np.sin(phi)
+            expected = TARGET_POS + r**n * (x0 * np.cos(n * phi) + b * np.sin(n * phi))
+            q = _solver_trajectory(model, steps, drive_stiffness_theta=theta)[:, 0]
+            np.testing.assert_allclose(q, expected, rtol=0.0, atol=2.0e-5)
+    test.assertLess((1.0 + w2dt2) ** (-steps / 2), 0.1, "backward Euler must visibly decay over the window")
 
 
 def test_passive_damping_with_changing_timestep(test, device, solve_mode="serial"):
@@ -1710,10 +2083,23 @@ for _name, _func in (
     ("test_implicit_drive_matches_backward_euler_reference", test_implicit_drive_matches_backward_euler_reference),
     ("test_drive_force_is_clamped_to_the_effort_limit", test_drive_force_is_clamped_to_the_effort_limit),
     ("test_passive_joint_damping_is_applied", test_passive_joint_damping_is_applied),
+    ("test_drive_stiffness_theta_matches_theta_reference", test_drive_stiffness_theta_matches_theta_reference),
+    (
+        "test_undamped_drive_matches_closed_form_discrete_response",
+        test_undamped_drive_matches_closed_form_discrete_response,
+    ),
     ("test_near_singular_passive_damping", test_near_singular_passive_damping),
     ("test_passive_damping_with_changing_timestep", test_passive_damping_with_changing_timestep),
 ):
     add_function_test(TestSteelAugmentedDrives, _name, _func, devices=all_devices)
+
+
+add_function_test(
+    TestSteelAugmentedDrives,
+    "test_drive_stiffness_theta_in_the_parallel_tree",
+    test_drive_stiffness_theta_in_the_parallel_tree,
+    devices=devices,
+)
 
 
 add_function_test(
@@ -2386,7 +2772,9 @@ class TestSteelJointFrictionLoad(unittest.TestCase):
             solver = _friction_solver(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
             self.assertFalse(solver._joint_friction_load_active)
             observables = solver.observables({SolverBase.ObservableKind.BODY_PARENT_F})
-            pipeline = newton.CollisionPipeline(model, deterministic=True, rigid_contact_max=64)
+            pipeline = newton.CollisionPipeline(
+                model, deterministic=wp.DeterministicMode.RUN_TO_RUN, rigid_contact_max=64
+            )
             runs.append(
                 (*_advance_hinge(solver, model, 0.2, 30, observables, pipeline), observables.body_parent_f.numpy())
             )
@@ -2401,7 +2789,9 @@ class TestSteelJointFrictionLoad(unittest.TestCase):
             solver = _friction_solver(
                 model, deterministic=wp.DeterministicMode.RUN_TO_RUN, articulation_constraint_max=64
             )
-            pipeline = newton.CollisionPipeline(model, deterministic=True, rigid_contact_max=256)
+            pipeline = newton.CollisionPipeline(
+                model, deterministic=wp.DeterministicMode.RUN_TO_RUN, rigid_contact_max=256
+            )
             q, qd = _advance_hinge(solver, model, 0.5, 40, None, pipeline)
             runs.append((q, qd, solver._joint_friction_total.numpy()))
         self.assertGreater(float(runs[0][2][0]), 0.0)
@@ -2603,7 +2993,7 @@ class TestSteelJointFrictionLoad(unittest.TestCase):
 
 
 def _friction_solver(model, **overrides):
-    options = {"enable_joint_friction": True, "iterations": 16}
+    options = {"enable_joint_limits": False, "enable_joint_friction": True, "iterations": 16}
     options.update(overrides)
     solver = SolverSteel(model, **options)
     solver._rigid_body_angular_damping.zero_()
@@ -2907,7 +3297,32 @@ def test_distance_joint_max_holds_a_falling_weight(test, device):
             test.assertLess(distances.max(), 0.4 + 1.0e-3)
             test.assertGreater(distances.max(), 0.4 - 1.0e-3)
     # Joint limits are opt-in for DISTANCE joints as for every other joint.
-    test.assertGreater(_tether_distances(model, body, 240)[-1], 1.0)
+    with test.assertWarnsRegex(newton.NewtonWarning, IGNORED_JOINT_LIMITS_WARNING):
+        test.assertGreater(_tether_distances(model, body, 240)[-1], 1.0)
+
+
+def test_ignored_limits_warning_counts_root_distance_bounds(test, device):
+    """Count a root DISTANCE joint whose bounds ``enable_joint_limits=True`` enforces in the ignored-limits warning."""
+    for lower, upper, kinematic, count in (
+        (0.1, 1.0, False, 1),
+        (-1.0, 0.0, False, 1),
+        (0.1, -1.0, False, 1),
+        (-1.0, -1.0, False, 0),
+        (0.0, MAXVAL, False, 0),
+        (0.1, 1.0, True, 0),
+    ):
+        with test.subTest(lower=lower, upper=upper, kinematic=kinematic):
+            builder = _tether_builder(start=(0.3, 0.0, 1.0), lower=lower, upper=upper, gravity=False)
+            if kinematic:
+                builder.body_flags[0] = int(BodyFlags.KINEMATIC)
+            model = builder.finalize(device=device)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                SolverSteel(model)
+            ignored = [str(w.message) for w in caught if IGNORED_JOINT_LIMITS_WARNING in str(w.message)]
+            test.assertEqual(len(ignored), min(count, 1), ignored)
+            if count:
+                test.assertIn(f"of {count} joint DOF(s)", ignored[0])
 
 
 def test_distance_joint_min_holds_an_approaching_weight(test, device):
@@ -2950,7 +3365,17 @@ def test_distance_joint_below_a_link_is_rejected(test, device):
     ]
     builder.add_articulation(joints)
     model = builder.finalize(device=device)
-    with test.assertRaisesRegex(NotImplementedError, "DISTANCE joint limits only on articulation roots"):
+    with test.assertRaisesRegex(NotImplementedError, "DISTANCE joint limits only on a joint from the world"):
+        SolverSteel(model, enable_joint_limits=True)
+    SolverSteel(model)
+
+    # A jointless parent is a fixed frame, but its DISTANCE joint is still a joint below a body.
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    anchor = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.1))
+    weight = builder.add_link(mass=0.2, inertia=wp.mat33(np.eye(3) * 1.0e-4))
+    builder.add_articulation([builder.add_joint_distance(anchor, weight, max_distance=0.1)])
+    model = builder.finalize(device=device)
+    with test.assertRaisesRegex(NotImplementedError, "DISTANCE joint limits only on a joint from the world"):
         SolverSteel(model, enable_joint_limits=True)
     SolverSteel(model)
 
@@ -3042,6 +3467,9 @@ def test_zero_max_distance_holds_the_anchors_together(test, device):
         with test.subTest(mode=mode):
             distances = _tether_distances(model, body, 120, enable_joint_limits=True, **_TETHER_MODES[mode])
             test.assertLess(distances.max(), 1.0e-5)
+    # A zero maximum overrides a positive minimum, so coincident anchors stay together.
+    model, body = _build_tether(device, start=tuple(_TETHER_ANCHOR), lower=0.005, upper=0.0, gravity=False)
+    test.assertLess(_tether_distances(model, body, 10, enable_joint_limits=True).max(), 1.0e-6)
 
 
 def test_positive_max_distance_caps_any_push_from_coincident_anchors(test, device):
@@ -3099,9 +3527,8 @@ def test_distance_bounds_hold_a_push_through_or_across_the_anchor(test, device):
 
 
 def test_equal_distance_bounds_on_a_step_through_the_anchor(test, device):
-    """Bound the overshoot of equal 5 mm bounds when one step would carry the weight through the parent anchor."""
+    """Hold equal 5 mm bounds when one step would carry the weight through the parent anchor."""
     cap = 0.005
-    # The lower bound stops the weight on the near side while the upper bound acts along the far-side direction.
     model, body = _build_tether(
         device,
         start=tuple(_TETHER_ANCHOR + np.array((cap, 0.0, 0.0))),
@@ -3111,68 +3538,241 @@ def test_equal_distance_bounds_on_a_step_through_the_anchor(test, device):
         gravity=False,
     )
     distances = _tether_distances(model, body, 10, enable_joint_limits=True)
-    # The lower row holds x at the cap and the upper row, along the predicted end point (cap - 4 dt, 4 dt), stops the
-    # first step at y = 7.39 mm, 8.92 mm from the anchor.
-    test.assertLess(distances.max(), 8.93e-3)
-    test.assertAlmostEqual(distances[-1], cap, delta=1.0e-5)
+    # The rows alone end the first step 8.92 mm from the anchor.
+    np.testing.assert_allclose(distances, cap, atol=1.0e-6)
 
 
-def test_contact_push_can_pass_max_distance_for_a_step(test, device):
-    """Let a sideways contact push carry a capped weight past ``max_distance`` within one step, then return it."""
-    cap, radius, speed = 0.005, 0.01, 4.0
-    builder = _tether_builder(start=tuple(_TETHER_ANCHOR + np.array((cap, 0.0, 0.0))), upper=cap, gravity=False)
+def _struck_tether_distances(device, *, com, inertia, striker_velocity, steps=12):
+    """Strike a 1 kg weight resting on a 5 mm cap with a frictionless 1 kg sphere; return its anchor distances."""
+    cap, radius = 0.005, 0.01
+    direction = np.array(striker_velocity) / np.linalg.norm(striker_velocity)
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    weight = builder.add_link(
+        xform=wp.transform(wp.vec3(cap, 0.0, 0.0), wp.quat_identity()),
+        mass=1.0,
+        com=wp.vec3(*com),
+        inertia=wp.mat33(np.eye(3) * inertia),
+    )
+    builder.add_articulation([builder.add_joint_distance(-1, weight, max_distance=cap)])
+    builder.joint_q[0:3] = [cap, 0.0, 0.0]
     cfg = newton.ModelBuilder.ShapeConfig(density=0.0, mu=0.0)
-    builder.add_shape_sphere(0, radius=radius, cfg=cfg)
-    start = _TETHER_ANCHOR + np.array((cap, -2.0 * radius - 1.0e-4, 0.0))
+    builder.add_shape_sphere(weight, radius=radius, cfg=cfg)
+    start = np.array((cap, 0.0, 0.0)) - direction * (2.0 * radius + 1.0e-4)
     striker = builder.add_body(
-        xform=wp.transform(wp.vec3(*start), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3)
+        xform=wp.transform(wp.vec3(*start), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3) * 4.0e-5)
     )
     builder.add_shape_sphere(striker, radius=radius, cfg=cfg)
     # The striker's free joint is the last one; its linear velocity comes first.
-    builder.joint_qd[builder.joint_qd_start[-1] + 1] = speed
+    builder.joint_qd[builder.joint_qd_start[-1] : builder.joint_qd_start[-1] + 3] = list(striker_velocity)
     model = builder.finalize(device=device)
     solver = SolverSteel(model, enable_joint_limits=True)
     state_0, state_1, control = model.state(), model.state(), model.control()
     newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
     pipeline = newton.CollisionPipeline(model)
     contacts = pipeline.contacts()
-    distances, sideways_speeds = [], []
-    for _ in range(12):
+    distances, rates = [], []
+    for _ in range(steps):
         pipeline.collide(state_0, contacts)
         solver.step(state_0, state_1, control, contacts, _TETHER_DT)
         state_0, state_1 = state_1, state_0
         distances.append(float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
-        sideways_speeds.append(float(state_0.joint_qd.numpy()[1]))
-    # The row's direction comes from the velocity before the solve, so the contact's sideways velocity change u
-    # carries the anchor to sqrt(cap^2 + (dt u)^2), 6.48 mm here; the row then returns it within three steps.
-    test.assertGreater(sideways_speeds[0], 1.0)
-    test.assertAlmostEqual(distances[0], np.hypot(cap, _TETHER_DT * sideways_speeds[0]), delta=1.0e-6)
-    test.assertLess(distances[0], 6.48e-3)
-    test.assertLess(max(distances[3:]), cap + 1.0e-5)
+        rates.append(float(state_0.joint_qd.numpy()[1]))
+    return np.array(distances), np.array(rates)
 
 
-def test_zero_max_distance_drift_with_an_offset_com(test, device):
-    """Keep the drift of an offset-COM body from a zero ``max_distance`` small, and smaller at a shorter timestep."""
+def test_contact_push_holds_max_distance(test, device):
+    """Hold a 5 mm cap against a same-step contact push, sideways, inward through the anchor, and on an offset COM."""
+    cap = 0.005
+    # Without the end-of-step projection these end the first step at 6.48, 11.6 and 9.77 mm.
+    cases = {
+        "sideways": ((0.0, 0.0, 0.0), 1.0e-3, (0.0, 4.0, 0.0)),
+        "inward": ((0.0, 0.0, 0.0), 1.0e-3, (-16.0, 0.0, 0.0)),
+        "offset_com": ((0.1, 0.0, 0.0), 4.0e-5, (0.0, 4.0, 0.0)),
+    }
+    for name, (com, inertia, striker_velocity) in cases.items():
+        with test.subTest(case=name):
+            distances, sideways = _struck_tether_distances(
+                device, com=com, inertia=inertia, striker_velocity=striker_velocity
+            )
+            test.assertLess(distances.max(), cap + 1.0e-6)
+            if name == "sideways":
+                test.assertGreater(sideways[0], 1.0)
 
-    def peak_distance(hz, steps):
-        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-        body = builder.add_link(mass=1.0, com=wp.vec3(0.1, 0.0, 0.0), inertia=wp.mat33(np.eye(3) * 1.0e-3))
-        builder.add_articulation([builder.add_joint_distance(-1, body, max_distance=0.0)])
-        builder.joint_qd[0:3] = list(4.0 * np.ones(3) / np.sqrt(3.0))
-        model = builder.finalize(device=device)
-        solver = SolverSteel(model, enable_joint_limits=True)
-        state_0, state_1, control = model.state(), model.state(), model.control()
-        newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
-        peak = 0.0
-        for _ in range(steps):
-            solver.step(state_0, state_1, control, None, 1.0 / hz)
-            state_0, state_1 = state_1, state_0
-            peak = max(peak, float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
-        return peak
 
-    # The anchor is offset 0.1 m from the COM and pushed at 4 m/s; the six axis rows bound it to about a millimeter.
-    test.assertLess(peak_distance(480, 120), 1.5e-3)
-    test.assertLess(peak_distance(1920, 80), 0.25 * peak_distance(480, 20))
+def test_offset_com_holds_distance_bounds(test, device):
+    """Hold a zero and a 5 mm ``max_distance`` for a body whose COM is 0.1 m from the anchor."""
+    for cap in (0.0, 0.005):
+        with test.subTest(cap=cap):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            body = builder.add_link(mass=1.0, com=wp.vec3(0.1, 0.0, 0.0), inertia=wp.mat33(np.eye(3) * 1.0e-3))
+            builder.add_articulation([builder.add_joint_distance(-1, body, max_distance=cap)])
+            builder.joint_qd[0:3] = list(4.0 * np.ones(3) / np.sqrt(3.0))
+            model = builder.finalize(device=device)
+            solver = SolverSteel(model, enable_joint_limits=True)
+            state_0, state_1, control = model.state(), model.state(), model.control()
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            distances = []
+            for _ in range(120):
+                solver.step(state_0, state_1, control, None, _TETHER_DT)
+                state_0, state_1 = state_1, state_0
+                distances.append(float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
+            test.assertTrue(np.isfinite(distances).all())
+            # The rows alone reach 0.95 mm from the zero cap and 12.9 mm from the 5 mm one.
+            test.assertLess(max(distances), cap + 1.0e-6)
+    # An anchor that starts 1.4 m out, spinning about an anisotropic inertia, ends the first step on the cap.
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=1.0, com=wp.vec3(0.1, 0.0, 0.0), inertia=wp.mat33(np.diag([1.0e-4, 1.0e-3, 1.0e-3])))
+    builder.add_articulation([builder.add_joint_distance(-1, body, max_distance=0.005)])
+    builder.joint_q[0:3] = [1.0, 1.0, 0.0]
+    builder.joint_qd[3:6] = [10.0, 0.0, 0.0]
+    model = builder.finalize(device=device)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    SolverSteel(model, enable_joint_limits=True).step(state_0, state_1, model.control(), None, _TETHER_DT)
+    test.assertAlmostEqual(float(np.linalg.norm(state_1.joint_q.numpy()[0:3])), 0.005, delta=1.0e-6)
+
+
+def test_distance_bounds_hold_a_tree_without_energy_gain(test, device):
+    """Hold a 5 mm cap on a spinning offset-COM root with a spinning hinged child, without adding kinetic energy."""
+    cap = 0.005
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    root = builder.add_link(mass=1.0, com=wp.vec3(0.1, 0.0, 0.0), inertia=wp.mat33(np.diag([5.0e-4, 1.0e-3, 1.4e-3])))
+    child = builder.add_link(mass=0.5, com=wp.vec3(0.1, 0.0, 0.0), inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    joints = [
+        builder.add_joint_distance(-1, root, max_distance=cap),
+        builder.add_joint_revolute(root, child, axis=newton.Axis.Z),
+    ]
+    builder.add_articulation(joints)
+    builder.joint_qd[0:6] = [0.0, 4.0, 1.0, 10.0, 0.0, 3.0]
+    builder.joint_qd[6] = 20.0
+    model = builder.finalize(device=device)
+    solver = SolverSteel(model, enable_joint_limits=True)
+    state_0, state_1, control = model.state(), model.state(), model.control()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    mass, inertia = model.body_mass.numpy(), model.body_inertia.numpy()
+
+    def kinetic_energy(state):
+        energy = 0.0
+        for body, (pose, twist) in enumerate(zip(state.body_q.numpy(), state.body_qd.numpy(), strict=True)):
+            rotation = np.array(wp.quat_to_matrix(wp.quat(*pose[3:]))).reshape(3, 3)
+            world_inertia = rotation @ inertia[body] @ rotation.T
+            energy += 0.5 * mass[body] * twist[:3] @ twist[:3] + 0.5 * twist[3:] @ world_inertia @ twist[3:]
+        return energy
+
+    initial_energy, distances, energies = kinetic_energy(state_0), [], []
+    for _ in range(240):
+        solver.step(state_0, state_1, control, None, _TETHER_DT)
+        state_0, state_1 = state_1, state_0
+        distances.append(float(np.linalg.norm(state_0.joint_q.numpy()[0:3])))
+        energies.append(kinetic_energy(state_0))
+    test.assertTrue(np.isfinite(distances).all() and np.isfinite(energies).all())
+    # The rows alone reach 1.77 mm past the cap.
+    test.assertLess(max(distances), cap + 1.0e-6)
+    test.assertLess(max(energies), initial_energy * (1.0 + 1.0e-4))
+
+
+def test_coincident_anchors_keep_the_start_direction_in_place(test, device):
+    """Restore a minimum distance along the start-of-step direction, also when the input and output states alias."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    joint = builder.add_joint_distance(-1, body, min_distance=0.0625, max_distance=-1.0)
+    builder.add_articulation([joint])
+    # With no activation gap the row stays off, and one step carries the anchor exactly onto the parent anchor.
+    builder.joint_q[0:3] = [0.0, 0.125, 0.0]
+    builder.joint_qd[0:3] = [0.0, -16.0, 0.0]
+    model = builder.finalize(device=device)
+
+    def steel(view):
+        return SolverSteel(view, enable_joint_limits=True, joint_limit_activation_gap=0.0)
+
+    for layout in ("separate", "aliased", "coupled", "coupled_in_place"):
+        with test.subTest(layout=layout):
+            state_0 = model.state()
+            newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+            state_1 = state_0 if layout == "aliased" else model.state()
+            if layout.startswith("coupled"):
+                entry = SolverCoupled.Entry(
+                    "steel", steel, bodies=[body], joints=[joint], in_place=layout == "coupled_in_place"
+                )
+                solver = SolverCoupled(model, [entry])
+            else:
+                solver = steel(model)
+            solver.step(state_0, state_1, model.control(), None, 1.0 / 128.0)
+            np.testing.assert_allclose(state_1.joint_q.numpy()[0:3], (0.0, 0.0625, 0.0), atol=1.0e-6)
+
+
+def _distance_root_with_closure(device, *, kinematic_parent, enabled):
+    """A body 20 mm past a 5 mm DISTANCE cap, closed by a BALL joint to the world or a kinematic body."""
+    start = 0.02
+    child_anchor = np.array([0.0, 0.0, -0.2])
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    parent = -1
+    if kinematic_parent:
+        parent = builder.add_body(is_kinematic=True)
+        builder.add_shape_box(parent, hx=0.03, hy=0.03, hz=0.03)
+    body = builder.add_link(mass=1.0, com=wp.vec3(0.05, 0.0, -0.1), inertia=wp.mat33(np.eye(3) * 1.0e-3))
+    root = builder.add_joint_distance(-1, body, max_distance=0.005)
+    builder.add_articulation([root])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r".*another joint already connects these bodies")
+        closure = builder.add_joint_ball(
+            parent,
+            body,
+            parent_xform=wp.transform(wp.vec3(*(child_anchor + np.array([0.0, start, 0.0]))), wp.quat_identity()),
+            child_xform=wp.transform(wp.vec3(*child_anchor), wp.quat_identity()),
+            enabled=enabled,
+        )
+    q = builder.joint_q_start[root]
+    builder.joint_q[q : q + 3] = [0.0, start, 0.0]
+    model = builder.finalize(device=device)
+    state_0, state_1 = model.state(), model.state()
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    return model, closure, slice(q, q + 3), state_0, state_1
+
+
+def _set_closure_enabled(model, closure, enabled):
+    flags = model.joint_enabled.numpy()
+    flags[closure] = enabled
+    model.joint_enabled.assign(flags)
+
+
+def test_disabled_prescribed_closure_leaves_the_distance_root_projected(test, device):
+    """Project a DISTANCE root onto its cap only while its closure to the world or a kinematic body is disabled."""
+    cap = 0.005
+    for kinematic_parent, enabled_at_build in itertools.product((False, True), (False, True)):
+        with test.subTest(kinematic_parent=kinematic_parent, enabled_at_build=enabled_at_build):
+            model, closure, q, state_0, state_1 = _distance_root_with_closure(
+                device, kinematic_parent=kinematic_parent, enabled=enabled_at_build
+            )
+            solver = SolverSteel(model, enable_joint_limits=True)
+            # Every step starts from the same state, 20 mm out; the rows alone end it 17 mm out.
+            for enabled in (enabled_at_build, not enabled_at_build, enabled_at_build):
+                _set_closure_enabled(model, closure, enabled)
+                solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+                solver.step(state_0, state_1, model.control(), None, _TETHER_DT)
+                distance = float(np.linalg.norm(state_1.joint_q.numpy()[q]))
+                if enabled:
+                    test.assertGreater(distance, 0.015)
+                else:
+                    test.assertAlmostEqual(distance, cap, delta=1.0e-6)
+
+
+def test_captured_closure_release_leaves_the_distance_root_projected(test, device):
+    """Follow in-place edits of a closure's enabled flag between replays of one captured step."""
+    model, closure, q, state_0, state_1 = _distance_root_with_closure(device, kinematic_parent=False, enabled=True)
+    solver = SolverSteel(model, enable_joint_limits=True)
+    control = model.control()
+    solver.step(state_0, state_1, control, None, _TETHER_DT)
+    with wp.ScopedCapture(device=device) as capture:
+        solver.step(state_0, state_1, control, None, _TETHER_DT)
+    for enabled in (False, True, False):
+        _set_closure_enabled(model, closure, enabled)
+        wp.capture_launch(capture.graph)
+        distance = float(np.linalg.norm(state_1.joint_q.numpy()[q]))
+        if enabled:
+            test.assertGreater(distance, 0.015)
+        else:
+            test.assertAlmostEqual(distance, 0.005, delta=1.0e-6)
 
 
 def test_kinematic_distance_root_gets_no_limit_rows(test, device):
@@ -3203,6 +3803,13 @@ def test_kinematic_distance_root_gets_no_limit_rows(test, device):
     test.assertEqual(distance_row_count(), 0)
     test.assertEqual(float(state_1.joint_qd.numpy()[6]), 0.0)
     np.testing.assert_array_equal(observables.body_parent_f.numpy()[child], 0.0)
+    # A kinematic root placed past the cap stays where it is put.
+    joint_q = state_0.joint_q.numpy()
+    joint_q[0:3] = [0.01, 0.0, 0.0]
+    state_0.joint_q.assign(joint_q)
+    newton.eval_fk(model, state_0.joint_q, state_0.joint_qd, state_0)
+    solver.step(state_0, state_1, control, None, _TETHER_DT)
+    np.testing.assert_allclose(state_1.joint_q.numpy()[0:3], (0.01, 0.0, 0.0), atol=1.0e-7)
     # The kinematic mask is read every step, so a root made dynamic gets its limit row.
     flags = model.body_flags.numpy()
     flags[root] = int(BodyFlags.DYNAMIC)
@@ -3210,6 +3817,7 @@ def test_kinematic_distance_root_gets_no_limit_rows(test, device):
     solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
     solver.step(state_0, state_1, control, None, _TETHER_DT)
     test.assertEqual(distance_row_count(), 1)
+    test.assertAlmostEqual(float(np.linalg.norm(state_1.joint_q.numpy()[0:3])), 0.005, delta=1.0e-6)
 
 
 def test_distance_rows_count_toward_the_capacity_warning(test, device):
@@ -3282,6 +3890,10 @@ class TestSteelDistanceJointLimits(unittest.TestCase):
 
 for _name, _func in (
     ("test_distance_joint_max_holds_a_falling_weight", test_distance_joint_max_holds_a_falling_weight),
+    (
+        "test_ignored_limits_warning_counts_root_distance_bounds",
+        test_ignored_limits_warning_counts_root_distance_bounds,
+    ),
     ("test_distance_joint_min_holds_an_approaching_weight", test_distance_joint_min_holds_an_approaching_weight),
     ("test_taut_distance_joint_swings_like_a_pendulum", test_taut_distance_joint_swings_like_a_pendulum),
     ("test_distance_joint_below_a_link_is_rejected", test_distance_joint_below_a_link_is_rejected),
@@ -3301,19 +3913,30 @@ for _name, _func in (
         "test_equal_distance_bounds_on_a_step_through_the_anchor",
         test_equal_distance_bounds_on_a_step_through_the_anchor,
     ),
-    ("test_contact_push_can_pass_max_distance_for_a_step", test_contact_push_can_pass_max_distance_for_a_step),
-    ("test_zero_max_distance_drift_with_an_offset_com", test_zero_max_distance_drift_with_an_offset_com),
+    ("test_contact_push_holds_max_distance", test_contact_push_holds_max_distance),
+    ("test_offset_com_holds_distance_bounds", test_offset_com_holds_distance_bounds),
+    ("test_distance_bounds_hold_a_tree_without_energy_gain", test_distance_bounds_hold_a_tree_without_energy_gain),
+    (
+        "test_coincident_anchors_keep_the_start_direction_in_place",
+        test_coincident_anchors_keep_the_start_direction_in_place,
+    ),
+    (
+        "test_disabled_prescribed_closure_leaves_the_distance_root_projected",
+        test_disabled_prescribed_closure_leaves_the_distance_root_projected,
+    ),
     ("test_kinematic_distance_root_gets_no_limit_rows", test_kinematic_distance_root_gets_no_limit_rows),
     ("test_distance_rows_count_toward_the_capacity_warning", test_distance_rows_count_toward_the_capacity_warning),
     ("test_multi_world_distance_limits_match_single_worlds", test_multi_world_distance_limits_match_single_worlds),
 ):
     add_function_test(TestSteelDistanceJointLimits, _name, _func, devices=get_test_devices())
-add_function_test(
-    TestSteelDistanceJointLimits,
-    "test_captured_distance_joint_limit_matches_eager_steps",
-    test_captured_distance_joint_limit_matches_eager_steps,
-    devices=get_cuda_test_devices(),
-)
+for _name, _func in (
+    ("test_captured_distance_joint_limit_matches_eager_steps", test_captured_distance_joint_limit_matches_eager_steps),
+    (
+        "test_captured_closure_release_leaves_the_distance_root_projected",
+        test_captured_closure_release_leaves_the_distance_root_projected,
+    ),
+):
+    add_function_test(TestSteelDistanceJointLimits, _name, _func, devices=get_cuda_test_devices())
 
 
 if __name__ == "__main__":
