@@ -4189,6 +4189,8 @@ def reset_world_buffers_kernel(
     ctrl: wp.array2d[wp.float32],
     act: wp.array2d[wp.float32],
     xfrc_applied: wp.array2d[wp.spatial_vector],
+    held_target_q: wp.array2d[wp.float32],
+    held_target_qd: wp.array2d[wp.float32],
 ):
     """Zero the persistent MuJoCo buffers for the worlds selected by ``world_mask``.
 
@@ -4206,6 +4208,9 @@ def reset_world_buffers_kernel(
         qfrc_applied[worldid, i] = 0.0
     if i < ctrl.shape[1]:
         ctrl[worldid, i] = 0.0
+        if held_target_q:
+            held_target_q[worldid, i] = 0.0
+            held_target_qd[worldid, i] = 0.0
     if i < act.shape[1]:
         act[worldid, i] = 0.0
     if i < xfrc_applied.shape[1]:

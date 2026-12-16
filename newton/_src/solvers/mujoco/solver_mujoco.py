@@ -5845,13 +5845,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             return
 
         buffers = (d.qacc_warmstart, d.qfrc_applied, d.ctrl, d.act, d.xfrc_applied)
-        if self._held_target_q is not None:
-            buffers += (self._held_target_q, self._held_target_qd)
         buffer_dim = max(buffer.shape[1] for buffer in buffers)
         wp.launch(
             reset_world_buffers_kernel,
             dim=(d.nworld, buffer_dim),
-            inputs=[world_mask, *buffers],
+            inputs=[world_mask, *buffers, self._held_target_q, self._held_target_qd],
             device=self.model.device,
         )
         if self.enable_sleeping:
