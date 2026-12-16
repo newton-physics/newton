@@ -373,6 +373,43 @@ def Xform "Root" (
         self.assertLess(joint_z, -0.1)
         self.assertAlmostEqual(float(state_0.body_q.numpy()[0][2]), joint_z, places=4)
 
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_rootless_world_joint_connect_anchor(self):
+        """Compute CONNECT anchors on the body of a rootless world joint from its world-side frame."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        from newton._src.solvers.mujoco.equality import _add_equality_constraint
+
+        for joint_type in (UsdPhysics.FixedJoint, UsdPhysics.RevoluteJoint):
+            with self.subTest(joint_type=joint_type.__name__):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                for path, x in (("/root", 1.0), ("/other", 2.0)):
+                    cube = UsdGeom.Cube.Define(stage, path)
+                    cube.AddTranslateOp().Set(Gf.Vec3d(x, 0.0, 0.0))
+                    UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
+                    UsdPhysics.MassAPI.Apply(cube.GetPrim()).CreateMassAttr().Set(1.0)
+                joint = joint_type.Define(stage, "/joint")
+                joint.CreateBody1Rel().SetTargets(["/root"])
+                joint.CreateLocalPos0Attr().Set(Gf.Vec3f(1.0, 0.0, 0.0))
+
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_usd(stage)
+                root, other = builder.body_label.index("/root"), builder.body_label.index("/other")
+                _add_equality_constraint(
+                    builder,
+                    constraint_type=newton.solvers.SolverMuJoCo.EqType.CONNECT,
+                    body1=root,
+                    body2=other,
+                    anchor=wp.vec3(0.5, 0.0, 0.0),
+                )
+                model = builder.finalize()
+                solver = newton.solvers.SolverMuJoCo(model, disable_contacts=True)
+
+                eq_data = solver.mjw_model.eq_data.numpy()[0, 0]
+                np.testing.assert_allclose(eq_data[3:6], [-0.5, 0.0, 0.0], atol=1.0e-5)
+
     @requires("pxr.Usd")
     def test_rootless_mechanism_root_and_child_joints_stay_orphan(self):
         """Keep root and child joints outside articulations without ArticulationRootAPI."""
