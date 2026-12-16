@@ -1366,11 +1366,12 @@ def solve_body_joints(
             if upper - lower < 2.0 * wp.pi:
                 # every angle in the range reads correctly
                 angle_ref = 0.5 * (lower + upper)
-            else:
-                # follow the drive target, but no allowed angle may read as a limit violation
+            elif lower <= -wp.pi and upper >= wp.pi:
+                # follow the drive target, keeping the limits out of reach as they are from zero
                 if joint_target_ke[ref_idx] > 0.0:
                     angle_ref = joint_target_q[target_axis_start + lin_axis_count]
                 angle_ref = wp.clamp(angle_ref, lower + wp.pi, upper - wp.pi)
+            # otherwise a limit within pi of zero stays enforceable near zero
             q_c = q_c * wp.quat_from_axis_angle(twist_axis, -angle_ref)
 
         # make quats lie in same hemisphere

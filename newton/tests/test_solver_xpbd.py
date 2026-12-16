@@ -433,20 +433,23 @@ def test_revolute_joint_frame_axis_does_not_change_motion(test, device):
 
 def test_hinge_angles_beyond_pi(test, device):
     """Measure hinge angles within the limit range instead of within (-pi, pi]."""
-    oblique = (1.0, 1.0, 0.0)
     # name: (joint type, axis, limits, initial angle, initial speed, drive target or None,
-    #        expected final angle, or expected travel of a driven hinge)
+    #        range of the final angle, or travel of a driven hinge)
+    y = (0.0, 1.0, 0.0)
+    oblique = (1.0, 1.0, 0.0)
+    unlimited = (-newton.MAXVAL, newton.MAXVAL)
     hinges = {
         # turning past pi into a limit beyond pi used to read as a 2 pi lower-limit violation and blow up
-        "spun into limit": ("revolute", (0.0, 1.0, 0.0), (-0.5, 3.4), 2.5, 3.0, None, None),
-        "oblique axis spun into limit": ("revolute", oblique, (-0.5, 3.4), 2.5, 3.0, None, None),
-        "d6 spun into limit": ("d6", (0.0, 0.0, 1.0), (-0.5, 3.4), 2.5, 3.0, None, None),
-        "resting beyond pi": ("revolute", (0.0, 1.0, 0.0), (-0.227, 3.421), 3.3, 0.0, None, 3.3),
-        "oblique axis at rest": ("revolute", oblique, (-0.5, 1.5), 0.0, 0.0, None, 0.0),
+        "spun into limit": ("revolute", y, (-0.5, 3.4), 2.5, 3.0, None, (np.pi, 3.42)),
+        "oblique axis spun into limit": ("revolute", oblique, (-0.5, 3.4), 2.5, 3.0, None, (np.pi, 3.42)),
+        "d6 spun into limit": ("d6", (0.0, 0.0, 1.0), (-0.5, 3.4), 2.5, 3.0, None, (np.pi, 3.42)),
+        "resting beyond pi": ("revolute", y, (-0.227, 3.421), 3.3, 0.0, None, (3.299, 3.301)),
+        "oblique axis at rest": ("revolute", oblique, (-0.5, 1.5), 0.0, 0.0, None, (-0.001, 0.001)),
+        "one-sided limit": ("revolute", y, (-1.0, newton.MAXVAL), -0.5, -3.0, None, (-1.02, -0.5)),
         # an unlimited drive turns the short way through pi, not 2 pi - 0.28 rad the other way
-        "unlimited drive": ("revolute", (0.0, 1.0, 0.0), (-newton.MAXVAL, newton.MAXVAL), 3.0, 0.0, -3.0, 0.283),
+        "unlimited drive": ("revolute", y, unlimited, 3.0, 0.0, -3.0, 0.283),
         # limits wider than 2 pi: the drive keeps to the range, through zero, and no allowed angle reads as a violation
-        "drive within +-185 deg": ("revolute", (0.0, 1.0, 0.0), (-3.229, 3.229), -2.0, 0.0, 3.0, 5.0),
+        "drive within +-185 deg": ("revolute", y, (-3.229, 3.229), -2.0, 0.0, 3.0, 5.0),
     }
 
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -483,20 +486,17 @@ def test_hinge_angles_beyond_pi(test, device):
             peak_speed = np.maximum(peak_speed, np.linalg.norm(state0.body_qd.numpy()[:, 3:], axis=1))
     angles = np.array(angles)
 
-    for i, (name, (_, _, (_, upper), q0, qd0, target, expected)) in enumerate(hinges.items()):
+    for i, (name, (_, _, _, q0, qd0, target, expected)) in enumerate(hinges.items()):
         with test.subTest(hinge=name):
             if target is None:
-                test.assertLessEqual(peak_speed[i], qd0 * 1.01 + 1.0e-3, msg="Joint gained energy")
-            if target is not None:
+                test.assertLessEqual(peak_speed[i], abs(qd0) * 1.01 + 1.0e-3, msg="Joint gained energy")
+                test.assertGreaterEqual(angles[-1, i], expected[0])
+                test.assertLessEqual(angles[-1, i], expected[1])
+            else:
                 travel = np.unwrap(np.concatenate(([q0], angles[:, i])))[1:] - q0
                 test.assertGreater(travel.min(), -0.05, msg="Drive turned the wrong way")
                 test.assertLess(travel.max(), expected + 0.3, msg="Drive overshot")
                 test.assertAlmostEqual(travel[-1], expected, delta=0.05)
-            elif expected is not None:
-                test.assertAlmostEqual(angles[-1, i], expected, delta=1.0e-3)
-            else:
-                test.assertGreater(angles[-1, i], np.pi, msg="Joint did not stay past pi")
-                test.assertLessEqual(angles[-1, i], upper + 0.02, msg="Joint passed its upper limit")
 
     # the same orientations on the other quaternion branch must report the same angles for limited joints
     limited = [i for i, hinge in enumerate(hinges.values()) if hinge[2][1] - hinge[2][0] < 2.0 * np.pi]
