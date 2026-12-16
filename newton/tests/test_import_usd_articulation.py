@@ -432,6 +432,29 @@ def Xform "Root" (
         self.assertEqual(model_joint_articulation[child_joint_idx], -1)
 
     @requires("pxr.Usd")
+    def test_rootless_parallel_world_joints_close_a_loop(self):
+        """Wrap the first world joint of a body and keep the others as loop closures."""
+        from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        body = UsdGeom.Cube.Define(stage, "/World/Body")
+        UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+        UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr().Set(1.0)
+        for name, y in (("a", 0.5), ("b", -0.5)):
+            joint = UsdPhysics.SphericalJoint.Define(stage, f"/World/{name}")
+            joint.CreateBody1Rel().SetTargets([body.GetPath()])
+            joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, y, 0.0))
+            joint.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, y, 0.0))
+
+        builder = newton.ModelBuilder()
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Adding a BALL joint between parent -1")
+            builder.add_usd(stage)
+        self.assertEqual(builder.joint_articulation, [0, -1])
+        self.assertEqual(builder.finalize().articulation_count, 1)
+
+    @requires("pxr.Usd")
     def test_rootless_multi_joint_body_is_merged(self):
         """Retain all MJCF DOFs when merging multiple world joints on one orphan body."""
         from pxr import Gf, Usd, UsdGeom, UsdPhysics

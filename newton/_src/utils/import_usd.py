@@ -2179,21 +2179,25 @@ def parse_usd(
                 logger.info("Skipping joint group %s: %s", joint_group, exc)
 
     # Joints to the world that no authored articulation claims must not stay loose:
-    # model validation rejects them. Wrap each in a single-joint articulation when its
-    # child is not already owned by an articulation, but only when no other loose joint
-    # touches the same child - chains of loose joints (e.g. world->A->B) stay unwrapped
-    # so validation rejects them instead of silently splitting the chain.
+    # model validation rejects them. Wrap the first one of each child in a single-joint
+    # articulation, which makes further world joints on that child loop closures. Chains
+    # of loose joints (e.g. world->A->B) stay unwrapped so validation rejects them
+    # instead of silently splitting the chain.
     articulated_bodies = set()
     for j, a in enumerate(builder.joint_articulation):
         if a != -1:
             articulated_bodies.add(int(builder.joint_child[j]))
             articulated_bodies.add(int(builder.joint_parent[j]))
-    # Count loose-joint endpoints per body once so the chain guard stays linear
-    # instead of rescanning every loose joint for each candidate.
-    loose_touch_count: dict[int, int] = {}
+    world_children = {int(builder.joint_child[j]) for j in orphan_joint_ids if int(builder.joint_parent[j]) == -1}
+    chain_bodies = set()
     for joint_id in orphan_joint_ids:
-        for body in (int(builder.joint_parent[joint_id]), int(builder.joint_child[joint_id])):
-            loose_touch_count[body] = loose_touch_count.get(body, 0) + 1
+        parent, child = int(builder.joint_parent[joint_id]), int(builder.joint_child[joint_id])
+        if parent == -1:
+            continue
+        # A loose joint leads into a chain when its far body has no other way to be articulated.
+        for body, other in ((parent, child), (child, parent)):
+            if other not in articulated_bodies and other not in world_children:
+                chain_bodies.add(body)
     for joint_id in orphan_joint_ids:
         if int(builder.joint_parent[joint_id]) != -1:
             continue
@@ -2204,9 +2208,10 @@ def parse_usd(
             # articulated joints: a floating articulation's root body only shows
             # up as a parent here because its free joint is added later.
             continue
-        if loose_touch_count[child] > 1:
+        if child in chain_bodies:
             continue
         builder.add_articulation([joint_id], label=builder.body_label[child])
+        articulated_bodies.add(child)
 
     # parse shapes attached to the rigid bodies
     # Canonicalized (sorted) USD path pairs from physics:filteredPairs. Collected from native
