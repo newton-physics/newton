@@ -642,10 +642,12 @@ def run(example, args):
 
     Test, headless, benchmark, and noninteractive runs propagate failures to
     the caller so automated jobs retain their normal failure exit status.
-    A test run in a window is the one exception for ``test_post_step``: the
-    first failed assertion is logged, the simulation stops stepping and is
-    marked paused so the failing state stays on screen, and the assertion is
-    raised after the window closes. ``test_final`` is skipped in that case.
+    A test run in a window of a viewer that stops when the window closes
+    (``ViewerGL`` and ``ViewerRTX``) is the one exception for
+    ``test_post_step``: the first failed assertion is logged, the simulation
+    stops stepping and is marked paused so the failing state stays on screen,
+    and the assertion is raised after the window closes. ``test_final`` is
+    skipped in that case.
     """
     viewer = example.viewer
     example_class = type(example)
@@ -669,8 +671,9 @@ def run(example, args):
         and (hasattr(viewer, "register_ui_callback") or hasattr(viewer, "_configure_example_browser"))
     )
     interactive = windowed and not perform_test
-    # A windowed test run keeps the first failed per-step check on screen instead of raising it.
-    hold_failure = windowed and test_post_step
+    # A windowed test run keeps the first failed per-step check on screen instead of raising it, but only on
+    # viewers that stop when the window closes; ViewerViser only stops once close() is called.
+    hold_failure = windowed and test_post_step and getattr(viewer, "_stops_when_window_closes", False)
     held_failure = None
     browser = _ExampleBrowser(viewer, args) if interactive else None
     _attach_example(viewer, example)
