@@ -13380,16 +13380,20 @@ class SolverSteel(SolverBase, CouplingInterface):
                 contact_torsion=self._propagation_torsion_rows,
             )
         else:
-            self._pgs_solve_propagation_colored_block_kernel = _get_pgs_solve_propagation_colored_block_kernel(
-                rows,
-                entries,
-                _COLORED_BLOCK_DIM,
-                bodies,
-                device_arch,
-                contact_compliance=self._contact_compliance,
-                friction_mode=self._friction_mode,
-                contact_torsion=self._propagation_torsion_rows,
-            )
+
+            def make_block(threads, **options):
+                return _get_pgs_solve_propagation_colored_block_kernel(
+                    rows,
+                    entries,
+                    threads,
+                    bodies,
+                    device_arch,
+                    contact_compliance=self._contact_compliance,
+                    friction_mode=self._friction_mode,
+                    contact_torsion=self._propagation_torsion_rows,
+                    **options,
+                )
+
             if bodies >= 1024 and self._world_count <= 4:
                 # Global twists permit several blocks to work on one color. Launch boundaries
                 # order the wide prefix. A single block finishes all later colors and overflow.
@@ -13459,9 +13463,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                         # Give each pair in a dense color roughly one warp, even past
                         # the regular grid cap. Bound idle blocks in sparsely filled worlds.
                         warps = passes[0] if split is not None else min(32768, 16 * ((bodies + 31) // 32))
-                        # Pack two independent patch jobs per block. Point contacts
-                        # benefit from separate blocks for longer manifolds.
-                        threads = 64 if self._friction_anchors_enabled else 32
+                        # Pack two warps for anchored patches and for point batches
+                        # beyond the regular grid cap. Sparse point batches benefit
+                        # from more independent blocks, particularly in the tail.
+                        threads = 64 if self._friction_anchors_enabled or bodies > 16384 else 32
                         width = warps // (threads // 32)
                     islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
                     parallel_pairs = island_start is not None and self._parallel_contact_rows
@@ -13469,15 +13474,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     if islands is not None:
                         threads = 192 if parallel_pairs else 128
                     tiles = model.body_count if islands is not None else width * self._world_count
-                    kernel = _get_pgs_solve_propagation_colored_block_kernel(
-                        rows,
-                        entries,
+                    kernel = make_block(
                         threads,
-                        bodies,
-                        device_arch,
-                        contact_compliance=self._contact_compliance,
-                        friction_mode=self._friction_mode,
-                        contact_torsion=self._propagation_torsion_rows,
                         blocks_per_world=width,
                         free_pairs=free_pairs,
                         split_tail=split is not None,
@@ -13491,6 +13489,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                     return kernel, tiles, threads, islands if split is None else split
 
                 self._wide_color_passes = tuple(make_pass(width) for width in passes)
+            else:
+                self._pgs_solve_propagation_colored_block_kernel = make_block(_COLORED_BLOCK_DIM)
         self._allocate_colored_buffers(model, rows)
         if self._grid_coloring is not None:
             return
@@ -13513,7 +13513,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             span = max(per_world, int(starts[-1] - starts[-2] + starts[0]))
         # One header and one (endpoint A, endpoint B, color, slot) record per unit.
         self._color_previous = wp.zeros(
-            self._world_count * (rows + 1) if self._wide_color_passes and self._grid_coloring is None else 0,
+            self._world_count * (rows + 1) if self._wide_color_passes else 0,
             dtype=wp.vec4i,
             device=model.device,
         )
@@ -21460,7 +21460,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 
     body = unit_solve_body_staged if use_staging else unit_solve_body
     # Grouped colors are longest first. Spread the longest jobs over warps.
-    # Packed patch blocks handle one pass without serial overflow. Their
+    # Two-warp blocks handle one pass without serial overflow. Their
     # split tail mixes colors, so keep adjacent jobs together there.
     packed = free_pairs and B == 64
     lane_offset = f"t + (tile % {blocks_per_world}) * {B}"
