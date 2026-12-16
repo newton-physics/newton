@@ -74,8 +74,8 @@ class State:
         ``state_in`` and never writes it, so forces written once persist across substeps until the caller
         clears them."""
 
-        self.tendon_segment_rest_length: wp.array[float] | None = None
-        """Material rest lengths [m], shape (tendon_segment_count,). Initialized on the first solver step."""
+        self.tendon_segment_material_length: wp.array[float] | None = None
+        """Current unstretched material length [m] in each segment, shape (tendon_segment_count,)."""
         self.tendon_segment_attachment_l_local: wp.array[wp.vec3] | None = None
         """Previous left tangent points in body-local coordinates [m], shape (tendon_segment_count,)."""
         self.tendon_segment_attachment_r_local: wp.array[wp.vec3] | None = None

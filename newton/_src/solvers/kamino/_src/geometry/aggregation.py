@@ -421,8 +421,8 @@ class ContactAggregation:
         Args:
             model: The model container describing the system to be simulated.
                 If None, call ``finalize()`` later.
-            contacts: The contacts container with per-contact data.
-                If None, call ``finalize()`` later.
+            contacts: The contacts container with per-contact data, or None
+                if no world has a contact capacity.
             enable_positions_normals: Whether to compute average contact positions and normals per body.
         """
         # Declare the device cache
@@ -438,8 +438,8 @@ class ContactAggregation:
         self._body_pair_target_a: int = -1
         self._body_pair_target_b: int = -1
 
-        # Proceed with memory allocations if model and contacts are provided
-        if model is not None and contacts is not None:
+        # Proceed with memory allocations if the model is provided
+        if model is not None:
             self.finalize(model=model, contacts=contacts, enable_positions_normals=enable_positions_normals)
 
     ###
@@ -483,14 +483,15 @@ class ContactAggregation:
     def finalize(
         self,
         model: ModelKamino,
-        contacts: ContactsKamino,
+        contacts: ContactsKamino | None,
         enable_positions_normals: bool = False,
     ) -> None:
         """Finalizes memory allocations for the contact aggregation data.
 
         Args:
             model: The model container describing the system to be simulated.
-            contacts: The contacts container with per-contact data.
+            contacts: The contacts container with per-contact data, or None
+                if no world has a contact capacity.
             enable_positions_normals: Whether to compute average contact positions and normals per body.
         """
         # Use the model's device
@@ -548,6 +549,10 @@ class ContactAggregation:
             self._data.body_contact_position.zero_()
             self._data.body_contact_normal.zero_()
             self._data.body_num_contacts.zero_()
+
+        # Skip the aggregation if no world has a contact capacity
+        if self._contacts is None:
+            return
 
         # Get contact data
         contacts_data = self._contacts.data
@@ -656,6 +661,8 @@ class ContactAggregation:
             return
 
         self._data.body_pair_contact_flag.zero_()
+        if self._contacts is None:
+            return
 
         contacts_data = self._contacts.data
         num_worlds = self._model.size.num_worlds

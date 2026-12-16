@@ -1,0 +1,1 @@
+Tests only: add MJCF weld-filtering regression tests for #4445, which ModelBuilder.finalize() fixes since #4897.
