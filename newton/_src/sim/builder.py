@@ -7675,11 +7675,23 @@ class ModelBuilder:
         if isinstance(axis, ModelBuilder.JointDofConfig):
             ax = axis
         else:
+            resolved_lower = limit_lower if limit_lower is not None else self.default_joint_cfg.limit_lower
+            resolved_upper = limit_upper if limit_upper is not None else self.default_joint_cfg.limit_upper
+            if target_q is None:
+                inherited_target_q = self.default_joint_cfg.target_q
+                if math.isfinite(inherited_target_q) and (
+                    inherited_target_q > resolved_upper or inherited_target_q < resolved_lower
+                ):
+                    resolved_target_q = 0.5 * (resolved_lower + resolved_upper)
+                else:
+                    resolved_target_q = inherited_target_q
+            else:
+                resolved_target_q = target_q
             ax = ModelBuilder.JointDofConfig(
                 axis=axis,
-                limit_lower=limit_lower if limit_lower is not None else self.default_joint_cfg.limit_lower,
-                limit_upper=limit_upper if limit_upper is not None else self.default_joint_cfg.limit_upper,
-                target_q=target_q if target_q is not None else self.default_joint_cfg.target_q,
+                limit_lower=resolved_lower,
+                limit_upper=resolved_upper,
+                target_q=resolved_target_q,
                 target_qd=target_qd if target_qd is not None else self.default_joint_cfg.target_qd,
                 target_ke=target_ke if target_ke is not None else self.default_joint_cfg.target_ke,
                 target_kd=target_kd if target_kd is not None else self.default_joint_cfg.target_kd,
@@ -7784,11 +7796,23 @@ class ModelBuilder:
         if isinstance(axis, ModelBuilder.JointDofConfig):
             ax = axis
         else:
+            resolved_lower = limit_lower if limit_lower is not None else self.default_joint_cfg.limit_lower
+            resolved_upper = limit_upper if limit_upper is not None else self.default_joint_cfg.limit_upper
+            if target_q is None:
+                inherited_target_q = self.default_joint_cfg.target_q
+                if math.isfinite(inherited_target_q) and (
+                    inherited_target_q > resolved_upper or inherited_target_q < resolved_lower
+                ):
+                    resolved_target_q = 0.5 * (resolved_lower + resolved_upper)
+                else:
+                    resolved_target_q = inherited_target_q
+            else:
+                resolved_target_q = target_q
             ax = ModelBuilder.JointDofConfig(
                 axis=axis,
-                limit_lower=limit_lower if limit_lower is not None else self.default_joint_cfg.limit_lower,
-                limit_upper=limit_upper if limit_upper is not None else self.default_joint_cfg.limit_upper,
-                target_q=target_q if target_q is not None else self.default_joint_cfg.target_q,
+                limit_lower=resolved_lower,
+                limit_upper=resolved_upper,
+                target_q=resolved_target_q,
                 target_qd=target_qd if target_qd is not None else self.default_joint_cfg.target_qd,
                 target_ke=target_ke if target_ke is not None else self.default_joint_cfg.target_ke,
                 target_kd=target_kd if target_kd is not None else self.default_joint_cfg.target_kd,

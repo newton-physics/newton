@@ -3129,7 +3129,7 @@ class TestModelJoints(unittest.TestCase):
 
         for kind in ("revolute", "prismatic"):
             for target in (0.0, -0.08):
-                with self.subTest(kind=kind, inherited_target=target):
+                with self.subTest(kind=kind, omitted_with_out_of_range_default=target):
                     builder = newton.ModelBuilder()
                     builder.default_joint_cfg.target_q = target
                     body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
@@ -3139,7 +3139,31 @@ class TestModelJoints(unittest.TestCase):
                         limit_lower=1.0,
                         limit_upper=2.0,
                     )
+                    self.assertEqual(builder.joint_target_q[builder.joint_q_start[joint]], 1.5)
+
+                with self.subTest(kind=kind, explicit_out_of_range_target=target):
+                    builder = newton.ModelBuilder()
+                    body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                    joint = getattr(builder, f"add_joint_{kind}")(
+                        parent=-1,
+                        child=body,
+                        limit_lower=1.0,
+                        limit_upper=2.0,
+                        target_q=target,
+                    )
                     self.assertEqual(builder.joint_target_q[builder.joint_q_start[joint]], target)
+
+            with self.subTest(kind=kind, omitted_with_in_range_default=1.25):
+                builder = newton.ModelBuilder()
+                builder.default_joint_cfg.target_q = 1.25
+                body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                joint = getattr(builder, f"add_joint_{kind}")(
+                    parent=-1,
+                    child=body,
+                    limit_lower=1.0,
+                    limit_upper=2.0,
+                )
+                self.assertEqual(builder.joint_target_q[builder.joint_q_start[joint]], 1.25)
 
     def test_nonfinite_drive_target_is_rejected(self):
         """Reject nonfinite position targets instead of substituting a midpoint."""
