@@ -552,12 +552,12 @@ def ray_intersect_cone(
     # zero for rays parallel to a generator, leaving the single root k0 / q.
     if h >= 0.0:
         q = -k1 - wp.sign(k1) * wp.sqrt(h)
-        if wp.abs(k2) >= MINVAL:
+        if k2 != 0.0:
             t1 = q / k2
             y1 = m1 + t1 * m2
             if t1 >= 0.0 and y1 >= 0.0 and y1 <= m0:
                 min_t = wp.min(min_t, t1)
-        if wp.abs(q) >= MINVAL:
+        if q != 0.0:
             t2 = k0 / q
             y2 = m1 + t2 * m2
             if t2 >= 0.0 and y2 >= 0.0 and y2 <= m0:

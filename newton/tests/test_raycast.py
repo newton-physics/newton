@@ -260,6 +260,30 @@ def test_ray_intersect_cone(test: TestRaycast, device: str):
             if normal is not None:
                 np.testing.assert_allclose(out_n.numpy()[0], normal, atol=1e-5)
 
+    # The quadratic coefficients scale with a high power of the cone size, so
+    # valid ones are far below 1e-15 on sub-millimeter cones.
+    generator = wp.normalize(wp.vec3(1.0, 0.0, 2.0))
+    small_cases = [
+        # (name, scale, origin / scale, direction, expected / scale, expected normal)
+        ("small_hit_body", 2.0**-11, wp.vec3(-1.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, None),
+        ("small_inside_exit_body", 2.0**-11, wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, body_normal),
+        ("small_inside_exit_parallel", 2.0**-11, wp.vec3(0.0, 0.0, 0.0), generator, np.sqrt(5.0) / 4.0, body_normal),
+        ("tiny_hit_body", 2.0**-14, wp.vec3(-1.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.5, None),
+        ("tiny_inside_exit_body", 2.0**-14, wp.vec3(-0.25, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.75, body_normal),
+    ]
+
+    for name, scale, origin, direction, expected, normal in small_cases:
+        with test.subTest(name):
+            wp.launch(
+                kernel_test_geom,
+                dim=1,
+                inputs=[out_t, out_n, geom_to_world, size * scale, GeoType.CONE, origin * scale, direction, 0],
+                device=device,
+            )
+            test.assertAlmostEqual(out_t.numpy()[0] / scale, expected, delta=1e-5)
+            if normal is not None:
+                np.testing.assert_allclose(out_n.numpy()[0], normal, atol=1e-5)
+
 
 def test_ray_intersect_ellipsoid(test: TestRaycast, device: str):
     out_t = wp.zeros(1, dtype=float, device=device)
