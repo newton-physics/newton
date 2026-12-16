@@ -1,0 +1,1 @@
+Change `SolverMuJoCo` to export a scalar `POSITION_VELOCITY` joint target as one MuJoCo actuator instead of a position and a velocity actuator, unless an imported actuator authors a sub-actuator range. Its `ctrl` is the force `kp * target_q + kd * target_qd`, so `MjModel.nu` and the actuator rows change for such joints.

@@ -78,6 +78,7 @@ from .equality import (
 from .geometry import build_shape_layout, compile_layout_collision_masks
 from .joint_springs import finalize_springref, finalize_stiffness
 from .kernels import (
+    TARGET_AXIS_SCALAR_PD,
     ConvertedContactSet,
     _sync_nacon_count,
     apply_mjc_body_f_kernel,
@@ -6756,6 +6757,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjc_actuator_to_newton_ball_jnt,
                 target_q,
                 target_qd,
+                model.joint_target_ke,
+                model.joint_target_kd,
                 mujoco_ctrl,
                 (target_q.shape[0] if target_q is not None else 0) // nworld,
                 model.joint_coord_count // nworld,
@@ -6825,6 +6828,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         model.joint_X_c,
                         control.joint_target_q,
                         control.joint_target_qd,
+                        model.joint_target_ke,
+                        model.joint_target_kd,
                         state.joint_q,
                         mujoco_ctrl,
                         dof_ref,
@@ -9577,6 +9582,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         template_dof = ai
                         template_target_q = tq_start + i
                         # Scalar slot (PRISMATIC/REVOLUTE/D6 axis) — no quaternion conversion.
+                        # Without authored sub-actuator ranges, one actuator applies kp and kd.
+                        combine_pd = (
+                            mode == JointTargetMode.POSITION_VELOCITY
+                            and (ai, True) not in joint_target_ranges
+                            and (ai, False) not in joint_target_ranges
+                        )
                         if mode == JointTargetMode.POSITION:
                             actuator_args["gainprm"] = [kp, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                             actuator_args["biasprm"] = [0, -kp, -kd, 0, 0, 0, 0, 0, 0, 0]
@@ -9586,6 +9597,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             mjc_actuator_to_newton_idx_list.append(template_dof)  # positive = position
                             mjc_actuator_to_target_q_idx_list.append(template_target_q)
                             mjc_actuator_to_target_q_axis_idx_list.append(-1)
+                            mjc_actuator_to_newton_ball_jnt_list.append(-1)
+                            actuator_count += 1
+                        elif combine_pd:
+                            # ctrl is the force kp * target_q + kd * target_qd (see apply_mjc_control_func).
+                            actuator_args["gainprm"] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                            actuator_args["biasprm"] = [0, -kp, -kd, 0, 0, 0, 0, 0, 0, 0]
+                            spec.add_actuator(target=axname, **actuator_args)
+                            axis_to_actuator[ai, 0] = actuator_count
+                            axis_to_actuator[ai, 1] = actuator_count
+                            mjc_actuator_ctrl_source_list.append(0)  # JOINT_TARGET
+                            mjc_actuator_to_newton_idx_list.append(template_dof)  # positive = position
+                            mjc_actuator_to_target_q_idx_list.append(template_target_q)
+                            mjc_actuator_to_target_q_axis_idx_list.append(int(TARGET_AXIS_SCALAR_PD))
                             mjc_actuator_to_newton_ball_jnt_list.append(-1)
                             actuator_count += 1
                         elif mode == JointTargetMode.POSITION_VELOCITY:
@@ -9600,7 +9624,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             mjc_actuator_to_newton_ball_jnt_list.append(-1)
                             actuator_count += 1
 
-                        if mode in (JointTargetMode.VELOCITY, JointTargetMode.POSITION_VELOCITY):
+                        if mode == JointTargetMode.VELOCITY or (
+                            mode == JointTargetMode.POSITION_VELOCITY and not combine_pd
+                        ):
                             actuator_args["gainprm"] = [kd, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                             actuator_args["biasprm"] = [0, 0, -kd, 0, 0, 0, 0, 0, 0, 0]
                             spec.add_actuator(target=axname, **joint_target_actuator_kwargs(actuator_args, ai, False))
@@ -9693,6 +9719,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         template_dof = ai
                         template_target_q = tq_start + i
                         # Scalar slot (REVOLUTE/D6 angular axis) — no quaternion conversion.
+                        # Without authored sub-actuator ranges, one actuator applies kp and kd.
+                        combine_pd = (
+                            mode == JointTargetMode.POSITION_VELOCITY
+                            and (ai, True) not in joint_target_ranges
+                            and (ai, False) not in joint_target_ranges
+                        )
                         if mode == JointTargetMode.POSITION:
                             actuator_args["gainprm"] = [kp, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                             actuator_args["biasprm"] = [0, -kp, -kd, 0, 0, 0, 0, 0, 0, 0]
@@ -9702,6 +9734,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             mjc_actuator_to_newton_idx_list.append(template_dof)  # positive = position
                             mjc_actuator_to_target_q_idx_list.append(template_target_q)
                             mjc_actuator_to_target_q_axis_idx_list.append(-1)
+                            mjc_actuator_to_newton_ball_jnt_list.append(-1)
+                            actuator_count += 1
+                        elif combine_pd:
+                            # ctrl is the force kp * target_q + kd * target_qd (see apply_mjc_control_func).
+                            actuator_args["gainprm"] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                            actuator_args["biasprm"] = [0, -kp, -kd, 0, 0, 0, 0, 0, 0, 0]
+                            spec.add_actuator(target=axname, **actuator_args)
+                            axis_to_actuator[ai, 0] = actuator_count
+                            axis_to_actuator[ai, 1] = actuator_count
+                            mjc_actuator_ctrl_source_list.append(0)  # JOINT_TARGET
+                            mjc_actuator_to_newton_idx_list.append(template_dof)  # positive = position
+                            mjc_actuator_to_target_q_idx_list.append(template_target_q)
+                            mjc_actuator_to_target_q_axis_idx_list.append(int(TARGET_AXIS_SCALAR_PD))
                             mjc_actuator_to_newton_ball_jnt_list.append(-1)
                             actuator_count += 1
                         elif mode == JointTargetMode.POSITION_VELOCITY:
@@ -9716,7 +9761,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                             mjc_actuator_to_newton_ball_jnt_list.append(-1)
                             actuator_count += 1
 
-                        if mode in (JointTargetMode.VELOCITY, JointTargetMode.POSITION_VELOCITY):
+                        if mode == JointTargetMode.VELOCITY or (
+                            mode == JointTargetMode.POSITION_VELOCITY and not combine_pd
+                        ):
                             actuator_args["gainprm"] = [kd, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                             actuator_args["biasprm"] = [0, 0, -kd, 0, 0, 0, 0, 0, 0, 0]
                             spec.add_actuator(target=axname, **joint_target_actuator_kwargs(actuator_args, ai, False))
@@ -11567,6 +11614,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 inputs=[
                     self.mjc_actuator_ctrl_source,
                     self.mjc_actuator_to_newton_idx,
+                    self.mjc_actuator_to_target_q_axis_idx,
                     self.model.joint_target_ke,
                     self.model.joint_target_kd,
                     self.model.joint_target_mode,

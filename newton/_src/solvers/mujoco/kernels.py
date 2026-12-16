@@ -1984,6 +1984,8 @@ def create_convert_mjw_contacts_to_newton_kernel():
 CTRL_SOURCE_JOINT_TARGET = wp.constant(0)
 CTRL_SOURCE_CTRL_DIRECT = wp.constant(1)
 CTRL_TYPE_DCMOTOR = wp.constant(3)
+# Target-axis slot of a scalar POSITION_VELOCITY actuator that applies kp and kd in one actuator.
+TARGET_AXIS_SCALAR_PD = wp.constant(-2)
 
 
 @wp.func
@@ -2021,6 +2023,8 @@ def apply_mjc_control_func(
     joint_X_c: wp.array[wp.transform],
     joint_target_q: wp.array[wp.float32],
     joint_target_qd: wp.array[wp.float32],
+    joint_target_ke: wp.array[wp.float32],
+    joint_target_kd: wp.array[wp.float32],
     joint_q: wp.array[wp.float32],
     mujoco_ctrl: wp.array[wp.float32],
     dof_ref: wp.array[wp.float32],
@@ -2042,6 +2046,10 @@ def apply_mjc_control_func(
       targets are relative to the authored pose while MuJoCo ctrl is absolute qpos.
     - Value of -1: unmapped/skip
     - Negative value (<=-2): velocity actuator, newton_axis = -(value + 2)
+
+    A scalar position actuator with ``axis_idx == TARGET_AXIS_SCALAR_PD`` carries both targets of a
+    POSITION_VELOCITY DOF: its gain is 1 and its bias holds ``-kp`` and ``-kd``, so its ctrl is the force
+    ``kp * target_q + kd * target_qd``.
 
     For ball-joint actuators, ``axis_idx >= 0`` selects the angular component to feed MuJoCo.
     Position targets are rotated by the per-world child anchor ``q_cj`` (``joint_X_c`` indexed by
@@ -2067,7 +2075,14 @@ def apply_mjc_control_func(
                     ref = float(0.0)
                     if dof_ref:
                         ref = dof_ref[world * dofs_per_world + idx]
-                    mj_ctrl[world, actuator] = joint_target_q[world_target_q] + ref
+                    target = joint_target_q[world_target_q] + ref
+                    if axis_idx == TARGET_AXIS_SCALAR_PD:
+                        world_dof = world * dofs_per_world + idx
+                        target_qd = float(0.0)
+                        if world_dof < joint_target_qd.shape[0]:
+                            target_qd = joint_target_qd[world_dof]
+                        target = joint_target_ke[world_dof] * target + joint_target_kd[world_dof] * target_qd
+                    mj_ctrl[world, actuator] = target
             else:
                 # Ball-joint position target
                 # Position targets store a quaternion at the joint's coordinate base.
@@ -2147,6 +2162,8 @@ def apply_mjc_control_kernel(
     joint_X_c: wp.array[wp.transform],
     joint_target_q: wp.array[wp.float32],
     joint_target_qd: wp.array[wp.float32],
+    joint_target_ke: wp.array[wp.float32],
+    joint_target_kd: wp.array[wp.float32],
     joint_q: wp.array[wp.float32],
     mujoco_ctrl: wp.array[wp.float32],
     dof_ref: wp.array[wp.float32],
@@ -2168,6 +2185,8 @@ def apply_mjc_control_kernel(
         joint_X_c,
         joint_target_q,
         joint_target_qd,
+        joint_target_ke,
+        joint_target_kd,
         joint_q,
         mujoco_ctrl,
         dof_ref,
@@ -2594,6 +2613,7 @@ def update_solver_options_kernel(
 def update_axis_properties_kernel(
     mjc_actuator_ctrl_source: wp.array[wp.int32],
     mjc_actuator_to_newton_idx: wp.array[wp.int32],
+    mjc_actuator_to_target_q_axis_idx: wp.array[wp.int32],
     joint_target_ke: wp.array[float],
     joint_target_kd: wp.array[float],
     joint_target_mode: wp.array[wp.int32],
@@ -2653,7 +2673,10 @@ def update_axis_properties_kernel(
         # For POSITION-only mode, also sync kd (damping) to the position actuator
         # For POSITION_VELOCITY mode, kd is handled by the separate velocity actuator
         mode = joint_target_mode[idx]  # Use template DOF index (idx) not world_dof
-        if mode == JointTargetMode.POSITION:
+        if mjc_actuator_to_target_q_axis_idx[actuator] == TARGET_AXIS_SCALAR_PD:
+            actuator_gain[world, actuator][0] = 1.0
+            actuator_bias[world, actuator][2] = -joint_target_kd[world_dof]
+        elif mode == JointTargetMode.POSITION:
             kd = joint_target_kd[world_dof]
             actuator_bias[world, actuator][2] = -kd
     elif idx == -1:
@@ -4538,6 +4561,8 @@ def push_inputs_to_mjwarp_kernel(
     mjc_actuator_to_newton_ball_jnt: wp.array[wp.int32],
     joint_target_q: wp.array[wp.float32],
     joint_target_qd: wp.array[wp.float32],
+    joint_target_ke: wp.array[wp.float32],
+    joint_target_kd: wp.array[wp.float32],
     mujoco_ctrl: wp.array[wp.float32],
     target_q_per_world: wp.int32,
     coords_per_world: wp.int32,
@@ -4620,6 +4645,8 @@ def push_inputs_to_mjwarp_kernel(
             joint_X_c,
             joint_target_q,
             joint_target_qd,
+            joint_target_ke,
+            joint_target_kd,
             joint_q,
             mujoco_ctrl,
             dof_ref,
