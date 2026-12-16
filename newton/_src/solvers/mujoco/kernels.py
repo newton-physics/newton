@@ -4718,8 +4718,9 @@ def push_inputs_to_mjwarp_kernel(
         if worldid < opt_timestep.shape[0]:
             opt_timestep[worldid] = dt
         overflow[worldid] = 0
+    # Only steps that skip the joint push or pull look for kinematic joints.
     kinematic = False
-    if kinematic_possible and tid < joints_per_world:
+    if kinematic_possible and tid < joints_per_world and (not push_state or joint_q_out):
         kinematic = (body_flags[joint_child[joints_per_world * worldid + tid]] & BodyFlags.KINEMATIC) != 0
     if kinematic and joint_q_out:
         joint_id = joints_per_world * worldid + tid
