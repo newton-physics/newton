@@ -84,41 +84,6 @@ def _attributes(builder: ModelBuilder, **values: Any) -> dict[str, Any]:
     return result
 
 
-def _extract_custom_attributes(builder, spec, scale, parse_options):
-    frequency = Model.AttributeFrequency
-    sources = {
-        frequency.BODY: spec.bodies[1:],
-        frequency.SHAPE: [*spec.geoms, *spec.sites],
-        frequency.JOINT: spec.joints,
-        frequency.JOINT_DOF: spec.joints,
-        frequency.CAMERA: spec.cameras,
-        frequency.WORLD: [spec] if parse_options else [],
-        frequency.ONCE: [spec] if parse_options else [],
-        "mujoco:actuator": spec.actuators,
-        "mujoco:tendon": spec.tendons,
-        "mujoco:pair": spec.pairs,
-        "mujoco:equality_constraint": spec.equalities,
-    }
-    values = {}
-    for attr in builder.custom_attributes.values():
-        hook = attr.mjcf_native_value_transformer
-        if hook is None:
-            continue
-        if attr.frequency not in sources:
-            raise ValueError(f"Native MJCF extraction does not support frequency {attr.frequency!r} for {attr.key!r}.")
-        for element in sources[attr.frequency]:
-            value = hook(element, {"spec": spec, "attr": attr, "scale": scale})
-            if value is not None:
-                # Compilation and scaling mutate native arrays in place.
-                if attr.dtype is not str:
-                    value = np.array(value, copy=True)
-                    if value.ndim == 0:
-                        value = value.item()
-                values.setdefault((attr.frequency, element), {})[attr.key] = value
-
-    return values
-
-
 def _transform(pos: np.ndarray, quat: np.ndarray) -> wp.transform:
     return wp.transform(pos, wp.quat(*quat[1:], quat[0]))
 
@@ -318,7 +283,6 @@ def _import_joint_parameters(
     source_joint,
     native_joint,
     dof,
-    custom_values,
     *,
     armature_scale,
     limit_mode,
@@ -326,7 +290,6 @@ def _import_joint_parameters(
 ) -> None:
     import mujoco
 
-    frequency = Model.AttributeFrequency
     gains = (builder.default_joint_cfg.limit_ke, builder.default_joint_cfg.limit_kd)
     count = _joint_dof_count(model.jnt_type[native_joint])
     source_dof = int(model.jnt_dofadr[native_joint])
@@ -384,9 +347,6 @@ def _import_joint_parameters(
         )
         for key, value in dof_values.items():
             builder.custom_attributes[key].values[dof + k] = value
-        builder._process_custom_attributes(
-            dof + k, custom_values.get((frequency.JOINT_DOF, source_joint), {}), frequency.JOINT_DOF
-        )
 
 
 def _color_texture(model, material_id):
@@ -609,7 +569,7 @@ def _joint_target(builder, model, i, dof, bias, values, pending_damping, *, dof_
 
 
 def _import_actuators(
-    builder, spec, model, bodies, joints, tendons, sites, custom_values, *, prefix, actuator_bias, ctrl_direct
+    builder, spec, model, bodies, joints, tendons, sites, *, prefix, actuator_bias, ctrl_direct
 ) -> None:
     import mujoco
 
@@ -708,13 +668,12 @@ def _import_actuators(
             )
         if transmission == TrnType.JOINT and native_parameters["native_actuator_inheritrange"] > 0:
             values.update(_attributes(builder, native_actuator_inheritrange_bounds=model.jnt_range[source_target]))
-        values.update(custom_values.get(("mujoco:actuator", actuator), {}))
         if values.get("mujoco:native_actuator_inheritrange", 0) > 0:
             builder._add_model_finalizer(_finalize_native_actuator_ranges)
         builder.add_custom_values(**values)
 
 
-def _tendons(builder, spec, model, joints, dofs, geoms, sites, custom_values, *, scale):
+def _tendons(builder, spec, model, joints, dofs, geoms, sites, *, scale):
     import mujoco
 
     mapping = {}
@@ -813,12 +772,11 @@ def _tendons(builder, spec, model, joints, dofs, geoms, sites, custom_values, *,
             tendon_actuator_force_limited=int(spec.tendons[i].actfrclimited),
             tendon_actuator_force_range=model.tendon_actfrcrange[i],
         )
-        values.update(custom_values.get(("mujoco:tendon", spec.tendons[i]), {}))
         mapping[i] = builder.add_custom_values(**values)["mujoco:tendon_world"]
     return mapping
 
 
-def _equalities(builder, spec, model, bodies, joints, dofs, sites, tendons, convert, custom_values, *, placement):
+def _equalities(builder, spec, model, bodies, joints, dofs, sites, tendons, convert, *, placement):
     import mujoco
 
     for i in range(model.neq):
@@ -833,7 +791,6 @@ def _equalities(builder, spec, model, bodies, joints, dofs, sites, tendons, conv
             native_equality_site1=-1,
             native_equality_site2=-1,
         )
-        attrs.update(custom_values.get(("mujoco:equality_constraint", spec.equalities[i]), {}))
         label, active = model.equality(i).name, bool(model.eq_active0[i])
         if kind == EqType.TENDON:
             if first not in tendons or (second >= 0 and second not in tendons):
@@ -938,8 +895,7 @@ def _equalities(builder, spec, model, bodies, joints, dofs, sites, tendons, conv
             )
 
 
-def _contacts(builder, spec, model, geoms, start_shape, self_collisions, custom_values):
-    pairs = {pair.id: pair for pair in spec.pairs}
+def _contacts(builder, spec, model, geoms, start_shape, self_collisions):
     for i in range(model.npair):
         first, second = int(model.pair_geom1[i]), int(model.pair_geom2[i])
         if not self_collisions or first not in geoms or second not in geoms:
@@ -954,7 +910,6 @@ def _contacts(builder, spec, model, geoms, start_shape, self_collisions, custom_
         for name in ("dim", "solref", "solreffriction", "solimp", "margin", "gap", "friction"):
             key = "condim" if name == "dim" else name
             values.update(_attributes(builder, **{f"pair_{key}": getattr(model, f"pair_{name}")[i]}))
-        values.update(custom_values.get(("mujoco:pair", pairs[i]), {}))
         builder.add_custom_values(**values)
     body_geoms = {}
     for native_geom, shape in geoms.items():
@@ -1198,7 +1153,6 @@ def parse_mjcf(
         )
     except (ValueError, ET.ParseError) as exc:
         raise ValueError(f"Native MJCF parsing failed: {exc}") from exc
-    custom_values = _extract_custom_attributes(builder, spec, scale, parse_mujoco_options)
     if skip_equality_constraints:
         for equality in list(spec.equalities):
             spec.delete(equality)
@@ -1225,21 +1179,8 @@ def parse_mjcf(
         raise NotImplementedError("Native MJCF import does not support SDF geometry.")
     if np.any(model.actuator_ctrlnum != 1):
         raise NotImplementedError("Newton actuator controls require one scalar per actuator.")
-    hooked = {attr.frequency for attr in builder.custom_attributes.values() if attr.mjcf_native_value_transformer}
-    frequency = Model.AttributeFrequency
-    user_frequencies = {
-        "body": {frequency.BODY},
-        "jnt": {frequency.JOINT, frequency.JOINT_DOF},
-        "geom": {frequency.SHAPE},
-        "site": {frequency.SHAPE},
-        "tendon": {"mujoco:tendon"},
-        "actuator": {"mujoco:actuator"},
-        "cam": {frequency.CAMERA} if parse_cameras else set(),
-        "sensor": set(),
-    }
-    if any(
-        getattr(model, f"nuser_{kind}") and not hooked.intersection(freqs) for kind, freqs in user_frequencies.items()
-    ) or (model.nuserdata and not (parse_mujoco_options and hooked.intersection({frequency.WORLD, frequency.ONCE}))):
+    user_kinds = ("body", "jnt", "geom", "site", "tendon", "actuator", "cam", "sensor")
+    if any(getattr(model, f"nuser_{kind}") for kind in user_kinds) or model.nuserdata:
         warnings.warn("Native MJCF import omits MuJoCo user data.", NewtonWarning, stacklevel=2)
     for i in range(1, model.nbody):
         start, count = model.body_jntadr[i], model.body_jntnum[i]
@@ -1261,8 +1202,6 @@ def parse_mjcf(
 
     if parse_mujoco_options:
         _import_options(builder, spec, gravity_rotation, gravity_authored)
-        for freq, row in ((frequency.ONCE, 0), (frequency.WORLD, builder.current_world)):
-            builder._process_custom_attributes(row, custom_values.get((freq, spec), {}), freq)
     disableflags = builder.custom_attributes["mujoco:native_option_disableflags"]
     filter_parent = not bool(
         disableflags.values.get(0, disableflags.default) & mujoco.mjtDisableBit.mjDSBL_FILTERPARENT
@@ -1308,8 +1247,7 @@ def parse_mjcf(
             is_kinematic=bool(model.body_mocapid[i] >= 0),
             custom_attributes=_attributes(
                 builder, gravcomp=model.body_gravcomp[i], sleep_policy=int(spec.bodies[i].sleep)
-            )
-            | custom_values.get((frequency.BODY, spec.bodies[i]), {}),
+            ),
         )
         bodies.append(body)
         roots[i] = i if native_parent == 0 else roots[native_parent]
@@ -1374,14 +1312,9 @@ def parse_mjcf(
                     spec.joints[native_joint],
                     native_joint,
                     dof,
-                    custom_values,
                     armature_scale=armature_scale,
                     limit_mode=default_limit_mode if spec.joints[native_joint] in default_limits else SOLREF_MODE_RAW,
                     label=f"{label}/{model.joint(native_joint).name or f'joint_{native_joint}'}",
-                )
-            if selected:
-                builder._process_custom_attributes(
-                    joint, custom_values.get((frequency.JOINT, spec.joints[selected[0]]), {}), frequency.JOINT
                 )
         root_joints[roots[i]].append(joint)
         set_mjcf_joint_collision_filter(builder, joint, filter_parent)
@@ -1484,8 +1417,7 @@ def parse_mjcf(
                 solref=model.geom_solref[i],
                 geom_solimp=model.geom_solimp[i],
                 solref_mode=SOLREF_MODE_RAW,
-            )
-            | custom_values.get((frequency.SHAPE, spec.geoms[i]), {}),
+            ),
         )
         geoms[i] = shape
         (collider_shapes if collider else visual_shapes).append(shape)
@@ -1515,7 +1447,6 @@ def parse_mjcf(
                 scale=site_size,
                 visible=False,
                 label=f"{body_labels[native_body]}/{sanitize_name(model.site(i).name or f'site_{i}')}",
-                custom_attributes=custom_values.get((frequency.SHAPE, spec.sites[i]), {}),
             )
 
     if parse_cameras:
@@ -1571,13 +1502,12 @@ def parse_mjcf(
                 bodies[native_body],
                 xform=pose,
                 label=f"{body_labels[native_body]}/{name}",
-                custom_attributes=custom_values.get((frequency.CAMERA, camera), {}),
                 **intrinsics,
             )
         if tracking:
             logger.debug("MJCF cameras with tracking modes import as fixed mounts: %s", ", ".join(tracking))
 
-    tendons = _tendons(builder, spec, model, joint_ids, joints, geoms, sites, custom_values, scale=scale)
+    tendons = _tendons(builder, spec, model, joint_ids, joints, geoms, sites, scale=scale)
 
     _import_actuators(
         builder,
@@ -1587,7 +1517,6 @@ def parse_mjcf(
         joints,
         tendons,
         sites,
-        custom_values,
         prefix=prefix,
         actuator_bias=actuator_bias,
         ctrl_direct=ctrl_direct,
@@ -1612,11 +1541,10 @@ def parse_mjcf(
             sites,
             tendons,
             convert_mjc_equality_constraints,
-            custom_values,
             placement=placement,
         )
     add_mjcf_body_collision_filters(builder, imported_joints, start_shape)
-    _contacts(builder, spec, model, geoms, start_shape, enable_self_collisions, custom_values)
+    _contacts(builder, spec, model, geoms, start_shape, enable_self_collisions)
     if collapse_fixed_joints or collapse_massless_fixed_root:
         attrs = builder.custom_attributes
         targets = attrs["mujoco:actuator_trnid"].values

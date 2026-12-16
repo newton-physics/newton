@@ -87,7 +87,7 @@ Unsupported features raise errors: ball joints combined with other joints on
 one body, flexes, plugins, SDF geoms, actuator callbacks, PID dynamics,
 multi-input actuators, and joint/tendon spring plasticity (positive
 ``springyield``). Sensors, lights, keyframes, skins, custom elements,
-and unhandled MuJoCo user data are omitted with a warning.
+and MuJoCo user data are omitted with a warning.
 
 Cameras use fixed mounts, with target-tracking cameras aimed at their initial target;
 orthographic cameras are skipped. Source joint names are retained in
@@ -308,57 +308,6 @@ Rebuild the solver after editing these native attributes.
 Joint ``springdamper`` and fixed-tendon spring lengths resolve independently
 per world. Automatic spatial-tendon spring lengths and muscle length ranges
 depend on the compiled template, so worlds must agree on their determining inputs.
-
-.. _native-mjcf-custom-attributes:
-
-Custom attribute extraction
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Register an experimental
-:attr:`ModelBuilder.CustomAttribute.mjcf_native_value_transformer` to extract
-standard MJCF fields or application metadata from ``user`` arrays:
-
-.. code-block:: python
-
-   builder.add_custom_attribute(newton.ModelBuilder.CustomAttribute(
-       name="surface_tag",
-       dtype=wp.float32,
-       frequency=newton.Model.AttributeFrequency.SHAPE,
-       default=-1.0,
-       mjcf_native_value_transformer=lambda element, context:
-           element.userdata[0] if len(element.userdata) else None,
-   ))
-   builder.add_mjcf_native("robot.xml")
-
-Callbacks receive typed ``MjSpec`` elements after defaults and includes resolve,
-but before scaling, compilation, and filtering. The context contains ``spec``,
-the ``CustomAttribute`` as ``attr``, and import ``scale``. Return a compatible
-value or ``None`` to keep the Newton default. Arrays are copied; custom values
-are not scaled automatically. Treat native objects as read-only and do not
-retain them. Typed values cannot distinguish omission from an authored default.
-
-Supported frequencies are:
-
-* ``BODY``: bodies except the world body.
-* ``SHAPE``: geoms and sites.
-* ``CAMERA``: cameras, including those later excluded by filtering. Only retained
-  perspective cameras receive the extracted values.
-* ``JOINT``: the first retained authored joint of each Newton joint.
-* ``JOINT_DOF``: each source joint, broadcast to its DOFs and reordered with them.
-* ``WORLD`` and ``ONCE``: the spec, when ``parse_mujoco_options=True``.
-  ``WORLD`` belongs to the current builder world, including global world ``-1``;
-  ``ONCE`` is model-wide.
-* ``mujoco:actuator``, ``mujoco:tendon``, ``mujoco:pair``, and
-  ``mujoco:equality_constraint``: their native elements. Register these frequencies
-  first with ``SolverMuJoCo.register_custom_attributes(builder)``.
-
-Only elements retained by compilation and conversion receive extracted values.
-Synthetic fixed/base joints keep defaults; replaced root joints do not transfer
-source values. Subsequent composition uses the ordinary custom-attribute rules.
-Unsupported frequencies raise ``ValueError``; callback exceptions propagate
-before bodies, shapes, or joints are added. This hook is independent of
-``mjcf_attribute_name`` and the legacy ``mjcf_value_transformer`` and does not
-allow unknown XML attributes.
 
 Comparing importers
 ~~~~~~~~~~~~~~~~~~~

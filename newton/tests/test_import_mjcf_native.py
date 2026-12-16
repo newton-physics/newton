@@ -2697,26 +2697,16 @@ class TestImportMjcfNativeCameras(unittest.TestCase):
             )
 
     def test_camera_composition(self):
-        """Keep scaled camera mounts and custom data through attachment, filtering and collapse."""
+        """Keep scaled camera mounts through attachment, filtering and collapse."""
         xml = """<mujoco><default><default class="skip"><camera/></default></default><worldbody>
-            <frame pos="0 0 1"><camera name="world" pos=".5 0 0" user="2"/></frame>
+            <frame pos="0 0 1"><camera name="world" pos=".5 0 0"/></frame>
             <camera name="ignored"/><camera class="skip"/>
-            <body name="mount" pos="0 0 2"><camera name="body" pos=".5 0 0" user="3"/>
+            <body name="mount" pos="0 0 2"><camera name="body" pos=".5 0 0"/>
                 <geom size=".1"/></body></worldbody></mujoco>"""
         placement = wp.transform((0.0, 0.0, 0.2), wp.quat_rpy(0.0, 0.0, 0.5))
         for collapse in (False, True):
             with self.subTest(collapse=collapse):
                 builder = newton.ModelBuilder()
-                builder.add_custom_attribute(
-                    newton.ModelBuilder.CustomAttribute(
-                        name="tag",
-                        dtype=float,
-                        frequency=newton.Model.AttributeFrequency.CAMERA,
-                        mjcf_native_value_transformer=lambda camera, context: (
-                            camera.userdata[0] if len(camera.userdata) else 0.0
-                        ),
-                    )
-                )
                 builder.add_mjcf_native(
                     '<mujoco><worldbody><body pos="1 2 3"><freejoint/><geom size=".1"/></body></worldbody></mujoco>'
                 )
@@ -2735,7 +2725,6 @@ class TestImportMjcfNativeCameras(unittest.TestCase):
                     actual = builder.body_q[builder.camera_body[camera]] * builder.camera_transform[camera]
                     expected = parent_pose * placement * wp.transform((1.0, 0.0, height), wp.quat_identity())
                     np.testing.assert_allclose(actual, expected, atol=1e-6)
-                self.assertEqual(builder.custom_attributes["tag"].values, {0: 2.0, 1: 3.0})
 
     test_cameras_match_native_mujoco = test_import_mjcf.TestImportMjcfBasic.test_cameras_match_native_mujoco
     test_camera_pixel_intrinsics_take_precedence = (
