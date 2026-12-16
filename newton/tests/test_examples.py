@@ -1320,6 +1320,15 @@ add_example_batch(
         {
             "devices": cuda_test_devices,
             "test_options": {
+                "requires": ("onnx", "warp_nn", "pxr.Usd"),
+                "num-frames": 100,
+                "solver": "style3d",
+            },
+            "test_suffix": "G1_29dof_style3d",
+        },
+        {
+            "devices": cuda_test_devices,
+            "test_options": {
                 "requires": ("onnx", "warp_nn", "pxr.Usd", *MUJOCO_MODULES),
                 "num-frames": 500,
                 "robot": "g1_23dof",
