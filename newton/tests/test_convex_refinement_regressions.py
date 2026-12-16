@@ -1025,6 +1025,52 @@ def test_refinement_boundary_separated_box(test, device):
     test.assertTrue(any(wp.transform_point(pose, wp.vec3(p))[2] < 0.0 for p in local))
 
 
+def test_refinement_boundary_seam_overlap(test, device):
+    """Keep finite support when the deepest vertex overhangs a two-triangle platform."""
+    # The platform corner lies 4.91 mm inside the tilted box. For the hull,
+    # the intersection instead lies entirely inside the platform.
+    for shape, center, pitch, yaw in (
+        ("box", (-1.03, -0.99, 0.02), 60.0, 285.0),
+        # Expanding this local contact to the far end would give a spurious 29 cm depth.
+        ("box", (-0.905, -0.902, 0.0013), 74.0, 298.0),
+        ("hull", (-0.956, -0.941, 0.003), 70.5, 289.5),
+        ("cylinder", (-0.99, -0.97, 0.02), 40.0, 190.0),
+    ):
+        with test.subTest(shape=shape, pitch=pitch):
+            builder = newton.ModelBuilder()
+            cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+            vertices = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+            platform = newton.Mesh(vertices, [0, 1, 2, 0, 2, 3], compute_inertia=False)
+            builder.add_shape_mesh(-1, mesh=platform, cfg=cfg)
+            pose = wp.transform(center, wp.quat_rpy(0.0, float(np.radians(pitch)), float(np.radians(yaw))))
+            body = builder.add_body(xform=pose)
+            if shape == "box":
+                builder.add_shape_box(body, hx=0.30, hy=0.05, hz=0.01, cfg=cfg)
+            elif shape == "hull":
+                hull = newton.Mesh.create_box(0.30, 0.05, 0.01, compute_inertia=False)
+                builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
+            else:
+                builder.add_shape_cylinder(body, radius=0.08, half_height=0.18, cfg=cfg)
+            contacts, count = _boundary_contacts(builder, device)
+            test.assertGreater(count, 0)
+            points = contacts.rigid_contact_point0.numpy()[:count]
+            np.testing.assert_allclose(points[:, 2], 0.0, atol=1.0e-5)
+            test.assertLessEqual(float(np.max(np.abs(points[:, :2]))), 1.0 + 1.0e-5)
+            test.assertGreater(float(contacts.rigid_contact_normal.numpy()[:count, 2].min()), 0.99)
+            local = contacts.rigid_contact_point1.numpy()[:count]
+            if shape == "cylinder":
+                surface = np.maximum(np.linalg.norm(local[:, :2], axis=1) - 0.08, np.abs(local[:, 2]) - 0.18)
+            else:
+                surface = np.max(np.abs(local) - [0.30, 0.05, 0.01], axis=1)
+            np.testing.assert_allclose(surface, 0.0, atol=1.0e-5)
+            test.assertTrue(all(wp.transform_point(pose, wp.vec3(p))[2] < 0.0 for p in local))
+            if shape != "cylinder":
+                # A vertical chord through the tilted box cannot exceed the
+                # distance between its two thin faces along the normal.
+                max_depth = 0.02 / np.cos(np.radians(pitch))
+                test.assertTrue(all(wp.transform_point(pose, wp.vec3(p))[2] >= -max_depth - 1.0e-5 for p in local))
+
+
 def test_refinement_boundary_sphere_corner(test, device):
     """Reject a sphere clear of the square even when its bottom lies below the plane."""
     builder = newton.ModelBuilder()
@@ -1072,6 +1118,7 @@ class TestConvexRefinementRegressions(unittest.TestCase):
 
 for function in (
     test_refinement_boundary_separated_box,
+    test_refinement_boundary_seam_overlap,
     test_refinement_boundary_sphere_corner,
     test_refinement_boundary_cylinder_corner,
     test_refinement_boundary_ellipsoid_cylinder,
