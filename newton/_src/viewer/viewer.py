@@ -699,7 +699,7 @@ class ViewerBase(ABC):
 
         Supported by :class:`~newton.viewer.ViewerGL`,
         :class:`~newton.viewer.ViewerRTX`, and :class:`~newton.viewer.ViewerOptix`,
-        including headless mode. Press ``V`` to toggle it in their windows.
+        including headless mode.
         Continue calling :meth:`begin_frame`, logging state,
         and :meth:`end_frame` while paused to process events and UI. Resume
         displays the latest state, without replaying intermediate updates.
