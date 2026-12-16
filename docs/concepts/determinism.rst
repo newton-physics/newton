@@ -80,6 +80,13 @@ Collision pipeline
 contacts into a canonical order after the narrow phase, breaks
 contact-reduction ties with geometry-derived fingerprints, and accumulates
 hydroelastic aggregates in fixed point; see :ref:`Deterministic Contacts`.
+For rigid-soft contacts, the pipeline scans active producers in the order of
+the particle, edge and face pairs. This requires temporary storage per candidate
+pair, even with a smaller output capacity. Variable-length mesh queries are ordered by
+feature type, shape and feature IDs before geometry evaluation. Allocate
+sufficient contact capacity for all candidates. An overflowing mesh buffer
+contains an incomplete set of contacts and cannot guarantee repeatability.
+
 Contact matching (``contact_matching`` other than ``"disabled"``) implies
 ``RUN_TO_RUN``. Deterministic mode disables hydroelastic pre-pruning, so its
 contact set differs from the default. The pipeline does not support
@@ -157,8 +164,12 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        is deterministic. A Steel entry with ``RUN_TO_RUN`` raises
        :class:`NotImplementedError`; see :doc:`coupling`.
    * - :class:`~solvers.SolverKamino`
-     - No
-     - Converts contacts and reserves constraint rows with atomic counters.
+     - Partial
+     - Set ``SolverKamino.Config.deterministic``. Supports PADMM with dense
+       dynamics and either dense or sparse Jacobians.
+       Assigns contact slots with a per-world prefix sum and uses Warp
+       deterministic mode for the order-dependent atomic kernels. ``RUN_TO_RUN``
+       only; SCC, LOX and sparse dynamics are unsupported. See :ref:`kamino-determinism`.
 
 Planned work on missing solver support and on the cost of the mode is tracked
 in `#5049 <https://github.com/newton-physics/newton/issues/5049>`__.
@@ -189,6 +200,12 @@ and on whether the step runs eagerly or from a captured CUDA graph:
   buffers. Particle contacts and joints still use recorded atomics.
 - **Memory.** Record buffers are sized for the worst case and stay allocated for
   the lifetime of a captured graph.
+- **VBD self-contact.** In ``RUN_TO_RUN`` mode the solver orders the stored
+  edge and vertex candidate lists once per collision update. It builds the
+  reverse triangle index from the same vertex candidates and gathers each
+  particle's contributions in fixed order. Local compensated sums reduce
+  rounding error. The order can differ from older recordings. Size the
+  contact buffers to retain every required candidate.
 - **Solver-specific ordering.** :class:`~solvers.SolverSteel` orders its work
   itself instead of relying on Warp's mode and costs little or nothing.
   MuJoCo Warp also sorts its contacts and constraint rows itself, but its
