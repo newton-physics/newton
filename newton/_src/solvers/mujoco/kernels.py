@@ -10,6 +10,7 @@ from typing import Any
 import warp as wp
 
 from ...core.types import vec5
+from ...geometry.heightfield_recovery import heightfield_recovery_speed
 from ...geometry.inertia import _eig_inertia
 from ...geometry.sdf_planar_recovery import (
     MeshRecoveryData,
@@ -556,6 +557,32 @@ def _recovery_solref(thickness: float, depth: float, dt: float, solimp: vec5) ->
 
 
 @wp.func
+def _limit_heightfield_solref(
+    solref: wp.vec2, solimp: vec5, depth: float, speed: float, dt: float, refsafe: bool
+) -> wp.vec2:
+    """Cap penetration recovery by reducing stiffness while retaining contact damping."""
+    if depth <= 0.0 or not wp.isfinite(speed):
+        return solref
+    stiffness = -solref[0]
+    damping = -solref[1]
+    if solref[0] > 0.0:
+        timeconst = solref[0]
+        if refsafe:
+            timeconst = wp.max(timeconst, 2.0 * dt)
+        stiffness = 1.0 / (timeconst * timeconst * solref[1] * solref[1])
+        damping = 2.0 / timeconst
+    imp_max = wp.clamp(solimp[1], 0.0001, 0.9999)
+    # MuJoCo scales stiffness by 1/dmax^2 and damping by 1/dmax.
+    # Bound their ratio times depth, the spring-damper's separating speed.
+    bound = damping * speed * imp_max / depth
+    if stiffness <= bound:
+        return solref
+    if damping <= 0.0:
+        damping = imp_max / dt
+    return wp.vec2(-wp.min(stiffness, damping * speed * imp_max / depth), -damping)
+
+
+@wp.func
 def kinematic_point_velocity(
     body_rootid: wp.array[int],
     body_mocapid: wp.array[int],
@@ -601,6 +628,7 @@ def kinematic_surface_velocity(
 def convert_newton_contacts_to_mjwarp_kernel(
     body_q: wp.array[wp.transform],
     shape_body: wp.array[int],
+    shape_types: wp.array[int],
     body_flags: wp.array[int],
     # Model:
     geom_bodyid: wp.array[int],
@@ -667,6 +695,7 @@ def convert_newton_contacts_to_mjwarp_kernel(
     contact_generation: wp.array[wp.int32],
     last_contact_generation: wp.array[wp.int32],
     tid_to_cid: wp.array[wp.int32],
+    unlimited_solref: wp.array[wp.vec2],
     contact_buffer_id: wp.int64,
     converted_set: wp.array[ConvertedContactSet],
     hydroelastic_shape_enabled: wp.array[bool],
@@ -854,12 +883,14 @@ def convert_newton_contacts_to_mjwarp_kernel(
         rolling = wp.max(MJ_MINMU, resolved_friction[2])
         friction = vec5(sliding, sliding, torsional, rolling, rolling)
 
-        # Use the unclamped coefficients to distinguish zero from small positive friction.
-        # A pyramid built from zero friction would reduce the normal gain by mu^2 and leave
-        # the contact sinking at a near-constant speed.
-        if condim > 1 and resolved_friction[0] * friction_scale <= 0.0:
-            if (condim < 4 or resolved_friction[1] <= 0.0) and (condim < 6 or resolved_friction[2] <= 0.0):
-                condim = 1
+        # Drop only trailing rows using the unclamped coefficients. Positive rolling
+        # needs condim 6 even without torsion. The pyramid gain uses the final condim.
+        if condim == 6 and resolved_friction[2] <= 0.0:
+            condim = 4
+        if condim == 4 and resolved_friction[1] <= 0.0:
+            condim = 3
+        if condim == 3 and resolved_friction[0] * friction_scale <= 0.0:
+            condim = 1
         if shape_material_kf and is_elliptic:
             kf1 = shape_material_kf[shape_a]
             kf2 = shape_material_kf[shape_b]
@@ -963,6 +994,18 @@ def convert_newton_contacts_to_mjwarp_kernel(
         if recovery_slot >= 0 and dist < margin:
             dt = world_timestep[worldid % world_timestep.shape[0]]
             solref = _recovery_solref(recovery.contacts[recovery_slot].thickness, margin - dist, dt, solimp)
+
+        # Reused contacts limit this value again at their new depth; limiting
+        # their own limited output could only ever lower the stiffness.
+        unlimited_solref[tid] = solref
+        solref = _limit_heightfield_solref(
+            solref,
+            solimp,
+            margin - dist,
+            heightfield_recovery_speed(shape_types, shape_a, shape_b),
+            world_timestep[worldid % world_timestep.shape[0]],
+            refsafe and not is_discrete,
+        )
 
         cid = wp.atomic_add(nacon_out, 0, 1)
         if cid >= naconmax:
@@ -1085,6 +1128,14 @@ def convert_newton_contacts_to_mjwarp_kernel(
             frame = contact_frame_out[cid]
             contact_surfacevel_out[cid] = wp.vec3(
                 wp.dot(frame[1], velocity), wp.dot(frame[2], velocity), wp.dot(frame[0], spin)
+            )
+        speed = heightfield_recovery_speed(shape_types, shape_a, shape_b)
+        depth = contact_includemargin_out[cid] - dist
+        if wp.isfinite(speed):
+            world = contact_worldid_out[cid]
+            dt = world_timestep[world % world_timestep.shape[0]]
+            contact_solref_out[cid] = _limit_heightfield_solref(
+                unlimited_solref[tid], contact_solimp_out[cid], depth, speed, dt, refsafe and not is_discrete
             )
         if recovery.keys.shape[0]:
             slot = active_recovery_contact(recovery, gen, shape_a, shape_b, X_wb_a, X_wb_b, n)
@@ -1281,8 +1332,8 @@ def convert_mj_coords_to_warp_kernel(
             joint_qd[wqd_i + i] = qvel[worldid, qd_i + i]
 
 
-@wp.kernel
-def convert_warp_coords_to_mj_kernel(
+@wp.func
+def convert_warp_coords_to_mj_func(
     joint_q: wp.array[wp.float32],
     joint_qd: wp.array[wp.float32],
     world_mask: wp.array[wp.bool],
@@ -1308,6 +1359,8 @@ def convert_warp_coords_to_mj_kernel(
     mocap_quat: wp.array2d[wp.quat],
     mocap_root_moved: wp.array[wp.bool],
     mocap_twist: wp.array2d[wp.spatial_vector],
+    worldid: int,
+    jntid: int,
 ):
     """Push Newton joint coordinates to MuJoCo and pose the mocap roots driven by Newton joints.
 
@@ -1318,7 +1371,6 @@ def convert_warp_coords_to_mj_kernel(
     since MuJoCo does not wake trees resting on a moving mocap body. ``mocap_twist``
     receives each mocap root's world twist at its origin, which MuJoCo does not hold.
     """
-    worldid, jntid = wp.tid()
 
     if world_mask and not world_mask[worldid]:
         return
@@ -1451,6 +1503,65 @@ def convert_warp_coords_to_mj_kernel(
         for i in range(axis_count):
             # convert velocity components
             qvel[worldid, qd_i + i] = joint_qd[wqd_i + i]
+
+
+@wp.kernel
+def convert_warp_coords_to_mj_kernel(
+    joint_q: wp.array[wp.float32],
+    joint_qd: wp.array[wp.float32],
+    world_mask: wp.array[wp.bool],
+    joints_per_world: int,
+    joint_type: wp.array[wp.int32],
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_dof_dim: wp.array2d[wp.int32],
+    joint_child: wp.array[wp.int32],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    joint_axis: wp.array[wp.vec3],
+    body_com: wp.array[wp.vec3],
+    dof_ref: wp.array[wp.float32],
+    mj_q_start: wp.array[wp.int32],
+    mj_qd_start: wp.array[wp.int32],
+    jnt_mocap: wp.array[wp.int32],
+    write_state: bool,
+    # outputs
+    qpos: wp.array2d[wp.float32],
+    qvel: wp.array2d[wp.float32],
+    mocap_pos: wp.array2d[wp.vec3],
+    mocap_quat: wp.array2d[wp.quat],
+    mocap_root_moved: wp.array[wp.bool],
+    mocap_twist: wp.array2d[wp.spatial_vector],
+):
+    worldid, jntid = wp.tid()
+    convert_warp_coords_to_mj_func(
+        joint_q,
+        joint_qd,
+        world_mask,
+        joints_per_world,
+        joint_type,
+        joint_q_start,
+        joint_qd_start,
+        joint_dof_dim,
+        joint_child,
+        joint_X_p,
+        joint_X_c,
+        joint_axis,
+        body_com,
+        dof_ref,
+        mj_q_start,
+        mj_qd_start,
+        jnt_mocap,
+        write_state,
+        qpos,
+        qvel,
+        mocap_pos,
+        mocap_quat,
+        mocap_root_moved,
+        mocap_twist,
+        worldid,
+        jntid,
+    )
 
 
 @wp.kernel
@@ -1900,8 +2011,8 @@ def _target_quat_to_axis_angle(qx: float, qy: float, qz: float, qw: float) -> wp
     return wp.vec3(x, y, z) * (speed / sin_a_2)
 
 
-@wp.kernel
-def apply_mjc_control_kernel(
+@wp.func
+def apply_mjc_control_func(
     mjc_actuator_ctrl_source: wp.array[wp.int32],
     mjc_actuator_to_newton_idx: wp.array[wp.int32],
     mjc_actuator_to_newton_target_q_idx: wp.array[wp.int32],
@@ -1920,6 +2031,8 @@ def apply_mjc_control_kernel(
     joints_per_world: wp.int32,
     # outputs
     mj_ctrl: wp.array2d[wp.float32],
+    world: int,
+    actuator: int,
 ):
     """Apply Newton control inputs to MuJoCo control array.
 
@@ -1939,7 +2052,6 @@ def apply_mjc_control_kernel(
 
     For CTRL_DIRECT (source=1), mjc_actuator_to_newton_idx is the ctrl index.
     """
-    world, actuator = wp.tid()
     source = mjc_actuator_ctrl_source[actuator]
     idx = mjc_actuator_to_newton_idx[actuator]
 
@@ -2020,6 +2132,51 @@ def apply_mjc_control_kernel(
             mj_ctrl[world, actuator] = mujoco_ctrl[world_ctrl_idx]
 
 
+@wp.kernel
+def apply_mjc_control_kernel(
+    mjc_actuator_ctrl_source: wp.array[wp.int32],
+    mjc_actuator_to_newton_idx: wp.array[wp.int32],
+    mjc_actuator_to_newton_target_q_idx: wp.array[wp.int32],
+    mjc_actuator_to_target_q_axis_idx: wp.array[wp.int32],
+    mjc_actuator_to_newton_ball_jnt: wp.array[wp.int32],
+    joint_X_c: wp.array[wp.transform],
+    joint_target_q: wp.array[wp.float32],
+    joint_target_qd: wp.array[wp.float32],
+    joint_q: wp.array[wp.float32],
+    mujoco_ctrl: wp.array[wp.float32],
+    dof_ref: wp.array[wp.float32],
+    target_q_per_world: wp.int32,
+    coords_per_world: wp.int32,
+    dofs_per_world: wp.int32,
+    ctrls_per_world: wp.int32,
+    joints_per_world: wp.int32,
+    # outputs
+    mj_ctrl: wp.array2d[wp.float32],
+):
+    world, actuator = wp.tid()
+    apply_mjc_control_func(
+        mjc_actuator_ctrl_source,
+        mjc_actuator_to_newton_idx,
+        mjc_actuator_to_newton_target_q_idx,
+        mjc_actuator_to_target_q_axis_idx,
+        mjc_actuator_to_newton_ball_jnt,
+        joint_X_c,
+        joint_target_q,
+        joint_target_qd,
+        joint_q,
+        mujoco_ctrl,
+        dof_ref,
+        target_q_per_world,
+        coords_per_world,
+        dofs_per_world,
+        ctrls_per_world,
+        joints_per_world,
+        mj_ctrl,
+        world,
+        actuator,
+    )
+
+
 @wp.kernel(enable_backward=False)
 def apply_mjc_particle_f_kernel(
     particle_f: wp.array[wp.vec3],
@@ -2037,20 +2194,21 @@ def apply_mjc_particle_f_kernel(
         qfrc_applied[worldid, adr + axis] = f[axis]
 
 
-@wp.kernel
-def apply_mjc_body_f_kernel(
+@wp.func
+def apply_mjc_body_f_func(
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_flags: wp.array[wp.int32],
     body_f: wp.array[wp.spatial_vector],
     # outputs
     xfrc_applied: wp.array2d[wp.spatial_vector],
+    world: int,
+    mjc_body: int,
 ):
     """Apply Newton body forces to MuJoCo xfrc_applied array.
 
     Iterates over MuJoCo bodies [world, mjc_body], looks up the Newton body
     index, and copies its force (zero if ``body_f`` is not given).
     """
-    world, mjc_body = wp.tid()
     newton_body = mjc_body_to_newton[world, mjc_body]
     if newton_body < 0 or (body_flags[newton_body] & BodyFlags.KINEMATIC) != 0 or not body_f:
         xfrc_applied[world, mjc_body] = wp.spatial_vector(wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0))
@@ -2060,7 +2218,26 @@ def apply_mjc_body_f_kernel(
 
 
 @wp.kernel
-def apply_mjc_qfrc_kernel(
+def apply_mjc_body_f_kernel(
+    mjc_body_to_newton: wp.array2d[wp.int32],
+    body_flags: wp.array[wp.int32],
+    body_f: wp.array[wp.spatial_vector],
+    # outputs
+    xfrc_applied: wp.array2d[wp.spatial_vector],
+):
+    world, mjc_body = wp.tid()
+    apply_mjc_body_f_func(
+        mjc_body_to_newton,
+        body_flags,
+        body_f,
+        xfrc_applied,
+        world,
+        mjc_body,
+    )
+
+
+@wp.func
+def apply_mjc_qfrc_func(
     joint_f: wp.array[wp.float32],
     joint_q: wp.array[wp.float32],
     joint_type: wp.array[wp.int32],
@@ -2074,8 +2251,9 @@ def apply_mjc_qfrc_kernel(
     mj_qd_start: wp.array[wp.int32],
     # outputs
     qfrc_applied: wp.array2d[wp.float32],
+    worldid: int,
+    jntid: int,
 ):
-    worldid, jntid = wp.tid()
 
     # Skip loop joints — they have no MuJoCo DOF entries
     qd_i = mj_qd_start[jntid]
@@ -2113,15 +2291,51 @@ def apply_mjc_qfrc_kernel(
 
 
 @wp.kernel
-def apply_mjc_free_joint_f_to_body_f_kernel(
+def apply_mjc_qfrc_kernel(
+    joint_f: wp.array[wp.float32],
+    joint_q: wp.array[wp.float32],
+    joint_type: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    body_flags: wp.array[wp.int32],
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_dof_dim: wp.array2d[wp.int32],
+    joint_X_c: wp.array[wp.transform],
+    joints_per_world: int,
+    mj_qd_start: wp.array[wp.int32],
+    # outputs
+    qfrc_applied: wp.array2d[wp.float32],
+):
+    worldid, jntid = wp.tid()
+    apply_mjc_qfrc_func(
+        joint_f,
+        joint_q,
+        joint_type,
+        joint_child,
+        body_flags,
+        joint_q_start,
+        joint_qd_start,
+        joint_dof_dim,
+        joint_X_c,
+        joints_per_world,
+        mj_qd_start,
+        qfrc_applied,
+        worldid,
+        jntid,
+    )
+
+
+@wp.func
+def apply_mjc_free_joint_f_to_body_f_func(
     mjc_body_to_newton: wp.array2d[wp.int32],
     body_flags: wp.array[wp.int32],
     body_free_qd_start: wp.array[wp.int32],
     joint_f: wp.array[wp.float32],
     # outputs
     xfrc_applied: wp.array2d[wp.spatial_vector],
+    worldid: int,
+    mjc_body: int,
 ):
-    worldid, mjc_body = wp.tid()
     newton_body = mjc_body_to_newton[worldid, mjc_body]
     if newton_body < 0 or (body_flags[newton_body] & BodyFlags.KINEMATIC) != 0:
         return
@@ -2136,6 +2350,27 @@ def apply_mjc_free_joint_f_to_body_f_kernel(
     xfrc_applied[worldid, mjc_body] = wp.spatial_vector(
         wp.spatial_top(xfrc) + v,
         wp.spatial_bottom(xfrc) + w,
+    )
+
+
+@wp.kernel
+def apply_mjc_free_joint_f_to_body_f_kernel(
+    mjc_body_to_newton: wp.array2d[wp.int32],
+    body_flags: wp.array[wp.int32],
+    body_free_qd_start: wp.array[wp.int32],
+    joint_f: wp.array[wp.float32],
+    # outputs
+    xfrc_applied: wp.array2d[wp.spatial_vector],
+):
+    worldid, mjc_body = wp.tid()
+    apply_mjc_free_joint_f_to_body_f_func(
+        mjc_body_to_newton,
+        body_flags,
+        body_free_qd_start,
+        joint_f,
+        xfrc_applied,
+        worldid,
+        mjc_body,
     )
 
 
@@ -4256,3 +4491,139 @@ def convert_mj_particles_to_warp_kernel(
     va = particle_qvel_adr[p]
     particle_q[i] = particle_q0[p] + wp.vec3(qpos[world, qa], qpos[world, qa + 1], qpos[world, qa + 2])
     particle_qd[i] = wp.vec3(qvel[world, va], qvel[world, va + 1], qvel[world, va + 2])
+
+
+@wp.kernel
+def push_inputs_to_mjwarp_kernel(
+    joint_q: wp.array[wp.float32],
+    joint_qd: wp.array[wp.float32],
+    world_mask: wp.array[wp.bool],
+    joints_per_world: int,
+    joint_type: wp.array[wp.int32],
+    joint_q_start: wp.array[wp.int32],
+    joint_qd_start: wp.array[wp.int32],
+    joint_dof_dim: wp.array2d[wp.int32],
+    joint_child: wp.array[wp.int32],
+    joint_X_p: wp.array[wp.transform],
+    joint_X_c: wp.array[wp.transform],
+    joint_axis: wp.array[wp.vec3],
+    body_com: wp.array[wp.vec3],
+    dof_ref: wp.array[wp.float32],
+    mj_q_start: wp.array[wp.int32],
+    mj_qd_start: wp.array[wp.int32],
+    jnt_mocap: wp.array[wp.int32],
+    write_state: bool,
+    qpos: wp.array2d[wp.float32],
+    qvel: wp.array2d[wp.float32],
+    mocap_pos: wp.array2d[wp.vec3],
+    mocap_quat: wp.array2d[wp.quat],
+    mocap_root_moved: wp.array[wp.bool],
+    mocap_twist: wp.array2d[wp.spatial_vector],
+    joint_f: wp.array[wp.float32],
+    body_flags: wp.array[wp.int32],
+    qfrc_applied: wp.array2d[wp.float32],
+    mjc_body_to_newton: wp.array2d[wp.int32],
+    body_f: wp.array[wp.spatial_vector],
+    xfrc_applied: wp.array2d[wp.spatial_vector],
+    body_free_qd_start: wp.array[wp.int32],
+    mjc_actuator_ctrl_source: wp.array[wp.int32],
+    mjc_actuator_to_newton_idx: wp.array[wp.int32],
+    mjc_actuator_to_newton_target_q_idx: wp.array[wp.int32],
+    mjc_actuator_to_target_q_axis_idx: wp.array[wp.int32],
+    mjc_actuator_to_newton_ball_jnt: wp.array[wp.int32],
+    joint_target_q: wp.array[wp.float32],
+    joint_target_qd: wp.array[wp.float32],
+    mujoco_ctrl: wp.array[wp.float32],
+    target_q_per_world: wp.int32,
+    coords_per_world: wp.int32,
+    dofs_per_world: wp.int32,
+    ctrls_per_world: wp.int32,
+    mj_ctrl: wp.array2d[wp.float32],
+    nbody: int,
+    nu: int,
+    apply_control: bool,
+    has_joint_f: bool,
+    dt: float,
+    opt_timestep: wp.array[float],
+    overflow: wp.array[int],
+):
+    """Push the joint state, control and applied forces to MuJoCo Warp, set the timestep and clear the overflow bits."""
+    worldid, tid = wp.tid()
+    if tid == 0:
+        if worldid < opt_timestep.shape[0]:
+            opt_timestep[worldid] = dt
+        overflow[worldid] = 0
+    if tid < joints_per_world:
+        convert_warp_coords_to_mj_func(
+            joint_q,
+            joint_qd,
+            world_mask,
+            joints_per_world,
+            joint_type,
+            joint_q_start,
+            joint_qd_start,
+            joint_dof_dim,
+            joint_child,
+            joint_X_p,
+            joint_X_c,
+            joint_axis,
+            body_com,
+            dof_ref,
+            mj_q_start,
+            mj_qd_start,
+            jnt_mocap,
+            write_state,
+            qpos,
+            qvel,
+            mocap_pos,
+            mocap_quat,
+            mocap_root_moved,
+            mocap_twist,
+            worldid,
+            tid,
+        )
+        if apply_control:
+            apply_mjc_qfrc_func(
+                joint_f,
+                joint_q,
+                joint_type,
+                joint_child,
+                body_flags,
+                joint_q_start,
+                joint_qd_start,
+                joint_dof_dim,
+                joint_X_c,
+                joints_per_world,
+                mj_qd_start,
+                qfrc_applied,
+                worldid,
+                tid,
+            )
+    if tid < nbody:
+        apply_mjc_body_f_func(mjc_body_to_newton, body_flags, body_f, xfrc_applied, worldid, tid)
+        if has_joint_f:
+            apply_mjc_free_joint_f_to_body_f_func(
+                mjc_body_to_newton, body_flags, body_free_qd_start, joint_f, xfrc_applied, worldid, tid
+            )
+    if apply_control and tid < nu:
+        apply_mjc_control_func(
+            mjc_actuator_ctrl_source,
+            mjc_actuator_to_newton_idx,
+            mjc_actuator_to_newton_target_q_idx,
+            mjc_actuator_to_target_q_axis_idx,
+            mjc_actuator_to_newton_ball_jnt,
+            joint_X_c,
+            joint_target_q,
+            joint_target_qd,
+            joint_q,
+            mujoco_ctrl,
+            dof_ref,
+            target_q_per_world,
+            coords_per_world,
+            dofs_per_world,
+            ctrls_per_world,
+            joints_per_world,
+            mj_ctrl,
+            worldid,
+            tid,
+        )

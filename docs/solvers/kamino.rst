@@ -45,8 +45,8 @@ Kamino provides three forward-dynamics backends:
 * ``"padmm"`` (default): proximal ADMM, dense Jacobians/dynamics, and the Euler
   integrator. It is the slower, more robust option because it solves equality
   and inequality constraints together.
-* ``"scc"`` (opt-in): Split Constraint Coupling (SCC), formerly known as DVI,
-  with projected dual iterations, sparse Jacobians, dense dynamics, dense
+* ``"scc"`` (opt-in): Split Constraint Coupling (SCC) with projected dual
+  iterations, sparse Jacobians, dense dynamics, dense
   blocked Cholesky bilateral solves, and the Euler integrator. It is
   generally faster, but approximates the coupled problem by alternating between
   a direct solve for equality constraints and projected iterations for
@@ -65,13 +65,6 @@ initialize consistently:
 
    config = newton.solvers.SolverKamino.Config(dynamics_solver="scc")
    solver = newton.solvers.SolverKamino(model, config=config)
-
-.. deprecated:: 1.9
-
-   ``dynamics_solver="dvi"`` and ``config.dvi`` remain supported aliases for
-   ``dynamics_solver="scc"`` and ``config.scc`` for at least one full minor
-   release cycle. Using either alias emits :class:`~newton.NewtonDeprecationWarning`.
-   They are eligible for removal in Newton 1.10.
 
 SCC is best suited to performance-sensitive rigid mechanisms with relatively
 few active contacts; PADMM remains the safer and more broadly validated choice.
@@ -456,8 +449,7 @@ friction, which follows the shapes' friction modes.
   rolling friction. It is enabled automatically when any shape uses such a
   mode. Sliding, torsion, and rolling share one elliptic friction budget.
   Contacts with zero angular coefficients retain the classical 3D contact
-  solve. The ``contact_spatial_friction`` option, which enabled spatial
-  friction on every contact, is deprecated.
+  solve.
 
 Heterogeneous worlds
 --------------------
@@ -529,6 +521,42 @@ use the angle reference when ``rotation_correction`` is ``"twopi"`` or
 ``"continuous"``. At gimbal lock, Kamino adjusts the outer-angle split when
 needed to represent the body angular velocity and uses the minimum-norm split
 for the indeterminate Euler rates.
+
+.. _kamino-determinism:
+
+Deterministic simulation
+------------------------
+
+Set ``SolverKamino.Config.deterministic=wp.DeterministicMode.RUN_TO_RUN``
+for run-to-run determinism as described
+in :ref:`determinism`. Supply contacts from a
+``CollisionPipeline(deterministic=wp.DeterministicMode.RUN_TO_RUN)``:
+
+.. code-block:: python
+
+   config = newton.solvers.SolverKamino.Config.from_model(
+       model, deterministic=wp.DeterministicMode.RUN_TO_RUN
+   )
+   solver = newton.solvers.SolverKamino(model, config=config)
+   collision_pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+PADMM supports dense dynamics with either dense or sparse Jacobians. SCC,
+LOX, sparse dynamics (including the ``"CRF"`` linear solver, which enables
+them) and the ``rcm_max_bfs_iters`` linear solver option raise :class:`ValueError` for an explicit request, or
+warn and run ``NOT_GUARANTEED`` for an inherited request. The solver checks this when it is constructed.
+Explicit ``GPU_TO_GPU`` raises :class:`ValueError`; an inherited request warns
+and selects ``RUN_TO_RUN`` before checking configuration support.
+
+``Config.deterministic`` defaults to ``None``, which inherits
+``wp.config.deterministic`` when the solver is constructed. Set it to
+``NOT_GUARANTEED`` to disable determinism even when the global default is
+enabled. The read-only ``solver.deterministic`` property reports the effective
+mode. Construct a new solver to change it.
+
+Contacts keep their source order within each world. A full world keeps its
+first contacts and counts the rest in ``solver.contacts_dropped``.
+Resets through the forward-kinematics solver (``use_fk_solver=True``) are
+outside the determinism guarantee.
 
 .. _kamino-rod-joints:
 

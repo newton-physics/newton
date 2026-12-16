@@ -1735,6 +1735,9 @@ class RendererGL:
             self._check_gl_version(gl.current_context)
 
         self._title = title
+        # The render target size is renderer state: the requested size, which only a
+        # visible window replaces with its framebuffer size (scaled on HiDPI displays).
+        self._screen_width, self._screen_height = int(screen_width), int(screen_height)
 
         try:
             # try to enable MSAA
@@ -1802,7 +1805,8 @@ class RendererGL:
         # making window current opengl rendering context
         self._make_current()
 
-        self._screen_width, self._screen_height = self.window.get_framebuffer_size()
+        if not self.headless:
+            self._screen_width, self._screen_height = self.window.get_framebuffer_size()
 
         self._camera_speed = 0.04
         self._last_x, self._last_y = self._screen_width // 2, self._screen_height // 2
@@ -2202,7 +2206,7 @@ class RendererGL:
             self.window.flip()
 
     def resize(self, width, height):
-        self._screen_width, self._screen_height = self.window.get_framebuffer_size()
+        self._screen_width, self._screen_height = int(width), int(height)
         self._setup_frame_buffer()
 
     def set_title(self, title):
@@ -2368,7 +2372,7 @@ class RendererGL:
             callback(x, y, scroll_x, scroll_y)
 
     def _on_window_resize(self, width, height):
-        self.resize(width, height)
+        self.resize(*self.window.get_framebuffer_size())
 
         for callback in self._resize_callbacks:
             callback(width, height)

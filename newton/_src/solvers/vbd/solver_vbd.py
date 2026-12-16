@@ -473,7 +473,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         particle_vertex_contact_buffer_size: int = 32,
         particle_edge_contact_buffer_size: int = 64,
         particle_collision_detection_interval: int | None = None,
-        particle_edge_parallel_epsilon: float = 1e-5,
+        particle_edge_parallel_epsilon: float = 0.0,
         particle_enable_tile_solve: bool = True,
         particle_topological_contact_filter_threshold: int = 2,
         particle_rest_shape_contact_exclusion_radius: float = 0.0,
@@ -554,7 +554,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 initialization step. If set to 0, collision detection is applied twice: once before and once immediately
                 after initialization. If set to a value `n` >= 1, collision detection is applied before every `n` VBD
                 iterations.
-            particle_edge_parallel_epsilon: Threshold to detect near-parallel edges in edge-edge collision handling.
+            particle_edge_parallel_epsilon: Squared length threshold [m²] for treating an edge as a point.
+                The default collapses only zero-length edges. Warp handles parallel edges separately.
+                With an owned collision pipeline, positive values also set the sine threshold for
+                rigid-soft mesh edge reference normals. Zero keeps the angular threshold at ``1e-5``.
             particle_enable_tile_solve: Whether to accelerate the particle solver using tile API.
                 The tiled kernel is specialized once at construction from the model's element
                 materials (e.g. a tetrahedra-only model compiles without triangle/edge code paths);
@@ -978,17 +981,22 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 vertex_iterations = (
                     particle_vertex_contact_buffer_size + NUM_THREADS_PER_COLLISION_PRIMITIVE - 1
                 ) // NUM_THREADS_PER_COLLISION_PRIMITIVE
-                truncation_records = 4 * (edge_iterations + vertex_iterations)
                 force_records = 2 * edge_iterations + 4 * vertex_iterations
                 if model.shape_count > 0:
                     force_records += 1
                 particle_deterministic_max_records = max(
                     particle_deterministic_max_records,
-                    truncation_records,
                     force_records,
                 )
                 coupling_deterministic_max_records = 2 * edge_iterations + 3 * vertex_iterations
         if model.particle_count > 0:
+            if particle_enable_self_contact:
+                # This isolated kernel only reduces bounded minima. No floating
+                # sums or consumed counters require Warp's recorded reductions.
+                self._set_module_options(
+                    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "fast_math": enable_fast_math},
+                    module=apply_planar_truncation_parallel_by_collision.module,
+                )
             self._set_module_options(
                 {
                     "deterministic": effective_deterministic,

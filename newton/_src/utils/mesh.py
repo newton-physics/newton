@@ -939,6 +939,15 @@ def build_vertex_adjacency_with_warp(
     return values.numpy().copy(), offsets_np
 
 
+def _longitude_directions(num_longitudes: int) -> list[tuple[float, float]]:
+    """Compute the unit circle directions shared by all latitude rings, including the UV seam."""
+    directions = []
+    for j in range(num_longitudes + 1):
+        phi = j * 2 * np.pi / num_longitudes
+        directions.append((np.cos(phi), np.sin(phi)))
+    return directions
+
+
 def create_mesh_sphere(
     radius: float = 1.0,
     *,
@@ -954,16 +963,13 @@ def create_mesh_sphere(
     uvs = [] if compute_uvs else None
     indices = []
 
+    directions = _longitude_directions(num_longitudes)
     for i in range(num_latitudes + 1):
         theta = i * np.pi / num_latitudes
         sin_theta = np.sin(theta)
         cos_theta = np.cos(theta)
 
-        for j in range(num_longitudes + 1):
-            phi = j * 2 * np.pi / num_longitudes
-            sin_phi = np.sin(phi)
-            cos_phi = np.cos(phi)
-
+        for j, (cos_phi, sin_phi) in enumerate(directions):
             x = cos_phi * sin_theta
             y = cos_theta
             z = sin_phi * sin_theta
@@ -1009,15 +1015,12 @@ def create_mesh_ellipsoid(
     uvs = [] if compute_uvs else None
     indices = []
 
+    directions = _longitude_directions(num_longitudes)
     for i in range(num_latitudes + 1):
         theta = i * np.pi / num_latitudes
         sin_theta = np.sin(theta)
         cos_theta = np.cos(theta)
-        for j in range(num_longitudes + 1):
-            phi = j * 2 * np.pi / num_longitudes
-            sin_phi = np.sin(phi)
-            cos_phi = np.cos(phi)
-
+        for j, (cos_phi, sin_phi) in enumerate(directions):
             ux = cos_phi * sin_theta
             uy = cos_theta
             uz = sin_phi * sin_theta

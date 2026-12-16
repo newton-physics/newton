@@ -90,6 +90,7 @@ from .contact_reduction import (
     get_spatial_direction_2d,
     project_point_to_plane,
 )
+from .heightfield_recovery import HeightfieldRecovery, create_heightfield_recovery
 from .support_function import (
     AcceleratedSupportMapDataProvider,
     closest_point_on_triangle,
@@ -3144,156 +3145,201 @@ def create_export_marked_contacts_kernel(writer_func: Any):
     return export_marked_contacts_kernel
 
 
-@wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
-def mesh_triangle_contacts_to_reducer_kernel(
-    shape_types: wp.array[int],
-    shape_data: wp.array[wp.vec4],
-    shape_transform: wp.array[wp.transform],
-    shape_source: wp.array[wp.handle],
-    shape_support_data: wp.array[wp.vec4i],
-    support_lut: wp.array[int],
-    support_vertex_offsets: wp.array[int],
-    support_neighbors: wp.array[int],
-    shape_interior_point: wp.array[wp.vec3],
-    shape_gap: wp.array[float],
-    shape_heightfield_index: wp.array[wp.int32],
-    heightfield_data: wp.array[HeightfieldData],
-    heightfield_elevations: wp.array[wp.float32],
-    triangle_pairs: wp.array[wp.vec3i],
-    triangle_pairs_count: wp.array[int],
-    reducer_data: GlobalContactReducerData,
-    total_num_threads: int,
-):
-    """Process mesh/heightfield-triangle contacts and store them in GlobalContactReducer.
+@lru_cache
+def create_mesh_triangle_contacts_to_reducer_kernel(*, enable_heightfields: bool):
+    """Create a triangle contact kernel with heightfield recovery only when needed."""
+    penetration_refiner = (
+        create_triangle_prism_penetration_refiner(support_map_accelerated) if enable_heightfields else None
+    )
 
-    This kernel processes triangle pairs (mesh-or-hfield shape, convex-shape, triangle_index)
-    and computes contacts using exact sphere-triangle geometry or GJK/MPR, storing results
-    in the GlobalContactReducer for subsequent reduction and export.
+    @wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)
+    def mesh_triangle_contacts_to_reducer_kernel(
+        shape_types: wp.array[int],
+        shape_data: wp.array[wp.vec4],
+        shape_transform: wp.array[wp.transform],
+        shape_source: wp.array[wp.handle],
+        shape_support_data: wp.array[wp.vec4i],
+        support_lut: wp.array[int],
+        support_vertex_offsets: wp.array[int],
+        support_neighbors: wp.array[int],
+        shape_interior_point: wp.array[wp.vec3],
+        shape_gap: wp.array[float],
+        shape_heightfield_index: wp.array[wp.int32],
+        heightfield_data: wp.array[HeightfieldData],
+        heightfield_elevations: wp.array[wp.float32],
+        triangle_pairs: wp.array[wp.vec3i],
+        triangle_pairs_count: wp.array[int],
+        triangle_pair_indices: wp.array[int],
+        heightfield_recovery: wp.array[HeightfieldRecovery],
+        reducer_data: GlobalContactReducerData,
+        total_num_threads: int,
+    ):
+        """Process mesh/heightfield-triangle contacts and store them in GlobalContactReducer.
 
-    Uses grid stride loop over triangle pairs.
-    """
-    tid = wp.tid()
+        This kernel processes triangle pairs (mesh-or-hfield shape, convex-shape, triangle_index)
+        and computes contacts using exact sphere-triangle geometry or GJK/MPR, storing results
+        in the GlobalContactReducer for subsequent reduction and export.
 
-    num_triangle_pairs = triangle_pairs_count[0]
+        Uses grid stride loop over triangle pairs.
+        """
+        tid = wp.tid()
 
-    for i in range(tid, num_triangle_pairs, total_num_threads):
-        if i >= triangle_pairs.shape[0]:
-            break
+        num_triangle_pairs = triangle_pairs_count[0]
 
-        triple = triangle_pairs[i]
-        shape_a = triple[0]  # Mesh or heightfield shape
-        shape_b = triple[1]  # Convex shape
-        tri_idx = triple[2]
+        for i in range(tid, num_triangle_pairs, total_num_threads):
+            if i >= triangle_pairs.shape[0]:
+                break
 
-        type_a = shape_types[shape_a]
+            triple = triangle_pairs[i]
+            shape_a = triple[0]  # Mesh or heightfield shape
+            shape_b = triple[1]  # Convex shape
+            tri_idx = triple[2]
 
-        if type_a == GeoType.HFIELD:
-            # Heightfield triangle
-            hfd = heightfield_data[shape_heightfield_index[shape_a]]
-            X_ws_a = shape_transform[shape_a]
-            shape_data_a, v0_world = get_triangle_shape_from_heightfield(hfd, heightfield_elevations, X_ws_a, tri_idx)
-        else:
-            # Mesh triangle (mesh_id already validated by midphase)
-            mesh_id_a = shape_source[shape_a]
-            scale_data_a = shape_data[shape_a]
-            mesh_scale_a = wp.vec3(scale_data_a[0], scale_data_a[1], scale_data_a[2])
-            X_ws_a = shape_transform[shape_a]
-            shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
+            type_a = shape_types[shape_a]
 
-        # Extract shape B data
-        pos_b, quat_b, shape_data_b, _scale_b, margin_offset_b = extract_shape_data(
-            shape_b,
-            shape_transform,
-            shape_types,
-            shape_data,
-            shape_source,
-        )
-        if shape_data_b.shape_type == GeoType.CONVEX_MESH:
-            # MPR/GJK need an interior seed. A hull's AABB center can lie
-            # outside it and flip the contact against thin triangles.
-            shape_data_b.center = shape_interior_point[shape_b]
+            if wp.static(enable_heightfields):
+                if type_a == GeoType.HFIELD:
+                    # Heightfield triangle
+                    hfd = heightfield_data[shape_heightfield_index[shape_a]]
+                    X_ws_a = shape_transform[shape_a]
+                    shape_data_a, v0_world = get_triangle_shape_from_heightfield(
+                        hfd, heightfield_elevations, X_ws_a, tri_idx
+                    )
+                else:
+                    # Mesh triangle (mesh_id already validated by midphase)
+                    mesh_id_a = shape_source[shape_a]
+                    scale_data_a = shape_data[shape_a]
+                    mesh_scale_a = wp.vec3(scale_data_a[0], scale_data_a[1], scale_data_a[2])
+                    X_ws_a = shape_transform[shape_a]
+                    shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
 
-        # Triangle position is vertex A in world space.
-        # For heightfield prisms, edges are in heightfield-local space
-        # so we pass the heightfield rotation to let MPR/GJK work in
-        # that frame (where -Z is always the down axis).
-        pos_a = v0_world
-        if type_a == GeoType.HFIELD:
-            quat_a = wp.transform_get_rotation(shape_transform[shape_a])
-        else:
+            else:
+                # Mesh triangle (mesh_id already validated by midphase)
+                mesh_id_a = shape_source[shape_a]
+                scale_data_a = shape_data[shape_a]
+                mesh_scale_a = wp.vec3(scale_data_a[0], scale_data_a[1], scale_data_a[2])
+                X_ws_a = shape_transform[shape_a]
+                shape_data_a, v0_world = get_triangle_shape_from_mesh(mesh_id_a, mesh_scale_a, X_ws_a, tri_idx)
+
+            # Extract shape B data
+            pos_b, quat_b, shape_data_b, _scale_b, margin_offset_b = extract_shape_data(
+                shape_b,
+                shape_transform,
+                shape_types,
+                shape_data,
+                shape_source,
+            )
+            if shape_data_b.shape_type == GeoType.CONVEX_MESH:
+                # MPR/GJK need an interior seed. A hull's AABB center can lie
+                # outside it and flip the contact against thin triangles.
+                shape_data_b.center = shape_interior_point[shape_b]
+
+            # Triangle position is vertex A in world space.
+            # For heightfield prisms, edges are in heightfield-local space
+            # so we pass the heightfield rotation to let MPR/GJK work in
+            # that frame (where -Z is always the down axis).
+            pos_a = v0_world
             quat_a = wp.quat_identity()
+            is_heightfield = False
+            if wp.static(enable_heightfields):
+                is_heightfield = type_a == GeoType.HFIELD
+                if is_heightfield:
+                    quat_a = wp.transform_get_rotation(shape_transform[shape_a])
 
-        # Mesh triangles were back-face culled in the midphase against an
-        # interior point of the convex shape. TRIANGLE_PRISM (heightfields)
-        # stays one-sided through its extruded support function.
+            # Mesh triangles were back-face culled in the midphase against an
+            # interior point of the convex shape. TRIANGLE_PRISM (heightfields)
+            # stays one-sided through its extruded support function.
 
-        # Extract margin offset for shape A (signed distance padding)
-        margin_offset_a = shape_data[shape_a][3]
+            # Extract margin offset for shape A (signed distance padding)
+            margin_offset_a = shape_data[shape_a][3]
 
-        # Use additive per-shape contact gap for detection threshold
-        gap_a = shape_gap[shape_a]
-        gap_b = shape_gap[shape_b]
-        gap_sum = gap_a + gap_b
+            # Use additive per-shape contact gap for detection threshold
+            gap_a = shape_gap[shape_a]
+            gap_b = shape_gap[shape_b]
+            gap_sum = gap_a + gap_b
 
-        # Heightfields use extruded triangle prisms to keep contacts one-sided near
-        # cell boundaries, so their sphere contacts must retain the generic path.
-        if shape_data_b.shape_type == GeoType.SPHERE and type_a != GeoType.HFIELD:
-            tri_a = pos_a
-            tri_b = pos_a + shape_data_a.scale
-            tri_c = pos_a + shape_data_a.auxiliary
-            surface_normal = wp.cross(tri_b - tri_a, tri_c - tri_a)
-            normal_length_sq = wp.length_sq(surface_normal)
-            closest = closest_point_on_triangle(pos_b, tri_a, tri_b, tri_c)
-            sphere_radius = shape_data_b.scale[0]
+            # Heightfields use extruded triangle prisms to keep contacts one-sided near
+            # cell boundaries, so their sphere contacts must retain the generic path.
+            if shape_data_b.shape_type == GeoType.SPHERE and not is_heightfield:
+                tri_a = pos_a
+                tri_b = pos_a + shape_data_a.scale
+                tri_c = pos_a + shape_data_a.auxiliary
+                surface_normal = wp.cross(tri_b - tri_a, tri_c - tri_a)
+                normal_length_sq = wp.length_sq(surface_normal)
+                closest = closest_point_on_triangle(pos_b, tri_a, tri_b, tri_c)
+                sphere_radius = shape_data_b.scale[0]
 
-            contact_distance, contact_position, contact_normal = collide_sphere_sphere(
-                closest, 0.0, pos_b, sphere_radius
+                contact_distance, contact_position, contact_normal = collide_sphere_sphere(
+                    closest, 0.0, pos_b, sphere_radius
+                )
+                if wp.length_sq(pos_b - closest) < 1.0e-24 and normal_length_sq > 1.0e-24:
+                    contact_normal = surface_normal / wp.sqrt(normal_length_sq)
+                    contact_position = pos_b - 0.5 * sphere_radius * contact_normal
+
+                if contact_distance < gap_sum + margin_offset_a + margin_offset_b:
+                    contact_data = ContactData()
+                    contact_data.contact_point_center = contact_position
+                    contact_data.contact_normal_a_to_b = contact_normal
+                    contact_data.contact_distance = contact_distance
+                    contact_data.radius_eff_a = 0.0
+                    contact_data.radius_eff_b = sphere_radius
+                    contact_data.margin_a = margin_offset_a
+                    contact_data.margin_b = margin_offset_b
+                    contact_data.shape_a = shape_a
+                    contact_data.shape_b = shape_b
+                    contact_data.gap_sum = gap_sum
+                    contact_data.sort_sub_key = (tri_idx << 1) | 1
+                    write_contact_to_reducer(contact_data, reducer_data, -1)
+                continue
+
+            data_provider = AcceleratedSupportMapDataProvider()
+            data_provider.shape_support_data = shape_support_data
+            data_provider.support_neighbors = support_neighbors
+            data_provider.support_lut = support_lut
+            data_provider.support_vertex_offsets = support_vertex_offsets
+            if wp.static(enable_heightfields):
+                if type_a == GeoType.HFIELD and wp.static(
+                    create_heightfield_recovery(support_map_accelerated, write_contact_to_reducer)
+                )(
+                    shape_data_a,
+                    shape_data_b,
+                    hfd,
+                    heightfield_elevations,
+                    X_ws_a,
+                    pos_a,
+                    pos_b,
+                    quat_b,
+                    triple,
+                    heightfield_recovery[triangle_pair_indices[i]],
+                    margin_offset_a,
+                    margin_offset_b,
+                    gap_sum,
+                    data_provider,
+                    reducer_data,
+                ):
+                    continue
+            wp.static(
+                create_compute_gjk_mpr_contacts(
+                    write_contact_to_reducer,
+                    support_func=support_map_accelerated,
+                    use_precomputed_center=True,
+                    penetration_refiner=penetration_refiner,
+                )
+            )(
+                shape_data_a,
+                shape_data_b,
+                quat_a,
+                quat_b,
+                pos_a,
+                pos_b,
+                gap_sum,
+                shape_a,
+                shape_b,
+                margin_offset_a,
+                margin_offset_b,
+                data_provider,
+                reducer_data,
+                (tri_idx << 1) | 1,
             )
-            if wp.length_sq(pos_b - closest) < 1.0e-24 and normal_length_sq > 1.0e-24:
-                contact_normal = surface_normal / wp.sqrt(normal_length_sq)
-                contact_position = pos_b - 0.5 * sphere_radius * contact_normal
 
-            if contact_distance < gap_sum + margin_offset_a + margin_offset_b:
-                contact_data = ContactData()
-                contact_data.contact_point_center = contact_position
-                contact_data.contact_normal_a_to_b = contact_normal
-                contact_data.contact_distance = contact_distance
-                contact_data.radius_eff_a = 0.0
-                contact_data.radius_eff_b = sphere_radius
-                contact_data.margin_a = margin_offset_a
-                contact_data.margin_b = margin_offset_b
-                contact_data.shape_a = shape_a
-                contact_data.shape_b = shape_b
-                contact_data.gap_sum = gap_sum
-                contact_data.sort_sub_key = (tri_idx << 1) | 1
-                write_contact_to_reducer(contact_data, reducer_data, -1)
-            continue
-
-        data_provider = AcceleratedSupportMapDataProvider()
-        data_provider.shape_support_data = shape_support_data
-        data_provider.support_neighbors = support_neighbors
-        data_provider.support_lut = support_lut
-        data_provider.support_vertex_offsets = support_vertex_offsets
-        wp.static(
-            create_compute_gjk_mpr_contacts(
-                write_contact_to_reducer,
-                support_func=support_map_accelerated,
-                use_precomputed_center=True,
-                penetration_refiner=create_triangle_prism_penetration_refiner(support_map_accelerated),
-            )
-        )(
-            shape_data_a,
-            shape_data_b,
-            quat_a,
-            quat_b,
-            pos_a,
-            pos_b,
-            gap_sum,
-            shape_a,
-            shape_b,
-            margin_offset_a,
-            margin_offset_b,
-            data_provider,
-            reducer_data,
-            (tri_idx << 1) | 1,
-        )
+    return mesh_triangle_contacts_to_reducer_kernel

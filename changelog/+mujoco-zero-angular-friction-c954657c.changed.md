@@ -1,0 +1,1 @@
+Drop trailing zero torsional and rolling friction rows from `SolverMuJoCo` Newton contacts. The reduced `condim` can change the pyramidal normal response. To retain a row that relied on MuJoCo's minimum friction, set its coefficient to `1e-5`.

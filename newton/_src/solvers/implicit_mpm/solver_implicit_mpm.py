@@ -1055,7 +1055,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Type of grid to use.
 
         A capacity-bounded ``"sparse"`` grid is rebuilt in place. Dense grids
-        read dynamic bounds on the host.
+        read dynamic bounds on the host. A fixed CUDA grid takes its bounds
+        from active particles at construction and requires at least one.
+        Activate all particles that may wake before constructing the solver.
         """
         grid_padding: int = 0
         """Number of empty cells to add around particles when allocating the grid."""
@@ -2296,9 +2298,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self, world_mask: wp.array[wp.bool] | None
     ) -> tuple[fem.SpacePartition | None, fem.SpacePartition | None]:
         reset_partitions = []
-        for name, field, scratch_field in (
-            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field),
-            ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field),
+        # Only grid and smoothed stress warm starts read a grid-backed stress field.
+        stress_field_read = self._stress_warmstart in ("grid", "smoothed")
+        for name, field, scratch_field, field_read in (
+            # Rebuildable sparse grids read keyed impulses instead of this field, but on a
+            # shared grid those keys carry no world either, so grid impulses always block.
+            ("ws_impulse_field", self._last_step_data.ws_impulse_field, self._scratchpad.impulse_field, True),
+            ("ws_stress_field", self._last_step_data.ws_stress_field, self._scratchpad.stress_field, stress_field_read),
         ):
             if field is None:
                 reset_partitions.append(None)
@@ -2314,6 +2320,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 reset_partitions.append(None)
                 continue
             if self._initial_world_count > 1 and not self._separate_worlds:
+                if not field_read:
+                    # The solver never reads this field, so leaving it uncleared is safe.
+                    reset_partitions.append(None)
+                    continue
                 raise RuntimeError(
                     "Masked reset cannot selectively clear grid-backed warm starts when "
                     "Config.separate_worlds=False for a multi-world model; set separate_worlds=True or reset all worlds."
@@ -2406,7 +2416,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         particle history is reset. Particle- and grid-backed warm starts are
         cleared for selected worlds. Grid-backed warm starts cannot be
         selectively cleared on a shared multi-world grid; use
-        :attr:`Config.separate_worlds` or a full reset. A full reset clears
+        :attr:`Config.separate_worlds` or a full reset. On a shared grid, masked
+        reset is therefore refused when :attr:`Config.collider_basis` is not a
+        ``pic`` basis, or when :attr:`Config.warmstart_mode` is ``"grid"`` or
+        ``"smoothed"`` (including ``"auto"`` when it resolves to ``"grid"``)
+        and :attr:`Config.strain_basis` is not a ``pic`` basis. A full reset clears
         every warm-start field. Sparse-grid rebuild status is always cleared at
         a valid reset boundary, and the previous-collider-pose cache is
         refreshed from ``state``. When present, the final mask entry selects
@@ -3257,12 +3271,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             point_environment = self._particle_environment
         with self._timer("Allocate grid"):
             if self.grid_type == "sparse":
+                point_mask = self._update_grid_point_mask(positions, particle_flags)
                 if self._separate_worlds:
                     if self._sparse_rebuildable:
                         if self._grid_status is None:
                             self._grid_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
                             self._grid_accumulated_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
-                        point_mask = self._update_grid_point_mask(positions, particle_flags)
                         guard_cells = 3
                         capacity_kwargs = _rebuild_capacity(
                             positions,
@@ -3297,6 +3311,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                                 positions[begin * particle_range_scale : end * particle_range_scale],
                                 voxel_size,
                                 padding_voxels=padding_voxels,
+                                point_mask=point_mask[begin * particle_range_scale : end * particle_range_scale],
                             )
                             if begin != end
                             else wp.empty(0, dtype=wp.vec3i, device=positions.device)
@@ -3317,6 +3332,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                                 )
                                 cell_environment[cell_offset : cell_offset + environment_cell_count].fill_(environment)
                             cell_offset += environment_cell_count
+                        if cell_count == 0:
+                            # Exact Nanogrids require a cell even when the whole material is inactive.
+                            cell_ijk = wp.zeros(1, dtype=wp.vec3i, device=positions.device)
+                            cell_environment = wp.zeros(1, dtype=wp.int32, device=positions.device)
                         grid = fem.Nanogrid.from_environment_voxels(
                             cell_ijk,
                             cell_environment,
@@ -3326,12 +3345,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                             device=positions.device,
                         )
                 else:
-                    point_mask = None
                     if self._sparse_rebuildable:
                         if self._grid_status is None:
                             self._grid_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
                             self._grid_accumulated_status = wp.zeros(1, dtype=wp.uint32, device=positions.device)
-                        point_mask = self._update_grid_point_mask(positions, particle_flags)
                     volume = allocate_by_voxels(
                         positions,
                         voxel_size,
@@ -3348,6 +3365,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         self.check_sparse_grid_rebuild_status()
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store, rebuildable=True)
                     else:
+                        if volume.get_voxel_count() == 0:
+                            volume = wp.Volume.allocate_by_voxels(
+                                wp.zeros(1, dtype=wp.vec3i, device=positions.device), voxel_size=voxel_size
+                            )
                         grid = fem.Nanogrid(volume, temporary_store=temporary_store)
             else:
                 # Compute bounds and transfer to host
@@ -3378,12 +3399,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     wp.copy(src=max_dev, dest=max_host)
                     wp.synchronize_stream()
                     bbox_min, bbox_max = min_host.numpy(), max_host.numpy()
+                    empty = np.any(bbox_min > bbox_max)
+                    if empty and self.grid_type == "fixed":
+                        raise ValueError("A fixed CUDA grid needs active particles to establish its initial bounds.")
                 else:
                     bbox_min, bbox_max = np.min(positions.numpy(), axis=0), np.max(positions.numpy(), axis=0)
+                    empty = self.grid_type == "dense" and not np.any(
+                        particle_flags.numpy() & int(newton.ParticleFlags.ACTIVE)
+                    )
 
-                # Round to nearest voxel
-                grid_min = np.floor(bbox_min / voxel_size) - padding_voxels
-                grid_max = np.ceil(bbox_max / voxel_size) + padding_voxels
+                # An empty active set has no bounding box. Keep one valid voxel.
+                if empty:
+                    grid_min, grid_max = np.zeros(3), np.ones(3)
+                else:
+                    grid_min = np.floor(bbox_min / voxel_size) - padding_voxels
+                    grid_max = np.ceil(bbox_max / voxel_size) + padding_voxels
 
                 grid = fem.Grid3D(
                     bounds_lo=wp.vec3(grid_min * voxel_size),
@@ -3460,6 +3490,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             max_side_count=0,
             temporary_store=self.temporary_store,
         )
+        if partition.cell_count() == 0:
+            # Warp 1.20 needs a nonempty node partition even with no particles (NVIDIA/warp#2588).
+            active_cells[:1].fill_(1)
+            partition.rebuild(active_cells, temporary_store=self.temporary_store)
         active_cells.release()
 
         return partition
@@ -3641,7 +3675,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         positions: wp.array,
         particle_environment: wp.array | None,
     ):
-        """Bin particle centers to the cells containing them; particles outside every cell are left unbinned."""
+        """Bin active particle centers to the cells containing them."""
 
         cell_lookup = domain.element_partition_lookup
         cell_coordinates = domain.element_coordinates
@@ -3653,18 +3687,22 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             domain_index_arg_value: domain.ElementIndexArg,
             positions: wp.array[wp.vec3],
             particle_environment: wp.array[int],
+            particle_flags: wp.array[int],
             cell_index: wp.array[fem.ElementIndex],
             cell_coords: wp.array[fem.Coords],
         ):
             p = wp.tid()
+            cell_index[p] = fem.NULL_ELEMENT_INDEX
+            cell_coords[p] = fem.Coords(fem.OUTSIDE)
+            if (particle_flags[p] & newton.ParticleFlags.ACTIVE) == 0:
+                return
+
             domain_arg = domain.DomainArg(cell_arg_value, domain_index_arg_value)
             if wp.static(separate_worlds):
                 sample = cell_lookup(domain_arg, positions[p], int(particle_environment[p]))
             else:
                 sample = cell_lookup(domain_arg, positions[p])
 
-            cell_index[p] = fem.NULL_ELEMENT_INDEX
-            cell_coords[p] = fem.Coords(fem.OUTSIDE)
             if sample.element_index != fem.NULL_ELEMENT_INDEX:
                 # Grid lookups clamp outside points to boundary cells, where coordinates extrapolate.
                 coords = cell_coordinates(cell_arg_value, sample.element_index, positions[p])
@@ -3683,6 +3721,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 domain.element_index_arg_value(device=device),
                 positions,
                 particle_environment,
+                self._mpm_model.particle_flags,
             ],
             outputs=[cell_indices, cell_coords],
             device=device,
@@ -3715,12 +3754,16 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             positions: wp.array[wp.vec3],
             particle_radius: wp.array[float],
             particle_environment: wp.array[int],
+            particle_flags: wp.array[int],
             voxel_size: float,
             cell_index: wp.array2d[fem.ElementIndex],
             cell_coords: wp.array2d[fem.Coords],
             cell_fractions: wp.array2d[float],
         ):
             p = wp.tid()
+            if (particle_flags[p] & newton.ParticleFlags.ACTIVE) == 0:
+                return
+
             domain_arg = domain.DomainArg(cell_arg_value, domain_index_arg_value)
             center = positions[p]
 
@@ -3814,6 +3857,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 positions,
                 particle_radius,
                 particle_environment,
+                self._mpm_model.particle_flags,
                 voxel_size,
                 cell_indices,
                 cell_coords,

@@ -243,44 +243,11 @@ core edits remain authoritative through inertia updates and solver reconstructio
 gains are not automatically retuned. Other solvers can use the resolved core
 values, but do not resolve MJCF ``springdamper`` themselves.
 
-.. deprecated:: 1.8
-
-    Use :attr:`~newton.Model.joint_stiffness` instead of
-    ``model.mujoco.dof_passive_stiffness``. The old name remains a warning
-    alias to the same DOF-sized array for at least one minor release.
-    Reads and writes through this alias emit a ``NewtonDeprecationWarning``.
-    In-place updates affect the core array directly.
-
-Legacy ``mujoco:dof_passive_stiffness`` and ``mujoco:dof_springref``
-custom-attribute inputs remain accepted by registered builders but are also
-deprecated since Newton 1.8. Finalization converts explicit programmatic inputs
-once into the core arrays and emits a ``NewtonDeprecationWarning``.
-Ordinary MJCF and USD spring imports populate the core arrays without these
-deprecation warnings. For a legacy stiffness
-input without ``springref``, the default is zero in MuJoCo coordinates
-(``rest_q = -ref``), unless a core rest coordinate is already configured.
-An explicit ``rest_q=0.0`` also takes precedence over that default; use
-``rest_q=None`` to leave it unspecified. Conflicting explicitly configured
-core rest coordinates and authored legacy rest values raise an error.
-
-Runtime ``model.mujoco.dof_springref`` is deprecated since Newton 1.8. When the
-model has no joints with more coordinates than DOFs (free, ball, distance, or
-rod) and no nonzero ``mujoco:dof_ref`` at finalization, the DOF and coordinate
-layouts coincide and ``springref`` equals ``rest_q``, so the old name remains a
-warning alias to :attr:`~newton.Model.joint_rest_q` for at least one minor
-release. The alias
-tracks ``rest_q``, so it no longer reports the absolute spring reference if
-``dof_ref`` is edited later. For other models the old name does not exist.
-Replace runtime accesses with ``joint_rest_q``, subtract ``ref`` from legacy
-values, and index by :attr:`~newton.Model.joint_q_start`.
-
 To change a spring at runtime, edit :attr:`~newton.Model.joint_stiffness`
 or :attr:`~newton.Model.joint_rest_q` and notify the solver with
 :attr:`~newton.ModelFlags.JOINT_DOF_PROPERTIES`. Subsequent ``dof_ref``
 changes leave the Newton rest coordinate fixed and export
-``qpos_spring = joint_rest_q + ref``, regardless of whether the spring was
-authored through core fields, legacy builder inputs, MJCF, or USD. This replaces
-the legacy rule that kept the absolute MuJoCo spring reference fixed.
+``qpos_spring = joint_rest_q + ref``, however the spring was authored.
 
 BALL rest quaternions are transformed from the child joint frame to MuJoCo's
 body frame. A :attr:`~newton.ModelFlags.JOINT_PROPERTIES` notification refreshes
@@ -365,15 +332,6 @@ tendon wrap anchors. Only ``SPHERE``, ``CAPSULE``, ``CYLINDER``, and
 back to ``SPHERE``. MuJoCo ignores the third size component of a cylinder
 site, so the MJCF importer sets ``scale[2]`` (Newton's barrel radius) of
 cylinder sites to ``0.0``.
-
-.. deprecated:: 1.8
-
-    The ``mujoco:site_size_is_display`` shape attribute is no longer populated
-    by the MJCF importer. Passing it to :meth:`~newton.ModelBuilder.add_site`
-    emits a ``NewtonDeprecationWarning``; if it is ``True``, ``scale[2]`` of a
-    cylinder site is set to ``0.0``. Remove the attribute, and set ``scale[2]``
-    to ``0.0`` directly where it was ``True``. The attribute will be removed in
-    a future release.
 
 Several Newton collision features — for example non-convex trimesh,
 SDF-based contacts, and hydroelastic contacts — are not part of the
@@ -527,6 +485,18 @@ takes precedence over mode inference from ``mjc:solref``. The
 the shape. Selecting raw mode (``1``) requires a per-collider ``mjc:solref``
 value. With the selector omitted, an authored ``mjc:solref`` selects raw mode
 and other colliders use mode ``2``.
+
+MJCF and USD import do not derive ``shape_material_ke`` /
+``shape_material_kd`` from the ``solref`` of a ``SOLREF_MODE_RAW`` shape.
+``solref`` gives per-unit-mass gains with no single force-space equivalent, so
+these shapes keep the material or builder values. Author force-space gains
+explicitly (for example ``newton:contactStiffness`` and
+``newton:contactDamping`` on the bound material) for solvers that read them,
+such as :class:`~newton.solvers.SolverVBD`. A USD collider that is not in raw
+mode (``mujoco.solref_mode`` is not registered, or the collider selects another
+mode explicitly) still gets ke/kd from an authored ``mjc:solref`` through the
+legacy conversion, because :class:`~newton.solvers.SolverMuJoCo` then reads
+them.
 
 .. _mujoco-hydroelastic-patch-response:
 
@@ -1104,7 +1074,7 @@ flexes, because MuJoCo builds the flexes from the first world.
 To control a flex directly, use ``add_flex`` from
 :doc:`newton.solvers.mujoco </api/newton_solvers_mujoco>` on existing Newton
 tetrahedra, triangles, or springs. Each call creates a separate flex, so
-elements with different materials no longer need to be averaged. It also
+elements with different materials need not be averaged. It also
 exposes MuJoCo-only settings such as 2D bending (``elastic2d``),
 self-collision, edge equality constraints (``edgeequality``), and per-flex
 contact parameters. Settings left as ``None`` are
@@ -1345,12 +1315,12 @@ same three-phase cycle:
 
 1. **Push Newton → MuJoCo.** ``SolverMuJoCo._apply_mjc_control`` and
    ``SolverMuJoCo._update_mjc_data`` transfer the Newton ``State``
-   and ``Control`` inputs to MuJoCo's working data. When
+   and ``Control`` inputs to MuJoCo's working data. On MuJoCo Warp,
+   ``SolverMuJoCo._push_inputs_to_mjwarp`` does both in one launch unless
+   sleeping, particles, mocap geoms, or ``update_data_interval`` need the
+   separate launches. When
    ``use_mujoco_contacts=False``, Newton-side contacts are also
-   converted before the integrator runs. The joint-state re-sync
-   frequency can be controlled via the deprecated
-   ``update_data_interval`` kwarg; it will be removed and the joint state
-   will then be synchronized on every step.
+   converted before the integrator runs.
 2. **Integrate.** ``mujoco_warp`` steps the MuJoCo model forward by ``dt``.
 3. **Pull MuJoCo → Newton.** ``SolverMuJoCo._update_newton_state``
    populates the output ``State`` from the integrated MuJoCo data.
@@ -1409,7 +1379,7 @@ individual dynamics timestep. Speculative constraints can consume additional
 constraint rows, so check contact and constraint capacities for the scene.
 
 Push, pull, and contact export are implemented by
-``SolverMuJoCo._apply_mjc_control``, ``SolverMuJoCo._update_newton_state``,
+``SolverMuJoCo._push_inputs_to_mjwarp``, ``SolverMuJoCo._apply_mjc_control``, ``SolverMuJoCo._update_newton_state``,
 and ``SolverMuJoCo._populate_contact_observables``. The MuJoCo Warp path uses kernels
 from :github:`newton/_src/solvers/mujoco/kernels.py` — see
 `Code pointers`_ for the full anchor list.
@@ -1656,12 +1626,7 @@ Geom ``condim`` maps to :attr:`~newton.ModelBuilder.ShapeConfig.friction_mode`:
 ``NONE``, ``SLIDING``, ``SLIDING_TORSIONAL``, and ``SLIDING_TORSIONAL_ROLLING``,
 and the solver converts the modes back. USD ``mjc:condim`` maps through
 :class:`~newton.usd.SchemaResolverMjc`, or through the registered MuJoCo
-custom attributes. The ``mujoco:condim`` custom attribute is deprecated:
-per-shape values set in code override the friction mode at
-:meth:`~newton.ModelBuilder.finalize` with a deprecation warning, a changed
-default applies to shapes left at ``SLIDING``, and
-``model.mujoco.condim`` is a copy of the friction modes; values written to it
-are applied when it is next read or a solver is constructed.
+custom attributes.
 
 ``SLIDING_ROLLING`` has no ``condim``. Its geom gets ``condim`` 6 and MuJoCo's
 minimum torsional coefficient of 1e-5 in place of ``mu_torsional``.
@@ -1675,12 +1640,15 @@ that shape's mode does not enable torsional friction. To avoid this, set
 ``use_mujoco_contacts=False``, where a contact has torsional friction only if
 one of its shapes enables it.
 
-With ``use_mujoco_contacts=False``, a contact whose sliding friction is zero,
-and whose enabled torsional and rolling friction are zero too, gets ``condim``
-1 for either cone and every ``solref_mode``. The solver checks the resolved
-coefficients before MuJoCo's minimum of 1e-5 is applied. Any positive
-per-contact friction scale leaves zero sliding friction at zero, and positive
-coefficients retain their friction rows even at or below the minimum.
+With ``use_mujoco_contacts=False``, the solver drops trailing friction rows
+for either cone and every ``solref_mode``. Zero rolling friction reduces
+``condim`` from 6 to 4, zero torsional friction reduces 4 to 3, and zero
+sliding friction reduces 3 to 1. These reductions apply in order, so positive
+rolling friction still requires ``condim`` 6 even without torsion. The solver
+checks the resolved coefficients before applying MuJoCo's minimum of 1e-5.
+Any positive per-contact friction scale leaves zero sliding friction at zero.
+The pyramidal force-space normal gain uses the reduced ``condim``, which can
+change the normal response.
 
 
 Unsupported MuJoCo features
@@ -1893,11 +1861,9 @@ constant through each step. For revolute, prismatic, ball, and free roots, and
 for D6 roots with at most one angular axis, this is the same as keeping the
 pushed joint velocities. A D6 root with two or three angular axes instead keeps
 its body angular velocity, so its joint velocities drift within a step, by
-about ω²·Δt for angular speed ω. Between sparse pushes (the deprecated
-``update_data_interval > 1``), such a root coasts at constant body angular
-velocity rather than at constant joint velocities. Newton still returns the
-prescribed state, and each push resets the drift, but contacts and dynamic
-descendants see the motion MuJoCo integrates.
+about ω²·Δt for angular speed ω. Newton still returns the prescribed state,
+and each push resets the drift, but contacts and dynamic descendants see the
+motion MuJoCo integrates.
 
 The weld is resolved by MuJoCo's constraint solver, so dynamic bodies attached
 to a kinematic root by joints follow fixed-base dynamics only as closely as
@@ -2039,7 +2005,7 @@ API and subject to change.
   ``State``) → MuJoCo ``mjModel`` / ``mjData`` (orchestrator).
 - ``SolverMuJoCo._init_pairs`` / ``_init_actuators`` / ``_init_tendons`` —
   category-specific parsers that consume the MuJoCo custom attributes.
-- ``SolverMuJoCo._apply_mjc_control``,
+- ``SolverMuJoCo._push_inputs_to_mjwarp``, ``SolverMuJoCo._apply_mjc_control``,
   ``SolverMuJoCo._update_mjc_data``, and
   ``SolverMuJoCo._update_newton_state`` — per-step control, data, and
   state sync between Newton and MuJoCo.
