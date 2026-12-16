@@ -1328,7 +1328,6 @@ def create_narrow_phase_kernel_gjk_mpr(
     post_process_contact: Any = None,
     speculative: bool = False,
     _dense_query_packing: bool = False,
-    _skip_warp_shared_pairs: bool = False,
 ):
     """
     Create a GJK/MPR narrow phase kernel for complex convex shape collisions.
@@ -1347,8 +1346,6 @@ def create_narrow_phase_kernel_gjk_mpr(
     _module = f"narrow_phase_gjk_mpr_{external_aabb}_{speculative}_{writer_func.__name__}_{_sf}_{_ppc}"
     if _dense_query_packing:
         _module += "_dense"
-    if _skip_warp_shared_pairs:
-        _module += "_unshared"
     accelerated_support = support_func in (support_map_accelerated, support_map_lean_accelerated)
     provider_type = AcceleratedSupportMapDataProvider if accelerated_support else SupportMapDataProvider
 
@@ -1374,13 +1371,14 @@ def create_narrow_phase_kernel_gjk_mpr(
         shape_collision_aabb_upper: wp.array[wp.vec3],
         writer_data: Any,
         total_num_threads: int,
+        skip_warp_shared_pairs: bool,
     ):
         """
         GJK/MPR collision detection for complex convex pairs.
 
         Pairs are pre-filtered (no meshes, no hydroelastic, no simple
         primitives) and pre-sorted by shape type. With
-        ``_skip_warp_shared_pairs``, the warp-per-pair kernel solves the pairs
+        ``skip_warp_shared_pairs``, the warp-per-pair kernel solves the pairs
         selected by :func:`_warp_shared_pair` instead.
         """
         tid = wp.tid()
@@ -1424,7 +1422,7 @@ def create_narrow_phase_kernel_gjk_mpr(
 
             type_a = shape_types[shape_a]
             type_b = shape_types[shape_b]
-            if wp.static(_skip_warp_shared_pairs):
+            if skip_warp_shared_pairs:
                 if _warp_shared_pair(shape_a, shape_b, shape_types, shape_source):
                     continue
 
@@ -3558,7 +3556,6 @@ class NarrowPhase:
                 support_func=support_map_lean_accelerated if convex_support_acceleration else support_map_lean,
                 post_process_contact=post_process_minkowski_only,
                 speculative=speculative,
-                _skip_warp_shared_pairs=self._warp_convex_pairs,
                 _dense_query_packing=(
                     device_obj.is_cuda
                     and has_generic_convex_pairs
@@ -3575,7 +3572,6 @@ class NarrowPhase:
                 contact_func,
                 support_func=support_map_accelerated if convex_support_acceleration else support_map,
                 speculative=speculative,
-                _skip_warp_shared_pairs=self._warp_convex_pairs,
             )
 
         if self.split_gjk_mpr or self._warp_convex_pairs:
@@ -4101,6 +4097,7 @@ class NarrowPhase:
                             shape_collision_aabb_upper,
                             writer_data,
                             self.total_num_threads,
+                            self._warp_convex_pairs,
                         ],
                         device=device,
                         block_dim=self.block_dim,
