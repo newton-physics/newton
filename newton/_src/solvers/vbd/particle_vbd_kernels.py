@@ -577,7 +577,8 @@ def update_bending_plasticity(
     i, j = edges[edge, 0], edges[edge, 1]
     if (owned and not owned[edge]) or i < 0 or j < 0 or bending_properties[edge, 0] <= 0.0:
         return
-    if not wp.isfinite(yield_angle[edge]):
+    threshold = yield_angle[edge]
+    if not wp.isfinite(threshold) or threshold < 0.0:
         return
 
     k, l = edges[edge, 2], edges[edge, 3]
@@ -592,7 +593,7 @@ def update_bending_plasticity(
     theta = wp.atan2(wp.dot(wp.cross(n0, n1), e), wp.dot(n0, n1))
     elastic_angle = _wrap_bending_angle(theta - effective_rest_angle[edge])
     # Keep the yield-sized elastic curvature, which provides unloading springback.
-    increment = elastic_angle - wp.clamp(elastic_angle, -yield_angle[edge], yield_angle[edge])
+    increment = elastic_angle - wp.clamp(elastic_angle, -threshold, threshold)
     if wp.abs(increment) > 1.0e-7:
         plastic_angle_out[edge] = plastic_angle + increment
 

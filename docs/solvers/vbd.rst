@@ -241,7 +241,7 @@ author per-edge yield angles in radians, and enable the mode at construction:
     builder.custom_attributes["vbd:edge_bending_yield_angle"].values = {
         edge: yield_angle for edge, yield_angle in enumerate(yield_angles)
     }
-    builder.color()
+    builder.color(include_bending=True)
     model = builder.finalize()
     solver = newton.solvers.SolverVBD(
         model, particle_enable_bending_plasticity=True
@@ -251,6 +251,9 @@ author per-edge yield angles in radians, and enable the mode at construction:
 An edge's yield angle limits its elastic angular deviation; zero gives no
 elastic springback, and the default infinity retains elastic behavior. Scale
 angles with the rest mesh's dual widths to model a fixed yield curvature.
+The solver rejects negative and NaN thresholds at construction. If a runtime
+edit sets such a value, the edge retains its plastic offset until a finite,
+nonnegative threshold is restored.
 After each timestep, excess bending is retained in
 ``state_out.vbd.edge_plastic_angle``. Subsequent steps use the model's original
 ``edge_rest_angle`` plus this state-local offset. The model is never deformed

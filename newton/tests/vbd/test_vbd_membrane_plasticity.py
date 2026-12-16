@@ -274,6 +274,15 @@ def test_vbd_membrane_plasticity_multiworld(test, device):
             np.testing.assert_allclose(state.vbd.tri_membrane_plastic_metric.numpy(), metrics, atol=2.0e-6, rtol=0.0)
             np.testing.assert_array_equal(state.particle_q.numpy(), expected_positions)
 
+    # A rejected reset must leave both particle fields intact.
+    state.particle_qd.fill_(wp.vec3(1.0, 0.0, 0.0))
+    velocities = state.particle_qd.numpy().copy()
+    state.vbd.tri_membrane_plastic_metric = None
+    with test.assertRaisesRegex(ValueError, "State history"):
+        solver.reset(state)
+    np.testing.assert_array_equal(state.particle_q.numpy(), expected_positions)
+    np.testing.assert_array_equal(state.particle_qd.numpy(), velocities)
+
 
 def test_vbd_membrane_plasticity_coupled_history(test, device):
     """Update VBD history and preserve XPBD-owned and unowned history through stepping and masked reset."""

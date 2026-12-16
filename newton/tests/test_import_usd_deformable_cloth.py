@@ -82,7 +82,7 @@ class TestUSDDeformableCloth(unittest.TestCase):
         histories = []
         creases = []
         for builder in (imported, authored):
-            builder.color()
+            builder.color(include_bending=True)
             model = builder.finalize(device="cpu")
             np.testing.assert_allclose(model.vbd.tri_membrane_yield_strain.numpy(), 0.02)
             np.testing.assert_allclose(model.vbd.tri_membrane_plastic_stretch_bounds.numpy(), [(0.8, 1.1)] * 2)
