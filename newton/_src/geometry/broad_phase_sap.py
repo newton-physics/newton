@@ -536,7 +536,7 @@ class BroadPhaseSAP:
         self,
         shape_world: wp.array[wp.int32] | np.ndarray,
         shape_flags: wp.array[wp.int32] | np.ndarray | None = None,
-        sweep_thread_count_multiplier: int = 5,
+        sweep_thread_count_multiplier: int | None = None,
         sort_type: SAPSortMode = "segmented",
         tile_block_dim: int | None = None,
         device: Devicelike | None = None,
@@ -549,7 +549,8 @@ class BroadPhaseSAP:
             shape_flags: Optional array of shape flags (numpy or warp array). If provided,
                 only shapes with the COLLIDE_SHAPES flag will be included in collision checks.
                 This efficiently filters out visual-only shapes.
-            sweep_thread_count_multiplier: Multiplier for number of threads used in sweep phase
+            sweep_thread_count_multiplier: Sweep threads per padded shape slot. By default,
+                use five on CPU and up to 32 on CUDA depending on grid size and device capacity.
             sort_type: SAP sort mode. Use ``"segmented"`` (default) for general
                 segmented sorting; a single segment uses equivalent ordinary radix sorting.
                 Use ``"tile"`` for tile-based
@@ -561,7 +562,6 @@ class BroadPhaseSAP:
             device: Device to store the precomputed arrays on. If None, uses CPU for numpy
                 arrays or the device of the input warp array.
         """
-        self.sweep_thread_count_multiplier = sweep_thread_count_multiplier
         self.sort_type = _normalize_sort_mode(sort_type)
         self.tile_block_dim_override = tile_block_dim  # Store user override if provided
 
@@ -646,9 +646,19 @@ class BroadPhaseSAP:
 
             self.tile_sort_kernel = _create_tile_sort_kernel(self.tile_size)
 
-        # Allocate 1D arrays for per-world SAP data
-        # Note: projection_lower and sort_index need 2x space for radix-sort scratch memory
         total_elements = int(self.world_count * self.max_shapes_per_world)
+        if sweep_thread_count_multiplier is None:
+            sweep_thread_count_multiplier = 5
+            sweep_device = wp.get_device(device)
+            if sweep_device.is_cuda and total_elements > 0:
+                # A small grid can still have many projected pairs per lane.
+                # Allow up to one warp per slot, tapering back to the original
+                # multiplier once the grid spans several waves of blocks.
+                target_threads = 16 * 256 * sweep_device.sm_count
+                sweep_thread_count_multiplier = max(5, min(32, target_threads // total_elements))
+        self.sweep_thread_count_multiplier = sweep_thread_count_multiplier
+
+        # Projection keys and sort indices need twice the space for radix-sort scratch.
         self.sap_projection_lower = wp.zeros(2 * total_elements, dtype=wp.float32, device=device)
         self.sap_projection_upper = wp.zeros(total_elements, dtype=wp.float32, device=device)
         self.sap_sort_index = wp.zeros(2 * total_elements, dtype=wp.int32, device=device)

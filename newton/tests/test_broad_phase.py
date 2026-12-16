@@ -279,6 +279,7 @@ class TestBroadPhase(unittest.TestCase):
                 broad_phase = BroadPhaseSAP(shape_world, sort_type="auto", device="cpu")
                 self.assertEqual(broad_phase.sort_type, expected_sort)
                 self.assertEqual(broad_phase.max_shapes_per_world, expected_stride)
+                self.assertEqual(broad_phase.sweep_thread_count_multiplier, 5)
 
     def test_sap_single_segment_uses_radix_sort(self):
         """Use ordinary radix sorting when SAP has exactly one segment."""
@@ -295,6 +296,7 @@ class TestBroadPhase(unittest.TestCase):
         broad_phase = BroadPhaseSAP(shape_world, sort_type="segmented", device=device)
         self.assertEqual(broad_phase.world_count, 1)
         self.assertTrue(broad_phase._single_segment_identity_map)
+        self.assertEqual(broad_phase.sweep_thread_count_multiplier, 32 if device.is_cuda else 5)
 
         filtered_flags = np.full(shape_count, ShapeFlags.COLLIDE_SHAPES, dtype=np.int32)
         filtered_flags[1] = 0
@@ -561,7 +563,8 @@ class TestBroadPhase(unittest.TestCase):
         candidate_pair = wp.zeros(expected_count, dtype=wp.vec2i, device=device)
         candidate_pair_count = wp.zeros(1, dtype=wp.int32, device=device)
 
-        BroadPhaseSAP(shape_world, device=device).launch(
+        # Keep this fixture on the chunked path even on GPUs with a large automatic grid.
+        BroadPhaseSAP(shape_world, sweep_thread_count_multiplier=5, device=device).launch(
             shape_lower,
             shape_upper,
             None,

@@ -1,0 +1,1 @@
+Speed up dense sweep-and-prune collision detection by gathering pre-expanded bounds in sweep order and sizing the CUDA grid for the device. This uses 24 extra bytes per padded shape slot. Pass `sweep_thread_count_multiplier=5` to `BroadPhaseSAP` for the previous fixed grid. Explicit multipliers and CPU defaults are unchanged.
