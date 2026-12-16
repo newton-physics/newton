@@ -2693,30 +2693,43 @@ See :doc:`custom_attributes` and :doc:`usd_parsing` for details.
 Deterministic Contact Ordering
 ------------------------------
 
-GPU thread scheduling is non-deterministic, so the order in which contacts are
-written to the output buffer can vary between runs.  Pass
-``deterministic=wp.DeterministicMode.RUN_TO_RUN`` to :class:`~newton.CollisionPipeline`
-(or :class:`~newton.geometry.NarrowPhase`) to guarantee a reproducible order of rigid contacts.
-Soft (particle-shape) contacts are not sorted, so their order can still vary. Omitting
-``deterministic`` inherits ``wp.config.deterministic``:
+GPU threads can write the same contacts in a different order on each run.
+This can change the order in which a solver sums their forces. To order both
+rigid and rigid-soft contacts, enable ``RUN_TO_RUN`` on
+:class:`~newton.CollisionPipeline`. Omitting ``deterministic`` inherits
+``wp.config.deterministic``.
 
 .. code-block:: python
 
     pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
-This enables two mechanisms:
+For **rigid-soft contacts**, the pipeline scans the active particle, edge and
+face candidates in a fixed order. This requires storage per candidate even
+when ``soft_contact_max`` is small. Mesh queries can produce multiple contacts
+per candidate, so the pipeline sorts their records by feature type, shape and
+feature IDs before evaluating geometry. Size ``soft_contact_max`` to hold all
+contacts. If mesh contacts overflow the buffer, the retained subset can vary
+between runs.
+
+To use the rigid-soft scan inside ``wp.capture_if()`` or ``wp.capture_while()``,
+allocate the contact buffer with ``pipeline.contacts()`` before capture and
+use Warp 1.20 or later. Warp 1.19 allocates temporary scan storage inside the
+call, which conditional CUDA graph bodies do not support.
+
+The standalone :class:`~newton.geometry.NarrowPhase` handles only rigid
+contacts. Both it and the pipeline use two mechanisms for **rigid contacts**.
 
 1. **Fingerprint tiebreaking** — each contact carries a geometry-derived
    fingerprint (triangle/edge index) that is used as a deterministic tiebreaker
    in the ``atomic_max`` contact reduction, so the reduction winner is
    independent of thread scheduling.
-2. **Radix sort** — after the narrow phase, all contact arrays are reordered by
+2. **Radix sort** — after the narrow phase, rigid contact arrays are reordered by
    a 64-bit key encoding ``(shape_a, shape_b, sub_key)`` via a radix sort +
    gather pass.
 
-The overhead is small: fingerprint storage per contact, modified packing in
-the reduction, and one radix sort + gather pass per frame.  The sort is
-fully CUDA-graph-capturable.
+Rigid contact ordering requires fingerprint storage per contact, modified
+packing in the reduction, and a radix sort and gather pass per frame.
+The sort supports CUDA graph capture.
 
 The reduction packs a 22-bit score, the 22-bit fingerprint and a 20-bit contact
 buffer index into one 64-bit value.  A contact buffer of more than 1,048,575
