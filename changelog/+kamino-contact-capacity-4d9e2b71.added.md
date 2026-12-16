@@ -1,0 +1,1 @@
+Add `SolverKamino.Config.max_contacts_per_world` to set the contact capacity of each world: `"estimate"` (default) for an estimate of the typical number of contacts of its shape pairs, `"upper_bound"` for a conservative estimate that mirrors `CollisionPipeline.rigid_contact_max`, or explicit capacities as an integer or a sequence with one entry per world.

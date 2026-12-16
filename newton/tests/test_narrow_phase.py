@@ -294,7 +294,7 @@ class _NarrowPhaseSetupMixin:
             - type: GeoType value
             - transform: (position, quaternion) tuple
             - data: scale/size as vec3, thickness as float
-            - source: mesh pointer (default 0)
+            - source: Warp mesh ID (default 0)
             - cutoff: contact margin (default 0.0)
 
         Returns:
@@ -357,7 +357,7 @@ class _NarrowPhaseSetupMixin:
             wp.array(geom_types, dtype=wp.int32),
             wp.array(geom_data, dtype=wp.vec4),
             wp.array(geom_transforms, dtype=wp.transform),
-            wp.array(geom_source, dtype=wp.uint64),
+            wp.array(geom_source, dtype=wp.handle),
             wp.array(shape_gap, dtype=wp.float32),
             wp.array(geom_collision_radius, dtype=wp.float32),
             wp.full(len(geom_list), -1, dtype=wp.int32),  # shape_sdf_index
@@ -564,7 +564,7 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             shape_types=wp.full(shape_count, int(GeoType.SPHERE), dtype=wp.int32),
             shape_data=wp.array(geom_data, dtype=wp.vec4),
             shape_transform=wp.array(transforms, dtype=wp.transform),
-            shape_source=wp.zeros(shape_count, dtype=wp.uint64),
+            shape_source=wp.zeros(shape_count, dtype=wp.handle),
             shape_sdf_index=wp.full(shape_count, -1, dtype=wp.int32),
             shape_gap=wp.zeros(shape_count, dtype=wp.float32),
             shape_collision_radius=wp.ones(shape_count, dtype=wp.float32),
@@ -1678,7 +1678,7 @@ class TestNarrowPhase(_NarrowPhaseSetupMixin, unittest.TestCase):
             ],
             dtype=wp.vec4,
         )
-        geom_source = wp.zeros(3, dtype=wp.uint64)
+        geom_source = wp.zeros(3, dtype=wp.handle)
         shape_sdf_index = wp.full(3, -1, dtype=wp.int32)
         geom_collision_radius = wp.array([1e6, 0.2, 0.2], dtype=wp.float32)
         shape_flags = wp.full(3, ShapeFlags.COLLIDE_SHAPES, dtype=wp.int32)  # Collision enabled, no hydroelastic
@@ -2315,7 +2315,7 @@ class TestBufferOverflowWarnings(unittest.TestCase):
             wp.array(geom_types, dtype=wp.int32),
             wp.array(geom_data, dtype=wp.vec4),
             wp.array(geom_transforms, dtype=wp.transform),
-            wp.array(geom_source, dtype=wp.uint64),
+            wp.array(geom_source, dtype=wp.handle),
             wp.array(shape_gap, dtype=wp.float32),
             wp.array(geom_collision_radius, dtype=wp.float32),
             wp.full(n, ShapeFlags.COLLIDE_SHAPES, dtype=wp.int32),

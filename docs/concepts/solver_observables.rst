@@ -470,6 +470,23 @@ the step, or the last stage with RK4. The solver writes observables only during 
 and :meth:`~newton.solvers.SolverMuJoCo.reset` leaves them unchanged, so zero
 them for reset worlds if a consumer reads them before the next step.
 
+MuJoCo Warp also exports ``QACC_SMOOTH``, MuJoCo's pre-constraint joint
+acceleration ``qacc_smooth`` [m/s² or rad/s²]: the acceleration from all
+forces except constraints such as contacts, joint limits, and equalities. It is
+expressed as the time derivative of :attr:`~newton.State.joint_qd` and
+evaluated at the input state of the step. For hinge and slide DOFs this is
+MuJoCo's value in Newton DOF order. DOFs of loop joints, which have no MuJoCo
+DOF, and of kinematic bodies, whose motion the user prescribes, report zero.
+Free and ball joints follow Newton's velocity convention rather than MuJoCo's:
+the linear acceleration is that of the child's center of mass, and angular
+accelerations are expressed in the joint's parent frame.
+
+``QACC_SMOOTH`` is supported only when the solver is constructed with
+``run_qacc_smooth=True``, because MuJoCo Warp otherwise skips computing
+``qacc_smooth``. RK4 evaluates it at an intermediate stage, and sleeping
+zeroes it for sleeping trees, so it is not supported with RK4 or
+``enable_sleeping=True`` either.
+
 The constants are strings, so literal names work too:
 
 .. code-block:: python
@@ -754,9 +771,7 @@ forces are not frame-averaged forces; averaging or integration requires sampling
 the relevant substeps. Contact rows may change between collision updates.
 
 Selection controls observable writes and optional diagnostic work, not calculations
-needed by the dynamics or other requested fields. MuJoCo currently keeps its post-constraint RNE
-stage enabled after its first request, so omitting those observables does not
-necessarily avoid that internal computation on subsequent steps.
+needed by the dynamics or other requested fields.
 
 Adding solver observables
 -------------------------

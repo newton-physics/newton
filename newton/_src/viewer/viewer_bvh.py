@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 @wp.kernel
 def _query_bounds(
-    resource: wp.uint64, mesh: bool, group: int, query_count: int, indices: wp.array[int], count: wp.array[int]
+    resource: wp.handle, mesh: bool, group: int, query_count: int, indices: wp.array[int], count: wp.array[int]
 ) -> None:
     query_index = wp.tid()
     # When detail is limited, give each world its own traversal and quota so
@@ -386,10 +386,10 @@ class BvhResources:
                 self._node(tree, node, label, group)
 
     def add_shape(self, tree: ModelTree, shape: int) -> None:
-        """Attach a shape-local BVH using a cached page of source pointers.
+        """Attach a shape-local BVH using a cached page of geometry source IDs.
 
-        Copy source pointers to the host only when their page is first needed;
-        mesh IDs and resource references remain cached for this Model.
+        Copy source IDs to the host the first time their page is needed.
+        Mesh IDs and resource references remain cached for this model.
         """
         source = self.source(shape)
         if source is None:

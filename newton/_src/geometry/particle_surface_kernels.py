@@ -315,7 +315,7 @@ def compute_hash_positions(
 
 @wp.kernel
 def smooth_positions_flagged(
-    grid: wp.uint64,
+    grid: wp.handle,
     positions: wp.array[wp.vec3],
     hash_positions: wp.array[wp.vec3],
     flags: wp.array[wp.int32],
@@ -1424,7 +1424,7 @@ def compact_anisotropy_bins(
 
 @wp.kernel
 def _smooth_positions(
-    grid: wp.uint64,
+    grid: wp.handle,
     positions: wp.array[wp.vec3],
     search_radius: float,
     smooth_lambda: float,
@@ -1464,7 +1464,7 @@ def _smooth_positions(
 
 @wp.kernel
 def _compute_anisotropy(
-    grid: wp.uint64,
+    grid: wp.handle,
     smoothed: wp.array[wp.vec3],
     flags: wp.array[wp.int32],
     use_flags: int,
@@ -1588,7 +1588,7 @@ def _compute_anisotropy(
 
 @wp.kernel
 def _compute_anisotropy_bins(
-    grid: wp.uint64,
+    grid: wp.handle,
     smoothed: wp.array[wp.vec3],
     flags: wp.array[wp.int32],
     use_flags: int,
@@ -1725,7 +1725,7 @@ def _compute_anisotropy_bins(
 
 @wp.kernel
 def _compute_anisotropy_worlds(
-    grid: wp.uint64,
+    grid: wp.handle,
     smoothed: wp.array[wp.vec3],
     hash_positions: wp.array[wp.vec3],
     flags: wp.array[wp.int32],
