@@ -301,12 +301,16 @@ step. The equilibrium twist spring uses the principal angle.
 **Precision.** History uses float64 to retain small changes under preload.
 The body solve uses float32. VBD rejects a relaxing mode if the reciprocal
 of its instantaneous stiffness would be subnormal in float32, because CUDA
-fast math can round it to zero. Below this limit the solve has the float32
-limits of an elastic rod with the same instantaneous stiffness: several joints
-or large rotations near the limit can overflow, and a stiff bend on a very
-light body without twist stiffness can give non-finite poses. If shear
-stiffness greatly exceeds stretch stiffness, a rotated rod can lose axial
-accuracy or diverge. A smaller timestep can help in the last two cases.
+fast math can round it to zero. This check applies per joint. Several stiff
+joints on one body or large rotations can still cause overflow. On CUDA,
+high combined stiffness can suppress a correction even when the pose stays
+finite.
+
+Elastic and relaxing rods can lose precision at different stiffnesses. A
+stiff bend on a light body with free twist can produce non-finite poses.
+If shear stiffness greatly exceeds stretch stiffness, a rotated rod can
+lose axial accuracy or diverge. A smaller timestep can help in these two
+cases.
 
 **Solver support.** Use :class:`~newton.solvers.SolverVBD` with the complete model
 for shared rod materials. Partial views and views that disable bound joints are

@@ -78,10 +78,9 @@ def _normalize_rod_material(values: dict) -> dict:
 def _normalize_rod_material_value(name: str, value) -> wp.vec4:
     """Validate and convert the four branch values for one relaxation coefficient."""
     try:
-        source = np.asarray(value)
-        if source.dtype.kind not in "iuf":
+        array = np.asarray(value)
+        if array.dtype.kind not in "iuf":
             raise ValueError
-        array = np.asarray(source, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name} must contain finite, nonnegative float32 values") from exc
     if array.shape != (4,):
@@ -89,9 +88,10 @@ def _normalize_rod_material_value(name: str, value) -> wp.vec4:
     if not np.all(np.isfinite(array) & (array >= 0.0) & (array <= np.finfo(np.float32).max)):
         raise ValueError(f"{name} must contain finite, nonnegative float32 values")
     # Zero disables a branch, so a positive input must survive conversion.
-    if np.any((array > 0.0) & (array.astype(np.float32) == 0.0)):
+    packed = array.astype(np.float32)
+    if np.any((array > 0.0) & (packed == 0.0)):
         raise ValueError(f"{name} must not round a positive branch value to zero in float32")
-    return wp.vec4(*array)
+    return wp.vec4(*packed)
 
 
 def _validate_nonnegative_float(name: str, value: float) -> float:

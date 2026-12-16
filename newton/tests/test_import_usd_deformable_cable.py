@@ -286,7 +286,7 @@ class TestUSDDeformableCable(unittest.TestCase):
                 material.RemoveAppliedSchema("NewtonCurvesDeformableMaterialAPI")
                 material.CreateAttribute(name, dtype).Set(value)
                 material.AddAppliedSchema("NewtonCurvesDeformableMaterialAPI")
-                if dtype == Sdf.ValueTypeNames.Color4f:
+                if dtype == Sdf.ValueTypeNames.Color4f and hasattr(Sdf, "AnimationBlock"):
                     # A stronger layer blocks animation but leaves the color4f default in effect.
                     spec = Sdf.CreatePrimInLayer(stage.GetSessionLayer(), material.GetPath())
                     Sdf.AttributeSpec(spec, name, Sdf.ValueTypeNames.Float4).default = Sdf.AnimationBlock()

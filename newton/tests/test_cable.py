@@ -7059,8 +7059,12 @@ class TestCable(unittest.TestCase):
             builder.add_rod_material(relaxation_time=tau, bend_relaxation_ratio=(1.0,))
         with self.assertRaisesRegex(ValueError, "relaxation_time"):
             builder.add_rod_material(relaxation_time=np.array([0.5 + 1j, 0.0, 0.0, 0.0]))
+        # On platforms with extended precision, even conversion to float64 can erase these values.
+        tiny = np.finfo(np.longdouble).tiny
+        with self.assertRaisesRegex(ValueError, "relaxation_time.*nonnegative"):
+            builder.add_rod_material(relaxation_time=(-tiny, 0.0, 0.0, 0.0))
         with self.assertRaisesRegex(ValueError, "relaxation_time.*round.*zero"):
-            builder.add_rod_material(relaxation_time=(1.0e-50, 0.0, 0.0, 0.0))
+            builder.add_rod_material(relaxation_time=(tiny, 0.0, 0.0, 0.0))
         material = builder.add_rod_material(relaxation_time=tau, bend_relaxation_ratio=(2.0, 0.0, 0.0, 0.0))
         self.assertEqual(material, 0)
         rod = newton.Rod.create_straight(
