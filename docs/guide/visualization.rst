@@ -9,344 +9,6 @@ Viewers and Debugging
 Newton provides multiple viewer backends for live visualization, debugging,
 historical inspection, persistent recording, and external integrations.
 
-.. _deformable-visual-meshes:
-
-Deformable visual meshes
-------------------------
-
-.. experimental::
-
-A deformable visual mesh is a triangle mesh that follows simulation elements
-without adding mass or collision geometry
-(:class:`~newton.geometry.DeformableVisualMesh`). It is separate from the
-deformable object records in :doc:`/concepts/deformable_objects`. This guide
-shortens the name to *visual mesh*. Evaluating a mesh's current shape is
-*skinning*, so the viewer GUI calls these *skinned meshes*, and USD import
-calls the authored source a *graphics mesh*. Attach one to simulation
-particles with explicit particle indices:
-
-.. code-block:: python
-
-   visual_index = builder.add_deformable_visual_mesh(
-       vertices, indices, kind="particle", parent=particle_indices, label="skin"
-   )
-   model = builder.finalize()
-   mesh = model.deformable_visual_meshes[visual_index]
-
-Each visual vertex is placed at its particle's current position; ``vertices``
-only records the bind pose. Every driving particle must belong to one world.
-Builder composition and replication offset the particle indices and keep the
-authored rest geometry. Meshes with equal rest vertices and indices share
-device storage, including replicated copies, while their bindings stay
-independent. Do not edit the finalized arrays in place.
-
-Evaluate the current positions and normals for a state:
-
-.. code-block:: python
-
-   visuals = newton.geometry.DeformableVisuals(model)
-   visuals.update(state)
-   points = visuals.get_points(visual_index)
-
-Allocate once and reuse the output. Update it before reading; it does not track
-which state is current. Allocate the output before CUDA capture and replay
-before consuming the result. Call ``visuals.wait()`` when consuming on another
-stream. Finish reads before the next update overwrites the buffers. Allocate
-separate outputs for simultaneous snapshots. Skinning is not differentiable.
-
-A warm-up update is recommended to load kernels before capture. Newton does
-not warn when it is skipped: Warp can also load kernels during capture on
-supported drivers. See :func:`~warp.capture_begin` for kernel-loading options.
-Capture records the update but does not execute it:
-
-.. code-block:: python
-
-   visuals = newton.geometry.DeformableVisuals(model)
-   visuals.update(state)  # Recommended: load kernels before capture.
-   with wp.ScopedCapture(model.device) as capture:
-       visuals.update(state)
-   wp.capture_launch(capture.graph)  # Run before a viewer or camera reads the output.
-
-Keep captured input and output arrays alive without replacing their storage.
-
-Triangle and tetrahedron bindings take explicit parent elements and
-barycentric weights. Name the owning elements either through a recorded
-deformable object or through a raw element range:
-
-.. code-block:: python
-
-   # Cloth from add_cloth_mesh(): the surface's index in builder.surface_label.
-   visual_index = builder.add_deformable_visual_mesh(
-       vertices, indices, kind="triangle", surface=0, parent=parent_tris, weights=weights
-   )
-   # Geometry built without a record: pass its [start, end) element range.
-   visual_index = builder.add_deformable_visual_mesh(
-       vertices, indices, kind="tetrahedron", tet_range=(tet_start, tet_end),
-       parent=parent_tets, weights=barycentric_weights,
-   )
-
-Each triangle uses three weights; each tetrahedron uses four. Weights must be
-nonnegative and sum to one. ``parent`` holds global element indices inside the
-owning object or range. These bindings follow the weighted particle positions;
-there is no surface-normal offset.
-
-For automatic triangle binding, omit both ``parent`` and ``weights``:
-
-.. code-block:: python
-
-   visual_index = builder.add_deformable_visual_mesh(vertices, indices, kind="triangle", surface=0)
-
-Each vertex projects onto the nearest non-degenerate triangle of the owning
-object or range. The normal offset is discarded. Equal-distance ties choose
-the first triangle.
-
-For automatic tetrahedron binding, omit both ``parent`` and ``weights``:
-
-.. code-block:: python
-
-   visual_index = builder.add_deformable_visual_mesh(vertices, indices, kind="tetrahedron", volume=0)
-
-Each vertex follows a containing non-degenerate tetrahedron of the owning
-object or range; among several, the one it lies deepest inside wins, then the
-lowest index. An outside vertex is clamped into the owning tetrahedron with
-the nearest centroid, which can move it sideways, and Newton logs how many
-were clamped. The fallback never leaves the owning object or range.
-
-Rigid bodies, such as rod segments, can drive a mesh without simulation
-particles:
-
-.. code-block:: python
-
-   # Rod from add_rod(): the curve's index in builder.curve_label.
-   visual_index = builder.add_deformable_visual_mesh(vertices, indices, kind="body", curve=0)
-   # Any rigid bodies: pass the candidates, or name one body per vertex through parent.
-   visual_index = builder.add_deformable_visual_mesh(vertices, indices, kind="body", bodies=rod_bodies)
-
-Each vertex binds to the candidate whose center of mass is nearest and then
-follows that body's full pose; equal distances use candidate order. The bind
-pose is stored as body-local offsets, so separate body bindings can show
-seams. Fixed-joint collapse remaps these offsets, including vertices fixed to
-the world. Composition preserves the placement and owning world.
-
-Supported viewers draw skinned meshes through
-:meth:`~newton.viewer.ViewerBase.log_state`. The **Show Skinned Meshes** option
-is independent of **Show Visual** and the simulation triangle display. World
-spacing and layer placement also apply to skinned meshes.
-
-.. code-block:: python
-
-   viewer.set_model(model)
-   viewer.set_deformable_visuals(visuals)  # Optional; the viewer otherwise evaluates.
-   viewer.log_state(state)
-
-Update shared output before logging. Hidden meshes stop uploading geometry;
-showing them restores the latest evaluated points. Backend differences are
-listed below. :meth:`ModelBuilder.add_usd` can bind graphics meshes to imported
-deformables; see :ref:`usd-deformable-visual-import`.
-
-Pass per-vertex ``uvs`` and an image array or path as ``texture`` when adding a
-visual mesh. GL, USD, RTX, and Rerun viewers pick up a new ``mesh.texture``
-array or path when the mesh is next logged; set it to ``None`` to remove the
-texture. Editing an image in place or changing a file at the same path is not
-supported for these cached assets. :class:`~newton.viewer.ViewerFile` records
-the texture it sees when the model is recorded, and
-:class:`~newton.sensors.SensorCamera` loads textures once at construction. For
-ordinary ``log_mesh()`` meshes, GL, USD, and RTX remove a previously bound
-texture when a later call omits ``texture`` or ``uvs``. Skinned meshes keep
-their topology fixed.
-
-USD exports replacement image arrays to separate files. Unchanged arrays reuse
-their existing file. Material bindings are not time-sampled: the export uses
-the last assigned texture, not a texture animation. RTX updates the material
-binding after any in-flight render finishes, without replacing mesh geometry.
-RTX applies UVs supplied with a replacement image, including to its instances.
-Changing only UVs while reusing the same image object or file path is not
-supported.
-These updates are intended for occasional appearance changes, not video textures.
-Distinct image contents create separate PNG files. USD keeps those files next
-to the exported stage. RTX keeps them in its private temporary directory until
-the viewer closes, so many unique replacements can use substantial disk space
-during a session. Reuse a fixed set of image arrays or file paths for bounded
-texture variation.
-
-:class:`~newton.viewer.ViewerFile` records deformable visual meshes and
-simulation state without evaluating them. JSON and binary recordings rebuild
-their skinning batches on first use. Load into an empty Model to restore the
-recorded meshes. A finalized Model that already has meshes keeps them; the
-recording's driver counts and mesh layout must then match. Older physics-only
-recordings still load into a compatible model with meshes.
-
-.. list-table:: Skinned mesh support
-   :header-rows: 1
-   :widths: 15 15 70
-
-   * - Viewer
-     - Support
-     - Backend differences
-   * - GL
-     - Draws
-     - Uploads topology once and reuses textures. Either mesh CUDA interop flag
-       enables device-side vertex updates; otherwise it uses host uploads.
-       Each mesh copy uploads its own texture.
-   * - USD
-     - Exports
-     - Writes time-sampled geometry. Texture replacement updates the material
-       for the whole recording.
-   * - RTX
-     - Draws
-     - Uses USD meshes and textures. When borrowing a stage, overlays start
-       hidden and do not replace authored prims; enable them explicitly.
-   * - Rerun
-     - Draws
-     - Decodes each texture path once per model layer, but re-logs each visible
-       mesh with its texture every frame.
-   * - File
-     - Records
-     - Saves mesh data and simulation state for playback. Does not evaluate
-       skins and ignores the display option.
-   * - Null
-     - No drawing
-     - Does not evaluate skins and ignores the display option.
-   * - Viser
-     - No drawing
-     - Skinned meshes are off by default; enabling them raises an error.
-       Simulation geometry remains available.
-
-For example, bind a triangle to a small cloth and evaluate its current points:
-
-.. testcode:: deformable-visual-mesh
-
-   import newton
-   import newton.geometry
-   import numpy as np
-   import warp as wp
-
-   builder = newton.ModelBuilder()
-   builder.add_cloth_grid(
-       pos=(0.0, 0.0, 1.0), rot=wp.quat_identity(), vel=(0.0, 0.0, 0.0),
-       dim_x=2, dim_y=2, cell_x=0.5, cell_y=0.5, mass=0.1, label="cloth",
-   )
-   mesh_index = builder.add_deformable_visual_mesh(
-       vertices=[(0.1, 0.1, 1.0), (0.4, 0.1, 1.0), (0.1, 0.4, 1.0)],
-       indices=[0, 1, 2], kind="triangle", surface=0,
-   )
-   model = builder.finalize()
-   visuals = newton.geometry.DeformableVisuals(model)
-   state = model.state()
-   visuals.update(state)
-   assert visuals.get_points(mesh_index).shape == (3,)
-
-.. _deformable-visual-camera-output:
-
-Camera sensor output
-~~~~~~~~~~~~~~~~~~~~
-
-.. experimental::
-   The camera's ``deformable_surface_mode`` option and its ``deformable_visuals=``
-   argument may change without a formal deprecation cycle.
-
-:class:`~newton.sensors.SensorCamera` evaluates visual meshes automatically during
-``update()``. It uses the current mesh for RGB, depth, normals, and albedo output.
-In ``shape_index_image`` a visual mesh reports the same triangle-mesh value as a
-simulation cloth; per-mesh ids are not available yet. Visual meshes follow
-``RenderConfig.enable_backface_culling`` like the simulation surface, so their back
-faces are hidden by default, whereas the viewers draw them from both sides. Both
-surfaces share one ray-traced mesh that keeps only the closest hit, so a culled
-back face also hides the deformable surfaces behind it, as for a folded cloth. All
-native binding types are supported: particles, triangles, tetrahedra, and rigid
-segments. Physics and collision geometry remain unchanged.
-
-Visual meshes can overlap the simulation surface or lie inside it. Drawing both
-may hide parts of the visual mesh. With culling on, a skin wound opposite to its
-cloth can leave a hole where its back face is the closest hit. The camera
-renders both by default, as the viewers do, and does not guess which simulation
-triangles a visual mesh covers. ``deformable_surface_mode`` selects the surfaces at
-construction: ``SensorCamera.DeformableSurfaceMode.VISUAL_ONLY`` leaves every
-simulation triangle out and ``SIMULATION_ONLY`` leaves the visual meshes out.
-Both surfaces share one ray-traced mesh, so this is a constructor argument
-rather than a render setting; construct a second camera for another view. Rigid
-shapes and standalone particles are unaffected, particles belonging to a
-left-out surface do not reappear as spheres, and
-``RenderConfig.enable_particles=False`` hides standalone particles too.
-
-The viewer switches ``show_triangles=True, show_deformable_visual_meshes=True``
-correspond to ``BOTH``; ``True, False`` corresponds to ``SIMULATION_ONLY``;
-and ``False, True`` corresponds to ``VISUAL_ONLY``. Unlike a viewer, the camera
-does not offer a mode that hides both surfaces.
-
-Texture files are loaded when the camera is constructed, including textures on
-visual meshes. A missing file can therefore fail construction even for depth-only
-output or when ``RenderConfig.enable_textures=False``. Pass
-``SensorCamera(model, load_textures=False)`` to skip loading all textures, for
-example when replaying a recording without its image files.
-
-By default, the camera skins visual points directly into its own buffer, in at
-most four launches however many worlds were replicated. It does not compute
-unused vertex normals. Create the camera once:
-
-.. testcode:: deformable-visual-mesh
-
-    from newton.sensors import SensorCamera
-
-    camera = SensorCamera(
-        model,
-        default_render_config=SensorCamera.RenderConfig(enable_textures=True),
-        deformable_surface_mode=SensorCamera.DeformableSurfaceMode.VISUAL_ONLY,
-    )
-
-Allocate the camera inputs once as well. Then render each frame from the current
-state:
-
-.. testcode:: deformable-visual-mesh
-
-    rays = camera.compute_camera_rays_pinhole(32, 32, fov=np.deg2rad(45), device=model.device)
-    poses = wp.array([wp.transform(wp.vec3(0.5, 0.5, 3.0), wp.quat_identity())], dtype=wp.transform, device=model.device)
-    color = camera.allocate_image_color(1, 32, 32)
-    depth = camera.allocate_image_depth(1, 32, 32)
-
-    camera.update(state, poses, rays, color_image=color, depth_image=depth)
-
-If a viewer already needs evaluated visuals, both can reuse the result
-(:class:`~newton.viewer.ViewerNull` only stands in for a rendering viewer here):
-
-.. testcode:: deformable-visual-mesh
-
-    from newton.viewer import ViewerNull
-    viewer = ViewerNull()
-    viewer.set_model(model)
-
-    visuals = newton.geometry.DeformableVisuals(model)  # Allocate once.
-    viewer.set_deformable_visuals(visuals)
-
-    visuals.update(state)  # After each simulation step.
-    viewer.begin_frame(0.0)
-    viewer.log_state(state)
-    viewer.end_frame()
-    camera.update(state, poses, rays, color_image=color, depth_image=depth, deformable_visuals=visuals)
-
-Supplied output is consumed as-is. Update or replay it before rendering; the
-camera does not check its source state or freshness. It waits for the submitted
-visual update, then copies the points into its own buffer on the model device.
-On CUDA this is a GPU-to-GPU copy, not a CPU transfer. The camera does not repeat
-skinning. Finish consumption before overwriting shared output.
-
-The camera uploads topology, UVs, and textures during setup. After that it skins
-or copies visual points into its vertex buffer on the model device and
-refits the triangle BVH. CUDA models do not copy those vertices through the CPU.
-Warm up skinning and rendering before capturing them in a CUDA graph. Each mesh
-keeps its model world; viewer-only world offsets do not affect camera images.
-
-When no visual meshes are selected, simulation triangles keep using the
-supplied State's particle buffer. Switching to a different buffer rebuilds
-that mesh's BVH.
-
-UV textures can come from a file or an in-memory image. Configure them before
-creating the sensor; later texture changes require a new sensor, and
-``load_textures=False`` leaves visual meshes untextured like shape meshes. Texture alpha
-does not make the surface transparent. Untextured skins are white before
-lighting. The camera uses triangle normals, not the smooth normals used by some
-viewers. Cubic and triplanar texture projection are not supported for skinned meshes.
-
 .. _choosing-a-viewer:
 
 Choosing a Viewer
@@ -565,298 +227,8 @@ mode; plots are displayed when the viewer window and its UI are active.
 scalars and ``keep_historical_data`` for arrays. It ignores ``clear`` and
 ``smoothing``, and passing ``None`` to ``log_array`` is a no-op.
 
-.. _viewer-inspection:
-
-Interactive inspection in ViewerGL
-----------------------------------
-
-By default, :class:`~newton.viewer.ViewerGL` opens a docked inspection workspace
-organized around a **Scene** explorer on the left, a central 3D **Viewport**,
-an inspector dock (**Properties**, **Environment**, **Solver**, and optional
-**Controls**) on the right, and a playback **Timeline** and status bar along the
-bottom. When launched through ``python -m newton.examples``, an **Examples** tab
-is also docked alongside **Scene** for switching scenes in place.
-
-.. figure:: ../images/viewergl_workspace.jpg
-   :alt: ViewerGL docked inspection workspace showing the Scene explorer, 3D viewport with a selected joint arc on ANYmal D, Properties inspector, and recorded timeline
-   :width: 100%
-   :align: center
-
-   The default :class:`~newton.viewer.ViewerGL` workspace inspecting an articulated robot: **Scene** explorer on the left, **Viewport** with joint and contact overlays in the center, **Properties** inspector on the right, and the recorded frame **Timeline** and status bar along the bottom.
-
-The **Scene** explorer includes worlds, articulations, joints, bodies, shapes,
-deformable objects (surfaces, volumes, curves, and skinned visual meshes),
-tendons, particle-body attachments, mimic constraints, actuators and batteries,
-custom attribute frequencies, collision pipelines and contacts, and shared
-geometry and BVH resources, with search filtering and per-object visibility and
-flag controls. Empty property categories are hidden. Custom attributes use
-their registered frequency, dtype, namespace, and reference metadata rather
-than solver-specific field-name rules. :ref:`Solver observables <solver_observables>`
-logged via :meth:`~newton.viewer.ViewerBase.log_observables` or
-:meth:`~newton.viewer.ViewerBase.log_contacts` appear read-only in the
-**Solver** tab (alongside unrequested supported kinds when a solver is bound)
-as well as on matching selections in **State** and **Contacts**.
-
-Select items in the explorer or click them directly in the viewport (``Alt`` +
-click selects an individual shape instead of its body; ``Ctrl`` + click adds or
-removes selections, and ``Shift`` + click extends a range in the explorer or
-toggles in the viewport). Press **F** to frame the selection, hold **F** to
-follow it across simulation steps, or pin following with the Properties follow
-button. The viewport toolbar and interactive orientation gizmo switch camera
-projections, overlays (joint frames, centers of mass, inertia boxes, contacts,
-SDF margins, and BVH bounds), and display modes (**Visual**, **Collision**,
-**X-ray**, and **Wireframe**). **X-ray** is an inspection representation: its
-transparency and adaptive detail reveal internal collision shapes and contacts
-without changing simulation geometry.
-
-The **Contacts** tab on a shape or body, together with the **Collision** tree
-entry in the explorer, lists active contact pairs. While paused, the workspace
-numbers contact points in the viewport and inspects witness geometry,
-separation, broadphase candidate pairs, and colliding shapes for the selected
-contact. Contact mode colors and force vectors require solver force
-observables; unavailable force data is distinguished from an unloaded contact.
-BVH overlays are bounded debug views of available current bounds, not an export
-of every backend's BVH nodes.
-
-.. figure:: ../images/viewergl_xray_contacts.jpg
-   :alt: ViewerGL X-ray mode and paused contact inspector showing a translucent visual mesh revealing internal collision spheres, contact vectors, numbered contact labels, and witness point details
-   :width: 100%
-   :align: center
-
-   Paused contact inspection in **X-ray** mode: translucent visual meshes reveal internal collision geometry and numbered contact points in the viewport while **Properties** inspects witness coordinates, separation, broadphase candidate pairs, and colliding shape links.
-
-Images and scalar plots logged by the application appear as dockable tabs
-alongside the viewport. With ``ViewerGL(capture_logs=True)``, which the example
-runner passes, the **Console** panel receives Newton Python logging records and
-Newton warnings with level filtering; warnings and errors open it automatically
-(or press ``Ctrl`` + backtick to toggle it). Console capture preserves terminal
-output and application-configured logging handlers. Without the opt-in, the
-viewer leaves logging configuration untouched. Explicit display choices survive
-example switches, while a new scene keeps its authored camera pose.
-
-Construct the viewer with ``ViewerGL(legacy_gui=True)`` to use the minimal
-sidebar, statistics overlay, and floating image/plot windows instead of the
-docked inspection workspace. The keyword-only flag defaults to ``False`` and
-has no effect when ``headless=True``. The workspace panels add roughly 1–2 ms
-of CPU time per interactive frame compared with the sidebar layout; pass
-``legacy_gui=True`` when frame rate matters more than inspection.
-
-The workspace compiles its interaction kernels during construction and when
-binding a model on a different device, avoiding stalls on first selection or
-display-mode changes. Headless rendering and ``legacy_gui=True`` compile
-optional features on demand instead.
-
-Inspecting a custom simulation loop
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Calling ``set_model`` and logging ``State`` (and optionally ``Contacts``) each
-frame populates the **Scene** tree, **Model**, **State**, and **Contacts**
-views. To also expose control inputs, solver capabilities, and collision
-pipeline metadata in the inspector, call
-:meth:`~newton.viewer.ViewerBase.set_control`,
-:meth:`~newton.viewer.ViewerBase.set_solver`, and
-:meth:`~newton.viewer.ViewerBase.set_collision_pipeline` after ``set_model``.
-Each setter is optional and updates only its component. State, Contacts, and
-solver observable inspection read the objects supplied through ``log_state``,
-``log_contacts``, and :meth:`~newton.viewer.ViewerBase.log_observables`:
-
-.. experimental::
-   ``ViewerBase.set_control``, ``ViewerBase.set_solver``,
-   ``ViewerBase.set_collision_pipeline``, and ``ViewerBase.log_observables``
-   are experimental inspection methods and may change without the normal
-   deprecation period. ``ViewerGL`` uses them to populate its inspection
-   panels; other backends store the references without exposing an inspection
-   UI.
-
-.. code-block:: python
-
-    import newton
-    import warp as wp
-    from newton.solvers import SolverXPBD
-    from newton.viewer import ViewerGL
-
-    builder = newton.ModelBuilder()
-    body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
-    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-    builder.add_ground_plane()
-    model = builder.finalize()
-    state_0, state_1 = model.state(), model.state()
-    contact_state = model.state()  # collision input poses for log_contacts()
-    control = model.control()
-    solver = SolverXPBD(model)
-    pipeline = newton.CollisionPipeline(model)
-    contacts = pipeline.contacts()
-    viewer = ViewerGL()
-    viewer.set_model(model)
-    viewer.set_control(control)
-    viewer.set_solver(solver)
-    viewer.set_collision_pipeline(pipeline)
-    time, dt = 0.0, 1.0 / 60.0
-    while viewer.is_running():
-        if viewer.should_step():
-            state_0.clear_forces()
-            viewer.apply_forces(state_0)
-            pipeline.collide(state_0, contacts)
-            contact_state.assign(state_0)
-            solver.step(state_0, state_1, control, contacts, dt)
-            state_0, state_1 = state_1, state_0
-            time += dt
-        viewer.begin_frame(time)
-        viewer.log_state(state_0)
-        viewer.log_contacts(contacts, contact_state)
-        viewer.end_frame()
-    viewer.close()
-
-The setters retain references in the active viewer layer without copying
-arrays or stepping the simulation. Repeating a setter replaces only that
-component; passing ``None`` clears it. The solver and pipeline must belong to
-the active Model. Log the current State after each buffer swap; no State
-callback or separate registration is needed. The application owns all objects
-and stepping. Clearing or replacing a Model discards its inspected components
-and logged buffers.
-
-The inspector reads only objects passed to these calls and to ``set_model``;
-it never looks up attributes of an application or example object.
-``newton.examples.run`` follows the same contract, passing an example's
-``control``, ``solver``, and collision pipeline to the setters after
-constructing it and then running the loop above. To find related resources,
-the inspector does look inside the objects it was given, including their
-private attributes:
-
-* Without ``set_collision_pipeline``, it inspects collision pipelines held
-  directly as attributes of the solver passed to ``set_solver``.
-* To list acceleration structures, it inspects the immediate attributes of the
-  Model and the solver for collision pipelines, soft self-contact detectors,
-  and sensor ray-cast contexts, and reads their BVHs.
-
-These lookups are an implementation detail and may change; pass a pipeline
-to ``set_collision_pipeline`` to choose what is inspected.
-
-Editing, history, and rebuilding
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-* Control inputs can be changed while running or paused at the live frame.
-  Edits modify arrays in place so captured simulation graphs retain their
-  buffer bindings. Reset Control restores the values first seen by the
-  inspector, and shape visibility can be toggled in the Scene explorer or
-  Properties header.
-* Model and State attributes (including body flags, body shape variants, and
-  joint coordinates/velocities) are shown read-only so solver-owned caches and
-  captured simulation graphs stay synchronized. For maximal-coordinate solvers,
-  joint coordinates and velocities are recovered on demand for display.
-* Recorded historical frames are display snapshots. They are read-only;
-  playback reaches the latest frame before live simulation resumes. They
-  are not solver checkpoints and cannot restart simulation from an arbitrary
-  earlier time.
-* Recording is opt-in: enable **Record history** in the timeline to retain
-  display snapshots. Between ``begin_frame`` and ``end_frame``, the viewer
-  copies the arrays the application passes to ``log_state``, ``log_contacts``
-  (including solver observables), ``log_observables``, ``log_points``, and
-  ``log_lines`` to the host,
-  together with the Control from ``set_control``. Frames are keyed by the time
-  passed to ``begin_frame``, so a paused loop that renders the same time again
-  records nothing new. Recording is bounded to 128 MiB and 60,000 display
-  frames; a frame above 64 MiB stops recording before its arrays are
-  transferred. When recording is off and no snapshots are retained, no
-  snapshots are taken and the timeline collapses to a compact transport bar
-  with live frame and time readouts. Unchecking **Record history** after
-  capturing frames stops taking new snapshots while retaining the existing
-  timeline for replay (with live frame and time readouts whenever live mode is
-  active); use the clear button to discard retained snapshots and collapse the
-  timeline, or re-enable **Record history** to clear previous snapshots and
-  start a fresh recording.
-* While the timeline shows a recorded frame, the same logging calls display
-  that frame's data instead of their arguments, matched by call order within
-  the frame and by name for points and lines; the application's arrays are not
-  modified. Other logged data, such as shapes, scalars, and images, stays live.
-  ``should_step`` advances playback instead of returning ``True`` until the
-  newest frame is reached, so call it to keep the simulation from running ahead
-  during replay.
-* To change model topology, rebuild the Model, State, Control, Solver, and
-  CollisionPipeline in the application, then call ``set_model`` and the
-  relevant component setters again. Rebinding clears scene-owned selection,
-  caches, and history while keeping display preferences. Runtime inspector
-  edits are in-memory only and are not written back to USD.
-
 Real-time Viewers
 -----------------
-
-.. _viewer-frame-capture:
-
-Headless Mode and Frame Capture
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-:class:`~newton.viewer.ViewerGL` and :class:`~newton.viewer.ViewerRTX` support
-``headless=True`` to render off-screen without opening a window. Both implement
-:meth:`~newton.viewer.ViewerBase.get_frame` to capture the last rendered frame
-as an RGB Warp array on the viewer device with shape ``(height, width, 3)``,
-dtype ``wp.uint8``, and a top-left origin. Other viewers inherit the base
-implementation, which raises ``NotImplementedError`` because they do not
-support frame capture. Call it after ``end_frame()`` in either headless or
-windowed mode:
-
-.. code-block:: python
-
-    viewer = newton.viewer.ViewerGL(headless=True)  # Or ViewerRTX(headless=True)
-    viewer.set_model(model)
-
-    viewer.begin_frame(sim_time)
-    viewer.log_state(state)
-    viewer.end_frame()
-
-    frame = viewer.get_frame()
-    rgb = frame.numpy()  # NumPy uint8 array with shape (height, width, 3)
-
-    # Reuse the output buffer after rendering subsequent frames.
-    viewer.get_frame(output=frame)
-
-Use an image library to save the captured pixels, for example:
-
-.. code-block:: python
-
-    from PIL import Image
-
-    Image.fromarray(rgb).save("screenshot.png")
-
-UI overlays are excluded by default. ``ViewerGL`` supports
-``get_frame(render_ui=True)`` to include them; ``ViewerRTX`` does not support
-that option. In a visible ``ViewerGL`` window, the default inspection
-workspace shows the scene in a docked viewport. ``get_frame()`` still returns
-the scene at full window size, so recordings keep the same framing as with
-``legacy_gui=True``; ``ViewerGL`` renders the scene once more for such a
-capture. ``get_frame(render_ui=True)`` returns the window as displayed, with
-the scene inside the docked viewport. RTX also does not support capturing fullscreen images displayed
-with ``log_image(..., fullscreen=True)``: ``get_frame()`` raises
-``NotImplementedError`` for those frames. Capture resumes after the next scene
-render. RTX capture uses the fixed render resolution and reads through CPU
-memory. With asynchronous rendering, ``get_frame()`` waits for the render
-submitted by the latest ``end_frame()`` so each captured image contains the
-latest logged state. Capturing a frame therefore blocks until that render
-completes.
-
-.. note::
-
-    For ``ViewerGL`` on a machine without a display, pyglet must also be put in headless mode.
-    pyglet binds its display backend the first time that backend is imported, and Newton imports pyglet's window
-    and display modules when the first :class:`~newton.viewer.ViewerGL` is constructed, so the
-    option has to be set before that point. Otherwise the snippet above fails with
-    ``pyglet.display.xlib.NoSuchDisplayException: Cannot connect to "None"`` on Linux, since
-    pyglet defaults to Xlib. Either set the environment variable::
-
-        PYGLET_HEADLESS=1 python your_script.py
-
-    or set the option in Python before creating the viewer::
-
-        import newton
-        import pyglet
-
-        pyglet.options["headless"] = True
-
-        viewer = newton.viewer.ViewerGL(headless=True)
-
-    On a machine with several GPUs, ``PYGLET_HEADLESS_DEVICE`` (or
-    ``pyglet.options["headless_device"]``) selects which one renders; it defaults to ``0``,
-    which is not necessarily the device the rest of the simulation runs on.
 
 OpenGL Viewer
 ~~~~~~~~~~~~~
@@ -864,7 +236,7 @@ OpenGL Viewer
 Newton provides :class:`~newton.viewer.ViewerGL`, an OpenGL viewer with a docked
 inspection workspace (see :ref:`viewer-inspection`) for interactive real-time
 visualization and debugging of simulations.
-The viewer requires pyglet (version >= 2.1.6) and imgui_bundle (version >= 1.92.0) to be installed, and a graphics driver that supports OpenGL 3.3 or newer.
+The viewer requires pyglet (version >= 2.1.6) and imgui_bundle (version >= 1.93.101) to be installed, and a graphics driver that supports OpenGL 3.3 or newer.
 
 .. code-block:: python
 
@@ -964,6 +336,219 @@ Viewer controls:
       - Pick and drag objects
 
 Orbit mode keeps the pivot fixed while the camera rotates around it. Use ``F`` to center the pivot on the active selection (or visible model), ``Shift`` + middle drag to pan the pivot with the camera, and the mouse wheel to change the orbit distance.
+
+.. _viewer-inspection:
+
+Interactive inspection in ViewerGL
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+By default, :class:`~newton.viewer.ViewerGL` opens a docked inspection workspace
+organized around a **Scene** explorer on the left, a central 3D **Viewport**,
+an inspector dock (**Properties**, **Environment**, **Solver**, and optional
+**Controls**) on the right, and a playback **Timeline** and status bar along the
+bottom. When launched through ``python -m newton.examples``, an **Examples** tab
+is also docked alongside **Scene** for switching scenes in place.
+
+.. figure:: ../images/viewergl_workspace.jpg
+   :alt: ViewerGL docked inspection workspace showing the Scene explorer, 3D viewport with a selected joint arc on ANYmal D, Properties inspector, and recorded timeline
+   :width: 100%
+   :align: center
+
+   The default :class:`~newton.viewer.ViewerGL` workspace inspecting an articulated robot: **Scene** explorer on the left, **Viewport** with joint and contact overlays in the center, **Properties** inspector on the right, and the recorded frame **Timeline** and status bar along the bottom.
+
+The **Scene** explorer includes worlds, articulations, joints, bodies, shapes,
+deformable objects (surfaces, volumes, curves, and skinned visual meshes),
+tendons, particle-body attachments, mimic constraints, actuators and batteries,
+custom attribute frequencies, collision pipelines and contacts, and shared
+geometry and BVH resources, with search filtering and per-object visibility and
+flag controls. Empty property categories are hidden. Custom attributes use
+their registered frequency, dtype, namespace, and reference metadata rather
+than solver-specific field-name rules. :ref:`Solver observables <solver_observables>`
+logged via :meth:`~newton.viewer.ViewerBase.log_observables` or
+:meth:`~newton.viewer.ViewerBase.log_contacts` appear read-only in the
+**Solver** tab (alongside unrequested supported kinds when a solver is bound)
+as well as on matching selections in **State** and **Contacts**.
+
+Select items in the explorer or click them directly in the viewport (``Alt`` +
+click selects an individual shape instead of its body; ``Ctrl`` + click adds or
+removes selections, and ``Shift`` + click extends a range in the explorer or
+toggles in the viewport). Press **F** to frame the selection, hold **F** to
+follow it across simulation steps, or pin following with the Properties follow
+button. The viewport toolbar and interactive orientation gizmo switch camera
+projections, overlays (joint frames, centers of mass, inertia boxes, contacts,
+SDF margins, and BVH bounds), and display modes (**Visual**, **Collision**,
+**X-ray**, and **Wireframe**). **X-ray** is an inspection representation: its
+transparency and adaptive detail reveal internal collision shapes and contacts
+without changing simulation geometry.
+
+The **Contacts** tab on a shape or body, together with the **Collision** tree
+entry in the explorer, lists active contact pairs. While paused, the workspace
+numbers contact points in the viewport and inspects witness geometry,
+separation, broadphase candidate pairs, and colliding shapes for the selected
+contact. Contact mode colors and force vectors require solver force
+observables; unavailable force data is distinguished from an unloaded contact.
+BVH overlays are bounded debug views of available current bounds, not an export
+of every backend's BVH nodes.
+
+.. figure:: ../images/viewergl_xray_contacts.jpg
+   :alt: ViewerGL X-ray mode and paused contact inspector showing a translucent visual mesh revealing internal collision spheres, contact vectors, numbered contact labels, and witness point details
+   :width: 100%
+   :align: center
+
+   Paused contact inspection in **X-ray** mode: translucent visual meshes reveal internal collision geometry and numbered contact points in the viewport while **Properties** inspects witness coordinates, separation, broadphase candidate pairs, and colliding shape links.
+
+Images and scalar plots logged by the application appear as dockable tabs
+alongside the viewport. With ``ViewerGL(capture_logs=True)``, which the example
+runner passes, the **Console** panel receives Newton Python logging records and
+Newton warnings with level filtering; warnings and errors open it automatically
+(or press ``Ctrl`` + backtick to toggle it). Console capture preserves terminal
+output and application-configured logging handlers. Without the opt-in, the
+viewer leaves logging configuration untouched. Explicit display choices survive
+example switches, while a new scene keeps its authored camera pose.
+
+Construct the viewer with ``ViewerGL(legacy_gui=True)`` to use the minimal
+sidebar, statistics overlay, and floating image/plot windows instead of the
+docked inspection workspace. The keyword-only flag defaults to ``False`` and
+has no effect when ``headless=True``. The workspace panels add roughly 1–2 ms
+of CPU time per interactive frame compared with the sidebar layout; pass
+``legacy_gui=True`` when frame rate matters more than inspection.
+
+The workspace compiles its interaction kernels during construction and when
+binding a model on a different device, avoiding stalls on first selection or
+display-mode changes. Headless rendering and ``legacy_gui=True`` compile
+optional features on demand instead.
+
+Inspecting a custom simulation loop
+"""""""""""""""""""""""""""""""""""
+
+Calling ``set_model`` and logging ``State`` (and optionally ``Contacts``) each
+frame populates the **Scene** tree, **Model**, **State**, and **Contacts**
+views. To also expose control inputs, solver capabilities, and collision
+pipeline metadata in the inspector, call
+:meth:`~newton.viewer.ViewerBase.set_control`,
+:meth:`~newton.viewer.ViewerBase.set_solver`, and
+:meth:`~newton.viewer.ViewerBase.set_collision_pipeline` after ``set_model``.
+Each setter is optional and updates only its component. State, Contacts, and
+solver observable inspection read the objects supplied through ``log_state``,
+``log_contacts``, and :meth:`~newton.viewer.ViewerBase.log_observables`:
+
+.. experimental::
+   ``ViewerBase.set_control``, ``ViewerBase.set_solver``,
+   ``ViewerBase.set_collision_pipeline``, and ``ViewerBase.log_observables``
+   are experimental inspection methods and may change without the normal
+   deprecation period. ``ViewerGL`` uses them to populate its inspection
+   panels; other backends store the references without exposing an inspection
+   UI.
+
+.. code-block:: python
+
+    import newton
+    import warp as wp
+    from newton.solvers import SolverXPBD
+    from newton.viewer import ViewerGL
+
+    builder = newton.ModelBuilder()
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder.add_ground_plane()
+    model = builder.finalize()
+    state_0, state_1 = model.state(), model.state()
+    contact_state = model.state()  # collision input poses for log_contacts()
+    control = model.control()
+    solver = SolverXPBD(model)
+    pipeline = newton.CollisionPipeline(model)
+    contacts = pipeline.contacts()
+    viewer = ViewerGL()
+    viewer.set_model(model)
+    viewer.set_control(control)
+    viewer.set_solver(solver)
+    viewer.set_collision_pipeline(pipeline)
+    time, dt = 0.0, 1.0 / 60.0
+    while viewer.is_running():
+        if viewer.should_step():
+            state_0.clear_forces()
+            viewer.apply_forces(state_0)
+            pipeline.collide(state_0, contacts)
+            contact_state.assign(state_0)
+            solver.step(state_0, state_1, control, contacts, dt)
+            state_0, state_1 = state_1, state_0
+            time += dt
+        viewer.begin_frame(time)
+        viewer.log_state(state_0)
+        viewer.log_contacts(contacts, contact_state)
+        viewer.end_frame()
+    viewer.close()
+
+The setters retain references in the active viewer layer without copying
+arrays or stepping the simulation. Repeating a setter replaces only that
+component; passing ``None`` clears it. The solver and pipeline must belong to
+the active Model. Log the current State after each buffer swap; no State
+callback or separate registration is needed. The application owns all objects
+and stepping. Clearing or replacing a Model discards its inspected components
+and logged buffers.
+
+The inspector reads only objects passed to these calls and to ``set_model``;
+it never looks up attributes of an application or example object.
+``newton.examples.run`` follows the same contract, passing an example's
+``control``, ``solver``, and collision pipeline to the setters after
+constructing it and then running the loop above. To find related resources,
+the inspector does look inside the objects it was given, including their
+private attributes:
+
+* Without ``set_collision_pipeline``, it inspects collision pipelines held
+  directly as attributes of the solver passed to ``set_solver``.
+* To list acceleration structures, it inspects the immediate attributes of the
+  Model and the solver for collision pipelines, soft self-contact detectors,
+  and sensor ray-cast contexts, and reads their BVHs.
+
+These lookups are an implementation detail and may change; pass a pipeline
+to ``set_collision_pipeline`` to choose what is inspected.
+
+Editing, history, and rebuilding
+""""""""""""""""""""""""""""""""
+
+* Control inputs can be changed while running or paused at the live frame.
+  Edits modify arrays in place so captured simulation graphs retain their
+  buffer bindings. Reset Control restores the values first seen by the
+  inspector, and shape visibility can be toggled in the Scene explorer or
+  Properties header.
+* Model and State attributes (including body flags, body shape variants, and
+  joint coordinates/velocities) are shown read-only so solver-owned caches and
+  captured simulation graphs stay synchronized. For maximal-coordinate solvers,
+  joint coordinates and velocities are recovered on demand for display.
+* Recorded historical frames are display snapshots. They are read-only;
+  playback reaches the latest frame before live simulation resumes. They
+  are not solver checkpoints and cannot restart simulation from an arbitrary
+  earlier time.
+* Recording is opt-in: enable **Record history** in the timeline to retain
+  display snapshots. Between ``begin_frame`` and ``end_frame``, the viewer
+  copies the arrays the application passes to ``log_state``, ``log_contacts``
+  (including solver observables), ``log_observables``, ``log_points``, and
+  ``log_lines`` to the host,
+  together with the Control from ``set_control``. Frames are keyed by the time
+  passed to ``begin_frame``, so a paused loop that renders the same time again
+  records nothing new. Recording is bounded to 128 MiB and 60,000 display
+  frames; a frame above 64 MiB stops recording before its arrays are
+  transferred. When recording is off and no snapshots are retained, no
+  snapshots are taken and the timeline collapses to a compact transport bar
+  with live frame and time readouts. Unchecking **Record history** after
+  capturing frames stops taking new snapshots while retaining the existing
+  timeline for replay (with live frame and time readouts whenever live mode is
+  active); use the clear button to discard retained snapshots and collapse the
+  timeline, or re-enable **Record history** to clear previous snapshots and
+  start a fresh recording.
+* While the timeline shows a recorded frame, the same logging calls display
+  that frame's data instead of their arguments, matched by call order within
+  the frame and by name for points and lines; the application's arrays are not
+  modified. Other logged data, such as shapes, scalars, and images, stays live.
+  ``should_step`` advances playback instead of returning ``True`` until the
+  newest frame is reached, so call it to keep the simulation from running ahead
+  during replay.
+* To change model topology, rebuild the Model, State, Control, Solver, and
+  CollisionPipeline in the application, then call ``set_model`` and the
+  relevant component setters again. Rebinding clears scene-owned selection,
+  caches, and history while keeping display preferences. Runtime inspector
+  edits are in-memory only and are not written back to USD.
 
 RTX Viewer
 ~~~~~~~~~~
@@ -1126,6 +711,83 @@ and lets ``label_prefixes`` root each world's labels at its own environment:
     viewer.begin_frame(sim_time)
     viewer.log_state(state)
     viewer.end_frame()
+
+.. _viewer-frame-capture:
+
+Headless Mode and Frame Capture
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:class:`~newton.viewer.ViewerGL` and :class:`~newton.viewer.ViewerRTX` support
+``headless=True`` to render off-screen without opening a window. Both implement
+:meth:`~newton.viewer.ViewerBase.get_frame` to capture the last rendered frame
+as an RGB Warp array on the viewer device with shape ``(height, width, 3)``,
+dtype ``wp.uint8``, and a top-left origin. Other viewers inherit the base
+implementation, which raises ``NotImplementedError`` because they do not
+support frame capture. Call it after ``end_frame()`` in either headless or
+windowed mode:
+
+.. code-block:: python
+
+    viewer = newton.viewer.ViewerGL(headless=True)  # Or ViewerRTX(headless=True)
+    viewer.set_model(model)
+
+    viewer.begin_frame(sim_time)
+    viewer.log_state(state)
+    viewer.end_frame()
+
+    frame = viewer.get_frame()
+    rgb = frame.numpy()  # NumPy uint8 array with shape (height, width, 3)
+
+    # Reuse the output buffer after rendering subsequent frames.
+    viewer.get_frame(output=frame)
+
+Use an image library to save the captured pixels, for example:
+
+.. code-block:: python
+
+    from PIL import Image
+
+    Image.fromarray(rgb).save("screenshot.png")
+
+UI overlays are excluded by default. ``ViewerGL`` supports
+``get_frame(render_ui=True)`` to include them; ``ViewerRTX`` does not support
+that option. In a visible ``ViewerGL`` window, the default inspection
+workspace shows the scene in a docked viewport. ``get_frame()`` still returns
+the scene at full window size, so recordings keep the same framing as with
+``legacy_gui=True``; ``ViewerGL`` renders the scene once more for such a
+capture. ``get_frame(render_ui=True)`` returns the window as displayed, with
+the scene inside the docked viewport. RTX also does not support capturing fullscreen images displayed
+with ``log_image(..., fullscreen=True)``: ``get_frame()`` raises
+``NotImplementedError`` for those frames. Capture resumes after the next scene
+render. RTX capture uses the fixed render resolution and reads through CPU
+memory. With asynchronous rendering, ``get_frame()`` waits for the render
+submitted by the latest ``end_frame()`` so each captured image contains the
+latest logged state. Capturing a frame therefore blocks until that render
+completes.
+
+.. note::
+
+    For ``ViewerGL`` on a machine without a display, pyglet must also be put in headless mode.
+    pyglet binds its display backend the first time that backend is imported, and Newton imports pyglet's window
+    and display modules when the first :class:`~newton.viewer.ViewerGL` is constructed, so the
+    option has to be set before that point. Otherwise the snippet above fails with
+    ``pyglet.display.xlib.NoSuchDisplayException: Cannot connect to "None"`` on Linux, since
+    pyglet defaults to Xlib. Either set the environment variable::
+
+        PYGLET_HEADLESS=1 python your_script.py
+
+    or set the option in Python before creating the viewer::
+
+        import newton
+        import pyglet
+
+        pyglet.options["headless"] = True
+
+        viewer = newton.viewer.ViewerGL(headless=True)
+
+    On a machine with several GPUs, ``PYGLET_HEADLESS_DEVICE`` (or
+    ``pyglet.options["headless_device"]``) selects which one renders; it defaults to ``0``,
+    which is not necessarily the device the rest of the simulation runs on.
 
 Recording and Offline Viewers
 -----------------------------
@@ -1700,3 +1362,341 @@ deformable surfaces as well as rigid shapes (including in headless mode and with
 ``legacy_gui=True``); other backends apply world offsets to rigid shapes only.
 Explorer visibility toggles keep world positions fixed, whereas explicit
 ``set_visible_worlds()`` calls compact the visible grid unless ``reflow=False``.
+
+.. _deformable-visual-meshes:
+
+Deformable visual meshes
+------------------------
+
+.. experimental::
+
+A deformable visual mesh is a triangle mesh that follows simulation elements
+without adding mass or collision geometry
+(:class:`~newton.geometry.DeformableVisualMesh`). It is separate from the
+deformable object records in :doc:`/concepts/deformable_objects`. This guide
+shortens the name to *visual mesh*. Evaluating a mesh's current shape is
+*skinning*, so the viewer GUI calls these *skinned meshes*, and USD import
+calls the authored source a *graphics mesh*. Attach one to simulation
+particles with explicit particle indices:
+
+.. code-block:: python
+
+   visual_index = builder.add_deformable_visual_mesh(
+       vertices, indices, kind="particle", parent=particle_indices, label="skin"
+   )
+   model = builder.finalize()
+   mesh = model.deformable_visual_meshes[visual_index]
+
+Each visual vertex is placed at its particle's current position; ``vertices``
+only records the bind pose. Every driving particle must belong to one world.
+Builder composition and replication offset the particle indices and keep the
+authored rest geometry. Meshes with equal rest vertices and indices share
+device storage, including replicated copies, while their bindings stay
+independent. Do not edit the finalized arrays in place.
+
+Evaluate the current positions and normals for a state:
+
+.. code-block:: python
+
+   visuals = newton.geometry.DeformableVisuals(model)
+   visuals.update(state)
+   points = visuals.get_points(visual_index)
+
+Allocate once and reuse the output. Update it before reading; it does not track
+which state is current. Allocate the output before CUDA capture and replay
+before consuming the result. Call ``visuals.wait()`` when consuming on another
+stream. Finish reads before the next update overwrites the buffers. Allocate
+separate outputs for simultaneous snapshots. Skinning is not differentiable.
+
+A warm-up update is recommended to load kernels before capture. Newton does
+not warn when it is skipped: Warp can also load kernels during capture on
+supported drivers. See :func:`~warp.capture_begin` for kernel-loading options.
+Capture records the update but does not execute it:
+
+.. code-block:: python
+
+   visuals = newton.geometry.DeformableVisuals(model)
+   visuals.update(state)  # Recommended: load kernels before capture.
+   with wp.ScopedCapture(model.device) as capture:
+       visuals.update(state)
+   wp.capture_launch(capture.graph)  # Run before a viewer or camera reads the output.
+
+Keep captured input and output arrays alive without replacing their storage.
+
+Triangle and tetrahedron bindings take explicit parent elements and
+barycentric weights. Name the owning elements either through a recorded
+deformable object or through a raw element range:
+
+.. code-block:: python
+
+   # Cloth from add_cloth_mesh(): the surface's index in builder.surface_label.
+   visual_index = builder.add_deformable_visual_mesh(
+       vertices, indices, kind="triangle", surface=0, parent=parent_tris, weights=weights
+   )
+   # Geometry built without a record: pass its [start, end) element range.
+   visual_index = builder.add_deformable_visual_mesh(
+       vertices, indices, kind="tetrahedron", tet_range=(tet_start, tet_end),
+       parent=parent_tets, weights=barycentric_weights,
+   )
+
+Each triangle uses three weights; each tetrahedron uses four. Weights must be
+nonnegative and sum to one. ``parent`` holds global element indices inside the
+owning object or range. These bindings follow the weighted particle positions;
+there is no surface-normal offset.
+
+For automatic triangle binding, omit both ``parent`` and ``weights``:
+
+.. code-block:: python
+
+   visual_index = builder.add_deformable_visual_mesh(vertices, indices, kind="triangle", surface=0)
+
+Each vertex projects onto the nearest non-degenerate triangle of the owning
+object or range. The normal offset is discarded. Equal-distance ties choose
+the first triangle.
+
+For automatic tetrahedron binding, omit both ``parent`` and ``weights``:
+
+.. code-block:: python
+
+   visual_index = builder.add_deformable_visual_mesh(vertices, indices, kind="tetrahedron", volume=0)
+
+Each vertex follows a containing non-degenerate tetrahedron of the owning
+object or range; among several, the one it lies deepest inside wins, then the
+lowest index. An outside vertex is clamped into the owning tetrahedron with
+the nearest centroid, which can move it sideways, and Newton logs how many
+were clamped. The fallback never leaves the owning object or range.
+
+Rigid bodies, such as rod segments, can drive a mesh without simulation
+particles:
+
+.. code-block:: python
+
+   # Rod from add_rod(): the curve's index in builder.curve_label.
+   visual_index = builder.add_deformable_visual_mesh(vertices, indices, kind="body", curve=0)
+   # Any rigid bodies: pass the candidates, or name one body per vertex through parent.
+   visual_index = builder.add_deformable_visual_mesh(vertices, indices, kind="body", bodies=rod_bodies)
+
+Each vertex binds to the candidate whose center of mass is nearest and then
+follows that body's full pose; equal distances use candidate order. The bind
+pose is stored as body-local offsets, so separate body bindings can show
+seams. Fixed-joint collapse remaps these offsets, including vertices fixed to
+the world. Composition preserves the placement and owning world.
+
+Supported viewers draw skinned meshes through
+:meth:`~newton.viewer.ViewerBase.log_state`. The **Show Skinned Meshes** option
+is independent of **Show Visual** and the simulation triangle display. World
+spacing and layer placement also apply to skinned meshes.
+
+.. code-block:: python
+
+   viewer.set_model(model)
+   viewer.set_deformable_visuals(visuals)  # Optional; the viewer otherwise evaluates.
+   viewer.log_state(state)
+
+Update shared output before logging. Hidden meshes stop uploading geometry;
+showing them restores the latest evaluated points. Backend differences are
+listed below. :meth:`ModelBuilder.add_usd` can bind graphics meshes to imported
+deformables; see :ref:`usd-deformable-visual-import`.
+
+Pass per-vertex ``uvs`` and an image array or path as ``texture`` when adding a
+visual mesh. GL, USD, RTX, and Rerun viewers pick up a new ``mesh.texture``
+array or path when the mesh is next logged; set it to ``None`` to remove the
+texture. Editing an image in place or changing a file at the same path is not
+supported for these cached assets. :class:`~newton.viewer.ViewerFile` records
+the texture it sees when the model is recorded, and
+:class:`~newton.sensors.SensorCamera` loads textures once at construction. For
+ordinary ``log_mesh()`` meshes, GL, USD, and RTX remove a previously bound
+texture when a later call omits ``texture`` or ``uvs``. Skinned meshes keep
+their topology fixed.
+
+USD exports replacement image arrays to separate files. Unchanged arrays reuse
+their existing file. Material bindings are not time-sampled: the export uses
+the last assigned texture, not a texture animation. RTX updates the material
+binding after any in-flight render finishes, without replacing mesh geometry.
+RTX applies UVs supplied with a replacement image, including to its instances.
+Changing only UVs while reusing the same image object or file path is not
+supported.
+These updates are intended for occasional appearance changes, not video textures.
+Distinct image contents create separate PNG files. USD keeps those files next
+to the exported stage. RTX keeps them in its private temporary directory until
+the viewer closes, so many unique replacements can use substantial disk space
+during a session. Reuse a fixed set of image arrays or file paths for bounded
+texture variation.
+
+:class:`~newton.viewer.ViewerFile` records deformable visual meshes and
+simulation state without evaluating them. JSON and binary recordings rebuild
+their skinning batches on first use. Load into an empty Model to restore the
+recorded meshes. A finalized Model that already has meshes keeps them; the
+recording's driver counts and mesh layout must then match. Older physics-only
+recordings still load into a compatible model with meshes.
+
+.. list-table:: Skinned mesh support
+   :header-rows: 1
+   :widths: 15 15 70
+
+   * - Viewer
+     - Support
+     - Backend differences
+   * - GL
+     - Draws
+     - Uploads topology once and reuses textures. Either mesh CUDA interop flag
+       enables device-side vertex updates; otherwise it uses host uploads.
+       Each mesh copy uploads its own texture.
+   * - USD
+     - Exports
+     - Writes time-sampled geometry. Texture replacement updates the material
+       for the whole recording.
+   * - RTX
+     - Draws
+     - Uses USD meshes and textures. When borrowing a stage, overlays start
+       hidden and do not replace authored prims; enable them explicitly.
+   * - Rerun
+     - Draws
+     - Decodes each texture path once per model layer, but re-logs each visible
+       mesh with its texture every frame.
+   * - File
+     - Records
+     - Saves mesh data and simulation state for playback. Does not evaluate
+       skins and ignores the display option.
+   * - Null
+     - No drawing
+     - Does not evaluate skins and ignores the display option.
+   * - Viser
+     - No drawing
+     - Skinned meshes are off by default; enabling them raises an error.
+       Simulation geometry remains available.
+
+For example, bind a triangle to a small cloth and evaluate its current points:
+
+.. testcode:: deformable-visual-mesh
+
+   import newton
+   import newton.geometry
+   import numpy as np
+   import warp as wp
+
+   builder = newton.ModelBuilder()
+   builder.add_cloth_grid(
+       pos=(0.0, 0.0, 1.0), rot=wp.quat_identity(), vel=(0.0, 0.0, 0.0),
+       dim_x=2, dim_y=2, cell_x=0.5, cell_y=0.5, mass=0.1, label="cloth",
+   )
+   mesh_index = builder.add_deformable_visual_mesh(
+       vertices=[(0.1, 0.1, 1.0), (0.4, 0.1, 1.0), (0.1, 0.4, 1.0)],
+       indices=[0, 1, 2], kind="triangle", surface=0,
+   )
+   model = builder.finalize()
+   visuals = newton.geometry.DeformableVisuals(model)
+   state = model.state()
+   visuals.update(state)
+   assert visuals.get_points(mesh_index).shape == (3,)
+
+.. _deformable-visual-camera-output:
+
+Camera sensor output
+~~~~~~~~~~~~~~~~~~~~
+
+.. experimental::
+   The camera's ``deformable_surface_mode`` option and its ``deformable_visuals=``
+   argument may change without a formal deprecation cycle.
+
+:class:`~newton.sensors.SensorCamera` evaluates visual meshes automatically during
+``update()``. It uses the current mesh for RGB, depth, normals, and albedo output.
+In ``shape_index_image`` a visual mesh reports the same triangle-mesh value as a
+simulation cloth; per-mesh ids are not available yet. Visual meshes follow
+``RenderConfig.enable_backface_culling`` like the simulation surface, so their back
+faces are hidden by default, whereas the viewers draw them from both sides. Both
+surfaces share one ray-traced mesh that keeps only the closest hit, so a culled
+back face also hides the deformable surfaces behind it, as for a folded cloth. All
+native binding types are supported: particles, triangles, tetrahedra, and rigid
+segments. Physics and collision geometry remain unchanged.
+
+Visual meshes can overlap the simulation surface or lie inside it. Drawing both
+may hide parts of the visual mesh. With culling on, a skin wound opposite to its
+cloth can leave a hole where its back face is the closest hit. The camera
+renders both by default, as the viewers do, and does not guess which simulation
+triangles a visual mesh covers. ``deformable_surface_mode`` selects the surfaces at
+construction: ``SensorCamera.DeformableSurfaceMode.VISUAL_ONLY`` leaves every
+simulation triangle out and ``SIMULATION_ONLY`` leaves the visual meshes out.
+Both surfaces share one ray-traced mesh, so this is a constructor argument
+rather than a render setting; construct a second camera for another view. Rigid
+shapes and standalone particles are unaffected, particles belonging to a
+left-out surface do not reappear as spheres, and
+``RenderConfig.enable_particles=False`` hides standalone particles too.
+
+The viewer switches ``show_triangles=True, show_deformable_visual_meshes=True``
+correspond to ``BOTH``; ``True, False`` corresponds to ``SIMULATION_ONLY``;
+and ``False, True`` corresponds to ``VISUAL_ONLY``. Unlike a viewer, the camera
+does not offer a mode that hides both surfaces.
+
+Texture files are loaded when the camera is constructed, including textures on
+visual meshes. A missing file can therefore fail construction even for depth-only
+output or when ``RenderConfig.enable_textures=False``. Pass
+``SensorCamera(model, load_textures=False)`` to skip loading all textures, for
+example when replaying a recording without its image files.
+
+By default, the camera skins visual points directly into its own buffer, in at
+most four launches however many worlds were replicated. It does not compute
+unused vertex normals. Create the camera once:
+
+.. testcode:: deformable-visual-mesh
+
+    from newton.sensors import SensorCamera
+
+    camera = SensorCamera(
+        model,
+        default_render_config=SensorCamera.RenderConfig(enable_textures=True),
+        deformable_surface_mode=SensorCamera.DeformableSurfaceMode.VISUAL_ONLY,
+    )
+
+Allocate the camera inputs once as well. Then render each frame from the current
+state:
+
+.. testcode:: deformable-visual-mesh
+
+    rays = camera.compute_camera_rays_pinhole(32, 32, fov=np.deg2rad(45), device=model.device)
+    poses = wp.array([wp.transform(wp.vec3(0.5, 0.5, 3.0), wp.quat_identity())], dtype=wp.transform, device=model.device)
+    color = camera.allocate_image_color(1, 32, 32)
+    depth = camera.allocate_image_depth(1, 32, 32)
+
+    camera.update(state, poses, rays, color_image=color, depth_image=depth)
+
+If a viewer already needs evaluated visuals, both can reuse the result
+(:class:`~newton.viewer.ViewerNull` only stands in for a rendering viewer here):
+
+.. testcode:: deformable-visual-mesh
+
+    from newton.viewer import ViewerNull
+    viewer = ViewerNull()
+    viewer.set_model(model)
+
+    visuals = newton.geometry.DeformableVisuals(model)  # Allocate once.
+    viewer.set_deformable_visuals(visuals)
+
+    visuals.update(state)  # After each simulation step.
+    viewer.begin_frame(0.0)
+    viewer.log_state(state)
+    viewer.end_frame()
+    camera.update(state, poses, rays, color_image=color, depth_image=depth, deformable_visuals=visuals)
+
+Supplied output is consumed as-is. Update or replay it before rendering; the
+camera does not check its source state or freshness. It waits for the submitted
+visual update, then copies the points into its own buffer on the model device.
+On CUDA this is a GPU-to-GPU copy, not a CPU transfer. The camera does not repeat
+skinning. Finish consumption before overwriting shared output.
+
+The camera uploads topology, UVs, and textures during setup. After that it skins
+or copies visual points into its vertex buffer on the model device and
+refits the triangle BVH. CUDA models do not copy those vertices through the CPU.
+Warm up skinning and rendering before capturing them in a CUDA graph. Each mesh
+keeps its model world; viewer-only world offsets do not affect camera images.
+
+When no visual meshes are selected, simulation triangles keep using the
+supplied State's particle buffer. Switching to a different buffer rebuilds
+that mesh's BVH.
+
+UV textures can come from a file or an in-memory image. Configure them before
+creating the sensor; later texture changes require a new sensor, and
+``load_textures=False`` leaves visual meshes untextured like shape meshes. Texture alpha
+does not make the surface transparent. Untextured skins are white before
+lighting. The camera uses triangle normals, not the smooth normals used by some
+viewers. Cubic and triplanar texture projection are not supported for skinned meshes.

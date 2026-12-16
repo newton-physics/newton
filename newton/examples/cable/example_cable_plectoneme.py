@@ -197,7 +197,6 @@ class Example:
         self.contacts = self.collision_pipeline.contacts()
         if self.solver_type == "kamino":
             config = newton.solvers.SolverKamino.Config.from_model(self.model, dynamics_solver="lox")
-            config.use_collision_detector = False
             # Integrating the projected twist keeps the strands from passing through each other at peak supercoiling
             config.lox.projected_twist_fraction = 1.0
             self.solver = newton.solvers.SolverKamino(self.model, config=config)

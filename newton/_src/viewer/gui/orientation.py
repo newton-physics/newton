@@ -75,7 +75,8 @@ class OrientationGizmo:
         and dragging remain responsive even while the geometry is unchanged.
         """
         ui = self.controls.workspace.gui.ui.imgui
-        key = (camera.yaw, camera.pitch, camera.up_axis, *center, scale, ui.get_font(), ui.get_font_size())
+        up_axis = int(camera.up_axis)
+        key = (camera.yaw, camera.pitch, up_axis, *center, scale, ui.get_font(), ui.get_font_size())
         if self._projection_key == key:
             return
         self._projection_key = key
@@ -84,10 +85,10 @@ class OrientationGizmo:
         positions = center + basis.T * (44 * scale)
         self._toward, self._axis_heads, self._axis_order = toward, positions, np.argsort(toward)
 
-        labels = {(camera.up_axis, 1): "TOP", (camera.up_axis, -1): "BOTTOM"}
+        labels = {(up_axis, 1): "TOP", (up_axis, -1): "BOTTOM"}
         front = np.zeros(3)
-        front[2 if camera.up_axis == 1 else 1] = 1 if camera.up_axis == 1 else -1
-        world_up = np.eye(3)[camera.up_axis]
+        front[2 if up_axis == 1 else 1] = 1 if up_axis == 1 else -1
+        world_up = np.eye(3)[up_axis]
         world_right = np.cross(-front, world_up)
         for vector, positive, negative in ((front, "FRONT", "BACK"), (world_right, "RIGHT", "LEFT")):
             axis = int(np.argmax(np.abs(vector)))

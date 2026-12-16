@@ -3,8 +3,6 @@
 
 """Sparse Warp kernels for the Kamino SCC solver."""
 
-from __future__ import annotations
-
 from functools import cache
 
 import warp as wp
@@ -36,7 +34,7 @@ from .projections import (
 )
 from .types import SCCConfigStruct, SCCStatus
 
-wp.set_module_options({"enable_backward": False})
+wp.set_module_options({"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "enable_backward": False})
 
 float32 = wp.float32
 int32 = wp.int32
@@ -49,7 +47,9 @@ def make_sparse_bilateral_solve_kernel(block_size: int):
     """Prepare, solve and scatter one world's bilateral block in a single CTA."""
     solve = make_llt_blocked_solve_func(block_size)
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def sparse_bilateral_solve(
         problem_vio: wp.array[int32],
         problem_njc: wp.array[int32],
@@ -1932,7 +1932,9 @@ def _compact_unilateral_correction(
     return correction
 
 
-@wp.kernel(module="unique", enable_backward=False)
+@wp.kernel(
+    module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+)
 def _assemble_compact_unilateral_schur_tiled(
     problem_dim: wp.array[int32],
     problem_njc: wp.array[int32],
@@ -3078,8 +3080,6 @@ def make_compact_schur_pgs_kernel(max_rows: int):
 
     @wp.func
     def get_component(values: vector, index: int32) -> float32:
-        # Capture the local type so Warp can resolve deferred annotations.
-        values = vector(values)
         value = values[0]
         for i in range(1, wp.static(chunks)):
             value = wp.where(index == int32(i), values[i], value)
@@ -3103,7 +3103,12 @@ def make_compact_schur_pgs_kernel(max_rows: int):
 
     # Capping registers keeps 24 warps resident per SM with 128-thread blocks;
     # the serial sweeps are latency bound, so occupancy outweighs minor spills.
-    @wp.kernel(module="unique", enable_backward=False, cuda_max_registers=80)
+    @wp.kernel(
+        module="unique",
+        module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED},
+        enable_backward=False,
+        cuda_max_registers=80,
+    )
     def solve_compact_schur_pgs(
         limit_indices: wp.array[int32],
         contact_indices: wp.array[int32],
@@ -3365,7 +3370,9 @@ SMALL_BILATERAL_INVERSE_SIZE = 128
 _INVERSE_TILE = 32
 
 
-@wp.kernel(module="unique", enable_backward=False)
+@wp.kernel(
+    module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+)
 def _invert_small_bilateral_block(
     dim: wp.array[int32],
     L_storage: wp.array2d[float32],
@@ -3414,7 +3421,9 @@ def _invert_small_bilateral_block(
             wp.tile_store(D_i, block, offset=(tile_i * size, tile_j * size))
 
 
-@wp.kernel(module="unique", enable_backward=False)
+@wp.kernel(
+    module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+)
 def _apply_small_bilateral_inverse(
     dim: wp.array[int32],
     vio: wp.array[int32],
@@ -3451,7 +3460,9 @@ def make_sparse_bilateral_inverse_kernel(body_capacity: int):
     @wp.func_native(f"__shared__ float values[{workspace_size}]; return reinterpret_cast<uint64_t>(values);")
     def workspace_pointer() -> wp.uint64: ...
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(
+        module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+    )
     def sparse_bilateral_inverse(
         problem_vio: wp.array[int32],
         problem_njc: wp.array[int32],
@@ -3542,7 +3553,9 @@ def make_sparse_bilateral_inverse_kernel(body_capacity: int):
     return sparse_bilateral_inverse
 
 
-@wp.kernel(module="unique", enable_backward=False)
+@wp.kernel(
+    module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+)
 def _build_sparse_bilateral_block(
     # Inputs:
     model_bodies_inv_m_i: wp.array[float32],
@@ -3595,7 +3608,9 @@ def _build_sparse_bilateral_block(
         bilateral_D[ld * col + row] = val
 
 
-@wp.kernel(module="unique", enable_backward=False)
+@wp.kernel(
+    module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}, enable_backward=False
+)
 def _set_sparse_bilateral_diagonal(
     # Inputs:
     problem_njc: wp.array[int32],

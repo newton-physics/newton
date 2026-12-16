@@ -239,8 +239,8 @@ class ModelTree:
         elif kind == "actuator_collection":
             for i, actuator in enumerate(self.model.actuators):
                 child = ("actuator_group", i)
-                drive = type(actuator.drive).__name__
-                self.labels[child] = f"Actuator {i} · {drive} ({actuator.num_actuators:,})"
+                control = type(actuator.control).__name__
+                self.labels[child] = f"Actuator {i} · {control} ({actuator.num_actuators:,})"
                 self.meta[child] = {"world": -1}
                 self.parents[child] = key
                 self.children[key].append(child)

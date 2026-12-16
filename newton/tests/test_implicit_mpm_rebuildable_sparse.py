@@ -176,13 +176,22 @@ def test_rebuildable_sparse_rejects_inconsistent_hierarchy_capacity(test, device
 
 
 def test_rebuildable_sparse_grid_excludes_inactive_particles(test, device):
-    """Verify inactive particles do not contribute to sparse-grid construction."""
+    """Exclude inactive particles from bounded and exact sparse-grid construction."""
     model = _make_particle_model(device, [(0.01, 0.01, 0.01), (1000.01, 1000.01, 1000.01)], (1,))
-    solver = _make_sparse_solver(model, max_active_cell_count=2)
 
-    test.assertTrue(solver._sparse_rebuildable)
-    test.assertEqual(solver._scratchpad.grid.cell_grid.get_active_stats().voxel_count, 1)
-    solver.check_sparse_grid_rebuild_status()
+    for capacity in (2, -1):
+        with test.subTest(capacity=capacity):
+            solver = _make_sparse_solver(model, max_active_cell_count=capacity)
+            test.assertEqual(solver._sparse_rebuildable, capacity > 0)
+            test.assertEqual(solver._scratchpad.grid.cell_grid.get_active_stats().voxel_count, 1)
+            solver.check_sparse_grid_rebuild_status()
+
+    model.particle_flags.zero_()
+    solver.notify_model_changed(newton.ModelFlags.PARTICLE_PROPERTIES)
+    state = model.state()
+    solver.step(state, state, None, None, 0.001)
+    np.testing.assert_array_equal(state.particle_q.numpy(), model.particle_q.numpy())
+    test.assertEqual(state.velocity_field.space.geometry.cell_grid.get_active_stats().voxel_count, 1)
 
 
 def test_rebuildable_sparse_grid_excludes_deformable_collider_particles(test, device):
