@@ -275,6 +275,24 @@ class TestMuJoCoSolver(unittest.TestCase):
                     state = self._step_frames(model, *flag_sets["none"], graph=True)
                     self._assert_states_close(state, reference)
 
+        # Steps that skip the force inputs keep MuJoCo's applied forces, also next to a ball joint, whose own forces
+        # are converted again.
+        joint = newton.StateFlags.JOINT_Q | newton.StateFlags.JOINT_QD
+        for use_mujoco_cpu in backends:
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu, forces="kept"):
+                model = build(with_ball=True).finalize(device="cpu" if use_mujoco_cpu else None)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+                state_0, state_1, control = model.state(), model.state(), model.control()
+                state_0.body_f.fill_(wp.spatial_vector(0.0, 0.0, 5.0, 0.0, 0.0, 0.0))
+                solver.step(state_0, state_1, control, None, 0.005)
+                data = solver.mj_data if use_mujoco_cpu else solver.mjw_data
+                xfrc = np.array(data.xfrc_applied if use_mujoco_cpu else data.xfrc_applied.numpy()[0])
+                self.assertTrue(np.any(xfrc != 0.0))
+                solver.step(state_1, state_0, control, None, 0.005, state_in_flags=joint)
+                np.testing.assert_array_equal(
+                    data.xfrc_applied if use_mujoco_cpu else data.xfrc_applied.numpy()[0], xfrc
+                )
+
         if not wp.get_cuda_device_count():
             return
         # The skipped work is skipped: a step without outputs leaves state_out as it was.
@@ -291,19 +309,20 @@ class TestMuJoCoSolver(unittest.TestCase):
         np.testing.assert_array_equal(state_1.particle_q.numpy()[0], state_0.particle_q.numpy()[0])
         # Kinematic joints keep following the input state.
         np.testing.assert_array_equal(state_1.joint_q.numpy()[8:], state_0.joint_q.numpy()[8:])
-        # Steps that skip the force inputs keep MuJoCo's applied forces.
-        solver.step(state_0, state_1, control, None, 0.005)
-        xfrc = solver.mjw_data.xfrc_applied.numpy()
-        state_1.body_f.fill_(wp.spatial_vector(0.0, 0.0, 50.0, 0.0, 0.0, 0.0))
-        solver.step(
-            state_1,
-            state_0,
-            control,
-            None,
-            0.005,
-            state_in_flags=newton.StateFlags.JOINT_Q | newton.StateFlags.JOINT_QD,
-        )
-        np.testing.assert_array_equal(solver.mjw_data.xfrc_applied.numpy(), xfrc)
+        # A step that pushes nothing still sets its timestep, also when a graph replays it.
+        builder = newton.ModelBuilder()
+        link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+        builder.add_articulation([builder.add_joint_revolute(-1, link, axis=wp.vec3(0.0, 1.0, 0.0))])
+        pendulum = builder.finalize()
+        solver = SolverMuJoCo(pendulum, disable_contacts=True, kinematic_switchable_roots=False)
+        s0, s1 = pendulum.state(), pendulum.state()
+        none = newton.StateFlags.NONE
+        solver.step(s0, s1, None, None, 0.01)
+        with wp.ScopedCapture() as capture:
+            solver.step(s1, s0, None, None, 0.005, state_in_flags=none, state_out_flags=none)
+        solver.step(s0, s1, None, None, 0.01, state_in_flags=none, state_out_flags=none)
+        wp.capture_launch(capture.graph)
+        self.assertAlmostEqual(float(solver.mjw_model.opt.timestep.numpy()[0]), 0.005, places=6)
         # QACC_SMOOTH converts with the input joint state.
         solver = SolverMuJoCo(model, disable_contacts=True, run_qacc_smooth=True)
         observables = solver.observables({SolverMuJoCo.ObservableKind.QACC_SMOOTH})

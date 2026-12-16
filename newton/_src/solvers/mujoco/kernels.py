@@ -2390,10 +2390,13 @@ def apply_mjc_qfrc_kernel(
     mj_qd_start: wp.array[wp.int32],
     mj_qpos: wp.array2d[wp.float32],
     mj_q_start: wp.array[wp.int32],
+    ball_only: bool,
     # outputs
     qfrc_applied: wp.array2d[wp.float32],
 ):
     worldid, jntid = wp.tid()
+    if ball_only and joint_type[joints_per_world * worldid + jntid] != JointType.BALL:
+        return
     apply_mjc_qfrc_func(
         joint_f,
         joint_q,
@@ -4622,6 +4625,15 @@ def convert_mj_particles_to_warp_kernel(
     particle_qd[i] = wp.vec3(qvel[world, va], qvel[world, va + 1], qvel[world, va + 2])
 
 
+@wp.kernel(enable_backward=False)
+def set_timestep_and_clear_overflow_kernel(dt: float, opt_timestep: wp.array[float], overflow: wp.array[int]):
+    """The part of :func:`push_inputs_to_mjwarp_kernel` that every step needs."""
+    worldid = wp.tid()
+    if worldid < opt_timestep.shape[0]:
+        opt_timestep[worldid] = dt
+    overflow[worldid] = 0
+
+
 @wp.kernel
 def push_inputs_to_mjwarp_kernel(
     joint_q: wp.array[wp.float32],
@@ -4686,15 +4698,19 @@ def push_inputs_to_mjwarp_kernel(
     particle_pinned_body: wp.array[wp.int32],
     body_pos: wp.array2d[wp.vec3],
     push_particles: bool,
-    push_kinematic: bool,
+    sync: bool,
+    kinematic_possible: bool,
     push_forces: bool,
+    joint_q_out: wp.array[wp.float32],
+    joint_qd_out: wp.array[wp.float32],
 ):
     """Push the joint and particle state, control and applied forces to MuJoCo Warp, set the timestep and clear the
     overflow bits.
 
-    Without ``push_state`` (``push_particles``) MuJoCo keeps its joint (particle) state; with ``push_kinematic``,
-    kinematic joints and pinned particles, which follow the input state, are still pushed. Ball joints convert forces
-    and targets with ``mj_qpos_in`` if given. Without ``push_forces`` MuJoCo keeps its applied forces, except for
+    Without ``push_state`` (``push_particles``) MuJoCo keeps its joint (particle) state; on ``sync`` steps, kinematic
+    joints and pinned particles, which follow the input state, are still pushed. Kinematic joints also pass through to
+    ``joint_q_out`` if given, for steps that don't pull the joint state. Ball joints convert forces and targets with
+    ``mj_qpos_in`` if given. Without ``push_forces`` MuJoCo keeps its applied forces, except for
     ball joints, whose joint forces turn with them.
     """
     worldid, tid = wp.tid()
@@ -4702,10 +4718,16 @@ def push_inputs_to_mjwarp_kernel(
         if worldid < opt_timestep.shape[0]:
             opt_timestep[worldid] = dt
         overflow[worldid] = 0
-    if tid < joints_per_world and (
-        push_state
-        or (push_kinematic and (body_flags[joint_child[joints_per_world * worldid + tid]] & BodyFlags.KINEMATIC) != 0)
-    ):
+    kinematic = False
+    if kinematic_possible and tid < joints_per_world:
+        kinematic = (body_flags[joint_child[joints_per_world * worldid + tid]] & BodyFlags.KINEMATIC) != 0
+    if kinematic and joint_q_out:
+        joint_id = joints_per_world * worldid + tid
+        for i in range(joint_q_start[joint_id], joint_q_start[joint_id + 1]):
+            joint_q_out[i] = joint_q[i]
+        for i in range(joint_qd_start[joint_id], joint_qd_start[joint_id + 1]):
+            joint_qd_out[i] = joint_qd[i]
+    if tid < joints_per_world and (push_state or (sync and kinematic)):
         convert_warp_coords_to_mj_func(
             joint_q,
             joint_qd,
@@ -4791,7 +4813,7 @@ def push_inputs_to_mjwarp_kernel(
             tid,
         )
     if tid < particle_qpos_adr.shape[0]:
-        if push_particles or push_kinematic:
+        if push_particles or sync:
             convert_warp_particles_to_mj_func(
                 particle_q,
                 particle_qd,
