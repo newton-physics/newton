@@ -93,7 +93,7 @@ class Example:
     def __init__(self, viewer, args):
         self.viewer = viewer
         self.device = wp.get_device()
-        self.solver_type = args.solver
+        self.solver_type = getattr(args, "solver", "mujoco")
         use_mujoco_contacts = getattr(args, "use_mujoco_contacts", False)
         if use_mujoco_contacts and self.solver_type != "mujoco":
             raise ValueError("--use-mujoco-contacts requires --solver mujoco")
