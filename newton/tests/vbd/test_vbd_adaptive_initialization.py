@@ -94,6 +94,35 @@ def test_adaptive_initialization_keeps_free_fall_exact(test, device):
     np.testing.assert_allclose(z, -drop, rtol=1.0e-4)
 
 
+def test_adaptive_initialization_follows_kinematic_body(test, device):
+    """Predict the push of a kinematic box that VBD moves, but leave a two-way dynamic box to the solve."""
+    for kinematic in (True, False):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+        _sheet(builder, 0.0)
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, -1.0), wp.quat_identity()), is_kinematic=kinematic)
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.01)
+        builder.color()
+        model = builder.finalize(device=device)
+        solver = newton.solvers.SolverVBD(model, iterations=2, particle_adaptive_initialization=True)
+        pipeline = newton.CollisionPipeline(model, soft_contact_gap=0.002)
+        contacts = pipeline.contacts()
+
+        # VBD moves its own bodies from the previous pose to the input pose.
+        # Moving through a 0.1 mm gap lifts the initial iterate above its start.
+        state_in, state_out = model.state(), model.state()
+        solver.body_q_prev.fill_(wp.transform(wp.vec3(0.0, 0.0, -0.0131), wp.quat_identity()))
+        state_in.body_q.fill_(wp.transform(wp.vec3(0.0, 0.0, -0.0121), wp.quat_identity()))
+        pipeline.collide(state_in, contacts)
+        test.assertGreater(contacts.soft_contact_count.numpy()[0], 0)
+        solver._refresh_body_particle_contact_state(contacts, True)
+        solver._initialize_particles(state_in, state_out, contacts, _DT)
+        lowest = state_in.particle_q.numpy()[:, 2].min()
+        if kinematic:
+            test.assertGreater(lowest, 0.0)
+        else:
+            test.assertAlmostEqual(lowest, -_GRAVITY * _DT * _DT, delta=1.0e-9)
+
+
 def test_adaptive_initialization_releases_resting_sheet(test, device):
     """A lightly iterated sheet settles, then gets the full gravity kick immediately on release."""
     model, pipeline, contacts, state_in, state_out = _sheet_on_plane(device)
@@ -202,6 +231,56 @@ def test_adaptive_initialization_preserves_self_contact_momentum(test, device):
     np.testing.assert_allclose(solver.inertia.numpy()[:, 2] - x[:, 2], free, atol=1.0e-9)
 
 
+def test_adaptive_initialization_keeps_overflowed_edge_pairs(test, device):
+    """Each stored self-contact candidate gets one predictor row, even when an edge list overflows."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -_GRAVITY))
+    _sheet(builder, 0.0, cells=8)
+    builder.add_cloth_grid(
+        pos=wp.vec3(0.0, -0.1, 0.002),
+        rot=wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5),
+        vel=wp.vec3(0.0),
+        dim_x=8,
+        dim_y=8,
+        cell_x=0.02,
+        cell_y=0.02,
+        mass=0.025 / 81,
+        particle_radius=0.003,
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(
+        model,
+        iterations=1,
+        particle_adaptive_initialization=True,
+        particle_enable_self_contact=True,
+        particle_self_contact_margin=0.003,
+        particle_self_contact_gap=0.002,
+        particle_edge_contact_buffer_size=2,
+    )
+    state = model.state()
+    solver._collision_detection_penetration_free(state)
+
+    info = solver.trimesh_collision_info
+    pairs = info.edge_colliding_edges.numpy().reshape(-1, 2)[:, 1]
+    offsets = info.edge_colliding_edges_offsets.numpy()
+    counts = np.minimum(info.edge_colliding_edges_count.numpy(), info.edge_colliding_edges_buffer_sizes.numpy())
+    stored = {(e, int(f)) for e in range(model.edge_count) for f in pairs[offsets[e] : offsets[e] + counts[e]]}
+    unique = {(min(e, f), max(e, f)) for e, f in stored if e != f}
+    # The scene must keep a pair that only the higher edge index stores.
+    test.assertTrue(any((f, e) not in stored for e, f in stored if e > f))
+    vertex_counts = np.minimum(
+        info.vertex_colliding_triangles_count.numpy(), info.vertex_colliding_triangles_buffer_sizes.numpy()
+    )
+
+    # A wide margin turns every stored candidate into a row.
+    predictor = solver._contact_predictor
+    predictor.buffer.count.zero_()
+    predictor.buffer.degree.zero_()
+    solver.particle_self_contact_margin = 1.0
+    predictor.collect_self_contacts(solver, state.particle_q)
+    test.assertEqual(int(predictor.buffer.count.numpy()[0]), int(vertex_counts.sum()) + len(unique))
+
+
 def test_adaptive_initialization_replays_release_in_graph(test, device):
     """Replay the same graph with the plane present, then with an empty contact list."""
     model, pipeline, contacts, state_in, state_out = _sheet_on_plane(device, cells=16)
@@ -301,9 +380,11 @@ class TestVBDAdaptiveInitialization(NewtonTestCase):
 
 for fn in (
     test_adaptive_initialization_keeps_free_fall_exact,
+    test_adaptive_initialization_follows_kinematic_body,
     test_adaptive_initialization_releases_resting_sheet,
     test_adaptive_initialization_supports_overhang,
     test_adaptive_initialization_preserves_self_contact_momentum,
+    test_adaptive_initialization_keeps_overflowed_edge_pairs,
     test_adaptive_initialization_resolves_friction_creep,
 ):
     add_function_test(TestVBDAdaptiveInitialization, fn.__name__, fn, devices=get_test_devices())

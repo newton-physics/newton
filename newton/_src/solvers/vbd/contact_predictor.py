@@ -90,6 +90,15 @@ def _append_self_contact(
             _append_contact(particles, weights, n, gradient / hessian, hessian, friction, wp.vec3(), buffer)
 
 
+@wp.func
+def _edge_list_contains(info: TriMeshCollisionInfo, edge: int, other: int) -> bool:
+    offset = info.edge_colliding_edges_offsets[edge]
+    for j in range(get_edge_colliding_edges_count(info, edge)):
+        if info.edge_colliding_edges[2 * (offset + j) + 1] == other:
+            return True
+    return False
+
+
 @wp.kernel
 def _collect_self_contacts(
     info: TriMeshCollisionInfo,
@@ -128,7 +137,9 @@ def _collect_self_contacts(
         offset = info.edge_colliding_edges_offsets[first]
         for j in range(get_edge_colliding_edges_count(info, first)):
             second = info.edge_colliding_edges[2 * (offset + j) + 1]
-            if first >= second:
+            # Keep each pair once, on the lower edge index. A full candidate
+            # list can drop a pair that only the partner edge still stores.
+            if first == second or (first > second and _edge_list_contains(info, second, first)):
                 continue
             a = edges[first, 2]
             b = edges[first, 3]

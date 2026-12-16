@@ -533,9 +533,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 prediction from the current gaps, masses, stiffnesses and friction. Supports particle
                 self-contact and contacts with static, kinematic or externally integrated shapes.
                 At rigid supports the predictor can stop approach and leaves rebound to the full solve.
-                With few iterations a load transmitted through cloth can still cause excess slip.
-                Adds four Jacobi sweeps (32 with self-contact) and scratch space proportional
-                to the candidate capacities.
+                With few iterations a load transmitted through cloth can still cause excess slip,
+                and cloth can stay on an opening gripper longer than in a converged solve.
+                Adds four Jacobi sweeps (32 with self-contact) and 80 bytes of scratch space per
+                self-contact candidate slot and soft-contact slot.
                 After enabling this option at runtime or increasing contact capacity, run an
                 uncaptured step with the intended contact buffers before capturing a CUDA graph.
                 The inertial target is unchanged. Zero iterations always use the inertial start.

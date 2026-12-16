@@ -118,9 +118,10 @@ can inherit ``model.vbd`` settings.
        stiffnesses and friction.
      - Try this when resting cloth jitters or sliding cloth creeps too slowly
        at low iteration counts. See :ref:`vbd-jitter-pipeline`.
-     - Adds contact sweeps and scratch space proportional to the candidate
-       capacities. Load transmitted through the cloth can still cause excess
-       slip at low iteration counts.
+     - Adds contact sweeps and 80 bytes of scratch space per contact
+       candidate slot. Load transmitted through the cloth can still cause excess
+       slip at low iteration counts, and cloth can stay on an opening gripper
+       longer.
    * - ``particle_enable_self_contact`` (False)
      - Vertex-triangle and edge-edge self-contact with DAT.
      - Cloth folds or stacks; soft bodies touch themselves.
@@ -893,9 +894,10 @@ Work through these steps in order and stop at the first one that fixes it.
    ``particle_adaptive_initialization=True``. A contact prediction can reduce
    the initial penetration and the frictional slip that the iterations must
    correct. For a sheet draped over an edge or held in a grasp, compare
-   slip against a run with more iterations at the same time step. The
-   predictor accounts for prescribed surface motion, but only the full
-   solve transmits tension through the sheet and resolves two-way contact.
+   the slip and the release from the grasp against a run with more
+   iterations at the same time step. The predictor accounts for prescribed
+   surface motion, but only the full solve transmits tension through the
+   sheet and resolves two-way contact.
    Raising ``friction_epsilon`` changes the friction law and may weaken a grasp.
 5. Increasing the iterations or the collision detection frequency also helps,
    but both increase the computational cost. Only use them as the last resort.
