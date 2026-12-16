@@ -1699,6 +1699,25 @@ def test_sleeping_contact_f_keeps_the_last_force(test, device):
     test.assertEqual(asleep_steps, 10)
 
 
+def test_sleeping_contact_f_keeps_the_torque(test, device):
+    """Carry the torque part of a sleeping island's skipped contacts along with their force."""
+    scene = _SleepingContactForces(device)
+    scene.settle()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    # Stand in for a spin or rolling friction couple in the recorded rows: resting contacts leave those rows unloaded.
+    history = scene.solver._sleeping.contact_force_history
+    recorded = history.numpy().copy()
+    count = int(scene.contacts.rigid_contact_count.numpy()[0])
+    recorded[:count, 3:] = 1.0 + np.arange(3 * count, dtype=np.float32).reshape(count, 3)
+    history.assign(recorded)
+    scene.step()
+    np.testing.assert_array_equal(scene.awake(), [0, 0])
+    count = int(scene.contacts.rigid_contact_count.numpy()[0])
+    match = scene.contacts.rigid_contact_match_index.numpy()[:count]
+    test.assertTrue((match >= 0).all())
+    np.testing.assert_array_equal(scene.observables.contact_f.numpy()[:count], recorded[match])
+
+
 def test_sleeping_contact_f_wakes_to_the_solved_force(test, device):
     """Report the solved force again once a wake event restores the island's rows."""
     scene = _SleepingContactForces(device)
@@ -2017,6 +2036,7 @@ add_function_test(
 
 for _name in (
     "test_sleeping_contact_f_keeps_the_last_force",
+    "test_sleeping_contact_f_keeps_the_torque",
     "test_sleeping_contact_f_wakes_to_the_solved_force",
     "test_sleeping_contact_f_across_reset",
     "test_sleeping_contact_f_needs_every_step",
