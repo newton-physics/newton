@@ -4161,6 +4161,12 @@ class TestSolverCoupledBodyProxyInertia(unittest.TestCase):
         self.assertEqual(src_solver.input_body_f[1].shape[0], 1)
         np.testing.assert_allclose(src_solver.input_body_f[1][0], expected, atol=1.0e-6)
 
+        # the same wrench is readable at the source body's model index
+        forces = coupled.get_proxy_body_forces("src", "dst").numpy()
+        np.testing.assert_allclose(forces[0], expected, atol=1.0e-6)
+        np.testing.assert_allclose(forces[1:], 0.0)
+        self.assertIsNone(coupled.get_proxy_body_forces("dst", "src"))
+
     def test_body_proxy_feedback_relaxation_blends_next_step_force_input(self):
         _BodyForceRecordingSolver.instances.clear()
         _ProxyBodyHookSolver.instances.clear()
