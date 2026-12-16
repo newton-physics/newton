@@ -2433,7 +2433,12 @@ class CollisionPipeline:
                         shape_world, shape_flags=shape_flags, sort_type="auto", device=device
                     )
                 else:
-                    self.broad_phase = _BroadPhaseImplicitTree(shape_world, shape_flags=shape_flags, device=device)
+                    self.broad_phase = _BroadPhaseImplicitTree(
+                        shape_world,
+                        shape_flags=shape_flags,
+                        excluded=model.shape_collision_filter_pairs_array(),
+                        device=device,
+                    )
                 self.shape_pairs_filtered = None
                 self.shape_pairs_max = _resolve_shape_pairs_max(model, shape_pairs_max)
                 self.shape_pairs_excluded = self._build_excluded_pairs(model)

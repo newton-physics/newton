@@ -2016,7 +2016,7 @@ add_function_test(
 )
 
 
-def test_bvh_exclusion_ranges(test, device):
+def test_bvh_exclusion_ranges(test, device, broad_phase):
     """Keep the BVH's per-shape exclusion ranges safe when a captured filter list changes."""
     builder = newton.ModelBuilder()
     for _ in range(5):
@@ -2025,7 +2025,7 @@ def test_bvh_exclusion_ranges(test, device):
         builder.add_shape_collision_filter_pair(a, b)
     model = builder.finalize(device=device)
     state = model.state()
-    pipe = newton.CollisionPipeline(model, broad_phase="bvh")
+    pipe = newton.CollisionPipeline(model, broad_phase=broad_phase)
     contacts = pipe.contacts()
     np.testing.assert_array_equal(pipe.broad_phase.exclusion_offsets.numpy(), [0, 1, 1, 3, 3, 3])
     pipe.collide(state, contacts)
@@ -2043,8 +2043,15 @@ def test_bvh_exclusion_ranges(test, device):
         pairs = sorted(map(tuple, pipe.broad_phase_shape_pairs.numpy()[:n]))
         test.assertEqual(pairs, sorted(all_pairs.difference(excluded)))
 
+    # A shorter active prefix can end inside a different shape's original range.
+    pipe.shape_pairs_excluded_count = 1
+    pipe.collide(state, contacts)
+    n = int(pipe.broad_phase_pair_count.numpy()[0])
+    pairs = sorted(map(tuple, pipe.broad_phase_shape_pairs.numpy()[:n]))
+    test.assertEqual(pairs, sorted(all_pairs.difference({(1, 2)})))
 
-def test_bvh_replay(test, device):
+
+def test_bvh_replay(test, device, broad_phase):
     """Match exhaustive pairs after moving shapes, disabling groups, and sweeping both endpoints."""
     b = newton.ModelBuilder()
     b.add_ground_plane()
@@ -2059,6 +2066,7 @@ def test_bvh_replay(test, device):
             )
             b.add_shape_sphere(body, radius=0.25)
         b.end_world()
+    b.add_shape_collision_filter_pair(0, 2)
     m = b.finalize(device=device)
     state = m.state()
     pipelines = [
@@ -2066,7 +2074,7 @@ def test_bvh_replay(test, device):
             m, broad_phase=mode, speculative_contact_gap_max=0.5, include_static_kinematic_pairs=include
         )
         for include in (False, True)
-        for mode in ("nxn", "bvh")
+        for mode in ("nxn", broad_phase)
     ]
     streams = [pipe.contacts() for pipe in pipelines]
 
@@ -2102,10 +2110,21 @@ def test_bvh_replay(test, device):
             test.assertEqual(streams[j].rigid_contact_count.numpy()[0], streams[j + 1].rigid_contact_count.numpy()[0])
 
 
-add_function_test(
-    TestCollisionPipelineFilterPairs, "test_bvh_exclusion_ranges", test_bvh_exclusion_ranges, devices=get_test_devices()
-)
-add_function_test(TestCollisionPipelineFilterPairs, "test_bvh_replay", test_bvh_replay, devices=get_test_devices())
+for _tree_mode in ("bvh", "tree"):
+    add_function_test(
+        TestCollisionPipelineFilterPairs,
+        f"test_{_tree_mode}_exclusion_ranges",
+        test_bvh_exclusion_ranges,
+        devices=get_test_devices(),
+        broad_phase=_tree_mode,
+    )
+    add_function_test(
+        TestCollisionPipelineFilterPairs,
+        f"test_{_tree_mode}_replay",
+        test_bvh_replay,
+        devices=get_test_devices(),
+        broad_phase=_tree_mode,
+    )
 
 
 def test_collision_filter_consistent_across_broadphases(test, device):
