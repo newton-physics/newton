@@ -554,7 +554,7 @@ class TestBroadPhase(unittest.TestCase):
     def test_sap_adaptive_chunk_enumerates_dense_pairs(self):
         """Verify adaptive SAP chunks enumerate every overlapping pair exactly once."""
         device = wp.get_device()
-        shape_count = 32
+        shape_count = 67
         expected_count = shape_count * (shape_count - 1) // 2
         shape_lower = wp.full(shape_count, wp.vec3(-1.0), dtype=wp.vec3, device=device)
         shape_upper = wp.full(shape_count, wp.vec3(1.0), dtype=wp.vec3, device=device)
@@ -563,24 +563,29 @@ class TestBroadPhase(unittest.TestCase):
         candidate_pair = wp.zeros(expected_count, dtype=wp.vec2i, device=device)
         candidate_pair_count = wp.zeros(1, dtype=wp.int32, device=device)
 
-        # Keep this fixture on the chunked path even on GPUs with a large automatic grid.
-        BroadPhaseSAP(shape_world, sweep_thread_count_multiplier=5, device=device).launch(
-            shape_lower,
-            shape_upper,
-            None,
-            shape_group,
-            shape_world,
-            shape_count,
-            candidate_pair,
-            candidate_pair_count,
-            device=device,
-        )
-
-        count = int(candidate_pair_count.numpy()[0])
-        self.assertEqual(count, expected_count)
-        actual_pairs = {tuple(pair) for pair in candidate_pair.numpy()[:count]}
         expected_pairs = {(i, j) for i in range(shape_count) for j in range(i + 1, shape_count)}
-        self.assertEqual(actual_pairs, expected_pairs)
+        # Exercise both four-pair chunks and interleaved warps. The latter has
+        # a partial final warp in the grid and a partial final span of pairs.
+        for multiplier in (5, 1):
+            with self.subTest(multiplier=multiplier):
+                phase = BroadPhaseSAP(shape_world, sweep_thread_count_multiplier=multiplier, device=device)
+                self.assertEqual(phase.sweep_thread_count_multiplier, multiplier)
+                phase.launch(
+                    shape_lower,
+                    shape_upper,
+                    None,
+                    shape_group,
+                    shape_world,
+                    shape_count,
+                    candidate_pair,
+                    candidate_pair_count,
+                    device=device,
+                )
+
+                count = int(candidate_pair_count.numpy()[0])
+                self.assertEqual(count, expected_count)
+                actual_pairs = {tuple(pair) for pair in candidate_pair.numpy()[:count]}
+                self.assertEqual(actual_pairs, expected_pairs)
 
     def test_swept_aabb_requires_simultaneous_overlap(self):
         """Reject swept-union overlap unless both AABBs overlap at one time."""

@@ -480,21 +480,33 @@ def _sap_broadphase_kernel(
                 candidate_pair_count,
                 max_candidate_pair,
             )
-            workid += nsweep_in
+            workid = _advance_sap_chunk_base(workid, nsweep_in, total_work_packages)
         return
 
-    # Reuse interval lookups only when the original threads would loop.
-    chunk_size = 4
-    chunk_base = tid * chunk_size
-    chunk_stride = nsweep_in * chunk_size
+    # On long sweeps, interleave 16 visits per lane across each warp.
+    # Keep short sweeps contiguous to avoid crossing many interval ends.
+    if nsweep_in >= 32 and total_work_packages // 16 >= nsweep_in:
+        active_threads = (nsweep_in // 32) * 32
+        if tid >= active_threads:
+            return
+        chunk_base = (tid // 32) * 512 + tid % 32
+        chunk_stride = active_threads * 16
+        chunk_span = int(512)
+        step = int(32)
+    else:
+        chunk_base = tid * 4
+        chunk_stride = nsweep_in * 4
+        chunk_span = int(4)
+        step = int(1)
+
     while chunk_base < total_work_packages:
         flat_id = binary_search(sap_cumulative_sum_in, chunk_base, 0, total_intervals)
-        chunk_offset = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
-        while chunk_offset < chunk_size:
-            workid = chunk_base + chunk_offset
-            chunk_offset += 1
-            if workid >= total_work_packages:
-                continue
+        # Bound the offset before adding it to a possibly near-int32-max base.
+        limit = wp.min(chunk_span, total_work_packages - chunk_base)
+        offset = int(0)  # noqa: RUF046, RUF100 - explicit cast required by Warp codegen
+        while offset < limit:
+            workid = chunk_base + offset
+            offset += step
             if sap_cumulative_sum_in[flat_id] <= workid:
                 flat_id = binary_search(sap_cumulative_sum_in, workid, flat_id + 1, total_intervals)
             _process_sap_work_package(
