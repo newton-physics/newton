@@ -205,7 +205,7 @@ Request ``CONTACT_F`` to export contact wrenches into the standard
 
    observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
    collision.collide(state_in, contacts)
-   solver.step(state_in, state_out, control, contacts, dt, observables=observables)
+   solver.step(state_in, state_out, control, contacts, 1.0 / 120.0, observables=observables)
    contact_f = observables.contact_f
 
 Each row contains world-frame force [N] followed by torque [N·m]. Rigid rows
