@@ -361,15 +361,17 @@ class GridColoring:
         self.colors = colors
         self.longest = longest_first
         self.device = device
-        self.queues = tuple(wp.empty(capacity, dtype=int, device=device) for _ in range(2))
         self.counts = wp.zeros(colors + 2, dtype=int, device=device)
         self.wide_tail = wp.empty_like(self.counts) if colors > 64 and island_start is None else None
         self.masks = None
         self.histogram = None
-        self.tickets = wp.empty(capacity, dtype=wp.int64, device=device)
         self.best = wp.empty((2, nodes), dtype=wp.int64, device=device)
         self.keys = wp.empty(2 * capacity, dtype=wp.int64, device=device)
         self.values = wp.zeros(2 * capacity, dtype=int, device=device)
+        # Radix sort uses the second half of each array as scratch. Between
+        # sorts, matching can borrow those ranges without another allocation.
+        self.tickets = self.keys[capacity:]
+        self.scratch_values = self.values[capacity:]
         self.total = wp.empty(1, dtype=int, device=device)
         self.scratch = wp.zeros(_scan_scratch_size(capacity, device), dtype=wp.int64, device=device)
 
@@ -383,7 +385,7 @@ class GridColoring:
             self.islands.starts = wp.empty(nodes + 1, dtype=int, device=device)
             self.islands.keys = self.keys
             self.islands.jobs = self.values
-            self.islands.ends = self.queues[0]
+            self.islands.ends = self.scratch_values
 
     def _conditional(self):
         device = self.counts.device
@@ -442,7 +444,8 @@ class GridColoring:
             wp.utils.radix_sort_pairs(self.keys, self.values, self.capacity, end_bit=pair_bits)
             wp.launch(_collect_pairs, dim=self.capacity, inputs=[*args, self.groups, self.members], device=self.device)
             n = self.groups
-        a = self.queues[0]
+        # The final permutation is written only after matching has finished.
+        queues = self.scratch_values, ordered_ids
         self.counts.zero_()
         if compact:
             if self.masks is None:
@@ -464,7 +467,7 @@ class GridColoring:
                 right,
                 self.colors,
                 self.counts,
-                a,
+                queues[0],
                 self.tickets,
                 bids[0],
                 self.keys,
@@ -479,7 +482,7 @@ class GridColoring:
 
         def match_range(start, stop):
             for c in range(start, stop):
-                a, b = self.queues[c % 2], self.queues[1 - c % 2]
+                a, b = queues[c % 2], queues[1 - c % 2]
                 wp.launch(
                     _match,
                     dim=threads,
@@ -537,17 +540,18 @@ class GridColoring:
         wp.utils.radix_sort_pairs(
             self.keys, self.values, self.capacity, begin_bit=31 if self.group_pairs else 0, end_bit=order_bits
         )
+        ordered_widths = self.scratch_values
         wp.launch(
             _widths,
             dim=self.capacity,
-            inputs=[self.counts, self.values, ids, widths, ordered_ids, a],
+            inputs=[self.counts, self.values, ids, widths, ordered_ids, ordered_widths],
             device=self.device,
         )
-        scan_with_total(a, starts, self.counts, self.total, self.scratch)
+        scan_with_total(ordered_widths, starts, self.counts, self.total, self.scratch)
         wp.launch(
             _scatter,
             dim=self.capacity,
-            inputs=[self.counts, ordered_ids, starts, slots, self.members, a],
+            inputs=[self.counts, ordered_ids, starts, slots, self.members, ordered_widths],
             device=self.device,
         )
         if self.islands is not None:
