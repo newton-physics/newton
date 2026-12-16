@@ -299,9 +299,10 @@ def compute_collider_delassus_diagonal(
 
     Each row receives the share ``|w| / s`` of a node's mass, with ``w`` its
     interpolation weight and ``s`` the node multiplicity, the sum of the
-    absolute weights of the rows solved in parallel at the node. The diagonal is then
-    ``sum |w| s / m`` over the row's nodes, which majorizes the Delassus operator
-    by the Cauchy-Schwarz inequality.
+    absolute weights of the rows solved in parallel at the node. By the
+    Cauchy-Schwarz inequality, the diagonal with entries ``sum |w| s / m``
+    majorizes the grid contribution to the Delassus operator. The full
+    diagonal also includes the effective inverse mass of the collider.
     """
     i = wp.tid()
 
