@@ -88,6 +88,7 @@ from .kernels import (
     PGS_LOCAL_SOLVE_OWNER_SINGLE,
     PREELIM_MAX_ROWS,
     PROPAGATION_COLOR_TAIL,
+    PROPAGATION_GRID_MIN_ROWS,
     PROPAGATION_UNIT_META,
     PROPAGATION_UNIT_RING,
     ROW_SLOTS_ATOMIC,
@@ -13381,7 +13382,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 head = 4
                 grouped = False
                 island_start = None
-                if self._world_count == 1 and rows >= 131072 and self._max_contacts_alloc >= 32768:
+                if self._world_count == 1 and rows >= PROPAGATION_GRID_MIN_ROWS and self._max_contacts_alloc >= 32768:
                     # Dense manifolds can share one work item and one register load per
                     # ordered body pair. Coupled friction and torsion retain their own units.
                     grouped = (

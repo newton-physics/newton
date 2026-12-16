@@ -12,6 +12,7 @@ from ...sim.articulation import (
     eval_single_articulation_fk,
 )
 from ...sim.contacts import GENERATION_SENTINEL
+from ..constraint_schedule import reserve_rows
 from ..featherstone.kernels import (
     compute_link_transform,
     dense_cholesky,
@@ -4826,6 +4827,17 @@ def adaptive_contact_reach(
     wp.atomic_max(reach, art_to_world[art], 2.0 * horizon * fastest)
 
 
+PROPAGATION_GRID_MIN_ROWS = 131072
+
+
+@wp.func
+def _reserve_propagation_rows(counters: wp.array[int], world: int, width: int, capacity: int) -> int:
+    # Only large single worlds have enough contention to amortize warp aggregation.
+    if capacity >= PROPAGATION_GRID_MIN_ROWS and counters.shape[0] == 1:
+        return reserve_rows(counters, world, width)
+    return wp.atomic_add(counters, world, width)
+
+
 @wp.func
 def _allocate_world_contact_slot(
     c: int,
@@ -5077,7 +5089,7 @@ def _allocate_world_contact_slot(
             return
         contact_path[c] = 1
     elif is_propagation:
-        slot = wp.atomic_add(propagation_slot_counter, world, slots_needed)
+        slot = _reserve_propagation_rows(propagation_slot_counter, world, slots_needed, propagation_max_constraints)
         if slot + slots_needed > propagation_max_constraints:
             wp.atomic_min(propagation_first_rejected_slot, world, slot)
             wp.atomic_add(propagation_dropped_contact_rows, world, slots_needed)
@@ -9600,7 +9612,7 @@ def collect_propagation_units(
     if contact_path[c] != 2:
         return
     world = contact_world[c]
-    idx = wp.atomic_add(world_unit_cursor, world, 1)
+    idx = _reserve_propagation_rows(world_unit_cursor, world, 1, propagation_max_constraints)
     if idx >= propagation_max_constraints:
         return
     base = world * propagation_max_constraints

@@ -15,11 +15,19 @@ from newton._src.solvers.constraint_schedule import (
     get_constraint_coloring_kernel,
     island_color_runs,
     launch_color_passes,
+    reserve_rows,
     wide_color_blocks,
 )
 from newton._src.solvers.grid_coloring import GridColoring
 from newton._src.solvers.islands import IslandRuns, constraint_islands
 from newton.solvers.experimental import slots
+
+
+@wp.kernel(enable_backward=False)
+def _reserve(counters: wp.array[int], starts: wp.array[int]):
+    i = wp.tid()
+    if i % 5 != 0:
+        starts[i] = reserve_rows(counters, i % 3, 1 + 2 * (i % 2))
 
 
 @wp.kernel(enable_backward=False)
@@ -50,6 +58,19 @@ class TestSolverScheduling(unittest.TestCase):
         self.assertEqual(island_color_runs(colors), [(0, 2, 2), (4, 2, 1), (6, 2, 1), (8, 2, 1), (10, 1, 3)])
         self.assertEqual(island_color_runs([]), [])
         self.assertEqual(island_color_runs([[1, 2]] * 5, max_colors=4), [(0, 2, 4), (8, 2, 1)])
+
+    def test_unordered_reservations(self):
+        """Mixed widths and counters must partition the rows even in partially active warps."""
+        for device in wp.get_devices():
+            counters = wp.zeros(3, dtype=int, device=device)
+            starts = wp.empty(79, dtype=int, device=device)
+            wp.launch(_reserve, dim=len(starts), inputs=[counters, starts], device=device)
+            rows = [[], [], []]
+            for i, start in enumerate(starts.numpy()):
+                if i % 5 != 0:
+                    rows[i % 3].extend(range(start, start + 1 + 2 * (i % 2)))
+            for indices, count in zip(rows, counters.numpy(), strict=True):
+                self.assertEqual(sorted(indices), list(range(count)))
 
     def test_world_row_schedule(self):
         """Replay with changing counts, unassigned elements and empty worlds."""

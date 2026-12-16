@@ -12,6 +12,28 @@ import warp as wp
 from ..geometry.utils import WARP_DETERMINISM_OFF
 
 
+@wp.func_native("""
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+const auto key = (static_cast<unsigned long long>(index) << 32) | static_cast<unsigned>(width);
+const unsigned peers = __match_any_sync(__activemask(), key);
+const int lane = threadIdx.x & 31;
+const int leader = __ffs(peers) - 1;
+const int rank = __popc(peers & ((1u << lane) - 1u));
+const int base = lane == leader ? wp::atomic_add(counters, index, width * __popc(peers)) : 0;
+return __shfl_sync(peers, base, leader) + rank * width;
+#else
+return wp::atomic_add(counters, index, width);
+#endif
+""")
+def reserve_rows(counters: wp.array[int], index: int, width: int) -> int:
+    """Reserve consecutive rows in a contended, unordered list and return the first index.
+
+    CUDA lanes requesting the same width from the same counter share an
+    atomic reservation. The caller checks capacity per request.
+    """
+    ...
+
+
 @wp.kernel(enable_backward=False)
 def mark_endpoint_conflicts(
     start: int,
