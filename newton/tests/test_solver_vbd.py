@@ -3646,7 +3646,7 @@ def _vbd_spring_step_energy(
 
 
 def _compressed_spring_hessian_is_psd(test, device):
-    """Spring evaluators project compressed Hessians onto the PSD cone while leaving tension exact."""
+    """Verify compressed spring Hessians remain PSD while tension Hessians remain exact."""
     with wp.ScopedDevice(device):
         spring_indices = wp.array([0, 1], dtype=int, device=device)
         spring_rest_length = wp.array([1.0], dtype=float, device=device)
@@ -3690,7 +3690,7 @@ def _compressed_spring_hessian_is_psd(test, device):
 
 
 def _compressed_spring_vbd_step_stability(test, device):
-    """Compressed and near-singular spring steps move along transverse load and lower step energy."""
+    """Verify compressed and near-singular spring VBD steps move along transverse load and lower step energy."""
     with wp.ScopedDevice(device):
         dt = 1.0 / 60.0
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
@@ -3743,7 +3743,7 @@ def _compressed_spring_vbd_step_stability(test, device):
 
 
 def _compressed_spring_chain_buckling(test, device):
-    """Axially compressed spring chain escapes the collinear saddle point and buckles to lower energy."""
+    """Verify an axially compressed spring chain escapes the collinear saddle point and buckles to lower energy."""
     with wp.ScopedDevice(device):
         dt = 1.0 / 60.0
         chain_n = 6
