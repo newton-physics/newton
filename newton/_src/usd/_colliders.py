@@ -558,20 +558,25 @@ def _parse_colliders(
                         missing_material_prims.append(prim)
                         missing_material_indices.append(len(collider_masses))
                     # Captured before mesh approximation replaces the shape source.
-                    collider_masses.append(
-                        MassInputCollider.from_shape(
-                            builder,
-                            shape_id,
-                            label=path,
-                            density=material.density if has_shape_material else default_shape_density,
-                            thickness=inertia_margin,
-                            mass_api=mass_api,
-                            prim_xform=local_xform if mass_api is not None else None,
-                            prim_scale=prim_scale,
-                            mesh_inertia=collider_properties.mesh_inertia,
-                            mesh_inertia_maxhullvert=collider_properties.mesh_inertia_maxhullvert,
-                        )
+                    collider_mass = MassInputCollider.from_shape(
+                        builder,
+                        shape_id,
+                        label=path,
+                        density=material.density if has_shape_material else default_shape_density,
+                        thickness=inertia_margin,
+                        mass_api=mass_api,
+                        prim_xform=local_xform if mass_api is not None else None,
+                        prim_scale=prim_scale,
+                        mesh_inertia=collider_properties.mesh_inertia,
+                        mesh_inertia_maxhullvert=collider_properties.mesh_inertia_maxhullvert,
                     )
+                    if (
+                        collider_properties.mesh_inertia == "convex"
+                        and collider_properties.mesh_inertia_maxhullvert > 0
+                    ):
+                        # A limited hull depends on vertex order, which normal and UV splitting change.
+                        collider_mass = replace(collider_mass, src=visuals.get_mesh_cached(prim))
+                    collider_masses.append(collider_mass)
 
                 _collect_filtered_pairs(prim, authored_filtered_path_pairs)
 

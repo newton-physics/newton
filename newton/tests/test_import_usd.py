@@ -16526,6 +16526,7 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
     @requires("pxr.Usd", "scipy", *MUJOCO_MODULES)
     def test_mjc_mesh_inertia_scales_mass_overrides_and_point_clouds(self):
         """Apply mjc:inertia after shape scale (picking limited hulls before scale) and through MassAPI."""
+        from pxr import Gf, UsdGeom
         from scipy.spatial import ConvexHull
 
         # 60-vertex irregular cloud where limited hull selection depends on running qhull before scale.
@@ -16561,6 +16562,33 @@ class TestUsdMjcMeshInertia(unittest.TestCase):
                         mesh_attributes=f'inertia="convex" maxhullvert="12" scale="{scale_str}"',
                         vertices=cloud_vertices,
                         faces=cloud_faces,
+                    ),
+                )
+
+        # A drawn prism with flat faceVarying normals splits its vertices; the limited hull must not see that.
+        angles = np.arange(16) * 2.0 * np.pi / 16.0
+        ring = np.stack((np.cos(angles), np.sin(angles)), axis=1)
+        prism_vertices = np.concatenate((np.c_[ring, -np.ones(16)], np.c_[ring, np.ones(16)])).astype(np.float32)
+        prism_faces = ConvexHull(prism_vertices.astype(np.float64)).simplices.copy()
+        triangles = prism_vertices[prism_faces].astype(np.float64)
+        normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        inward = np.einsum("fi,fi->f", normals, triangles[:, 0]) < 0.0
+        prism_faces[inward] = prism_faces[inward][:, ::-1]
+        normals[inward] *= -1.0
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        for visible in (False, True):
+            with self.subTest(limited_hull=6, visible=visible):
+                stage = self._build_usd_mesh_stage(
+                    prism_vertices, prism_faces, inertia_mode="convex", maxhullvert=6, visible=visible
+                )
+                mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/Body/Mesh"))
+                mesh.CreateNormalsAttr([Gf.Vec3f(*map(float, n)) for n in np.repeat(normals, 3, axis=0)])
+                mesh.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
+                builder = self._import_stage(stage)
+                self._assert_matches_native_mjcf(
+                    builder,
+                    self._inline_mjcf(
+                        mesh_attributes='inertia="convex" maxhullvert="6"', vertices=prism_vertices, faces=prism_faces
                     ),
                 )
 
