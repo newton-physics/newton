@@ -1511,6 +1511,8 @@ class TestSteelLargeWorld(unittest.TestCase):
             solver.check_constraint_capacity()
             if order == "split":
                 self.assertIsNotNone(solver._color_unit_friction_setup)
+                if "contact_friction_gap_max" in options:
+                    self.assertEqual(solver._propagation_constraint_count.numpy()[0], 8 * m.body_count)
             if rows == 131072:
                 self.assertEqual(solver._color_world_offsets.numpy()[-1], m.body_count)
             return out.body_qd.numpy()
@@ -1545,6 +1547,17 @@ class TestSteelLargeWorld(unittest.TestCase):
                 ordered = run(131072, **options)
                 compact = run(131072, order="compact", **options)
                 np.testing.assert_array_equal(compact, ordered)
+
+        # Tilt each box so a single pair mixes normal-only and friction rows.
+        q = a.joint_q.numpy().reshape(-1, 7)
+        q[:, 3:] = (0.0, np.sin(0.02), 0.0, np.cos(0.02))
+        a.joint_q.assign(q.ravel())
+        newton.eval_fk(m, a.joint_q, a.joint_qd, a)
+        pipeline.collide(a, contacts)
+        options = {"anchor_beta": 0.0, "contact_friction_gap_max": 0.002}
+        ordered = run(131072, **options)
+        split = run(131072, order="split", deterministic=wp.DeterministicMode.NOT_GUARANTEED, **options)
+        np.testing.assert_array_equal(split, ordered)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_split_contact_pairs(self):
