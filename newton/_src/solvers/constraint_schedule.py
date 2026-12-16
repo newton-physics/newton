@@ -110,7 +110,7 @@ def launch_color_passes(passes, launch, *, grid=None, compact: bool = False) -> 
         launch(passes[-1], stop)
 
     if head and grid is not None and grid.group_pairs:
-        grid.schedule_tail(head, finish)
+        grid.schedule_tail(head, finish, compact=compact)
     else:
         finish(head)
 

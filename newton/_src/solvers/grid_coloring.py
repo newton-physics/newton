@@ -136,10 +136,14 @@ def _match(
 
 
 @wp.kernel
-def _boundaries(counts: wp.array[int], offsets: wp.array[int]):
+def _boundaries(counts: wp.array[int], offsets: wp.array[int], wide_tail: wp.array[int]):
     c = wp.tid()
     # The queue size before each round includes all later colors.
     offsets[c] = counts[0] - counts[c]
+    # A single warp can still have thousands of pairs left on a graph
+    # with fewer than 64 colors. Extend when it would exceed 16 jobs per lane.
+    if wide_tail:
+        wide_tail[c] = int(counts[c] > 512 or counts[64] != 0)
 
 
 @wp.kernel
@@ -336,6 +340,7 @@ class GridColoring:
         self.device = device
         self.queues = tuple(wp.empty(capacity, dtype=int, device=device) for _ in range(2))
         self.counts = wp.zeros(colors + 2, dtype=int, device=device)
+        self.wide_tail = wp.empty_like(self.counts) if colors > 64 and island_start is None else None
         self.masks = None
         self.histogram = None
         self.tickets = wp.empty(capacity, dtype=wp.int64, device=device)
@@ -361,7 +366,7 @@ class GridColoring:
         device = self.counts.device
         return device.is_cuda and device.captures.get(device.stream) is not None and wp.is_conditional_graph_supported()
 
-    def schedule_tail(self, first: int, launch) -> None:
+    def schedule_tail(self, first: int, launch, *, compact: bool = False) -> None:
         """Choose the first single-block color on device during graph replay.
 
         The caller has already processed colors before first. Its callback
@@ -369,11 +374,20 @@ class GridColoring:
         single block for the remaining colors and serial overflow.
         """
         if self.islands is None and first < 64 < self.colors and self._conditional():
-            wp.capture_if(
-                self.counts[64:65],
-                on_true=lambda: launch(min(128, self.colors)),
-                on_false=lambda: launch(first),
-            )
+
+            def extend():
+                wp.capture_if(
+                    self.counts[64:65],
+                    on_true=lambda: launch(min(128, self.colors)),
+                    on_false=lambda: launch(first if compact else 64),
+                )
+
+            # Compaction reorders the rounds, so their queue lengths no
+            # longer describe the jobs remaining after each color.
+            if compact:
+                extend()
+            else:
+                wp.capture_if(self.wide_tail[first : first + 1], on_true=extend, on_false=lambda: launch(first))
         else:
             launch(first)
 
@@ -473,7 +487,9 @@ class GridColoring:
         if compact:
             wp.utils.array_scan(self.histogram, offsets, inclusive=False)
         else:
-            wp.launch(_boundaries, dim=self.colors + 2, inputs=[self.counts, offsets], device=self.device)
+            wp.launch(
+                _boundaries, dim=self.colors + 2, inputs=[self.counts, offsets, self.wide_tail], device=self.device
+            )
         # The 42 low bits hold width and ID. Include the overflow color
         # and keep the all-ones sentinel strictly above it.
         order_bits = 42 + (self.colors + 1).bit_length()

@@ -273,6 +273,15 @@ class TestSolverScheduling(unittest.TestCase):
                 writable = nodes[nodes >= 0]
                 self.assertEqual(len(np.unique(writable)), len(writable))
 
+        # Forty colors of independent stars leave 1,024 jobs after color 24
+        # even though there is no work at color 64.
+        arrays[0].fill_(64 * 40)
+        arrays[2].assign(ids % 64)
+        arrays[3].fill_(-1)
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(outputs[3].numpy()[:41], np.arange(41) * 64)
+        self.assertEqual(cutoff.numpy()[0], 64 if wp.is_conditional_graph_supported() else 24)
+
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_island_colors(self):
         """Every writable endpoint sees the same order after the grid prefix, including overflow."""
