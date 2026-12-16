@@ -238,7 +238,7 @@ class Collision:
         """
         wp.launch(
             kernel=eval_body_contact_kernel,
-            dim=self.body_contact_max,
+            dim=min(self.body_contact_max, contacts.soft_contact_max),
             inputs=[
                 dt,
                 particle_q_prev,
