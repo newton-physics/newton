@@ -5716,7 +5716,7 @@ class TestJointSpaceResponse(unittest.TestCase):
         self.assertEqual(dof_map.numpy()[0].tolist(), [0, 1, 3, 2])
 
         response = JointSpaceResponse(model)
-        response.refresh_from_solve(_mujoco_solve(solver), dof_map=dof_map)
+        _refresh_from_mujoco(response, solver)
         reference = JointSpaceResponse(model)
         reference.refresh(state)
         np.testing.assert_allclose(response.inverse_blocks.numpy(), reference.inverse_blocks.numpy(), rtol=1e-4)
