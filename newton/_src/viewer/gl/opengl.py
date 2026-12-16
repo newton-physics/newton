@@ -1026,15 +1026,22 @@ def update_line_batch(
     if len(colors) != num_lines:
         raise ValueError("Number of line colors must match line begins")
 
-    if name not in batches:
-        batches[name] = LinesGL(max(num_lines, 1000), device, hidden=hidden)
-    elif num_lines > batches[name].max_lines:
-        old_capacity = batches[name].max_lines
-        batches[name].destroy()
-        batches[name] = LinesGL(max(num_lines, old_capacity * 2), device, hidden=hidden)
+    batch = batches.get(name)
+    if batch is not None and num_lines <= batch.max_lines:
+        batch.update(starts, ends, colors)
+        batch.hidden = hidden
+        return
 
-    batches[name].update(starts, ends, colors)
-    batches[name].hidden = hidden
+    capacity = 1000 if batch is None else batch.max_lines * 2
+    replacement = LinesGL(max(num_lines, capacity), device, hidden=hidden)
+    try:
+        replacement.update(starts, ends, colors)
+    except BaseException:
+        replacement.destroy()
+        raise
+    batches[name] = replacement
+    if batch is not None:
+        batch.destroy()
 
 
 class WireframeShapeGL:

@@ -18,7 +18,8 @@ import newton
 import newton.examples
 from newton._src.viewer.optix_recording import LiveMp4Recorder
 from newton._src.viewer.picking import Picking
-from newton.tests.unittest_utils import has_module, requires
+from newton.tests.test_viewer_get_frame import _is_viewer_gl_unavailable_error
+from newton.tests.unittest_utils import has_module, import_pyglet_window, requires
 from newton.viewer import ViewerBase, ViewerGL, ViewerOptix
 
 
@@ -142,17 +143,45 @@ class TestViewerOptix(unittest.TestCase):
 
     def test_authored_mesh_material_detection(self):
         """Apply fallback materials only to meshes without authored PBR data."""
-        model = SimpleNamespace(
-            shape_source=[
-                SimpleNamespace(roughness=None, metallic=None, texture=None),
-                SimpleNamespace(roughness=0.2, metallic=None, texture=None),
-            ]
-        )
+        sources = [
+            SimpleNamespace(roughness=None, metallic=None, texture=None),
+            SimpleNamespace(roughness=0.2, metallic=None, texture=None),
+        ]
         batch = SimpleNamespace(geo_type=newton.GeoType.MESH, model_shapes=[0])
-        self.assertFalse(ViewerOptix._has_authored_mesh_material(model, batch))
+        self.assertFalse(ViewerOptix._has_authored_mesh_material(sources, batch))
 
         batch.model_shapes = [1]
-        self.assertTrue(ViewerOptix._has_authored_mesh_material(model, batch))
+        self.assertTrue(ViewerOptix._has_authored_mesh_material(sources, batch))
+
+    @requires("warp_optix")
+    @unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
+    def test_variant_selection_preserves_authored_appearance(self):
+        """Keep the active variant's authored roughness and color."""
+        default_color = ViewerBase._shape_color_map(0)
+        variants = []
+        for roughness in (None, 0.2):
+            variant = newton.ModelBuilder()
+            mesh = newton.Mesh.create_box(0.25)
+            if roughness is not None:
+                mesh.roughness = roughness
+                mesh.color = default_color
+            variant.add_shape_mesh(variant.add_body(), mesh=mesh)
+            variants.append(variant)
+        builder = newton.ModelBuilder()
+        builder.add_body_variants(builder.add_body(), variants)
+        model = builder.finalize(device="cuda:0")
+        viewer = ViewerOptix(width=32, height=24, headless=True, denoiser="none")
+        try:
+            viewer.set_model(model)
+            flags = model.select_body_variants(wp.array([1], dtype=wp.int32, device=model.device))
+            viewer.notify_model_changed(flags)
+            viewer.log_state(model.state())
+            shape_batch = next(batch for batch in viewer._shape_instances.values() if len(batch.model_shapes))
+            _, colors, materials = viewer._device_material_batches[shape_batch.name]
+            np.testing.assert_allclose(colors.numpy()[0], default_color)
+            self.assertAlmostEqual(float(materials.numpy()[0, 0]), 0.2)
+        finally:
+            viewer.close()
 
     @requires("warp_optix")
     @unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
@@ -257,6 +286,10 @@ class TestViewerOptix(unittest.TestCase):
             np.testing.assert_allclose(frame, expected_frame, atol=1)
             self.assertEqual(frame.shape, (48, 64, 3))
             self.assertGreater(int(np.ptp(frame)), 0)
+            viewer._api.resize(65, 48)
+            viewer._api.resize(64, 48)
+            with self.assertRaisesRegex(RuntimeError, "image buffer"):
+                viewer.get_frame()
         finally:
             viewer.close()
 
@@ -373,7 +406,11 @@ class TestViewerOptix(unittest.TestCase):
         process.poll.return_value = None
         process.wait.return_value = 0
         recorder._proc = process
-        recorder._output_path = Path("recording.mp4")
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        recorder._output_path = output = Path(directory.name) / "recording.mp4"
+        recorder._pending_path = pending = output.with_suffix(".mp4.part")
+        pending.write_bytes(b"clip")
         device = np.zeros((2, 2, 3), dtype=np.uint8)
         host = np.ones((2, 2, 3), dtype=np.uint8)
         device_ref, host_ref = weakref.ref(device), weakref.ref(host)
@@ -406,7 +443,9 @@ class TestViewerOptix(unittest.TestCase):
         with mock.patch.object(wp, "synchronize_event", side_effect=wait_for_copy):
             recorder._writer.start()
             worker_id = recorder._writer.ident
-            self.assertEqual(recorder.stop(), Path("recording.mp4"))
+            self.assertEqual(recorder.stop(), output)
+        self.assertEqual(output.read_bytes(), b"clip")
+        self.assertFalse(pending.exists())
         self.assertNotEqual(worker_id, threading.get_ident())
         self.assertEqual(
             calls, [("copy", event, worker_id, True, True), *([("write", bytes([1]) * 12)] * 3), ("close",)]
@@ -507,6 +546,59 @@ class TestViewerOptix(unittest.TestCase):
 
             forwarded = log_shapes.call_args.args[6].numpy()[0]
             np.testing.assert_allclose(forwarded, (0.8, 0.2, 10.0, 1000.0))
+            with mock.patch.object(ViewerBase, "log_shapes", autospec=True) as log_shapes:
+                viewer.log_shapes("/manual/ground", newton.GeoType.PLANE, 2.0, xforms)
+            np.testing.assert_allclose(log_shapes.call_args.args[6].numpy()[0, 2:], (2.0, 2.0))
+        finally:
+            viewer.close()
+
+    @requires("warp_optix")
+    @unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
+    def test_log_mesh_updates_standalone_geometry(self):
+        """Render standalone mesh updates while keeping hidden prototypes uninstanced."""
+        viewer = ViewerOptix(width=32, height=24, headless=True, denoiser="none")
+        try:
+            points = wp.array(
+                [(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0), (0.0, 1.0, 0.0)], dtype=wp.vec3, device=viewer.device
+            )
+            indices = wp.array([0, 1, 2], dtype=wp.int32, device=viewer.device)
+            scene = viewer._api
+            viewer.log_mesh("prototype", points, indices, hidden=True)
+            self.assertEqual(len(scene.scene._instances), 0)
+
+            viewer.log_mesh("surface", points, indices, dynamic=True, opacity=1.0, backface_culling=False)
+            self.assertEqual(len(scene.scene._instances), 1)
+            instance = scene.scene._instances[0]
+            self.assertTrue(instance.visible)
+            self.assertTrue(instance.double_sided)
+            viewer.begin_frame(0.0)
+            viewer.end_frame()
+            moved = [(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0), (0.0, 1.0, 1.0)]
+            points.assign(moved)
+            viewer.log_mesh("surface", points, indices, dynamic=True, opacity=0.0)
+            self.assertFalse(instance.visible)
+            viewer.log_mesh("surface", points, indices, dynamic=True)
+            self.assertTrue(instance.visible)
+            self.assertFalse(instance.double_sided)
+            self.assertEqual(len(scene.scene._instances), 1)
+            np.testing.assert_allclose(scene.scene._meshes[instance.mesh_index].vertices, moved)
+            with self.assertRaisesRegex(ValueError, "opacity"):
+                viewer.log_mesh("surface", points, indices, opacity=0.5)
+
+            builder = newton.ModelBuilder()
+            for point in moved:
+                builder.add_particle(wp.vec3(*point), wp.vec3(0.0), mass=1.0)
+            builder.add_triangle(0, 1, 2)
+            model = builder.finalize(device=viewer.device)
+            viewer.set_model(model)
+            state = model.state()
+            viewer.show_triangles = False
+            viewer.log_state(state)
+            self.assertEqual(len(viewer._api.scene._instances), 0)
+            viewer.show_triangles = True
+            viewer.log_state(state)
+            self.assertEqual(len(viewer._api.scene._instances), 1)
+            self.assertTrue(viewer._api.scene._instances[0].visible)
         finally:
             viewer.close()
 
@@ -601,7 +693,8 @@ class TestViewerOptix(unittest.TestCase):
             default_colors = np.asarray([ViewerBase._shape_color_map(i) for i in range(3)], dtype=np.float32)
             explicit_color = np.array((0.21, 0.43, 0.65), dtype=np.float32)
             default_colors[1] = explicit_color
-            viewer.model = SimpleNamespace(shape_source=[None, None, SimpleNamespace(color=tuple(default_colors[2]))])
+            sources = [None, None, SimpleNamespace(color=tuple(default_colors[2]))]
+            viewer.model = SimpleNamespace(_shape_current_sources=lambda: sources)
             viewer._optix_model_shape_batches["shapes"] = SimpleNamespace(model_shapes=[0, 1, 2])
 
             mapped = viewer._palette_colors("shapes", wp.array(default_colors, dtype=wp.vec3, device="cpu"))
@@ -730,6 +823,9 @@ class TestViewerOptix(unittest.TestCase):
             pixels[0, :, :3] = (255, 0, 0)
             pixels[-1, :, :3] = (0, 0, 255)
             api.get_frame_uint8 = lambda: pixels
+            api.render_frame = mock.Mock()
+            viewer.begin_frame(0.0)
+            viewer.end_frame()
             frame = viewer.get_frame()
             self.assertEqual(frame.shape, (api.height, api.width, 3))
             self.assertEqual(frame.dtype, wp.uint8)
@@ -766,6 +862,8 @@ class TestViewerOptix(unittest.TestCase):
                 log_shapes.assert_not_called()
                 api.render_frame.assert_not_called()
                 self.assertEqual(viewer.frame_index, 1)
+                with self.assertRaisesRegex(RuntimeError, "rendered"):
+                    viewer.get_frame()
 
                 # Resuming uploads the state logged while paused.
                 viewer.set_rendering_paused(False)
@@ -775,6 +873,67 @@ class TestViewerOptix(unittest.TestCase):
                 viewer.end_frame()
                 self.assertEqual(log_shapes.call_count, 2)
                 api.render_frame.assert_called_once()
+                viewer.set_rendering_paused(True)
+                viewer.clear_model()
+                with self.assertRaisesRegex(RuntimeError, "rendered"):
+                    viewer.get_frame()
+        finally:
+            viewer.close()
+
+    @requires("warp_optix", "pyglet")
+    @unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
+    def test_windowed_input_and_pause_during_event_dispatch(self):
+        """Move the camera without ImGui and freeze the frame when V arrives during presentation."""
+        try:
+            pyglet = import_pyglet_window()
+            window_type, key, mouse = pyglet.window.Window, pyglet.window.key, pyglet.window.mouse
+            init_window = window_type.__init__
+
+            def init_hidden_window(window, *args, **kwargs):
+                init_window(window, *args, **{**kwargs, "visible": False})
+
+            with mock.patch.object(window_type, "__init__", init_hidden_window):
+                viewer = ViewerOptix(width=64, height=48, enable_imgui=False, denoiser="none")
+        except Exception as error:
+            if _is_viewer_gl_unavailable_error(self, error):
+                self.skipTest(f"Windowing display unavailable: {error}")
+            raise
+        try:
+            viewer.set_camera(wp.vec3(2.0, 1.0, 0.5), pitch=-12.0, yaw=30.0)
+            position = np.asarray(viewer.camera.pos).copy()
+            viewer.on_key_press(key.W, 0)
+            viewer._update_camera_from_input(0.1)
+            viewer.on_key_release(key.W, 0)
+            self.assertGreater(float(np.linalg.norm(np.asarray(viewer.camera.pos) - position)), 0.0)
+            viewer.on_mouse_drag(20, 20, 10, 10, mouse.LEFT, 0)
+            self.assertNotEqual(viewer.camera.yaw, 30.0)
+            fov = viewer.camera.fov
+            viewer.on_mouse_scroll(20, 20, 0, 1)
+            self.assertLess(viewer.camera.fov, fov)
+
+            with self.assertRaisesRegex(RuntimeError, "rendered"):
+                viewer.get_frame()
+            viewer.begin_frame(0.0)
+            viewer.end_frame()
+            first_frame = viewer.get_frame().numpy()
+            viewer.exposure *= 0.1
+            viewer.begin_frame(1.0 / 60.0)
+            window = viewer._presenter.window
+            dispatch_events = window.dispatch_events
+
+            def dispatch_pause():
+                dispatch_events()
+                viewer.on_key_press(key.V, 0)
+
+            with mock.patch.object(window, "dispatch_events", dispatch_pause):
+                viewer.end_frame()
+            self.assertTrue(viewer.is_rendering_paused())
+            np.testing.assert_array_equal(viewer.get_frame().numpy(), first_frame)
+
+            viewer.set_rendering_paused(False)
+            viewer.begin_frame(2.0 / 60.0)
+            viewer.end_frame()
+            self.assertFalse(np.array_equal(viewer.get_frame().numpy(), first_frame))
         finally:
             viewer.close()
 

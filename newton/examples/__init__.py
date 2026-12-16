@@ -648,70 +648,71 @@ def run(example, args):
     example_class = type(example)
     render_fps = getattr(args, "render_fps", None)
 
-    if hasattr(viewer, "hide_loading_splash"):
-        viewer.hide_loading_splash()
+    try:
+        if hasattr(viewer, "hide_loading_splash"):
+            viewer.hide_loading_splash()
 
-    perform_test = args is not None and args.test
-    test_post_step = perform_test and hasattr(example, "test_post_step")
-    test_final = perform_test and callable(getattr(example, "test_final", None))
+        perform_test = args is not None and args.test
+        test_post_step = perform_test and hasattr(example, "test_post_step")
+        test_final = perform_test and callable(getattr(example, "test_final", None))
 
-    if perform_test and not test_final:
-        raise NotImplementedError("Examples must implement test_final() to run in test mode")
+        if perform_test and not test_final:
+            raise NotImplementedError("Examples must implement test_final() to run in test mode")
 
-    interactive = (
-        not perform_test
-        and not getattr(args, "headless", False)
-        and not getattr(viewer, "_headless", False)
-        and getattr(args, "benchmark", False) is False
-        and not getattr(viewer, "benchmark", False)
-        and (hasattr(viewer, "register_ui_callback") or hasattr(viewer, "_configure_example_browser"))
-    )
-    browser = _ExampleBrowser(viewer, args) if interactive else None
-    _attach_example(viewer, example)
+        interactive = (
+            not perform_test
+            and not getattr(args, "headless", False)
+            and not getattr(viewer, "_headless", False)
+            and getattr(args, "benchmark", False) is False
+            and not getattr(viewer, "benchmark", False)
+            and (hasattr(viewer, "register_ui_callback") or hasattr(viewer, "_configure_example_browser"))
+        )
+        browser = _ExampleBrowser(viewer, args) if interactive else None
+        _attach_example(viewer, example)
 
-    while viewer.is_running():
-        frame_start_time = time.perf_counter()
+        while viewer.is_running():
+            frame_start_time = time.perf_counter()
 
-        if browser is not None and browser.switch_target is not None:
-            example = None
-            example, example_class = browser.switch(example_class)
-            continue
+            if browser is not None and browser.switch_target is not None:
+                example = None
+                example, example_class = browser.switch(example_class)
+                continue
 
-        if browser is not None and browser._reset_requested:
-            # Scene cleanup releases callbacks and cycles before construction.
-            example = None
-            example = browser.reset(example_class)
-            continue
+            if browser is not None and browser._reset_requested:
+                # Scene cleanup releases callbacks and cycles before construction.
+                example = None
+                example = browser.reset(example_class)
+                continue
 
-        if example is None:
-            viewer.begin_frame(0.0)
-            viewer.end_frame()
+            if example is None:
+                viewer.begin_frame(0.0)
+                viewer.end_frame()
+                _throttle_render_fps(frame_start_time, render_fps)
+                continue
+
+            try:
+                if viewer.should_step():
+                    with wp.ScopedTimer("step", active=False):
+                        example.step()
+                if test_post_step:
+                    example.test_post_step()
+
+                with wp.ScopedTimer("render", active=False):
+                    example.render()
+            except (Exception, SystemExit) as error:
+                if browser is None:
+                    # Test/benchmark failures must still propagate to the caller.
+                    raise
+                module_path = browser.current_module or example_class.__module__
+                example = None
+                browser.report_error(error, module_path, phase="run")
+
             _throttle_render_fps(frame_start_time, render_fps)
-            continue
 
-        try:
-            if viewer.should_step():
-                with wp.ScopedTimer("step", active=False):
-                    example.step()
-            if test_post_step:
-                example.test_post_step()
-
-            with wp.ScopedTimer("render", active=False):
-                example.render()
-        except (Exception, SystemExit) as error:
-            if browser is None:
-                # Test/benchmark failures must still propagate to the caller.
-                raise
-            module_path = browser.current_module or example_class.__module__
-            example = None
-            browser.report_error(error, module_path, phase="run")
-
-        _throttle_render_fps(frame_start_time, render_fps)
-
-    if perform_test:
-        example.test_final()
-
-    viewer.close()
+        if perform_test:
+            example.test_final()
+    finally:
+        viewer.close()
 
     if hasattr(viewer, "benchmark_result"):
         result = viewer.benchmark_result()

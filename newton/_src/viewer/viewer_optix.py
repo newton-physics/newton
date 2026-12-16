@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import math
+import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
@@ -308,6 +309,11 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self.show_ui = True
         self._vsync = bool(vsync)
         self._camera_dirty = True
+        self._has_rendered_frame = False
+        self._rendered_this_frame = False
+        self._rendered_output: weakref.ReferenceType[wp.array] | None = None
+        self._standalone_mesh_instances: dict[str, int] = {}
+        self._double_sided_meshes: set[str] = set()
         self._step_requested = False
         self._reset_callback: Callable[[], None] | None = None
         self._ground_color = tuple(float(channel) for channel in ground_color)
@@ -429,6 +435,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                 if self._presenter is not None:
                     camera_width, camera_height = self._presenter.window.get_framebuffer_size()
                 self.camera = Camera(width=camera_width, height=camera_height, up_axis="Z")
+                self._apply_camera()
                 if self._presenter is not None:
                     self._init_gl_overlay()
                     self._presenter.set_draw_overlay(self._draw_newton_overlay)
@@ -1020,6 +1027,10 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
 
     def _clear_newton_scene(self) -> None:
         self._headlight_index = None
+        self._has_rendered_frame = False
+        self._rendered_output = None
+        self._standalone_mesh_instances.clear()
+        self._double_sided_meshes.clear()
         owns = self._is_layer_owned_path
         for batches in (getattr(self, "lines", {}), getattr(self, "arrows", {})):
             for name in list(batches):
@@ -1098,6 +1109,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     def _select_shape_instances(self) -> None:
         """Refresh OptiX appearance data when visible worlds or variants change."""
         ViewerBase._select_shape_instances(self)
+        sources = self.model._shape_current_sources() if self.model._has_variant_rows else self.model.shape_source
         batches = {shapes.name: shapes for shapes in self._shape_instances.values()}
         for name in self._optix_model_shape_batches.keys() - batches.keys():
             if name in self._batches:
@@ -1112,13 +1124,13 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._optix_default_material_meshes = {
             shapes.mesh
             for shapes in self._shape_instances.values()
-            if int(shapes.geo_type) != int(GeoType.PLANE) and not self._has_authored_mesh_material(self.model, shapes)
+            if int(shapes.geo_type) != int(GeoType.PLANE) and not self._has_authored_mesh_material(sources, shapes)
         }
         self._packed_shape_updates.pop(self._active_layer_id, None)
         self._optix_palette_metadata.clear()
         self._optix_palette_device_metadata.clear()
         for shapes in self._shape_instances.values():
-            metadata = self._create_palette_metadata(shapes)
+            metadata = self._create_palette_metadata(sources, shapes)
             self._optix_palette_metadata[shapes.name] = metadata
             self._optix_palette_device_metadata[shapes.name] = (
                 wp.array(metadata[0], dtype=wp.int32, device=self.device),
@@ -1157,7 +1169,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     ) -> None:
         """Log shapes, adding metric checker materials to plane geometry."""
         if int(geo_type) == int(GeoType.PLANE) and self._ground_checker_size is not None:
-            geo_scale = _normalize_geo_scale(geo_scale)
+            geo_scale = _normalize_geo_scale(geo_scale, geo_type)
             width, length = _plane_dimensions(geo_scale)
             u_subdiv = width / self._ground_checker_size
             v_subdiv = length / self._ground_checker_size
@@ -1195,15 +1207,12 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             opacities=opacities,
         )
 
-    def _create_palette_metadata(self, shapes) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    @staticmethod
+    def _create_palette_metadata(sources, shapes) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         indices = np.fromiter(shapes.model_shapes, dtype=np.intp)
         defaults = np.asarray([ViewerBase._shape_color_map(int(index)) for index in indices], dtype=np.float32)
         eligible = np.asarray(
-            [
-                self.model.shape_source[int(index)] is None
-                or getattr(self.model.shape_source[int(index)], "color", None) is None
-                for index in indices
-            ],
+            [getattr(sources[index], "color", None) is None for index in indices],
             dtype=np.bool_,
         )
         return indices, defaults, eligible
@@ -1366,7 +1375,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
 
         device_metadata = self._optix_palette_device_metadata.get(name)
         if device_metadata is None:
-            metadata = self._create_palette_metadata(shapes)
+            metadata = self._create_palette_metadata(self.model._shape_current_sources(), shapes)
             self._optix_palette_metadata[name] = metadata
             device_metadata = (
                 wp.array(metadata[0], dtype=wp.int32, device=self.device),
@@ -1392,12 +1401,12 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         return palette_colors
 
     @staticmethod
-    def _has_authored_mesh_material(model, shapes) -> bool:
+    def _has_authored_mesh_material(sources, shapes) -> bool:
         """Return whether a mesh batch carries authored PBR or texture data."""
         if int(shapes.geo_type) not in (int(GeoType.MESH), int(GeoType.CONVEX_MESH)):
             return False
         for shape_index in shapes.model_shapes:
-            source = model.shape_source[int(shape_index)]
+            source = sources[shape_index]
             if source is not None and any(
                 getattr(source, name, None) is not None for name in ("roughness", "metallic", "texture")
             ):
@@ -1468,7 +1477,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             self.camera.fov = float(np.clip(fov, 5.0, 120.0))
         self.camera.sync_pivot_to_view()
         self._camera_dirty = True
-        self._sync_camera()
+        self._apply_camera()
 
     @override
     def set_camera(self, pos: wp.vec3, pitch: float | None = None, yaw: float | None = None) -> None:
@@ -1486,12 +1495,10 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             self.camera.yaw = (float(yaw) + 180.0) % 360.0 - 180.0
         self.camera.sync_pivot_to_view()
         self._camera_dirty = True
-        self._sync_camera()
+        self._apply_camera()
 
-    def _sync_camera(self) -> None:
-        if not hasattr(self, "camera"):
-            return
-        self._camera_position = np.asarray(self.camera.pos, dtype=np.float32)
+    def _apply_camera(self) -> None:
+        self._camera_position = np.array(self.camera.pos, dtype=np.float32)
         self._camera_pitch = float(self.camera.pitch)
         self._camera_yaw = float(self.camera.yaw)
         self._camera_fov = float(self.camera.fov)
@@ -1504,22 +1511,24 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._api.set_camera_look_at(position, position + front, up, self.camera.fov)
         self._camera_dirty = False
 
-    def _copy_backend_camera(self) -> None:
+    def _sync_camera(self) -> None:
+        # Warp OptiX calls this after its input handlers have changed the pose.
+        if not hasattr(self, "camera"):
+            return
         self.camera.pos = self.camera._as_vec3(self._camera_position)
         self.camera.pitch = float(self._camera_pitch)
         self.camera.yaw = float(self._camera_yaw)
         self.camera.fov = float(self._camera_fov)
         self.camera.sync_pivot_to_view()
-        self._camera_dirty = True
+        self._apply_camera()
 
     def _update_camera_from_input(self, dt: float) -> None:
         if self.gui is not None:
             self.gui.update_camera_from_keys(dt, self.is_key_down)
-        else:
-            super()._update_camera_from_input(dt)
-            self._copy_backend_camera()
         if self._camera_dirty:
-            self._sync_camera()
+            self._apply_camera()
+        if self.gui is None:
+            super()._update_camera_from_input(dt)
 
     def _to_framebuffer_coords(self, x: float, y: float) -> tuple[float, float]:
         if self._presenter is None:
@@ -1540,29 +1549,31 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     def on_mouse_scroll(self, x, y, scroll_x, scroll_y) -> None:
         del x, y, scroll_x
         if self.gui is not None:
-            self.gui.handle_mouse_scroll(scroll_y, is_ctrl_down=self._is_ctrl_down())
+            if not self.gui.is_available:
+                self.gui.handle_mouse_scroll(scroll_y, is_ctrl_down=self._is_ctrl_down())
         elif not self.is_rendering_paused():
             super().on_mouse_scroll(0, 0, 0, scroll_y)
-            self._copy_backend_camera()
 
     def on_mouse_press(self, x, y, button, modifiers) -> None:
         if self.gui is not None:
-            self.gui.handle_mouse_press(x, y, button, self._to_framebuffer_coords, modifiers)
+            if not self.gui.is_available:
+                self.gui.handle_mouse_press(x, y, button, self._to_framebuffer_coords, modifiers)
         elif not self.is_rendering_paused():
             super().on_mouse_press(x, y, button, modifiers)
 
     def on_mouse_release(self, x, y, button, modifiers) -> None:
         if self.gui is not None:
-            self.gui.handle_mouse_release(x, y, button)
+            if not self.gui.is_available:
+                self.gui.handle_mouse_release(x, y, button)
         else:
             super().on_mouse_release(x, y, button, modifiers)
 
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers) -> None:
         if self.gui is not None:
-            self.gui.handle_mouse_drag(x, y, dx, dy, buttons, self._to_framebuffer_coords, modifiers)
+            if not self.gui.is_available:
+                self.gui.handle_mouse_drag(x, y, dx, dy, buttons, self._to_framebuffer_coords, modifiers)
         elif not self.is_rendering_paused():
             super().on_mouse_drag(x, y, dx, dy, buttons, modifiers)
-            self._copy_backend_camera()
 
     def on_key_press(self, symbol: int, modifiers: int) -> None:
         """Handle common ViewerGL keys, recording keys, and OptiX debug keys."""
@@ -1603,6 +1614,8 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             self.gui.handle_key_release(symbol)
 
     def _on_resize(self, width: int, height: int) -> None:
+        self._has_rendered_frame = False
+        self._rendered_output = None
         super()._on_resize(width, height)
         if getattr(self, "_recorder", None) is not None and self._recorder.is_recording:
             # The recording size is fixed at start; finalize the clip instead of dropping frames.
@@ -1614,6 +1627,61 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             self.camera.update_screen_size(width, height)
             self._camera_dirty = True
         self._destroy_overlay_depth_resources()
+
+    @override
+    def log_mesh(
+        self,
+        name: str,
+        points: wp.array[wp.vec3],
+        indices: wp.array[wp.int32] | wp.array[wp.uint32],
+        normals: wp.array[wp.vec3] | None = None,
+        uvs: wp.array[wp.vec2] | None = None,
+        texture: np.ndarray | str | None = None,
+        hidden: bool = False,
+        backface_culling: bool = True,
+        color: tuple[float, float, float] | None = None,
+        roughness: float | None = None,
+        metallic: float | None = None,
+        dynamic: bool = False,
+        opacity: float | None = None,
+    ) -> None:
+        """Log a standalone triangle mesh or register a hidden instance prototype.
+
+        Mesh updates may change topology. Visible standalone meshes support opacity
+        values of zero (hidden) and one (opaque).
+        """
+        # Warp OptiX replaces the geometry on every update, including dynamic topology.
+        del dynamic
+        visible = not hidden and opacity != 0.0
+        if visible and opacity not in (None, 1.0):
+            raise ValueError("ViewerOptix mesh opacity must be 0 or 1.")
+        name = self._qualify_name(name)
+        super().log_mesh(
+            name, points, indices, normals, uvs, texture, hidden, backface_culling, color, roughness, metallic
+        )
+        instance_id = self._standalone_mesh_instances.get(name)
+        scene = self._api.scene
+        double_sided = not backface_culling
+        if double_sided != (name in self._double_sided_meshes):
+            if double_sided:
+                self._double_sided_meshes.add(name)
+            else:
+                self._double_sided_meshes.discard(name)
+            for batch in self._batches.values():
+                if batch.mesh_name == name:
+                    for batch_instance in batch.instance_ids:
+                        scene._instances[batch_instance].double_sided = double_sided
+        if instance_id is None:
+            if visible:
+                if len(scene._instances) >= self._max_instances:
+                    raise RuntimeError(f"Viewer instance capacity exceeded ({self._max_instances})")
+                self._standalone_mesh_instances[name] = scene.add_instance(
+                    self._mesh_ids[name], transform=self._global_transform, double_sided=double_sided
+                )
+        else:
+            scene.set_instance_visible(instance_id, visible)
+            scene.set_instance_transform(instance_id, self._global_transform)
+            scene._instances[instance_id].double_sided = double_sided
 
     @override
     def log_instances(
@@ -1677,7 +1745,16 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                     material_array.fill_(wp.vec4(self._default_roughness, 0.0, 0.0, 0.0))
                 self._material_arrays[key] = material_array
             materials = self._material_arrays[key]
-        return super().log_instances(name, mesh, xforms, scales, colors, materials, hidden=hidden)
+        batch_name = self._qualify_name(name)
+        mesh_name = self._qualify_name(mesh)
+        batch = self._batches.get(batch_name)
+        mesh_changed = batch is not None and batch.mesh_name != mesh_name
+        existing_count = len(batch.instance_ids) if batch is not None and not mesh_changed else 0
+        super().log_instances(name, mesh, xforms, scales, colors, materials, hidden=hidden)
+        double_sided = mesh_name in self._double_sided_meshes
+        if double_sided or mesh_changed:
+            for instance_id in self._batches[batch_name].instance_ids[existing_count:]:
+                self._api.scene._instances[instance_id].double_sided = double_sided
 
     log_capsules = ViewerBase.log_capsules
 
@@ -1730,6 +1807,14 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         """Accept scalar logs. The OptiX overlay does not display plots."""
 
     @override
+    def _render_to_mapped_buffer(self, mapped_image: wp.array, frame_index: int, elapsed: float) -> None:
+        # The presenter dispatches key events before invoking the render callback.
+        if not self.is_rendering_paused():
+            super()._render_to_mapped_buffer(mapped_image, frame_index, elapsed)
+            self._rendered_output = weakref.ref(self._api.viewer.tonemapped_output)
+            self._rendered_this_frame = True
+
+    @override
     def end_frame(self) -> None:
         """Render and present a frame, including while simulation is paused."""
         if self._closed or (self.num_frames is not None and self.frame_index >= self.num_frames):
@@ -1746,14 +1831,26 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         # to read the final image, then close the viewer themselves.
         frame_limit = self.num_frames
         self.num_frames = None
+        self._rendered_this_frame = False
         try:
             with wp.ScopedDevice(self.device):
                 super().end_frame()
         finally:
             if self.num_frames is None:
                 self.num_frames = frame_limit
-        if not self._closed and self._recorder.is_recording:
-            renderer = self._api.viewer
+        if self._closed or (self._presenter is not None and not self._rendered_this_frame):
+            return
+        renderer = self._api.viewer
+        if self.device.is_cuda:
+            image = renderer.tonemapped_output
+            if self._presenter is None:
+                self._rendered_output = weakref.ref(image)
+            elif self._rendered_output is None or self._rendered_output() is not image:
+                # Drawing the UI can change the denoiser and replace output storage.
+                self._has_rendered_frame = False
+                return
+        self._has_rendered_frame = True
+        if self._recorder.is_recording:
             self._recorder.capture(
                 renderer.tonemapped_output, renderer._render_stream, float(self.time), viewer_fps=self.get_fps()
             )
@@ -1856,6 +1953,8 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             raise NotImplementedError("OptiX frame extraction does not include the UI.")
         if self._closed:
             raise RuntimeError("Cannot capture a frame from a closed OptiX viewer.")
+        if not self._has_rendered_frame:
+            raise RuntimeError("No OptiX frame has been rendered for the current scene and size.")
         expected_shape = (self.height, self.width, 3)
         if output is not None and (
             output.shape != expected_shape or output.dtype != wp.uint8 or output.device != self.device
@@ -1865,6 +1964,8 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             self._ensure_initialized()
             renderer = self._api.viewer
             image = renderer.tonemapped_output
+            if self._rendered_output is None or self._rendered_output() is not image:
+                raise RuntimeError("No OptiX frame has been rendered into the current image buffer.")
             if image.shape != expected_shape[:2]:
                 raise RuntimeError(f"OptiX returned image shape {image.shape}, expected {expected_shape[:2]}")
             if output is None:

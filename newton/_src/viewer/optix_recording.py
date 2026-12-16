@@ -26,6 +26,7 @@ import subprocess
 import threading
 from datetime import datetime
 from pathlib import Path
+from tempfile import mkstemp
 
 import numpy as np
 import warp as wp
@@ -84,6 +85,7 @@ class LiveMp4Recorder:
     def __init__(self):
         self._proc: subprocess.Popen | None = None
         self._output_path: Path | None = None
+        self._pending_path: Path | None = None
         self._slots: list[_Slot] = []
         self._free: queue.Queue[_Slot] = queue.Queue()
         self._ready: queue.Queue[_Slot | int] = queue.Queue()
@@ -169,7 +171,6 @@ class LiveMp4Recorder:
             return None
         ffmpeg_exe, encoder_args = encoder
         self._fps_overlay = _FpsOverlay(height) if show_fps else None
-        output_path = OUTPUT_DIRECTORY / f"optix_recording_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.mp4"
         self._fps = max(1.0, float(fps))
         # Keep reading the pipe while the encoder initializes, without enlarging
         # the pinned GPU-copy buffers. Limit the queue for high resolutions.
@@ -180,18 +181,29 @@ class LiveMp4Recorder:
             "-s", f"{width}x{height}", "-r", f"{self._fps:.3f}", "-i", "-", "-an",
             # yuv420p needs even dimensions; High profile with fast start plays inline in Slack.
             "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2", *encoder_args,
-            "-profile:v", "high", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path),
+            "-profile:v", "high", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4",
         ]  # fmt: skip
+        pending_path = None
         try:
             OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            fd, pending_name = mkstemp(prefix=f"optix_recording_{stamp}_", suffix=".mp4.part", dir=OUTPUT_DIRECTORY)
+            pending_path = Path(pending_name)
+            os.close(fd)
+            output_path = pending_path.with_suffix("")
+            if output_path.exists():
+                raise FileExistsError(f"Recording destination already exists: {output_path}")
             self._proc = subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                [*cmd, str(pending_path)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
         except OSError as error:
             logger.warning("Could not start OptiX recording: %s", error)
+            if pending_path is not None:
+                self._discard_pending_file(pending_path)
             return None
         self._shape = (height, width)
         self._output_path = output_path
+        self._pending_path = pending_path
         self._start_time = None
         self._last_time = None
         self._next_frame = 0
@@ -315,14 +327,24 @@ class LiveMp4Recorder:
         wrote_frame = self._wrote_frame.is_set()
         self._wrote_frame = threading.Event()
         output_path, self._output_path = self._output_path, None
+        pending_path, self._pending_path = self._pending_path, None
         if status != 0:
             logger.warning("FFmpeg could not finish the OptiX recording (exit code %s): %s", status, output_path)
-            return None
-        if not wrote_frame:
+        elif not wrote_frame:
             logger.info("No frames were recorded.")
+        else:
             try:
-                output_path.unlink(missing_ok=True)
+                pending_path.replace(output_path)
             except OSError as error:
-                logger.warning("Could not remove the empty OptiX recording: %s", error)
-            return None
-        return output_path
+                logger.warning("Could not publish the OptiX recording: %s", error)
+            else:
+                return output_path
+        self._discard_pending_file(pending_path)
+        return None
+
+    @staticmethod
+    def _discard_pending_file(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            logger.warning("Could not remove the unfinished OptiX recording: %s", error)

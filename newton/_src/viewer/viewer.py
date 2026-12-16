@@ -100,10 +100,13 @@ _RENDERER_DISPLAY_OPTIONS = (
 _VIEWER_PATH_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_]")
 
 
-def _normalize_geo_scale(value: float | tuple[float, ...] | list[float] | np.ndarray) -> tuple[float, ...]:
-    if isinstance(value, tuple | list | np.ndarray):
+def _normalize_geo_scale(
+    value: float | tuple[float, ...] | list[float] | np.ndarray, geo_type: int
+) -> tuple[float, ...]:
+    if isinstance(value, tuple | list) or (isinstance(value, np.ndarray) and value.ndim > 0):
         return tuple(float(v) for v in value)
-    return (float(value),)
+    scale = float(value)
+    return (scale, scale) if geo_type == newton.GeoType.PLANE else (scale,)
 
 
 def _plane_dimensions(scale: tuple[float, ...]) -> tuple[float, float]:
@@ -3116,7 +3119,7 @@ class ViewerBase(ABC):
         so the shader's normal transform stays consistent.
         """
 
-        scale = _normalize_geo_scale(geo_scale)
+        scale = _normalize_geo_scale(geo_scale, geo_type)
 
         # include geo_src in hash to match model-driven batching
         geo_hash = self._hash_geometry(

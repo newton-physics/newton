@@ -838,7 +838,8 @@ Use an image library to save the captured pixels, for example:
 
     Image.fromarray(rgb).save("screenshot.png")
 
-UI overlays are excluded by default. ``ViewerGL`` supports
+UI overlays are excluded by default. OptiX captures also exclude the debug
+lines and contact arrows drawn over the window. ``ViewerGL`` supports
 ``get_frame(render_ui=True)`` to include them; ``ViewerRTX`` and ``ViewerOptix`` do not
 support that option. In a visible ``ViewerGL`` window, the default inspection
 workspace shows the scene in a docked viewport. ``get_frame()`` still returns
