@@ -66,8 +66,8 @@ from .admm_utils import (
     contact_rr_accumulate_forces_kernel,
     contact_rr_clear_contact_snapshot_kernel,
     contact_rr_compute_Jv_kernel,
-    contact_rr_compute_u_min_kernel,
     contact_rr_fill_from_rigid_contacts_kernel,
+    contact_rr_prepare_kernel,
     contact_rr_reset_kernel,
     contact_rr_snapshot_by_contact_kernel,
     contact_u_update_kernel,
@@ -552,7 +552,9 @@ class SolverCoupledADMM(SolverCoupled):
 
         Args:
             iterations: Positive number of ADMM iterations per solver step.
-            rho: Positive ADMM penalty parameter.
+            rho: Positive ADMM penalty parameter. With zero gamma, rigid-rigid contact
+                weights are capped using the time step, contact point inverse mass and
+                number of contacts per body to limit the combined penalty for free bodies.
             gamma: Nonnegative proximal mass scaling parameter.
             baumgarte: Nonnegative position error correction fraction.
             joint_stiffness: Quadratic stiffness for translational ADMM
@@ -643,6 +645,7 @@ class SolverCoupledADMM(SolverCoupled):
         self._admm_rr_angular_friction_groups: list[_AdmmRigidRigidAngularFrictionGroup] = []
         self._admm_rp_groups: list[_AdmmRigidParticleAttachmentGroup] = []
         self._admm_dynamic_rr_contact_groups: list[_AdmmRigidRigidContactGroup] = []
+        self._admm_rr_contact_counts = None
         self._admm_dynamic_rp_contact_groups: list[_AdmmRigidParticleContactGroup] = []
         self._admm_dynamic_pp_contact_groups: list[_AdmmParticleParticleContactGroup] = []
         self._admm_rigid_particle_contact_specs: list[_AdmmRigidParticleContactSpec] = []
@@ -1087,6 +1090,8 @@ class SolverCoupledADMM(SolverCoupled):
             rigid_contact_max = self._admm_rigid_contact_capacity() if self._admm_rigid_rigid_contact_specs else None
             if self._admm_rigid_rigid_contact_specs:
                 self._admm_dynamic_rr_contact_groups = self._build_collision_rigid_rigid_contact_groups()
+                if coupling.gamma == 0.0:
+                    self._admm_rr_contact_counts = wp.zeros(self.model.body_count, dtype=int, device=self.model.device)
             from ...sim import CollisionPipeline  # noqa: PLC0415
 
             collision_kwargs = {}
@@ -3014,6 +3019,8 @@ class SolverCoupledADMM(SolverCoupled):
         if self._admm_dynamic_rr_contact_groups or self._admm_dynamic_rp_contact_groups:
             self._admm_collision_pipeline.collide(state_in, self._admm_internal_contacts)
 
+        if self._admm_rr_contact_counts is not None:
+            self._admm_rr_contact_counts.zero_()
         for group in self._admm_dynamic_rr_contact_groups:
             if group.count == 0:
                 continue
@@ -3125,6 +3132,7 @@ class SolverCoupledADMM(SolverCoupled):
                     group.W,
                     group.friction,
                     group.lambda_,
+                    self._admm_rr_contact_counts,
                 ],
                 device=self.model.device,
             )
@@ -3662,7 +3670,7 @@ class SolverCoupledADMM(SolverCoupled):
             entry_a = self._entries[group.body_entry_name_a]
             entry_b = self._entries[group.body_entry_name_b]
             wp.launch(
-                contact_rr_compute_u_min_kernel,
+                contact_rr_prepare_kernel,
                 dim=group.count,
                 inputs=[
                     group.active_count,
@@ -3677,8 +3685,15 @@ class SolverCoupledADMM(SolverCoupled):
                     entry_b.state_0.body_q,
                     float(coupling.baumgarte),
                     float(dt),
+                    float(coupling.rho),
+                    entry_a.body_local_to_global,
+                    entry_b.body_local_to_global,
+                    self.model.body_com,
+                    self.model.body_inv_mass,
+                    self.model.body_inv_inertia,
+                    self._admm_rr_contact_counts,
                 ],
-                outputs=[group.u_min],
+                outputs=[group.W, group.lambda_, group.u_min],
                 device=self.model.device,
             )
         for group in self._admm_dynamic_rp_contact_groups:

@@ -1416,6 +1416,72 @@ class TestAdmmExternalForces(unittest.TestCase):
 class TestAdmmCollisionDetection(unittest.TestCase):
     """Collision-detected ADMM contact constraints."""
 
+    @staticmethod
+    def _make_box_pair(gap, offset, matching="disabled"):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for pos in ((0.0, 0.0, 0.0), (0.2 + gap, offset, 0.0)):
+            body = builder.add_body(xform=wp.transform(pos, wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize(device="cpu")
+        solver = SolverCoupledADMM(
+            model,
+            entries=[
+                SolverCoupled.Entry("left", SolverXPBD, bodies=[0], joints=[0]),
+                SolverCoupled.Entry("right", SolverXPBD, bodies=[1], joints=[1]),
+            ],
+            coupling=SolverCoupledADMM.Config(
+                iterations=8,
+                rho=200.0,
+                baumgarte=0.1,
+                rigid_contact_matching=matching,
+                contact_matching_force_scale=1.0,
+                contact_pairs=[SolverCoupledADMM.ContactPair("left", "right")],
+            ),
+        )
+        return model, solver
+
+    def test_rigid_face_impact(self):
+        """Centered and offset face impacts conserve momentum without amplifying kinetic energy."""
+        for offset in (0.0, 0.025):
+            with self.subTest(offset=offset):
+                model, solver = self._make_box_pair(0.005, offset)
+                state, output, control = model.state(), model.state(), model.control()
+                state.body_qd.assign([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0] * 6])
+                # Identical cubes have isotropic inertia, independent of orientation.
+                inertia_per_mass = model.body_inertia.numpy()[0, 0, 0] / model.body_mass.numpy()[0]
+                for _ in range(30):
+                    state.clear_forces()
+                    solver.step(state, output, control, None, 0.001)
+                    state, output = output, state
+                    v = state.body_qd.numpy()
+                    np.testing.assert_allclose(v[:, :3].sum(axis=0), (1.0, 0.0, 0.0), atol=1.0e-5)
+                    energy_ratio = np.sum(v[:, :3] ** 2) + inertia_per_mass * np.sum(v[:, 3:] ** 2)
+                    self.assertLessEqual(energy_ratio, 1.0001)
+                    x = state.body_q.numpy()[:, 0]
+                    self.assertGreater(x[1] - x[0], 0.199)
+                self.assertGreater(v[1, 0], v[0, 0])
+                self.assertGreater(x[1] - x[0], 0.2)
+
+    def test_rigid_contact_weight_change(self):
+        """Changing the step size preserves the physical force of matched contact rows."""
+        model, solver = self._make_box_pair(0.0, 0.0, matching="latest")
+        state = model.state()
+        solver.step(state, model.state(), model.control(), None, 0.0001)
+        group = solver._admm_dynamic_rr_contact_groups[0]
+        self.assertEqual(group.active_count.numpy()[0], 4)
+        # At the shorter step the unmodified weight is sqrt(reduced mass).
+        np.testing.assert_allclose(group.W.numpy()[:4], 2.0, rtol=1.0e-6)
+        group.lambda_.fill_(wp.vec3(1.0, 0.0, 0.0))
+        for dt in (0.001, 0.0001):
+            solver._refresh_collision_contact_groups(state)
+            solver._admm_begin_step(dt)
+            weights = group.W.numpy()[:4]
+            if dt == 0.001:
+                self.assertTrue(np.all(weights < 2.0))
+            else:
+                np.testing.assert_allclose(weights, 2.0, rtol=1.0e-6)
+            np.testing.assert_allclose(weights * group.lambda_.numpy()[:4, 0], 2.0, rtol=1.0e-6)
+
     def test_rigid_contact_collision_capacity(self):
         """Apply independent capacity overrides while retaining mesh contacts and matching."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
