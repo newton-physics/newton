@@ -104,7 +104,11 @@ def _run(importer, modules, pattern):
         return call
 
     with ExitStack() as stack:
-        method = getattr(newton.ModelBuilder, "add_mjcf_native" if importer == "native" else "add_mjcf")
+        add_mjcf = newton.ModelBuilder.add_mjcf
+
+        def method(builder, *args, **kwargs):
+            return add_mjcf(builder, *args, **{**kwargs, "importer": importer})
+
         parser = importlib.import_module(
             "newton._src.solvers.mujoco.import_mjcf_native" if importer == "native" else "newton._src.utils.import_mjcf"
         ).parse_mjcf

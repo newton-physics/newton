@@ -13131,10 +13131,10 @@ class TestActuatorDampratio(unittest.TestCase):
         mujoco = self.solver._mujoco
         native = mujoco.MjModel.from_xml_string(xml)
         expected = native.actuator_biasprm[0, 2]
-        for importer, cpu in itertools.product(("add_mjcf", "add_mjcf_native"), (True, False)):
+        for importer, cpu in itertools.product(("legacy", "native"), (True, False)):
             with self.subTest(importer=importer, cpu=cpu), tempfile.TemporaryDirectory() as tmp:
                 builder = newton.ModelBuilder()
-                getattr(builder, importer)(xml)
+                builder.add_mjcf(xml, importer=importer)
                 builder.joint_qd[-1] = 0.1
                 model = builder.finalize(device="cpu" if cpu else self.model.device)
                 exported = os.path.join(tmp, "model.xml")
@@ -13623,10 +13623,10 @@ class TestActuatorDampratioMultiWorldRuntime(unittest.TestCase):
 
     def test_joint_target_initial_damping(self):
         """Resolve each world's gains, armature, and ratio despite skipped metadata."""
-        for importer in ("add_mjcf", "add_mjcf_native"):
+        for importer in ("legacy", "native"):
             with self.subTest(importer=importer):
                 template = newton.ModelBuilder()
-                getattr(template, importer)(self.MJCF)
+                template.add_mjcf(self.MJCF, importer=importer)
                 builder = newton.ModelBuilder()
                 builder.replicate(template, 3)
                 builder.joint_armature[1] = 0.3
@@ -13640,7 +13640,7 @@ class TestActuatorDampratioMultiWorldRuntime(unittest.TestCase):
                 skipped_row["mujoco:actuator_target_label"] = "/missing"
                 builder.add_custom_values(**skipped_row)
                 ratios = np.array([0.5, 2.0, 1.0])
-                if importer == "add_mjcf_native":
+                if importer == "native":
                     for row, ratio in enumerate(ratios):
                         attr = builder.custom_attributes["mujoco:actuator_biasprm"]
                         bias = list(attr.values[row])
@@ -13649,7 +13649,7 @@ class TestActuatorDampratioMultiWorldRuntime(unittest.TestCase):
                 model = builder.finalize()
                 worlds = model.mujoco.actuator_world.numpy()
                 biasprm = model.mujoco.actuator_biasprm.numpy().copy()
-                if importer == "add_mjcf":
+                if importer == "legacy":
                     biasprm[worlds >= 0, 2] = ratios[worlds[worlds >= 0]]
                 biasprm[worlds < 0, 2] = 0.75
                 model.mujoco.actuator_biasprm.assign(biasprm)
@@ -13678,13 +13678,13 @@ class TestActuatorDampratioMultiWorldRuntime(unittest.TestCase):
         )
         native = self.solver._mujoco.MjModel.from_xml_string(xml.replace(position, axes))
         expected = -native.actuator_biasprm[:, 2]
-        for importer, cpu in itertools.product(("add_mjcf", "add_mjcf_native"), (True, False)):
+        for importer, cpu in itertools.product(("legacy", "native"), (True, False)):
             with self.subTest(importer=importer, cpu=cpu):
                 builder = newton.ModelBuilder()
-                getattr(builder, importer)(xml)
+                builder.add_mjcf(xml, importer=importer)
                 builder.body_flags[0] = int(BodyFlags.KINEMATIC)
                 model = builder.finalize(device="cpu" if cpu else self.model.device)
-                if importer == "add_mjcf_native":
+                if importer == "native":
                     np.testing.assert_allclose(model.joint_target_kd.numpy(), expected, rtol=1e-5)
                 solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
                 np.testing.assert_allclose(model.joint_target_kd.numpy(), expected, rtol=1e-5)

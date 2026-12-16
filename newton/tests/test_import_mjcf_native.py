@@ -104,7 +104,7 @@ class TestImportMjcfNative(unittest.TestCase):
 
         reference = mujoco.MjModel.from_xml_string(xml)
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml, ctrl_direct=True, **kwargs)
+        builder.add_mjcf(xml, ctrl_direct=True, **kwargs, importer="native")
         solver = SolverMuJoCo(builder.finalize(), disable_contacts=True, kinematic_switchable_roots=False)
         for field in fields:
             with self.subTest(field=field):
@@ -130,7 +130,7 @@ class TestImportMjcfNative(unittest.TestCase):
             legacy.add_mjcf(xml)
             self.assertEqual(legacy.body_count, 1)
             with self.assertRaises(ImportError):
-                newton.ModelBuilder().add_mjcf_native(xml)
+                newton.ModelBuilder().add_mjcf(xml, importer="native")
         import mujoco
 
         native_xml = xml.replace("<joint/>", '<joint name="j" springdamper=".2 .7"/>').replace(
@@ -139,7 +139,7 @@ class TestImportMjcfNative(unittest.TestCase):
         reference = mujoco.MjModel.from_xml_string(native_xml)
         with patch("newton._src.utils.import_mjcf.parse_mjcf", side_effect=AssertionError("legacy parser called")):
             native = newton.ModelBuilder()
-            native.add_mjcf_native(native_xml)
+            native.add_mjcf(native_xml, importer="native")
             self.assertEqual(native.body_count, 1)
         with patch("builtins.__import__", without_mujoco):
             model = native.finalize()
@@ -154,7 +154,7 @@ class TestImportMjcfNative(unittest.TestCase):
             <actuator><motor joint="j"/></actuator></mujoco>"""
         builder = newton.ModelBuilder()
         with patch("newton._src.utils.import_mjcf.parse_mjcf", side_effect=AssertionError("legacy parser called")):
-            builder.add_mjcf_native(xml, ctrl_direct=True)
+            builder.add_mjcf(xml, ctrl_direct=True, importer="native")
         np.testing.assert_allclose(builder.shape_color[0], [1, 0, 0])
         np.testing.assert_allclose(builder.custom_attributes["mujoco:actuator_gear"].values[0], [7, 0, 0, 0, 0, 0])
 
@@ -174,7 +174,7 @@ class TestImportMjcfNative(unittest.TestCase):
             self.assertTrue(any("NaN" in message for message in messages))
             messages.clear()
             builder = newton.ModelBuilder()
-            builder.add_mjcf_native(xml, ctrl_direct=True)
+            builder.add_mjcf(xml, ctrl_direct=True, importer="native")
             self.assertTrue(any("NaN" in message for message in messages))
         finally:
             mujoco.set_mju_user_warning(previous_warning)
@@ -199,7 +199,7 @@ class TestImportMjcfNative(unittest.TestCase):
         builder = newton.ModelBuilder()
         builder.rigid_gap = 0.0
         with self.assertWarnsRegex(UserWarning, "settotalmass.*deprecated"):
-            builder.add_mjcf_native(xml)
+            builder.add_mjcf(xml, importer="native")
         self.assertEqual(builder.shape_scale[2][2], builder.shape_scale[2][0])
         self.assertEqual(builder.shape_scale[3][2], 0)
         np.testing.assert_allclose(builder.body_mass, reference.body_mass[1:], rtol=1e-6)
@@ -250,8 +250,9 @@ class TestImportMjcfNative(unittest.TestCase):
             for embed in (True, False):
                 with self.subTest(embed=embed):
                     builder = newton.ModelBuilder()
-                    builder.add_mjcf_native(
-                        mjcf.replace("<texture name=", f'<texture embed="{str(embed).lower()}" name=')
+                    builder.add_mjcf(
+                        mjcf.replace("<texture name=", f'<texture embed="{str(embed).lower()}" name='),
+                        importer="native",
                     )
 
                     _assert_mesh_geometry(
@@ -290,7 +291,7 @@ class TestImportMjcfNative(unittest.TestCase):
             <geom type="mesh" mesh="tetra" material="unset"/>
             </worldbody></mujoco>"""
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml)
+        builder.add_mjcf(xml, importer="native")
         for mesh, roughness, metallic, color in zip(
             builder.shape_source,
             (None, 0, 0.2, 0.2, None),
@@ -342,7 +343,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 if generate_faces:
                     xml = xml.replace('face="0 2 1  0 1 3  0 3 2  1 2 3"', "")
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(xml)
+                builder.add_mjcf(xml, importer="native")
 
                 _assert_mesh_geometry(
                     self,
@@ -364,7 +365,7 @@ class TestImportMjcfNative(unittest.TestCase):
             <geom type="box" size=".1 .2 .3" mass="2"/></body></body></worldbody></mujoco>"""
         reference = mujoco.MjModel.from_xml_string(xml)
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml)
+        builder.add_mjcf(xml, importer="native")
         model = builder.finalize()
         solver = SolverMuJoCo(model, disable_contacts=True)
         for field in (
@@ -425,7 +426,7 @@ class TestImportMjcfNative(unittest.TestCase):
                     {joints}<geom type="box" size=".1 .2 .3" mass="1"/>
                     </body></worldbody></mujoco>"""
                 builders, poses = [], []
-                for importer in ("add_mjcf", "add_mjcf_native"):
+                for importer in ("legacy", "native"):
                     builder = newton.ModelBuilder()
                     diagnostic_context = nullcontext()
                     if diagnostic == "anchor":
@@ -435,7 +436,7 @@ class TestImportMjcfNative(unittest.TestCase):
                             newton.NewtonDeprecationWarning, "slide before the hinge"
                         )
                     with diagnostic_context:
-                        getattr(builder, importer)(xml, scale=scale)
+                        builder.add_mjcf(xml, scale=scale, importer=importer)
                     self.assertEqual(builder.joint_count, 1)
                     self.assertEqual(builder.joint_type[0], newton.JointType.D6)
                     np.testing.assert_allclose(builder.joint_X_c[0].p, np.asarray(expected) * scale, atol=1e-6)
@@ -471,7 +472,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 builder.add_body(mass=1)
                 before = (builder.body_count, builder.joint_count, builder.shape_count, set(builder.custom_attributes))
                 with self.assertRaisesRegex(NotImplementedError, "ball.*mixed"):
-                    builder.add_mjcf_native(xml)
+                    builder.add_mjcf(xml, importer="native")
                 self.assertEqual(
                     (builder.body_count, builder.joint_count, builder.shape_count, set(builder.custom_attributes)),
                     before,
@@ -486,7 +487,7 @@ class TestImportMjcfNative(unittest.TestCase):
         ):
             with self.subTest(elements=elements):
                 with self.assertWarnsRegex(UserWarning, "omits MuJoCo user data"):
-                    newton.ModelBuilder().add_mjcf_native(f"<mujoco>{elements}</mujoco>")
+                    newton.ModelBuilder().add_mjcf(f"<mujoco>{elements}</mujoco>", importer="native")
 
     def test_structural_accounting_with_filters_and_root_override(self):
         """Account for deliberate filtering and replacement of root joints."""
@@ -499,7 +500,7 @@ class TestImportMjcfNative(unittest.TestCase):
         for _ in range(2):
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                builder.add_mjcf_native(xml, floating=False, ignore_names=("removed",))
+                builder.add_mjcf(xml, floating=False, ignore_names=("removed",), importer="native")
             self.assertEqual(len(caught), 2)
             self.assertIs(caught[0].category, newton.NewtonDeprecationWarning)
             self.assertRegex(str(caught[0].message), "slide before the hinge")
@@ -529,7 +530,7 @@ class TestImportMjcfNative(unittest.TestCase):
                     data = mujoco.MjData(reference)
                     mujoco.mj_forward(reference, data)
                     builder = newton.ModelBuilder()
-                    builder.add_mjcf_native(xml)
+                    builder.add_mjcf(xml, importer="native")
                     self.assertEqual(builder.shape_count, 1)
                     if geom_type == 'type="mesh"':
                         self.assertEqual(reference.geom_type[0], mujoco.mjtGeom.mjGEOM_MESH)
@@ -553,7 +554,7 @@ class TestImportMjcfNative(unittest.TestCase):
             <geom type="mesh" mesh="tetra" mass="2"/></body></worldbody></mujoco>"""
         reference = mujoco.MjModel.from_xml_string(xml)
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml)
+        builder.add_mjcf(xml, importer="native")
         self.assertEqual(builder.shape_count, 2)
         solver = SolverMuJoCo(builder.finalize())
         np.testing.assert_allclose(solver.mj_model.hfield_size, reference.hfield_size)
@@ -634,10 +635,13 @@ class TestImportMjcfNative(unittest.TestCase):
             },
         ):
             reference_velocity = None
-            for importer in ("add_usd", "add_mjcf", "add_mjcf_native"):
+            for importer in ("usd", "legacy", "native"):
                 with self.subTest(sdf_options=sdf_options, importer=importer), wp.ScopedDevice("cuda:0"):
                     builder = newton.ModelBuilder(gravity=(0, 0, 0))
-                    getattr(builder, importer)(stage if importer == "add_usd" else xml)
+                    if importer == "usd":
+                        builder.add_usd(stage)
+                    else:
+                        builder.add_mjcf(xml, importer=importer)
                     _assert_mesh_geometry(self, builder, world_vertices, faces)
                     self.assertEqual(builder.body_count, 1)
                     np.testing.assert_allclose(builder.body_mass, [2])
@@ -711,7 +715,7 @@ class TestImportMjcfNative(unittest.TestCase):
             </asset><worldbody><body><inertial pos="0 0 0" mass="2" diaginertia="1 1 1"/>
             <geom type="mesh" mesh="flat" contype="0" conaffinity="0"/></body></worldbody></mujoco>"""
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml)
+        builder.add_mjcf(xml, importer="native")
         _assert_mesh_geometry(
             self, builder, [[-4, 3, -12], [-4, 0, -12], [-2, 3, -12], [-2, 0, -12]], [[0, 1, 2], [1, 3, 2]]
         )
@@ -765,9 +769,14 @@ class TestImportMjcfNative(unittest.TestCase):
             f"<mujoco>{compiler}<worldbody><body>{arm}{hand}</body></worldbody>{actuator}</mujoco>"
         )
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(f"<mujoco>{compiler}<worldbody><body>{arm}</body></worldbody>{actuator}</mujoco>")
-        builder.add_mjcf_native(
-            f"<mujoco><worldbody>{hand}</worldbody></mujoco>", parent_body=0, parse_mujoco_options=False
+        builder.add_mjcf(
+            f"<mujoco>{compiler}<worldbody><body>{arm}</body></worldbody>{actuator}</mujoco>", importer="native"
+        )
+        builder.add_mjcf(
+            f"<mujoco><worldbody>{hand}</worldbody></mujoco>",
+            parent_body=0,
+            parse_mujoco_options=False,
+            importer="native",
         )
         solver = SolverMuJoCo(builder.finalize(), disable_contacts=True)
         for field in ("actuator_lengthrange", "actuator_gainprm", "actuator_acc0"):
@@ -783,11 +792,14 @@ class TestImportMjcfNative(unittest.TestCase):
     def test_scaled_frame_mesh_instances(self):
         """Keep compiled mesh instances associated with their authored mesh settings."""
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native("""<mujoco><asset>
+        builder.add_mjcf(
+            """<mujoco><asset>
             <mesh name="m" maxhullvert="4" vertex="0 0 0 1 0 0 0 1 0 0 0 1"/></asset>
             <worldbody><body><freejoint/><geom type="mesh" mesh="m"/>
             <frame scale="2" scaling="geometry"><geom type="mesh" mesh="m"/></frame>
-            </body></worldbody></mujoco>""")
+            </body></worldbody></mujoco>""",
+            importer="native",
+        )
         self.assertEqual(builder.shape_count, 2)
         first, second = builder.shape_source
         self.assertEqual((first.maxhullvert, second.maxhullvert), (4, 4))
@@ -806,7 +818,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 actrange="-1 1" forcerange="-3 3" lengthrange="-1 1"/></actuator></mujoco>"""
         reference = mujoco.MjModel.from_xml_string(xml)
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml, ctrl_direct=True)
+        builder.add_mjcf(xml, ctrl_direct=True, importer="native")
         solver = SolverMuJoCo(builder.finalize(), disable_contacts=True)
         for name in ("ctrl", "force", "act", "length"):
             with self.subTest(range=name):
@@ -821,11 +833,12 @@ class TestImportMjcfNative(unittest.TestCase):
             with self.subTest(convert=convert, endpoints=endpoints):
                 builder = newton.ModelBuilder()
                 host = builder.add_body(mass=1, inertia=wp.mat33(np.eye(3)))
-                builder.add_mjcf_native(
+                builder.add_mjcf(
                     f"""<mujoco><worldbody><body name="b"><geom size=".1"/></body></worldbody>
                         <equality><weld {endpoints}/></equality></mujoco>""",
                     parent_body=host,
                     convert_mjc_equality_constraints=convert,
+                    importer="native",
                 )
                 self.assertEqual(builder.joint_parent[1], host)
                 first = builder.custom_attributes["mujoco:equality_constraint_body1"].values[0]
@@ -842,7 +855,7 @@ class TestImportMjcfNative(unittest.TestCase):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(xml, enable_self_collisions=enabled)
+                builder.add_mjcf(xml, enable_self_collisions=enabled, importer="native")
                 solver = SolverMuJoCo(builder.finalize())
                 self.assertEqual(solver.mj_model.npair, int(enabled))
                 data = mujoco.MjData(solver.mj_model)
@@ -853,10 +866,11 @@ class TestImportMjcfNative(unittest.TestCase):
         """Keep mocap roots while still collapsing ordinary fixed children."""
         builder = newton.ModelBuilder()
         for count in (1, 2):
-            builder.add_mjcf_native(
+            builder.add_mjcf(
                 """<mujoco><worldbody><body mocap="true"><geom size=".1"/>
                 <body pos="0 0 1"><geom size=".1"/></body></body></worldbody></mujoco>""",
                 collapse_fixed_joints=True,
+                importer="native",
             )
             self.assertEqual(builder.body_count, count)
             self.assertTrue(all(flags & newton.BodyFlags.KINEMATIC for flags in builder.body_flags))
@@ -874,7 +888,7 @@ class TestImportMjcfNative(unittest.TestCase):
             with self.subTest(option=option):
                 builder = newton.ModelBuilder()
                 for count in (1, 2):
-                    builder.add_mjcf_native(xml, **{option: True})
+                    builder.add_mjcf(xml, **{option: True}, importer="native")
                     self.assertEqual(builder.body_count, count * 4)
                     targets = builder.custom_attributes["mujoco:actuator_trnid"].values
                     for row, target in enumerate(targets):
@@ -885,7 +899,9 @@ class TestImportMjcfNative(unittest.TestCase):
     def test_builder_targets_without_native_actuators(self):
         """Publish replicated builder targets when the imported asset has no actuators."""
         asset = newton.ModelBuilder()
-        asset.add_mjcf_native('<mujoco><worldbody><body><joint/><geom size=".1"/></body></worldbody></mujoco>')
+        asset.add_mjcf(
+            '<mujoco><worldbody><body><joint/><geom size=".1"/></body></worldbody></mujoco>', importer="native"
+        )
         asset.joint_target_ke[0] = 10
         asset.joint_target_mode[0] = newton.JointTargetMode.POSITION
         builder = newton.ModelBuilder()
@@ -899,8 +915,9 @@ class TestImportMjcfNative(unittest.TestCase):
         for kind, reverse in product(("hinge", "slide"), (False, True)):
             with self.subTest(kind=kind, reverse=reverse):
                 asset = newton.ModelBuilder()
-                asset.add_mjcf_native(
-                    f'<mujoco><worldbody><body><joint type="{kind}"/><geom size=".1"/></body></worldbody></mujoco>'
+                asset.add_mjcf(
+                    f'<mujoco><worldbody><body><joint type="{kind}"/><geom size=".1"/></body></worldbody></mujoco>',
+                    importer="native",
                 )
                 builder = newton.ModelBuilder()
                 builder.replicate(asset, 2)
@@ -958,7 +975,7 @@ class TestImportMjcfNative(unittest.TestCase):
         )
         reference = mujoco.MjModel.from_xml_string(duplicate_xml)
         asset = newton.ModelBuilder()
-        asset.add_mjcf_native(duplicate_xml)
+        asset.add_mjcf(duplicate_xml, importer="native")
         builder = newton.ModelBuilder()
         builder.replicate(asset, 2)
         model = builder.finalize()
@@ -976,7 +993,7 @@ class TestImportMjcfNative(unittest.TestCase):
         ground = attached.add_ground_plane()
         host = attached.add_body(mass=1.0, inertia=wp.mat33(np.eye(3)))
         host_shape = attached.add_shape_sphere(host, radius=0.1)
-        attached.add_mjcf_native(
+        attached.add_mjcf(
             """<mujoco><option><flag filterparent="disable"/></option><worldbody><geom name="floor" type="plane" size="1 1 .1"/>
             <body name="link"><joint/><geom name="link_geom" size=".1"/></body>
             </worldbody><contact><exclude body1="world" body2="link"/></contact></mujoco>""",
@@ -986,6 +1003,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 "angular_axes": [newton.ModelBuilder.JointDofConfig(axis=(0, 0, 1))],
                 "collision_filter_parent": False,
             },
+            importer="native",
         )
         floor, link = (
             next(i for i, label in enumerate(attached.shape_label) if label.endswith(f"/{name}"))
@@ -999,8 +1017,9 @@ class TestImportMjcfNative(unittest.TestCase):
         """Include builder-authored joints when validating a shared limit topology."""
         builder = newton.ModelBuilder()
         builder.begin_world()
-        builder.add_mjcf_native(
-            '<mujoco><worldbody><body><joint type="slide"/><geom size=".1"/></body></worldbody></mujoco>'
+        builder.add_mjcf(
+            '<mujoco><worldbody><body><joint type="slide"/><geom size=".1"/></body></worldbody></mujoco>',
+            importer="native",
         )
         builder.end_world()
         builder.begin_world()
@@ -1016,9 +1035,12 @@ class TestImportMjcfNative(unittest.TestCase):
         builder = newton.ModelBuilder()
         for limited, bounds in (("false", "0 1"), ("true", "0 2")):
             builder.begin_world()
-            builder.add_mjcf_native(f'''<mujoco><worldbody><body><joint name="j" type="slide"/>
+            builder.add_mjcf(
+                f'''<mujoco><worldbody><body><joint name="j" type="slide"/>
                 <geom size=".1"/></body></worldbody><tendon><fixed limited="{limited}" range="{bounds}">
-                <joint joint="j" coef="1"/></fixed></tendon></mujoco>''')
+                <joint joint="j" coef="1"/></fixed></tendon></mujoco>''',
+                importer="native",
+            )
             builder.end_world()
         with self.assertRaisesRegex(ValueError, "tendon limit flags"):
             SolverMuJoCo(builder.finalize(), disable_contacts=True)
@@ -1031,10 +1053,13 @@ class TestImportMjcfNative(unittest.TestCase):
                 builder = newton.ModelBuilder()
                 for flag in flags:
                     builder.begin_world()
-                    builder.add_mjcf_native(f'''<mujoco><worldbody><body><joint name="j" type="slide"/>
+                    builder.add_mjcf(
+                        f'''<mujoco><worldbody><body><joint name="j" type="slide"/>
                         <geom size=".1"/></body></worldbody><tendon>
                         <fixed actuatorfrclimited="{flag}" actuatorfrcrange="-1 1">
-                        <joint joint="j" coef="1"/></fixed></tendon></mujoco>''')
+                        <joint joint="j" coef="1"/></fixed></tendon></mujoco>''',
+                        importer="native",
+                    )
                     builder.end_world()
                 with self.assertRaisesRegex(ValueError, "tendon actuator force limit flags"):
                     SolverMuJoCo(builder.finalize(), disable_contacts=True)
@@ -1053,19 +1078,25 @@ class TestImportMjcfNative(unittest.TestCase):
         builder = newton.ModelBuilder()
         for declarations in (actuators, actuators[::-1]):
             builder.begin_world()
-            builder.add_mjcf_native(f"""<mujoco><worldbody><body><joint name="a"/><geom size=".1"/></body>
+            builder.add_mjcf(
+                f"""<mujoco><worldbody><body><joint name="a"/><geom size=".1"/></body>
                 <body pos="1 0 0"><joint name="b"/><geom size=".1"/></body></worldbody>
-                <actuator>{"".join(declarations)}</actuator></mujoco>""")
+                <actuator>{"".join(declarations)}</actuator></mujoco>""",
+                importer="native",
+            )
             builder.end_world()
         with self.assertRaisesRegex(ValueError, "actuator targets and declaration order"):
             SolverMuJoCo(builder.finalize(), disable_contacts=True)
 
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native('<mujoco><worldbody><site name="anchor" pos="0 0 1"/></worldbody></mujoco>')
+        builder.add_mjcf('<mujoco><worldbody><site name="anchor" pos="0 0 1"/></worldbody></mujoco>', importer="native")
         for _ in range(2):
             builder.begin_world()
-            builder.add_mjcf_native("""<mujoco><worldbody><body><joint/><geom size=".1"/><site name="tip"/>
-                </body></worldbody><actuator><general site="tip"/></actuator></mujoco>""")
+            builder.add_mjcf(
+                """<mujoco><worldbody><body><joint/><geom size=".1"/><site name="tip"/>
+                </body></worldbody><actuator><general site="tip"/></actuator></mujoco>""",
+                importer="native",
+            )
             builder.end_world()
         for target in builder.custom_attributes["mujoco:actuator_trnid"].values:
             target[1] = 0
@@ -1095,7 +1126,7 @@ class TestImportMjcfNative(unittest.TestCase):
             <site name="omit_by_class" class="omit"/><site name="ignored_site"/>
             <body name="ignored"><geom size=".1"/></body></body></worldbody></mujoco>"""
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(
+        builder.add_mjcf(
             xml,
             scale=2,
             parse_visuals=False,
@@ -1103,6 +1134,7 @@ class TestImportMjcfNative(unittest.TestCase):
             ignore_classes=("omit",),
             floating=False,
             xform=wp.transform((1, 2, 3), wp.quat_identity()),
+            importer="native",
         )
         self.assertEqual((builder.body_count, builder.shape_count), (1, 2))
         self.assertEqual(builder.joint_type[0], newton.JointType.FIXED)
@@ -1129,7 +1161,7 @@ class TestImportMjcfNative(unittest.TestCase):
                         <fixed name="s"><joint joint="s" coef="1"/></fixed></tendon>
                         <equality><{kind} {kind}1="{first}" {other} polycoef=".1 .5 .3 0 0"/></equality></mujoco>'''
                     builder = newton.ModelBuilder()
-                    builder.add_mjcf_native(xml, scale=2, convert_mjc_equality_constraints=convert)
+                    builder.add_mjcf(xml, scale=2, convert_mjc_equality_constraints=convert, importer="native")
                     model = builder.finalize()
                     np.testing.assert_array_equal(model.joint_mimic_joint.numpy(), -1)
                     solver = SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
@@ -1146,7 +1178,7 @@ class TestImportMjcfNative(unittest.TestCase):
             with self.subTest(kind=kind):
                 source = xml.replace('<joint name="j"/>', f'<joint name="j" type="{kind}"/>')
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(source)
+                builder.add_mjcf(source, importer="native")
                 self.assertEqual(builder.joint_target_mode, [newton.JointTargetMode.POSITION] * dofs)
                 self.assertEqual(builder.joint_target_ke, [10] * dofs)
                 self.assertEqual(builder.joint_target_kd, [2] * dofs)
@@ -1167,7 +1199,7 @@ class TestImportMjcfNative(unittest.TestCase):
                     actuators = position + velocity if position_first else velocity + position
                     source = f'<mujoco><worldbody><body><joint name="j"/><geom size=".1"/></body></worldbody><actuator>{actuators}</actuator></mujoco>'
                     builder = newton.ModelBuilder()
-                    builder.add_mjcf_native(source)
+                    builder.add_mjcf(source, importer="native")
                     self.assertEqual(builder.custom_attributes["mujoco:ctrl_source"].values, [0, 1])
                     expected_mode = (
                         newton.JointTargetMode.POSITION if position_first else newton.JointTargetMode.VELOCITY
@@ -1188,7 +1220,7 @@ class TestImportMjcfNative(unittest.TestCase):
             </actuator></mujoco>"""
         reference = mujoco.MjModel.from_xml_string(xml)
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml, ctrl_direct=True)
+        builder.add_mjcf(xml, ctrl_direct=True, importer="native")
         solver = SolverMuJoCo(builder.finalize(), disable_contacts=True)
         for field in (
             "actuator_gainprm",
@@ -1239,7 +1271,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 builder = newton.ModelBuilder()
                 builder.default_shape_cfg.ke = 123.0
                 builder.default_shape_cfg.kd = 456.0
-                builder.add_mjcf_native(xml)
+                builder.add_mjcf(xml, importer="native")
                 model = builder.finalize()
                 np.testing.assert_allclose(model.shape_material_ke.numpy(), [123.0])
                 np.testing.assert_allclose(model.shape_material_kd.numpy(), [456.0])
@@ -1262,7 +1294,7 @@ class TestImportMjcfNative(unittest.TestCase):
                     xml = f'<mujoco>{asset}<worldbody><geom size=".1" {attributes}/></worldbody></mujoco>'
                     builder = newton.ModelBuilder()
                     with self.assertWarnsRegex(UserWarning, message):
-                        builder.add_mjcf_native(xml)
+                        builder.add_mjcf(xml, importer="native")
                     self.assertEqual(builder.shape_opacity, [expected])
                     np.testing.assert_allclose(builder.shape_color, [[0.2, 0.3, 0.4]])
 
@@ -1282,7 +1314,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 builder.add_body(mass=1)
                 before = (builder.body_count, builder.joint_count, builder.shape_count, set(builder.custom_attributes))
                 with self.assertRaisesRegex(ValueError, "ref(pos|quat).*finite|zero quaternion"):
-                    builder.add_mjcf_native(xml)
+                    builder.add_mjcf(xml, importer="native")
                 self.assertEqual(
                     (builder.body_count, builder.joint_count, builder.shape_count, set(builder.custom_attributes)),
                     before,
@@ -1305,7 +1337,7 @@ class TestImportMjcfNative(unittest.TestCase):
                     <geom name="textured" type="mesh" mesh="tetra" material="m"/>
                     </worldbody></mujoco>'''
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(xml)
+                builder.add_mjcf(xml, importer="native")
                 np.testing.assert_allclose(builder.shape_color[0], np.array(mean) * [1, 1, 0.5])
                 np.testing.assert_allclose(builder.shape_color[1], [0, 1, 0])
                 np.testing.assert_allclose(builder.shape_color[2], [1, 1, 0.5])
@@ -1324,7 +1356,7 @@ class TestImportMjcfNative(unittest.TestCase):
                         <body><joint name="b"/><geom size=".1"/></body></body></worldbody>
                         <equality><joint name="couple" joint1="a" joint2="b" polycoef="{polycoef}"/></equality></mujoco>'''
                     builder = newton.ModelBuilder()
-                    builder.add_mjcf_native(xml, convert_mjc_equality_constraints=convert)
+                    builder.add_mjcf(xml, convert_mjc_equality_constraints=convert, importer="native")
                     model = builder.finalize()
                     np.testing.assert_array_equal(model.joint_mimic_joint.numpy(), -1)
                     solver = SolverMuJoCo(model, disable_contacts=True, kinematic_switchable_roots=False)
@@ -1358,7 +1390,7 @@ class TestImportMjcfNative(unittest.TestCase):
                             ET.SubElement(actuators, actuator.tag, attrs)
                 reference = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(xml, ctrl_direct=direct)
+                builder.add_mjcf(xml, ctrl_direct=direct, importer="native")
                 model = builder.finalize()
                 solver = SolverMuJoCo(model, disable_contacts=True)
                 self.assertEqual(solver.mj_model.nu, 2 if direct else 6)
@@ -1418,7 +1450,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 reference = spec.compile()
                 builder = newton.ModelBuilder()
                 with self.assertWarnsRegex(UserWarning, "Native MJCF import omits"):
-                    builder.add_mjcf_native(source, ctrl_direct=True)
+                    builder.add_mjcf(source, ctrl_direct=True, importer="native")
                 solver = SolverMuJoCo(builder.finalize(), disable_contacts=True)
                 for field in ("jnt_type", "jnt_range", "dof_damping", "dof_armature", "body_mass", "actuator_gear"):
                     np.testing.assert_allclose(
@@ -1441,7 +1473,7 @@ class TestImportMjcfNative(unittest.TestCase):
             <site site="anchor"/><site site="tip"/></spatial></tendon>
             <actuator><position joint="j" kp="10" ctrlrange="-.1 .2"/></actuator></mujoco>"""
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml, scale=2, ctrl_direct=True)
+        builder.add_mjcf(xml, scale=2, ctrl_direct=True, importer="native")
         solver = SolverMuJoCo(builder.finalize(), disable_contacts=True)
         np.testing.assert_allclose(solver.mj_model.jnt_range, [[-0.2, 0.4]])
         np.testing.assert_allclose(solver.mj_model.actuator_ctrlrange, [[-0.2, 0.4]])
@@ -1458,7 +1490,7 @@ class TestImportMjcfNative(unittest.TestCase):
             <general site="tip" refsite="anchor"/><adhesion body="b" gain="1" ctrlrange="0 1"/>
             <general cranksite="tip" slidersite="anchor" cranklength="2"/></actuator></mujoco>"""
         asset = newton.ModelBuilder()
-        asset.add_mjcf_native(xml)
+        asset.add_mjcf(xml, importer="native")
         builder = newton.ModelBuilder()
         for _ in range(2):
             builder.begin_world()
@@ -1489,7 +1521,7 @@ class TestImportMjcfNative(unittest.TestCase):
             <actuator><motor joint="j" group="2"/></actuator></mujoco>"""
         reference = mujoco.MjModel.from_xml_string(xml)
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml)
+        builder.add_mjcf(xml, importer="native")
         with self.assertWarnsRegex(newton.NewtonWarning, "does not support actuator group disabling"):
             solver = SolverMuJoCo(builder.finalize())
         self.assertEqual(solver.mj_model.opt.enableflags, reference.opt.enableflags)
@@ -1497,7 +1529,7 @@ class TestImportMjcfNative(unittest.TestCase):
         for field in ("disableactuator", "o_margin", "o_solref", "o_solimp", "o_friction"):
             np.testing.assert_allclose(getattr(solver.mj_model.opt, field), getattr(reference.opt, field))
         omitted = newton.ModelBuilder()
-        omitted.add_mjcf_native(xml, parse_mujoco_options=False)
+        omitted.add_mjcf(xml, parse_mujoco_options=False, importer="native")
         omitted_options = SolverMuJoCo(omitted.finalize()).mj_model.opt
         defaults = mujoco.MjSpec().option
         for field in ("enableflags", "disableactuator", "o_margin", "o_solref", "o_solimp", "o_friction"):
@@ -1506,7 +1538,7 @@ class TestImportMjcfNative(unittest.TestCase):
     def test_native_gravity(self):
         """Apply authored gravity in the import frame while preserving unauthored world defaults."""
         implicit = newton.ModelBuilder()
-        implicit.add_mjcf_native("<mujoco/>")
+        implicit.add_mjcf("<mujoco/>", importer="native")
         implicit.up_axis = newton.Axis.Y
         np.testing.assert_allclose(implicit.gravity, (0.0, -9.81, 0.0))
         rotation = wp.quat_rpy(0.3, -0.5, 0.7)
@@ -1519,8 +1551,12 @@ class TestImportMjcfNative(unittest.TestCase):
                 original = np.array(builder.world_gravity[0] if world else builder.gravity)
 
                 def import_gravity(options, expected, builder=builder, world=world, override=override, **kwargs):
-                    builder.add_mjcf_native(
-                        f"<mujoco>{options}</mujoco>", xform=placement, override_root_xform=override, **kwargs
+                    builder.add_mjcf(
+                        f"<mujoco>{options}</mujoco>",
+                        xform=placement,
+                        override_root_xform=override,
+                        **kwargs,
+                        importer="native",
                     )
                     actual = builder.world_gravity[0] if world else builder.gravity
                     np.testing.assert_allclose(actual, expected, atol=2e-6)
@@ -1541,7 +1577,7 @@ class TestImportMjcfNative(unittest.TestCase):
             (path / "options.xml").write_text('<mujocoinclude><option gravity="-4 4 -10"/></mujocoinclude>')
             (path / "scene.xml").write_text('<mujoco><include file="options.xml"/></mujoco>')
             builder = newton.ModelBuilder()
-            builder.add_mjcf_native(path / "scene.xml")
+            builder.add_mjcf(path / "scene.xml", importer="native")
             np.testing.assert_allclose(builder.gravity, (-4.0, 4.0, -10.0))
 
     def test_native_joint_source_labels(self):
@@ -1553,19 +1589,20 @@ class TestImportMjcfNative(unittest.TestCase):
             <body name="free"><freejoint name="root"/><geom size=".1"/></body>
             </worldbody></mujoco>"""
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml)
+        builder.add_mjcf(xml, importer="native")
         expected = ["worldbody/compound/a_b", "worldbody/compound/a-b"]
         expected += [f"worldbody/ball/rotation:{axis}" for axis in ("rotX", "rotY", "rotZ")]
         expected += [f"worldbody/free/root:{axis}" for axis in ("transX", "transY", "transZ", "rotX", "rotY", "rotZ")]
         self.assertEqual(list(builder.finalize().mujoco.joint_dof_label), expected)
         for floating in (None, True):
             builder = newton.ModelBuilder()
-            builder.add_mjcf_native(
+            builder.add_mjcf(
                 '<mujoco><worldbody><body><joint name="x" axis="1 0 0"/>'
                 '<joint name="y" axis="0 1 0"/><joint name="z"/>'
                 '<geom size=".1"/></body></worldbody></mujoco>',
                 convert_3d_hinge_to_ball_joints=True,
                 floating=floating,
+                importer="native",
             )
             labels = list(builder.finalize().mujoco.joint_dof_label)
             self.assertEqual(
@@ -1585,7 +1622,7 @@ class TestImportMjcfNative(unittest.TestCase):
                     <worldbody><body><freejoint/><geom size=".1"/></body></worldbody></mujoco>"""
                 reference = mujoco.MjModel.from_xml_string(xml)
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(xml)
+                builder.add_mjcf(xml, importer="native")
                 model = builder.finalize()
                 self.assertEqual(model.mujoco.native_option_enableflags.numpy()[0], reference.opt.enableflags)
                 self.assertEqual(model.mujoco.native_option_disableflags.numpy()[0], reference.opt.disableflags)
@@ -1633,7 +1670,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 gear=1 + bool(poly),
             )
             builder.begin_world()
-            builder.add_mjcf_native(source, ctrl_direct=True)
+            builder.add_mjcf(source, ctrl_direct=True, importer="native")
             builder.end_world()
             reference = mujoco.MjModel.from_xml_string(source)
             data = mujoco.MjData(reference)
@@ -1686,7 +1723,7 @@ class TestImportMjcfNative(unittest.TestCase):
         for speed in (0, 1):
             source = xml.format(speed=speed)
             builder.begin_world()
-            builder.add_mjcf_native(source)
+            builder.add_mjcf(source, importer="native")
             builder.end_world()
             native = mujoco.MjModel.from_xml_string(source)
             references.append((native, mujoco.MjData(native)))
@@ -1704,7 +1741,7 @@ class TestImportMjcfNative(unittest.TestCase):
             fluidshape="ellipsoid"/></body></worldbody>
             <actuator><motor joint="j" nsample="4"/></actuator></mujoco>"""
         asset = newton.ModelBuilder()
-        asset.add_mjcf_native(xml, ctrl_direct=True)
+        asset.add_mjcf(xml, ctrl_direct=True, importer="native")
         for name, value in (
             ("native_geom_fluid_ellipsoid", 0.0),
             ("native_geom_fluid_coefs", (2.0, 3.0, 4.0, 5.0, 6.0)),
@@ -1728,12 +1765,13 @@ class TestImportMjcfNative(unittest.TestCase):
             builder = newton.ModelBuilder()
             for settings in declarations[:: -1 if reverse else 1]:
                 builder.begin_world()
-                builder.add_mjcf_native(
+                builder.add_mjcf(
                     xml.replace(
                         '<motor joint="j" nsample="4"/>',
                         f'<general joint="j" dyntype="filterexact" ctrlrange="-1 1" {settings}/>',
                     ),
                     ctrl_direct=True,
+                    importer="native",
                 )
                 builder.end_world()
             solver = SolverMuJoCo(builder.finalize())
@@ -1788,8 +1826,10 @@ class TestImportMjcfNative(unittest.TestCase):
             with self.subTest(direct=direct, cpu=cpu):
                 armature = 0.02
                 builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
-                builder.add_mjcf_native(xml.format(limits="-1 2", payload="", armature=armature), ctrl_direct=direct)
-                builder.add_mjcf_native(f"<mujoco><worldbody>{payload}</worldbody></mujoco>", parent_body=3)
+                builder.add_mjcf(
+                    xml.format(limits="-1 2", payload="", armature=armature), ctrl_direct=direct, importer="native"
+                )
+                builder.add_mjcf(f"<mujoco><worldbody>{payload}</worldbody></mujoco>", parent_body=3, importer="native")
                 builder.joint_limit_lower[3], builder.joint_limit_upper[3] = -0.8 - 0.2, 1.7 - 0.2
                 reference = mujoco.MjModel.from_xml_string(
                     xml.format(limits="-.8 1.7", payload=payload, armature=armature)
@@ -1848,7 +1888,7 @@ class TestImportMjcfNative(unittest.TestCase):
         for direct, cpu in product((False, True), (False, True)):
             with self.subTest(direct=direct, cpu=cpu):
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(expanded if direct else xml, ctrl_direct=direct)
+                builder.add_mjcf(expanded if direct else xml, ctrl_direct=direct, importer="native")
                 model = builder.finalize()
                 np.testing.assert_array_equal(model.mujoco.ctrl_source.numpy(), int(direct))
                 solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
@@ -1893,11 +1933,12 @@ class TestImportMjcfNative(unittest.TestCase):
         for signature, code, factor in (("pos", 1, 2), ("vel", 2, 2), ("voltage", 8, 1)):
             with self.subTest(signature=signature):
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(
+                builder.add_mjcf(
                     f'''<mujoco><worldbody><body><joint name="j" type="slide"/><geom size=".1"/></body></worldbody>
                     <actuator><dcmotor joint="j" motorconst=".2" resistance="2" input="{signature}"
                     ctrlrange="-1 3"/></actuator></mujoco>''',
                     scale=2,
+                    importer="native",
                 )
                 self.assertEqual(builder.custom_attributes["mujoco:actuator_ctrlspec"].values[0], code)
                 np.testing.assert_allclose(
@@ -1907,9 +1948,10 @@ class TestImportMjcfNative(unittest.TestCase):
             with self.subTest(signature=signature):
                 builder = newton.ModelBuilder()
                 with self.assertRaisesRegex(NotImplementedError, "one DC-motor control input"):
-                    builder.add_mjcf_native(
+                    builder.add_mjcf(
                         f'''<mujoco><worldbody><body><joint name="j"/><geom size=".1"/></body></worldbody>
-                        <actuator><dcmotor joint="j" motorconst=".2" resistance="2" input="{signature}"/></actuator></mujoco>'''
+                        <actuator><dcmotor joint="j" motorconst=".2" resistance="2" input="{signature}"/></actuator></mujoco>''',
+                        importer="native",
                     )
                 self.assertEqual((builder.body_count, builder.joint_count, builder.shape_count), (0, 0, 0))
 
@@ -1924,7 +1966,7 @@ class TestImportMjcfNative(unittest.TestCase):
             <tendon tendon1="t2" polycoef=".2 .3 0 0 0"/></equality></mujoco>"""
         reference = mujoco.MjModel.from_xml_string(xml)
         asset = newton.ModelBuilder()
-        asset.add_mjcf_native(xml)
+        asset.add_mjcf(xml, importer="native")
         builder = newton.ModelBuilder()
         for _ in range(2):
             builder.begin_world()
@@ -1985,9 +2027,9 @@ class TestImportMjcfNative(unittest.TestCase):
         assembled = f"<mujoco><worldbody><body>{joint}{geom}{hand}</body></worldbody>{actuator}</mujoco>"
         reference = mujoco.MjModel.from_xml_string(assembled)
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(arm)
+        builder.add_mjcf(arm, importer="native")
         with self.assertWarnsRegex(newton.NewtonWarning, "zero or negative mass"):
-            builder.add_mjcf_native(f"<mujoco><worldbody>{hand}</worldbody></mujoco>", parent_body=0)
+            builder.add_mjcf(f"<mujoco><worldbody>{hand}</worldbody></mujoco>", parent_body=0, importer="native")
         self.assertEqual(builder.custom_attributes["mujoco:ctrl_source"].values, [SolverMuJoCo.CtrlSource.JOINT_TARGET])
         self.assertGreater(builder.joint_target_kd[0], 0)
         model = builder.finalize()
@@ -2018,9 +2060,10 @@ class TestImportMjcfNative(unittest.TestCase):
         joints = [builder.add_joint_fixed(bodies[i - 1], bodies[i]) for i in (3, 2, 1)]
         joints.append(builder.add_joint_free(bodies[0]))
         builder.add_articulation(joints)
-        builder.add_mjcf_native(
+        builder.add_mjcf(
             '<mujoco><worldbody><body><geom size=".1"/></body></worldbody></mujoco>',
             parent_body=bodies[-1],
+            importer="native",
         )
         for shape in range(4):
             self.assertIn((shape, 4), builder.shape_collision_filter_pairs)
@@ -2045,10 +2088,11 @@ class TestImportMjcfNative(unittest.TestCase):
                     parent, radius=0.1, cfg=builder.ShapeConfig(collision_filter_parent=shape_filter)
                 )
                 builder.add_shape_sphere(child, radius=0.1)
-                builder.add_mjcf_native(
+                builder.add_mjcf(
                     '<mujoco><worldbody><body><geom size=".1"/></body></worldbody></mujoco>',
                     parent_body=child,
                     base_joint=hinge if not shape_filter else None,
+                    importer="native",
                 )
                 self.assertEqual((0, 2) in builder.shape_collision_filter_pairs, shape_filter and joint_filter)
                 self.assertIn((1, 2), builder.shape_collision_filter_pairs)
@@ -2057,28 +2101,34 @@ class TestImportMjcfNative(unittest.TestCase):
         parent = builder.add_link()
         builder.add_articulation([builder.add_joint_fixed(-1, parent, collision_filter_parent=False)])
         builder.add_shape_sphere(parent, radius=0.1)
-        builder.add_mjcf_native(
+        builder.add_mjcf(
             '<mujoco><worldbody><body><geom size=".1"/></body></worldbody></mujoco>',
             parent_body=parent,
             base_joint=hinge,
+            importer="native",
         )
         self.assertIn((0, 1), builder.shape_collision_filter_pairs)
 
     def test_attachment_after_loop_joint_preserves_builder(self):
         """Reject an unextendable articulation before adding attachment rows."""
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native("""<mujoco><worldbody><body><joint/><geom size=".1"/>
+        builder.add_mjcf(
+            """<mujoco><worldbody><body><joint/><geom size=".1"/>
             <body name="b"><joint/><geom size=".1"/></body></body></worldbody>
-            <equality><weld body1="b"/></equality></mujoco>""")
+            <equality><weld body1="b"/></equality></mujoco>""",
+            importer="native",
+        )
         before = builder.body_count, builder.joint_count, builder.shape_count
         for _ in range(2):
             with self.assertRaisesRegex(ValueError, "Cannot attach imported joints"):
-                builder.add_mjcf_native(
-                    '<mujoco><worldbody><body><geom size=".1"/></body></worldbody></mujoco>', parent_body=0
+                builder.add_mjcf(
+                    '<mujoco><worldbody><body><geom size=".1"/></body></worldbody></mujoco>',
+                    parent_body=0,
+                    importer="native",
                 )
             self.assertEqual((builder.body_count, builder.joint_count, builder.shape_count), before)
 
-        builder.add_mjcf_native('<mujoco><worldbody><geom size=".1"/></worldbody></mujoco>', parent_body=0)
+        builder.add_mjcf('<mujoco><worldbody><geom size=".1"/></worldbody></mujoco>', parent_body=0, importer="native")
         self.assertEqual(
             (builder.body_count, builder.joint_count, builder.shape_count), (before[0], before[1], before[2] + 1)
         )
@@ -2087,8 +2137,9 @@ class TestImportMjcfNative(unittest.TestCase):
         """Keep native geom publication when all exported joints belong to flex particles."""
         asset = newton.ModelBuilder()
         asset.default_shape_cfg.gap = 0.0
-        asset.add_mjcf_native(
-            '<mujoco><worldbody><geom type="plane" size="1 1 .1" adhesion=".3"/></worldbody></mujoco>'
+        asset.add_mjcf(
+            '<mujoco><worldbody><geom type="plane" size="1 1 .1" adhesion=".3"/></worldbody></mujoco>',
+            importer="native",
         )
         asset.add_cloth_grid(
             pos=wp.vec3(0, 0, 1),
@@ -2113,9 +2164,12 @@ class TestImportMjcfNative(unittest.TestCase):
     def test_native_tendon_requires_exported_axes(self):
         """Reject a partial fixed tendon when a compound root becomes mocap."""
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native("""<mujoco><worldbody><body><joint name="x" type="slide"/><joint name="y"/>
+        builder.add_mjcf(
+            """<mujoco><worldbody><body><joint name="x" type="slide"/><joint name="y"/>
             <geom size=".1"/><body><joint name="z"/><geom size=".1"/></body></body></worldbody>
-            <tendon><fixed name="t"><joint joint="x" coef="1"/><joint joint="z" coef="1"/></fixed></tendon></mujoco>""")
+            <tendon><fixed name="t"><joint joint="x" coef="1"/><joint joint="z" coef="1"/></fixed></tendon></mujoco>""",
+            importer="native",
+        )
         solver = SolverMuJoCo(builder.finalize(), disable_contacts=True)
         self.assertEqual(solver.mj_model.tendon_num[0], 2)
         builder.body_flags[0] = newton.BodyFlags.KINEMATIC
@@ -2137,17 +2191,18 @@ class TestImportMjcfNative(unittest.TestCase):
                     builder.add_articulation([builder.add_joint_free(parent), builder.add_joint_fixed(parent, body)])
                 if materialized:
                     self.assertEqual(builder.shape_collision_filter_pairs, [])
-                builder.add_mjcf_native('<mujoco><worldbody><geom size=".1"/></worldbody></mujoco>')
+                builder.add_mjcf('<mujoco><worldbody><geom size=".1"/></worldbody></mujoco>', importer="native")
                 self.assertEqual(builder.shape_count, 2)
 
     def test_promoted_visual_collision_masks(self):
         """Enable collisions when zero-mask visual geoms are explicitly promoted."""
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(
+        builder.add_mjcf(
             """<mujoco><default><geom contype="0" conaffinity="0"/></default><worldbody>
                 <body><freejoint/><geom size=".1"/></body>
                 <body pos=".1 0 0"><freejoint/><geom size=".1"/></body></worldbody></mujoco>""",
             parse_visuals_as_colliders=True,
+            importer="native",
         )
         self.assertTrue(all(group > 0 for group in builder.shape_collision_group))
         self.assertNotIn((0, 1), builder.shape_collision_filter_pairs)
@@ -2205,7 +2260,7 @@ class TestImportMjcfNative(unittest.TestCase):
                         body = worldbody.format(value=value)
                         extra = "" if "{value}" in worldbody else value
                         builder.begin_world()
-                        builder.add_mjcf_native(f"<mujoco><worldbody>{body}</worldbody>{extra}</mujoco>")
+                        builder.add_mjcf(f"<mujoco><worldbody>{body}</worldbody>{extra}</mujoco>", importer="native")
                         builder.end_world()
                     with self.assertRaisesRegex(ValueError, message):
                         SolverMuJoCo(builder.finalize(), disable_contacts=True)
@@ -2214,17 +2269,20 @@ class TestImportMjcfNative(unittest.TestCase):
         builder = newton.ModelBuilder()
         for _ in range(3):
             builder.begin_world()
-            builder.add_mjcf_native('<mujoco><worldbody><body><geom size=".1"/></body></worldbody></mujoco>')
+            builder.add_mjcf(
+                '<mujoco><worldbody><body><geom size=".1"/></body></worldbody></mujoco>', importer="native"
+            )
             builder.end_world()
         self.assertEqual(builder.shape_collision_filter_pairs, [])
 
     def test_site_equality_world_endpoints(self):
         asset = newton.ModelBuilder()
-        asset.add_mjcf_native(
+        asset.add_mjcf(
             """<mujoco><worldbody><body><freejoint/><geom size=".1"/>
                 <site name="a"/><site name="b"/><site name="c"/></body></worldbody>
                 <equality><connect site1="a" site2="b"/></equality></mujoco>""",
             convert_mjc_equality_constraints=False,
+            importer="native",
         )
         builder = newton.ModelBuilder()
         builder.add_ground_plane()
@@ -2254,7 +2312,7 @@ class TestImportMjcfNative(unittest.TestCase):
         builder = newton.ModelBuilder()
         for mesh in ("", '<geom type="mesh" mesh="m" contype="0" conaffinity="0" density="0"/>'):
             builder.begin_world()
-            builder.add_mjcf_native(xml.format(mesh=mesh), convert_mjc_equality_constraints=False)
+            builder.add_mjcf(xml.format(mesh=mesh), convert_mjc_equality_constraints=False, importer="native")
             builder.end_world()
         solver = SolverMuJoCo(builder.finalize(), skip_visual_only_geoms=False, disable_contacts=True)
         sites = solver.mj_model.eq_objtype == solver._mujoco.mjtObj.mjOBJ_SITE
@@ -2265,9 +2323,10 @@ class TestImportMjcfNative(unittest.TestCase):
     def test_invalid_base_joint_before_mutation(self):
         builder = newton.ModelBuilder()
         with self.assertRaisesRegex(ValueError, "base_joint dict cannot specify"):
-            builder.add_mjcf_native(
+            builder.add_mjcf(
                 '<mujoco><worldbody><body><geom size=".1"/></body></worldbody></mujoco>',
                 base_joint={"joint_type": newton.JointType.FIXED, "parent": -1},
+                importer="native",
             )
         self.assertEqual(builder.body_count, 0)
 
@@ -2285,7 +2344,7 @@ class TestImportMjcfNative(unittest.TestCase):
                         <equality><{kind} site1="a" site2="b"/></equality></mujoco>"""
                     reference = mujoco.MjModel.from_xml_string(xml)
                     asset = newton.ModelBuilder()
-                    asset.add_mjcf_native(xml, convert_mjc_equality_constraints=convert)
+                    asset.add_mjcf(xml, convert_mjc_equality_constraints=convert, importer="native")
                     builder = newton.ModelBuilder()
                     builder.add_builder(asset)
                     builder.add_builder(asset)
@@ -2391,7 +2450,7 @@ class TestImportMjcfNative(unittest.TestCase):
                     mujoco.MjSpec.from_string(xml).compile()
                 builder = newton.ModelBuilder()
                 with self.assertRaises(ValueError):
-                    builder.add_mjcf_native(xml)
+                    builder.add_mjcf(xml, importer="native")
                 self.assertEqual((builder.body_count, builder.joint_count, builder.shape_count), (0, 0, 0))
 
     def test_native_rejects_spring_plasticity(self):
@@ -2407,10 +2466,10 @@ class TestImportMjcfNative(unittest.TestCase):
                 builder = newton.ModelBuilder()
                 if springyield:
                     with self.assertRaisesRegex(NotImplementedError, "spring plasticity"):
-                        builder.add_mjcf_native(xml)
+                        builder.add_mjcf(xml, importer="native")
                     self.assertEqual((builder.body_count, builder.joint_count, builder.shape_count), (0, 0, 0))
                 else:
-                    builder.add_mjcf_native(xml)
+                    builder.add_mjcf(xml, importer="native")
                     self.assertEqual(builder.body_count, 1)
 
     def test_native_requires_compilable_sources(self):
@@ -2429,7 +2488,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mujoco.MjSpec.from_string(xml).compile()
                 with self.assertRaises(ValueError):
-                    newton.ModelBuilder().add_mjcf_native(xml)
+                    newton.ModelBuilder().add_mjcf(xml, importer="native")
 
     def test_native_small_primitive_mass(self):
         """Retain native mass below the legacy reference-volume cutoff."""
@@ -2440,7 +2499,7 @@ class TestImportMjcfNative(unittest.TestCase):
             </body></worldbody></mujoco>"""
         reference = mujoco.MjModel.from_xml_string(xml)
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml)
+        builder.add_mjcf(xml, importer="native")
         np.testing.assert_allclose(builder.body_mass, [0.6], rtol=1e-6)
         np.testing.assert_allclose(
             np.asarray(builder.body_inertia[0]).reshape(3, 3), np.diag(reference.body_inertia[1]), rtol=1e-6, atol=0
@@ -2454,7 +2513,7 @@ class TestImportMjcfNative(unittest.TestCase):
                     <geom size=".1" mass="1"/></body></worldbody>
                     <actuator><{actuator} joint="j" kp="20" inheritrange="1"/></actuator></mujoco>"""
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(xml, scale=2)
+                builder.add_mjcf(xml, scale=2, importer="native")
                 model = builder.finalize()
                 source = (
                     SolverMuJoCo.CtrlSource.JOINT_TARGET
@@ -2499,7 +2558,7 @@ class TestImportMjcfNative(unittest.TestCase):
                 </asset><worldbody><geom type="mesh" mesh="m" material="mat"/></worldbody></mujoco>'''
             reference = mujoco.MjModel.from_xml_string(xml)
             builder = newton.ModelBuilder()
-            builder.add_mjcf_native(xml)
+            builder.add_mjcf(xml, importer="native")
             mesh = builder.shape_source[0]
             uv = reference.mesh_texcoord[reference.mesh_facetexcoord.reshape(-1)]
             reference_image = reference.tex_data.reshape(2, 2, 3)
@@ -2533,7 +2592,7 @@ class TestImportMjcfNative(unittest.TestCase):
                     xml = f'''<mujoco><asset><mesh name="m" file="{path}"/></asset>
                         <worldbody><geom type="mesh" mesh="m"/></worldbody></mujoco>'''
                     builder = newton.ModelBuilder()
-                    builder.add_mjcf_native(xml)
+                    builder.add_mjcf(xml, importer="native")
                     expected_uvs = uvs.copy()
                     expected_uvs[:, 1] = 1 - expected_uvs[:, 1]
                     _assert_mesh_geometry(
@@ -2547,9 +2606,11 @@ class TestImportMjcfNative(unittest.TestCase):
 
     def test_source_errors_preserve_context(self):
         """Report file and parse errors without suggesting an importer switch."""
+        with self.assertRaisesRegex(ValueError, "importer must be 'legacy' or 'native'"):
+            newton.ModelBuilder().add_mjcf("<mujoco/>", importer="mujoco")
         for prefix in ("", "\ufeff", " \ufeff\n"):
             builder = newton.ModelBuilder()
-            builder.add_mjcf_native(prefix + '<mujoco><worldbody><geom size=".1"/></worldbody></mujoco>')
+            builder.add_mjcf(prefix + '<mujoco><worldbody><geom size=".1"/></worldbody></mujoco>', importer="native")
             self.assertEqual(builder.shape_count, 1)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2582,7 +2643,7 @@ class TestImportMjcfNative(unittest.TestCase):
                         set(builder.custom_attributes),
                     )
                     with self.assertRaises(error_type) as context:
-                        builder.add_mjcf_native(source)
+                        builder.add_mjcf(source, importer="native")
                     error = context.exception
                     self.assertNotIn("Use add_mjcf()", str(error))
                     if detail is not None:
@@ -2609,7 +2670,7 @@ class TestImportMjcfNative(unittest.TestCase):
             source.write_text('<mujoco><worldbody><include file="part.xml"/></worldbody></mujoco>')
             reference = mujoco.MjModel.from_xml_path(str(source))
             builder = newton.ModelBuilder()
-            builder.add_mjcf_native(source)
+            builder.add_mjcf(source, importer="native")
             self.assertEqual(builder.body_count, 3)
             self.assertEqual(len(builder.articulation_start), 3)
             np.testing.assert_allclose([list(q.p) for q in builder.body_q], reference.body_pos[1:])
@@ -2618,8 +2679,10 @@ class TestImportMjcfNative(unittest.TestCase):
         """Resolve nested includes and propagate application errors unchanged."""
         source = '<mujoco><worldbody><include file="part.xml"/></worldbody></mujoco>'
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(
-            source, path_resolver=lambda base, name: '<mujoco><body><geom size=".1"/></body></mujoco>'
+        builder.add_mjcf(
+            source,
+            path_resolver=lambda base, name: '<mujoco><body><geom size=".1"/></body></mujoco>',
+            importer="native",
         )
         self.assertEqual(builder.body_count, 1)
 
@@ -2629,7 +2692,7 @@ class TestImportMjcfNative(unittest.TestCase):
             raise error
 
         with self.assertRaises(RuntimeError) as context:
-            builder.add_mjcf_native(source, path_resolver=fail)
+            builder.add_mjcf(source, path_resolver=fail, importer="native")
         self.assertIs(context.exception, error)
         self.assertEqual((builder.body_count, builder.joint_count, builder.shape_count), (1, 1, 1))
 
@@ -2650,9 +2713,9 @@ class TestImportMjcfNative(unittest.TestCase):
                     )
                     if left == right:
                         with self.assertRaisesRegex(ValueError, "already included"):
-                            newton.ModelBuilder().add_mjcf_native(source)
+                            newton.ModelBuilder().add_mjcf(source, importer="native")
                     builder = newton.ModelBuilder()
-                    builder.add_mjcf_native(source, path_resolver=resolve)
+                    builder.add_mjcf(source, path_resolver=resolve, importer="native")
                     self.assertEqual(builder.body_count, 2)
                     self.assertEqual(builder.shape_count, 2)
                     self.assertEqual(builder.shape_body, [0, 1])
@@ -2662,7 +2725,7 @@ class TestImportMjcfNative(unittest.TestCase):
             (root / "right.xml").write_text('<mujoco><include file="left.xml"/></mujoco>')
             builder = newton.ModelBuilder()
             with self.assertRaisesRegex(ValueError, "Circular include detected"):
-                builder.add_mjcf_native(source, path_resolver=resolve)
+                builder.add_mjcf(source, path_resolver=resolve, importer="native")
             self.assertEqual(builder.body_count, 0)
             self.assertEqual(builder.shape_count, 0)
 
@@ -2671,7 +2734,7 @@ class TestImportMjcfNative(unittest.TestCase):
 class TestImportMjcfNativeCameras(unittest.TestCase):
     """Apply the shared MJCF camera contract to native import."""
 
-    importer = "add_mjcf_native"
+    importer = "native"
 
     def test_tracking_camera_initial_view(self):
         """Freeze tracking at MuJoCo's initial view in the camera body's frame."""
@@ -2688,7 +2751,7 @@ class TestImportMjcfNativeCameras(unittest.TestCase):
         data = mujoco.MjData(reference)
         mujoco.mj_forward(reference, data)
         builder = newton.ModelBuilder()
-        builder.add_mjcf_native(xml)
+        builder.add_mjcf(xml, importer="native")
         for i in range(reference.ncam):
             pose = builder.body_q[builder.camera_body[i]] * builder.camera_transform[i]
             np.testing.assert_allclose(pose.p, data.cam_xpos[i], atol=1e-6)
@@ -2707,11 +2770,12 @@ class TestImportMjcfNativeCameras(unittest.TestCase):
         for collapse in (False, True):
             with self.subTest(collapse=collapse):
                 builder = newton.ModelBuilder()
-                builder.add_mjcf_native(
-                    '<mujoco><worldbody><body pos="1 2 3"><freejoint/><geom size=".1"/></body></worldbody></mujoco>'
+                builder.add_mjcf(
+                    '<mujoco><worldbody><body pos="1 2 3"><freejoint/><geom size=".1"/></body></worldbody></mujoco>',
+                    importer="native",
                 )
                 parent_pose = builder.body_q[0]
-                builder.add_mjcf_native(
+                builder.add_mjcf(
                     xml,
                     parent_body=0,
                     xform=placement,
@@ -2719,6 +2783,7 @@ class TestImportMjcfNativeCameras(unittest.TestCase):
                     ignore_names=("ignored",),
                     ignore_classes=("skip",),
                     collapse_fixed_joints=collapse,
+                    importer="native",
                 )
                 self.assertEqual(builder.camera_count, 2)
                 for camera, height in enumerate((2.0, 4.0)):

@@ -47,9 +47,12 @@ class TestMuJoCoReset(unittest.TestCase):
         import mujoco_warp
 
         asset = newton.ModelBuilder()
-        asset.add_mjcf_native("""<mujoco><option gravity="0 0 0" timestep=".001"/>
+        asset.add_mjcf(
+            """<mujoco><option gravity="0 0 0" timestep=".001"/>
             <worldbody><body><joint name="j"/><geom size=".1"/></body></worldbody>
-            <actuator><motor joint="j" delay=".0035" nsample="5" interp="linear"/></actuator></mujoco>""")
+            <actuator><motor joint="j" delay=".0035" nsample="5" interp="linear"/></actuator></mujoco>""",
+            importer="native",
+        )
         builder = newton.ModelBuilder()
         builder.replicate(asset, 2)
         model = builder.finalize()

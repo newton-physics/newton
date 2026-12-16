@@ -5792,6 +5792,7 @@ class ModelBuilder:
         path_resolver: Callable[[str | None, str], str] | None = None,
         override_root_xform: bool = False,
         legacy_margin_gap: bool = False,
+        importer: Literal["legacy", "native"] = "legacy",
     ):
         """
         Parses MuJoCo XML (MJCF) file and adds the bodies and joints to the given ModelBuilder.
@@ -5951,117 +5952,21 @@ class ModelBuilder:
                 where ``shape_margin`` is computed as ``mj_margin - mj_gap``.
                 Use for MJCF files authored against MuJoCo <= 3.8. Defaults
                 to False (identity translation matching MuJoCo 3.9 semantics).
+            importer: ``"legacy"`` (default) parses the source with Newton's MJCF parser.
+                ``"native"`` is experimental: MuJoCo (``uv sync --extra sim``) parses and compiles
+                the source, and the result is copied into the builder. See :ref:`native-mjcf-import`
+                for its supported features and how its results differ.
         """
-        from ..solvers.mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
-        from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
+        if importer == "native":
+            from ..solvers.mujoco.import_mjcf_native import parse_mjcf  # noqa: PLC0415
+        elif importer == "legacy":
+            from ..solvers.mujoco.solver_mujoco import SolverMuJoCo  # noqa: PLC0415
+            from ..utils.import_mjcf import parse_mjcf  # noqa: PLC0415
 
-        SolverMuJoCo.register_custom_attributes(self)
+            SolverMuJoCo.register_custom_attributes(self)
+        else:
+            raise ValueError(f"importer must be 'legacy' or 'native', got {importer!r}")
         return parse_mjcf(
-            self,
-            source,
-            xform=xform,
-            floating=floating,
-            base_joint=base_joint,
-            parent_body=parent_body,
-            armature_scale=armature_scale,
-            scale=scale,
-            hide_visuals=hide_visuals,
-            parse_visuals_as_colliders=parse_visuals_as_colliders,
-            parse_meshes=parse_meshes,
-            parse_sites=parse_sites,
-            parse_cameras=parse_cameras,
-            parse_visuals=parse_visuals,
-            parse_mujoco_options=parse_mujoco_options,
-            up_axis=up_axis,
-            ignore_names=ignore_names,
-            ignore_classes=ignore_classes,
-            visual_classes=visual_classes,
-            collider_classes=collider_classes,
-            no_class_as_colliders=no_class_as_colliders,
-            force_show_colliders=force_show_colliders,
-            enable_self_collisions=enable_self_collisions,
-            ignore_inertial_definitions=ignore_inertial_definitions,
-            collapse_fixed_joints=collapse_fixed_joints,
-            collapse_massless_fixed_root=collapse_massless_fixed_root,
-            verbose=verbose,
-            skip_equality_constraints=skip_equality_constraints,
-            convert_mjc_equality_constraints=convert_mjc_equality_constraints,
-            convert_3d_hinge_to_ball_joints=convert_3d_hinge_to_ball_joints,
-            mesh_maxhullvert=mesh_maxhullvert,
-            ctrl_direct=ctrl_direct,
-            path_resolver=path_resolver,
-            override_root_xform=override_root_xform,
-            legacy_margin_gap=legacy_margin_gap,
-        )
-
-    def add_mjcf_native(
-        self,
-        source: str,
-        *,
-        xform: Transform | None = None,
-        floating: bool | None = None,
-        base_joint: dict | None = None,
-        parent_body: int = -1,
-        armature_scale: float = 1.0,
-        scale: float = 1.0,
-        hide_visuals: bool = False,
-        parse_visuals_as_colliders: bool = False,
-        parse_meshes: bool = True,
-        parse_sites: bool = True,
-        parse_cameras: bool = True,
-        parse_visuals: bool = True,
-        parse_mujoco_options: bool = True,
-        up_axis: AxisType = Axis.Z,
-        ignore_names: Sequence[str] = (),
-        ignore_classes: Sequence[str] = (),
-        visual_classes: Sequence[str] = ("visual",),
-        collider_classes: Sequence[str] = ("collision",),
-        no_class_as_colliders: bool = True,
-        force_show_colliders: bool = False,
-        enable_self_collisions: bool = True,
-        ignore_inertial_definitions: bool = False,
-        collapse_fixed_joints: bool = False,
-        collapse_massless_fixed_root: bool = False,
-        verbose: bool = False,
-        skip_equality_constraints: bool = False,
-        convert_mjc_equality_constraints: bool = True,
-        convert_3d_hinge_to_ball_joints: bool = False,
-        mesh_maxhullvert: int | None = None,
-        ctrl_direct: bool = False,
-        path_resolver: Callable[[str | None, str], str] | None = None,
-        override_root_xform: bool = False,
-        legacy_margin_gap: bool = False,
-    ) -> None:
-        """Import MJCF through MuJoCo's native parser and compiler.
-
-        .. experimental::
-
-        Accepts the arguments of :meth:`add_mjcf`. Requires the optional
-        MuJoCo dependency (``uv sync --extra sim``). See :ref:`native-mjcf-import`
-        for supported features and differences. Native objects exist only during
-        import; the builder owns the resulting data.
-
-        Joint damping, stiffness, armature, shape gap, and friction fall back to builder defaults.
-        MJCF element and default-class values, including explicit zeros, take
-        precedence. Builder gaps remain in meters when ``scale`` is applied.
-        Scalar joint rest positions use builder defaults when both ``ref`` and
-        ``springref`` are omitted; otherwise they use ``springref - ref``.
-
-        With ``ctrl_direct=False``, representable position/velocity servos use
-        joint targets. Ball servos drive all three Newton angular axes, replacing
-        the authored gear transmission. Position-only drives with ``dampratio``
-        retain joint-target control. Finalization resolves their damping and
-        automatic passive springs from composed inertia; native-only inertia
-        and unsupported articulations retain deferred MuJoCo resolution.
-        Other actuators retain direct MuJoCo controls.
-
-        A missing source file raises :class:`FileNotFoundError`. Missing includes
-        detected by MuJoCo raise :class:`ValueError`, preserving its diagnostic.
-        Errors from custom path resolution propagate unchanged.
-        """
-        from ..solvers.mujoco.import_mjcf_native import parse_mjcf  # noqa: PLC0415
-
-        parse_mjcf(
             self,
             source,
             xform=xform,

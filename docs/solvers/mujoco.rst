@@ -40,18 +40,18 @@ Native MJCF import
 
 .. experimental::
 
-   :meth:`ModelBuilder.add_mjcf_native` is an independent, opt-in importer.
-   Its coverage and mapping to Newton may change.
+   ``ModelBuilder.add_mjcf(..., importer="native")`` selects an independent,
+   opt-in importer. Its coverage and mapping to Newton may change.
 
 Choose the importer explicitly:
 
 .. code-block:: python
 
-   builder.add_mjcf("robot.xml")         # Existing Python importer
-   builder.add_mjcf_native("robot.xml")  # Native MuJoCo parser and compiler
+   builder.add_mjcf("robot.xml")                     # Existing Python importer
+   builder.add_mjcf("robot.xml", importer="native")  # Native MuJoCo parser and compiler
 
-The native method requires MuJoCo (``uv sync --extra sim``) and accepts the
-same keyword arguments. The existing method has no new dependency.
+The native importer requires MuJoCo (``uv sync --extra sim``) and accepts the
+same keyword arguments. The default importer has no new dependency.
 MuJoCo resolves defaults, includes, frames, replication, meshes, and inertia;
 the importer copies the result into Newton and retains no ``MjSpec`` or
 ``MjModel``. Each source must compile independently before attachment.
@@ -221,7 +221,7 @@ are errors; XML-string custom callbacks require legacy import.
 A moving body with zero mass can compile when a fixed descendant supplies
 positive mass and inertia in the same source. A descendant behind another joint,
 or a payload attached by a later import, cannot satisfy that compiler check.
-Assemble the subtree in MJCF or use ``add_mjcf()`` for an incomplete model.
+Assemble the subtree in MJCF or use the legacy importer for an incomplete model.
 For a free root, omitting its authored joint and passing ``floating=True`` lets
 Newton add the joint after compilation, allowing later payload attachment.
 This does not resolve massless joints inside the subtree. Zero-mass geoms and
@@ -247,7 +247,7 @@ repeated includes that MuJoCo rejects, while still rejecting include cycles:
    def resolve(base_dir, filename):
        return str((Path(base_dir or ".") / filename).resolve())
 
-   builder.add_mjcf_native("robot.xml", path_resolver=resolve)
+   builder.add_mjcf("robot.xml", path_resolver=resolve, importer="native")
 
 Expanded objects must still have unique MJCF names. Both importers raise
 ``FileNotFoundError`` for missing source files. A missing include raises
@@ -312,7 +312,7 @@ depend on the compiled template, so worlds must agree on their determining input
 Comparing importers
 ~~~~~~~~~~~~~~~~~~~
 
-Run the same MJCF, site, and actuator tests against both entry points:
+Run the same MJCF, site, and actuator tests against both importers:
 
 .. code-block:: bash
 

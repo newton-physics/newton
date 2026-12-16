@@ -169,7 +169,7 @@ class TestLazySolverImports(unittest.TestCase):
         )
         for entry_point in (
             "newton.solvers.SolverMuJoCo.import_mujoco()",
-            "newton.ModelBuilder().add_mjcf_native('<mujoco/>')",
+            "newton.ModelBuilder().add_mjcf('<mujoco/>', importer='native')",
         ):
             with self.subTest(entry_point=entry_point):
                 result = _run_in_fresh_interpreter(code.replace("IMPORT_MUJOCO", entry_point))

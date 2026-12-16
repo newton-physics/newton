@@ -143,11 +143,11 @@ def create_newton_model_from_mjcf(
 
     # floating defaults to None, which honors the MJCF's explicit joint definitions.
     # Menagerie models define their own <freejoint> tags for floating-base robots.
-    importer = robot_builder.add_mjcf_native if native_importer else robot_builder.add_mjcf
-    importer(
+    robot_builder.add_mjcf(
         str(mjcf_path),
         parse_visuals=parse_visuals,
         ctrl_direct=True,
+        importer="native" if native_importer else "legacy",
     )
 
     # Create main builder and replicate
@@ -1987,21 +1987,23 @@ class TestMenagerieNativeMJCF_UR5eAllegro(TestMenagerieNativeMJCF):
         robot.default_shape_cfg.gap = 0.0
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=r"Native MJCF import omits lights, keys\.")
-            robot.add_mjcf_native(str(self.mjcf_path), parse_visuals=False, ctrl_direct=True)
+            robot.add_mjcf(str(self.mjcf_path), parse_visuals=False, ctrl_direct=True, importer="native")
         wrist = next(i for i, name in enumerate(robot.body_label) if name.endswith("/wrist_3_link"))
-        robot.add_mjcf_native(
+        robot.add_mjcf(
             str(self.hand_path),
             parent_body=wrist,
             xform=wp.transform(self.mount_pos, self.mount_quat),
             parse_visuals=False,
             parse_mujoco_options=False,
             ctrl_direct=True,
+            importer="native",
         )
-        robot.add_mjcf_native(
+        robot.add_mjcf(
             f'''<mujoco><worldbody><geom name="contact_probe" type="sphere"
                 size="{self.probe_radius}" pos="{" ".join(map(str, self.probe_pos))}"/>
             </worldbody></mujoco>''',
             parse_mujoco_options=False,
+            importer="native",
         )
         builder = newton.ModelBuilder()
         builder.replicate(robot, self.num_worlds)
