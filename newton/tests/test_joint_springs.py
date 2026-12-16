@@ -132,7 +132,7 @@ class TestJointSprings(unittest.TestCase):
             )
         np.testing.assert_allclose(builder.joint_rest_q, [0, 0, 0, 1])
 
-    @requires("pxr.Usd")
+    @requires("pxr.Usd", "newton_usd_schemas")
     def test_usd_without_solver_registration(self):
         """Read MuJoCo USD spring properties into core fields without solver registration."""
         from pxr import Sdf, Usd, UsdPhysics
@@ -185,6 +185,131 @@ class TestJointSprings(unittest.TestCase):
                     offset = np.deg2rad(ref) if angle == "degree" else ref
                     np.testing.assert_allclose(model.joint_limit_lower.numpy()[-1], -np.pi / 6 - offset, atol=1e-6)
                     np.testing.assert_allclose(model.joint_limit_upper.numpy()[-1], np.pi / 6 - offset, atol=1e-6)
+
+    @requires("pxr.Usd", "newton_usd_schemas")
+    def test_usd_subtree_import_uses_stage_scene_angle_units(self):
+        """Resolve MuJoCo angle units from the stage scene when the imported subtree has none.
+
+        Units come from scenes on the composed stage, not from uncomposed referenced prims.
+        """
+        from pxr import Sdf, Usd, UsdPhysics
+
+        def scene(angle):
+            units = f'uniform token mjc:compiler:angle = "{angle}"' if angle is not None else ""
+            return (
+                f'def PhysicsScene "physicsScene" (prepend apiSchemas = ["MjcSceneAPI"]) {{\n'
+                f"{units}\nfloat physics:gravityMagnitude = 3.0\n}}"
+            )
+
+        cases = [
+            (f"{angle}-{register}-{merged}", scene(angle), [], angle, register, merged)
+            for angle in ("degree", "radian", None)
+            for register in (False, True)
+            for merged in ((False, True) if angle == "radian" else (False,))
+        ]
+        cases.append(("no-scene", "", [], "degree", False, False))
+        # Explicitly ignored scenes stay ignored, and scenes below instanceable prims are found.
+        ignored_scene = f'def Xform "Ignored" {{\n{scene("radian")}\n}}'
+        cases.append(("ignored", ignored_scene, ["/Ignored"], "degree", True, False))
+        # An end-anchored pattern can match an ancestor without matching the scene itself.
+        cases.append(("ignored-anchored-ancestor", ignored_scene, ["/Ignored(?:_[^/]+)?$"], "degree", True, False))
+        cases.append(("ignored-scene", ignored_scene, ["/Ignored.*/physicsScene$"], "degree", True, False))
+        ignored_degree = f'def Xform "Ignored" {{\n{scene("degree")}\n}}'
+        later_radian = f'def Xform "Later" {{\n{scene("radian")}\n}}'
+        scenes = f"{ignored_degree}\n{later_radian}"
+        cases.extend(
+            [
+                ("ignored-anchored-next", scenes, ["/Ignored(?:_[^/]+)?$"], "radian", True, False),
+                ("selected-subtree", scene("radian"), [], "degree", True, False),
+                ("ignored-subtree", scene("radian"), ["/World/root/localScene.*"], "radian", True, False),
+                ("full-stage", scene("radian"), [], "radian", True, False),
+                ("full-stage-skips-ignored", scenes, ["/Ignored.*"], "radian", True, False),
+                (
+                    "full-stage-all-ignored",
+                    f"{ignored_scene}\n{later_radian}",
+                    ["/Ignored.*", "/Later.*"],
+                    "degree",
+                    True,
+                    False,
+                ),
+            ]
+        )
+        instanced = f"""class Xform "Prototype" {{\n{scene("radian")}\n}}
+        def Xform "Instance" (\ninstanceable = true\nprepend references = </Prototype>\n) {{\n}}"""
+        cases.append(("instanced", instanced, [], "radian", True, False))
+        instanced_degree = f"""class Xform "Prototype" {{\n{scene("degree")}\n}}
+        def Xform "Instance" (\ninstanceable = true\nprepend references = </Prototype>\n) {{\n}}
+        def Xform "Later" {{\n{scene("radian")}\n}}"""
+        cases.append(("instanced-first", instanced_degree, [], "degree", True, False))
+        for name, scene_layer, ignore_paths, angle, register, merged in cases:
+            ref, springref, rest = (0.4, 0.7, 0.3) if angle == "radian" else (30, 45, np.pi / 12)
+            with self.subTest(case=name):
+                stage = Usd.Stage.CreateInMemory()
+                stage.GetRootLayer().ImportFromString(f"""#usda 1.0
+                {scene_layer}
+                def Xform "World" {{
+                    def Xform "root" (prepend apiSchemas = ["PhysicsArticulationRootAPI"]) {{
+                        def Cube "body" (prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]) {{
+                            float physics:mass = 1
+                            float3 physics:diagonalInertia = (0.01, 0.01, 0.01)
+                            double size = 0.1
+                        }}
+                        def PhysicsRevoluteJoint "hinge" (prepend apiSchemas = ["MjcJointAPI"]) {{
+                            rel physics:body1 = </World/root/body>
+                            token physics:axis = "Z"
+                            float physics:lowerLimit = -30
+                            float physics:upperLimit = 30
+                            float mjc:ref = {ref}
+                            float mjc:springref = {springref}
+                            double mjc:stiffness = 3
+                        }}
+                    }}
+                }}""")
+                if name in ("selected-subtree", "ignored-subtree"):
+                    local_scene = UsdPhysics.Scene.Define(stage, "/World/root/localScene")
+                    local_scene.CreateGravityMagnitudeAttr(5.0)
+                    local_prim = local_scene.GetPrim()
+                    local_prim.AddAppliedSchema("MjcSceneAPI")
+                    local_prim.CreateAttribute("mjc:compiler:angle", Sdf.ValueTypeNames.Token).Set("degree")
+                if merged:
+                    slide = UsdPhysics.PrismaticJoint.Define(stage, "/World/root/slide")
+                    slide.CreateBody1Rel().SetTargets(["/World/root/body"])
+                    slide.CreateAxisAttr().Set("X")
+                    prim = slide.GetPrim()
+                    prim.AddAppliedSchema("MjcJointAPI")
+                    prim.CreateAttribute("mjc:stiffness", Sdf.ValueTypeNames.Double).Set(5)
+                    prim.CreateAttribute("mjc:ref", Sdf.ValueTypeNames.Float).Set(0.1)
+                    prim.CreateAttribute("mjc:springref", Sdf.ValueTypeNames.Float).Set(0.3)
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, -4.0))
+                if register:
+                    SolverMuJoCo.register_custom_attributes(builder)
+                result = builder.add_usd(
+                    stage,
+                    root_path="/" if name.startswith("full-stage") else "/World/root",
+                    ignore_paths=ignore_paths,
+                    schema_resolvers=[SchemaResolverMjc(), SchemaResolverNewton()],
+                )
+                expected_scene_path = {
+                    "selected-subtree": "/World/root/localScene",
+                    "full-stage": "/physicsScene",
+                    "full-stage-skips-ignored": "/Later/physicsScene",
+                }.get(name)
+                self.assertEqual(result["physics_scene_path"], expected_scene_path)
+                if expected_scene_path is None:
+                    self.assertEqual(result["scene_attributes"], {})
+                    self.assertIsNone(result["physics_dt"])
+                    np.testing.assert_allclose(builder.gravity, (0.0, 0.0, -4.0))
+                else:
+                    self.assertEqual(result["scene_attributes"]["mjc:compiler:angle"], angle)
+                    self.assertIsNotNone(result["physics_dt"])
+                    self.assertAlmostEqual(
+                        float(wp.length(builder.gravity)), 5.0 if name == "selected-subtree" else 3.0, places=5
+                    )
+                model = builder.finalize(device="cpu")
+                np.testing.assert_allclose(model.joint_rest_q.numpy(), [0.2, rest] if merged else [rest], atol=1e-6)
+                offset = ref if angle == "radian" else np.deg2rad(ref)
+                np.testing.assert_allclose(model.joint_limit_lower.numpy()[-1], -np.pi / 6 - offset, atol=1e-6)
+                np.testing.assert_allclose(model.joint_limit_upper.numpy()[-1], np.pi / 6 - offset, atol=1e-6)
 
     def test_legacy_spring_runtime_compatibility(self):
         """Keep stiffness edits live through the warning alias."""
@@ -403,7 +528,7 @@ class TestJointSprings(unittest.TestCase):
                     replicated.joint_rest_q.numpy(), np.tile([0, 0, 0, 1, expected_rest], 2), atol=1e-7
                 )
 
-    @requires("pxr.Usd", *MUJOCO_MODULES)
+    @requires("pxr.Usd", "newton_usd_schemas", *MUJOCO_MODULES)
     def test_usd_legacy_springref_default(self):
         """Preserve MuJoCo's omitted springref with default USD schema resolvers."""
         from pxr import Usd

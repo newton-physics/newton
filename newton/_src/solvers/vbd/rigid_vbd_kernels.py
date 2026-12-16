@@ -33,9 +33,10 @@ from newton._src.geometry.kernels import triangle_closest_point
 from newton._src.geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
 from newton._src.geometry.soft_contacts_mesh import _soft_contact_force_enabled, _SoftContactFilterData
 from newton._src.math import orthonormal_basis, quat_velocity
-from newton._src.sim import JointType
+from newton._src.sim import JointType, ShapeFrictionMode
 from newton._src.sim.articulation import eval_angular_coordinates
 from newton._src.sim.contacts import contact_surface_point, contact_surface_separation
+from newton._src.sim.enums import FRICTION_ROLLING_BIT, FRICTION_SLIDING_BIT, FRICTION_TORSIONAL_BIT
 from newton._src.solvers.rod_kernels import (
     assemble_geometric_rod_kappa_z,
     compute_geometric_rod_kappa_cached_z,
@@ -44,12 +45,13 @@ from newton._src.solvers.rod_kernels import (
     rod_bend_twist_delta,
     rod_bend_twist_jacobian_z_from_measure,
 )
-from newton._src.solvers.solver import integrate_rigid_body
+from newton._src.solvers.solver import contact_friction_mode, integrate_rigid_body
 from newton._src.solvers.vbd.interval_arithmetic import (
     rigid_point_plane_signed_distance_derivative_interval,
     rigid_point_plane_signed_distance_interval,
 )
 
+from ..tendon_kernels import TendonElasticity
 from .tendon_kernels import TendonForceElementAdjacencyInfo, evaluate_tendon_force_hessians
 
 wp.set_module_options({"enable_backward": False})
@@ -60,6 +62,9 @@ wp.set_module_options({"enable_backward": False})
 
 _SMALL_ANGLE_EPS = wp.constant(1.0e-7)
 """Small-angle threshold [rad] for guards and series expansions"""
+
+_HINGE_ANCHOR_BOUND_TOLERANCE = wp.constant(0.1)
+"""Largest distance [rad] past a limit bound at which a re-anchored hinge still counts as resting on that bound"""
 
 _DRIVE_LIMIT_MODE_NONE = wp.constant(0)
 _DRIVE_LIMIT_MODE_LIMIT_LOWER = wp.constant(1)
@@ -718,15 +723,22 @@ def _average_rigid_contact_material(
     mu1: float,
     mu_torsional1: float,
     mu_rolling1: float,
+    friction_mode: int,
 ):
     """Average material properties for a rigid contact pair.
 
     ke, kd: arithmetic mean.
-    mu, mu_torsional, mu_rolling: geometric mean.
+    mu, mu_torsional, mu_rolling: geometric mean, zero unless ``friction_mode`` enables the component.
     """
     avg_ke, avg_kd, avg_mu = _average_contact_material(ke0, kd0, mu0, ke1, kd1, mu1)
     avg_mu_torsional = wp.sqrt(mu_torsional0) * wp.sqrt(mu_torsional1)
     avg_mu_rolling = wp.sqrt(mu_rolling0) * wp.sqrt(mu_rolling1)
+    if (friction_mode & FRICTION_SLIDING_BIT) == 0:
+        avg_mu = 0.0
+    if (friction_mode & FRICTION_TORSIONAL_BIT) == 0:
+        avg_mu_torsional = 0.0
+    if (friction_mode & FRICTION_ROLLING_BIT) == 0:
+        avg_mu_rolling = 0.0
     return avg_ke, avg_kd, avg_mu, avg_mu_torsional, avg_mu_rolling
 
 
@@ -1856,6 +1868,7 @@ def _evaluate_rigid_contact_for_body(
     offset_a_local: wp.vec3,
     offset_b_local: wp.vec3,
     contact_normal: wp.vec3,
+    geometric_depth: float,
     normal_primal_k: float,
     f_n: float,
     lam_n: float,
@@ -1867,12 +1880,18 @@ def _evaluate_rigid_contact_for_body(
     friction_c0: wp.vec3,
     X_wa: wp.transform,
     X_wb: wp.transform,
-    contact_damping_bidirectional: bool,
 ):
     """Evaluate normal/sliding contact force, torque, and 3x3 Hessian blocks for one body of an active contact.
 
     The caller applies the normal law and activity rule and passes ``normal_primal_k``, ``f_n``,
-    ``lam_n`` and ``contact_lam_eff``, then adds the angular (torsional/rolling) friction torque and metric.
+    ``lam_n`` and ``contact_lam_eff``, then adds the angular (torsional/rolling) friction torque and
+    metric. ``geometric_depth`` is the unstabilized penetration ``C_n``: the stabilization offset
+    in the constraint value ``f_n`` is built from does not mark when the surfaces touch.
+
+    Normal damping strokes only over the penetration gained in this step: a contact separated at
+    the step start is damped from the moment it touches, not over the free flight before it. The
+    normal force then vanishes continuously as the penetration does, so the iterations reach a
+    fixed point even when the damper alone could stop the approach.
     The body solve calls this for its own body; :func:`evaluate_rigid_contact_normal_sliding`
     calls it for both bodies.
 
@@ -1893,9 +1912,9 @@ def _evaluate_rigid_contact_for_body(
     x_c_a_prev = contact_surface_point(X_wa_prev, cp_a_local, offset_a_local)
     x_c_b_prev = contact_surface_point(X_wb_prev, cp_b_local, offset_b_local)
 
-    # Normal approach rate from the geometric points (not the rotating anchor).
-    v_rel_n = (x_s_b_now - x_s_b_prev - x_s_a_now + x_s_a_prev) / dt
-    v_dot_n = wp.dot(contact_normal, v_rel_n)
+    # Clamp geometric closing travel directly to preserve small penetrations after free flight.
+    closing_travel = -wp.dot(contact_normal, (x_s_b_now - x_s_b_prev) - (x_s_a_now - x_s_a_prev))
+    damping_stroke = wp.max(0.0, wp.min(closing_travel, geometric_depth))
 
     # Tangential slip from the surface anchor (required for finite-radius friction).
     v_rel_t = (x_c_b_now - x_c_b_prev - x_c_a_now + x_c_a_prev) / dt + surface_velocity
@@ -1905,8 +1924,8 @@ def _evaluate_rigid_contact_for_body(
     n_outer = wp.outer(contact_normal, contact_normal)
     f_n_vec = contact_normal * f_n
     K_n = normal_primal_k * n_outer
-    if contact_kd > 0.0 and f_n > 0.0 and (contact_damping_bidirectional or v_dot_n < 0.0):
-        f_n_vec = f_n_vec - contact_kd * v_dot_n * contact_normal
+    if contact_kd > 0.0 and f_n > 0.0 and damping_stroke > 0.0:
+        f_n_vec = f_n_vec + (contact_kd / dt) * damping_stroke * contact_normal
         K_n = K_n + (contact_kd / dt) * n_outer
 
     # Tangential friction block, applied at the surface-anchor lever.
@@ -1961,6 +1980,7 @@ def evaluate_rigid_contact_normal_sliding(
     contact_offset_b_local: wp.vec3,
     contact_normal: wp.vec3,
     penetration_depth: float,
+    geometric_depth: float,
     normal_solve_weight: float,
     contact_material_ke: float,
     contact_tangent_rho: wp.mat22,
@@ -1969,13 +1989,13 @@ def evaluate_rigid_contact_normal_sliding(
     friction_mu: float,
     dt: float,
     friction_c0: wp.vec3,
-    contact_damping_bidirectional: bool,
 ):
     """Compute normal/sliding contact forces and 3x3 Hessian blocks for a contact pair.
 
     Contacts use displacement-based projected Coulomb friction.
-    Normal damping acts on a closing gap only, or in both directions when
-    ``contact_damping_bidirectional`` is set.
+    Normal damping acts only while the gap closes, over the penetration gained since touching.
+    ``penetration_depth`` is the stabilized constraint value the normal force is built from;
+    ``geometric_depth`` is the unstabilized penetration that marks when the surfaces touch.
 
     Torsional and rolling friction contribute separate pure torques;
     see :func:`evaluate_rigid_contact_angular_friction`.
@@ -2034,6 +2054,7 @@ def evaluate_rigid_contact_normal_sliding(
         contact_offset_a_local,
         contact_offset_b_local,
         contact_normal,
+        geometric_depth,
         normal_primal_k,
         f_n,
         lam_n,
@@ -2045,7 +2066,6 @@ def evaluate_rigid_contact_normal_sliding(
         friction_c0,
         X_wa,
         X_wb,
-        contact_damping_bidirectional,
     )
     force_b, torque_b, _h_ll_b, h_al_b, h_aa_b = _evaluate_rigid_contact_for_body(
         False,
@@ -2059,6 +2079,7 @@ def evaluate_rigid_contact_normal_sliding(
         contact_offset_a_local,
         contact_offset_b_local,
         contact_normal,
+        geometric_depth,
         normal_primal_k,
         f_n,
         lam_n,
@@ -2070,7 +2091,6 @@ def evaluate_rigid_contact_normal_sliding(
         friction_c0,
         X_wa,
         X_wb,
-        contact_damping_bidirectional,
     )
 
     return (
@@ -2131,24 +2151,27 @@ def _compute_body_particle_contact_force(
     friction_epsilon: float,
     dt: float,
     use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
 ):
     """Pure force law for body-particle contacts: normal elasticity + damping + friction.
 
     All geometry and kinematics (distance, contact radius, normal, relative displacement) are
     resolved by the caller.  This function only computes the contact force and
-    Hessian from those scalar/vector inputs. Damping acts on a closing gap only, or in both
-    directions when ``contact_damping_bidirectional`` is set.
+    Hessian from those scalar/vector inputs. Damping acts only while the gap closes, and only over
+    the penetration gained in this step: a contact separated at the step start is damped from the
+    moment it touches, not over the free flight before it (see
+    :func:`_evaluate_rigid_contact_for_body`).
     """
     dE_dD, d2E_dDdD = _evaluate_rigid_soft_contact_force_norm(distance, collision_radius, ke, use_log_barrier)
     f_n = -dE_dD
     force = n * f_n
     hessian = d2E_dDdD * wp.outer(n, n)
 
-    if contact_damping_bidirectional or wp.dot(n, relative_translation) < 0.0:
+    closing_travel = -wp.dot(n, relative_translation)
+    damping_stroke = wp.max(0.0, wp.min(closing_travel, collision_radius - distance))
+    if damping_stroke > 0.0:
         damping_hessian = (kd / dt) * wp.outer(n, n)
         hessian = hessian + damping_hessian
-        force = force - damping_hessian * relative_translation
+        force = force + (kd / dt) * damping_stroke * n
 
     eps_u = friction_epsilon * dt
     friction_force, friction_hessian = compute_projected_isotropic_friction(mu, f_n, n, relative_translation, eps_u)
@@ -2181,7 +2204,6 @@ def _eval_body_particle_contact(
     shape_margin: wp.array[float],
     dt: float,
     use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
 ):
     """Particle-rigid contact force/Hessian - resolves geometry from arrays then
     delegates to ``_compute_body_particle_contact_force``.
@@ -2236,7 +2258,6 @@ def _eval_body_particle_contact(
             friction_epsilon,
             dt,
             use_log_barrier,
-            contact_damping_bidirectional,
         )
     else:
         return wp.vec3(0.0), wp.mat33(0.0)
@@ -2266,7 +2287,6 @@ def _eval_soft_ef_contact(
     shape_margin: wp.array[float],
     dt: float,
     use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
 ):
     """Soft-contact force/Hessian at a barycentric contact point over a record's soft particles.
 
@@ -2347,68 +2367,9 @@ def _eval_soft_ef_contact(
             friction_epsilon,
             dt,
             use_log_barrier,
-            contact_damping_bidirectional,
         )
 
     return force, hessian, bx
-
-
-@wp.func
-def _eval_body_particle_contact_mixed_mu(
-    particle_index: int,
-    particle_pos: wp.vec3,
-    particle_prev_pos: wp.vec3,
-    contact_index: int,
-    body_particle_contact_ke: float,
-    body_particle_contact_kd: float,
-    friction_mu: float,
-    friction_epsilon: float,
-    particle_radius: wp.array[float],
-    shape_material_mu: wp.array[float],
-    shape_body: wp.array[int],
-    body_q: wp.array[wp.transform],
-    body_q_prev: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-    body_com: wp.array[wp.vec3],
-    contact_shape: wp.array[int],
-    contact_body_pos: wp.array[wp.vec3],
-    contact_body_vel: wp.array[wp.vec3],
-    contact_normal: wp.array[wp.vec3],
-    shape_margin: wp.array[float],
-    dt: float,
-    contact_damping_bidirectional: bool,
-):
-    """Particle-rigid contact force/Hessian with per-shape mu mixing and the quadratic normal law.
-
-    ``contact_damping_bidirectional`` selects damping on both directions of the
-    normal gap rate (True) or closing-only damping (False).
-    """
-    shape_index = contact_shape[contact_index]
-    mixed_mu = wp.sqrt(friction_mu * shape_material_mu[shape_index])
-    return _eval_body_particle_contact(
-        particle_index,
-        particle_pos,
-        particle_prev_pos,
-        contact_index,
-        body_particle_contact_ke,
-        body_particle_contact_kd,
-        mixed_mu,
-        friction_epsilon,
-        particle_radius,
-        shape_body,
-        body_q,
-        body_q_prev,
-        body_qd,
-        body_com,
-        contact_shape,
-        contact_body_pos,
-        contact_body_vel,
-        contact_normal,
-        shape_margin,
-        dt,
-        False,
-        contact_damping_bidirectional,
-    )
 
 
 @wp.func
@@ -2442,17 +2403,18 @@ def evaluate_body_particle_contact(
     that pass raw mu and need per-shape mixing. It keeps the quadratic
     normal law and one-sided (closing only) damping.
     """
-    return _eval_body_particle_contact_mixed_mu(
+    shape_index = contact_shape[contact_index]
+    mixed_mu = wp.sqrt(friction_mu * shape_material_mu[shape_index])
+    return _eval_body_particle_contact(
         particle_index,
         particle_pos,
         particle_prev_pos,
         contact_index,
         body_particle_contact_ke,
         body_particle_contact_kd,
-        friction_mu,
+        mixed_mu,
         friction_epsilon,
         particle_radius,
-        shape_material_mu,
         shape_body,
         body_q,
         body_q_prev,
@@ -2897,6 +2859,36 @@ def _zero_force_hessian():
 def _unwrap_hinge_angle(angle: float, reference: float) -> float:
     """Select the equivalent hinge angle nearest its previous-step value."""
     return angle + 2.0 * wp.pi * wp.round((reference - angle) / (2.0 * wp.pi))
+
+
+@wp.func
+def _anchor_hinge_angle(angle: float, rest: float, lower: float, upper: float, limit_ke: float) -> float:
+    """Select the equivalent hinge angle nearest ``rest``, or least violating active limits narrower than a turn."""
+    theta = _unwrap_hinge_angle(angle, rest)
+    if not (limit_ke > 0.0 and lower > -MAXVAL and upper < MAXVAL and lower <= upper):
+        return theta
+    two_pi = 2.0 * wp.pi
+    # Only a range narrower than a full turn holds at most one equivalent. Leave a few
+    # float32 spacings so shifted or degree-converted full-turn ranges still keep nearest rest.
+    full_turn_tol = 4.0 * _FLOAT32_EPS * wp.max(two_pi, wp.max(wp.abs(lower), wp.abs(upper)))
+    if upper - lower >= two_pi - full_turn_tol:
+        return theta
+    # Compare the two equivalents that straddle the bound the nearest-rest angle violates.
+    other = theta
+    if theta < lower:
+        theta = theta + two_pi * wp.ceil((lower - theta) / two_pi)
+        other = theta - two_pi
+    elif theta > upper:
+        theta = theta - two_pi * wp.ceil((theta - upper) / two_pi)
+        other = theta + two_pi
+    # A range just under a full turn (such as URDF +-3.14) leaves a forbidden arc thinner than
+    # a stop's compliance. Within the tolerance both equivalents tie, so a stop keeps its turn.
+    tolerance = _HINGE_ANCHOR_BOUND_TOLERANCE
+    violation = wp.max(wp.max(lower - theta, theta - upper) - tolerance, 0.0)
+    other_violation = wp.max(wp.max(lower - other, other - upper) - tolerance, 0.0)
+    if other_violation < violation or (other_violation == violation and wp.abs(other - rest) < wp.abs(theta - rest)):
+        return other
+    return theta
 
 
 @wp.func
@@ -4244,7 +4236,7 @@ def step_joint_C0_lambda_rho(
 
     Sole owner of hinge-angle history and all per-step joint maintenance:
       0. revolute and one-axis-D6 winding history (enabled or not; reset-selected
-         worlds re-anchor to the rest coordinate);
+         worlds re-anchor near the rest coordinate, or by least violation of active limits narrower than a turn);
       1. compliant-ALM auto-``rho`` refresh for structural rows;
       2. directional support + multiplier retention for drive/limit rows;
       3. C0 snapshot + lambda retention for stabilized structural rows.
@@ -4283,7 +4275,9 @@ def step_joint_C0_lambda_rho(
         reference = joint_angle_prev[dof]
         # Re-anchor winding after construction or reset instead of retaining old turns.
         if _world_selected(joint_world[j], pose_rebaseline_mask):
-            reference = joint_rest_angle[dof]
+            reference = _anchor_hinge_angle(
+                angle, joint_rest_angle[dof], joint_limit_lower[dof], joint_limit_upper[dof], joint_limit_ke[dof]
+            )
         joint_angle_prev[dof] = _unwrap_hinge_angle(angle, reference)
 
     # Auto-rho refresh has no enabled gate; a disabled joint's rho is unused.
@@ -4534,6 +4528,7 @@ def init_body_body_contact_materials(
     shape_material_mu: wp.array[float],
     shape_material_mu_torsional: wp.array[float],
     shape_material_mu_rolling: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     # Outputs
     contact_material_kd: wp.array[float],
     contact_material_mu: wp.array[wp.vec3],
@@ -4564,6 +4559,7 @@ def init_body_body_contact_materials(
         shape_material_mu[shape_id_1],
         shape_material_mu_torsional[shape_id_1],
         shape_material_mu_rolling[shape_id_1],
+        contact_friction_mode(shape_material_friction_mode, shape_id_0, shape_id_1),
     )
 
     contact_material_kd[i] = avg_kd
@@ -4585,6 +4581,7 @@ def init_body_body_contacts_alm(
     shape_material_mu: wp.array[float],
     shape_material_mu_torsional: wp.array[float],
     shape_material_mu_rolling: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     restore_compliant_tangent_warmstart: int,
     # Pipeline-owned correspondence and VBD-owned cross-step state
     match_index: wp.array[wp.int32],
@@ -4641,6 +4638,7 @@ def init_body_body_contacts_alm(
         shape_material_mu[s1],
         shape_material_mu_torsional[s1],
         shape_material_mu_rolling[s1],
+        contact_friction_mode(shape_material_friction_mode, s0, s1),
     )
     contact_material_ke[i] = avg_ke
     contact_material_kd[i] = avg_kd
@@ -4905,6 +4903,7 @@ def init_body_particle_contacts(
     shape_material_ke: wp.array[float],
     shape_material_kd: wp.array[float],
     shape_material_mu: wp.array[float],
+    shape_material_friction_mode: wp.array[wp.int32],
     body_particle_contact_material_ke: wp.array[float],
     body_particle_contact_material_kd: wp.array[float],
     body_particle_contact_material_mu: wp.array[float],
@@ -4933,6 +4932,8 @@ def init_body_particle_contacts(
 
     body_particle_contact_material_ke[i] = avg_ke
     body_particle_contact_material_kd[i] = avg_kd
+    if contact_friction_mode(shape_material_friction_mode, shape_idx, -1) == int(ShapeFrictionMode.NONE):
+        avg_mu = 0.0
     body_particle_contact_material_mu[i] = avg_mu
 
 
@@ -5165,7 +5166,6 @@ def create_accumulate_body_body_contacts_per_body():
         body_q_prev: wp.array[wp.transform],
         body_q: wp.array[wp.transform],
         body_com: wp.array[wp.vec3],
-        contact_damping_bidirectional: bool,
         contact_normal_rho: wp.array[float],
         contact_material_ke: wp.array[float],
         contact_material_kd: wp.array[float],
@@ -5320,6 +5320,7 @@ def create_accumulate_body_body_contacts_per_body():
                 rigid_contact_offset0[contact_idx],
                 rigid_contact_offset1[contact_idx],
                 contact_normal,
+                C_n,
                 normal_primal_k,
                 f_n,
                 lam_n_eff,
@@ -5331,7 +5332,6 @@ def create_accumulate_body_body_contacts_per_body():
                 friction_c0,
                 X_wa,
                 X_wb,
-                contact_damping_bidirectional,
             )
 
             # Contacts without angular friction skip its rho and multiplier loads.
@@ -5408,7 +5408,6 @@ def _evaluate_body_body_contact_slot(
     recovery: MeshRecoveryData,
     contact_generation: wp.array[int],
     stab_alpha: float,
-    contact_damping_bidirectional: bool,
 ):
     """Evaluate one active body-body contact slot at the given poses.
 
@@ -5500,6 +5499,7 @@ def _evaluate_body_body_contact_slot(
         cp1_offset_local,
         contact_normal,
         C_eff,
+        C_n,
         normal_solve_weight,
         material_k,
         contact_tangent_rho[contact_idx],
@@ -5508,7 +5508,6 @@ def _evaluate_body_body_contact_slot(
         friction_mu[0],
         dt,
         friction_c0,
-        contact_damping_bidirectional,
     )
 
     # The evaluator above supplies normal/sliding moments only. Report the solved angular
@@ -5562,7 +5561,6 @@ def create_compute_rigid_contact_forces():
         recovery: MeshRecoveryData,
         contact_generation: wp.array[int],
         stab_alpha: float,
-        contact_damping_bidirectional: bool,
         # Outputs (length = rigid_contact_max)
         out_body0: wp.array[wp.int32],
         out_body1: wp.array[wp.int32],
@@ -5613,7 +5611,6 @@ def create_compute_rigid_contact_forces():
             recovery,
             contact_generation,
             stab_alpha,
-            contact_damping_bidirectional,
         )
         out_body0[contact_idx] = b0
         out_body1[contact_idx] = b1
@@ -5662,7 +5659,6 @@ def compute_body_body_contact_forces(
     recovery: MeshRecoveryData,
     contact_generation: wp.array[int],
     stab_alpha: float,
-    contact_damping_bidirectional: bool,
     # Output (length >= rigid_contact_max)
     contact_force: wp.array[wp.spatial_vector],
 ):
@@ -5708,7 +5704,6 @@ def compute_body_body_contact_forces(
         recovery,
         contact_generation,
         stab_alpha,
-        contact_damping_bidirectional,
     )
     contact_force[contact_idx] = wp.spatial_vector(force_0, torque_0)
 
@@ -5840,7 +5835,6 @@ def accumulate_body_particle_contacts_per_body(
     # Body-particle contact material properties
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
     body_particle_contact_material_ke: wp.array[float],
     body_particle_contact_material_kd: wp.array[float],
     body_particle_contact_material_mu: wp.array[float],
@@ -5968,7 +5962,6 @@ def accumulate_body_particle_contacts_per_body(
                 friction_epsilon,
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
-                contact_damping_bidirectional,
             )
         else:
             # Edge/face: barycentric contact point over the record's 2-3 soft particles. Uses the
@@ -5997,7 +5990,6 @@ def accumulate_body_particle_contacts_per_body(
                 shape_margin,
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
-                contact_damping_bidirectional,
             )
 
         # Equal-and-opposite reaction on the body at the rigid contact point (shared by both kinds).
@@ -6034,7 +6026,6 @@ def compute_body_particle_contact_forces(
     # Body-particle contact material properties
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
     body_particle_contact_material_ke: wp.array[float],
     body_particle_contact_material_kd: wp.array[float],
     body_particle_contact_material_mu: wp.array[float],
@@ -6110,7 +6101,6 @@ def compute_body_particle_contact_forces(
             shape_margin,
             dt,
             rigid_body_particle_contact_use_log_barrier,
-            contact_damping_bidirectional,
         )
         cp_world = wp.transform_point(X_wb, body_particle_contact_body_pos[tid])
     else:
@@ -6138,7 +6128,6 @@ def compute_body_particle_contact_forces(
             shape_margin,
             dt,
             rigid_body_particle_contact_use_log_barrier,
-            contact_damping_bidirectional,
         )
 
     f_body = -f_soft
@@ -6248,11 +6237,13 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
         tendon_guide_cone_seg_l: wp.array[int],
         tendon_guide_cone_seg_r: wp.array[int],
         tendon_guide_cap_ratio: wp.array[float],
-        tendon_segment_rest_length: wp.array[float],
+        tendon_segment_material_length: wp.array[float],
         tendon_segment_attachment_l_local: wp.array[wp.vec3],
         tendon_segment_attachment_r_local: wp.array[wp.vec3],
-        tendon_segment_active_compliance: wp.array[float],
+        tendon_elasticity: TendonElasticity,
         tendon_segment_active_damping: wp.array[float],
+        tendon_extension_start: wp.array[float],
+        tendon_other_rates: wp.array[wp.vec2],
         tendon_segment_active: wp.array[int],
         tendon_segment_active_guide_l: wp.array[int],
         tendon_segment_active_guide_r: wp.array[int],
@@ -6418,11 +6409,13 @@ def create_solve_rigid_body(has_tendons: bool, has_joint_constraints: bool):
                 tendon_guide_cone_seg_l,
                 tendon_guide_cone_seg_r,
                 tendon_guide_cap_ratio,
-                tendon_segment_rest_length,
+                tendon_segment_material_length,
                 tendon_segment_attachment_l_local,
                 tendon_segment_attachment_r_local,
-                tendon_segment_active_compliance,
+                tendon_elasticity,
                 tendon_segment_active_damping,
+                tendon_extension_start,
+                tendon_other_rates,
                 tendon_segment_active,
                 tendon_segment_active_guide_l,
                 tendon_segment_active_guide_r,
@@ -8097,7 +8090,7 @@ def apply_rigid_soft_truncation(
     shape_body: wp.array[wp.int32],
     shape_transform: wp.array[wp.transform],
     shape_scale: wp.array[wp.vec3],
-    shape_source_ptr: wp.array[wp.uint64],
+    shape_source_ptr: wp.array[wp.handle],
     pos_prev_collision_detection: wp.array[wp.vec3],
     particle_displacements: wp.array[wp.vec3],
     body_q_ref: wp.array[wp.transform],

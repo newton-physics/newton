@@ -1173,6 +1173,9 @@ class TestMenagerieUSD(TestMenagerieBase):
         "geom_",
         # Broadphase collision data depends on geom ordering
         "nxn_",
+        # Constraint-row sparsity bound (mujoco_warp >= 4.1): derived from the
+        # collision filtering, which USD import encodes differently.
+        "max_efc_J_rownnz",
         # Contact pairs not imported from USD
         "npair",
         "pair_",

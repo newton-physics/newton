@@ -1,0 +1,1 @@
+Speed up `SolverMuJoCo` construction for worlds with many joints: mapping MuJoCo joints and mocap bodies back to Newton joints no longer scales with the square of the joint count. No migration is required.

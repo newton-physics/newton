@@ -98,11 +98,10 @@ def _create_kamino_solver(model: newton.Model) -> newton.solvers.SolverKamino:
     config = newton.solvers.SolverKamino.Config.from_model(
         model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
     )
-    config.use_collision_detector = True
     config.integrator = "moreau"
     config.scc.max_alternating_iterations = 8
     config.scc.use_schur_complement = True
-    return newton.solvers.SolverKamino(model, config=config)
+    return newton.solvers.SolverKamino(model, config=config, collision_pipeline=newton.CollisionPipeline(model))
 
 
 class _SolverLayer:
@@ -141,8 +140,12 @@ class _SolverLayer:
         self.state_1 = self.model.state()
         self.control = self.model.control()
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
-        self.collision_pipeline = newton.CollisionPipeline(self.model)
-        self.contacts = self.collision_pipeline.contacts()
+        if self.solver.collision_pipeline is not None:
+            self.collision_pipeline = None
+            self.contacts = self.solver.contacts
+        else:
+            self.collision_pipeline = newton.CollisionPipeline(self.model)
+            self.contacts = self.collision_pipeline.contacts()
         self.solver_observables = (
             self.solver.observables(contacts=self.contacts, kinds={self.solver.ObservableKind.CONTACT_F})
             if native_contacts
@@ -159,13 +162,13 @@ class _SolverLayer:
         for substep in range(self._sim_substeps):
             self.state_0.clear_forces()
             self._viewer.apply_forces(self.state_0)
-            if not self.native_contacts:
+            if self.collision_pipeline is not None and not self.native_contacts:
                 self.collision_pipeline.collide(self.state_0, self.contacts)
             self.solver.step(
                 self.state_0,
                 self.state_1,
                 self.control,
-                self.contacts,
+                None if self.collision_pipeline is None else self.contacts,
                 self._sim_dt,
                 observables=self.solver_observables if substep == self._sim_substeps - 1 else None,
             )
