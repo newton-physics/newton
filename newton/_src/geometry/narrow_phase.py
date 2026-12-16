@@ -2789,7 +2789,7 @@ def compute_mesh_plane_vert_counts(
     shape_pairs_mesh_plane_count: wp.array[int],
     shape_source: wp.array[wp.handle],
     vert_counts: wp.array[wp.int32],
-    total_vert_count: wp.array[wp.int32],
+    total_vert_count: wp.array[wp.int64],
     total_num_threads: int,
 ):
     """Compute per-pair vertex counts in parallel for mesh-plane pairs.
@@ -2806,7 +2806,7 @@ def compute_mesh_plane_vert_counts(
         if mesh_id:
             pair_verts = wp.mesh_get(mesh_id).points.shape[0]
         vert_counts[i] = wp.int32(pair_verts)
-        wp.atomic_add(total_vert_count, 0, pair_verts)
+        wp.atomic_add(total_vert_count, 0, wp.int64(pair_verts))
 
 
 def compute_mesh_plane_block_offsets_scan(
@@ -2816,7 +2816,7 @@ def compute_mesh_plane_block_offsets_scan(
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
-    total_vert_count: wp.array[wp.int32],
+    total_vert_count: wp.array[wp.int64],
     total_num_threads: int,
     device: str | None = None,
     record_tape: bool = True,
@@ -3723,7 +3723,10 @@ class NarrowPhase:
         # Counters live in one consolidated array for efficient zeroing.
         with wp.ScopedDevice(device):
             has_mesh_like = has_meshes or has_heightfields
-            n = 0  # counter index
+            # A mesh contributes once per pair. Keep both 64-bit totals aligned
+            # at the start so the fused int32 counter reset also clears them.
+            has_weights = has_meshes and self.reduce_contacts
+            n = 4 if has_weights else 0
             gjk_idx = n
             n += 1
             split_gjk_idx = n if self.split_gjk_mpr else None
@@ -3734,8 +3737,6 @@ class NarrowPhase:
             n += 2 if has_mesh_like else 0  # mesh_like pairs, triangle pairs
             mesh_only_idx = n if has_meshes else None
             n += 3 if has_meshes else 0  # mesh_plane, mesh_plane_vtx, mesh_mesh
-            mesh_weight_idx = n if has_meshes and self.reduce_contacts else None
-            n += 2 if mesh_weight_idx is not None else 0  # mesh-plane vertices, mesh-mesh edges
             c = wp.zeros(n, dtype=wp.int32, device=device)
             self._counter_array = c
 
@@ -3754,12 +3755,9 @@ class NarrowPhase:
             self.triangle_pairs_count = c[mesh_like_idx + 1 : mesh_like_idx + 2] if has_mesh_like else None
             self.shape_pairs_mesh_plane_count = c[mesh_only_idx : mesh_only_idx + 1] if has_meshes else None
             self.mesh_plane_vertex_total_count = c[mesh_only_idx + 1 : mesh_only_idx + 2] if has_meshes else None
-            self.mesh_plane_total_weight = (
-                c[mesh_weight_idx : mesh_weight_idx + 1] if mesh_weight_idx is not None else None
-            )
-            self.mesh_mesh_total_weight = (
-                c[mesh_weight_idx + 1 : mesh_weight_idx + 2] if mesh_weight_idx is not None else None
-            )
+            weights = c[:4].reshape((2, 2)).view(wp.vec2i).view(wp.int64) if has_weights else None
+            self.mesh_plane_total_weight = weights[:1] if has_weights else None
+            self.mesh_mesh_total_weight = weights[1:] if has_weights else None
             self.shape_pairs_mesh_mesh_count = c[mesh_only_idx + 2 : mesh_only_idx + 3] if has_meshes else None
 
             # Pair and work buffers

@@ -17,6 +17,7 @@ from newton._src.geometry.sdf_contact import (
     _sdf_rsqrt_rn,
     compute_block_counts_from_weights,
     compute_mesh_boundary_flags,
+    compute_mesh_mesh_block_offsets_scan,
     mesh_sdf_contact_search_precision,
 )
 from newton._src.geometry.sdf_texture import TextureSDFData
@@ -1076,13 +1077,39 @@ class TestSDFContact(unittest.TestCase):
                     np.testing.assert_allclose(distances.numpy(), np.repeat(-0.2 * scales.numpy(), 2), rtol=1e-6)
                     np.testing.assert_array_equal(endpoints.numpy(), [1, 2, 1, 2, 1, 2])
 
+    def test_mesh_block_scan_large_total(self) -> None:
+        """A shared mesh can contribute its edges to enough pairs to exceed 32 bits."""
+        for device in get_test_devices():
+            with self.subTest(device=device), wp.ScopedDevice(device):
+                builder = newton.ModelBuilder()
+                builder.add_shape_mesh(-1, mesh=newton.Mesh.create_box(1.0, 1.0, 1.0))
+                builder.add_shape_mesh(builder.add_body(), mesh=newton.Mesh.create_box(0.5, 0.5, 0.5))
+                pipeline = newton.CollisionPipeline(builder.finalize())
+                total = pipeline.narrow_phase.mesh_mesh_total_weight
+                self.assertIsNotNone(total)
+                offsets = wp.zeros(5, dtype=int)
+                compute_mesh_mesh_block_offsets_scan(
+                    shape_pairs_mesh_mesh=wp.array([(0, 1)] * 4, dtype=wp.vec2i),
+                    shape_pairs_mesh_mesh_count=wp.array([4], dtype=int),
+                    shape_edge_range=wp.array([(0, 1 << 29)] * 2, dtype=wp.vec2i),
+                    shape_heightfield_index=None,
+                    heightfield_data=None,
+                    target_blocks=8,
+                    block_offsets=offsets,
+                    block_counts=wp.empty(4, dtype=int),
+                    total_edge_count=total,
+                    total_num_threads=4,
+                )
+                self.assertEqual(int(total.numpy()[0]), 1 << 32)
+                np.testing.assert_array_equal(offsets.numpy(), [0, 2, 4, 6, 8])
+
     def test_block_count_scan_ignores_inactive_tail(self) -> None:
         """Scan active block counts with either launch floor and ignore stale inactive slots."""
         for device in get_test_devices():
             with self.subTest(device=device):
                 weights = wp.array([1024, 2048, 1024, 99, 99, 99, 99, 99], dtype=wp.int32, device=device)
                 pair_count = wp.array([3], dtype=wp.int32, device=device)
-                total_weight = wp.array([4096], dtype=wp.int32, device=device)
+                total_weight = wp.array([4096], dtype=wp.int64, device=device)
                 block_counts = wp.full(8, 77, dtype=wp.int32, device=device)
                 offsets = wp.empty_like(block_counts)
 

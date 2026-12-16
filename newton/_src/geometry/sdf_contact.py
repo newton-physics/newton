@@ -1245,7 +1245,7 @@ def compute_mesh_mesh_edge_counts(
     shape_heightfield_index: wp.array[wp.int32],
     heightfield_data: wp.array[HeightfieldData],
     edge_counts: wp.array[wp.int32],
-    total_edge_count: wp.array[wp.int32],
+    total_edge_count: wp.array[wp.int64],
     total_num_threads: int,
 ):
     """Compute per-pair edge counts for mesh-mesh (or heightfield-mesh) pairs.
@@ -1269,12 +1269,12 @@ def compute_mesh_mesh_edge_counts(
             else:
                 pair_edges += shape_edge_range[shape_idx][1]
         edge_counts[i] = wp.int32(pair_edges)
-        wp.atomic_add(total_edge_count, 0, pair_edges)
+        wp.atomic_add(total_edge_count, 0, wp.int64(pair_edges))
 
 
 @wp.kernel(enable_backward=False)
 def compute_block_counts_from_weights(
-    total_weight_arr: wp.array[wp.int32],
+    total_weight_arr: wp.array[wp.int64],
     weights: wp.array[wp.int32],
     pair_count_arr: wp.array[int],
     max_pairs: int,
@@ -1291,18 +1291,13 @@ def compute_block_counts_from_weights(
     smallest chunk a block receives.
     """
     pair_count = wp.min(pair_count_arr[0], max_pairs)
+    weight = total_weight_arr[0]
+    if target_blocks > 0:
+        weight = wp.max(wp.int64(min_weight_per_block), weight // wp.int64(target_blocks))
+    # Individual weights are int32. A larger chunk needs only one block.
+    chunk = int(wp.clamp(weight, wp.int64(1), wp.int64(2147483647)))
     for i in range(wp.tid(), pair_count, total_num_threads):
-        total_weight = total_weight_arr[0]
-        weight_per_block = int(total_weight)
-        if target_blocks > 0 and total_weight > 0:
-            weight_per_block = wp.max(min_weight_per_block, total_weight // target_blocks)
-
-        w = int(weights[i])
-        if weight_per_block > 0:
-            blocks = wp.max(1, (w + weight_per_block - 1) // weight_per_block)
-        else:
-            blocks = 1
-        block_counts[i] = wp.int32(blocks)
+        block_counts[i] = 1 + (wp.max(weights[i], 1) - 1) // chunk
 
 
 def compute_mesh_mesh_block_offsets_scan(
@@ -1314,7 +1309,7 @@ def compute_mesh_mesh_block_offsets_scan(
     target_blocks: int,
     block_offsets: wp.array[wp.int32],
     block_counts: wp.array[wp.int32],
-    total_edge_count: wp.array[wp.int32],
+    total_edge_count: wp.array[wp.int64],
     total_num_threads: int,
     device: str | None = None,
     record_tape: bool = True,
