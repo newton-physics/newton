@@ -21,7 +21,15 @@ Physics uses cm/kg/s for conditioning, while rendering uses meters. Water
 experiences Earth gravity; PET self-weight, fracture and enclosed air are
 omitted. See docs/guide/franka_bottle_squeeze.rst for equations and limitations.
 
-Command: python -m newton.examples franka_bottle_squeeze
+Success criteria:
+- The plates close on the sidewall at three heights and clear the neck between grips.
+- The bottle stays fixed at the base and retains creases after the plates reopen.
+- The water surface follows the moving wall and spills can leave through the open neck.
+
+Runs:
+- `python -m newton.examples franka_bottle_squeeze`
+- `python -m newton.examples franka_bottle_squeeze --show-particles`
+  - The fluid samples are visible alongside the reconstructed surface.
 """
 
 from __future__ import annotations
@@ -461,7 +469,8 @@ class Example:
         self.motion_poses = wp.array(poses, dtype=float, device=self.model.device)
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
-        self.control = self.model.control()
+        # The viewer binds example.control to its separate, robot-only model.
+        self.physics_control = self.model.control()
         self.clock = wp.zeros(1, dtype=float, device=self.model.device)
         self.joint_q = wp.array(poses[0], dtype=float, device=self.model.device)
         self.joint_qd = wp.zeros_like(self.joint_q)
@@ -681,7 +690,7 @@ class Example:
                 device=self.model.device,
             )
         self.collision_pipeline.collide(self.state_0, self.contacts)
-        self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
+        self.solver.step(self.state_0, self.state_1, self.physics_control, self.contacts, self.sim_dt)
         self.state_0, self.state_1 = self.state_1, self.state_0
         wp.launch(_advance_clock, 1, inputs=[self.clock, self.sim_dt], device=self.model.device)
 
@@ -858,7 +867,7 @@ class Example:
         )
         parser.add_argument("--fluid-iterations", type=int, default=8)
         parser.add_argument(
-            "--coupling-iterations", type=int, default=8, help="Proxy retries over each physical substep"
+            "--coupling-iterations", type=int, default=12, help="Proxy passes over each physical substep"
         )
         parser.add_argument(
             "--coupling-relaxation",

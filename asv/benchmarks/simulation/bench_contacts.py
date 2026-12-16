@@ -25,10 +25,36 @@ from newton.viewer import ViewerNull
 ISAACGYM_ENVS_REPO_URL = "https://github.com/isaac-sim/IsaacGymEnvs.git"
 ISAACGYM_NUT_BOLT_FOLDER = "assets/factory/mesh/factory_nut_bolt"
 IRREGULAR_ROCK_VERTEX_COUNTS = (10, 14, 18, 26)
-CONVEX_COLLISION_CASES = (("hulls", 56), ("hulls_duplicate", 192), ("mixed", 64), ("mixed", 153), ("mixed", 191))
+CONVEX_COLLISION_CASES = (
+    ("hulls", 56),
+    ("hulls_duplicate", 192),
+    ("mixed", 64),
+    ("mixed", 153),
+    ("mixed", 191),
+    ("plane_hulls", 64),
+    ("plane_hulls", 512),
+    ("hulls_plane", 4),
+    ("hulls_plane", 56),
+    ("mixed_plane", 16),
+    ("mixed_plane", 64),
+    # Deeply penetrating hull pairs, as in raw IK poses: nearly every pair
+    # needs overlap refinement. Small batches of such pairs are latency-bound.
+    ("penetrating_hulls", 8),
+    ("penetrating_large_hulls", 8),
+    # Boxes slightly overlapping finely tessellated round hulls, whose
+    # accelerated support walks a few vertices of many.
+    ("large_hulls", 8),
+)
+# Vertex counts of the penetrating hull scenes: a typical robot collision hull,
+# and one large enough for accelerated support.
+PENETRATING_HULL_VERTEX_COUNTS = {"penetrating_hulls": 64, "penetrating_large_hulls": 512}
+# Latitude rings and longitude segments of the large_hulls sphere: 8,194 vertices.
+LARGE_HULL_RINGS = 64
+LARGE_HULL_SEGMENTS = 128
 # Large enough that the split GJK/MPR path is active and its launch is the
 # limit, which the cases above are an order of magnitude too small to reach.
-SPLIT_CONVEX_COLLISION_CASES = (("hulls_split", 4096),)
+# Long refinement queues of penetrating pairs are throughput-bound.
+SPLIT_CONVEX_COLLISION_CASES = (("hulls_split", 4096), ("penetrating_split", 4096))
 BROAD_PHASE_COLLISION_CASES = (("sap", 10_000), ("nxn", 1_000), ("explicit", 10_000))
 COMPLEX_CONTACT_CASES = ("mesh_convex", "mesh_sdf")
 MIXED_CONVEX_PAIR_TYPES = (
@@ -110,6 +136,52 @@ def _make_irregular_rock(vertex_count: int, seed: int, triangle_local_vertices: 
     return newton.Mesh(vertices, indices)
 
 
+def _make_sphere_hull(rings: int, segments: int, radius: float) -> newton.Mesh:
+    """Create a closed latitude-longitude sphere with ``rings * segments + 2`` vertices."""
+    polar = np.pi * (np.arange(rings) + 1) / (rings + 1)
+    azimuth = 2.0 * np.pi * np.arange(segments) / segments
+    ring_points = np.stack(
+        [
+            np.outer(np.sin(polar), np.cos(azimuth)),
+            np.outer(np.sin(polar), np.sin(azimuth)),
+            np.repeat(np.cos(polar)[:, None], segments, axis=1),
+        ],
+        axis=-1,
+    ).reshape(-1, 3)
+    vertices = radius * np.concatenate((ring_points, [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]]))
+    top = rings * segments
+    bottom = top + 1
+    indices = []
+    for segment in range(segments):
+        next_segment = (segment + 1) % segments
+        indices.extend([top, segment, next_segment])
+        last = (rings - 1) * segments
+        indices.extend([bottom, last + next_segment, last + segment])
+        for ring in range(rings - 1):
+            a = ring * segments + segment
+            b = ring * segments + next_segment
+            c = a + segments
+            d = b + segments
+            indices.extend([a, c, b, b, c, d])
+    return newton.Mesh(vertices.astype(np.float32), np.asarray(indices, dtype=np.int32))
+
+
+def _build_box_sphere_hull_scene(world_count: int) -> newton.Model:
+    """Build boxes overlapping large sphere hulls by about 6 mm, one pair per world."""
+    sphere = _make_sphere_hull(LARGE_HULL_RINGS, LARGE_HULL_SEGMENTS, radius=0.45)
+    world = newton.ModelBuilder()
+    cfg = newton.ModelBuilder.ShapeConfig(gap=0.01, margin=0.0)
+    box_body = world.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()))
+    world.add_shape_box(box_body, hx=0.48, hy=0.42, hz=0.45, cfg=cfg)
+    hull_body = world.add_body(
+        xform=wp.transform(wp.vec3(0.924, 0.02, 1.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.3))
+    )
+    world.add_shape_convex_hull(hull_body, mesh=sphere, cfg=cfg)
+    builder = newton.ModelBuilder()
+    builder.replicate(world, world_count)
+    return builder.finalize()
+
+
 def _add_mixed_convex_shape(
     builder: newton.ModelBuilder,
     body: int,
@@ -142,15 +214,20 @@ def _build_convex_scene(
     pair_types: tuple[tuple[str, str], ...],
     *,
     triangle_local_vertices: bool = False,
+    ground_plane: bool = False,
+    rock_vertex_counts: tuple[int, ...] = IRREGULAR_ROCK_VERTEX_COUNTS,
+    pair_offset: float = 0.84,
 ) -> newton.Model:
-    """Build replicated isolated convex pairs."""
+    """Build replicated isolated convex pairs whose centers are ``pair_offset`` apart."""
     rocks = [
         _make_irregular_rock(count, 100 + index, triangle_local_vertices)
-        for index, count in enumerate(IRREGULAR_ROCK_VERTEX_COUNTS)
+        for index, count in enumerate(rock_vertex_counts)
     ]
 
     world_builder = newton.ModelBuilder()
     shape_cfg = newton.ModelBuilder.ShapeConfig(gap=0.01, margin=0.0)
+    if ground_plane:
+        world_builder.add_ground_plane(cfg=shape_cfg)
     axis = wp.normalize(wp.vec3(0.3, 0.2, 1.0))
     for pair_index, (shape_a, shape_b) in enumerate(pair_types):
         x = 3.0 * (pair_index % 4)
@@ -159,7 +236,7 @@ def _build_convex_scene(
         body_a = world_builder.add_body(xform=wp.transform(wp.vec3(x, y, 1.0), wp.quat_from_axis_angle(axis, angle)))
         body_b = world_builder.add_body(
             xform=wp.transform(
-                wp.vec3(x + 0.84, y + 0.03 * ((pair_index % 3) - 1), 1.0),
+                wp.vec3(x + pair_offset, y + 0.03 * ((pair_index % 3) - 1), 1.0),
                 wp.quat_from_axis_angle(axis, -0.7 * angle),
             )
         )
@@ -168,6 +245,55 @@ def _build_convex_scene(
 
     builder = newton.ModelBuilder()
     builder.replicate(world_builder, world_count)
+    return builder.finalize()
+
+
+def _build_fast_convex_scene(scene: str, world_count: int) -> newton.Model:
+    """Build the scene of a :class:`FastConvexCollision` or :class:`SplitConvexCollision` case."""
+    hull_pairs = (("hull", "hull"),) * len(MIXED_CONVEX_PAIR_TYPES)
+    if scene == "plane_hulls":
+        return _build_plane_convex_scene(world_count)
+    if scene == "large_hulls":
+        return _build_box_sphere_hull_scene(world_count)
+    if scene in PENETRATING_HULL_VERTEX_COUNTS:
+        return _build_convex_scene(
+            world_count,
+            hull_pairs,
+            rock_vertex_counts=(PENETRATING_HULL_VERTEX_COUNTS[scene],),
+            pair_offset=0.3,
+        )
+    if scene == "penetrating_split":
+        return _build_convex_scene(world_count, hull_pairs, rock_vertex_counts=(64,), pair_offset=0.3)
+    if scene in ("hulls", "hulls_duplicate", "hulls_plane", "hulls_split"):
+        pair_types = hull_pairs
+    elif scene in ("mixed", "mixed_plane"):
+        pair_types = MIXED_CONVEX_PAIR_TYPES
+    else:
+        raise ValueError(f"Unsupported convex benchmark scene: {scene}")
+    return _build_convex_scene(
+        world_count,
+        pair_types,
+        triangle_local_vertices=scene == "hulls_duplicate",
+        ground_plane=scene in ("hulls_plane", "mixed_plane"),
+    )
+
+
+def _build_plane_convex_scene(world_count: int) -> newton.Model:
+    """Build differently oriented irregular hulls resting on an infinite plane."""
+    world = newton.ModelBuilder()
+    cfg = world.ShapeConfig(gap=0.01, margin=0.0)
+    world.add_ground_plane(cfg=cfg)
+    axis = wp.normalize(wp.vec3(0.3, 0.2, 1.0))
+    for index, vertex_count in enumerate(IRREGULAR_ROCK_VERTEX_COUNTS):
+        mesh = _make_irregular_rock(vertex_count, 200 + index)
+        rotation = wp.quat_from_axis_angle(axis, 0.3 * index)
+        rotated = np.asarray(mesh.vertices) @ np.asarray(wp.quat_to_matrix(rotation)).reshape(3, 3).T
+        body = world.add_body(
+            xform=wp.transform(wp.vec3(3.0 * index, 0.0, -float(rotated[:, 2].min()) - 0.01), rotation)
+        )
+        world.add_shape_convex_hull(body, mesh=mesh, cfg=cfg)
+    builder = newton.ModelBuilder()
+    builder.replicate(world, world_count)
     return builder.finalize()
 
 
@@ -274,6 +400,9 @@ class FastExampleContactSdfDefaults:
                 solver="mujoco",
                 test_mode=False,
             )
+        # Keep one-time device work out of the samples.
+        self.example.step()
+        wp.synchronize_device()
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_simulate(self):
@@ -310,6 +439,9 @@ class FastExampleContactHydroWorkingDefaults:
                 solver="mujoco",
                 test_mode=False,
             )
+        # Keep one-time device work out of the samples.
+        self.example.step()
+        wp.synchronize_device()
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_simulate(self):
@@ -359,6 +491,13 @@ class _ExampleCollideBenchmark:
         with wp.ScopedCapture(device=device) as capture:
             self.pipeline.collide(self.state, self.contacts)
         self.graph = capture.graph
+        # Keep one-time device work out of the samples.
+        wp.capture_launch(self.graph)
+        wp.synchronize_device()
+
+    def teardown(self):
+        # ASV sets up again before every sample; release the scene first so two never coexist on the GPU.
+        self.example = self.pipeline = self.state = self.contacts = self.graph = None
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_collide(self):
@@ -401,6 +540,9 @@ class FastExampleContactPyramidDefaults:
                 solver="xpbd",
                 test_mode=False,
             )
+        # Keep one-time device work out of the samples.
+        self.example.step()
+        wp.synchronize_device()
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_simulate(self):
@@ -424,17 +566,7 @@ class FastConvexCollision:
 
         self.launch_count = 100
         scene, world_count = case
-        if scene in ("hulls", "hulls_duplicate"):
-            pair_types = (("hull", "hull"),) * len(MIXED_CONVEX_PAIR_TYPES)
-        elif scene == "mixed":
-            pair_types = MIXED_CONVEX_PAIR_TYPES
-        else:
-            raise ValueError(f"Unsupported convex benchmark scene: {scene}")
-        self.model = _build_convex_scene(
-            world_count,
-            pair_types,
-            triangle_local_vertices=scene == "hulls_duplicate",
-        )
+        self.model = _build_fast_convex_scene(scene, world_count)
         self.state = self.model.state()
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state)
         self.collision_pipeline = newton.CollisionPipeline(
@@ -453,6 +585,9 @@ class FastConvexCollision:
         with wp.ScopedCapture(device=device) as capture:
             self.collision_pipeline.collide(self.state, self.contacts)
         self.graph = capture.graph
+        # Keep one-time device work out of the samples.
+        wp.capture_launch(self.graph)
+        wp.synchronize_device()
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_collide(self, case):
@@ -475,9 +610,8 @@ class SplitConvexCollision:
             raise SkipNotImplemented
 
         self.launch_count = 20
-        _scene, world_count = case
-        pair_types = (("hull", "hull"),) * len(MIXED_CONVEX_PAIR_TYPES)
-        self.model = _build_convex_scene(world_count, pair_types)
+        scene, world_count = case
+        self.model = _build_fast_convex_scene(scene, world_count)
         self.state = self.model.state()
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state)
         self.collision_pipeline = newton.CollisionPipeline(
@@ -502,6 +636,9 @@ class SplitConvexCollision:
         with wp.ScopedCapture(device=device) as capture:
             self.collision_pipeline.collide(self.state, self.contacts)
         self.graph = capture.graph
+        # Keep one-time device work out of the samples.
+        wp.capture_launch(self.graph)
+        wp.synchronize_device()
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_collide(self, case):
@@ -558,6 +695,9 @@ class BroadPhaseCollision:
         with wp.ScopedCapture(device=device) as capture:
             self.collision_pipeline.collide(self.state, self.contacts)
         self.graph = capture.graph
+        # Keep one-time device work out of the samples.
+        wp.capture_launch(self.graph)
+        wp.synchronize_device()
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_collide(self, case):
@@ -601,7 +741,7 @@ class ComplexContactCollision:
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state)
         self.collision_pipeline = newton.CollisionPipeline(
             self.model,
-            deterministic=True,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
             verify_buffers=False,
             **pipeline_kwargs,
         )
@@ -623,6 +763,9 @@ class ComplexContactCollision:
         with wp.ScopedCapture(device=device) as capture:
             self.collision_pipeline.collide(self.state, self.contacts)
         self.graph = capture.graph
+        # Keep one-time device work out of the samples.
+        wp.capture_launch(self.graph)
+        wp.synchronize_device()
 
     @skip_benchmark_if(wp.get_cuda_device_count() == 0)
     def time_collide(self, case):

@@ -1,27 +1,36 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Replay Viewer
-#
-# Shows how to use the replay UI with ViewerGL to load and
-# display previously recorded simulation data.
-#
-# Recording is done automatically using ViewerFile:
-#   viewer = newton.viewer.ViewerFile("my_recording.bin")
-#   viewer.set_model(model)
-#   viewer.log_state(state)  # Records automatically
-#   viewer.close()  # Saves automatically
-#
-# Command: python -m newton.examples replay_viewer
-#
-###########################################################################
+"""Example Replay Viewer
 
+Shows how to use the replay UI with ViewerGL to load and
+display previously recorded simulation data.
+
+Recording is done automatically using ViewerFile:
+  viewer = newton.viewer.ViewerFile("my_recording.bin")
+  viewer.set_model(model)
+  viewer.log_state(state)  # Records automatically
+  viewer.close()  # Saves automatically
+
+Success criteria:
+- The Replay Controls panel offers Load Recording; loading humanoid_recording.bin displays the
+  recorded humanoids.
+- Total frames matches the recording length: 1000 for the default recording example, with a slider
+  from 0 to 999.
+- Moving the slider displays the corresponding state; Next and Prev advance or reverse one frame.
+- First and Last select the initial and final recorded states without stepping past either end.
+
+Runs:
+- `python -m newton.examples replay_viewer`
+"""
+
+import logging
 import os
-import traceback
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 
 class ReplayUI:
@@ -172,13 +181,11 @@ class ReplayUI:
         except FileNotFoundError:
             self.status_message = f"File not found: {file_path}"
             self.status_color = (1.0, 0.3, 0.3, 1.0)  # Red
-            print(f"[ReplayUI] File not found: {file_path}")
+            logger.error("File not found: %s", file_path)
         except Exception as e:
             self.status_message = f"Error loading recording: {str(e)[:50]}..."
             self.status_color = (1.0, 0.3, 0.3, 1.0)  # Red
-            print(f"[ReplayUI] Error loading recording: {file_path}")
-            print(f"[ReplayUI] Full error: {e}")
-            traceback.print_exc()
+            logger.exception("Failed to load recording: %s", file_path)
 
     def _load_frame(self):
         """Load a specific frame for display."""

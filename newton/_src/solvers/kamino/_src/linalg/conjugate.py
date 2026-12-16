@@ -50,7 +50,6 @@ class BatchedLinearOperator(Generic[ScalarType, IndexType]):
         device: wp.Device,
         dtype: type[ScalarType],
         matvec_fn: Callable | None = None,
-        mio: wp.array[IndexType] | None = None,
         vio: wp.array[IndexType] | None = None,
         total_vec_size: int = 0,
     ):
@@ -61,7 +60,6 @@ class BatchedLinearOperator(Generic[ScalarType, IndexType]):
         self.device = device
         self.dtype = dtype
         self._matvec_fn = matvec_fn
-        self.mio = mio
         self.vio = vio
         self.total_vec_size = total_vec_size
 
@@ -75,11 +73,10 @@ class BatchedLinearOperator(Generic[ScalarType, IndexType]):
         max_dim = info.max_dimension
         A_mat = operator.mat
         active_dims = info.dim
-        mio = info.mio
         vio = info.vio
 
         def gemv_fn(x, y, world_active, alpha, beta):
-            blas.dense_gemv(A_mat, x, y, active_dims, world_active, alpha, beta, max_dim, mio, vio)
+            blas.dense_gemv(A_mat, x, y, active_dims, world_active, alpha, beta, max_dim, vio)
 
         return cls(
             gemv_fn,
@@ -88,7 +85,6 @@ class BatchedLinearOperator(Generic[ScalarType, IndexType]):
             active_dims,
             info.device,
             info.dtype,
-            mio=mio,
             vio=vio,
             total_vec_size=info.total_vec_size,
         )
@@ -502,14 +498,14 @@ def _initialize_tolerance_kernel(
 
 @wp.kernel
 def make_jacobi_preconditioner(
-    A: wp.array[Any],
+    A_storage: wp.array2d[Any],
     world_dims: wp.array[wp.int32],
     world_maxdims: wp.array[wp.int32],
-    mio: wp.array[wp.int32],
     vio: wp.array[wp.int32],
     diag: wp.array[Any],
 ):
     world, row = wp.tid()
+    A = A_storage[world]
     if row >= world_maxdims[world]:
         return
     world_dim = world_dims[world]
@@ -517,7 +513,7 @@ def make_jacobi_preconditioner(
     if row >= world_dim:
         diag[v_idx] = 0.0
         return
-    el = A[mio[world] + row * world_dim + row]
+    el = A[row * world_dim + row]
     el_inv = 1.0 / (el + 1e-9)
     diag[v_idx] = el_inv
 
@@ -587,8 +583,8 @@ class ConjugateSolver(Generic[ScalarType, IndexType]):
             raise ValueError("Mi must be a BatchedLinearOperator or None")
         if A.vio is None:
             raise ValueError("BatchedLinearOperator must have vio set (vector index offsets per world).")
-        if A.total_vec_size <= 0:
-            raise ValueError("BatchedLinearOperator must have total_vec_size > 0.")
+        if A.total_vec_size < 0:
+            raise ValueError("BatchedLinearOperator must have total_vec_size >= 0.")
         if Mi is not None and Mi.total_vec_size != A.total_vec_size:
             raise ValueError(
                 f"Preconditioner total_vec_size ({Mi.total_vec_size}) must match "
@@ -617,9 +613,16 @@ class ConjugateSolver(Generic[ScalarType, IndexType]):
         self.callback = callback
         self.use_graph = use_graph
 
-        self.dot_tile_size = min(2048, 2 ** math.ceil(math.log(self.maxdims, 2)))
-        self.tiled_dot_kernel = make_dot_kernel(self.dot_tile_size, self.maxdims)
+        self.dot_tile_size = min(2048, 2 ** math.ceil(math.log(max(self.maxdims, 1), 2)))
+        self.tiled_dot_kernel = make_dot_kernel(self.dot_tile_size, max(self.maxdims, 1))
         self._allocate()
+
+    def _solve_empty(self):
+        """Report a converged solve for systems without any row."""
+        self.cur_iter.zero_()
+        self.dot_product.zero_()
+        self.atol_sq.zero_()
+        return self.cur_iter, self.dot_product[0], self.atol_sq
 
     def _allocate(self):
         self.residual: wp.array[ScalarType] = wp.empty((self.n_worlds), dtype=self.scalar_type, device=self.device)
@@ -638,7 +641,7 @@ class ConjugateSolver(Generic[ScalarType, IndexType]):
             )
         else:
             self.dot_partial_sums: wp.array3d[ScalarType] = wp.zeros(
-                (2, self.n_worlds, (self.maxdims + 1) // 2), dtype=self.scalar_type, device=self.device
+                (2, self.n_worlds, max(1, (self.maxdims + 1) // 2)), dtype=self.scalar_type, device=self.device
             )
             self.dot_product = self.dot_partial_sums[:, :, 0]
 
@@ -737,6 +740,8 @@ class CGSolver(ConjugateSolver[ScalarType, IndexType]):
             if self.world_active is None:
                 raise ValueError("Error, world_active must be provided either to constructor or to solve()")
             world_active = self.world_active
+        if self.total_vec_size == 0:
+            return self._solve_empty()
 
         r, z = self.r_and_z[0], self.r_and_z[1]
         r_norm_sq: wp.array[ScalarType] = self.dot_product[0]
@@ -857,6 +862,8 @@ class CRSolver(ConjugateSolver[ScalarType, IndexType]):
             if self.world_active is None:
                 raise ValueError("Error, world_active must be provided either to constructor or to solve()")
             world_active = self.world_active
+        if self.total_vec_size == 0:
+            return self._solve_empty()
 
         # named views
         r, z = self.r_and_z[0], self.r_and_z[1]

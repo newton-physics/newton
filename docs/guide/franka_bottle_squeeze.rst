@@ -34,6 +34,15 @@ withdraws. The open gripper rises above the neck before rotating and
 approaching the next grip. Plastic rest angles and water state carry across
 all three cycles. The coupled shell and fluid solves are configured for
 offline demonstration and recording.
+For a short headless check with all 32,000 particles, run two frames.
+This checks setup, graph replay and surface reconstruction before the
+gripper starts closing.
+
+.. code-block:: console
+
+   uv run --extra examples -m newton.examples franka_bottle_squeeze \
+       --viewer null --test --num-frames 2
+
 Use ``--squeeze-angles`` to select another sequence. For two grips:
 
 .. code-block:: console
@@ -63,7 +72,7 @@ of each frame. Surface reconstruction and viewer work run outside capture.
 Use ``--no-cuda-graph`` to execute the same physics eagerly.
 
 Each frame uses 64 physical substeps by default. Each substep retries VBD and
-water over eight proxy passes, each with 320 VBD iterations and eight fluid
+water over twelve proxy passes, each with 320 VBD iterations and eight fluid
 constraint iterations. Under-solving this stiff shell changes the buckling
 mode and the plastic loading path. Increasing the
 iteration count improves the solve without changing the supplied 3 GPa modulus.
@@ -196,7 +205,9 @@ distributed to shell vertices with the contact's barycentric weights.
 Reactions at the fixed bottom are retained, while table reactions act on the
 external support.
 
-The default uses eight proxy passes per substep and native Aitken relaxation.
+The default uses twelve proxy passes per substep and native Aitken relaxation.
+Fewer passes reduce run time but can leave larger differences between the
+fluid and shell reaction forces as the gripper releases.
 ``--coupling-iterations`` sets the pass count; ``--coupling-relaxation`` sets
 the initial relaxation factor in [0.1, 1]. The fluid-side proxies use ten times
 the source endpoint inertia as an iterative preconditioner. This changes

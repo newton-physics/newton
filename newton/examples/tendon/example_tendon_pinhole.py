@@ -1,19 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Tendon Pinhole
-#
-# A cable threaded through a pinhole (eyelet) on a fixed guide body.
-# Two weights hang on either side — the heavier weight pulls cable
-# through the pinhole, descending while the lighter weight ascends.
-#
-# Unlike a rolling pulley, the pinhole has no radius and no wrap arc.
-# The cable simply passes through a single point on the body.
-#
-# Command: python -m newton.examples tendon_pinhole
-#
-###########################################################################
+"""Example Tendon Pinhole
+
+A cable threaded through a pinhole (eyelet) on a fixed guide body.
+Two weights hang on either side — the heavier weight pulls cable
+through the pinhole, descending while the lighter weight ascends.
+
+Unlike a rolling pulley, the pinhole has no radius and no wrap arc.
+The cable simply passes through a single point on the body.
+
+Success criteria:
+- A cable connects two weights through a fixed pinhole above them, without a pulley wrap arc.
+- The heavier weight descends while the lighter weight rises as cable passes through the pinhole.
+- The cable remains connected through the guide without explosive extension or diverging weight
+  motion.
+
+Runs:
+- `python -m newton.examples tendon_pinhole`
+"""
 
 import numpy as np
 import warp as wp
@@ -93,20 +98,16 @@ class Example:
                     guide_type=TendonGuideType.PINHOLE,
                     offset=(0.0, 0.0, 0.0),
                     axis=axis,
-                    compliance=1.0e-6,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
                 newton.TendonGuide(
                     body=right,
                     guide_type=TendonGuideType.ANCHOR,
                     offset=(0.0, 0.0, 0.10),
                     axis=axis,
-                    compliance=1.0e-6,
-                    damping=0.1,
-                    rest_length=-1.0,
                 ),
-            ]
+            ],
+            compliance=6.88e-7,
+            damping=0.145,
         )
 
         builder.add_ground_plane()
@@ -120,9 +121,10 @@ class Example:
         )
 
         self.state_0 = self.model.state()
+        self.solver.reset(self.state_0)
         self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.collision_pipeline = newton.CollisionPipeline(self.model)
+        self.collision_pipeline = newton.CollisionPipeline(self.model, include_static_kinematic_pairs=False)
         self.contacts = self.collision_pipeline.contacts()
 
         if self.viewer is not None:

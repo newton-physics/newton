@@ -138,7 +138,7 @@ class BottleCoupling(SolverCoupledProxy):
         vbd_options,
         joint_q=None,
         joint_qd=None,
-        iterations=8,
+        iterations=12,
         relaxation=1.0,
     ):
         if (joint_q is None) != (joint_qd is None):

@@ -1,17 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Basic Conveyor
-#
-# Baggage-claim style conveyor built from one rotating belt mesh attached
-# to a kinematic root link with a prescribed revolute joint motion. Two
-# static annular boundary meshes keep dynamic "bags" on the belt.
-#
-# Command: uv run -m newton.examples basic_conveyor
-#          uv run -m newton.examples basic_conveyor --solver kamino
-#
-###########################################################################
+"""Example Basic Conveyor
+
+Baggage-claim style conveyor built from one rotating belt mesh attached
+to a kinematic root link with a prescribed revolute joint motion. Two
+static annular boundary meshes keep dynamic "bags" on the belt.
+
+Success criteria:
+- A circular belt carries boxes, capsules, and spheres around the conveyor.
+- Changing --belt-speed changes the transport speed.
+- Picked bags interact with the belt and other bags after release without falling through the belt.
+
+Runs:
+- `python -m newton.examples basic_conveyor`
+- `python -m newton.examples basic_conveyor --solver xpbd`
+- `python -m newton.examples basic_conveyor --solver vbd --belt-speed 2.0`
+- `python -m newton.examples basic_conveyor --solver kamino`
+- `python -m newton.examples basic_conveyor --solver style3d`
+"""
 
 import math
 
@@ -159,7 +166,7 @@ class Example:
         self.fps = 100
         self.frame_dt = 1.0 / self.fps
         self.sim_time = 0.0
-        self.sim_substeps = 4 if solver_type == "kamino" else 10
+        self.sim_substeps = 4 if solver_type in ("kamino", "style3d") else 10
         self.sim_dt = self.frame_dt / self.sim_substeps
 
         self.viewer = viewer
@@ -260,7 +267,7 @@ class Example:
             is_kinematic=True,
             label="conveyor_belt",
         )
-        # Keep the smooth render mesh while avoiding an oversized mesh-contact system in DVI.
+        # Keep the smooth render mesh while avoiding an oversized mesh-contact system in SCC.
         belt_mesh_cfg = belt_cfg
         if solver_type == "kamino":
             belt_mesh_cfg = belt_cfg.copy()
@@ -393,17 +400,22 @@ class Example:
             )
         elif solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
-                self.model, dynamics_solver="dvi", sparse_dynamics=True, sparse_jacobian=True
+                self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            solver_config.use_collision_detector = True
             # The full bag set can briefly exceed 256 contacts at segment seams.
-            solver_config.collision_detector.max_contacts_per_world = 384
-            solver_config.collision_detector.max_contacts_per_pair = 4
-            solver_config.collision_detector.max_triangle_pairs = 16384
+            solver_config.max_contacts_per_world = 384
             solver_config.integrator = "moreau"
-            solver_config.dvi.max_alternating_iterations = 1
-            solver_config.dvi.bilateral_solve_interval = 1
-            self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
+            solver_config.scc.max_alternating_iterations = 1
+            solver_config.scc.bilateral_solve_interval = 1
+            collision_pipeline = newton.CollisionPipeline(self.model, max_triangle_pairs=16384)
+            self.solver = newton.solvers.SolverKamino(
+                self.model, config=solver_config, collision_pipeline=collision_pipeline
+            )
+        elif solver_type == "style3d":
+            self.solver = newton.solvers.SolverStyle3D(
+                self.model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+            )
         else:
             self.solver = newton.solvers.SolverXPBD(self.model)
 
@@ -412,12 +424,7 @@ class Example:
         self.control = self.model.control()
         if solver_type == "kamino":
             self.collision_pipeline = None
-            self.contacts = newton.Contacts(
-                self.model.rigid_contact_max,
-                0,
-                device=self.model.device,
-                requested_attributes=self.model.get_requested_contact_attributes(),
-            )
+            self.contacts = self.solver.contacts
         else:
             self.collision_pipeline = newton.CollisionPipeline(self.model)
             self.contacts = self.collision_pipeline.contacts()
@@ -444,7 +451,7 @@ class Example:
             self.graph = None
 
     def simulate(self):
-        contacts = None if self.solver_type == "kamino" else self.contacts
+        contacts = None if self.collision_pipeline is None else self.contacts
         for _ in range(self.sim_substeps):
             self.state_0.clear_forces()
             self.viewer.apply_forces(self.state_0)
@@ -488,10 +495,8 @@ class Example:
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        if self.contacts is not None:
-            if self.solver_type == "kamino" and self.viewer.show_contacts:
-                self.solver.update_contacts(self.contacts, self.state_0)
-            self.viewer.log_contacts(self.contacts, self.state_0)
+        # The contacts are expressed in the pre-step poses, held by state_1 after the swap.
+        self.viewer.log_contacts(self.contacts, self.state_1)
         self.viewer.end_frame()
 
     def test_final(self):
@@ -521,7 +526,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--solver",
         type=str,
-        choices=["xpbd", "vbd", "kamino"],
+        choices=["xpbd", "vbd", "kamino", "style3d"],
         default="xpbd",
         help="Solver backend to use.",
     )

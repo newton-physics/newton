@@ -1,15 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example MPM ANYmal
-#
-# Shows ANYmal C with a pretrained policy coupled with implicit MPM sand.
-#
-# Example usage (via unified runner):
-#   python -m newton.examples mpm_anymal --viewer gl
-###########################################################################
+"""Example MPM ANYmal
 
+Shows ANYmal C with a pretrained policy coupled with implicit MPM sand.
+
+Success criteria:
+- An Anymal robot is walking on a ground covered by particles.
+- The particles are reacting realistically to the movement of the robot.
+
+Runs:
+- `python -m newton.examples mpm_anymal`
+- `python -m newton.examples mpm_anymal --viewer gl`
+"""
+
+import logging
 import sys
 
 import numpy as np
@@ -27,6 +32,8 @@ from newton.examples.robot.example_robot_anymal_c_walk import (
 )
 from newton.examples.robot.onnx_policy_utils import validate_policy_io_shapes
 from newton.solvers import SolverImplicitMPM
+
+logger = logging.getLogger(__name__)
 
 
 class Example:
@@ -141,6 +148,8 @@ class Example:
         mpm_options.critical_fraction = 0.0
         mpm_options.air_drag = 1.0
         mpm_options.collider_velocity_mode = "backward"
+        # Push sand that foot strikes drive into the ground back out within about one frame
+        mpm_options.collider_recovery_time = 0.02
 
         # setup solvers
         self.solver = newton.solvers.SolverMuJoCo(
@@ -354,7 +363,7 @@ if __name__ == "__main__":
     viewer, args = newton.examples.init(parser)
 
     if wp.get_device().is_cpu:
-        print("Error: This example requires a GPU device.")
+        logger.error("This example requires a GPU device.")
         sys.exit(1)
 
     newton.examples.run(Example(viewer, args), args)

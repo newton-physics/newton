@@ -1,16 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example SDF Mesh Collision
-#
-# Demonstrates nut/bolt mesh collision using SDF (Signed Distance Field).
-#
-# Command: python -m newton.examples nut_bolt_sdf
-#          python -m newton.examples nut_bolt_sdf --solver kamino
-#
-###########################################################################
+"""Example SDF Mesh Collision
 
+Demonstrates nut/bolt mesh collision using SDF (Signed Distance Field).
+
+Success criteria:
+- Nut-and-bolt assemblies appear, with the count matching the selected world count.
+- The nuts rotate and descend along the threads toward the ends of the bolts.
+- All documented solver variants show the same qualitative thread-engagement outcome; exact
+  trajectories need not match.
+
+Runs:
+- `python -m newton.examples nut_bolt_sdf --world-count 4 --solver xpbd`
+  - Four nut-and-bolt assemblies appear.
+- `python -m newton.examples nut_bolt_sdf --world-count 4 --solver mujoco`
+  - Four nut-and-bolt assemblies appear.
+- `python -m newton.examples nut_bolt_sdf`
+- `python -m newton.examples nut_bolt_sdf --solver kamino`
+"""
+
+import logging
 import tempfile
 from pathlib import Path
 
@@ -20,6 +30,8 @@ import warp as wp
 
 import newton
 import newton.examples
+
+logger = logging.getLogger(__name__)
 
 # Assembly type for the nut and bolt
 ASSEMBLY_STR = "m20_loose"
@@ -178,9 +190,9 @@ class Example:
             )
         elif self.solver_type == "kamino":
             solver_config = newton.solvers.SolverKamino.Config.from_model(
-                self.model, dynamics_solver="dvi", sparse_dynamics=True, sparse_jacobian=True
+                self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            solver_config.dvi.max_alternating_iterations = 4
+            solver_config.scc.max_alternating_iterations = 4
             self.solver = newton.solvers.SolverKamino(self.model, config=solver_config)
         else:
             raise ValueError(f"Unknown solver type: {self.solver_type}. Choose from 'xpbd', 'mujoco', or 'kamino'.")
@@ -206,9 +218,9 @@ class Example:
         self.capture()
 
     def _build_nut_bolt_scene(self) -> newton.ModelBuilder:
-        print("Downloading nut/bolt assets...")
+        logger.info("Downloading nut/bolt assets...")
         asset_path = newton.examples.download_external_git_folder(ISAACGYM_ENVS_REPO_URL, ISAACGYM_NUT_BOLT_FOLDER)
-        print(f"Assets downloaded to: {asset_path}")
+        logger.info("Assets downloaded to: %s", asset_path)
 
         world_builder = newton.ModelBuilder()
         world_builder.default_shape_cfg.gap = 0.001 * self.scene_scale
@@ -310,19 +322,10 @@ class Example:
             self.nut_body_indices = None
             return
 
-        # Find bolt and nut body indices by key
-        self.bolt_body_indices = []
-        self.nut_body_indices = []
-
-        for i in range(self.grid_x):
-            for j in range(self.grid_y):
-                bolt_key = f"bolt_{i}_{j}"
-                nut_key = f"nut_{i}_{j}"
-
-                if bolt_key in self.model.body_label:
-                    self.bolt_body_indices.append(self.model.body_label.index(bolt_key))
-                if nut_key in self.model.body_label:
-                    self.nut_body_indices.append(self.model.body_label.index(nut_key))
+        # Replication preserves assembly order, so the lists stay paired across worlds.
+        self.bolt_body_indices = [i for i, label in enumerate(self.model.body_label) if label.startswith("bolt_")]
+        self.nut_body_indices = [i for i, label in enumerate(self.model.body_label) if label.startswith("nut_")]
+        assert len(self.bolt_body_indices) == len(self.nut_body_indices) == self.world_count * self.num_per_world
 
         # Store initial transforms
         body_q = self.state_0.body_q.numpy()

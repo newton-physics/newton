@@ -1,22 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Cloth Franka
-#
-# This simulation demonstrates a coupled robot-cloth simulation
-# using the VBD solver for the cloth and Featherstone for the robot,
-# showcasing its ability to handle complex contacts while ensuring it
-# remains intersection-free. The robot tracks end-effector keyframes
-# via Newton's IK solver.
-#
-# The simulation runs in centimeter scale for better numerical behavior
-# of the VBD solver. A vis_state is used to convert back to meter scale
-# for visualization.
-#
-# Command: python -m newton.examples cloth_franka
-#
-###########################################################################
+"""Example Cloth Franka
+
+This simulation demonstrates a coupled robot-cloth simulation
+using the VBD solver for the cloth and Featherstone for the robot,
+showcasing its ability to handle complex contacts while ensuring it
+remains intersection-free. The robot tracks end-effector keyframes
+via Newton's IK solver.
+
+The simulation runs in centimeter scale for better numerical behavior
+of the VBD solver. A vis_state is used to convert back to meter scale
+for visualization.
+
+Success criteria:
+- A setup appears with a Franka robotic arm and a table with a shirt on it.
+- The Franka arm starts to move and fold the shirt properly.
+- The shirt should be folded in a reasonable state at the end of the demo.
+
+Runs:
+- `python -m newton.examples cloth_franka`
+"""
 
 from __future__ import annotations
 
@@ -249,6 +253,13 @@ class Example:
         scale_np *= self.viz_scale
         self.viz_shape_scale = wp.array(scale_np, dtype=wp.vec3, device=self.model.device)
 
+        # Camera framing (F key) reads the local shape bounds, which include the shape scale.
+        self.sim_shape_aabb = (self.model.shape_collision_aabb_lower, self.model.shape_collision_aabb_upper)
+        self.viz_shape_aabb = tuple(
+            wp.array(aabb.numpy() * self.viz_scale, dtype=wp.vec3, device=self.model.device)
+            for aabb in self.sim_shape_aabb
+        )
+
         # Scale particle radii from cm to meters for visualization
         self.sim_particle_radius = self.model.particle_radius
         if self.model.particle_radius is not None:
@@ -472,8 +483,6 @@ class Example:
                 # Just update the forward kinematics to get body positions from joint coordinates
                 self.robot_solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
 
-                self.state_0.particle_f.zero_()
-
                 # restore original settings
                 self.model.particle_count = particle_count
                 self.model.gravity.assign(self.gravity_earth)
@@ -518,6 +527,7 @@ class Example:
         self.model.shape_transform = self.viz_shape_transform
         self.model.shape_scale = self.viz_shape_scale
         self.model.particle_radius = self.viz_particle_radius
+        self.model.shape_collision_aabb_lower, self.model.shape_collision_aabb_upper = self.viz_shape_aabb
         try:
             yield
         finally:
@@ -525,6 +535,7 @@ class Example:
             self.model.shape_transform = self.sim_shape_transform
             self.model.shape_scale = self.sim_shape_scale
             self.model.particle_radius = self.sim_particle_radius
+            self.model.shape_collision_aabb_lower, self.model.shape_collision_aabb_upper = self.sim_shape_aabb
 
     def test_final(self):
         p_lower = wp.vec3(-36.0, -95.0, -5.0)

@@ -1,0 +1,1 @@
+Speed up Kamino PADMM with the direct linear solvers on dense dynamics: a world that has converged no longer takes part in the linear solves of the remaining iterations. Batches whose worlds converge at different iterations, and solves with ``use_graph_conditionals=False``, benefit most. No API or configuration changes are required.

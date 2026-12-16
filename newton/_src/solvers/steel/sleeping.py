@@ -3,6 +3,7 @@
 
 """Experimental passive-island sleeping with collision-driven wake propagation."""
 
+import ctypes
 import math
 
 import numpy as np
@@ -11,7 +12,7 @@ import warp as wp
 from ...core.reset import reset_world_selected
 from ...sim import Model
 from ...sim.enums import BodyFlags, JointType, ModelFlags
-from .kernels import WARP_DETERMINISM_OFF
+from .kernels import CONTACT_GENERATION_NONE, WARP_DETERMINISM_OFF, warmstart_history_relation
 
 wp.set_module_options(WARP_DETERMINISM_OFF)
 
@@ -46,6 +47,17 @@ class _SleepState:
         self.body_nodes = wp.array(body_nodes, dtype=int, device=device)
         self.body_prescribed = wp.array(prescribed.astype(np.int32), dtype=int, device=device)
         self.contact_response_mask = wp.clone(solver._body_has_response_dofs)
+        # Solver steps finished, on the device so captured steps count during replay.
+        self.step_stamp = wp.zeros(1, dtype=int, device=device)
+        # Last reported linear force [N] of each contact, and the step and contact set it was reported for.
+        self.contact_force_history = None
+        if skip_constraints:
+            self.contact_force_history = wp.zeros(solver._max_contacts_alloc, dtype=wp.vec3, device=device)
+            self.contact_force_history_step = wp.full(1, -1, dtype=int, device=device)
+            self.contact_force_history_generation = wp.full(1, CONTACT_GENERATION_NONE, dtype=wp.int32, device=device)
+            self.contact_force_history_stream = wp.zeros(1, dtype=wp.int32, device=device)
+            self._no_match_index = wp.zeros(0, dtype=wp.int32, device=device)
+            self._no_match_generation = wp.full(1, CONTACT_GENERATION_NONE, dtype=wp.int32, device=device)
         limit_q_index = solver._joint_limit_q_index
         self.limit_q_index = wp.clone(limit_q_index) if limit_q_index is not None else None
         count = model.articulation_count
@@ -72,6 +84,9 @@ class _SleepState:
         # Joint wrenches computed every step, and the published history sleeping bodies keep.
         self.parent_wrenches = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=device)
         self.last_parent_wrenches = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=device)
+        # Articulations whose wrench this step computes, and those whose last published wrench was computed.
+        self.parent_wrench_history_active = wp.zeros(count, dtype=int, device=device)
+        self.last_parent_wrench_history_active = wp.zeros(count, dtype=int, device=device)
         articulation_world = model.articulation_world.numpy()
         gravity_world = articulation_world.copy()
         gravity_world[gravity_world < 0] = model.gravity.size - 1
@@ -112,50 +127,65 @@ class _SleepState:
         )
         self.changed = wp.zeros(count, dtype=int, device=device)
         self.asleep_steps = wp.zeros(count, dtype=int, device=device)
+        self.shared_boundaries = wp.zeros(model.body_count, dtype=int, device=device)
+        self.unselected_reader_scopes = wp.zeros(model.world_count + 2, dtype=int, device=device)
         self.frozen_bodies = wp.zeros(model.body_count, dtype=int, device=device)
         shape_art = np.full(model.shape_count, -1, dtype=np.int32)
         shape_body = model.shape_body.numpy()
         shape_art[shape_body >= 0] = body_nodes[shape_body[shape_body >= 0]]
+        self._unowned_changed = wp.zeros(1, dtype=int, device=device)
         frequency = Model.AttributeFrequency
-        entity_arts = {
-            ModelFlags.JOINT_PROPERTIES: (frequency.JOINT, joint_art),
-            ModelFlags.JOINT_DOF_PROPERTIES: (frequency.JOINT_DOF, dof_art),
-            ModelFlags.BODY_PROPERTIES: (frequency.BODY, body_nodes),
-            ModelFlags.BODY_INERTIAL_PROPERTIES: (frequency.BODY, body_nodes),
-            ModelFlags.SHAPE_PROPERTIES: (frequency.SHAPE, shape_art),
+        frequency_arts = {
+            frequency.JOINT: wp.array(joint_art, dtype=int, device=device),
+            frequency.JOINT_DOF: self.dof_art,
+            frequency.JOINT_COORD: self.coord_art,
+            frequency.BODY: self.body_nodes,
+            frequency.SHAPE: wp.array(shape_art, dtype=int, device=device),
         }
-        # Per-entity model arrays, compared on notification so only islands whose properties changed wake.
+        flag_frequency = {
+            ModelFlags.JOINT_PROPERTIES: frequency.JOINT,
+            ModelFlags.JOINT_DOF_PROPERTIES: frequency.JOINT_DOF,
+            ModelFlags.BODY_PROPERTIES: frequency.BODY,
+            ModelFlags.BODY_INERTIAL_PROPERTIES: frequency.BODY,
+            ModelFlags.SHAPE_PROPERTIES: frequency.SHAPE,
+        }
+        # Per-entity model snapshots on device, compared on notification so only islands whose properties changed wake.
         self.property_arrays = {
-            flag: [(name, value.numpy().copy(), arts) for name, value in _entity_arrays(model, kind, arts.size)]
-            for flag, (kind, arts) in entity_arts.items()
+            flag: [
+                _make_property_snapshot(name, value, frequency_arts[kind])
+                for kind, name, value in _entity_arrays(model, flag, own, frequency_arts)
+            ]
+            for flag, own in flag_frequency.items()
         }
+        self._last_notify_owners: list[wp.array] = []
 
     @property
     def patch_frozen_bodies(self):
         """Bodies whose friction-patch history can be carried; only row-free sleeping qualifies."""
         return self.frozen_bodies if self.skip_constraints and self.carry_frozen_patches else None
 
-    def wake(self, world_mask=None):
-        """Wake every component and invalidate state-change history, or wake only the masked worlds.
+    def wake(self):
+        """Wake every component and invalidate state-change history."""
+        requested = self.solver._mass_update_requested
+        wp.launch(_wake_all, self.art_awake.size, [self.art_awake, requested], device=self.model.device)
+        self.body_awake.fill_(1)
+        self.quiet_age.zero_()
+        self.valid.zero_()
+        self.asleep_steps.zero_()
 
-        ``world_mask`` has the solver's ``(world_count + 1,)`` reset layout; its final entry
-        selects global articulations.
+    def wake_worlds(self, world_mask, state):
+        """Wake the masked worlds and restart their state-change history from ``state``.
+
+        ``world_mask`` has the solver's ``(world_count + 1,)`` reset layout; its final entry selects global entities.
         """
         requested = self.solver._mass_update_requested
-        if world_mask is None:
-            wp.launch(_wake_all, self.art_awake.size, [self.art_awake, requested], device=self.model.device)
-            self.body_awake.fill_(1)
-            self.quiet_age.zero_()
-            self.valid.zero_()
-            self.asleep_steps.zero_()
-            return
         device = self.model.device
         world = self.solver._articulation_model_world
         world_count = int(self.model.world_count)
         wp.launch(
             _wake_worlds,
             self.art_awake.size,
-            [world_mask, world_count, world, self.art_awake, self.quiet_age, requested],
+            [world_mask, world_count, world, self.art_awake, self.quiet_age, self.asleep_steps, requested],
             device=device,
         )
         wp.launch(
@@ -164,39 +194,110 @@ class _SleepState:
             [world_mask, world_count, world, self.body_nodes, self.body_awake],
             device=device,
         )
+        # The masked counterpart of valid=0, except for contact boundaries that unselected islands can also touch.
+        self.unselected_reader_scopes.zero_()
+        self.shared_boundaries.zero_()
+        shapes = [self.model.shape_body, self.model.shape_world, self.body_nodes, self.model.body_flags]
+        wp.launch(
+            _unselected_reader_scopes,
+            self.model.shape_count,
+            [world_mask, world_count, world, *shapes, self.unselected_reader_scopes],
+            device=device,
+        )
+        wp.launch(
+            _mark_shared_boundaries,
+            self.model.shape_count,
+            [world_count, *shapes, self.unselected_reader_scopes, self.shared_boundaries],
+            device=device,
+        )
+        wp.launch(
+            _restart_world_body_history,
+            self.model.body_count,
+            [
+                world_mask,
+                world_count,
+                self.model.body_world,
+                self.body_nodes,
+                self.model.body_flags,
+                self.shared_boundaries,
+                state.body_q,
+                state.body_qd,
+                self.last_body_q,
+                self.last_body_qd,
+            ],
+            device=device,
+        )
+        wp.launch(
+            _restart_world_history,
+            self.model.joint_coord_count,
+            [world_mask, world_count, world, self.coord_art, state.joint_q, self.last_q],
+            device=device,
+        )
+        wp.launch(
+            _restart_world_history,
+            self.model.joint_dof_count,
+            [world_mask, world_count, world, self.dof_art, state.joint_qd, self.last_qd],
+            device=device,
+        )
 
     def notify(self, flags):
-        """Wake islands whose per-entity model properties changed, or every island for other changes."""
+        """Wake islands whose per-entity model properties changed, or every island for other changes, on device."""
         flags = int(flags)
+        if not flags:
+            return
         tracked = 0
         for flag in self.property_arrays:
             tracked |= int(flag)
-        if flags & ~tracked:
-            self.wake()
-            return
-        # Several notifications can arrive before the next step consumes the mask; keep every pending wake.
-        changed = self.changed.numpy().copy()
-        unowned = False
+        device = self.model.device
+        self._unowned_changed.zero_()
+        live_owners: list[wp.array] = []
         for flag, entries in self.property_arrays.items():
             if not flags & int(flag):
                 continue
-            for index, (name, snapshot, arts) in enumerate(entries):
+            for name, orig_shape, orig_dtype, view_kind, row_width, _snap_buf, snap_view, arts in entries:
                 # Read the model's current allocation: callers may replace an array instead of assigning into it.
-                current = _model_array(self.model, name).numpy()
-                if current.shape != snapshot.shape:
-                    raise ValueError(f"Model array {name!r} changed shape from {snapshot.shape} to {current.shape}.")
-                differs = (current != snapshot) & ~(_isnan(current) & _isnan(snapshot))
-                if differs.ndim > 1:
-                    differs = differs.reshape(differs.shape[0], -1).any(axis=1)
-                owners = arts[differs]
-                changed[owners[owners >= 0]] = 1
-                # Static geometry and prescribed bodies support sleeping islands without belonging to one.
-                unowned |= bool(np.any(owners < 0))
-                entries[index] = (name, current.copy(), arts)
-        if unowned:
+                current = _model_array(self.model, name)
+                if current.shape != orig_shape:
+                    raise ValueError(f"Model array {name!r} changed shape from {orig_shape} to {current.shape}.")
+                if current.dtype != orig_dtype:
+                    raise ValueError(f"Model array {name!r} changed dtype from {orig_dtype} to {current.dtype}.")
+                owner, cur_view = _view_as_2d(current, view_kind, row_width)
+                if owner is not current:
+                    live_owners.append(owner)
+                kernel = _DIFF_UPDATE_KERNELS[view_kind]
+                wp.launch(
+                    kernel,
+                    dim=orig_shape[0],
+                    inputs=[cur_view, snap_view, arts, row_width],
+                    outputs=[self.changed, self._unowned_changed],
+                    device=device,
+                )
+        if live_owners:
+            self._last_notify_owners = live_owners
+        # Other changes wake every island; the tracked snapshots above still advance past this notification.
+        if flags & ~tracked:
             self.wake()
-        else:
-            self.changed.assign(changed)
+            return
+        wp.launch(
+            _wake_arts_if_unowned,
+            dim=self.art_awake.size,
+            inputs=[self._unowned_changed],
+            outputs=[
+                self.art_awake,
+                self.quiet_age,
+                self.asleep_steps,
+                self.solver._mass_update_requested,
+                self.valid,
+            ],
+            device=device,
+        )
+        wp.launch(
+            _wake_bodies_if_unowned,
+            dim=self.body_awake.size,
+            inputs=[self._unowned_changed],
+            outputs=[self.body_awake],
+            device=device,
+        )
 
     def begin(self, state, control, contacts):
         """Build conservative islands and propagate input wake events."""
@@ -305,6 +406,7 @@ class _SleepState:
                     contacts.rigid_contact_normal,
                     contacts.rigid_contact_margin0,
                     contacts.rigid_contact_margin1,
+                    contacts.rigid_contact_surface_velocity,
                     state.body_q,
                     state.body_qd,
                     self.last_body_q,
@@ -355,6 +457,7 @@ class _SleepState:
         )
         solver = self.solver
         skip = int(self.skip_constraints and self.skip_dynamics)
+        solver._propagation_dynamics_active.zero_()
         wp.launch(
             _articulation_activity,
             self.parent.size,
@@ -367,6 +470,7 @@ class _SleepState:
                 solver._dynamics_art_active,
                 solver._dynamics_art_mask,
                 solver._constraint_art_active,
+                solver._propagation_dynamics_active,
             ],
             device=device,
         )
@@ -408,6 +512,68 @@ class _SleepState:
                     [self.dof_art, self.art_awake, self.solver._joint_limit_q_index, self.limit_q_index],
                     device=device,
                 )
+
+    def parent_wrench_history_mask(self, active, dt, requested):
+        """Mask the active articulations whose wrench this step computes: all if requested, else those near sleep."""
+        wp.launch(
+            _parent_wrench_history_active,
+            self.quiet_age.size,
+            [active, self.quiet_age, dt, self.quiet_time, int(requested)],
+            outputs=[self.parent_wrench_history_active],
+            device=self.model.device,
+        )
+        return self.parent_wrench_history_active
+
+    def latch_contact_forces(self, contacts, contact_f, contact_stream):
+        """Report the last force of contacts whose rows sleeping skipped, then record this step's forces.
+
+        A force carries only between consecutive solver steps that both request ``CONTACT_F``, on one buffer,
+        through an unchanged contact set or matches to the preceding step's recorded one.
+        """
+        device = self.model.device
+        match_index = contacts.rigid_contact_match_index
+        match_generation = contacts.rigid_contact_match_generation
+        if match_index is None:
+            match_index, match_generation = self._no_match_index, self._no_match_generation
+        history = (self.contact_force_history_generation, self.contact_force_history_stream)
+        wp.launch(
+            _latch_contact_forces,
+            contacts.rigid_contact_max,
+            [
+                contacts.rigid_contact_count,
+                contacts.rigid_contact_max,
+                contacts.rigid_contact_shape0,
+                contacts.rigid_contact_shape1,
+                self.model.shape_body,
+                self.model.body_flags,
+                self.solver._body_has_response_dofs,
+                self.contact_response_mask,
+                match_index,
+                match_generation,
+                contacts.contact_generation,
+                contact_stream,
+                *history,
+                self.step_stamp,
+                self.contact_force_history_step,
+                self.contact_force_history,
+            ],
+            outputs=[contact_f],
+            device=device,
+        )
+        wp.launch(
+            _record_contact_forces,
+            contacts.rigid_contact_max,
+            [
+                contacts.rigid_contact_count,
+                contacts.rigid_contact_max,
+                contact_f,
+                contacts.contact_generation,
+                contact_stream,
+                self.step_stamp,
+            ],
+            outputs=[self.contact_force_history, *history, self.contact_force_history_step],
+            device=device,
+        )
 
     def finish(self, state_in, state_out, state_aug, dt):
         """Freeze quiet supported islands and publish synchronized state history."""
@@ -477,7 +643,7 @@ class _SleepState:
         wp.launch(
             _publish_components,
             self.parent.size,
-            [self.parent, self.root_ready, self.art_awake, self.previous_root, self.asleep_steps],
+            [self.parent, self.root_ready, self.art_awake, self.previous_root, self.asleep_steps, self.step_stamp],
             device=device,
         )
         wp.launch(
@@ -527,7 +693,7 @@ class _SleepState:
             device=device,
         )
         if model.body_count:
-            # A frozen body keeps the joint wrench published before it fell asleep.
+            # A frozen body keeps the last computed joint wrench from before or at the step it fell asleep.
             wp.launch(
                 _freeze_parent_wrenches,
                 model.body_count,
@@ -537,12 +703,14 @@ class _SleepState:
                     self.art_awake,
                     self.step_asleep,
                     self.root_veto,
+                    self.last_parent_wrench_history_active,
                     self.last_parent_wrenches,
                     self.parent_wrenches,
                 ],
                 device=device,
             )
             wp.copy(self.last_parent_wrenches, self.parent_wrenches)
+            wp.copy(self.last_parent_wrench_history_active, self.parent_wrench_history_active)
         wp.copy(self.last_q, state_out.joint_q)
         wp.copy(self.last_qd, state_out.joint_qd)
         wp.copy(self.last_body_q, state_out.body_q)
@@ -608,6 +776,7 @@ def _wake_worlds(
     world: wp.array[int],
     awake: wp.array[int],
     age: wp.array[float],
+    asleep_steps: wp.array[int],
     requested: wp.array[int],
 ):
     i = wp.tid()
@@ -616,6 +785,90 @@ def _wake_worlds(
             requested[i] = 1
         awake[i] = 1
         age[i] = 0.0
+        asleep_steps[i] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _unselected_reader_scopes(
+    mask: wp.array[wp.bool],
+    world_count: int,
+    world: wp.array[int],
+    shape_body: wp.array[int],
+    shape_world: wp.array[int],
+    nodes: wp.array[int],
+    flags: wp.array[int],
+    scopes: wp.array[int],
+):
+    """Flag the shape worlds of unselected islands; entry ``world_count`` flags a global shape, the last any shape."""
+    i = wp.tid()
+    node = _node(shape_body[i], nodes, flags)
+    if node < 0 or reset_world_selected(world[node], mask, world_count):
+        return
+    w = shape_world[i]
+    if w < 0:
+        wp.atomic_max(scopes, world_count, 1)
+    else:
+        wp.atomic_max(scopes, w, 1)
+    wp.atomic_max(scopes, world_count + 1, 1)
+
+
+@wp.kernel(enable_backward=False)
+def _mark_shared_boundaries(
+    world_count: int,
+    shape_body: wp.array[int],
+    shape_world: wp.array[int],
+    nodes: wp.array[int],
+    flags: wp.array[int],
+    scopes: wp.array[int],
+    shared: wp.array[int],
+):
+    """Mark the contact boundaries with a shape that a shape of an unselected island can collide with."""
+    i = wp.tid()
+    body = shape_body[i]
+    if body < 0 or _node(body, nodes, flags) >= 0:
+        return
+    w = shape_world[i]
+    if scopes[world_count] != 0 or (w < 0 and scopes[world_count + 1] != 0) or (w >= 0 and scopes[w] != 0):
+        wp.atomic_max(shared, body, 1)
+
+
+@wp.kernel(enable_backward=False)
+def _restart_world_body_history(
+    mask: wp.array[wp.bool],
+    world_count: int,
+    body_world: wp.array[int],
+    nodes: wp.array[int],
+    flags: wp.array[int],
+    shared: wp.array[int],
+    q: wp.array[wp.transform],
+    qd: wp.array[wp.spatial_vector],
+    last_q: wp.array[wp.transform],
+    last_qd: wp.array[wp.spatial_vector],
+):
+    i = wp.tid()
+    w = body_world[i]
+    if not reset_world_selected(w, mask, world_count):
+        return
+    # A contact boundary's history also shows its moves to the islands resting on it; keep it for unselected ones.
+    if _node(i, nodes, flags) < 0 and shared[i] != 0:
+        return
+    last_q[i] = q[i]
+    last_qd[i] = qd[i]
+
+
+@wp.kernel(enable_backward=False)
+def _restart_world_history(
+    mask: wp.array[wp.bool],
+    world_count: int,
+    world: wp.array[int],
+    nodes: wp.array[int],
+    value: wp.array[float],
+    last: wp.array[float],
+):
+    i = wp.tid()
+    node = nodes[i]
+    if node >= 0 and reset_world_selected(world[node], mask, world_count):
+        last[i] = value[i]
 
 
 @wp.kernel(enable_backward=False)
@@ -779,6 +1032,7 @@ def _contact_boundaries(
     normal: wp.array[wp.vec3],
     margin0: wp.array[float],
     margin1: wp.array[float],
+    surface_velocity: wp.array[wp.vec3],
     q: wp.array[wp.transform],
     qd: wp.array[wp.spatial_vector],
     last: wp.array[wp.transform],
@@ -788,6 +1042,11 @@ def _contact_boundaries(
 ):
     i = wp.tid()
     if i < count[0] and shape0[i] >= 0 and shape1[i] >= 0:
+        # A moving contact surface drives its friction rows, so neither side may sleep.
+        surface_moving = False
+        if surface_velocity:
+            sv = surface_velocity[i]
+            surface_moving = _nonzero(wp.length(sv - normal[i] * wp.dot(normal[i], sv)))
         bodies = wp.vec2i(shape_body[shape0[i]], shape_body[shape1[i]])
         pa = wp.vec3(point0[i])
         pb = wp.vec3(point1[i])
@@ -799,6 +1058,8 @@ def _contact_boundaries(
         for side in range(2):
             a = _node(bodies[side], nodes, flags)
             b = _node(bodies[1 - side], nodes, flags)
+            if a >= 0 and surface_moving:
+                wp.atomic_max(veto, parent[a], 1)
             if a >= 0 and b < 0:
                 if gap <= 1.0e-5:
                     wp.atomic_max(supported, parent[a], 1)
@@ -864,6 +1125,7 @@ def _articulation_activity(
     active: wp.array[int],
     active_mask: wp.array[wp.bool],
     rows_active: wp.array[int],
+    any_sleepable_active: wp.array[int],
 ):
     i = wp.tid()
     step_asleep[i] = 1 - awake[i]
@@ -876,6 +1138,9 @@ def _articulation_activity(
         if awake[i] == 0 and skippable[i] != 0:
             active[i] = 0
             active_mask[i] = False
+    # Prescribed articulations never sleep and own no propagation rows, so they leave the flag unset.
+    if active[i] != 0 and skippable[i] != 0:
+        wp.atomic_max(any_sleepable_active, 0, 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -956,9 +1221,16 @@ def _quiet_components(
 
 @wp.kernel(enable_backward=False)
 def _publish_components(
-    parent: wp.array[int], ready: wp.array[int], awake: wp.array[int], previous: wp.array[int], asleep: wp.array[int]
+    parent: wp.array[int],
+    ready: wp.array[int],
+    awake: wp.array[int],
+    previous: wp.array[int],
+    asleep: wp.array[int],
+    step_stamp: wp.array[int],
 ):
     i = wp.tid()
+    if i == 0:
+        step_stamp[0] += 1
     awake[i] = 1 - ready[parent[i]]
     previous[i] = parent[i]
     if awake[i] == 0:
@@ -1036,19 +1308,123 @@ def _freeze_bodies(
 
 
 @wp.kernel(enable_backward=False)
+def _parent_wrench_history_active(
+    active: wp.array[int],
+    quiet_age: wp.array[float],
+    dt: float,
+    quiet_time: float,
+    requested: int,
+    history_active: wp.array[int],
+):
+    # Quiet articulations keep the previous step's wrench current for a freeze; one that can sleep this step computes.
+    i = wp.tid()
+    history_active[i] = 0
+    if active[i] != 0 and (requested != 0 or quiet_age[i] > 0.0 or quiet_age[i] + dt >= quiet_time):
+        history_active[i] = 1
+
+
+@wp.kernel(enable_backward=False)
 def _freeze_parent_wrenches(
     nodes: wp.array[int],
     parent: wp.array[int],
     awake: wp.array[int],
     step_asleep: wp.array[int],
     veto: wp.array[int],
+    source_current: wp.array[int],
     source: wp.array[wp.spatial_vector],
     target: wp.array[wp.spatial_vector],
 ):
+    # A body whose last wrench was skipped keeps this step's, which the history mask computed.
     i = wp.tid()
     node = nodes[i]
-    if node >= 0 and _frozen(node, parent, awake, step_asleep, veto):
+    if node >= 0 and source_current[node] != 0 and _frozen(node, parent, awake, step_asleep, veto):
         target[i] = source[i]
+
+
+@wp.func
+def _row_free_sleeper(body: int, flags: wp.array[int], response: wp.array[int], mask: wp.array[int]):
+    """Whether ``body`` could respond but its sleeping island's rows are skipped."""
+    return body >= 0 and response[body] != 0 and mask[body] == 0 and (flags[body] & BodyFlags.KINEMATIC) == 0
+
+
+@wp.func
+def _contact_responder(body: int, flags: wp.array[int], mask: wp.array[int]):
+    return body >= 0 and mask[body] != 0 and (flags[body] & BodyFlags.KINEMATIC) == 0
+
+
+@wp.kernel(enable_backward=False)
+def _latch_contact_forces(
+    contact_count: wp.array[int],
+    rigid_contact_max: int,
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    shape_body: wp.array[int],
+    body_flags: wp.array[int],
+    response: wp.array[int],
+    mask: wp.array[int],
+    match_index: wp.array[wp.int32],
+    match_generation: wp.array[wp.int32],
+    contact_generation: wp.array[wp.int32],
+    contact_stream: int,
+    history_generation: wp.array[wp.int32],
+    history_stream: wp.array[wp.int32],
+    step_stamp: wp.array[int],
+    history_step: wp.array[int],
+    history: wp.array[wp.vec3],
+    contact_f: wp.array[wp.spatial_vector],
+):
+    """Write the previous step's force of each contact that got no rows because a sleeping island skipped them."""
+    c = wp.tid()
+    if c >= wp.min(contact_count[0], rigid_contact_max):
+        return
+    a = -1
+    b = -1
+    if shape0[c] >= 0:
+        a = shape_body[shape0[c]]
+    if shape1[c] >= 0:
+        b = shape_body[shape1[c]]
+    if _contact_responder(a, body_flags, mask) or _contact_responder(b, body_flags, mask):
+        return
+    if not (_row_free_sleeper(a, body_flags, response, mask) or _row_free_sleeper(b, body_flags, response, mask)):
+        return
+    relation = warmstart_history_relation(
+        contact_generation, match_generation, contact_stream, history_generation, history_stream
+    )
+    source = int(-1)
+    # The history must come from the step just before this one; an unrequested step in between breaks it.
+    if history_step[0] != step_stamp[0] - 1:
+        relation = 0
+    if relation == 1:
+        source = c
+    elif relation == 2 and c < match_index.shape[0]:
+        source = match_index[c]
+    force = wp.vec3(0.0)
+    if source >= 0 and source < history.shape[0]:
+        force = history[source]
+    contact_f[c] = wp.spatial_vector(force, wp.vec3(0.0))
+
+
+@wp.kernel(enable_backward=False)
+def _record_contact_forces(
+    contact_count: wp.array[int],
+    rigid_contact_max: int,
+    contact_f: wp.array[wp.spatial_vector],
+    contact_generation: wp.array[wp.int32],
+    contact_stream: int,
+    step_stamp: wp.array[int],
+    history: wp.array[wp.vec3],
+    history_generation: wp.array[wp.int32],
+    history_stream: wp.array[wp.int32],
+    history_step: wp.array[int],
+):
+    """Record each live contact's reported linear force and the contact set it belongs to."""
+    c = wp.tid()
+    if c == 0:
+        history_generation[0] = contact_generation[0]
+        history_stream[0] = contact_stream
+        history_step[0] = step_stamp[0]
+    if c < wp.min(contact_count[0], rigid_contact_max):
+        history[c] = wp.spatial_top(contact_f[c])
 
 
 @wp.kernel(enable_backward=False)
@@ -1121,25 +1497,34 @@ def _pinned_articulations(model, body_art):
         followers = np.flatnonzero(model.joint_mimic_joint.numpy() >= 0)
         pin_joints(followers)
         pin_joints(model.joint_mimic_joint.numpy()[followers])
-    if model.constraint_mimic_count:
-        pin_joints(model.constraint_mimic_joint0.numpy())
-        pin_joints(model.constraint_mimic_joint1.numpy())
+    from .solver_steel import _joint_equality_rows  # noqa: PLC0415
+
+    rows = _joint_equality_rows(model)
+    if rows.size:
+        pin_joints(model.mujoco.equality_constraint_joint1.numpy()[rows])
+        pin_joints(model.mujoco.equality_constraint_joint2.numpy()[rows])
     return pinned
 
 
-def _entity_arrays(model, frequency, size):
-    """Model arrays declared at ``frequency`` with one row per entity, so coincident counts never mix owners."""
+def _entity_arrays(model, flag, own_frequency, frequency_arts):
+    """Model arrays at ``own_frequency`` or declaring ``flag`` (``joint_axis`` is per DOF), as ``(frequency, name, value)``.
+
+    Only arrays with one row per entity are tracked, so coincident counts never mix owners.
+    """
     arrays = []
     for name, spec in model.attribute_specs.items():
-        value = _model_array(model, name)
         if (
-            spec.frequency != frequency
+            spec.frequency not in frequency_arts
             or spec.assignment not in (None, Model.AttributeAssignment.MODEL)
             or spec.deprecated
         ):
             continue
+        if spec.frequency != own_frequency and not int(spec.notify_flags or 0) & int(flag):
+            continue
+        value = _model_array(model, name)
+        size = frequency_arts[spec.frequency].size
         if isinstance(value, wp.array) and value.ndim >= 1 and value.shape[0] == size and size > 0:
-            arrays.append((name, value))
+            arrays.append((spec.frequency, name, value))
     return arrays
 
 
@@ -1151,5 +1536,185 @@ def _model_array(model, name):
     return getattr(getattr(model, namespace, None), attribute, None)
 
 
-def _isnan(values):
-    return np.isnan(values) if np.issubdtype(values.dtype, np.floating) else np.zeros(values.shape, dtype=bool)
+@wp.kernel(enable_backward=False)
+def _diff_update_f16(
+    current: wp.array2d[wp.float16],
+    snapshot: wp.array2d[wp.float16],
+    arts: wp.array[int],
+    row_width: int,
+    changed: wp.array[int],
+    unowned: wp.array[int],
+):
+    i = wp.tid()
+    diff = int(0)
+    for j in range(row_width):
+        raw_a = current[i, j]
+        a = wp.float32(raw_a)
+        b = wp.float32(snapshot[i, j])
+        if a != b and not (wp.isnan(a) and wp.isnan(b)):
+            diff = 1
+        snapshot[i, j] = raw_a
+    if diff != 0:
+        owner = arts[i]
+        if owner >= 0:
+            changed[owner] = 1
+        else:
+            unowned[0] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _diff_update_f32(
+    current: wp.array2d[wp.float32],
+    snapshot: wp.array2d[wp.float32],
+    arts: wp.array[int],
+    row_width: int,
+    changed: wp.array[int],
+    unowned: wp.array[int],
+):
+    i = wp.tid()
+    diff = int(0)
+    for j in range(row_width):
+        a = current[i, j]
+        b = snapshot[i, j]
+        if a != b and not (wp.isnan(a) and wp.isnan(b)):
+            diff = 1
+        snapshot[i, j] = a
+    if diff != 0:
+        owner = arts[i]
+        if owner >= 0:
+            changed[owner] = 1
+        else:
+            unowned[0] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _diff_update_f64(
+    current: wp.array2d[wp.float64],
+    snapshot: wp.array2d[wp.float64],
+    arts: wp.array[int],
+    row_width: int,
+    changed: wp.array[int],
+    unowned: wp.array[int],
+):
+    i = wp.tid()
+    diff = int(0)
+    for j in range(row_width):
+        a = current[i, j]
+        b = snapshot[i, j]
+        if a != b and not (wp.isnan(a) and wp.isnan(b)):
+            diff = 1
+        snapshot[i, j] = a
+    if diff != 0:
+        owner = arts[i]
+        if owner >= 0:
+            changed[owner] = 1
+        else:
+            unowned[0] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _diff_update_u8(
+    current: wp.array2d[wp.uint8],
+    snapshot: wp.array2d[wp.uint8],
+    arts: wp.array[int],
+    row_width: int,
+    changed: wp.array[int],
+    unowned: wp.array[int],
+):
+    i = wp.tid()
+    diff = int(0)
+    for j in range(row_width):
+        a = current[i, j]
+        b = snapshot[i, j]
+        if a != b:
+            diff = 1
+        snapshot[i, j] = a
+    if diff != 0:
+        owner = arts[i]
+        if owner >= 0:
+            changed[owner] = 1
+        else:
+            unowned[0] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _wake_arts_if_unowned(
+    unowned: wp.array[int],
+    awake: wp.array[int],
+    age: wp.array[float],
+    asleep_steps: wp.array[int],
+    requested: wp.array[int],
+    valid: wp.array[int],
+):
+    i = wp.tid()
+    if unowned[0] == 0:
+        return
+    if awake[i] == 0:
+        requested[i] = 1
+    awake[i] = 1
+    age[i] = 0.0
+    asleep_steps[i] = 0
+    if i == 0:
+        valid[0] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _wake_bodies_if_unowned(unowned: wp.array[int], body_awake: wp.array[int]):
+    i = wp.tid()
+    if unowned[0] != 0:
+        body_awake[i] = 1
+
+
+_DIFF_UPDATE_KERNELS = {
+    "f16": _diff_update_f16,
+    "f32": _diff_update_f32,
+    "f64": _diff_update_f64,
+    "u8": _diff_update_u8,
+}
+_VIEW_DTYPES = {
+    "f16": wp.float16,
+    "f32": wp.float32,
+    "f64": wp.float64,
+    "u8": wp.uint8,
+}
+
+
+def _scalar_view_kind(dtype) -> str:
+    scalar = getattr(dtype, "_wp_scalar_type_", None) or dtype
+    if scalar is wp.float16:
+        return "f16"
+    ctype = getattr(dtype, "_type_", None)
+    if scalar is wp.float32 or ctype is ctypes.c_float:
+        return "f32"
+    if scalar is wp.float64 or ctype is ctypes.c_double:
+        return "f64"
+    return "u8"
+
+
+def _view_as_2d(arr: wp.array, view_kind: str, row_width: int) -> tuple[wp.array, wp.array]:
+    owner = arr if arr.is_contiguous else arr.contiguous()
+    view = wp.array(
+        ptr=owner.ptr,
+        dtype=_VIEW_DTYPES[view_kind],
+        shape=(owner.shape[0], row_width),
+        device=owner.device,
+        copy=False,
+    )
+    return owner, view
+
+
+def _make_property_snapshot(name: str, value: wp.array, arts: wp.array):
+    n = int(value.shape[0])
+    view_kind = _scalar_view_kind(value.dtype)
+    row_bytes = (int(value.size) // n) * wp.types.type_size_in_bytes(value.dtype)
+    if view_kind == "f16":
+        row_width = row_bytes // 2
+    elif view_kind == "f32":
+        row_width = row_bytes // 4
+    elif view_kind == "f64":
+        row_width = row_bytes // 8
+    else:
+        row_width = row_bytes
+    snap_buf = wp.clone(value)
+    _, snap_view = _view_as_2d(snap_buf, view_kind, row_width)
+    return (name, tuple(value.shape), value.dtype, view_kind, row_width, snap_buf, snap_view, arts)

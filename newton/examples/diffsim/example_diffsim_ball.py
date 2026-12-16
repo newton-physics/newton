@@ -1,19 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Diffsim Ball
-#
-# Shows how to use Newton to optimize the initial velocity of a particle
-# such that it bounces off the wall and floor in order to hit a target.
-#
-# This example uses the built-in wp.Tape() object to compute gradients of
-# the distance to target (loss) w.r.t the initial velocity, followed by
-# a simple gradient-descent optimization step.
-#
-# Command: python -m newton.examples diffsim_ball
-#
-###########################################################################
+"""Example Diffsim Ball
+
+Shows how to use Newton to optimize the initial velocity of a particle
+such that it bounces off the wall and floor in order to hit a target.
+
+This example uses the built-in wp.Tape() object to compute gradients of
+the distance to target (loss) w.r.t the initial velocity, followed by
+a simple gradient-descent optimization step.
+
+Success criteria:
+- A ball bounces off the ground and wall toward a floating target, with previous trajectories
+  retained in the view.
+- Training improves target accuracy and the loss plot shows the optimization trend.
+- When the gradient check runs, numeric and analytic gradients agree within the example check
+  tolerance.
+
+Runs:
+- `python -m newton.examples diffsim_ball`
+"""
+
+import logging
+
 import numpy as np
 import warp as wp
 
@@ -21,6 +30,8 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import assert_np_equal
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -51,6 +62,7 @@ class Example:
         self.verbose = args.verbose
 
         self.train_iter = 0
+        self.rendered_iter = 0
         self.train_rate = 0.02
         self.target = (0.0, -2.0, 1.5)
         self.loss = wp.zeros(1, dtype=wp.float32, requires_grad=True)
@@ -148,8 +160,10 @@ class Example:
         x = self.states[0].particle_qd
 
         if self.verbose:
-            print(f"Train iter: {self.train_iter} Loss: {self.loss}")
-            print(f"    x: {x} g: {x.grad}")
+            # Format the arrays now: they are updated in place before a buffering handler formats the record.
+            logger.info(
+                "Train iter: %s Loss: %s\n    x: %s g: %s", self.train_iter, str(self.loss), str(x), str(x.grad)
+            )
 
         # gradient descent step
         wp.launch(step_kernel, dim=len(x), inputs=[x, x.grad, self.train_rate])
@@ -168,12 +182,16 @@ class Example:
         assert all(np.diff(self.loss_history[:-1]) < -1e-3)
 
     def render(self):
-        if self.viewer.is_paused():
-            self.viewer.begin_frame(self.viewer.time)
-            self.viewer.end_frame()
-            return
+        # A single step while paused trains an iteration that is not shown yet.
+        stepped = self.train_iter != self.rendered_iter
+        self.rendered_iter = self.train_iter
 
-        if self.frame > 0 and self.train_iter % 16 != 0:
+        if self.viewer.is_paused():
+            if not stepped:
+                self.viewer.begin_frame(self.viewer.time)
+                self.viewer.end_frame()
+                return
+        elif self.frame > 0 and self.train_iter % 16 != 0:
             return
 
         # draw trajectory
@@ -244,8 +262,7 @@ class Example:
 
         x_grad_analytic = param.grad.numpy()[0].copy()
 
-        print(f"numeric grad: {x_grad_numeric}")
-        print(f"analytic grad: {x_grad_analytic}")
+        logger.info("numeric grad: %s\nanalytic grad: %s", x_grad_numeric, x_grad_analytic)
 
         tape.zero()
 

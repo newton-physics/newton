@@ -1,23 +1,31 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-###########################################################################
-# Example Robot control via keyboard
-#
-# Shows how to control robots pretrained in IsaacLab with RL. Policies are
-# loaded from ONNX files and run with Warp-NN's Warp-backed runtime, so PyTorch
-# is not required for policy inference.
-#
-# Press "p" to reset the robot.
-# Press "i", "j", "k", "l", "u", "o" to move the robot.
-# Run this example with:
-# python -m newton.examples robot_policy --robot g1_29dof
-# python -m newton.examples robot_policy --robot g1_23dof
-# python -m newton.examples robot_policy --robot go2
-# python -m newton.examples robot_policy --robot anymal
-# python -m newton.examples robot_policy --robot anymal --physx
-###########################################################################
+"""Example Robot control via keyboard
 
+Shows how to control robots pretrained in IsaacLab with RL. Policies are
+loaded from ONNX files and run with Warp-NN's Warp-backed runtime, so PyTorch
+is not required for policy inference.
+
+Press "p" to reset the robot.
+Press "i", "j", "k", "l", "u", "o" to move the robot.
+
+Success criteria:
+- The selected robot appears on the ground and responds to forward/back, lateral, and turning
+  keyboard commands.
+- For ordinary commands the robot moves without falling; pressing P resets it.
+
+Runs:
+- `python -m newton.examples robot_policy --robot anymal`
+- `python -m newton.examples robot_policy --robot go2`
+- `python -m newton.examples robot_policy --robot go2 --physx`
+- `python -m newton.examples robot_policy --robot g1_23dof`
+- `python -m newton.examples robot_policy --robot g1_23dof --physx`
+- `python -m newton.examples robot_policy --robot g1_29dof`
+- `python -m newton.examples robot_policy --robot anymal --physx`
+"""
+
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +39,8 @@ import newton.examples
 import newton.utils
 from newton import JointTargetMode
 from newton.examples.robot.onnx_policy_utils import validate_policy_io_shapes
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -132,7 +142,7 @@ def _build_joint_target_q_kernel(
 
 def load_policy_and_setup_arrays(example: Any, policy_path: str, num_dofs: int, joint_pos_slice: slice):
     """Load ONNX policy and setup device buffers for the policy step."""
-    print("[INFO] Loading policy from:", policy_path)
+    logger.info("Loading policy from: %s", policy_path)
     example.policy = OnnxRuntime(policy_path, device=example.device)
     example.policy_input_name = example.policy.inputs[0].name
     example.policy_output_name = example.policy.outputs[0].name
@@ -189,16 +199,16 @@ class Example:
         if args.robot not in ROBOT_CONFIGS:
             raise ValueError(f"Unknown robot: {args.robot}. Available: {list(ROBOT_CONFIGS.keys())}")
         robot_config = ROBOT_CONFIGS[args.robot]
-        print(f"[INFO] Selected robot: {args.robot}")
+        logger.info("Selected robot: %s", args.robot)
 
         asset_directory = str(newton.utils.download_asset(robot_config.asset_dir))
-        print(f"[INFO] Asset directory: {asset_directory}")
+        logger.info("Asset directory: %s", asset_directory)
 
         yaml_file_path = f"{asset_directory}/{robot_config.yaml_path}"
         with open(yaml_file_path, encoding="utf-8") as f:
             config = yaml.safe_load(f)
         num_dofs = config["num_dofs"]
-        print(f"[INFO] Loaded config with {num_dofs} DOFs")
+        logger.info("Loaded config with %s DOFs", num_dofs)
 
         mjc_to_physx = list(range(num_dofs))
         physx_to_mjc = list(range(num_dofs))
@@ -333,7 +343,7 @@ class Example:
         self.graph = None
         self.use_graph = False
         if self.device.is_cpu or self.device.is_mempool_enabled:
-            print("[INFO] Using graph capture")
+            logger.info("Using graph capture")
             self.use_graph = True
             # Coord layout: 7 slots for the free base (3 position + 4 quaternion).
             self.control.joint_target_q = wp.zeros(self.config["num_dofs"] + 7, dtype=wp.float32, device=self.device)
@@ -364,7 +374,7 @@ class Example:
                 self.state_0, self.state_1 = self.state_1, self.state_0
 
     def reset(self):
-        print("[INFO] Resetting example")
+        logger.info("Resetting example")
         wp.copy(self.state_0.joint_q, self._initial_joint_q)
         wp.copy(self.state_0.joint_qd, self._initial_joint_qd)
         wp.copy(self.state_1.joint_q, self._initial_joint_q)
