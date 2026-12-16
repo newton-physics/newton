@@ -2944,7 +2944,7 @@ class TestImportMjcfMeshScale(unittest.TestCase):
   </worldbody>
 </mujoco>""")
 
-    @requires("trimesh")
+    @requires("trimesh", "scipy")
     def test_mirrored_mesh_scale_keeps_faces_and_normals_outward(self):
         """Keep mesh faces and normals outward under mirroring and nonuniform asset scales."""
         # A closed tetrahedron with outward winding.

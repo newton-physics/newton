@@ -1390,8 +1390,9 @@ def load_meshes_from_file(
             # A mirroring scale reverses the triangle orientation; restore outward winding.
             faces = faces[:, [0, 2, 1]]
         normals = np.array(tri_mesh.vertex_normals, dtype=np.float32) if tri_mesh.vertex_normals is not None else None
-        if normals is not None:
+        if normals is not None and np.isfinite(normals).all():
             # Normals transform with the inverse transpose of the scale matrix.
+            # Non-finite normals skip this and fall through to the recomputation below.
             with np.errstate(divide="ignore", invalid="ignore"):
                 normals = normals / scale
                 lengths = np.linalg.norm(normals, axis=1, keepdims=True)

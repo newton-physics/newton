@@ -532,7 +532,7 @@ class TestImportUrdfBasic(unittest.TestCase):
             (mesh,) = load_meshes_from_file(str(mesh_path), maxhullvert=64)
         np.testing.assert_allclose(mesh.color, (0.2, 0.4, 0.6), atol=1e-3)
 
-    @requires("trimesh")
+    @requires("trimesh", "scipy")
     def test_mesh_scale_transforms_winding_and_normals(self):
         """Keep faces outward and normals exact under mirroring and nonuniform mesh scales."""
         import trimesh
@@ -552,6 +552,21 @@ class TestImportUrdfBasic(unittest.TestCase):
                     expected /= np.linalg.norm(expected, axis=1, keepdims=True)
                     cosines = np.einsum("ij,ij->i", np.asarray(mesh.normals, dtype=np.float64), expected)
                     self.assertGreater(cosines.min(), np.cos(np.radians(2.0)))
+
+    @requires("trimesh", "scipy")
+    def test_mesh_scale_recomputes_partially_invalid_normals(self):
+        """Recompute normals when a loaded normal is non-finite instead of zeroing that row."""
+        import trimesh
+
+        sphere = trimesh.creation.icosphere(subdivisions=1)
+        normals = np.array(sphere.vertex_normals)
+        normals[0] = np.nan
+        loaded = trimesh.Trimesh(sphere.vertices, sphere.faces, vertex_normals=normals, process=False)
+        for scale in ((1.0, 1.0, 1.0), (2.0, 1.0, 1.0)):
+            with self.subTest(scale=scale), patch("newton._src.utils.mesh._load_trimesh", return_value=loaded):
+                (mesh,) = load_meshes_from_file("sphere.obj", scale=scale, maxhullvert=64)
+                lengths = np.linalg.norm(np.asarray(mesh.normals, dtype=np.float64), axis=1)
+                np.testing.assert_allclose(lengths, 1.0, atol=1e-5)
 
     @requires("trimesh", "collada")
     def test_empty_mesh_reports_filename(self):
