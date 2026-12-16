@@ -104,6 +104,10 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
           :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd`, and
           :attr:`~newton.Control.joint_f` are supported.
           Joint limits are enforced as hard positional constraints (``joint_limit_ke``/``joint_limit_kd`` are not used).
+          The angle of a joint with one angular axis is measured within pi of the middle of a limit range narrower
+          than ``2*pi``, so such ranges may extend beyond +-pi. For wider or no limits it is measured within pi of
+          the position target, kept at least pi inside the limits: limits that span ``2*pi`` or more are not
+          enforced, and an unlimited drive turns toward its target the shorter way.
         - :attr:`~newton.Model.joint_armature`, :attr:`~newton.Model.joint_friction`,
           :attr:`~newton.Model.joint_effort_limit`, :attr:`~newton.Model.joint_velocity_limit`,
           and :attr:`~newton.Model.joint_target_mode` are not supported.
