@@ -8855,6 +8855,12 @@ def test_rigid_soft_dat_scale_aware_epsilon_prevents_fp32_gap_collapse(test, dev
     test.assertEqual(scaled_gap, initial_gap, "halting must retain the original one-ULP separation")
 
 
+@wp.kernel
+def _reduce_truncations(values: wp.array[float], result: wp.array[float]):
+    i = wp.tid()
+    particle_vbd_kernels._min_truncation_fraction(result, i // 4, values[i])
+
+
 def test_planar_truncation_uses_endpoint_signs(test, device):
     """Small normal motion still truncates when the proposed endpoint changes side."""
     s0 = 3.797968e-6
@@ -8877,6 +8883,14 @@ def test_planar_truncation_uses_endpoint_signs(test, device):
         rtol=0.0,
         atol=1.0e-6,
     )
+
+    # Check bitwise ties, the smallest positive fraction and ignored candidates.
+    tiny = np.nextafter(np.float32(0.0), np.float32(1.0))
+    values = wp.array([-0.0, 0.0, 0.5, 1.0, 0.5, 1.0, tiny, 0.25, np.nan, np.inf, 1.0, 1.0], dtype=float, device=device)
+    result = wp.ones(3, dtype=float, device=device)
+    wp.launch(_reduce_truncations, dim=values.size, inputs=[values], outputs=[result], device=device)
+    expected = np.array([0.0, tiny, 1.0], dtype=np.float32)
+    np.testing.assert_array_equal(result.numpy().view(np.uint32), expected.view(np.uint32))
 
 
 @wp.kernel
