@@ -56,6 +56,25 @@ class TestMeshCache(unittest.TestCase):
         copied.texture_transform = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
         self.assertEqual(hash(copied), hash(mesh))
 
+    def test_vertex_attributes_follow_vertex_count(self):
+        """Keep normals and UVs only while they still describe one entry per vertex."""
+        vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0.2, 0.2, 0.2]], dtype=np.float32)
+        indices = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+        mesh = Mesh(vertices, indices, normals=vertices, uvs=vertices[:, :2], compute_inertia=False)
+
+        scaled = mesh.copy(vertices=mesh.vertices * 2.0)
+        np.testing.assert_array_equal(scaled.normals, mesh.normals)
+        np.testing.assert_array_equal(scaled.uvs, mesh.uvs)
+
+        # Dropping the interior vertex, as a convex hull does, invalidates the per-vertex data.
+        hull = mesh.copy(vertices=vertices[:4], indices=indices)
+        self.assertIsNone(hull.normals)
+        self.assertIsNone(hull.uvs)
+
+        mesh.vertices = vertices[:4]
+        self.assertIsNone(mesh.normals)
+        self.assertIsNone(mesh.uvs)
+
     def test_render_hash_tracks_vertex_attributes(self):
         """Refresh visual identity after normal or UV edits without changing physics."""
         mesh = Mesh(
