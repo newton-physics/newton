@@ -2029,6 +2029,19 @@ add_contact_example_test(
 
 
 class TestMultiphysicsExamples(NewtonTestCase):
+    def test_parcel_belt_material(self):
+        """The massless belt deck inherits the configured impact stiffness and damping."""
+        from newton.examples.multiphysics import example_parcel_sorting_conveyor as conveyor  # noqa: PLC0415
+
+        builder = newton.ModelBuilder()
+        builder.default_shape_cfg.ke = 1.0e5
+        builder.default_shape_cfg.kd = 700.0
+        sections = [conveyor._straight_section(x, 0.0, conveyor.LOW_Z, 1) for x in (0.0, 1.0)]
+        conveyor._add_belt(builder, [], "return", sections, conveyor.BELT_SPEED, guard_sides=())
+        np.testing.assert_array_equal(builder.shape_material_ke, [1.0e5])
+        np.testing.assert_array_equal(builder.shape_material_kd, [700.0])
+        np.testing.assert_array_equal(builder.body_mass, [0.0])
+
     def test_parcel_gate_routing(self):
         """A parcel routed to the second gate passes the first while the second opens."""
         from newton.examples.multiphysics import example_parcel_sorting_conveyor as conveyor  # noqa: PLC0415

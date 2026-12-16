@@ -194,7 +194,8 @@ def _add_belt(
     body = builder.add_link(xform=xform, is_kinematic=True, label=label)
     belts.append((sections, radius))
     local = sections - origin
-    cfg = newton.ModelBuilder.ShapeConfig(density=0.0)
+    cfg = builder.default_shape_cfg.copy()
+    cfg.density = 0.0
     for start, end in pairwise(local):
         builder.add_shape_convex_hull(body, mesh=_deck_panel(start, end), color=BELT_COLOR, cfg=cfg)
     for edge in guard_sides:
