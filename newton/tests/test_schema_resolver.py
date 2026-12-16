@@ -355,6 +355,50 @@ class TestSchemaResolver(unittest.TestCase):
         expected["solver:value"] = 12.0
         self.assertEqual(resolver.collect_prim_attrs(instance), expected)
 
+    def test_collect_custom_attributes_requires_owning_api(self):
+        """Filter owned custom attributes in both lookup and collection."""
+
+        class Resolver(SchemaResolver):
+            name = "custom"
+            mapping: ClassVar = {
+                PrimType.SHAPE: {
+                    "margin": SchemaResolver.SchemaAttribute("custom:margin", owning_schema="MyAPI"),
+                    "derived": SchemaResolver.SchemaAttribute(
+                        "outside:left", attribute_names=("outside:left", "outside:right"), owning_schema="MyAPI"
+                    ),
+                    "alternate": SchemaResolver.SchemaAttribute("outside:right", owning_schema="OtherAPI"),
+                    "owned_legacy": SchemaResolver.SchemaAttribute("outside:legacy", owning_schema="OtherAPI"),
+                    "legacy": SchemaResolver.SchemaAttribute("outside:legacy"),
+                }
+            }
+
+        stage = Usd.Stage.CreateInMemory()
+        prim = stage.DefinePrim("/Shape")
+        values = {"custom:margin": 0.125, "outside:left": 1.0, "outside:right": 2.0, "outside:legacy": 3.0}
+        for name, value in values.items():
+            prim.CreateAttribute(name, Sdf.ValueTypeNames.Float).Set(value)
+
+        resolver = Resolver()
+        manager = SchemaResolverManager([resolver])
+        with self.assertLogs("newton", level="WARNING") as logs:
+            self.assertIsNone(resolver.get_value(prim, PrimType.SHAPE, "margin"))
+            manager.collect_prim_attrs(prim)
+        self.assertEqual(manager.schema_attrs["custom"]["/Shape"], {"outside:legacy": 3.0})
+        self.assertCountEqual(
+            [record.args for record in logs.records],
+            [
+                ("custom:margin", "MyAPI"),
+                ("outside:left", "MyAPI"),
+                ("outside:right", "MyAPI"),
+                ("outside:right", "OtherAPI"),
+            ],
+        )
+
+        prim.AddAppliedSchema("MyAPI")
+        with self.assertNoLogs("newton", level="WARNING"):
+            self.assertEqual(resolver.get_value(prim, PrimType.SHAPE, "margin"), 0.125)
+            self.assertEqual(resolver.collect_prim_attrs(prim), values)
+
     def test_collect_sparse_attributes_avoids_missing_name_probes(self):
         """Bound USD attribute lookups by authored data rather than the schema's possible names."""
 

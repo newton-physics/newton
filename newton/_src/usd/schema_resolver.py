@@ -60,7 +60,7 @@ class SchemaResolver:
             usd_value_transformer: Optional function to transform the raw value into the format expected by Newton.
             usd_value_getter: Optional function (prim) -> value used instead of reading a single attribute (e.g. to compute gap from contactOffset - restOffset).
             attribute_names: When set, names used for collect_prim_attrs; otherwise [name] is used.
-            owning_schema: Applied API schema required to read this attribute, if any.
+            owning_schema: Applied API schema required for lookup and collection, if any.
         """
 
         name: str
@@ -87,8 +87,8 @@ class SchemaResolver:
     deformable_attr_namespaces: ClassVar[list[str]] = []
 
     def __init__(self) -> None:
-        # Precompute the full set of USD attribute names referenced by this resolver's mapping.
-        names: set[str] = set()
+        # Index attributes by name so collection only checks authored values.
+        self._attribute_specs: dict[str, list[SchemaResolver.SchemaAttribute]] = {}
         try:
             mapping_items = self.mapping.items()
         except AttributeError:
@@ -99,25 +99,15 @@ class SchemaResolver:
             except AttributeError:
                 continue
             for _var, spec in var_items:
-                if spec.attribute_names:
-                    names.update(spec.attribute_names)
-                else:
-                    names.add(spec.name)
-        self._solver_attributes = frozenset(names)
+                for name in spec.attribute_names or (spec.name,):
+                    self._attribute_specs.setdefault(name, []).append(spec)
         self._reported_missing_schemas: set[tuple[str, str]] = set()
 
-    def _has_owning_schema(self, prim: Usd.Prim, spec: SchemaAttribute) -> bool:
-        schema = spec.owning_schema
-        if schema is None or usd.has_applied_api_schema(prim, schema):
-            return True
-
-        key = (spec.name, schema)
+    def _warn_missing_schema(self, name: str, schema: str) -> None:
+        key = (name, schema)
         if key not in self._reported_missing_schemas:
-            attr = prim.GetAttribute(spec.name)
-            if attr and attr.HasAuthoredValue():
-                self._reported_missing_schemas.add(key)
-                logger.warning("Ignoring USD attribute '%s' because %s is not applied to the prim.", spec.name, schema)
-        return False
+            self._reported_missing_schemas.add(key)
+            logger.warning("Ignoring USD attribute '%s' because %s is not applied to the prim.", name, schema)
 
     def get_value(self, prim: Usd.Prim, prim_type: PrimType, key: str) -> Any | None:
         """Get an authored value for a resolver key.
@@ -134,7 +124,11 @@ class SchemaResolver:
             return None
         spec = self.mapping.get(prim_type, {}).get(key)
         if spec is not None:
-            if not self._has_owning_schema(prim, spec):
+            if spec.owning_schema is not None and not usd.has_applied_api_schema(prim, spec.owning_schema):
+                for name in spec.attribute_names or (spec.name,):
+                    attr = prim.GetAttribute(name)
+                    if attr and attr.HasAuthoredValue():
+                        self._warn_missing_schema(name, spec.owning_schema)
                 return None
             if spec.usd_value_getter is not None:
                 v = spec.usd_value_getter(prim)
@@ -165,11 +159,21 @@ class SchemaResolver:
         for attr in prim.GetAuthoredAttributes():
             name = attr.GetName()
             in_namespace = name.startswith(prefixes)
-            if (in_namespace or name in self._solver_attributes) and attr.HasAuthoredValue():
-                value = attr.Get()
-                # Namespaced time-sampled attributes retain their missing default value.
-                if value is not None or in_namespace:
-                    out[name] = value
+            specs = self._attribute_specs.get(name)
+            if not (in_namespace or specs) or not attr.HasAuthoredValue():
+                continue
+            # A raw attribute can be collected if any of its mappings applies.
+            if specs and not any(
+                spec.owning_schema is None or usd.has_applied_api_schema(prim, spec.owning_schema) for spec in specs
+            ):
+                for spec in specs:
+                    if spec.owning_schema is not None:
+                        self._warn_missing_schema(name, spec.owning_schema)
+                continue
+            value = attr.Get()
+            # Namespaced time-sampled attributes retain their missing default value.
+            if value is not None or in_namespace:
+                out[name] = value
         return out
 
     def validate_custom_attributes(self, builder: ModelBuilder) -> None:
