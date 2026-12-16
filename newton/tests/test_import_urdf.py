@@ -729,6 +729,44 @@ class TestImportUrdfBasic(unittest.TestCase):
         self.assertAlmostEqual(shape_scale[0], 0.5)  # radius
         self.assertAlmostEqual(shape_scale[1], 1.0)  # half_height (length/2)
 
+    def test_capsule_length_attribute(self):
+        """Capsules use URDF `length` (cylindrical section, excluding caps), falling back to `height`."""
+        urdf_content = """
+<robot name="capsule_length_test" version="1.1">
+    <link name="length_only">
+        <collision>
+            <geometry>
+                <capsule radius="0.05" length="0.25"/>
+            </geometry>
+        </collision>
+    </link>
+    <link name="height_only">
+        <collision>
+            <geometry>
+                <capsule radius="0.05" height="2.0"/>
+            </geometry>
+        </collision>
+    </link>
+    <link name="length_precedence">
+        <collision>
+            <geometry>
+                <capsule radius="0.05" length="0.25" height="2.0"/>
+            </geometry>
+        </collision>
+    </link>
+</robot>
+"""
+        builder = newton.ModelBuilder()
+        builder.add_urdf(urdf_content)
+
+        self.assertEqual(builder.shape_type[0], GeoType.CAPSULE)
+        self.assertAlmostEqual(builder.shape_scale[0][0], 0.05)
+        self.assertAlmostEqual(builder.shape_scale[0][1], 0.125)
+        # height fallback
+        self.assertAlmostEqual(builder.shape_scale[1][1], 1.0)
+        # length takes precedence over height
+        self.assertAlmostEqual(builder.shape_scale[2][1], 0.125)
+
     def test_self_collision_filtering_parameterized(self):
         for self_collisions in [False, True]:
             with self.subTest(enable_self_collisions=self_collisions):
@@ -1158,8 +1196,9 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
     </link>
 </robot>
 """
+        xform = wp.transform(wp.vec3(1.0, -2.0, 3.0), wp.quat_rpy(0.2, -0.3, 0.4))
         builder = newton.ModelBuilder()
-        parse_urdf(urdf_content, builder, floating=True, up_axis="Z")
+        parse_urdf(urdf_content, builder, floating=True, xform=xform, up_axis="Z")
         model = builder.finalize()
 
         # Verify the model has a free joint
@@ -1167,6 +1206,9 @@ class TestImportUrdfBaseJoints(unittest.TestCase):
         joint_type = model.joint_type.numpy()[0]
         self.assertEqual(joint_type, newton.JointType.FREE)
         self.assertEqual(builder.joint_label[0], "test_floating/floating_base")
+
+        assert_np_equal(model.joint_q.numpy(), np.array(xform), tol=1.0e-6)
+        assert_np_equal(model.control().joint_target_q.numpy(), np.array(xform), tol=1.0e-6)
 
     def test_floating_false_creates_fixed_joint(self):
         """Test that floating=False creates a fixed joint for the root body."""
@@ -2329,8 +2371,9 @@ class TestMimicConstraints(unittest.TestCase):
         """Scale a flattened chain for its follower and reference coordinates."""
         cases = (
             ("prismatic", "prismatic", (1.0, 6.0)),
-            ("revolute", "prismatic", (1.0, 12.0)),
+            ("continuous", "prismatic", (1.0, 12.0)),
             ("prismatic", "revolute", (0.5, 3.0)),
+            ("planar", "planar", (1.0, 6.0)),
         )
         for reference_type, follower_type, expected in cases:
             with self.subTest(reference_type=reference_type, follower_type=follower_type):
@@ -2409,7 +2452,6 @@ class TestMimicConstraints(unittest.TestCase):
         leader_idx = model.joint_label.index("mimic_test/leader_joint")
         follower_idx = model.joint_label.index("mimic_test/follower_joint")
 
-        self.assertEqual(model.constraint_mimic_count, 0)
         self.assertEqual(model.joint_mimic_joint.numpy()[follower_idx], leader_idx)
         np.testing.assert_allclose(model.joint_mimic_coeffs.numpy()[follower_idx], (0.5, 2.0))
 
@@ -2481,7 +2523,6 @@ class TestMimicConstraints(unittest.TestCase):
             builder.add_urdf(urdf, joint_ordering=None)
 
         # No mimic relationship should be created because the follower joint was skipped.
-        self.assertEqual(len(builder.constraint_mimic_joint0), 0)
         self.assertTrue(all(reference == -1 for reference in builder.joint_mimic_joint))
 
 

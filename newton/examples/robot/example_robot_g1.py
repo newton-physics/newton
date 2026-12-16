@@ -79,11 +79,11 @@ class Example:
         g1.approximate_meshes("bounding_box")
 
         builder = newton.ModelBuilder()
-        builder.replicate(g1, self.world_count)
-
         builder.default_shape_cfg.ke = 1.0e3
         builder.default_shape_cfg.kd = 2.0e2
         builder.add_ground_plane()
+
+        builder.replicate(g1, self.world_count)
 
         self.model = builder.finalize()
         use_mujoco_contacts = self.solver_type == "mujoco" and args.use_mujoco_contacts
@@ -91,8 +91,6 @@ class Example:
             solver_config = newton.solvers.SolverKamino.Config.from_model(
                 self.model, dynamics_solver="scc", sparse_dynamics=True, sparse_jacobian=True
             )
-            # Preserve foot support when nearly touching contacts cross zero separation.
-            solver_config.dynamics.cull_speculative_contacts = False
             solver_config.scc.max_alternating_iterations = 8
             solver_config.scc.bilateral_solve_interval = 8
             solver_config.scc.bilateral_solver_type = args.bilateral_solver_type or "LLTBRCM"

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import gc
 import unittest
 import warnings
@@ -12,7 +13,7 @@ import warp as wp
 from newton import Axis, Mesh, Model, ModelBuilder, NewtonDeprecationWarning, NewtonWarning, Rod
 from newton._src.geometry.contact_reduction import NUM_VOXEL_DEPTH_SLOTS, compute_voxel_resolution_from_aabb
 from newton._src.sim.builder import _ARRAY_BACKED_ATTRIBUTE_DTYPES, _materialize_array_backed_list
-from newton.actuators import BatteryConstantResistance, DriveOutputSpace, DrivePD, MotorDC
+from newton.actuators import ActuatorControlPD, MotorDC, OutputSpace, PowerSupplyDCSource
 from newton.tests.unittest_utils import HOST_TRANSFORMS_BIT_EXACT, add_function_test, get_test_devices
 from newton.utils import compute_world_offsets
 
@@ -23,7 +24,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         source = self._make_source()
 
         def previous_actuator(values, context):
-            entries = context["destination_builder"].actuator_entries
+            entries = context["destination_builder"]._actuator_entries
             return [sum(len(entry.indices) for entry in entries.values()) - 1] * len(values)
 
         source.add_custom_attribute(
@@ -111,9 +112,6 @@ class TestModelBuilderReplicate(unittest.TestCase):
         )
         builder.add_shape_box(body=fixed, hx=0.1, hy=0.1, hz=0.1, label="fixed_shape")
         builder.add_shape_collision_filter_pair(root_shape, child_shape)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            builder.add_constraint_mimic(child_joint, root_joint, coef0=0.25, coef1=-1.0, label="mimic")
 
         builder.add_custom_frequency(ModelBuilder.CustomFrequency(name="thing", namespace="test"))
         builder.add_custom_attribute(
@@ -138,7 +136,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         )
         builder.add_custom_values(**{"test:ref_body": child, "test:world": -1})
         builder.add_actuator(
-            DrivePD,
+            ActuatorControlPD,
             index=builder.joint_qd_start[child_joint],
             pos_index=builder.joint_q_start[child_joint],
             kp=100.0,
@@ -172,7 +170,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
             "_raw_array_access_active",
             "_array_backed_attributes",
             "_shape_collision_filter_pairs",
-            "actuator_entries",
+            "_actuator_entries",
             "custom_attributes",
         )
         for name in sorted(set(vars(expected)) | set(vars(actual))):
@@ -207,10 +205,10 @@ class TestModelBuilderReplicate(unittest.TestCase):
         for name, expected_attr in expected.custom_attributes.items():
             self.assertEqual(expected_attr.values, actual.custom_attributes[name].values)
 
-        self.assertEqual(set(expected.actuator_entries), set(actual.actuator_entries))
-        for key, expected_entry in expected.actuator_entries.items():
-            actual_entry = actual.actuator_entries[key]
-            for field in ("indices", "pos_indices", "drive_args", "input_processor_args", "clamping_args"):
+        self.assertEqual(set(expected._actuator_entries), set(actual._actuator_entries))
+        for key, expected_entry in expected._actuator_entries.items():
+            actual_entry = actual._actuator_entries[key]
+            for field in ("indices", "pos_indices", "drive_args", "command_interface_args", "clamping_args"):
                 self.assertEqual(getattr(expected_entry, field), getattr(actual_entry, field))
 
     def test_finalize_shape_arrays_mixed_geometries_and_empty(self):
@@ -684,6 +682,70 @@ class TestModelBuilderReplicate(unittest.TestCase):
 
         with mock.patch.object(builder, "add_world", side_effect=AssertionError("unexpected scalar merge")):
             builder.replicate(source, 2)
+
+    def test_world_parent_filters_across_copies(self):
+        """Filter a copied root against existing static shapes and vice versa, without restoring edited pairs."""
+        # Copied fixed roots should avoid existing planes but still collide with their own explicitly unfiltered plane.
+        source = ModelBuilder()
+        root = source.add_link()
+        source.add_articulation([source.add_joint_fixed(-1, root)])
+        source.add_shape_sphere(root, radius=0.1)
+        source.add_ground_plane()
+        source.shape_collision_filter_pairs.clear()  # Keep this copy's own root and plane colliding.
+
+        for separate in (True, False):
+            with self.subTest(separate=separate):
+                scene = ModelBuilder()
+                scene.add_ground_plane()
+                scene.replicate(source, 2, separate_worlds=separate)
+                expected = [(0, 1), (0, 3)]
+                if not separate:
+                    expected += [(2, 3), (1, 4)]  # Each root also filters the *other* copy's plane.
+                pairs = scene.shape_collision_filter_pairs
+                self.assertCountEqual(pairs, expected)
+                contacts = [(1, 2), (3, 4)] if separate else [(1, 2), (1, 3), (3, 4)]
+                self.assertCountEqual(map(tuple, scene.finalize(device="cpu").shape_contact_pairs.numpy()), contacts)
+
+                # A copied plane in the global scope sees both existing roots.
+                floor = ModelBuilder()
+                floor.add_ground_plane()
+                scene.add_builder(floor)
+                self.assertCountEqual(pairs, [*expected, (1, 5), (3, 5)])
+                late = ModelBuilder()
+                late.replicate(source, 2, separate_worlds=separate)
+                # Copy into compact storage before reading the public pair list, unlike `scene` above.
+                self.assertNotIsInstance(late._shape_collision_filter_pairs, list)
+                late.add_builder(floor)
+                late.add_ground_plane()
+                self.assertCountEqual(
+                    map(tuple, late.finalize(device="cpu").shape_contact_pairs.numpy()),
+                    [(a - 1, b - 1) for a, b in contacts],
+                )
+
+    def test_flatten_world_parent_filters(self):
+        """Add newly applicable exclusions when a multi-world source is copied into a single world."""
+        # Copying into one world should filter the root against the plane that was in a different source world.
+        source = ModelBuilder()
+        source.begin_world()
+        source.add_ground_plane()
+        source.end_world()
+        source.begin_world()
+        root = source.add_link()
+        source.add_articulation([source.add_joint_revolute(-1, root, collision_filter_parent=True)])
+        source.add_shape_sphere(root, radius=0.1)
+        source.add_shape_sphere(root, radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_filter_parent=False))
+        source.end_world()
+        self.assertEqual(source.shape_collision_filter_pairs, [])
+        for authored in ([[1, 2]], [[1, 2], [1, 0]]):
+            with self.subTest(authored=authored):
+                source.shape_collision_filter_pairs = authored
+                scene = ModelBuilder()
+                scene.add_world(source)
+                scene.replicate(source, 2)
+                expected = [(a + start, b + start) for start in (0, 3, 6) for a, b in ((0, 1), (1, 2))]
+                self.assertCountEqual([tuple(sorted(p)) for p in scene.shape_collision_filter_pairs], expected)
+                model = scene.finalize(device="cpu")
+                self.assertCountEqual(map(tuple, model.shape_contact_pairs.numpy()), [(0, 2), (3, 5), (6, 8)])
 
     def test_replicated_worlds_cache_contact_pairs_without_filters(self):
         """Reuse one contact-pair template when replicated worlds have no filters."""
@@ -1327,27 +1389,25 @@ class TestModelBuilderReplicate(unittest.TestCase):
                 scalar_dtype = getattr(warp_dtype, "_wp_scalar_type_", warp_dtype)
                 self.assertIsNotNone(wp.dtype_to_numpy(scalar_dtype))
 
-    def test_battery_after_builder_without_batteries(self):
-        """Batteries work after merging a builder whose actuators predate any battery."""
+    def test_power_supply_after_builder_without_power_supplies(self):
+        """Power supplies work after merging a builder whose actuators predate any power supply."""
 
-        def robot(with_battery: bool) -> ModelBuilder:
+        def robot(with_power_supply: bool) -> ModelBuilder:
             builder = ModelBuilder()
             link = builder.add_link()
             joint = builder.add_joint_revolute(parent=-1, child=link, axis=Axis.Z)
             builder.add_articulation([joint])
             dof = builder.joint_qd_start[joint]
-            if with_battery:
+            if with_power_supply:
                 actuator = builder.add_actuator(
-                    DrivePD,
-                    output_space=DriveOutputSpace.DUTY,
+                    ActuatorControlPD,
+                    output_space=OutputSpace.DUTY,
                     index=dof,
-                    motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "vin": 12.0, "supply_from_battery": True}),
+                    motor=(MotorDC, {"kt": 1.0, "resistance": 1.0, "supply_voltage": 12.0, "use_power_supply": True}),
                 )
-                builder.add_battery(
-                    BatteryConstantResistance, [actuator], nominal_voltage=12.0, resistance=0.5, min_voltage=9.0
-                )
+                builder.add_power_supply(PowerSupplyDCSource, [actuator], nominal_voltage=12.0, resistance=0.5)
             else:
-                builder.add_actuator(DrivePD, index=dof, kp=1.0)
+                builder.add_actuator(ActuatorControlPD, index=dof, kp=1.0)
             return builder
 
         builder = ModelBuilder()
@@ -1356,14 +1416,175 @@ class TestModelBuilderReplicate(unittest.TestCase):
         builder.add_world(robot(True))
         model = builder.finalize()
 
-        (batteries,) = model.batteries
-        np.testing.assert_array_equal(batteries.actuators.numpy(), [1, 2])
-        np.testing.assert_array_equal(batteries.actuator_start.numpy(), [0, 1, 2])
-        np.testing.assert_array_equal(batteries.world.numpy(), [1, 2])
+        (supplies,) = model.power_supplies
+        np.testing.assert_array_equal(supplies.loads.numpy(), [1, 2])
+        np.testing.assert_array_equal(supplies.load_start.numpy(), [0, 1, 2])
+        np.testing.assert_array_equal(supplies.world.numpy(), [1, 2])
+
+    @staticmethod
+    def _make_custom_value_builders() -> tuple[ModelBuilder, ModelBuilder]:
+        """Return a three-body source with sparse string and vector body values, and a destination.
+
+        The destination declares the same attributes and has one body without values.
+        """
+
+        def declare(builder: ModelBuilder) -> None:
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="name", frequency=Model.AttributeFrequency.BODY, dtype=str, default="", namespace="test"
+                )
+            )
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="offset", frequency=Model.AttributeFrequency.BODY, dtype=wp.vec3, namespace="test"
+                )
+            )
+
+        source = ModelBuilder()
+        declare(source)
+        source.add_body(custom_attributes={"test:name": "a", "test:offset": wp.vec3(1.0, 2.0, 3.0)})
+        source.add_body()  # leaves both attributes at their defaults
+        source.add_body(custom_attributes={"test:name": "c/d-e", "test:offset": wp.vec3(4.0, 5.0, 6.0)})
+
+        destination = ModelBuilder()
+        declare(destination)
+        destination.add_body()
+        return source, destination
+
+    def test_replicated_custom_attribute_rows_finalize_without_materializing(self):
+        """Replicated custom attribute rows reach finalize without a per-row values dict."""
+        source, scene = self._make_custom_value_builders()
+        scene.replicate(source, 3)
+
+        name_attr = scene.custom_attributes["test:name"]
+        offset_attr = scene.custom_attributes["test:offset"]
+        self.assertIn("_deferred_values", name_attr.__dict__)
+        self.assertIn("_deferred_values", offset_attr.__dict__)
+
+        model = scene.finalize(device="cpu")
+
+        self.assertIn("_deferred_values", name_attr.__dict__)
+        self.assertIn("_deferred_values", offset_attr.__dict__)
+        self.assertEqual(model.test.name, [""] + ["a", "", "c/d-e"] * 3)
+        expected_offsets = np.zeros((10, 3), dtype=np.float32)
+        expected_offsets[1::3] = (1.0, 2.0, 3.0)
+        expected_offsets[3::3] = (4.0, 5.0, 6.0)
+        np.testing.assert_array_equal(model.test.offset.numpy(), expected_offsets)
+
+        # Reading values writes the rows in the order sequential merging inserts them.
+        self.assertEqual(
+            list(name_attr.values.items()),
+            [(1, "a"), (3, "c/d-e"), (4, "a"), (6, "c/d-e"), (7, "a"), (9, "c/d-e")],
+        )
+        self.assertNotIn("_deferred_values", name_attr.__dict__)
+        self.assertEqual(scene.finalize(device="cpu").test.name, model.test.name)
+
+    def test_replication_into_new_custom_attribute_defers_rows(self):
+        """Replication defers rows of attributes it declares on the destination."""
+        source, _ = self._make_custom_value_builders()
+        scene = ModelBuilder()
+        scene.replicate(source, 2)
+
+        name_attr = scene.custom_attributes["test:name"]
+        self.assertIn("_deferred_values", name_attr.__dict__)
+        self.assertEqual(scene.finalize(device="cpu").test.name, ["a", "", "c/d-e"] * 2)
+        self.assertEqual(name_attr.values, {0: "a", 2: "c/d-e", 3: "a", 5: "c/d-e"})
+
+    def test_custom_attribute_writes_after_replication_override_deferred_rows(self):
+        """Writes after replication override deferred rows, as with eagerly merged values."""
+        source, scene = self._make_custom_value_builders()
+        scene.replicate(source, 2)
+        scene.replicate(source, 2)
+        name_attr = scene.custom_attributes["test:name"]
+        shallow_copy = copy.copy(name_attr)
+
+        scene.add_body(custom_attributes={"test:name": "post"})
+        name_attr.values[3] = "override"
+
+        self.assertEqual(
+            scene.finalize(device="cpu").test.name,
+            ["", "a", "", "override"] + ["a", "", "c/d-e"] * 3 + ["post"],
+        )
+        # Shallow copies keep sharing one values dict.
+        self.assertIs(shallow_copy.values, name_attr.values)
+
+    def test_custom_attribute_values_read_before_replication_stay_current(self):
+        """Values dicts and shallow copies taken before replication see the replicated rows."""
+        source, scene = self._make_custom_value_builders()
+        name_attr = scene.custom_attributes["test:name"]
+        offset_attr = scene.custom_attributes["test:offset"]
+        name_values = name_attr.values
+        offset_copy = copy.copy(offset_attr)
+
+        scene.replicate(source, 2)
+
+        self.assertEqual(name_values, {1: "a", 3: "c/d-e", 4: "a", 6: "c/d-e"})
+        name_values[4] = "override"
+        self.assertEqual(scene.finalize(device="cpu").test.name, ["", "a", "", "c/d-e", "override", "", "c/d-e"])
+        self.assertEqual(sorted(offset_copy.values), [1, 3, 4, 6])
+        self.assertIs(offset_copy.values, offset_attr.values)
+
+    def test_custom_attribute_assignment_replaces_deferred_rows(self):
+        """Assigning or deleting values replaces rows still deferred from replication."""
+        source, scene = self._make_custom_value_builders()
+        scene.replicate(source, 2)
+        name_attr = scene.custom_attributes["test:name"]
+        offset_attr = scene.custom_attributes["test:offset"]
+        self.assertIn("_deferred_values", name_attr.__dict__)
+
+        name_attr.values = {2: "only"}
+        del offset_attr.values
+
+        model = scene.finalize(device="cpu")
+        self.assertEqual(model.test.name, ["", "", "only", "", "", "", ""])
+        np.testing.assert_array_equal(model.test.offset.numpy(), np.zeros((7, 3), dtype=np.float32))
+        self.assertEqual(name_attr.values, {2: "only"})
+        self.assertIsNone(offset_attr.values)
+
+        del name_attr.values
+        self.assertIsNone(name_attr.values)
+        self.assertEqual(scene.finalize(device="cpu").test.name, [""] * 7)
+
+    def test_reading_custom_attribute_values_keeps_finalize_result(self):
+        """Merging deferred blocks of different row types on read does not change finalize()."""
+
+        def source(value):
+            builder = ModelBuilder()
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name="half", frequency=Model.AttributeFrequency.BODY, dtype=wp.vec2h, namespace="test"
+                )
+            )
+            builder.add_body(custom_attributes={"test:half": value})
+            return builder
+
+        scene = ModelBuilder()
+        scene.replicate(source(wp.vec2h(1.0, 2.0)), 2)
+        scene.replicate(source([3.0, 4.0]), 2)
+        attr = scene.custom_attributes["test:half"]
+        expected = [[1.0, 2.0], [1.0, 2.0], [3.0, 4.0], [3.0, 4.0]]
+
+        self.assertIn("_deferred_values", attr.__dict__)
+        np.testing.assert_array_equal(scene.finalize(device="cpu").test.half.numpy(), expected)
+        self.assertEqual(len(attr.values), 4)
+        np.testing.assert_array_equal(scene.finalize(device="cpu").test.half.numpy(), expected)
+
+    def test_custom_attribute_assign_then_delete_discards_deferred_rows(self):
+        """Deleting assigned values does not bring back rows deferred before the assignment."""
+        source, scene = self._make_custom_value_builders()
+        scene.replicate(source, 2)
+        name_attr = scene.custom_attributes["test:name"]
+        self.assertIn("_deferred_values", name_attr.__dict__)
+
+        name_attr.values = {2: "only"}
+        del name_attr.values
+
+        self.assertIsNone(name_attr.values)
+        self.assertEqual(scene.finalize(device="cpu").test.name, [""] * 7)
 
 
 @wp.kernel
-def count_mesh_aabb_hits_kernel(mesh_ids: wp.array[wp.uint64], hits: wp.array[wp.int32]):
+def count_mesh_aabb_hits_kernel(mesh_ids: wp.array[wp.handle], hits: wp.array[wp.int32]):
     query = wp.mesh_query_aabb(mesh_ids[0], wp.vec3(-2.0, -2.0, -2.0), wp.vec3(2.0, 2.0, 2.0))
     face = wp.int32(0)
     while wp.mesh_query_aabb_next(query, face):
@@ -1549,8 +1770,9 @@ class TestModelBuilderReplicateLabelPrefixes(unittest.TestCase):
                     dtype=wp.int32,
                     frequency=Model.AttributeFrequency.SHAPE,
                     namespace="mujoco",
+                    references="shape",
                     default=-1,
-                    values={s0: 7, 1: -1},
+                    values={s0: s0, 1: -1},
                 )
             )
             src.add_custom_values(

@@ -69,7 +69,6 @@ VBD_DEBUG_PRINTING_OPTIONS = {
 
 NUM_THREADS_PER_COLLISION_PRIMITIVE = 4
 TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE = 16
-TILE_SIZE_SELF_CONTACT_SOLVE = 8
 
 
 @wp.func_native(
@@ -449,9 +448,6 @@ def _evaluate_membrane_from_vertices(
         f1_dot_f1 = wp.dot(f1, f1)
         f0_dot_f1 = wp.dot(f0, f1)
 
-        # Keep the anchor gather next to its only use. Hoisting it lets the CUDA
-        # backend contract these terms differently per tiled kernel variant (seen
-        # on sm_89), breaking the packed tile's bit-for-bit match with the legacy tile.
         x0_prev = pos_anchor[v0]
         x01_prev = pos_anchor[v1] - x0_prev
         x02_prev = pos_anchor[v2] - x0_prev
@@ -767,7 +763,6 @@ def damp_collision(
     collision_normal: wp.vec3,
     collision_damping: float,
     dt: float,
-    contact_damping_bidirectional: bool,
 ):
     """Damp collision with the contact gap rate, not absolute vertex motion.
 
@@ -776,12 +771,9 @@ def damp_collision(
     a rigid motion of the contact pair gives zero. The force acts along the current
     contact normal, the gradient of that distance.
 
-    By default only a closing gap (``gap_rate < 0``) is damped. With
-    ``contact_damping_bidirectional`` the same linear damper and its Hessian also
-    act while the gap opens, so the force resists the relative normal motion in
-    both directions.
+    The force and its Hessian apply only while the gap closes faster than 1e-6 m/s.
     """
-    if gap_rate < -1.0e-6 or (contact_damping_bidirectional and gap_rate > 1.0e-6):
+    if gap_rate < -1.0e-6:
         n_outer = wp.outer(collision_normal, collision_normal)
         damping_force = -collision_damping * gap_rate * b_i * collision_normal
         damping_hessian = (collision_damping / dt) * b_i * b_i * n_outer
@@ -804,7 +796,6 @@ def evaluate_edge_edge_contact_2_vertices(
     friction_epsilon: float,
     dt: float,
     edge_edge_parallel_epsilon: float,
-    contact_damping_bidirectional: bool,
 ):
     r"""
     Returns the edge-edge contact force and hessian, including the friction force.
@@ -903,16 +894,12 @@ def evaluate_edge_edge_contact_2_vertices(
         collision_hessian_0 = collision_hessian * bs[0] * bs[0]
         collision_hessian_1 = collision_hessian * bs[1] * bs[1]
 
-        damping_force, damping_hessian = damp_collision(
-            gap_rate, bs[0], collision_normal, collision_damping, dt, contact_damping_bidirectional
-        )
+        damping_force, damping_hessian = damp_collision(gap_rate, bs[0], collision_normal, collision_damping, dt)
 
         collision_force_0 += damping_force + bs[0] * friction_force
         collision_hessian_0 += damping_hessian + bs[0] * bs[0] * friction_hessian
 
-        damping_force, damping_hessian = damp_collision(
-            gap_rate, bs[1], collision_normal, collision_damping, dt, contact_damping_bidirectional
-        )
+        damping_force, damping_hessian = damp_collision(gap_rate, bs[1], collision_normal, collision_damping, dt)
         collision_force_1 += damping_force + bs[1] * friction_force
         collision_hessian_1 += damping_hessian + bs[1] * bs[1] * friction_hessian
 
@@ -937,7 +924,6 @@ def evaluate_vertex_triangle_collision_force_hessian_4_vertices(
     friction_coefficient: float,
     friction_epsilon: float,
     dt: float,
-    contact_damping_bidirectional: bool,
 ):
     a = pos[tri_indices[tri, 0]]
     b = pos[tri_indices[tri, 1]]
@@ -1010,28 +996,20 @@ def evaluate_vertex_triangle_collision_force_hessian_4_vertices(
         collision_hessian_2 = collision_hessian * bs[2] * bs[2]
         collision_hessian_3 = collision_hessian * bs[3] * bs[3]
 
-        damping_force, damping_hessian = damp_collision(
-            gap_rate, bs[0], collision_normal, collision_damping, dt, contact_damping_bidirectional
-        )
+        damping_force, damping_hessian = damp_collision(gap_rate, bs[0], collision_normal, collision_damping, dt)
 
         collision_force_0 += damping_force + bs[0] * friction_force
         collision_hessian_0 += damping_hessian + bs[0] * bs[0] * friction_hessian
 
-        damping_force, damping_hessian = damp_collision(
-            gap_rate, bs[1], collision_normal, collision_damping, dt, contact_damping_bidirectional
-        )
+        damping_force, damping_hessian = damp_collision(gap_rate, bs[1], collision_normal, collision_damping, dt)
         collision_force_1 += damping_force + bs[1] * friction_force
         collision_hessian_1 += damping_hessian + bs[1] * bs[1] * friction_hessian
 
-        damping_force, damping_hessian = damp_collision(
-            gap_rate, bs[2], collision_normal, collision_damping, dt, contact_damping_bidirectional
-        )
+        damping_force, damping_hessian = damp_collision(gap_rate, bs[2], collision_normal, collision_damping, dt)
         collision_force_2 += damping_force + bs[2] * friction_force
         collision_hessian_2 += damping_hessian + bs[2] * bs[2] * friction_hessian
 
-        damping_force, damping_hessian = damp_collision(
-            gap_rate, bs[3], collision_normal, collision_damping, dt, contact_damping_bidirectional
-        )
+        damping_force, damping_hessian = damp_collision(gap_rate, bs[3], collision_normal, collision_damping, dt)
         collision_force_3 += damping_force + bs[3] * friction_force
         collision_hessian_3 += damping_hessian + bs[3] * bs[3] * friction_hessian
         return (
@@ -1194,7 +1172,6 @@ def accumulate_self_contact_force_and_hessian(
     soft_contact_kd: float,
     friction_mu: float,
     friction_epsilon: float,
-    contact_damping_bidirectional: bool,
     edge_edge_parallel_epsilon: float,
     # outputs: particle force and hessian
     particle_forces: wp.array[wp.vec3],
@@ -1235,7 +1212,6 @@ def accumulate_self_contact_force_and_hessian(
                             friction_epsilon,
                             dt,
                             edge_edge_parallel_epsilon,
-                            contact_damping_bidirectional,
                         )
                     )
 
@@ -1298,7 +1274,6 @@ def accumulate_self_contact_force_and_hessian(
                         friction_mu,
                         friction_epsilon,
                         dt,
-                        contact_damping_bidirectional,
                     )
 
                     if has_contact:
@@ -1468,12 +1443,7 @@ def accumulate_spring_force_and_hessian(
                 wp.atomic_add(particle_hessians, v1, hessian)
 
 
-# Warp 1.18 added the explicit inlining hint.
-_supports_func_inlining = tuple(int(v) for v in wp.__version__.split(".")[:2]) >= (1, 18)
-_inline_vbd_func = wp.func(inline=True) if _supports_func_inlining else wp.func
-
-
-@_inline_vbd_func
+@wp.func(inline=True)
 def _accumulate_membrane(
     particle_index: int,
     dt: float,
@@ -1527,7 +1497,7 @@ def _accumulate_membrane(
     return f, h
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _accumulate_bending(
     particle_index: int,
     dt: float,
@@ -1882,7 +1852,15 @@ def create_edge_edge_division_plane_closest_pt(
     return True, n, d, separation_eps
 
 
-@wp.kernel
+@wp.func
+def _min_truncation_fraction(fractions: wp.array[float], particle: int, t: float):
+    # planar_truncation_t clamps to [0, 1]. Reject NaNs and the identity,
+    # then canonicalize signed zero so ties have identical bits.
+    if t < 1.0:
+        wp.atomic_min(fractions, particle, wp.where(t == 0.0, 0.0, t))
+
+
+@wp.kernel(module="unique", enable_backward=False)
 def apply_planar_truncation_parallel_by_collision(
     # inputs
     pos: wp.array[wp.vec3],
@@ -1946,17 +1924,13 @@ def apply_planar_truncation_parallel_by_collision(
                 # certifies a separator.
                 if valid_plane:
                     t = planar_truncation_t(e1_v1_pos, delta_e1_v1, n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, e1_v1, t)
+                    _min_truncation_fraction(truncation_t_out, e1_v1, t)
                     t = planar_truncation_t(e1_v2_pos, delta_e1_v2, n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, e1_v2, t)
+                    _min_truncation_fraction(truncation_t_out, e1_v2, t)
                     t = planar_truncation_t(e2_v1_pos, delta_e2_v1, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, e2_v1, t)
+                    _min_truncation_fraction(truncation_t_out, e2_v1, t)
                     t = planar_truncation_t(e2_v2_pos, delta_e2_v2, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, e2_v2, t)
+                    _min_truncation_fraction(truncation_t_out, e2_v2, t)
             collision_buffer_counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
 
     # process vertex-triangle collisions
@@ -2003,17 +1977,13 @@ def apply_planar_truncation_parallel_by_collision(
                     t = planar_truncation_t(
                         colliding_particle_pos, colliding_particle_displacement, n, d, gamma, separation_eps
                     )
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, particle_idx, t)
+                    _min_truncation_fraction(truncation_t_out, particle_idx, t)
                     t = planar_truncation_t(t1, delta_t1, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, tri_a, t)
+                    _min_truncation_fraction(truncation_t_out, tri_a, t)
                     t = planar_truncation_t(t2, delta_t2, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, tri_b, t)
+                    _min_truncation_fraction(truncation_t_out, tri_b, t)
                     t = planar_truncation_t(t3, delta_t3, -n, d, gamma, separation_eps)
-                    if t < 1.0:
-                        wp.atomic_min(truncation_t_out, tri_c, t)
+                    _min_truncation_fraction(truncation_t_out, tri_c, t)
 
             collision_buffer_counter += NUM_THREADS_PER_COLLISION_PRIMITIVE
 
@@ -2081,7 +2051,6 @@ def gather_particle_body_contact_force_and_hessian(
     # body-particle contact
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
     particle_radius: wp.array[float],
     body_particle_contact_indices: wp.array[wp.vec3i],
     particle_contact_head: wp.array[int],
@@ -2163,7 +2132,6 @@ def gather_particle_body_contact_force_and_hessian(
                 shape_margin,
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
-                contact_damping_bidirectional,
             )
             force += contact_force
             hessian += contact_hessian
@@ -2192,7 +2160,6 @@ def gather_particle_body_contact_force_and_hessian(
                 shape_margin,
                 dt,
                 rigid_body_particle_contact_use_log_barrier,
-                contact_damping_bidirectional,
             )
             weight = bary[corner]
             force += weight * contact_force
@@ -2216,7 +2183,6 @@ def scatter_particle_body_contact_force_and_hessian(
     # body-particle contact
     friction_epsilon: float,
     rigid_body_particle_contact_use_log_barrier: bool,
-    contact_damping_bidirectional: bool,
     particle_radius: wp.array[float],
     body_particle_contact_indices: wp.array[wp.vec3i],
     body_particle_contact_count: wp.array[int],
@@ -2289,7 +2255,6 @@ def scatter_particle_body_contact_force_and_hessian(
                     shape_margin,
                     dt,
                     rigid_body_particle_contact_use_log_barrier,
-                    contact_damping_bidirectional,
                 )
                 wp.atomic_add(particle_forces, particle_index, contact_force)
                 wp.atomic_add(particle_hessians, particle_index, contact_hessian)
@@ -2326,7 +2291,6 @@ def scatter_particle_body_contact_force_and_hessian(
                     shape_margin,
                     dt,
                     rigid_body_particle_contact_use_log_barrier,
-                    contact_damping_bidirectional,
                 )
                 for i in range(3):
                     corner_index = corners[i]
@@ -2699,7 +2663,7 @@ def make_solve_elasticity_tile(include_triangles: bool, include_tets: bool, two_
     return solve_elasticity_tile_kernel
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_tet_head(
     adjacency: wp.array[wp.int32],
     begin: int,
@@ -2713,7 +2677,7 @@ def _scalar_native_tet_head(
     return entry
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_material(tet_id: int, materials: wp.array2d[float]):
     material = wp.vec3()
     if tet_id >= 0:
@@ -2730,7 +2694,7 @@ class _ScalarTetInputs:
     material: wp.vec3
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_vertices(tet_id: int, indices: wp.array2d[wp.int32]):
     vertices = wp.vec4i()
     if tet_id >= 0:
@@ -2738,7 +2702,7 @@ def _scalar_native_vertices(tet_id: int, indices: wp.array2d[wp.int32]):
     return vertices
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_stage_tet(
     entry: wp.vec2i,
     material: wp.vec3,
@@ -2768,7 +2732,7 @@ class _ScalarTetPoints:
     previous3: wp.vec3
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_stage_points(stencil: _ScalarTetInputs, pos: wp.array[wp.vec3], pos_prev: wp.array[wp.vec3]):
     points = _ScalarTetPoints()
     if stencil.active:
@@ -2784,7 +2748,7 @@ def _scalar_native_stage_points(stencil: _ScalarTetInputs, pos: wp.array[wp.vec3
     return points
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_project_column(
     left: wp.vec3, right: float, diag: wp.vec3, shape: wp.vec3, stiffness: float, volume: float
 ):
@@ -2792,7 +2756,7 @@ def _scalar_native_project_column(
     return entries[0] * shape[0] + entries[1] * shape[1] + entries[2] * shape[2]
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_project_entry(
     left: wp.vec3, right: wp.vec3, diagonal: float, shape: wp.vec3, stiffness: float, volume: float
 ):
@@ -2802,7 +2766,7 @@ def _scalar_native_project_entry(
     return shape[0] * col0 + shape[1] * col1 + shape[2] * col2
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_damping_upper(gradient: wp.vec3):
     dx = gradient[0]
     dy = gradient[1]
@@ -2810,7 +2774,7 @@ def _scalar_native_damping_upper(gradient: wp.vec3):
     return wp.spatial_vector(dx * dx, dx * dy, dx * dz, dy * dy, dy * dz, dz * dz)
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_tet_damping(
     points: _ScalarTetPoints,
     deformation: wp.mat33,
@@ -2882,7 +2846,7 @@ def _scalar_native_tet_damping(
     return force, hessian
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_evaluate_tet(
     points: _ScalarTetPoints,
     v_order: int,
@@ -2994,7 +2958,7 @@ def _scalar_native_evaluate_tet(
     return force, hessian
 
 
-@_inline_vbd_func
+@wp.func(inline=True)
 def _scalar_native_accumulate_elasticity(
     particle_index: int,
     dt: float,
@@ -3097,12 +3061,6 @@ def _scalar_native_accumulate_elasticity(
     return f, h
 
 
-# The staged scalar loop relies on explicit inlining to keep its lookahead inexpensive.
-_accumulate_scalar_elasticity = (
-    _scalar_native_accumulate_elasticity if _supports_func_inlining else accumulate_elasticity_force_and_hessian
-)
-
-
 @wp.kernel(launch_bounds=(256, 1))
 def solve_elasticity(
     dt: float,
@@ -3153,7 +3111,7 @@ def solve_elasticity(
             f[0], f[1], f[2], h[0, 0], h[0, 1], h[0, 2], h[1, 0], h[1, 1], h[1, 2], h[2, 0], h[2, 1], h[2, 2],
         )
 
-    f, h = _accumulate_scalar_elasticity(
+    f, h = _scalar_native_accumulate_elasticity(
         particle_index,
         dt,
         pos_prev,
