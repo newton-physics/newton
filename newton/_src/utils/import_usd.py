@@ -10,6 +10,7 @@ import logging
 import math
 import re
 import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -68,6 +69,7 @@ from .import_usd_deformable_utils import (
     _LOADABLE_VISUAL_TYPE_NAMES_LOWER,
     _DeformableImportContext,
     _scout_deformable_prims,
+    _UnionFind,
 )
 from .import_usd_deformable_visual import _deformable_import_visual
 from .import_usd_deformable_volume import _deformable_import_volume
@@ -2042,105 +2044,51 @@ def parse_usd(
     ]
     authored_articulation_root_paths.sort(key=len, reverse=True)
 
-    if articulation_entries:
-        _parse_articulations(
-            builder,
-            stage,
-            articulation_entries,
-            R=R,
-            xform_cache=xform_cache,
-            body_specs=body_specs,
-            joint_descriptions=joint_descriptions,
-            ignored_body_paths=ignored_body_paths,
-            mjc_equality_connect_or_weld_paths=mjc_equality_connect_or_weld_paths,
-            path_body_map=path_body_map,
-            processed_joints=processed_joints,
-            excluded_articulation_joints=excluded_articulation_joints,
-            articulation_has_self_collision=articulation_has_self_collision,
-            builder_custom_attr_articulation=builder_custom_attr_articulation,
-            incoming_world_xform=incoming_world_xform,
-            override_root_xform=override_root_xform,
-            bodies_follow_joint_ordering=bodies_follow_joint_ordering,
-            joint_ordering=joint_ordering,
-            parent_body=parent_body,
-            floating=floating,
-            base_joint=base_joint,
-            enable_self_collisions=enable_self_collisions,
-            ignore_paths=ignore_paths,
-            legacy_ignore_paths=legacy_ignore_paths,
-            collect_schema_attrs=collect_schema_attrs,
-            verbose=verbose,
-            warn_invalid_desc=warn_invalid_desc,
-            parse_body=parse_body,
-            add_body=add_body,
-            resolve_joint_parent_child=resolve_joint_parent_child,
-            parse_joint=parse_joint,
-            parse_merged_joints=parse_merged_joints,
-            import_attached_cables=import_attached_cables,
-        )
-    no_articulations = UsdPhysics.ObjectType.Articulation not in ret_dict
-    has_joints = any(
-        (
-            not (only_load_enabled_joints and not joint_desc.jointEnabled)
-            and not any(re.match(p, joint_path) for p in ignore_paths)
-            and str(joint_desc.body0) not in ignored_body_paths
-            and str(joint_desc.body1) not in ignored_body_paths
-            and joint_path not in mjc_equality_connect_or_weld_paths
-        )
-        for joint_path, joint_desc in joint_descriptions.items()
-    )
-
-    # insert remaining bodies that were not part of any articulation so far
-    # (root joints for these bodies will be added after mass properties are resolved)
-    for path, rigid_body_desc in body_specs.items():
-        key = str(path)
-        body_id: int = parse_body(  # pyright: ignore[reportAssignmentType]
-            rigid_body_desc,
-            stage.GetPrimAtPath(path),
-            incoming_xform=incoming_world_xform,
-            add_body_to_builder=True,
+    def ignore_joint(joint_path: str) -> bool:
+        joint_desc = joint_descriptions[joint_path]
+        return (
+            (only_load_enabled_joints and not joint_desc.jointEnabled)
+            or any(re.match(pattern, joint_path) for pattern in ignore_paths)
+            or str(joint_desc.body0) in ignored_body_paths
+            or str(joint_desc.body1) in ignored_body_paths
         )
 
-    # Parse orphan joints: joints that exist in the USD but were not included in any articulation.
-    # This can happen when:
-    # 1. No articulations are defined in the USD (no_articulations == True)
-    # 2. A joint connects bodies that are not under any PhysicsArticulationRootAPI
-    orphan_joints_by_body_pair: dict[tuple[str, str], list[str]] = {}
-    for joint_path, joint_desc in joint_descriptions.items():
-        # Earlier passes already own articulation and equality joints.
-        if joint_path in processed_joints:
-            continue
-        if joint_path in mjc_equality_connect_or_weld_paths:
-            if verbose:
-                logger.info("Skipping equality connect/weld joint '%s' from orphan joint parsing", joint_path)
-            continue
+    def collect_orphan_joint_groups(excluded_joints: set[str], *, log_skips: bool = False) -> list[list[str]]:
+        """Find eligible orphan joints and group compound joints by endpoints."""
+        orphan_joints_by_body_pair: dict[tuple[str, str], list[str]] = {}
+        for joint_path, joint_desc in joint_descriptions.items():
+            # Earlier passes already own articulation and equality joints.
+            if joint_path in excluded_joints:
+                continue
+            if joint_path in mjc_equality_connect_or_weld_paths:
+                if log_skips and verbose:
+                    logger.info("Skipping equality connect/weld joint '%s' from orphan joint parsing", joint_path)
+                continue
 
-        # Apply the importer filters before grouping the remaining candidates.
-        if only_load_enabled_joints and not joint_desc.jointEnabled:
-            continue
-        if any(re.match(p, joint_path) for p in ignore_paths):
-            continue
-        if str(joint_desc.body0) in ignored_body_paths or str(joint_desc.body1) in ignored_body_paths:
-            continue
+            # Apply the importer filters before grouping the remaining candidates.
+            if ignore_joint(joint_path):
+                continue
 
-        # Shared endpoints identify joints that may form one compound joint.
-        body_pair = (str(joint_desc.body0), str(joint_desc.body1))
-        orphan_joints_by_body_pair.setdefault(body_pair, []).append(joint_path)
+            # Shared endpoints identify joints that may form one compound joint.
+            body_pair = (str(joint_desc.body0), str(joint_desc.body1))
+            orphan_joints_by_body_pair.setdefault(body_pair, []).append(joint_path)
 
-    # A multi-axis D6 joint may be authored as stacked 1-DOF joints between the same bodies.
-    mergeable_joint_types = {UsdPhysics.ObjectType.RevoluteJoint, UsdPhysics.ObjectType.PrismaticJoint}
-    orphan_joint_groups: list[list[str]] = []
-    for joint_group in orphan_joints_by_body_pair.values():
-        if len(joint_group) > 1 and all(
-            joint_descriptions[joint_path].type in mergeable_joint_types for joint_path in joint_group
-        ):
-            orphan_joint_groups.append(joint_group)
-        else:
-            # Normalize non-mergeable joints to singleton groups for the parsing pass below.
-            orphan_joint_groups.extend([[joint_path] for joint_path in joint_group])
+        # A multi-axis D6 joint may be authored as stacked 1-DOF joints between the same bodies.
+        mergeable_joint_types = {UsdPhysics.ObjectType.RevoluteJoint, UsdPhysics.ObjectType.PrismaticJoint}
+        orphan_joint_groups: list[list[str]] = []
+        for joint_group in orphan_joints_by_body_pair.values():
+            if len(joint_group) > 1 and all(
+                joint_descriptions[joint_path].type in mergeable_joint_types for joint_path in joint_group
+            ):
+                orphan_joint_groups.append(joint_group)
+            else:
+                # Normalize non-mergeable joints to singleton groups for the parsing pass below.
+                orphan_joint_groups.extend([[joint_path] for joint_path in joint_group])
 
-    orphan_joint_ids: list[int] = []
-    for joint_group in orphan_joint_groups:
+        return orphan_joint_groups
+
+    def parse_orphan_joint(joint_group: list[str]) -> int | None:
+        """Parse a standalone joint group without assigning an articulation."""
         # All members of a merged group share these endpoints, so the first is representative.
         joint_path = joint_group[0]
         joint_desc = joint_descriptions[joint_path]
@@ -2178,15 +2126,231 @@ def parse_usd(
                 joint_id = parse_merged_joints(joint_group, incoming_xform=orphan_incoming_xform)
             else:
                 joint_id = parse_joint(joint_desc, incoming_xform=orphan_incoming_xform)
-            if joint_id is not None:
-                orphan_joint_ids.append(joint_id)
+            return joint_id
         except ValueError as exc:
             if verbose:
                 logger.info("Skipping joint group %s: %s", joint_group, exc)
+            return None
+
+    def world_joint_child(joint_path: str) -> str | None:
+        joint_desc = joint_descriptions[joint_path]
+        body0, body1 = str(joint_desc.body0), str(joint_desc.body1)
+        if body0 in ("", "/"):
+            return body1
+        if body1 in ("", "/"):
+            return body0
+        return None
+
+    def mimic_target(joint_prim: Usd.Prim, *relationship_names: str) -> Sdf.Path | None:
+        for name in relationship_names:
+            relationship = joint_prim.GetRelationship(name)
+            targets = relationship.GetTargets() if relationship else []
+            if targets:
+                target = targets[0]
+                return target if target.IsAbsolutePath() else joint_prim.GetPath().GetParentPath().AppendPath(target)
+        return None
+
+    def physx_mimic_targets(joint_prim: Usd.Prim) -> Iterator[tuple[str, Sdf.Path]]:
+        schemas = joint_prim.GetMetadata("apiSchemas")
+        if schemas:
+            for schema in itertools.chain(schemas.prependedItems, schemas.appendedItems, schemas.explicitItems):
+                parts = str(schema).split(":")
+                if parts[0].startswith("PhysxMimicJointAPI") and len(parts) >= 2:
+                    axis = parts[1]
+                    target = mimic_target(joint_prim, f"physxMimicJoint:{axis}:referenceJoint")
+                    if target is not None:
+                        yield axis, target
+
+    def active_mimic_targets(joint_path: str) -> Iterator[str]:
+        joint_prim = stage.GetPrimAtPath(joint_path)
+        if not joint_prim or _has_api_schema(joint_prim, "MjcEqualityJointAPI"):
+            return
+        if usd.has_applied_api_schema(joint_prim, "NewtonMimicAPI"):
+            if joint_prim.HasAPI("NewtonMimicAPI") and usd.get_attribute(
+                joint_prim, "newton:mimicEnabled", default=True
+            ):
+                target = mimic_target(joint_prim, "newton:mimicJoint", "mjc:target")
+                if target is not None:
+                    yield str(target)
+        else:
+            for _, target in physx_mimic_targets(joint_prim):
+                yield str(target)
+
+    # Plan grouping before emitting the joints because each articulation needs a contiguous range.
+    authored_joint_paths: set[str] = set()
+    authored_body_paths: set[str] = set()
+    valid_articulation_entries = []
+    for path, desc in articulation_entries:
+        if not desc.isValid or any(re.match(pattern, str(path)) for pattern in ignore_paths):
+            continue
+        bodies = {str(body) for body in desc.articulatedBodies if str(body) in body_specs}
+        if bodies:
+            authored_joint_paths.update(map(str, desc.articulatedJoints))
+            authored_body_paths.update(bodies)
+            valid_articulation_entries.append((str(path), desc))
+
+    has_orphan_world_joints = any(
+        joint_path not in authored_joint_paths and world_joint_child(joint_path) is not None
+        for joint_path in joint_descriptions
+    )
+    prospective_orphans = collect_orphan_joint_groups(authored_joint_paths) if has_orphan_world_joints else []
+    world_root_groups: dict[str, list[str]] = {}
+    for group in prospective_orphans:
+        child_path = world_joint_child(group[0])
+        if child_path is not None and child_path in body_specs and child_path not in authored_body_paths:
+            world_root_groups.setdefault(child_path, group)
+
+    # Loose chains still require their own explicit articulation roots.
+    world_children = set(world_root_groups)
+    for group in prospective_orphans:
+        if world_joint_child(group[0]) is not None:
+            continue
+        joint_desc = joint_descriptions[group[0]]
+        first_body, second_body = str(joint_desc.body0), str(joint_desc.body1)
+        for body, other in ((first_body, second_body), (second_body, first_body)):
+            if other not in authored_body_paths and other not in world_children:
+                world_root_groups.pop(body, None)
+
+    root_representative = {path: group[0] for group in world_root_groups.values() for path in group}
+    mimic_components = _UnionFind()
+    orphan_mimic_components = _UnionFind()
+    authored_joint_owner: dict[str, str] = {}
+    if root_representative:
+        for owner, desc in valid_articulation_entries:
+            for joint in desc.articulatedJoints:
+                joint_path = str(joint)
+                if (
+                    not joint_descriptions[joint_path].excludeFromArticulation
+                    and joint_path not in mjc_equality_connect_or_weld_paths
+                    and not ignore_joint(joint_path)
+                ):
+                    authored_joint_owner[joint_path] = owner
+        for follower in itertools.chain(root_representative, authored_joint_owner):
+            for leader in active_mimic_targets(follower):
+                if follower in root_representative and leader in root_representative:
+                    orphan_mimic_components.union(root_representative[follower], root_representative[leader])
+                if (follower in root_representative and leader in authored_joint_owner) or (
+                    leader in root_representative
+                ):
+                    mimic_components.union(
+                        root_representative.get(follower, follower), root_representative.get(leader, leader)
+                    )
+    root_groups_by_component: dict[str, list[list[str]]] = {}
+    for group in world_root_groups.values():
+        if group[0] in mimic_components.parent:
+            root_groups_by_component.setdefault(mimic_components.find(group[0]), []).append(group)
+
+    authored_joints_by_component: dict[str, list[str]] = {}
+    for joint_path in authored_joint_owner:
+        if joint_path in mimic_components.parent:
+            authored_joints_by_component.setdefault(mimic_components.find(joint_path), []).append(joint_path)
+    mimic_world_root_ids: set[int] = set()
+
+    def import_mimic_world_roots(articulation_joint_indices: list[int]) -> list[int]:
+        """Emit rootless world joints coupled to this authored component next to its joints."""
+        if not authored_joints_by_component:
+            return []
+        indices = set(articulation_joint_indices)
+        imported: list[int] = []
+        for component, authored_paths in authored_joints_by_component.items():
+            if len({authored_joint_owner[path] for path in authored_paths}) != 1 or not any(
+                path_joint_map.get(path) in indices for path in authored_paths
+            ):
+                continue
+            for group in root_groups_by_component[component]:
+                if group[0] in processed_joints:
+                    continue
+                child_path = world_joint_child(group[0])
+                assert child_path is not None
+                body_desc = body_specs.get(child_path)
+                if child_path in path_body_map or body_desc is None:
+                    continue
+                parse_body(
+                    body_desc,
+                    stage.GetPrimAtPath(child_path),
+                    incoming_xform=incoming_world_xform,
+                    add_body_to_builder=True,
+                )
+                del body_specs[child_path]
+                if (joint_id := parse_orphan_joint(group)) is not None:
+                    processed_joints.update(group)
+                    imported.append(joint_id)
+        mimic_world_root_ids.update(imported)
+        return imported
+
+    if articulation_entries:
+        _parse_articulations(
+            builder,
+            stage,
+            articulation_entries,
+            R=R,
+            xform_cache=xform_cache,
+            body_specs=body_specs,
+            joint_descriptions=joint_descriptions,
+            ignored_body_paths=ignored_body_paths,
+            mjc_equality_connect_or_weld_paths=mjc_equality_connect_or_weld_paths,
+            path_body_map=path_body_map,
+            processed_joints=processed_joints,
+            excluded_articulation_joints=excluded_articulation_joints,
+            articulation_has_self_collision=articulation_has_self_collision,
+            builder_custom_attr_articulation=builder_custom_attr_articulation,
+            incoming_world_xform=incoming_world_xform,
+            override_root_xform=override_root_xform,
+            bodies_follow_joint_ordering=bodies_follow_joint_ordering,
+            joint_ordering=joint_ordering,
+            parent_body=parent_body,
+            floating=floating,
+            base_joint=base_joint,
+            enable_self_collisions=enable_self_collisions,
+            ignore_paths=ignore_paths,
+            legacy_ignore_paths=legacy_ignore_paths,
+            collect_schema_attrs=collect_schema_attrs,
+            verbose=verbose,
+            warn_invalid_desc=warn_invalid_desc,
+            parse_body=parse_body,
+            add_body=add_body,
+            resolve_joint_parent_child=resolve_joint_parent_child,
+            parse_joint=parse_joint,
+            parse_merged_joints=parse_merged_joints,
+            import_attached_cables=import_attached_cables,
+            import_mimic_world_roots=import_mimic_world_roots,
+        )
+    no_articulations = UsdPhysics.ObjectType.Articulation not in ret_dict
+    has_joints = any(
+        (
+            not (only_load_enabled_joints and not joint_desc.jointEnabled)
+            and not any(re.match(p, joint_path) for p in ignore_paths)
+            and str(joint_desc.body0) not in ignored_body_paths
+            and str(joint_desc.body1) not in ignored_body_paths
+            and joint_path not in mjc_equality_connect_or_weld_paths
+        )
+        for joint_path, joint_desc in joint_descriptions.items()
+    )
+
+    # insert remaining bodies that were not part of any articulation so far
+    # (root joints for these bodies will be added after mass properties are resolved)
+    for path, rigid_body_desc in body_specs.items():
+        key = str(path)
+        body_id: int = parse_body(  # pyright: ignore[reportAssignmentType]
+            rigid_body_desc,
+            stage.GetPrimAtPath(path),
+            incoming_xform=incoming_world_xform,
+            add_body_to_builder=True,
+        )
+
+    orphan_joint_components: list[list[int]] = []
+    pending_orphan_groups: dict[str, list[list[str]]] = {}
+    for group in collect_orphan_joint_groups(processed_joints, log_skips=True):
+        component = orphan_mimic_components.find(group[0]) if group[0] in orphan_mimic_components.parent else group[0]
+        pending_orphan_groups.setdefault(component, []).append(group)
+    for groups in pending_orphan_groups.values():
+        joints = [joint_id for group in groups if (joint_id := parse_orphan_joint(group)) is not None]
+        orphan_joint_components.append(joints)
+    orphan_joint_ids = list(itertools.chain.from_iterable(orphan_joint_components))
 
     # Joints to the world that no authored articulation claims must not stay loose:
-    # model validation rejects them. Wrap the first one of each child in a single-joint
-    # articulation, which makes further world joints on that child loop closures. Chains
+    # model validation rejects them. Wrap the first one of each child, grouping roots
+    # linked by mimic. Further world joints on that child stay loop closures. Chains
     # of loose joints (e.g. world->A->B) stay unwrapped so validation rejects them
     # instead of silently splitting the chain.
     articulated_bodies = set()
@@ -2204,20 +2368,20 @@ def parse_usd(
         for body, other in ((parent, child), (child, parent)):
             if other not in articulated_bodies and other not in world_children:
                 chain_bodies.add(body)
-    for joint_id in orphan_joint_ids:
-        if int(builder.joint_parent[joint_id]) != -1:
-            continue
-        child = int(builder.joint_child[joint_id])
-        if child in articulated_bodies:
-            # Loop joint to the world on an articulated body; stays a loop closure.
-            # Match _validate_joints, which counts both parents and children of
-            # articulated joints: a floating articulation's root body only shows
-            # up as a parent here because its free joint is added later.
-            continue
-        if child in chain_bodies:
-            continue
-        builder.add_articulation([joint_id], label=builder.body_label[child])
-        articulated_bodies.add(child)
+    for component in orphan_joint_components:
+        roots = []
+        for joint_id in component:
+            if int(builder.joint_parent[joint_id]) != -1:
+                continue
+            child = int(builder.joint_child[joint_id])
+            if child in articulated_bodies or child in chain_bodies:
+                continue
+            roots.append(joint_id)
+            articulated_bodies.add(child)
+        if roots:
+            builder.add_articulation(roots, label=builder.body_label[builder.joint_child[roots[0]]])
+            if len(roots) > 1:
+                mimic_world_root_ids.update(roots)
 
     # parse shapes attached to the rigid bodies
     # Canonicalized (sorted) USD path pairs from physics:filteredPairs. Collected from native
@@ -2487,6 +2651,9 @@ def parse_usd(
             continue
         bodies: set[int] = set()
         for joint in range(builder.articulation_start[articulation], builder.articulation_end[articulation]):
+            # Mimic coupling joins world roots without changing their collision scope.
+            if joint in mimic_world_root_ids:
+                continue
             parent = builder.joint_parent[joint]
             if parent >= 0:
                 bodies.add(parent)
@@ -2540,18 +2707,7 @@ def parse_usd(
             The leader joint path, or ``None`` when no target is authored, followed by
             ``coef0`` in joint coordinates and the dimensionless ``coef1``.
         """
-        mimic_rel = joint_prim.GetRelationship("newton:mimicJoint")
-        targets = mimic_rel.GetTargets() if mimic_rel and mimic_rel.HasAuthoredTargets() else []
-        if not targets:
-            target_rel = joint_prim.GetRelationship("mjc:target")
-            targets = target_rel.GetTargets() if target_rel else []
-
-        leader_path = None
-        if targets:
-            leader_path = targets[0]
-            if not leader_path.IsAbsolutePath():
-                leader_path = joint_prim.GetPath().GetParentPath().AppendPath(leader_path)
-
+        leader_path = mimic_target(joint_prim, "newton:mimicJoint", "mjc:target")
         coef0 = usd.get_attribute(joint_prim, "newton:mimicCoef0")
         if coef0 is None:
             # The deprecated alias was always authored in radians, so it skips the conversion.
@@ -2871,38 +3027,8 @@ def parse_usd(
         if _has_api_schema(joint_prim, "MjcEqualityJointAPI"):
             continue
 
-        schemas_listop = joint_prim.GetMetadata("apiSchemas")
-        if not schemas_listop:
-            continue
-
-        all_schemas = (
-            list(schemas_listop.prependedItems)
-            + list(schemas_listop.appendedItems)
-            + list(schemas_listop.explicitItems)
-        )
-
-        for schema in all_schemas:
-            schema_str = str(schema)
-            if not schema_str.startswith("PhysxMimicJointAPI"):
-                continue
-
-            # Extract the axis instance name (e.g. "rotZ" from "PhysxMimicJointAPI:rotZ")
-            parts = schema_str.split(":")
-            if len(parts) < 2:
-                continue
-            axis_instance = parts[1]
-
-            ref_joint_rel = joint_prim.GetRelationship(f"physxMimicJoint:{axis_instance}:referenceJoint")
-            if not ref_joint_rel:
-                continue
-            targets = ref_joint_rel.GetTargets()
-            if not targets:
-                continue
-            leader_path = targets[0]
-            if not leader_path.IsAbsolutePath():
-                leader_path = joint_prim.GetPath().GetParentPath().AppendPath(leader_path)
-            leader_path = str(leader_path)
-
+        for axis_instance, target in physx_mimic_targets(joint_prim):
+            leader_path = str(target)
             leader_idx = path_joint_map.get(leader_path)
             if leader_idx is None:
                 warnings.warn(

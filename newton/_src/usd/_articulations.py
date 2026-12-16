@@ -62,6 +62,7 @@ def _parse_articulations(
     parse_joint: Callable[..., int | None],
     parse_merged_joints: Callable[..., int | None],
     import_attached_cables: Callable[[list[str]], None],
+    import_mimic_world_roots: Callable[[list[int]], list[int]],
 ) -> None:
     """Parse articulation descriptions in their existing order.
 
@@ -381,6 +382,7 @@ def _parse_articulations(
 
             # Create the articulation from all collected joints
             if articulation_joint_indices:
+                articulation_joint_indices.extend(import_mimic_world_roots(articulation_joint_indices))
                 component_bodies = {body for i in sorted_joints for body in joint_edges[i] if body >= 0}
                 # The part with the root body, or else the first one, keeps the articulation's label.
                 # The others are named after their root body.
