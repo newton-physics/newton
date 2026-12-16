@@ -1242,10 +1242,7 @@ class TestMuJoCoSolverGraphCapture(unittest.TestCase):
                     initial_kd = model.joint_limit_kd.numpy().copy()
 
                     solver = SolverMuJoCo(
-                        model,
-                        use_mujoco_cpu=False,
-                        disable_contacts=True,
-                        iterations=1,
+                        model, use_mujoco_cpu=False, disable_contacts=True, iterations=1, kinematic_root_mode="weld"
                     )
                     with wp.ScopedCapture(device=device) as capture:
                         solver.notify_model_changed(flags)
@@ -2608,7 +2605,7 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                 armature = np.linspace(0.1, 0.1 * model.joint_dof_count, model.joint_dof_count, dtype=np.float32)
                 model.joint_armature.assign(armature)
 
-                solver = SolverMuJoCo(model, iterations=1, disable_contacts=True)
+                solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, kinematic_root_mode="weld")
                 self.assertEqual(solver.mj_model.nmocap, 0)
                 eq = int(solver._kinematic_weld_eq.numpy()[0])
                 self.assertEqual(int(solver.mj_model.eq_type[eq]), int(solver._mujoco.mjtEq.mjEQ_WELD))
@@ -2635,13 +2632,15 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                     SolverMuJoCo.register_custom_attributes(builder)
                     builder.add_mjcf(mjcf.format(flag=flag))
                     model = builder.finalize(requires_grad=False)
-                    solver = SolverMuJoCo(model, iterations=1, use_mujoco_cpu=use_mujoco_cpu)
+                    solver = SolverMuJoCo(
+                        model, iterations=1, use_mujoco_cpu=use_mujoco_cpu, kinematic_root_mode="weld"
+                    )
 
                     model.body_flags.fill_(int(BodyFlags.KINEMATIC))
                     with self.assertRaisesRegex(ValueError, f"'{flag}' disable flag"):
                         solver.notify_model_changed(newton.ModelFlags.BODY_PROPERTIES)
                     with self.assertRaisesRegex(ValueError, f"'{flag}' disable flag"):
-                        SolverMuJoCo(model, iterations=1, use_mujoco_cpu=use_mujoco_cpu)
+                        SolverMuJoCo(model, iterations=1, use_mujoco_cpu=use_mujoco_cpu, kinematic_root_mode="weld")
 
     def test_kinematic_root_does_not_change_mass_matrix_trace(self):
         """Keep the solver's inertia scale physical: a kinematic root leaves trace(M) unchanged."""
@@ -2713,7 +2712,9 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                 builder.add_mjcf(mjcf, ctrl_direct=True)
                 model = builder.finalize()
                 model.body_flags.fill_(int(BodyFlags.KINEMATIC))
-                solver = SolverMuJoCo(model, disable_contacts=True, use_mujoco_cpu=use_mujoco_cpu)
+                solver = SolverMuJoCo(
+                    model, disable_contacts=True, use_mujoco_cpu=use_mujoco_cpu, kinematic_root_mode="weld"
+                )
 
                 def damping(solver=solver):
                     if solver.use_mujoco_cpu:
@@ -2800,7 +2801,11 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                 if "refsafe" in config:
                     model.mujoco.flag_refsafe.fill_(config["refsafe"])
                 solver = SolverMuJoCo(
-                    model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True, integrator=config.get("integrator")
+                    model,
+                    use_mujoco_cpu=use_mujoco_cpu,
+                    disable_contacts=True,
+                    integrator=config.get("integrator"),
+                    kinematic_root_mode="weld",
                 )
                 mjc_body = int(np.flatnonzero(solver.mjc_body_to_newton.numpy()[0] == body)[0])
                 tol = 1.0e-5 if config.get("integrator") == "rk4" else 1.0e-6
@@ -2844,7 +2849,9 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                     joint = builder.add_joint_free(body)
                 builder.add_articulation([joint])
                 model = builder.finalize()
-                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+                solver = SolverMuJoCo(
+                    model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True, kinematic_root_mode="weld"
+                )
                 state_0, state_1, control = model.state(), model.state(), model.control()
                 com = model.body_com.numpy()[0]
                 # Half a turn away from the weld's compiled reference, at rest and spinning.
@@ -3342,7 +3349,7 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         ]
         builder.add_articulation(joints)
         model = builder.finalize()
-        solver = SolverMuJoCo(model, disable_contacts=True)
+        solver = SolverMuJoCo(model, disable_contacts=True, kinematic_root_mode="weld")
         self.assertEqual(solver.mj_model.nmocap, 0)
         self.assertEqual(solver.mj_model.nv, 6)
         model.body_flags.fill_(int(BodyFlags.DYNAMIC))
@@ -3533,7 +3540,7 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
             box = builder.add_body(xform=wp.transform((0.0, 0.0, 0.65), wp.quat_identity()))
             builder.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(density=1.0e4))
             model = builder.finalize()
-            solver = SolverMuJoCo(model, njmax=100, nconmax=20, use_mujoco_contacts=False)
+            solver = SolverMuJoCo(model, njmax=100, nconmax=20, use_mujoco_contacts=False, kinematic_root_mode="weld")
             pipeline = newton.CollisionPipeline(model)
             contacts = pipeline.contacts()
             state_0, state_1, control = model.state(), model.state(), model.control()
@@ -3589,7 +3596,7 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         mujoco, _ = SolverMuJoCo.import_mujoco()
         with tempfile.TemporaryDirectory() as tmp:
             xml_path = os.path.join(tmp, "kinematic.xml")
-            SolverMuJoCo(model, disable_contacts=True, save_to_mjcf=xml_path)
+            SolverMuJoCo(model, disable_contacts=True, save_to_mjcf=xml_path, kinematic_root_mode="weld")
             mj_model = mujoco.MjModel.from_xml_path(xml_path)
         self.assertEqual(mj_model.neq, 1)
         mj_data = mujoco.MjData(mj_model)
@@ -6848,7 +6855,7 @@ class TestImmovableContactFiltering(unittest.TestCase):
         builder.add_shape_sphere(db, radius=0.1)
         model = builder.finalize()
 
-        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=200, nconmax=200)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, njmax=200, nconmax=200, kinematic_root_mode="weld")
 
         state_in = model.state()
         state_out = model.state()
@@ -7429,7 +7436,7 @@ class TestMuJoCoValidation(unittest.TestCase):
             SolverMuJoCo(make_model((0.0, 0.0, -5.0)), use_mujoco_cpu=True)
         # Equal gravity, and a global world without dynamic bodies, stay supported.
         SolverMuJoCo(make_model((0.0, 0.0, -2.0)), use_mujoco_cpu=True)
-        SolverMuJoCo(make_model((0.0, 0.0, -5.0), is_kinematic=True), use_mujoco_cpu=True)
+        SolverMuJoCo(make_model((0.0, 0.0, -5.0), is_kinematic=True), use_mujoco_cpu=True, kinematic_root_mode="weld")
         SolverMuJoCo(make_model((0.0, 0.0, -5.0), global_body=False), use_mujoco_cpu=True)
 
     @requires(*MUJOCO_MODULES)
@@ -13734,7 +13741,7 @@ class TestActuatorDampratioMultiWorldRuntime(unittest.TestCase):
                 builder.add_mjcf(xml)
                 builder.body_flags[0] = int(BodyFlags.KINEMATIC)
                 model = builder.finalize(device="cpu" if cpu else self.model.device)
-                solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True, kinematic_root_mode="weld")
                 np.testing.assert_allclose(model.joint_target_kd.numpy(), expected, rtol=1e-5)
                 np.testing.assert_allclose(solver.mj_model.actuator_biasprm[:, 2], -expected, rtol=1e-5)
                 # Kinematic roots keep their authored armature and are held by a weld instead.
@@ -13747,7 +13754,7 @@ class TestActuatorDampratioMultiWorldRuntime(unittest.TestCase):
                 np.testing.assert_allclose(solver.mjw_model.actuator_biasprm.numpy()[0, :, 2], -expected, rtol=1e-5)
                 # Consuming the shared ratio must preserve an explicit zero on rebuild.
                 model.joint_target_kd.zero_()
-                rebuilt = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True)
+                rebuilt = SolverMuJoCo(model, use_mujoco_cpu=cpu, disable_contacts=True, kinematic_root_mode="weld")
                 np.testing.assert_array_equal(rebuilt.mj_model.actuator_biasprm[:, 2], 0.0)
                 np.testing.assert_array_equal(rebuilt.mjw_model.actuator_biasprm.numpy()[..., 2], 0.0)
 
