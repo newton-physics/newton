@@ -2032,6 +2032,15 @@ add_example_test(
 )
 add_example_test(
     TestMultiphysicsExamples,
+    name="multiphysics.example_g1_trampoline",
+    devices=cuda_test_devices,
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 120, "world-count": 2},
+    test_suffix="multi_world",
+    allow_output_regexes=[(_STYLE3D_PRECOMPUTE_OUTPUT_RE, "stdout")],
+    use_viewer=True,
+)
+add_example_test(
+    TestMultiphysicsExamples,
     name="multiphysics.example_parcel_sorting_conveyor",
     devices=test_devices,
     use_viewer=True,

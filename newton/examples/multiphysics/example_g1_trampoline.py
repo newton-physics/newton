@@ -14,6 +14,8 @@ Success criteria:
 
 Runs:
 - `python -m newton.examples g1_trampoline`
+- `python -m newton.examples g1_trampoline --world-count 4`
+  - Each world has its own G1 jumping on a separate mat.
 """
 
 import numpy as np
@@ -196,18 +198,22 @@ def _feedback(weights: wp.array[float], i: int, features: wp.vec4):
 
 @wp.kernel
 def _jump(
-    q: wp.array[float],
-    qd: wp.array[float],
-    body_qd: wp.array[wp.spatial_vector],
+    joint_q: wp.array2d[float],
+    joint_qd: wp.array2d[float],
+    body_qd: wp.array2d[wp.spatial_vector],
     mass_fraction: wp.array[float],
     origin_x: float,
     joints: wp.array2d[int],
-    home: wp.array[float],
+    home: wp.array2d[float],
     w: wp.array[float],
     period: int,
     frame: wp.array[int],
-    target: wp.array[float],
+    target: wp.array2d[float],
 ):
+    world = wp.tid()
+    q = joint_q[world]
+    qd = joint_qd[world]
+
     # Resolve the pelvis's displacement, velocity and tilt in its heading frame.
     orientation = wp.quat(q[3], q[4], q[5], q[6])
     front = wp.quat_rotate(orientation, wp.vec3(1.0, 0.0, 0.0))
@@ -223,12 +229,12 @@ def _jump(
     yaw = front[1]
     v = wp.vec2(0.0)
     for i in range(mass_fraction.shape[0]):
-        v += mass_fraction[i] * wp.vec2(body_qd[i][0], body_qd[i][1])
+        v += mass_fraction[i] * wp.vec2(body_qd[world, i][0], body_qd[world, i][1])
     vx = wp.dot(forward, v)
     vy = -wp.dot(right, v)
 
     # A periodic knee drive and its second harmonic set the jump cadence.
-    phase = 2.0 * wp.pi * float(frame[0] % period) / float(period) + w[2]
+    phase = 2.0 * wp.pi * float(frame[world] % period) / float(period) + w[2]
     sn = wp.sin(phase)
     cs = wp.cos(phase)
     bend = w[0] + w[1] * sn + w[3] * 2.0 * cs * sn + w[4] * (cs * cs - sn * sn) + w[5] * qd[2]
@@ -257,10 +263,21 @@ def _jump(
         )
         for j in range(6):
             index = joints[leg, j]
-            target[index] = home[index] + delta[j]
+            target[world, index] = home[world, index] + delta[j]
         shoulder = joints[leg, 6]
-        target[shoulder] = home[shoulder] + arms
-    frame[0] = (frame[0] + 1) % period
+        target[world, shoulder] = home[world, shoulder] + arms
+    frame[world] = (frame[world] + 1) % period
+
+
+@wp.kernel
+def _offset_mat_vertices(
+    positions: wp.array[wp.vec3],
+    worlds: wp.array[int],
+    offsets: wp.array[wp.vec3],
+    vertices: wp.array[wp.vec3],
+):
+    i = wp.tid()
+    vertices[i] = positions[i] + offsets[worlds[i]]
 
 
 class Example:
@@ -272,7 +289,10 @@ class Example:
         self.sim_dt = self.frame_dt / self.sim_substeps
         self.sim_time = 0.0
         self.frame = 0
+        self.world_count = args.world_count
 
+        if self.world_count < 1:
+            raise ValueError("World count must be positive.")
         if not np.isfinite(args.mat_stiffness) or args.mat_stiffness <= 0.0:
             raise ValueError("Mat stretch stiffness must be positive and finite.")
         if not np.isfinite(args.mat_friction) or args.mat_friction < 0.0:
@@ -282,11 +302,12 @@ class Example:
 
         scene = newton.ModelBuilder()
         SolverStyle3D.register_custom_attributes(scene)
-        self.feet, joints = _add_g1(scene, asset)
+        feet, joints = _add_g1(scene, asset)
         self.rim = _add_trampoline(scene, args.mat_stiffness)
-        scene.add_ground_plane()
+        self.feet = np.arange(self.world_count)[:, None] * scene.body_count + feet
         builder = newton.ModelBuilder()
-        builder.add_world(scene)
+        builder.add_ground_plane(cfg=scene.default_shape_cfg)
+        builder.replicate(scene, copy_count=self.world_count)
         self.model = model = builder.finalize()
         model.soft_contact_ke = 60000.0
         model.soft_contact_kd = 20.0
@@ -298,36 +319,35 @@ class Example:
         self.control = model.control()
         self.control.joint_target_q = wp.clone(model.joint_target_q)
 
-        # Use the actual ankle transforms to position the flexed G1 over the mat.
+        # All copies start in the same local pose, so the first G1 gives the offset for every world.
         newton.eval_fk(model, model.joint_q, model.joint_qd, self.state_0)
-        poses = self.state_0.body_q.list()
-        heels = [wp.transform_point(poses[i], _HEEL) for i in self.feet]
-        soles = [wp.transform_point(poses[i], _SOLE_CENTER) for i in self.feet]
-        q = model.joint_q.numpy().copy()
-        q[:2] -= np.mean(soles, axis=0)[:2]
-        q[2] += 0.55 - min(heel[2] for heel in heels)
-        self.origin_x = float(q[0])
-        model.joint_q.assign(q)
-        self.state_0.joint_q.assign(q)
+        poses = self.state_0.body_q[: scene.body_count].list()
+        heels = [wp.transform_point(poses[i], _HEEL) for i in feet]
+        soles = [wp.transform_point(poses[i], _SOLE_CENTER) for i in feet]
+        q = model.joint_q.numpy().copy().reshape(self.world_count, -1)
+        q[:, :2] -= np.mean(soles, axis=0)[:2]
+        q[:, 2] += 0.55 - min(heel[2] for heel in heels)
+        self.origin_x = float(q[0, 0])
+        model.joint_q.assign(q.ravel())
+        wp.copy(self.state_0.joint_q, model.joint_q)
         wp.copy(self.state_0.joint_qd, model.joint_qd)
         newton.eval_fk(model, model.joint_q, model.joint_qd, self.state_0)
         self.state_1.assign(self.state_0)
         initial_poses = self.state_0.body_q.list()
-        self.initial_heel_z = np.asarray(
-            [wp.transform_point(initial_poses[i], _HEEL)[2] for i in self.feet], dtype=np.float64
-        )
-        self.initial_sole_center = np.mean(
-            [wp.transform_point(initial_poses[i], _SOLE_CENTER) for i in self.feet], axis=0
-        )
+        self.initial_heel_z = self._foot_points(initial_poses, _HEEL)[:, :, 2]
+        self.initial_sole_center = self._foot_points(initial_poses, _SOLE_CENTER).mean(axis=1)
         self.joints = wp.array(joints, dtype=wp.int32, device=model.device)
         self.weights = wp.array(_DEFAULT_WEIGHTS, dtype=wp.float32, device=model.device)
-        self.phase = wp.zeros(1, dtype=wp.int32, device=model.device)
-        mass = model.body_mass.numpy()
+        self.phase = wp.zeros(self.world_count, dtype=wp.int32, device=model.device)
+        mass = model.body_mass[: scene.body_count].numpy()
         self.mass_fraction = wp.array(mass / mass.sum(), dtype=wp.float32, device=model.device)
 
         # Keep the foot contact order stable across repeated landings.
         self.pipeline = newton.CollisionPipeline(
-            model, soft_contact_gap=0.035, soft_contact_max=192, deterministic=wp.DeterministicMode.RUN_TO_RUN
+            model,
+            soft_contact_gap=0.035,
+            soft_contact_max=192 * self.world_count,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN,
         )
         self.contacts = self.pipeline.contacts()
         self.solver = SolverStyle3D(
@@ -345,8 +365,10 @@ class Example:
         self.solver.collision.stiff_ef = 0.0
         self.observables = self.solver.observables({self.solver.ObservableKind.CONTACT_F}, contacts=self.contacts)
         self.viewer.set_model(model)
+        self.viewer.set_world_offsets((2.5, 2.5, 0.0))
         # Draw the mat with an explicit material instead of the simulation triangle overlay.
         self.viewer.show_triangles = False
+        self.mat_vertices = wp.empty_like(model.particle_q) if self.world_count > 1 else None
         self.mat_indices = model.tri_indices.flatten()
         # Bind UVs to the undeformed particles so the pattern moves with the mat.
         self.mat_uvs = wp.array(0.5 * (model.particle_q.numpy()[:, :2] + 1.0), dtype=wp.vec2, device=model.device)
@@ -357,32 +379,42 @@ class Example:
             self.mat_color = wp.array([(1.0, 1.0, 1.0)], dtype=wp.vec3, device=model.device)
             # Roughness, metallic, checker, texture enable.
             self.mat_material = wp.array([(0.92, 0.0, 0.0, 1.0)], dtype=wp.vec4, device=model.device)
-        self.viewer.set_camera(wp.vec3(2.8, -2.15, 1.8), -15.0, 142.5)
+        if self.world_count == 1:
+            self.viewer.set_camera(wp.vec3(2.8, -2.15, 1.8), -15.0, 142.5)
+        else:
+            side = float(np.ceil(np.sqrt(self.world_count)))
+            self.viewer.set_camera(wp.vec3(2.4 * side, -2.4 * side, 0.8 + 2.4 * side), -35.0, 135.0)
         self._make_frame()
-        self.rest_rim = model.particle_q.numpy()[self.rim :].copy()
+        self.rest_rim = model.particle_q.numpy().reshape(self.world_count, -1, 3)[:, self.rim :].copy()
         self.shape_body = model.shape_body.numpy()
-        self.jumps = 0
-        self.in_flight = False
-        self.landed = False
-        self.last_jump = 0
+        self.jumps = np.zeros(self.world_count, dtype=int)
+        self.in_flight = np.zeros(self.world_count, dtype=bool)
+        self.landed = np.zeros(self.world_count, dtype=bool)
+        self.last_jump = np.zeros(self.world_count, dtype=int)
         self.graph = None
         if model.device.is_cuda and not wp.config.verify_cuda:
             with wp.ScopedCapture() as capture:
                 self.simulate()
             self.graph = capture.graph
 
+    def _foot_points(self, poses, point):
+        return np.asarray([[wp.transform_point(poses[i], point) for i in feet] for feet in self.feet])
+
     def _make_frame(self):
         # Render-only rails and legs leave the cloth as the only support.
         rails = []
         legs = []
-        count = self.model.particle_count - self.rim
+        count = self.model.particle_count // self.world_count - self.rim
+        self.rail_half_length = np.pi / count
+        offsets = self.viewer.world_offsets.list()
         for i in range(count):
             angle = 2.0 * np.pi * (i + 0.5) / count
             x, y = float(np.cos(angle)), float(np.sin(angle))
             rotation = wp.quat_from_axis_angle(wp.vec3(-x, -y, 0.0), 0.5 * wp.pi)
-            rails.append(wp.transform(wp.vec3(x, y, _MAT_HEIGHT), rotation))
-            if i % (count // 6) == 0:
-                legs.append(wp.transform(wp.vec3(x, y, _MAT_HEIGHT / 2), wp.quat_identity()))
+            for offset in offsets:
+                rails.append(wp.transform(offset + wp.vec3(x, y, _MAT_HEIGHT), rotation))
+                if i % (count // 6) == 0:
+                    legs.append(wp.transform(offset + wp.vec3(x, y, _MAT_HEIGHT / 2), wp.quat_identity()))
         self.rails = wp.array(rails, dtype=wp.transform, device=self.model.device)
         self.legs = wp.array(legs, dtype=wp.transform, device=self.model.device)
         self.frame_color = wp.array([(0.68, 0.73, 0.79)], dtype=wp.vec3, device=self.model.device)
@@ -392,19 +424,19 @@ class Example:
     def simulate(self):
         wp.launch(
             _jump,
-            dim=1,
+            dim=self.world_count,
             inputs=[
-                self.state_0.joint_q,
-                self.state_0.joint_qd,
-                self.state_0.body_qd,
+                self.state_0.joint_q.reshape((self.world_count, -1)),
+                self.state_0.joint_qd.reshape((self.world_count, -1)),
+                self.state_0.body_qd.reshape((self.world_count, -1)),
                 self.mass_fraction,
                 self.origin_x,
                 self.joints,
-                self.model.joint_target_q,
+                self.model.joint_target_q.reshape((self.world_count, -1)),
                 self.weights,
                 self.period,
             ],
-            outputs=[self.phase, self.control.joint_target_q],
+            outputs=[self.phase, self.control.joint_target_q.reshape((self.world_count, -1))],
             device=self.model.device,
         )
         for substep in range(self.sim_substeps):
@@ -435,9 +467,19 @@ class Example:
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
         mat_path = "/trampoline/mat"
+        vertices = self.state_0.particle_q
+        if self.mat_vertices is not None:
+            wp.launch(
+                _offset_mat_vertices,
+                dim=self.model.particle_count,
+                inputs=[vertices, self.model.particle_world, self.viewer.world_offsets],
+                outputs=[self.mat_vertices],
+                device=self.model.device,
+            )
+            vertices = self.mat_vertices
         self.viewer.log_mesh(
             f"{mat_path}_mesh" if self.mat_uses_instance else mat_path,
-            self.state_0.particle_q,
+            vertices,
             self.mat_indices,
             uvs=self.mat_uvs,
             texture=self.mat_texture,
@@ -456,7 +498,7 @@ class Example:
         self.viewer.log_shapes(
             "/frame/rail",
             newton.GeoType.CAPSULE,
-            (0.027, np.pi / len(self.rails)),
+            (0.027, self.rail_half_length),
             self.rails,
             colors=self.frame_color,
             materials=self.frame_material,
@@ -474,47 +516,54 @@ class Example:
 
     def test_post_step(self):
         """Count complete flights and fail on a fall, a moving rim, or missed landings."""
-        particles = self.state_0.particle_q.numpy()
+        particles = self.state_0.particle_q.numpy().reshape(self.world_count, -1, 3)
         poses = self.state_0.body_q.list()
-        q = self.state_0.joint_q.numpy()
+        q = self.state_0.joint_q.numpy().reshape(self.world_count, -1)
         assert np.isfinite(q).all() and np.isfinite(particles).all()
-        assert np.array_equal(particles[self.rim :], self.rest_rim), "Rim moved"
-        center = np.mean([wp.transform_point(poses[i], _SOLE_CENTER) for i in self.feet], axis=0)
-        assert np.linalg.norm(center[:2]) < 0.2, "G1 drifted away from the center"
-        assert np.linalg.norm(q[:2]) < 0.3 and q[2] > 0.9 and 1.0 - 2.0 * (q[3] ** 2 + q[4] ** 2) > 0.94, "G1 fell"
+        assert np.array_equal(particles[:, self.rim :], self.rest_rim), "Rim moved"
+        center = self._foot_points(poses, _SOLE_CENTER).mean(axis=1)
+        assert np.all(np.linalg.norm(center[:, :2], axis=1) < 0.2), "G1 drifted away from the center"
+        upright = 1.0 - 2.0 * (q[:, 3] ** 2 + q[:, 4] ** 2)
+        assert np.all((np.linalg.norm(q[:, :2], axis=1) < 0.3) & (q[:, 2] > 0.9) & (upright > 0.94)), "G1 fell"
 
         count = int(self.contacts.soft_contact_count.numpy()[0])
         assert count <= self.contacts.soft_contact_max, "Cloth contact capacity exceeded"
         start = self.contacts.rigid_contact_max
         forces = self.observables.contact_f.numpy()[start : start + count, :3]
         bodies = self.shape_body[self.contacts.soft_contact_shape.numpy()[:count]]
-        loads = [np.linalg.norm(forces[bodies == i], axis=1).sum() for i in self.feet]
-        if min(loads) > 20.0 and particles[:, 2].min() < _MAT_HEIGHT - 0.03:
-            if self.in_flight:
-                self.jumps += 1
-                self.last_jump = self.frame
-            self.landed = True
-            self.in_flight = False
-        elif self.landed and sum(loads) < 1.0:
+        # Reserve bin zero for static shapes (body -1).
+        loads = np.bincount(bodies + 1, weights=np.linalg.norm(forces, axis=1), minlength=self.model.body_count + 1)
+        foot_loads = loads[self.feet + 1]
+        height = particles[:, :, 2]
+        landing = (foot_loads.min(axis=1) > 20.0) & (height.min(axis=1) < _MAT_HEIGHT - 0.03)
+        completed = landing & self.in_flight
+        self.jumps[completed] += 1
+        self.last_jump[completed] = self.frame
+        self.landed[landing] = True
+        self.in_flight[landing] = False
+        for world in np.flatnonzero(self.landed & ~self.in_flight & (foot_loads.sum(axis=1) < 1.0)):
             lowest = min(
                 wp.transform_point(poses[i], wp.vec3(x, y, -0.035))[2]
-                for i in self.feet
+                for i in self.feet[world]
                 for x in (-0.07, 0.14)
                 for y in (-0.052, 0.052)
             )
-            if lowest > particles[:, 2].max() + 0.025:
-                self.in_flight = True
-        assert self.frame - self.last_jump < 2 * self.period, "G1 stopped jumping"
+            if lowest > height[world].max() + 0.025:
+                self.in_flight[world] = True
+        assert np.all(self.frame - self.last_jump < 2 * self.period), "G1 stopped jumping"
 
     def test_final(self):
         """Require repeated landings at the learned cadence."""
         assert np.allclose(self.initial_heel_z, 0.55, atol=1.0e-6), "Heels did not start at 0.55 m"
-        assert np.linalg.norm(self.initial_sole_center[:2]) < 1.0e-6, "G1 did not start over the mat center"
-        assert self.jumps >= self.frame // self.period - 1, f"Only {self.jumps} jumps in {self.frame} frames"
+        assert np.all(np.linalg.norm(self.initial_sole_center[:, :2], axis=1) < 1.0e-6), (
+            "G1 did not start over the mat center"
+        )
+        assert np.all(self.jumps >= self.frame // self.period - 1), f"Only {self.jumps} jumps in {self.frame} frames"
 
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        newton.examples.add_world_count_arg(parser)
         parser.add_argument(
             "--mat-stiffness", type=float, default=18000.0, help="Stretch stiffness along both cloth axes."
         )
