@@ -9524,7 +9524,8 @@ def accumulate_propagation_warmstart_body_impulses(
 ):
     """Turn the seeded propagation impulses into body twists and pending body impulses.
 
-    The tree propagation then applies the pending impulses to the joint velocities.
+    Tree propagation applies the pending impulses to joint velocities.
+    Free-only sweeps can omit this buffer and publish the twists directly.
     """
     tid = wp.tid()
     world = tid // propagation_max_constraints
@@ -9539,10 +9540,12 @@ def accumulate_propagation_warmstart_body_impulses(
     for k in range(6):
         if ba >= 0:
             wp.atomic_add(propagation_body_qd, ba, k, propagation_MiJt_a[world, row, k] * impulse)
-            wp.atomic_add(propagation_body_impulses, ba, k, propagation_J_a[world, row, k] * impulse)
+            if propagation_body_impulses:
+                wp.atomic_add(propagation_body_impulses, ba, k, propagation_J_a[world, row, k] * impulse)
         if bb >= 0:
             wp.atomic_add(propagation_body_qd, bb, k, propagation_MiJt_b[world, row, k] * impulse)
-            wp.atomic_add(propagation_body_impulses, bb, k, propagation_J_b[world, row, k] * impulse)
+            if propagation_body_impulses:
+                wp.atomic_add(propagation_body_impulses, bb, k, propagation_J_b[world, row, k] * impulse)
 
 
 @wp.kernel

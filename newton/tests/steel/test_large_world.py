@@ -1571,48 +1571,57 @@ class TestSteelLargeWorld(unittest.TestCase):
                 p = wp.vec3(x + (i % 4 - 1.5) * 0.4, (i // 4 - 1.5) * 0.4, 0.199)
                 b.add_shape_box(b.add_body(xform=wp.transform(p, wp.quat_identity())), hx=0.1, hy=0.1, hz=0.1)
         m = b.finalize(device="cuda:0")
-        pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768, contact_matching="sticky")
-        contacts = pipe.contacts()
-        a, z = m.state(), m.state()
-        pipe.collide(a, contacts)
-        solver = SolverSteel(
-            m,
-            articulated_contact_response="propagation",
-            solve_mode="colored",
-            propagation_color_order="split",
-            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
-            propagation_constraint_max=131072,
-            articulation_constraint_max=32,
-            iterations=16,
-            velocity_iterations=0,
-            contact_hertz=240.0,
-            contact_warmstart=True,
-            friction_anchor_beta=0.04,
-        )
-        solver.step(a, z, None, contacts, 1.0 / 120)
-        pipe.collide(a, contacts)
-        with wp.ScopedCapture(device=m.device) as capture:
+
+        def check(anchor_beta):
+            pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768, contact_matching="sticky")
+            contacts = pipe.contacts()
+            a, z = m.state(), m.state()
+            pipe.collide(a, contacts)
+            solver = SolverSteel(
+                m,
+                articulated_contact_response="propagation",
+                solve_mode="colored",
+                propagation_color_order="split",
+                deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+                propagation_constraint_max=131072,
+                articulation_constraint_max=32,
+                iterations=16,
+                velocity_iterations=0,
+                contact_hertz=240.0,
+                contact_warmstart=True,
+                friction_anchor_beta=anchor_beta,
+            )
             solver.step(a, z, None, contacts, 1.0 / 120)
-        wp.capture_launch(capture.graph)
-        solver.check_constraint_capacity()
-        counts = solver._split_tail.degree.numpy().reshape(-1, 17)
-        np.testing.assert_array_equal(counts[:, 0], 7)
-        np.testing.assert_array_equal(counts[:, 1:].sum(axis=1), 7)
-        v = z.body_qd.numpy()[:, :3].reshape(-1, 17, 3)
-        self.assertLess(v[:, 0, 2].max(), 0.0)
-        self.assertGreater(v[:, 1:, 2].min(), 0.0)
-        momentum = v * m.body_mass.numpy().reshape(-1, 17, 1)
-        np.testing.assert_allclose(momentum.sum(axis=1), 0.0, atol=2e-5)
-        # Starting from rest, the full impulse (including the warm start) accounts for each body's momentum.
-        n = int(solver._propagation_constraint_count.numpy()[0])
-        impulses = solver._propagation_impulses.numpy()[0, :n, None]
-        expected = np.zeros((m.body_count, 3))
-        for bodies, jacobian in (
-            (solver._propagation_body_a, solver._propagation_J_a),
-            (solver._propagation_body_b, solver._propagation_J_b),
-        ):
-            np.add.at(expected, bodies.numpy()[0, :n], impulses * jacobian.numpy()[0, :n, :3])
-        np.testing.assert_allclose(momentum.reshape(-1, 3), expected, atol=2e-5)
+            pipe.collide(a, contacts)
+            with wp.ScopedCapture(device=m.device) as capture:
+                solver.step(a, z, None, contacts, 1.0 / 120)
+            wp.capture_launch(capture.graph)
+            solver.check_constraint_capacity()
+            counts = solver._split_tail.degree.numpy().reshape(-1, 17)
+            np.testing.assert_array_equal(counts[:, 0], 7)
+            np.testing.assert_array_equal(counts[:, 1:].sum(axis=1), 7)
+            v = z.body_qd.numpy()[:, :3].reshape(-1, 17, 3)
+            self.assertLess(v[:, 0, 2].max(), 0.0)
+            self.assertGreater(v[:, 1:, 2].min(), 0.0)
+            momentum = v * m.body_mass.numpy().reshape(-1, 17, 1)
+            # Point friction accumulates individual rows atomically. Compare the
+            # two sides before cancellation so rounding scales with the load.
+            rtol = 2e-6 if anchor_beta == 0.0 else 0.0
+            np.testing.assert_allclose(momentum[:, 0], -momentum[:, 1:].sum(axis=1), rtol=rtol, atol=2e-5)
+            # Starting from rest, the full impulse (including the warm start) accounts for each body's momentum.
+            n = int(solver._propagation_constraint_count.numpy()[0])
+            impulses = solver._propagation_impulses.numpy()[0, :n, None]
+            expected = np.zeros((m.body_count, 3))
+            for bodies, jacobian in (
+                (solver._propagation_body_a, solver._propagation_J_a),
+                (solver._propagation_body_b, solver._propagation_J_b),
+            ):
+                np.add.at(expected, bodies.numpy()[0, :n], impulses * jacobian.numpy()[0, :n, :3])
+            np.testing.assert_allclose(momentum.reshape(-1, 3), expected, rtol=rtol, atol=2e-5)
+
+        for beta in (0.04, 0.0):
+            with self.subTest(friction_anchor_beta=beta):
+                check(beta)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_contact_island_replay(self):

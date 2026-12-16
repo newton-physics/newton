@@ -14422,7 +14422,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 *response,
                 self._propagation_max_constraints,
             ]
-            outputs = [self._propagation_body_qd, self._propagation_body_impulses]
+            # Split sweeps only update free bodies. No tree consumes their impulses.
+            pending = self._propagation_body_impulses if self._split_tail is None else None
+            outputs = [self._propagation_body_qd, pending]
         wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self.model.device)
         # Compact temporal sweeps already have the free twists in place. Publish them
         # once per sweep for integration after the contact and joint updates.
