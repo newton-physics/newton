@@ -166,6 +166,7 @@ logger = logging.getLogger(__name__)
 
 AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
+_AUTO_STANDALONE_STATIC_ROOTS: Any = object()
 
 
 def _remap_actuator_trnid(values: list[Any], context: dict[str, Any]) -> list[Any]:
@@ -10446,19 +10447,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             # Map non-mocap bodies without MuJoCo joints (nested fixed bodies and
             # non-kinematic standalone fixed roots) to their creating Newton tree
-            # joint so per-world body_pos/body_quat stay synchronized.
+            # joint so per-world body_pos/body_quat stay synchronized, and track
+            # all standalone fixed roots whose poses eval_fk skips.
             jointless_body_ids = []
             jointless_jnt_template = []
             standalone_static_jnt_template = []
             for mjc_body in range(1, nbody):
-                if self.mj_model.body_jntnum[mjc_body] == 0 and self.mj_model.body_mocapid[mjc_body] < 0:
+                if self.mj_model.body_jntnum[mjc_body] == 0:
                     newton_body = int(mjc_body_to_newton_np[0, mjc_body])
                     tree_jnt = body_to_tree_joint.get(newton_body, -1)
                     if tree_jnt >= 0:
                         template_jnt = tree_jnt % joints_per_world if joints_per_world else tree_jnt
-                        jointless_body_ids.append(mjc_body)
-                        jointless_jnt_template.append(template_jnt)
-                        if int(joint_articulation[tree_jnt]) == -1 and int(joint_parent[tree_jnt]) == -1:
+                        if self.mj_model.body_mocapid[mjc_body] < 0:
+                            jointless_body_ids.append(mjc_body)
+                            jointless_jnt_template.append(template_jnt)
+                        if (
+                            int(joint_articulation[tree_jnt]) == -1
+                            and int(joint_parent[tree_jnt]) == -1
+                            and int(joint_type[tree_jnt]) == int(JointType.FIXED)
+                        ):
                             standalone_static_jnt_template.append(template_jnt)
             if jointless_body_ids:
                 self._jointless_body_ids = wp.array(jointless_body_ids, dtype=wp.int32)
@@ -11844,23 +11851,61 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         return ref_q
 
     @staticmethod
+    def _find_standalone_static_root_joints(model: Model) -> wp.array[wp.int32] | None:
+        """Return device indices of standalone world-fixed tree root joints."""
+        if model.joint_count == 0 or model.device.is_capturing:
+            return None
+        joint_articulation = model.joint_articulation.numpy()
+        unassigned = joint_articulation == -1
+        if not np.any(unassigned):
+            return None
+        mujoco_attrs = getattr(model, "mujoco", None)
+        eq_target_kind = getattr(mujoco_attrs, "equality_constraint_target_kind", None) if mujoco_attrs else None
+        eq_target = getattr(mujoco_attrs, "equality_constraint_target", None) if mujoco_attrs else None
+        if eq_target_kind is not None and eq_target is not None:
+            loop_joints = equality_loop_joint_mask(
+                eq_target_kind.numpy(),
+                eq_target.numpy(),
+                model.joint_count,
+            )
+        else:
+            loop_joints = None
+        is_tree = tree_joint_mask(
+            model.joint_parent.numpy(),
+            model.joint_child.numpy(),
+            joint_articulation,
+            model.body_count,
+            loop_joints,
+        )
+        joint_type = model.joint_type.numpy()
+        standalone = np.flatnonzero(is_tree & unassigned & (joint_type == int(JointType.FIXED))).astype(np.int32)
+        if not standalone.size:
+            return None
+        return wp.array(standalone, dtype=wp.int32, device=model.device)
+
+    @staticmethod
     def _compute_body_poses_at_qref(
         model: Model,
         ref_q: wp.array,
         ref_qd: wp.array | None = None,
         ref_body_q: wp.array | None = None,
         ref_body_qd: wp.array | None = None,
+        standalone_static_root_jnts: wp.array[wp.int32] | None = _AUTO_STANDALONE_STATIC_ROOTS,
     ) -> wp.array:
         """Compute body transforms at the reference joint configuration.
 
         Runs :func:`newton.eval_fk` with the given ``ref_q`` and zero
         velocities to obtain world-space body transforms at the reference
-        pose.
+        pose, then writes the authored transforms of standalone world-fixed
+        root bodies skipped by :func:`newton.eval_fk`.
 
         Args:
             model: The Newton :class:`Model`.
             ref_q: Reference joint coordinates [m or rad],
                 ``wp.array[wp.float32]``, shape ``[joint_coord_count]``.
+            standalone_static_root_jnts: Precomputed standalone world-fixed
+                tree root joint indices, or ``None`` when the model has none.
+                When omitted, resolved from ``model`` outside graph capture.
 
         Returns:
             Body transforms at the reference pose [m],
@@ -11877,6 +11922,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ref_state.body_q = ref_body_q
         ref_state.body_qd = ref_body_qd
         eval_fk(model, ref_q, ref_qd, ref_state)
+        if standalone_static_root_jnts is _AUTO_STANDALONE_STATIC_ROOTS:
+            standalone_static_root_jnts = SolverMuJoCo._find_standalone_static_root_joints(model)
+        if standalone_static_root_jnts is not None:
+            wp.launch(
+                update_standalone_static_root_body_q_kernel,
+                dim=standalone_static_root_jnts.shape[0],
+                inputs=[
+                    standalone_static_root_jnts,
+                    model.joint_child,
+                    model.joint_X_p,
+                    model.joint_X_c,
+                ],
+                outputs=[ref_body_q, ref_body_qd],
+                device=model.device,
+            )
         return ref_body_q
 
     def _notify_connect_constraints_changed(
@@ -11907,6 +11967,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._notify_ref_qd,
                 self._notify_ref_body_q,
                 self._notify_ref_body_qd,
+                self._standalone_static_root_jnts,
             )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,

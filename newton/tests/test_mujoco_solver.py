@@ -17688,6 +17688,154 @@ class TestMuJoCoStaticBodyPlanes(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Planes can only be attached to static bodies"):
             SolverMuJoCo(model, use_mujoco_cpu=True, kinematic_root_mode="weld")
 
+    def test_connect_constraint_with_standalone_and_articulated_static_roots(self):
+        """CONNECT anchors use authored reference poses for standalone and articulated static plane bodies."""
+        anchor1 = wp.vec3(0.15, -0.05, 0.0)
+        floor_rot = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.5)
+        floor_xform = wp.transform(wp.vec3(0.0, 0.0, 0.4), floor_rot)
+        ball_xform = wp.transform(wp.vec3(0.0, 0.0, 0.7), wp.quat_identity())
+
+        for kind in ("standalone_static", "standalone_kinematic", "nested_fixed"):
+            for use_mujoco_cpu in (False, True):
+                with self.subTest(kind=kind, use_mujoco_cpu=use_mujoco_cpu):
+                    builder = newton.ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    if kind == "nested_fixed":
+                        base = builder.add_link(mass=0.0, label="base")
+                        floor = builder.add_link(mass=0.0, label="floor")
+                        builder.add_shape_plane(body=floor, width=0.0, length=0.0)
+                        j_base = builder.add_joint_fixed(
+                            parent=-1,
+                            child=base,
+                            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()),
+                        )
+                        j_floor = builder.add_joint_fixed(
+                            parent=base,
+                            child=floor,
+                            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.25), floor_rot),
+                        )
+                        builder.add_articulation([j_base, j_floor])
+                        edited_joint = j_floor
+                    else:
+                        floor = builder.add_link(
+                            xform=floor_xform,
+                            mass=0.0,
+                            is_kinematic=(kind == "standalone_kinematic"),
+                            label="floor",
+                        )
+                        builder.add_shape_plane(body=floor, width=0.0, length=0.0)
+                        edited_joint = builder.add_joint_fixed(
+                            parent=-1,
+                            child=floor,
+                            parent_xform=floor_xform,
+                            label="static_root",
+                        )
+
+                    ball = builder.add_body(
+                        xform=ball_xform,
+                        mass=1.0,
+                        inertia=wp.mat33(np.eye(3)),
+                        label="ball",
+                    )
+                    builder.add_shape_sphere(body=ball, radius=0.1)
+                    constraint = _add_equality_constraint(
+                        builder,
+                        constraint_type=SolverMuJoCo.EqType.CONNECT,
+                        body1=floor,
+                        body2=ball,
+                        anchor=anchor1,
+                    )
+
+                    model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                    if kind != "nested_fixed":
+                        with self.assertWarnsRegex(UserWarning, "standalone world roots"):
+                            solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                    else:
+                        solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+
+                    mapping = solver.mjc_eq_to_newton_eq.numpy()[0]
+                    matches = np.flatnonzero(mapping == constraint)
+                    self.assertEqual(len(matches), 1)
+                    eq_idx = int(matches[0])
+
+                    expected_anchor2 = wp.transform_point(
+                        wp.transform_inverse(ball_xform),
+                        wp.transform_point(floor_xform, anchor1),
+                    )
+                    eq_data = solver.mjw_model.eq_data.numpy()[0, eq_idx]
+                    np.testing.assert_allclose(eq_data[:3], np.array(anchor1), atol=1.0e-6)
+                    np.testing.assert_allclose(eq_data[3:6], np.array(expected_anchor2), atol=1.0e-5)
+                    if use_mujoco_cpu:
+                        np.testing.assert_allclose(
+                            solver.mj_model.eq_data[eq_idx, 3:6], np.array(expected_anchor2), atol=1.0e-5
+                        )
+
+                    ref_q = SolverMuJoCo._build_ref_q(model)
+                    ref_body_q = SolverMuJoCo._compute_body_poses_at_qref(model, ref_q).numpy()
+                    assert_np_equal(ref_body_q[floor], np.array(floor_xform), tol=1.0e-5)
+                    assert_np_equal(ref_body_q[ball], np.array(ball_xform), tol=1.0e-5)
+
+                    # Raise the floor by +0.1 in z and verify JOINT_PROPERTIES updates CONNECT anchor2.
+                    joint_x_p = model.joint_X_p.numpy()
+                    joint_x_p[edited_joint, 2] += 0.1
+                    model.joint_X_p.assign(joint_x_p)
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_PROPERTIES)
+
+                    updated_floor_xform = wp.transform(wp.vec3(0.0, 0.0, 0.5), floor_rot)
+                    expected_updated_anchor2 = wp.transform_point(
+                        wp.transform_inverse(ball_xform),
+                        wp.transform_point(updated_floor_xform, anchor1),
+                    )
+                    eq_data_updated = solver.mjw_model.eq_data.numpy()[0, eq_idx]
+                    np.testing.assert_allclose(eq_data_updated[3:6], np.array(expected_updated_anchor2), atol=1.0e-5)
+                    if use_mujoco_cpu:
+                        np.testing.assert_allclose(
+                            solver.mj_model.eq_data[eq_idx, 3:6], np.array(expected_updated_anchor2), atol=1.0e-5
+                        )
+
+        # Multi-world standalone fixed roots keep distinct per-world CONNECT anchors.
+        scene = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(scene)
+        heights = (0.4, 0.9)
+        for height in heights:
+            world = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(world)
+            floor = world.add_link(
+                xform=wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_identity()),
+                mass=0.0,
+                label="floor",
+            )
+            world.add_shape_plane(body=floor, width=0.0, length=0.0)
+            world.add_joint_fixed(
+                parent=-1,
+                child=floor,
+                parent_xform=wp.transform(wp.vec3(0.0, 0.0, height), wp.quat_identity()),
+                label="static_root",
+            )
+            ball = world.add_body(
+                xform=wp.transform(wp.vec3(0.0, 0.0, 1.2), wp.quat_identity()),
+                mass=1.0,
+                inertia=wp.mat33(np.eye(3)),
+                label="ball",
+            )
+            world.add_shape_sphere(body=ball, radius=0.1)
+            _add_equality_constraint(
+                world,
+                constraint_type=SolverMuJoCo.EqType.CONNECT,
+                body1=floor,
+                body2=ball,
+                anchor=wp.vec3(0.0, 0.0, 0.0),
+            )
+            scene.add_world(world)
+
+        model = scene.finalize()
+        with self.assertWarnsRegex(UserWarning, "standalone world roots"):
+            solver = SolverMuJoCo(model)
+        eq_data = solver.mjw_model.eq_data.numpy()
+        for world_idx, height in enumerate(heights):
+            np.testing.assert_allclose(eq_data[world_idx, 0, :3], [0.0, 0.0, 0.0], atol=1.0e-6)
+            np.testing.assert_allclose(eq_data[world_idx, 0, 3:6], [0.0, 0.0, height - 1.2], atol=1.0e-5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
