@@ -21213,6 +21213,16 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     continue;
                 }}
             """
+    # In dense free-body patches neighboring lanes often disagree on which
+    # normals are loaded. Select the old impulse for inactive normals and
+    # apply zero deltas uniformly so the Jacobian loads can issue earlier.
+    skip_inactive = "if (eff_inv <= 0.0f && row_type != 2) continue;"
+    project_normal = "if (new_impulse < 0.0f) new_impulse = 0.0f;"
+    apply_delta = "delta_impulse != 0.0f"
+    if free_pairs:
+        skip_inactive = ""
+        project_normal += "\n                    if (eff_inv <= 0.0f) new_impulse = old_impulse;"
+        apply_delta = "true"
     unit_rows = f"""{row_header}
                 {stop_unit}
                 if (row_type == {friction_type} && global_iter < friction_start_iteration) {{
@@ -21221,7 +21231,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                     continue;
                 }}
                 const float eff_inv = __ldg(&propagation_eff_mass_inv.data[off]);
-                if (eff_inv <= 0.0f && row_type != 2) continue;
+                {skip_inactive}
                 {row_load}
                 float jv = 0.0f;
                 if (ba >= 0) {{
@@ -21249,7 +21259,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 const float w = regularize ? propagation_row_w.data[off] : 1.0f;
                 float new_impulse = old_impulse + omega * (-residual * eff_inv * w - (1.0f - w) * old_impulse);
                 if (row_type == {contact_type}) {{
-                    if (new_impulse < 0.0f) new_impulse = 0.0f;
+                    {project_normal}
                 }} else if (row_type == {friction_type}) {{
                     {radius}
                     if (slot != parent_idx + 1) {{
@@ -21260,7 +21270,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 }}
                 const float delta_impulse = new_impulse - old_impulse;
                 propagation_impulses.data[off] = new_impulse;
-                if (delta_impulse != 0.0f) {{
+                if ({apply_delta}) {{
                     if (ba >= 0) {{
                         const float2* M2 = (const float2*)(propagation_MiJt_a.data + (size_t)off * 6);
                         const float2* J2 = (const float2*)(propagation_J_a.data + (size_t)off * 6);
