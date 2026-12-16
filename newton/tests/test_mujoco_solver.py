@@ -17466,7 +17466,7 @@ class TestMuJoCoPerWorldMeshContacts(unittest.TestCase):
 
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoWithoutBodyForces(unittest.TestCase):
-    """Steps with ``State.body_f = None``."""
+    """Steps without optional force or control arrays."""
 
     DT = 0.01
 
@@ -17487,6 +17487,56 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                     solver.step(states[0], states[1], control, None, self.DT)
                     states.reverse()
                 np.testing.assert_allclose(states[0].body_qd.numpy()[0], np.zeros(6), atol=1.0e-5)
+
+    def test_control_without_arrays(self):
+        """Treat a ``Control`` without ``joint_f`` or targets like one with zero forces and default targets."""
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
+        link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+        joint = builder.add_joint_revolute(
+            -1,
+            link,
+            axis=newton.Axis.Y,
+            target_ke=10.0,
+            target_kd=2.0,
+            actuator_mode=newton.JointTargetMode.POSITION_VELOCITY,
+        )
+        builder.add_articulation([joint])
+        ball_link = builder.add_link(mass=1.0, com=wp.vec3(0.5, 0.0, 0.0), inertia=wp.mat33(0.1 * np.eye(3)))
+        ball = builder.add_joint_ball(-1, ball_link, actuator_mode=newton.JointTargetMode.POSITION_VELOCITY)
+        builder.joint_target_ke[-3:] = [10.0] * 3
+        builder.joint_target_kd[-3:] = [2.0] * 3
+        builder.add_articulation([ball])
+        builder.add_body(mass=1.0, inertia=wp.mat33(np.eye(3) * 0.01))
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                model = builder.finalize(device="cpu" if use_mujoco_cpu else None)
+                results = []
+                for case in ("zero joint_f", "no joint_f", "empty"):
+                    solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                    states = [model.state(), model.state()]
+                    control = newton.Control() if case == "empty" else model.control()
+                    if case == "no joint_f":
+                        control.joint_f = None
+                    for _ in range(3):
+                        solver.step(states[0], states[1], control, None, self.DT)
+                        states.reverse()
+                    results.append(states[0].joint_q.numpy())
+                self.assertGreater(abs(results[0][0]), 1.0e-4)
+                np.testing.assert_array_equal(results[1], results[0])
+                np.testing.assert_array_equal(results[2], results[0])
+
+                # Without targets, the actuator controls keep the previous step's values.
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                control = model.control()
+                control.joint_target_q.fill_(0.5)
+                control.joint_target_qd.fill_(-0.5)
+                solver.step(states[0], states[1], control, None, self.DT)
+                mj_ctrl = solver.mj_data.ctrl if use_mujoco_cpu else solver.mjw_data.ctrl.numpy()[0]
+                previous = np.array(mj_ctrl, copy=True)
+                self.assertTrue(np.all(previous != 0.0))
+                solver.step(states[1], states[0], newton.Control(), None, self.DT)
+                mj_ctrl = solver.mj_data.ctrl if use_mujoco_cpu else solver.mjw_data.ctrl.numpy()[0]
+                np.testing.assert_array_equal(mj_ctrl, previous)
 
 
 if __name__ == "__main__":
