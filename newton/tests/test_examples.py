@@ -42,6 +42,7 @@ from newton.tests.test_viewer_get_frame import _make_headless_viewer_gl_or_skip
 from newton.tests.unittest_utils import (
     ASSET_CACHE_REFRESH_OUTPUT_RE,
     INFO_LOG_PREFIX_RE,
+    MODULE_LOAD_OUTPUT_RE,
     MUJOCO_MODULES,
     NEWTON_ASSET_DOWNLOAD_OUTPUT_RE,
     PXR_WORK_THREAD_LIMIT_OUTPUT_RE,
@@ -2028,7 +2029,40 @@ add_contact_example_test(
 
 
 class TestMultiphysicsExamples(NewtonTestCase):
-    pass
+    def test_parcel_gate_routing(self):
+        """A parcel routed to the second gate passes the first while the second opens."""
+        from newton.examples.multiphysics import example_parcel_sorting_conveyor as conveyor  # noqa: PLC0415
+
+        self.allowOutputRegex(MODULE_LOAD_OUTPUT_RE, stream="stdout")
+        dt = 1.0 / 120.0
+        lead = 0.24 + conveyor.BELT_SPEED * conveyor.GATE_ANGLE / conveyor.GATE_RATE
+        # This position is in the approach zones of both gates.
+        pos = (conveyor.GATE_PIVOTS_X[0], conveyor.UPPER_LANE_Y, conveyor.HIGH_Z + 0.1)
+        with wp.ScopedDevice("cpu"):
+            poses = wp.array([wp.transform(pos, wp.quat_identity())], dtype=wp.transform)
+            parcels = wp.array([0], dtype=int)
+            routes = wp.array([1], dtype=int)
+            hinges = wp.array([0, 1], dtype=int)
+            pivots = wp.array(
+                [wp.transform((x, 0.0, 0.0), wp.quat_identity()) for x in conveyor.GATE_PIVOTS_X[:2]],
+                dtype=wp.transform,
+            )
+            q, qd = wp.zeros(2, dtype=float), wp.zeros(2, dtype=float)
+            next_q, next_qd = wp.zeros_like(q), wp.zeros_like(qd)
+            steps = int(np.ceil(conveyor.GATE_ANGLE / (conveyor.GATE_RATE * dt)))
+            for step in range(steps + 1):
+                wp.launch(
+                    conveyor._drive_gates,
+                    dim=2,
+                    inputs=[poses, parcels, routes, hinges, pivots, hinges, hinges, lead, dt, q],
+                    outputs=[qd, next_q, next_qd],
+                )
+                expected = min((step + 1) * conveyor.GATE_RATE * dt, conveyor.GATE_ANGLE)
+                np.testing.assert_allclose(next_q.numpy(), [0.0, expected], atol=2e-7)
+                np.testing.assert_allclose(q.numpy() + dt * qd.numpy(), next_q.numpy(), atol=1e-7)
+                np.testing.assert_array_equal(next_qd.numpy(), qd.numpy())
+                q, next_q = next_q, q
+                qd, next_qd = next_qd, qd
 
 
 add_example_test(
