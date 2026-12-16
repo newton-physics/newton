@@ -227,11 +227,16 @@ Forces are evaluated once at the final internal configuration, using the
 same force law, material mixing, prescribed motion, and step-start history
 as the solve. They are not time-step averages or sums over nonlinear
 iterations. With affine bodies enabled, this configuration precedes the
-projection to rigid poses. Normal and friction forces use their respective
-skeleton and offset surface anchors when calculating torque. Dynamic-body
-torques refer to the final COM; prescribed-body torques refer to the input
-COM, even when their contact positions use predicted motion. In deformable-only
-mode the reference follows the prescribed body pose used by the contact solve.
+projection to rigid poses.
+
+For rigid-rigid contacts, Style3D computes torque using the skeleton point
+for the normal force and the offset surface point for friction. For
+particle-shape contacts, both forces act at the same shape-side contact point.
+
+Dynamic-body torques refer to the final COM. Prescribed-body torques refer
+to the input COM, even when their contact positions use predicted motion.
+In deformable-only mode the reference follows the prescribed body pose used
+by the contact solve.
 Thus positions reconstructed by a sensor or viewer from rigid poses may differ
 from the internal affine or predicted contact positions.
 
