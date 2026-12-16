@@ -2973,21 +2973,21 @@ class TestUrdfJointFriction(unittest.TestCase):
     <link name="base_link">
         <inertial><mass value="1.0"/><inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
     </link>
-    <link name="rev_link">
+    <link name="revolute_link">
         <inertial><mass value="1.0"/><inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
     </link>
-    <link name="pris_link">
+    <link name="prismatic_link">
         <inertial><mass value="1.0"/><inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
     </link>
-    <joint name="rev_joint" type="revolute">
+    <joint name="revolute_joint" type="revolute">
         <parent link="base_link"/>
-        <child link="rev_link"/>
+        <child link="revolute_link"/>
         <axis xyz="0 0 1"/>
         <limit lower="0.5" upper="1.5" effort="10" velocity="1"/>
     </joint>
-    <joint name="pris_joint" type="prismatic">
-        <parent link="rev_link"/>
-        <child link="pris_link"/>
+    <joint name="prismatic_joint" type="prismatic">
+        <parent link="revolute_link"/>
+        <child link="prismatic_link"/>
         <axis xyz="0 0 1"/>
         <limit lower="0.5" upper="1.5" effort="10" velocity="1"/>
     </joint>
