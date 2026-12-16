@@ -24,7 +24,6 @@ from ...geometry.types import Heightfield
 from ...sim import BodyFlags, JointTargetMode, JointType, ModelBuilder
 from ...sim.enums import friction_mode_from_condim
 from ...sim.model import Model
-from ...usd.schemas import solref_to_stiffness_damping
 from ...utils.deprecation import warn_deprecation
 from ...utils.import_mjcf import _AXIS_PARALLEL_TOLERANCE, _HINGE_ANCHOR_TOLERANCE, _common_hinge_anchor
 from ...utils.import_utils import (
@@ -1428,11 +1427,6 @@ def parse_mjcf(
             rgba = model.mat_rgba[material_id].copy()
         cfg = builder.default_shape_cfg.copy()
         cfg.density = 0.0
-        ke, kd = solref_to_stiffness_damping(model.geom_solref[i])
-        if ke is not None:
-            cfg.ke = ke
-        if kd is not None:
-            cfg.kd = kd
         cfg.mu, cfg.mu_torsional, cfg.mu_rolling = map(float, model.geom_friction[i])
         if spec.geoms[i] not in default_friction_modes:
             cfg.friction_mode = friction_mode_from_condim(int(model.geom_condim[i]))

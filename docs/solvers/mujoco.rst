@@ -117,7 +117,7 @@ is authored, otherwise ``default_joint_cfg.rest_q`` in Newton units.
 Authored or inherited ``solreflimit`` overrides builder limit gains;
 when omitted, customized ``limit_ke`` / ``limit_kd`` use the assembled model's
 effective inertia, otherwise MuJoCo's default applies. Raw contact ``solref``
-is retained for ``SolverMuJoCo`` and also approximated as Newton contact gains.
+is retained for ``SolverMuJoCo``; Newton contact gains keep the builder defaults.
 
 Attachment, copying, fixed-joint collapsing, and replication use Newton's
 builder. Automatic parameters resolve against the assembled model:

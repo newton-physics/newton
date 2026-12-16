@@ -1224,15 +1224,15 @@ class TestImportMjcfNative(unittest.TestCase):
             biastype="affine" biasprm="0 -10 -2"/></actuator></mujoco>"""
         self.assert_roundtrip(xml, ("actuator_gaintype", "actuator_gainprm", "actuator_biasprm"))
 
-    def test_contact_material_conversion(self):
-        """Populate Newton contact gains while retaining raw MuJoCo parameters."""
+    def test_contact_material_defaults(self):
+        """Keep builder contact gains while retaining raw MuJoCo parameters."""
         import mujoco
 
-        for defaults, authored, expected in (
-            ("", "", (2500.0, 100.0)),
-            ("", 'solref=".04 .5"', (2500.0, 50.0)),
-            ('<default><geom solref=".05 2"/></default>', "", (100.0, 40.0)),
-            ("", 'solref="-1200 -35"', (1200.0, 35.0)),
+        for defaults, authored in (
+            ("", ""),
+            ("", 'solref=".04 .5"'),
+            ('<default><geom solref=".05 2"/></default>', ""),
+            ("", 'solref="-1200 -35"'),
         ):
             with self.subTest(defaults=defaults, authored=authored):
                 xml = f'<mujoco>{defaults}<worldbody><body><joint/><geom size=".1" {authored}/></body></worldbody></mujoco>'
@@ -1241,8 +1241,8 @@ class TestImportMjcfNative(unittest.TestCase):
                 builder.default_shape_cfg.kd = 456.0
                 builder.add_mjcf_native(xml)
                 model = builder.finalize()
-                np.testing.assert_allclose(model.shape_material_ke.numpy(), [expected[0]])
-                np.testing.assert_allclose(model.shape_material_kd.numpy(), [expected[1]])
+                np.testing.assert_allclose(model.shape_material_ke.numpy(), [123.0])
+                np.testing.assert_allclose(model.shape_material_kd.numpy(), [456.0])
                 reference = mujoco.MjModel.from_xml_string(xml)
                 solver = SolverMuJoCo(model)
                 np.testing.assert_allclose(solver.mj_model.geom_solref, reference.geom_solref)
