@@ -707,6 +707,23 @@ class TestSteelLaunchConfig(unittest.TestCase):
             with self.subTest(n_dofs=n_dofs, max_constraints=max_constraints, shared_memory=shared_memory):
                 self.assertEqual(_select_hinv_jt_chunk_size(n_dofs, max_constraints, shared_memory, 64), expected)
 
+    def test_hinv_execution_plan_budgets_the_fused_diagonal(self):
+        """Keep the plain 32-row tile and shrink the fused tile to fit its product and reduction."""
+        for budget, expected_fused in ((101376, 16), (107776, 16), (108032, 32)):
+            for compute_diag, expected in ((False, 32), (True, expected_fused)):
+                with self.subTest(budget=budget, compute_diag=compute_diag):
+                    plan = _SteelExecutionPlan.build(
+                        [112],
+                        max_constraints=1024,
+                        max_shared_memory=budget,
+                        cholesky_kernel="auto",
+                        hinv_jt_kernel="auto",
+                        small_dof_threshold=12,
+                        tile_threads=64,
+                        compute_diag=compute_diag,
+                    )
+                    self.assertEqual(plan.hinv_jt_chunk_size(112), expected)
+
     def test_hinv_chunk_selection_accounts_for_tile_threads(self):
         """Include tile scratch space when selecting response chunks."""
         self.assertEqual(_select_hinv_jt_chunk_size(50, 384, 30000, 64), 32)
