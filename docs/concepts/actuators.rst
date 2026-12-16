@@ -1026,16 +1026,32 @@ across actuator batches, solves each supply independently, then applies torque a
 updates the component states. Do not also step the individual components.
 Joint velocities stay fixed during this electrical solve.
 
-At a trial bus voltage ``V``, a DC motor requests the bus current
-``d (d V - kt speed) / R``, where ``d`` is duty after the firmware clamp.
-The solve includes the end-of-step open-circuit voltage and polarization for
-the current held over the step. A DC source with capacitance uses backward
-Euler. For fixed duties and a single linear battery segment the voltage
-equation is affine. Live current clamps and changes of operating region use
-a safeguarded Newton iteration (up to 32 iterations per supply). The solver
-starts at the unloaded voltage. For loads with multiple equilibria this
-does not guarantee selection of a particular root. Gradients use implicit
-differentiation at a regular root away from clamp and protection transitions.
+Each supply solves for the bus voltage ``V`` at which its own voltage equation
+and the current its motors draw agree. The solver does not know the motor
+physics. At a trial voltage, every motor reports the bus current it would draw
+and the slope of that current over ``V``. For a :class:`MotorDC` with duty
+``d`` after the firmware clamps, the current is ``d (d V - kt speed) / R``.
+Its slope includes the change of ``d`` with ``V``, which each duty clamp
+reports through :meth:`ClampingBase.modify_duty_slope`. An active
+:class:`ClampingCurrentDuty` window holds the winding voltage ``d V`` fixed.
+Different motors can therefore share one supply.
+
+Each step evaluates the motors ``iterations`` times (at least 2, 4 by default).
+After every evaluation but the last, each supply takes one safeguarded Newton
+step, starting from the voltage of the previous step. The step uses the
+evaluated voltage with the smallest residual, so the published voltage, currents
+and discharge limit are consistent even when the solve has not converged.
+Protection trips only on a converged voltage or when the solver has proven the
+operating point out of range. The supply equation includes the
+end-of-step open-circuit voltage and polarization for the current held over the
+step. A DC source with capacitance uses backward Euler. For fixed duties and a
+single linear battery segment the equation is affine and one Newton step is
+exact. Smooth loads converge quadratically from the previous voltage. Near a
+fold of a constant-power load, such as an active current clamp, the solver falls
+back to bisection. With few iterations, a large change within one step can
+leave a residual error. For loads with multiple equilibria,
+the warm start follows the branch of the previous step. Gradients flow through
+the iterations.
 
 A finite ``max_discharge_current`` [A] requires :class:`ActuatorSystem`. It
 models an ideal controller that limits net battery discharge immediately.
@@ -1047,11 +1063,9 @@ motors keep their duty. This policy is independent of per-motor winding
 current limits and battery protection. Excess regeneration beyond the
 charge limit is assumed dissipated outside the pack.
 
-The coupled path supports :class:`MotorDC` with zero or one
-:class:`ClampingCurrentDuty` on each supplied batch. Use distinct states
-and controls for each step recorded on a differentiation tape. A protection
-trip publishes zero voltage before applying effort. A disconnected pack
-delivers no current on that step.
+Use distinct states and controls for each step recorded on a differentiation
+tape. A protection trip publishes zero voltage before applying effort. A
+disconnected pack delivers no current on that step.
 
 Separate actuator and supply steps
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

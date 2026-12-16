@@ -1124,6 +1124,14 @@ class Actuator:
             (orig_target_pos, orig_target_vel, orig_feedforward),
         )
 
+    def _supply_load(self, actuation, bus_voltage, supply_current, supply_conductance):
+        """Write the supply current and its slope over the bus voltage at a trial *bus_voltage*, applying nothing."""
+        supply_voltage = wp.empty_like(self._supply_voltage) if self.requires_grad else self._supply_voltage
+        self.motor.compute_supply_voltage(bus_voltage, self.actuator_indices, supply_voltage, device=self.device)
+        self._effort_mode.supply_load(
+            actuation, supply_voltage, self.actuator_indices, supply_current, supply_conductance
+        )
+
     def _apply_step(self, sim_state, sim_control, current_act_state, next_act_state, actuation, scale=None):
         """Convert duty at the resolved bus voltage, accumulate effort and commit controller state."""
         positions = _require_array(sim_state, self.state_pos_attr)

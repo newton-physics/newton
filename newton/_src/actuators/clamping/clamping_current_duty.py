@@ -57,6 +57,27 @@ def _current_duty_clamp_kernel(
     dst[i] = wp.clamp(duty, -max_duty[i], max_duty[i])
 
 
+@wp.kernel
+def _current_duty_slope_kernel(
+    supply_voltage: wp.array[float],
+    max_duty: wp.array[float],
+    follows_supply: int,
+    src_duty: wp.array[float],
+    dst_duty: wp.array[float],
+    src_slope: wp.array[float],
+    dst_slope: wp.array[float],
+):
+    i = wp.tid()
+    duty = dst_duty[i]
+    slope = float(0.0)
+    if duty == src_duty[i]:
+        slope = src_slope[i]
+    elif follows_supply != 0 and wp.abs(duty) < max_duty[i]:
+        # The window holds the winding voltage duty * V fixed.
+        slope = -duty / supply_voltage[i]
+    dst_slope[i] = slope
+
+
 class ClampingCurrentDuty(ClampingBase):
     r"""Limit signed duty using a DC-motor current estimate, then ``max_duty``.
 
@@ -267,5 +288,35 @@ class ClampingCurrentDuty(ClampingBase):
                 src_forces,
             ],
             outputs=[dst_forces],
+            device=device,
+        )
+
+    def modify_duty_slope(
+        self,
+        src_duty: wp.array[float],
+        dst_duty: wp.array[float],
+        src_slope: wp.array[float],
+        dst_slope: wp.array[float],
+        supply_voltage: wp.array[float],
+        velocities: wp.array[float],
+        vel_indices: wp.array[wp.uint32],
+        device: wp.Device | None = None,
+    ) -> None:
+        """In INPUT mode, an active current window holds the winding voltage, so duty falls as ``-duty / V``.
+
+        See :meth:`ClampingBase.modify_duty_slope <newton.actuators.ClampingBase.modify_duty_slope>`.
+        """
+        wp.launch(
+            _current_duty_slope_kernel,
+            dim=len(src_duty),
+            inputs=[
+                supply_voltage,
+                self.max_duty,
+                int(self.voltage_source is self.VoltageSource.INPUT),
+                src_duty,
+                dst_duty,
+                src_slope,
+            ],
+            outputs=[dst_slope],
             device=device,
         )

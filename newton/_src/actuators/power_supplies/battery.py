@@ -67,6 +67,30 @@ def _pair_decay(tau: float, dt: float) -> float:
     return 0.0
 
 
+@wp.func
+def _advance_pairs(
+    b: int,
+    dt: float,
+    cell_current: float,
+    polarization_resistance: wp.array2d[float],
+    polarization_time_constant: wp.array2d[float],
+    polarization_voltage_in: wp.array2d[float],
+    polarization_voltage_out: wp.array2d[float],
+) -> wp.vec2:
+    drop = float(0.0)
+    step_resistance = float(0.0)
+    for k in range(polarization_voltage_out.shape[1]):
+        pair_resistance = polarization_resistance[b, k]
+        v = float(0.0)
+        if pair_resistance > 0.0:
+            decay = _pair_decay(polarization_time_constant[b, k], dt)
+            v = decay * polarization_voltage_in[b, k] + pair_resistance * cell_current * (1.0 - decay)
+            step_resistance += pair_resistance * (1.0 - decay)
+        polarization_voltage_out[b, k] = v
+        drop += v
+    return wp.vec2(drop, step_resistance)
+
+
 @wp.kernel
 def _battery_advance(
     capacity: wp.array[float],
@@ -107,17 +131,17 @@ def _battery_advance(
 
     # Exact update of each polarization pair; a pair of zero resistance is absent.
     # Over the step, the pack's voltage falls by step_resistance per ampere.
-    drop = float(0.0)
-    step_resistance = resistance[b]
-    for k in range(polarization_voltage_out.shape[1]):
-        pair_resistance = polarization_resistance[b, k]
-        v = float(0.0)
-        if pair_resistance > 0.0:
-            decay = _pair_decay(polarization_time_constant[b, k], dt)
-            v = decay * polarization_voltage_in[b, k] + pair_resistance * cell_current * (1.0 - decay)
-            step_resistance += pair_resistance * (1.0 - decay)
-        polarization_voltage_out[b, k] = v
-        drop += v
+    pairs = _advance_pairs(
+        b,
+        dt,
+        cell_current,
+        polarization_resistance,
+        polarization_time_constant,
+        polarization_voltage_in,
+        polarization_voltage_out,
+    )
+    drop = pairs[0]
+    step_resistance = resistance[b] + pairs[1]
 
     efficiency = float(1.0)
     if cell_current < 0.0:

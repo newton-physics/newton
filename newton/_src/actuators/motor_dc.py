@@ -33,6 +33,7 @@ def _motor_dc_kernel(
     resistance: wp.array[float],
     voltage_command: wp.array[float],
     supply_current_scale: wp.array[float],
+    duty_slope: wp.array[float],
     forces: wp.array[float],
     supply_current: wp.array[float],
     supply_conductance: wp.array[float],
@@ -64,8 +65,12 @@ def _motor_dc_kernel(
     if supply_current:
         supply_current[actuator_indices[i]] = duty * current
     if supply_conductance:
-        # At a fixed duty, the supply current duty * (duty * V - kt * qd) / R has the slope duty^2 / R.
-        supply_conductance[actuator_indices[i]] = duty * duty / resistance[i]
+        # The supply current duty * (duty * V - kt * qd) / R has the slope duty^2 / R at a fixed duty,
+        # plus the term of a duty that changes with V.
+        slope = duty * duty
+        if duty_slope and wp.abs(duty) < 1.0:
+            slope += duty_slope[i] * (2.0 * duty * supply_voltage[i] - back_emf)
+        supply_conductance[actuator_indices[i]] = slope / resistance[i]
 
 
 class MotorDC:
@@ -236,6 +241,7 @@ class MotorDC:
         *,
         supply_conductance: wp.array[float] | None = None,
         supply_current_scale: wp.array[float] | None = None,
+        duty_slope: wp.array[float] | None = None,
     ) -> None:
         """Read the voltage command from *voltage_command*, write the motor effort to *forces*.
 
@@ -263,6 +269,11 @@ class MotorDC:
                 each actuator may draw, indexed by *actuator_indices*,
                 or ``None`` for no limit. Below 1, a motor drawing current
                 from its supply lowers its duty until it draws that fraction.
+            duty_slope: Derivative of each slot's duty over its supply voltage
+                [1/V], shape ``(N,)``, from duty clamps that depend on the supply
+                voltage, see
+                :meth:`ClampingBase.modify_duty_slope <newton.actuators.ClampingBase.modify_duty_slope>`.
+                ``None`` reports *supply_conductance* at a fixed duty.
         """
         if supply_current_scale is not None and actuator_indices is None:
             raise ValueError("supply_current_scale requires actuator_indices")
@@ -278,6 +289,7 @@ class MotorDC:
                 self.resistance,
                 voltage_command,
                 supply_current_scale,
+                duty_slope,
             ],
             outputs=[forces, supply_current, supply_conductance],
             device=device,

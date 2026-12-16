@@ -40,6 +40,7 @@ class _EffortModeExplicit:
         self._control_output = control_output
         self._motor_voltage = motor_voltage
         self._requires_grad = requires_grad
+        self._trial = None
 
     def is_graphable(self) -> bool:
         return self._control.is_graphable() and (self._motor is None or self._motor.is_graphable())
@@ -135,3 +136,63 @@ class _EffortModeExplicit:
             **kwargs,
         )
         return step.computed
+
+    def supply_load(self, step, supply_voltage, actuator_indices, supply_current, supply_conductance):
+        """Report the supply current and its slope over the supply voltage at a trial voltage, without applying it."""
+        n = len(step.output)
+        if self._requires_grad:
+            duties = [wp.empty(n, dtype=float, device=self._device, requires_grad=True) for _ in self._clamping]
+            slopes = [wp.empty(n, dtype=float, device=self._device, requires_grad=True) for _ in self._clamping]
+            zero = wp.zeros(n, dtype=float, device=self._device)
+            motor_voltage = wp.empty(n, dtype=float, device=self._device, requires_grad=True)
+            forces = wp.empty(n, dtype=float, device=self._device, requires_grad=True)
+        else:
+            if self._trial is None:
+                pair = [wp.empty(n, dtype=float, device=self._device) for _ in range(4)]
+                self._trial = (pair[:2], pair[2:], wp.zeros(n, dtype=float, device=self._device))
+            duties, slopes, zero = self._trial
+            duties = [duties[k % 2] for k in range(len(self._clamping))]
+            slopes = [slopes[k % 2] for k in range(len(self._clamping))]
+            motor_voltage, forces = self._motor_voltage, step.computed
+        duty, slope = step.output, zero
+        for clamp, clamped, clamped_slope in zip(self._clamping, duties, slopes, strict=True):
+            clamp.modify_forces(
+                duty,
+                clamped,
+                step.positions,
+                step.motor_velocities,
+                step.pos_indices,
+                step.motor_vel_indices,
+                self._device,
+                supply_voltage=supply_voltage,
+            )
+            clamp.modify_duty_slope(
+                duty,
+                clamped,
+                slope,
+                clamped_slope,
+                supply_voltage,
+                step.motor_velocities,
+                step.motor_vel_indices,
+                self._device,
+            )
+            duty, slope = clamped, clamped_slope
+        wp.launch(
+            _duty_to_voltage_kernel,
+            dim=n,
+            inputs=[duty, supply_voltage],
+            outputs=[motor_voltage],
+            device=self._device,
+        )
+        self._motor.compute(
+            motor_voltage,
+            forces,
+            step.motor_velocities,
+            step.motor_vel_indices,
+            supply_voltage,
+            actuator_indices,
+            supply_current,
+            device=self._device,
+            supply_conductance=supply_conductance,
+            duty_slope=slope,
+        )
