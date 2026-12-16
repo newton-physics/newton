@@ -13457,9 +13457,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                     if split is not None:
                         width = passes[0]
                     elif free_pairs:
-                        # Spread the ordered colors over roughly one warp per dynamic pair
-                        # so long manifolds do not stall other pairs in the same warp.
-                        width *= 2
+                        # Give each pair in a dense color roughly one warp, even past
+                        # the regular grid cap. Bound idle blocks in sparsely filled worlds.
+                        width = min(32768, 16 * ((bodies + 31) // 32))
                     islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
                     parallel_pairs = island_start is not None and self._parallel_contact_rows
                     # Cover 24 pairs per block at eight lanes each without crowding out smaller islands.
