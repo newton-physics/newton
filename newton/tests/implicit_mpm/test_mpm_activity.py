@@ -284,6 +284,9 @@ def test_cached_streaming_restores_left_sand(test, device):
             make_pool(settle_dt=0.0)
         with test.assertRaisesRegex(ValueError, "tile radius"):
             make_pool(tile_radius=0.0)
+        # the part of this rectangle that lies on the surface mesh is narrower than the pool
+        with test.assertRaisesRegex(ValueError, "within the world's surface mesh"):
+            make_pool(world_bounds=[(1.5, -0.5, 2.5, 0.5)])
 
     model, state, pool = make_pool()
     # no pool is placed before the first update
@@ -391,6 +394,13 @@ def test_cached_streaming_restores_left_sand(test, device):
         x = state.particle_q.numpy()[loaded()][:, 0]
         test.assertGreaterEqual(float(x.min()), 0.2)
         test.assertLessEqual(float(x.max()), 1.0)
+
+    with test.subTest("single layer"):
+        # one layer of particles has no height to lose when it settles
+        single = template[template[:, 2] > -0.05]
+        model, state, pool = make_pool(tile_template=single)
+        move(0.0)
+        test.assertEqual(int(loaded().sum()), tiles_per_pool * len(single))
 
     with test.subTest("solver steps"):
         # the solver follows the paged masses, radii and flags through the notification, also in a captured graph

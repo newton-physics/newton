@@ -191,7 +191,8 @@ def get_particle_settled_state(
             f"MPM template did not settle in {settle_time_s} s (max speed {speed:.6g} m/s, limit {settle_speed} m/s)"
         )
     q = state.particle_q.numpy()
-    if float(np.ptp(q[:, 2])) < 0.25 * layer_depth:
+    # A template of several layers must keep a part of its height; a single layer has none to keep.
+    if float(np.ptp(q[:, 2])) < 0.25 * float(np.ptp(positions[:, 2])):
         raise RuntimeError("MPM template collapsed against the floor instead of supporting its material depth")
     q[:, 2] += base
     return {

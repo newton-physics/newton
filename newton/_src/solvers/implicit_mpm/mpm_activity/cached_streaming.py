@@ -168,7 +168,8 @@ class CachedParticleStreaming:
         settle_speed: Fastest particle allowed at the end of the settling run [m/s].
         settle_dt: Time step of the settling run [s].
         world_bounds: Rectangle that holds each world's pool when the worlds share a mesh but have separate
-            grounds, shape ``(world_count, 4)``: X min, Y min, X max, Y max [m]. None uses each surface's extent.
+            grounds, shape ``(world_count, 4)``: X min, Y min, X max, Y max [m]. The pool stays inside both the
+            rectangle and the surface. None uses each surface's extent.
         cache_property: Names from ``CACHE_PROPERTIES`` that a saved record keeps. None keeps all.
     """
 
@@ -285,12 +286,17 @@ class CachedParticleStreaming:
                 f"choose from {sorted(CACHE_PROPERTIES)}."
             )
         self.cache_property = None if cache_property is None else tuple(cache_property)
-        if world_bounds is None:
-            limits = np.concatenate((bounds[:, 0, :2], bounds[:, 1, :2]), axis=1)
-        else:
-            limits = np.asarray(world_bounds, dtype=np.float32)
-            if limits.shape != (world_count, 4) or np.any(limits[:, 2:] - limits[:, :2] < np.asarray(self.pool_size)):
-                raise ValueError("World bounds need one rectangle per world that is at least as large as the pool.")
+        limits = np.concatenate((bounds[:, 0, :2], bounds[:, 1, :2]), axis=1)
+        if world_bounds is not None:
+            requested = np.asarray(world_bounds, dtype=np.float32)
+            if requested.shape != (world_count, 4):
+                raise ValueError("World bounds need one rectangle per world: X min, Y min, X max, Y max.")
+            # A pool lies inside its world's rectangle and on its surface mesh.
+            limits = np.concatenate(
+                (np.maximum(requested[:, :2], limits[:, :2]), np.minimum(requested[:, 2:], limits[:, 2:])), axis=1
+            )
+            if np.any(limits[:, 2:] - limits[:, :2] < np.asarray(self.pool_size)):
+                raise ValueError("Each world's bounds must hold a pool within the world's surface mesh.")
         self.surface_limits = limits
         self.surface_center = wp.array(0.5 * (limits[:, :2] + limits[:, 2:]), dtype=wp.vec2, device=device)
         self.surface_size = wp.array(limits[:, 2:] - limits[:, :2], dtype=wp.vec2, device=device)
