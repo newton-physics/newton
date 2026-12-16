@@ -253,20 +253,23 @@ time:
 Apply both material APIs. Use ``newton:curvesTwistRelaxationRatio`` or
 ``newton:curvesStretchRelaxationRatio`` for twist or axial stretch.
 With a ``newton-usd-schemas`` release that does not define these properties,
-declare the relaxation properties as ``custom float4``. A welded cable uses the
-first curve's material in sorted prim-path order. The importer warns if
-relaxation coefficients differ across the welded curves.
+declare the relaxation properties as ``custom float4``. If all coefficients are
+zero, the importer keeps the authored values in the cable metadata without
+creating a material row. A welded cable uses the first curve's material in
+sorted prim-path order. The importer logs a warning if relaxation coefficients
+differ across the welded curves.
 
 **Live edits and CUDA graphs.** After editing an enabled model, call
 ``solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)``
 outside CUDA graph capture. The flag covers shared relaxation coefficients
 and joint bindings. Existing graphs replay with the updated coefficients.
+Rebinding a joint preserves the history in the input State.
 To enable relaxation that was inactive at solver construction,
 create a new :class:`~newton.solvers.SolverVBD` and recapture graphs. If no joint
 had an active relaxation branch at model finalization, also rebuild the model to
 allocate State history. A solver constructed without active relaxation does
-not update reserved history. For a stress-free start, call
-``solver.reset_relaxation_history(state)`` on the new solver before stepping.
+not update reserved history. For a stress-free start after rebinding or
+rebuilding, call ``solver.reset_relaxation_history(state)`` before stepping.
 When replaying a standalone CUDA graph with an odd number
 of substeps, use ``state_0.assign(state_1)`` instead of swapping the States after
 the final substep so the next replay reads the current history.
@@ -296,14 +299,21 @@ change stays below half a turn per joint between sampled poses and within a
 step. The equilibrium twist spring uses the principal angle.
 
 **Precision.** History uses float64 to retain small changes under preload.
-The body solve uses float32. If shear stiffness greatly exceeds stretch
-stiffness, a rotated rod can lose axial accuracy or diverge. A smaller timestep
-can help.
+The body solve uses float32. VBD rejects a relaxing mode if the reciprocal
+of its instantaneous stiffness would be subnormal in float32, because CUDA
+fast math can round it to zero. Below this limit the solve has the float32
+limits of an elastic rod with the same instantaneous stiffness: several joints
+or large rotations near the limit can overflow, and a stiff bend on a very
+light body without twist stiffness can give non-finite poses. If shear
+stiffness greatly exceeds stretch stiffness, a rotated rod can lose axial
+accuracy or diverge. A smaller timestep can help in the last two cases.
 
 **Solver support.** Use :class:`~newton.solvers.SolverVBD` with the complete model
 for shared rod materials. Partial views and views that disable bound joints are
-unsupported. :class:`~newton.solvers.experimental.coupled.SolverCoupled` rejects
-models that define a shared rod material, even if no joint uses it.
+unsupported. :class:`~newton.solvers.experimental.coupled.SolverCoupled`,
+:class:`~newton.solvers.experimental.coupled.SolverCoupledProxy` and
+:class:`~newton.solvers.experimental.coupled.SolverCoupledADMM` reject models
+that define a shared rod material, even if no joint uses it.
 
 See the :ref:`cable examples <vbd-cable-examples>` for runnable examples.
 

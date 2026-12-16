@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import math
 import warnings
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
@@ -636,15 +636,25 @@ def _apply_local_rod_material_gains(
 @dataclass(slots=True)
 class _CableRodMaterial:
     coefficients: dict[str, wp.vec4]
-    index: int | None = field(default=None, compare=False)
+    index: int | None = None
 
     def bind(self, builder: ModelBuilder, joints: list[int]) -> None:
         """Create a shared material row only when at least one rod joint uses it."""
         if not joints:
             return
         if self.index is None:
-            self.index = builder.add_rod_material(**self.coefficients)
+            coefficients = _nonzero_rod_coefficients(self)
+            if not coefficients:
+                return
+            self.index = builder.add_rod_material(**coefficients)
         builder._bind_rod_material(self.index, joints)
+
+
+def _nonzero_rod_coefficients(material: _CableRodMaterial | None) -> dict[str, wp.vec4]:
+    """Omitted vectors default to zero. Keep explicit zeros only in the authored metadata."""
+    if material is None:
+        return {}
+    return {key: value for key, value in material.coefficients.items() if any(value)}
 
 
 def _cable_material_metadata(
@@ -1208,7 +1218,8 @@ def _deformable_prepare_cable_topology(
         )
         rod_materials = [_get_cable_rod_material(ctx, curve_recs[p].prim) for p in comp_paths]
         representative = rod_materials[0]
-        if any(material != representative for material in rod_materials[1:]):
+        coefficients = _nonzero_rod_coefficients(representative)
+        if any(_nonzero_rod_coefficients(material) != coefficients for material in rod_materials[1:]):
             logger.warning(
                 "cable graph '%s': welded curves have differing relaxation coefficients; using '%s' for the whole component.",
                 cid,

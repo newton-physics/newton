@@ -2603,7 +2603,7 @@ class ModelBuilder:
 
     @property
     def rod_material_count(self) -> int:
-        """Number of shared rod materials in the builder."""
+        """Number of experimental rod material rows in the builder."""
         return len(self.rod_material_relaxation_time)
 
     @property

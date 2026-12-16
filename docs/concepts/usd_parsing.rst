@@ -302,8 +302,9 @@ The first release deliberately supports a narrow, predictable set of inputs:
     force times time; bend and twist use force times distance squared and force times distance
     squared times time. Newton damping requires the base
     ``PhysicsCurvesDeformableMaterialAPI``; without it, the damping is ignored.
-    With both material APIs, the importer reads :ref:`rod relaxation <vbd-cable-relaxation>`
-    at USD default time. If your ``newton-usd-schemas`` release lacks these properties, author
+    With both material APIs, the importer reads experimental
+    :ref:`rod relaxation <vbd-cable-relaxation>` properties at USD default time.
+    If your ``newton-usd-schemas`` release lacks these properties, author
     the relaxation times and the bend, twist and stretch ratios as ``custom float4`` values.
     The importer logs and skips these properties if the base API is missing. An invalid
     component causes the importer to log and skip the entire ``float4``. Other properties

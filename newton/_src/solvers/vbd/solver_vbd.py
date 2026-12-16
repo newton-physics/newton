@@ -2272,20 +2272,20 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         authored = np.stack([equilibrium[dof + 3], equilibrium[dof + 5], equilibrium[dof + 2]], axis=1)
         stiffness = np.where(active, ratios * authored[:, :, None], 0.0)
         _validate_compliant_alm_material_coefficient(stiffness, "Rod relaxation branch stiffness")
-        _validate_compliant_alm_material_coefficient(
-            authored + np.sum(stiffness, axis=2), "Rod relaxation instantaneous stiffness"
-        )
         packed = stiffness.astype(np.float32)
         if np.any((stiffness > 0.0) & (packed == 0.0)):
             raise ValueError("Rod relaxation branch stiffness is too small for float32.")
         if not np.any(packed):
             return None
-        # prepare_rod_visco_step sums in float64, then rounds once before adding the float32 equilibrium row.
-        # Each packed branch stiffness bounds its step stiffness for every timestep.
-        with np.errstate(over="ignore"):
-            branch_sum = np.sum(packed, axis=2, dtype=np.float64).astype(np.float32)
-            if np.any(np.isinf(authored.astype(np.float32) + branch_sum)):
-                raise ValueError("Rod relaxation instantaneous stiffness must not exceed the float32 maximum")
+        # CUDA fast math flushes subnormal reciprocals to zero in the body solve.
+        # This bound also keeps the sum of the three angular stiffnesses finite.
+        branch_sum = np.sum(packed, axis=2, dtype=np.float64)
+        max_stiffness = 1.0 / float(np.finfo(np.float32).tiny)
+        if np.any((branch_sum > 0.0) & (authored + branch_sum > max_stiffness)):
+            raise ValueError(
+                f"Rod relaxation instantaneous stiffness must not exceed {max_stiffness:g} "
+                "to keep its reciprocal normal in float32."
+            )
         values = np.zeros((model.joint_count, 4, 4), dtype=np.float32)
         values[bound, :, 0] = tau
         values[bound, :, 1:] = packed.transpose(0, 2, 1)

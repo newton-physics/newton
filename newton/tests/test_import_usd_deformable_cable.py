@@ -219,8 +219,18 @@ class TestUSDDeformableCable(unittest.TestCase):
         np.testing.assert_array_equal(state.vbd.relaxation_twist_reference.numpy(), 0.0)
         np.testing.assert_array_equal(state.vbd.relaxation_history.numpy(), 0.0)
 
+        # Omitted and explicitly zero coefficients agree, but metadata preserves the authored zero.
+        second = stage.GetPrimAtPath("/World/MaterialB")
+        second.GetAttribute("newton:curvesStretchRelaxationRatio").Set(Gf.Vec4f(2, 0, 0, 0))
+        second.CreateAttribute("newton:curvesBendRelaxationRatio", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0))
+        with self.assertNoLogs("newton._src.utils.import_usd_deformable_cable", level="WARNING"):
+            result = newton.ModelBuilder().add_usd(stage, return_deformable_results=True)
+        metadata = result["path_cable_attrs"]
+        self.assertNotIn("curvesBendRelaxationRatio", metadata["/World/CableA"]["material"])
+        self.assertEqual(metadata["/World/CableB"]["material"]["curvesBendRelaxationRatio"], (0.0,) * 4)
+
     def test_cable_relaxation_material_reserves_only_authored_values(self):
-        """Reserve relaxation only for valid default-time values on a bound material."""
+        """Reserve a relaxation row only for nonzero default-time coefficients on a bound material."""
         from pxr import Gf, Sdf
 
         stage = _deformable_stage()
@@ -243,10 +253,7 @@ class TestUSDDeformableCable(unittest.TestCase):
                 metadata = result["path_cable_attrs"]["/World/Cable"]["material"]
                 self.assertNotIn("curvesTwistRelaxationRatio", metadata)
                 self.assertEqual(metadata.get("curvesRelaxationTime"), (0.0,) * 4 if author_zero else None)
-                model = builder.finalize(device="cpu")
-                self.assertEqual(model.rod_material_count > 0, author_zero)
-                if author_zero:
-                    np.testing.assert_array_equal(model.rod_material_relaxation_time.numpy(), [[0.0] * 4])
+                self.assertEqual(builder.rod_material_count, 0)
 
         # Like damping, the coefficients need the Newton material API, and an invalid value counts as unauthored.
         curve.RemoveProperty(name)

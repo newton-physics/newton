@@ -7057,6 +7057,8 @@ class TestCable(unittest.TestCase):
         tau = (0.5, 0.0, 0.0, 0.0)
         with self.assertRaisesRegex(ValueError, "bend_relaxation_ratio must contain four branch values"):
             builder.add_rod_material(relaxation_time=tau, bend_relaxation_ratio=(1.0,))
+        with self.assertRaisesRegex(ValueError, "relaxation_time"):
+            builder.add_rod_material(relaxation_time=np.array([0.5 + 1j, 0.0, 0.0, 0.0]))
         with self.assertRaisesRegex(ValueError, "relaxation_time.*round.*zero"):
             builder.add_rod_material(relaxation_time=(1.0e-50, 0.0, 0.0, 0.0))
         material = builder.add_rod_material(relaxation_time=tau, bend_relaxation_ratio=(2.0, 0.0, 0.0, 0.0))

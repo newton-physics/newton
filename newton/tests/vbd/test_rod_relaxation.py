@@ -236,9 +236,8 @@ def test_relaxation_parameters_enable_and_validate(test, device):
     for equilibrium, ratio, message in (
         (1.0e-25, (1.0e-25,), "branch stiffness is too small"),
         (1.0e3, (largest,), "branch stiffness must not exceed"),
-        (largest, (1.0,), "instantaneous stiffness must not exceed"),
-        # The exact total fits, but adding the packed branch sum overflows in float32.
-        (largest / 6, (0.25, 4.75), "instantaneous stiffness must not exceed"),
+        # Every term fits but the combined stiffness has a subnormal reciprocal.
+        (largest / 8, (1.0, 1.0), "instantaneous stiffness must not exceed"),
     ):
         edited[2] = equilibrium
         model.joint_target_ke.assign(edited)
@@ -249,9 +248,6 @@ def test_relaxation_parameters_enable_and_validate(test, device):
     np.testing.assert_array_equal(solver._joint_visco.numpy(), packed)
     np.testing.assert_array_equal(solver.joint_material_k.numpy(), material)
 
-    # A different split with the same total stays finite after packing.
-    model.rod_material_stretch_relaxation_ratio.fill_(_branches(0.5, 4.5))
-    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
     # A zero-time branch must be ignored before the overflow checks.
     model.rod_material_relaxation_time.fill_(_branches(0.4))
     model.rod_material_stretch_relaxation_ratio.fill_(_branches(1.0, largest))
@@ -902,8 +898,9 @@ def test_usd_cable_material_authors_relaxation(test, device):
 
     stage = _deformable_stage()
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-    points = [(0.0, 0.0, 1.0), (0.1, 0.0, 1.0), (0.25, 0.0, 1.0), (0.3, 0.0, 1.0)]
-    radius, youngs, poissons = 0.01, 1.0e6, 0.3
+    # Use values exactly representable in float32 so USD and the builder compute the same masses and stiffnesses.
+    points = [(0.0, 0.0, 1.0), (0.125, 0.0, 1.0), (0.3125, 0.0, 1.0), (0.375, 0.0, 1.0)]
+    radius, youngs, poissons = 1.0 / 128.0, 1.0e6, 0.25
     prim = _add_cable_curve(stage, "/World/Cable", points, thickness=2.0 * radius).GetPrim()
     material = _bind_deformable_material(stage, prim, "/World/Material", youngsModulus=youngs, poissonsRatio=poissons)
     material.GetPrim().AddAppliedSchema("NewtonCurvesDeformableMaterialAPI")
@@ -939,7 +936,7 @@ def test_usd_cable_material_authors_relaxation(test, device):
     solver = newton.solvers.SolverVBD(model, iterations=2)
     packed = solver._joint_visco.numpy()
     np.testing.assert_allclose(packed[joints], packed[control_joints], rtol=1.0e-6)
-    lengths = np.array([0.125, 0.10])
+    lengths = np.array([0.15625, 0.125])
     # The same ratio follows each joint's equilibrium stiffness on a nonuniform cable.
     bend_rigidity = youngs * np.pi * radius**4 / 4
     np.testing.assert_allclose(
