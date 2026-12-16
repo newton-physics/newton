@@ -3027,12 +3027,7 @@ def accumulate_contact_wrenches_from_impulses(
         return
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
     # The rows act along the B-to-A normal at the points the row builders use.
     normal = -contact_normal[c]
     point_a, point_b = _contact_points_world(
@@ -4646,6 +4641,25 @@ def compute_physx_pgs_drive_desc(
 
 
 @wp.func
+def _contact_bodies(shape_a: int, shape_b: int, shape_body: wp.array[int]):
+    body_a = -1
+    body_b = -1
+    if shape_a >= 0:
+        body_a = shape_body[shape_a]
+    if shape_b >= 0:
+        body_b = shape_body[shape_b]
+    return body_a, body_b
+
+
+@wp.func
+def _response_body(body: int, art: int, response_dof_count: wp.array[int]):
+    """Keep geometry on zero-DOF bodies but omit their solver response."""
+    if body >= 0 and art >= 0 and response_dof_count[art] > 0:
+        return body
+    return -1
+
+
+@wp.func
 def _contact_points_world(
     c: int,
     body_a: int,
@@ -4905,12 +4919,7 @@ def _allocate_world_contact_slot(
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
 
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
 
     art_a = -1
     art_b = -1
@@ -5404,6 +5413,25 @@ def mixed_contact_restitution(
 
 
 @wp.func
+def _contact_gap_and_restitution(
+    c: int,
+    normal: wp.vec3,
+    point_a_world: wp.vec3,
+    point_b_world: wp.vec3,
+    shape_a: int,
+    shape_b: int,
+    shape_material_restitution: wp.array[float],
+    recovery_phi: wp.array[float],
+):
+    """A recovered penetration corrects position without generating an impact."""
+    if recovery_phi and recovery_phi[c] <= 0.0:
+        return recovery_phi[c], 0.0
+    return wp.dot(normal, point_a_world - point_b_world), mixed_contact_restitution(
+        shape_a, shape_b, shape_material_restitution
+    )
+
+
+@wp.func
 def contact_rebound_velocity(
     restitution: float,
     body_a: int,
@@ -5590,20 +5618,13 @@ def prepare_world_contact_rows(
         normal = -contact_normal[c]
         shape_a = contact_shape0[c]
         shape_b = contact_shape1[c]
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
         )
-        phi = wp.dot(normal, point_a_world - point_b_world)
-        restitution = mixed_contact_restitution(shape_a, shape_b, shape_material_restitution)
-        if recovery_phi and recovery_phi[c] <= 0.0:
-            phi = recovery_phi[c]
-            restitution = 0.0
+        phi, restitution = _contact_gap_and_restitution(
+            c, normal, point_a_world, point_b_world, shape_a, shape_b, shape_material_restitution, recovery_phi
+        )
         mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode)
         tangent0, tangent1 = contact_tangent_basis(normal)
 
@@ -5718,12 +5739,7 @@ def populate_world_J_for_compact_size(
 
         shape_a = contact_shape0[c]
         shape_b = contact_shape1[c]
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
 
         normal = -contact_normal[c]
         point_a_world, point_b_world = _contact_points_world(
@@ -5826,12 +5842,7 @@ def _populate_world_J_for_size_contact(
     normal = -contact_normal[c]
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
     point_a_world, point_b_world = _contact_points_world(
         c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
     )
@@ -6888,30 +6899,17 @@ def _build_mf_contact_row(
     shape_a = contact_shape0[c]
     shape_b = contact_shape1[c]
     normal = -contact_normal[c]
-    body_a = -1
-    body_b = -1
-    if shape_a >= 0:
-        body_a = shape_body[shape_a]
-    if shape_b >= 0:
-        body_b = shape_body[shape_b]
+    body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
 
-    # Zero-DOF articulations contribute collision geometry but own no response;
-    # treat them like ground after using their transforms for the contact points.
-    response_body_a = -1
-    response_body_b = -1
-    if body_a >= 0 and contact_art_a[c] >= 0 and articulation_response_dof_count[contact_art_a[c]] > 0:
-        response_body_a = body_a
-    if body_b >= 0 and contact_art_b[c] >= 0 and articulation_response_dof_count[contact_art_b[c]] > 0:
-        response_body_b = body_b
+    response_body_a = _response_body(body_a, contact_art_a[c], articulation_response_dof_count)
+    response_body_b = _response_body(body_b, contact_art_b[c], articulation_response_dof_count)
 
     point_a_world, point_b_world = _contact_points_world(
         c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
     )
-    phi = wp.dot(normal, point_a_world - point_b_world)
-    restitution = mixed_contact_restitution(shape_a, shape_b, shape_material_restitution)
-    if recovery_phi and recovery_phi[c] <= 0.0:
-        phi = recovery_phi[c]
-        restitution = 0.0
+    phi, restitution = _contact_gap_and_restitution(
+        c, normal, point_a_world, point_b_world, shape_a, shape_b, shape_material_restitution, recovery_phi
+    )
     mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode)
     point_a_normal, point_b_normal = contact_row_points(
         c, 0, point_a_world, point_b_world, contact_shared_anchor, contact_friction_shared_anchor, friction_patches
@@ -7172,18 +7170,9 @@ def build_mf_angular_friction_rows(
         torsional, rolling = free_rigid_angular_friction_coefficients(
             shape_a, shape_b, shape_material_friction_mode, free_rigid_mu_torsional, free_rigid_mu_rolling
         )
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
-        response_body_a = -1
-        response_body_b = -1
-        if body_a >= 0 and contact_art_a[c] >= 0 and articulation_response_dof_count[contact_art_a[c]] > 0:
-            response_body_a = body_a
-        if body_b >= 0 and contact_art_b[c] >= 0 and articulation_response_dof_count[contact_art_b[c]] > 0:
-            response_body_b = body_b
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
+        response_body_a = _response_body(body_a, contact_art_a[c], articulation_response_dof_count)
+        response_body_b = _response_body(body_b, contact_art_b[c], articulation_response_dof_count)
         normal = -contact_normal[c]
         t0, t1 = contact_tangent_basis(normal)
         for row_offset in range(3, slots):
@@ -8844,29 +8833,18 @@ def build_propagation_contact_rows(
         shape_b = contact_shape1[c]
         # The contact normal is stored A-to-B; rows use B-to-A.
         normal = -contact_normal[c]
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
-        response_body_a = -1
-        response_body_b = -1
-        if body_a >= 0 and art_a >= 0 and articulation_response_dof_count[art_a] > 0:
-            response_body_a = body_a
-        if body_b >= 0 and art_b >= 0 and articulation_response_dof_count[art_b] > 0:
-            response_body_b = body_b
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
+        response_body_a = _response_body(body_a, art_a, articulation_response_dof_count)
+        response_body_b = _response_body(body_b, art_b, articulation_response_dof_count)
         response_body_a, response_body_b = _propagation_pair(response_body_a, response_body_b, canonical_pairs)
         flipped = response_body_a >= 0 and response_body_a != body_a
 
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
         )
-        phi = wp.dot(normal, point_a_world - point_b_world)
-        restitution = mixed_contact_restitution(shape_a, shape_b, shape_material_restitution)
-        if recovery_phi and recovery_phi[c] <= 0.0:
-            phi = recovery_phi[c]
-            restitution = 0.0
+        phi, restitution = _contact_gap_and_restitution(
+            c, normal, point_a_world, point_b_world, shape_a, shape_b, shape_material_restitution, recovery_phi
+        )
         mu = float(0.0)
         if not reuse_rows:
             mu = _contact_mu(shape_a, shape_b, shape_material_mu, shape_material_friction_mode)
@@ -11059,12 +11037,7 @@ def populate_sparse_diagonal_contact_response(
             continue
         shape_a = contact_shape0[c]
         shape_b = contact_shape1[c]
-        body_a = -1
-        body_b = -1
-        if shape_a >= 0:
-            body_a = shape_body[shape_a]
-        if shape_b >= 0:
-            body_b = shape_body[shape_b]
+        body_a, body_b = _contact_bodies(shape_a, shape_b, shape_body)
         normal = -contact_normal[c]
         point_a_world, point_b_world = _contact_points_world(
             c, body_a, body_b, normal, contact_point0, contact_point1, contact_thickness0, contact_thickness1, body_q
