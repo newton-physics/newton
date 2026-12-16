@@ -468,7 +468,12 @@ repository examples spend tuning effort, not a shared solver API.
        shortens the colored sweep when one body carries contacts with
        different row counts. The saving shrinks as the world count grows, and the changed
        order can converge more slowly on stacks at a fixed iteration count, so measure the
-       full step at the target world count before switching. Both solve modes of
+       full step at the target world count before switching.
+       In large single CUDA worlds that group body pairs, experimental
+       ``propagation_color_order="compact"`` fills earlier colors with independent
+       pairs to shorten the sweep. Check stack drift at the intended iteration
+       count because this can reorder dependent contacts. Other schedules
+       use the default contact order for this setting. Both solve modes of
        ``"propagation"`` solve contact torsion with ``contact_torsion_device=True`` and
        ``velocity_iterations=0``. ``solve_mode="serial"`` rejects contact compliance with
        ``"propagation"``, and ``solve_mode="colored"`` accepts it without contact torsion, which

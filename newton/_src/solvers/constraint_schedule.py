@@ -91,16 +91,17 @@ def wide_color_blocks(
     return (blocks * 8,) * prefix + (blocks,) * (parallel_colors - prefix) + (1,)
 
 
-def launch_color_passes(passes, launch, *, grid=None, compact: bool = False) -> None:
+def launch_color_passes(passes, launch, *, grid=None, compact_limit: int | None = None) -> None:
     """Dispatch solver-supplied work in color order.
 
     Each entry describes a single color except the last, which processes
     all remaining colors and serial overflow. A dense pair graph can reuse
     the last parallel entry for extra colors before switching to the tail.
+    For compacted colors, compact_limit bounds the initial parallel prefix.
     """
     head = len(passes) - 1
-    if compact:
-        head = min(head, 12)
+    if compact_limit is not None:
+        head = min(head, compact_limit)
     for color in range(head):
         launch(passes[color], color)
 
@@ -110,7 +111,7 @@ def launch_color_passes(passes, launch, *, grid=None, compact: bool = False) -> 
         launch(passes[-1], stop)
 
     if head and grid is not None and grid.group_pairs:
-        grid.schedule_tail(head, finish, compact=compact)
+        grid.schedule_tail(head, finish, compact=compact_limit is not None)
     else:
         finish(head)
 

@@ -2557,7 +2557,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_same_articulation_rows: bool = False,
         propagation_cached_response: bool = True,
         propagation_cached_response_body_max: int = 8,
-        propagation_color_order: Literal["contact", "longest_first"] = "contact",
+        propagation_color_order: Literal["contact", "longest_first", "compact"] = "contact",
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
         parallel_contact_rows: bool = False,
@@ -3199,6 +3199,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Very large single worlds elect batches in parallel with deterministic
                 tie breaking. When grouping repeated body pairs, longer groups
                 take priority and contacts within each group run in index order.
+                Experimental ``"compact"`` assigns each winning pair the earliest
+                conflict-free color among the first 31, falling back to its original
+                round. This can shorten long sweeps in dense stacks but changes
+                convergence. Outside grouped CUDA scheduling it behaves like ``"contact"``.
                 ``solve_mode="serial"`` ignores it.
             deterministic: Run-to-run determinism of the solve. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit ``wp.config.deterministic``, which defaults to
@@ -3532,9 +3536,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_cached_response_body_max = int(propagation_cached_response_body_max)
         if self._propagation_cached_response_body_max < 1:
             raise ValueError("propagation_cached_response_body_max must be at least 1")
-        if propagation_color_order not in ("contact", "longest_first"):
+        if propagation_color_order not in ("contact", "longest_first", "compact"):
             raise ValueError(
-                f"propagation_color_order must be 'contact' or 'longest_first', got {propagation_color_order!r}"
+                f"propagation_color_order must be 'contact', 'longest_first' or 'compact', got {propagation_color_order!r}"
             )
         self._propagation_color_order = propagation_color_order
         self._reduce_contact_patches = bool(reduce_contact_patches)
@@ -11844,9 +11848,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     dt=dt * patch_steps,
                 )
             reach = self._adaptive_contact_reach(state_in, dt) if recovery is None else None
-            self._compact_grid_colors = (
-                reach is not None and self._grid_coloring is not None and self._grid_coloring.group_pairs
-            )
+            self._compact_color_limit = None
+            if self._grid_coloring is not None and self._grid_coloring.group_pairs:
+                # Dense stacks can fill the whole parallel prefix even after
+                # compaction. The adaptive gap gate usually leaves fewer colors.
+                if self._propagation_color_order == "compact":
+                    self._compact_color_limit = len(self._wide_color_passes) - 1
+                elif reach is not None:
+                    self._compact_color_limit = 12
             wp.launch(
                 allocate_world_contact_slots,
                 dim=contact_build_threads,
@@ -13156,7 +13165,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_cached_kernels: dict[int, wp.Kernel] = {}
         self._propagation_cached_gemv_kernel = None
         self._grid_coloring = None
-        self._compact_grid_colors = False
+        self._compact_color_limit = None
         self._wide_color_passes = ()
         self._pgs_solve_propagation_colored_warp_kernel = None
         self._pgs_solve_propagation_colored_block_kernel = None
@@ -13473,7 +13482,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._color_world_row_order,
                     self._color_world_offsets,
                     self._color_unit_sorted,
-                    compact=self._compact_grid_colors,
+                    compact=self._compact_color_limit is not None,
                 )
             else:
                 wp.launch_tiled(
@@ -14612,7 +14621,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
 
             launch_color_passes(
-                self._wide_color_passes, launch, grid=self._grid_coloring, compact=self._compact_grid_colors
+                self._wide_color_passes, launch, grid=self._grid_coloring, compact_limit=self._compact_color_limit
             )
             return
         if self._pgs_solve_propagation_colored_warp_kernel is None:

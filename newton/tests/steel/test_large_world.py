@@ -1509,9 +1509,7 @@ class TestSteelLargeWorld(unittest.TestCase):
             pose = wp.transform(wp.vec3(float(i // 8), 0.0, 0.098 + 0.199 * (i % 8)), wp.quat_identity())
             b.add_shape_box(b.add_body(xform=pose), hx=0.1, hy=0.1, hz=0.1)
 
-        def run(local):
-            if local:
-                b.add_joint_d6(0, 1, enabled=False, collision_filter_parent=False)
+        def run(local, order):
             m = b.finalize(device="cuda:0")
             pipe = newton.CollisionPipeline(
                 m, broad_phase="sap", rigid_contact_max=32768, deterministic=wp.DeterministicMode.RUN_TO_RUN
@@ -1522,6 +1520,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 substeps=2,
                 articulated_contact_response="propagation",
                 solve_mode="colored",
+                propagation_color_order=order,
                 local_d6=local,
                 iterations=4,
                 articulation_constraint_max=32,
@@ -1533,12 +1532,21 @@ class TestSteelLargeWorld(unittest.TestCase):
             with wp.ScopedCapture(device=m.device) as capture:
                 solver.step(a, z, ctrl, contacts, 1.0 / 120)
             wp.capture_launch(capture.graph)
+            if order == "compact":
+                # Compare occupied colors with the matching rounds on this same input.
+                widths = np.diff(solver._color_world_offsets.numpy().ravel())
+                rounds = np.count_nonzero(solver._grid_coloring.counts.numpy())
+                self.assertLess(np.count_nonzero(widths), rounds)
             if local:
                 self.assertGreater(solver._grid_coloring.islands.starts.numpy()[0], 1)
             return z.body_qd.numpy(), solver._propagation_impulses.numpy()
 
-        for original, scheduled in zip(run(False), run(True), strict=True):
-            np.testing.assert_array_equal(original, scheduled)
+        orders = ("contact", "compact")
+        reference = {order: run(False, order) for order in orders}
+        b.add_joint_d6(0, 1, enabled=False, collision_filter_parent=False)
+        for order in orders:
+            for original, scheduled in zip(reference[order], run(True, order), strict=True):
+                np.testing.assert_array_equal(original, scheduled)
 
     def test_reduce_contact_patches(self):
         """Keep the footprint corners and the deepest interior point of a compound box."""
