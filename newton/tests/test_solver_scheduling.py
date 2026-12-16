@@ -253,7 +253,8 @@ class TestSolverScheduling(unittest.TestCase):
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_grid_schedule(self):
         device = wp.get_device("cuda:0")
-        capacity = 4096
+        # Exercise a partial second pass through the bounded matching grid.
+        capacity = max(4096, 512 * device.sm_count + 1)
         # A high-degree node forces both conditional ranges and overflow.
         cap = 160
         rng = np.random.default_rng(713)

@@ -62,6 +62,7 @@ def _begin(
 
 @wp.kernel
 def _match(
+    stride: int,
     grouped: bool,
     masks: wp.array[int],
     histogram: wp.array[int],
@@ -82,57 +83,55 @@ def _match(
     keys: wp.array[wp.int64],
     values: wp.array[int],
 ):
-    i = wp.tid()
-    if i >= counts[c]:
-        return
-    u = current[i]
-    ticket = tickets[u] - (wp.int64(c) << wp.int64(43))
-    a = left[u]
-    b = right[u]
-    win = (a < 0 or best[a] == ticket) and (b < 0 or best[b] == ticket)
-    if win or c == cap - 1:
-        color = wp.where(win, c, cap)
-        if masks:
-            # Only winners access masks. They have disjoint writable endpoints,
-            # so both the read and the update are race-free within this round.
-            if win:
-                taken = int(0)
-                if a >= 0:
-                    taken = masks[a]
-                if b >= 0:
-                    taken = taken | masks[b]
-                # Saturated pairs retain the unique round color (at least 31).
-                if taken != 2147483647:
-                    color = int(0)
-                    while (taken & (1 << color)) != 0:
-                        color += 1
+    for i in range(wp.tid(), counts[c], stride):
+        u = current[i]
+        ticket = tickets[u] - (wp.int64(c) << wp.int64(43))
+        a = left[u]
+        b = right[u]
+        win = (a < 0 or best[a] == ticket) and (b < 0 or best[b] == ticket)
+        if win or c == cap - 1:
+            color = wp.where(win, c, cap)
+            if masks:
+                # Only winners access masks. They have disjoint writable endpoints,
+                # so both the read and the update are race-free within this round.
+                if win:
+                    taken = int(0)
                     if a >= 0:
-                        masks[a] = masks[a] | (1 << color)
+                        taken = masks[a]
                     if b >= 0:
-                        masks[b] = masks[b] | (1 << color)
-            wp.atomic_add(histogram, color, 1)
-        colors[u] = color
-        # Keep the longest grouped jobs first so consumers can distribute them across blocks.
-        rank = wp.where(longest or (grouped and win), 2047 - wp.min(2047, widths[u]), 0)
-        key = (wp.int64(color) << wp.int64(42)) | (wp.int64(rank) << wp.int64(31))
-        if grouped:
-            # Group IDs are bounded by capacity. Stable sorting breaks ties by ID.
-            keys[ids[u]] = key
-            values[ids[u]] = u
+                        taken = taken | masks[b]
+                    # Saturated pairs retain the unique round color (at least 31).
+                    if taken != 2147483647:
+                        color = int(0)
+                        while (taken & (1 << color)) != 0:
+                            color += 1
+                        if a >= 0:
+                            masks[a] = masks[a] | (1 << color)
+                        if b >= 0:
+                            masks[b] = masks[b] | (1 << color)
+                wp.atomic_add(histogram, color, 1)
+            colors[u] = color
+            # Keep the longest grouped jobs first so consumers can distribute them across blocks.
+            rank = wp.where(longest or (grouped and win), 2047 - wp.min(2047, widths[u]), 0)
+            key = (wp.int64(color) << wp.int64(42)) | (wp.int64(rank) << wp.int64(31))
+            if grouped:
+                # Group IDs are bounded by capacity. Stable sorting breaks ties by ID.
+                keys[ids[u]] = key
+                values[ids[u]] = u
+            else:
+                keys[u] = key | wp.int64(ids[u])
+            if not win:
+                wp.atomic_add(counts, cap, 1)
         else:
-            keys[u] = key | wp.int64(ids[u])
-        if not win:
-            wp.atomic_add(counts, cap, 1)
-    else:
-        pos = wp.atomic_add(counts, c + 1, 1)
-        following[pos] = u
-        # Bid while the losing edge is still in registers. The next round
-        # reads a separate buffer, so current winners remain unchanged.
-        bid = ticket - (wp.int64(1) << wp.int64(43))
-        if a >= 0:
-            wp.atomic_min(next_best, a, bid)
-        if b >= 0:
-            wp.atomic_min(next_best, b, bid)
+            pos = wp.atomic_add(counts, c + 1, 1)
+            following[pos] = u
+            # Bid while the losing edge is still in registers. The next round
+            # reads a separate buffer, so current winners remain unchanged.
+            bid = ticket - (wp.int64(1) << wp.int64(43))
+            if a >= 0:
+                wp.atomic_min(next_best, a, bid)
+            if b >= 0:
+                wp.atomic_min(next_best, b, bid)
 
 
 @wp.kernel
@@ -474,13 +473,18 @@ class GridColoring:
             device=self.device,
         )
 
+        # Match only the live queue. Most rounds have far fewer contenders
+        # than the capacity reserved for the original contacts.
+        threads = min(self.capacity, 512 * self.counts.device.sm_count) if self.counts.device.is_cuda else self.capacity
+
         def match_range(start, stop):
             for c in range(start, stop):
                 a, b = self.queues[c % 2], self.queues[1 - c % 2]
                 wp.launch(
                     _match,
-                    dim=self.capacity,
+                    dim=threads,
                     inputs=[
+                        threads,
                         self.group_pairs,
                         self.masks if compact else None,
                         self.histogram if compact else None,
