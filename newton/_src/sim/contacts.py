@@ -176,6 +176,9 @@ class Contacts:
         self.clear_buffers = clear_buffers
         self._contact_matching_mode: Literal["disabled", "latest", "sticky"] = "disabled"
         self._mesh_recovery_contacts = None
+        # Set by CollisionPipeline.collide() while this buffer holds its output.
+        # Solvers may use the provenance to skip geometric checks on hand-authored rows.
+        self._rigid_contacts_from_collision_pipeline = False
         with wp.ScopedDevice(device):
             # Two contact counts, [0] rigid and [1] soft, plus flags: overflow in [2] global
             # contact reduction and [3] a coupled source's soft-contact buffer, and
@@ -439,6 +442,7 @@ class Contacts:
                 generation via another fused kernel (e.g. :func:`compute_shape_aabbs`) can pass
                 ``False`` to avoid an unnecessary double-bump per collision pass.
         """
+        self._rigid_contacts_from_collision_pipeline = False
         # Clear all counters and (optionally) bump generation in a single kernel launch.
         num_counters = self.contact_counters.shape[0]
         wp.launch(

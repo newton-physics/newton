@@ -6320,6 +6320,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.opt.timestep,
                 not is_discrete and not self.mjw_model.opt.disableflags & self._mujoco.mjtDisableBit.mjDSBL_REFSAFE,
                 compact_stale,
+                # Reused-contact validation: only rows produced by a collision
+                # pipeline are checked against the current shapes. Hand-authored
+                # contacts keep their caller-provided geometry.
+                model.shape_transform,
+                model.shape_scale,
+                model.shape_collision_aabb_lower,
+                model.shape_collision_aabb_upper,
+                bool(getattr(contacts, "_rigid_contacts_from_collision_pipeline", False)),
             ],
             device=model.device,
             block_dim=block_dim,

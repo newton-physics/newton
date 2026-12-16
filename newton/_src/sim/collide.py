@@ -4159,3 +4159,7 @@ class CollisionPipeline:
         # contacts.soft_self_contact_data).
         if soft_self_contact:
             self._detect_soft_self_contact(state.particle_q, contacts)
+
+        # Rigid rows came from current geometry. Solvers may use this provenance
+        # for reuse-specific geometric validation; hand-authored rows skip it.
+        contacts._rigid_contacts_from_collision_pipeline = True
