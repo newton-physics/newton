@@ -15,9 +15,9 @@ from newton._src.solvers.style3d import contact as contact_kernels
 from newton._src.solvers.style3d import kernels as style3d_kernels
 from newton._src.solvers.style3d.affine_body import AffineBody
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
+from newton._src.solvers.style3d.collision import Collision
 from newton._src.solvers.style3d.collision import kernels as collision_kernels
 from newton._src.solvers.style3d.kernels import eval_tet_constraint_kernel
-from newton._src.solvers.style3d.collision import Collision
 from newton._src.solvers.style3d.linear_solver import PcgSolver
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
