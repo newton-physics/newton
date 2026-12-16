@@ -5108,6 +5108,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         gains, ``-1`` otherwise. Shape ``[nu]``."""
         self._held_target_q: wp.array2d[wp.float32] | None = None
         self._held_target_qd: wp.array2d[wp.float32] | None = None
+        self._scalar_pd_actuators = np.zeros(0, dtype=bool)
         self.mjc_actuator_to_newton_ball_jnt: wp.array[wp.int32] | None = None
         """Per-actuator template-world Newton joint index for BALL-joint actuators, ``-1`` otherwise.
 
@@ -6924,6 +6925,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             mj_data.xfrc_applied = xfrc.numpy()
             if apply_ctrl:
                 mj_data.ctrl[:] = ctrl.numpy().flatten()
+                if self._held_target_q is not None:
+                    # Recombine in double precision, which native MuJoCo would keep in two actuators.
+                    pd = self._scalar_pd_actuators
+                    bias = self.mj_model.actuator_biasprm[pd]
+                    held_q = self._held_target_q.numpy()[0, pd].astype(np.float64)
+                    held_qd = self._held_target_qd.numpy()[0, pd].astype(np.float64)
+                    mj_data.ctrl[pd] = -bias[:, 1] * held_q - bias[:, 2] * held_qd
             if apply_control or apply_particle_f:
                 mj_data.qfrc_applied[:] = qfrc.numpy()
 
@@ -10773,9 +10781,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 )
             self.nvmax = self.mjw_data.nvmax
             self._held_target_q = self._held_target_qd = None
-            if self.mjc_actuator_to_target_q_axis_idx is not None and np.any(
-                self.mjc_actuator_to_target_q_axis_idx.numpy() == TARGET_AXIS_SCALAR_PD
-            ):
+            if self.mjc_actuator_to_target_q_axis_idx is not None:
+                self._scalar_pd_actuators = self.mjc_actuator_to_target_q_axis_idx.numpy() == TARGET_AXIS_SCALAR_PD
+            if np.any(self._scalar_pd_actuators):
                 self._held_target_q = wp.zeros_like(self.mjw_data.ctrl)
                 self._held_target_qd = wp.zeros_like(self.mjw_data.ctrl)
             if self.enable_sleeping:
