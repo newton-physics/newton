@@ -103,9 +103,10 @@ def test_constructor_precomputes_fixed_pd_matrix(test, device):
         ("drag_bary_coord", "_drag_bary_coord"),
     )
     dynamics = newton.solvers.SolverStyle3D.Dynamics
-    # Include affine blocks and an empty particle range without running extra simulations.
+    # Cover mixed blocks, affine-only storage and an entirely empty system.
     solvers = [solver] + [
-        newton.solvers.SolverStyle3D(model, dynamics=mode) for mode in (dynamics.ALL, dynamics.AFFINE_BODY)
+        newton.solvers.SolverStyle3D(model, dynamics=mode)
+        for mode in (dynamics.ALL, dynamics.AFFINE_BODY, dynamics.NONE)
     ]
     for current_solver in solvers:
         particle_count = model.particle_count if current_solver.dynamics & dynamics.DEFORMABLE else 0

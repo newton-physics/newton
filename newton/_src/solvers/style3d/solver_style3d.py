@@ -346,6 +346,10 @@ class SolverStyle3D(SolverBase):
         _warn_legacy_internal_attribute("linear_solver")
         return self._linear_solver
 
+    def _legacy_particle_view(self, buffer: wp.array) -> wp.array:
+        # Warp rejects slices along a zero-length dimension.
+        return buffer[: self._particle_count] if buffer.size else buffer
+
     @property
     def pd_non_diags(self) -> SparseMatrixELL:
         """Read-only legacy access to the particle PD off-diagonal matrix.
@@ -355,8 +359,13 @@ class SolverStyle3D(SolverBase):
         """
         _warn_legacy_internal_attribute("pd_non_diags")
         matrix = SparseMatrixELL()
-        matrix.num_nz = self._pd_off_diag.num_nz[: self._particle_count]
-        matrix.nz_ell = self._pd_off_diag.nz_ell[:, : self._particle_count]
+        matrix.num_nz = self._legacy_particle_view(self._pd_off_diag.num_nz)
+        entries = self._pd_off_diag.nz_ell
+        if self._particle_count:
+            matrix.nz_ell = entries[:, : self._particle_count]
+        else:
+            # The rigid-only ELL buffer has no rows. Preserve its strides without slicing it.
+            matrix.nz_ell = wp.empty((0, 0), dtype=entries.dtype, strides=entries.strides, device=self.device)
         return matrix
 
     @property
@@ -367,7 +376,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("pd_diags")
-        return self._pd_diag[: self._particle_count]
+        return self._legacy_particle_view(self._pd_diag)
 
     @property
     def dx(self) -> wp.array[wp.vec3]:
@@ -377,7 +386,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("dx")
-        return self._dx[: self._particle_count]
+        return self._legacy_particle_view(self._dx)
 
     @property
     def rhs(self) -> wp.array[wp.vec3]:
@@ -387,7 +396,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("rhs")
-        return self._rhs[: self._particle_count]
+        return self._legacy_particle_view(self._rhs)
 
     @property
     def x_prev(self) -> wp.array[wp.vec3]:
@@ -397,7 +406,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("x_prev")
-        return self._x_prev[: self._particle_count]
+        return self._legacy_particle_view(self._x_prev)
 
     @property
     def x_inertia(self) -> wp.array[wp.vec3]:
@@ -407,7 +416,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver buffers is being retired.
         """
         _warn_legacy_internal_attribute("x_inertia")
-        return self._x_inertia[: self._particle_count]
+        return self._legacy_particle_view(self._x_inertia)
 
     @property
     def static_A_diags(self) -> wp.array[float]:
@@ -417,7 +426,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("static_A_diags")
-        return self._A_diag_base[: self._particle_count]
+        return self._legacy_particle_view(self._A_diag_base)
 
     @property
     def inv_A_diags(self) -> wp.array[wp.mat33]:
@@ -427,7 +436,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("inv_A_diags")
-        return self._inv_A_diag[: self._particle_count]
+        return self._legacy_particle_view(self._inv_A_diag)
 
     @property
     def A_diags(self) -> wp.array[wp.mat33]:
@@ -437,7 +446,7 @@ class SolverStyle3D(SolverBase):
             Direct access to internal solver matrices is being retired.
         """
         _warn_legacy_internal_attribute("A_diags")
-        return self._A_diag[: self._particle_count]
+        return self._legacy_particle_view(self._A_diag)
 
     @property
     def drag_pos(self) -> wp.array[wp.vec3]:
