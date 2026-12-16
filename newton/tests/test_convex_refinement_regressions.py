@@ -1034,6 +1034,7 @@ def test_refinement_boundary_seam_overlap(test, device):
         # Expanding this local contact to the far end would give a spurious 29 cm depth.
         ("box", (-0.905, -0.902, 0.0013), 74.0, 298.0),
         ("hull", (-0.956, -0.941, 0.003), 70.5, 289.5),
+        ("reversed_hull", (-0.956, -0.941, 0.003), 70.5, 289.5),
         ("cylinder", (-0.99, -0.97, 0.02), 40.0, 190.0),
     ):
         with test.subTest(shape=shape, pitch=pitch):
@@ -1046,8 +1047,10 @@ def test_refinement_boundary_seam_overlap(test, device):
             body = builder.add_body(xform=pose)
             if shape == "box":
                 builder.add_shape_box(body, hx=0.30, hy=0.05, hz=0.01, cfg=cfg)
-            elif shape == "hull":
+            elif shape in ("hull", "reversed_hull"):
                 hull = newton.Mesh.create_box(0.30, 0.05, 0.01, compute_inertia=False)
+                if shape == "reversed_hull":
+                    hull.indices = hull.indices.reshape(-1, 3)[:, ::-1].copy().flatten()
                 builder.add_shape_convex_hull(body, mesh=hull, cfg=cfg)
             else:
                 builder.add_shape_cylinder(body, radius=0.08, half_height=0.18, cfg=cfg)

@@ -173,7 +173,12 @@ def _boundary_ray(shape: Any, origin: wp.vec3, direction: wp.vec3) -> tuple[floa
     ray = wp.cw_div(direction, size)
     hit = wp.mesh_query_ray(unpack_mesh_ptr(shape.auxiliary), wp.cw_div(origin, size), ray, 1.0e10)
     if hit.result:
-        return hit.t, wp.dot(ray, hit.normal) > 0.0
+        # Hull triangles can have either winding. Orient the normal away from the interior in mesh space.
+        from_center = wp.cw_div(origin - shape.center, size) + hit.t * ray
+        normal = hit.normal
+        if wp.dot(from_center, normal) < 0.0:
+            normal = -normal
+        return hit.t, wp.dot(ray, normal) > 0.0
     return -1.0, False
 
 
