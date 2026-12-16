@@ -2647,25 +2647,34 @@ def parse_usd(
     imported_articulations.discard(-1)
 
     for articulation in sorted(imported_articulations):
-        if articulation_has_self_collision.get(articulation, enable_self_collisions):
+        authored_self_collision = articulation_has_self_collision.get(articulation, enable_self_collisions)
+        if authored_self_collision and (enable_self_collisions or not mimic_world_root_ids):
             continue
-        bodies: set[int] = set()
+        bodies_by_root: dict[int, set[int]] = {}
+        mimic_root_by_body: dict[int, int] = {}
         for joint in range(builder.articulation_start[articulation], builder.articulation_end[articulation]):
-            # Mimic coupling joins world roots without changing their collision scope.
-            if joint in mimic_world_root_ids:
-                continue
             parent = builder.joint_parent[joint]
+            child = builder.joint_child[joint]
+            # Coupling a world root preserves its collision scope, including attached cable joints.
+            root = child if joint in mimic_world_root_ids else mimic_root_by_body.get(parent, -1)
+            if root >= 0:
+                mimic_root_by_body[child] = root
+            bodies = bodies_by_root.setdefault(root, set())
             if parent >= 0:
                 bodies.add(parent)
-            bodies.add(builder.joint_child[joint])
-        for body1, body2 in itertools.combinations(sorted(bodies), 2):
-            for shape1 in builder.body_shapes[body1]:
-                if not builder.shape_flags[shape1] & ShapeFlags.COLLIDE_SHAPES:
-                    continue
-                for shape2 in builder.body_shapes[body2]:
-                    if not builder.shape_flags[shape2] & ShapeFlags.COLLIDE_SHAPES:
+            bodies.add(child)
+        for root, bodies in bodies_by_root.items():
+            self_collision = enable_self_collisions if root >= 0 else authored_self_collision
+            if self_collision:
+                continue
+            for body1, body2 in itertools.combinations(sorted(bodies), 2):
+                for shape1 in builder.body_shapes[body1]:
+                    if not builder.shape_flags[shape1] & ShapeFlags.COLLIDE_SHAPES:
                         continue
-                    builder.add_shape_collision_filter_pair(shape1, shape2)
+                    for shape2 in builder.body_shapes[body2]:
+                        if not builder.shape_flags[shape2] & ShapeFlags.COLLIDE_SHAPES:
+                            continue
+                        builder.add_shape_collision_filter_pair(shape1, shape2)
 
     _apply_collision_groups(builder, stage, imported_rigid_collider_groups, path_shape_map)
 
@@ -2948,6 +2957,8 @@ def parse_usd(
         body_merged_parent = collapse_results["body_merged_parent"]
         body_merged_transform = collapse_results["body_merged_transform"]
         body_remap = collapse_results["body_remap"]
+        joint_remap = collapse_results["joint_remap"]
+        mimic_world_root_ids = {joint_remap[joint] for joint in mimic_world_root_ids if joint in joint_remap}
 
         for path, body_id in path_body_map.items():
             if body_id in body_remap:
@@ -2968,7 +2979,7 @@ def parse_usd(
             path_cable_map,
             path_attachment_map,
             path_attachment_attrs,
-            collapse_results["joint_remap"],
+            joint_remap,
             body_remap,
             body_merged_parent,
         )
@@ -3053,6 +3064,15 @@ def parse_usd(
             leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
             coeffs = (-offset * follower_scale, -gearing * follower_scale / leader_scale)
 
+            existing_reference = builder.joint_mimic_joint[joint_idx]
+            if (
+                existing_reference >= 0
+                and existing_reference != leader_idx
+                and (existing_reference in mimic_world_root_ids or leader_idx in mimic_world_root_ids)
+            ):
+                raise ValueError(
+                    f"PhysX mimic instances on the same USD world joint target different reference joints: {joint_path}."
+                )
             builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=coeffs)
 
             if verbose:

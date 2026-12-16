@@ -382,7 +382,8 @@ def _parse_articulations(
 
             # Create the articulation from all collected joints
             if articulation_joint_indices:
-                articulation_joint_indices.extend(import_mimic_world_roots(articulation_joint_indices))
+                mimic_world_joints = import_mimic_world_roots(articulation_joint_indices)
+                articulation_joint_indices.extend(mimic_world_joints)
                 component_bodies = {body for i in sorted_joints for body in joint_edges[i] if body >= 0}
                 # The part with the root body, or else the first one, keeps the articulation's label.
                 # The others are named after their root body.
@@ -399,7 +400,9 @@ def _parse_articulations(
                     custom_attributes=articulation_custom_attrs,
                 )
                 articulation_ids.add(builder.joint_articulation[articulation_joint_indices[0]])
-                import_attached_cables([body_labels[i] for i in sorted(component_bodies)])
+                cable_target_paths = [body_labels[i] for i in sorted(component_bodies)]
+                cable_target_paths.extend(builder.body_label[builder.joint_child[j]] for j in mimic_world_joints)
+                import_attached_cables(cable_target_paths)
 
         # Bodies without joints get a joint to the world (or to parent_body) and their own articulation,
         # so that floating, base_joint and parent_body apply to them as well.
