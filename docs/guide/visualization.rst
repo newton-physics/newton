@@ -575,8 +575,8 @@ and :meth:`~newton.viewer.ViewerOptix.get_frame`. Plane geometry uses a light ne
 gray by default. Pass ``ground_color=`` to change it, or ``exposure=``, ``contrast=``,
 and ``saturation=`` to adjust tone mapping without remapping authored material inputs.
 The rendering panel provides procedural-sky time-of-day and intensity controls, plus a
-``Grayscale Sky`` slider that blends sky color toward grayscale, keeping the brightest RGB
-component. A value of ``1.0`` removes the chroma completely. These controls are also available through ``time_of_day=``,
+``Grayscale Sky`` slider that blends from full color at ``0.0`` to grayscale at ``1.0``,
+keeping the brightest RGB component. These controls are also available through ``time_of_day=``,
 ``sky_intensity=``, and ``grayscale_sky=``. Automatically
 colored shapes use a saturated rainbow palette without pink. Pass
 ``default_color_palette=`` or call
@@ -610,20 +610,22 @@ Press **R** to start an MP4 recording, or **Shift+R** to include the current
 viewer FPS in the upper-left corner. Press **T** to save the recording in
 ``~/Videos/NewtonRecordings/``. The label shows the measured render rate
 during capture. The recorder targets 60 video frames per simulated second and
-drops frames when the encoder falls behind.
+repeats available frames to preserve the timeline when the encoder falls behind.
 Recording uses FFmpeg on PATH or the optional ``imageio-ffmpeg`` package.
 
-Or construct it directly:
+Or construct it directly, using your simulation's step size ``sim_dt``:
 
 .. code-block:: python
 
     viewer = newton.viewer.ViewerOptix(enable_dlss_rr=True)
     viewer.set_model(model)
+    sim_time = 0.0
 
     while viewer.is_running():
         if viewer.should_step():
             viewer.apply_forces(state)
             solver.step(state, ...)
+            sim_time += sim_dt
 
         viewer.begin_frame(sim_time)
         viewer.log_state(state)
@@ -633,9 +635,9 @@ Or construct it directly:
 
 .. note::
     The OptiX backend uses a single scene layer, and :meth:`~newton.viewer.ViewerOptix.activate`
-    raises ``NotImplementedError`` for any named layer, including the first. It currently ignores textures passed directly to ``log_mesh()``,
-    debug points, image windows, and transform gizmos. Examples relying on those
-    features still run, but those elements are not rendered.
+    raises ``NotImplementedError`` for any named layer, including the first. To render a
+    textured mesh, pass ``texture`` and ``uvs`` to ``log_mesh()``. Instances must be fully
+    opaque. The viewer does not render debug points, image windows, or transform gizmos.
 
 RTX Viewer
 ~~~~~~~~~~

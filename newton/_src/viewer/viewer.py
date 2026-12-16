@@ -100,6 +100,19 @@ _RENDERER_DISPLAY_OPTIONS = (
 _VIEWER_PATH_COMPONENT_RE = re.compile(r"[^A-Za-z0-9_]")
 
 
+def _normalize_geo_scale(value: float | tuple[float, ...] | list[float] | np.ndarray) -> tuple[float, ...]:
+    if isinstance(value, tuple | list | np.ndarray):
+        return tuple(float(v) for v in value)
+    return (float(value),)
+
+
+def _plane_dimensions(scale: tuple[float, ...]) -> tuple[float, float]:
+    # Nonpositive dimensions represent infinite extents.
+    width = scale[0] if scale and scale[0] > 0.0 else 1000.0
+    length = scale[1] if len(scale) > 1 and scale[1] > 0.0 else 1000.0
+    return width, length
+
+
 def _viewer_path_component(value: object) -> str:
     """Return a stable viewer path component that is also valid in USD."""
     component = _VIEWER_PATH_COMPONENT_RE.sub("_", str(value)).strip("_")
@@ -2157,15 +2170,6 @@ class ViewerBase(ABC):
             opacities: wp.array[wp.float32] or None (broadcasted if length 1)
         """
 
-        # normalize geo_scale to a list for hashing + mesh creation
-        def _as_float_list(value):
-            if isinstance(value, tuple | list | np.ndarray):
-                return [float(v) for v in value]
-            else:
-                return [float(value)]
-
-        geo_scale = _as_float_list(geo_scale)
-
         # Route user-supplied object names through the active layer so two
         # layers can call ``log_shapes`` with the same path without colliding.
         name = self._qualify(name)
@@ -2173,7 +2177,7 @@ class ViewerBase(ABC):
         # ensure mesh exists (shared with populate path)
         mesh_path = self._populate_geometry(
             int(geo_type),
-            tuple(geo_scale),
+            geo_scale,
             float(geo_thickness),
             bool(geo_is_solid),
             geo_src=geo_src,
@@ -2331,9 +2335,7 @@ class ViewerBase(ABC):
 
         # Generate vertices/indices for supported primitive types
         if geo_type == newton.GeoType.PLANE:
-            # Handle "infinite" planes encoded with non-positive scales
-            width = geo_scale[0] if geo_scale and geo_scale[0] > 0.0 else 1000.0
-            length = geo_scale[1] if len(geo_scale) > 1 and geo_scale[1] > 0.0 else 1000.0
+            width, length = _plane_dimensions(geo_scale)
             mesh = newton.Mesh.create_plane(width, length, compute_inertia=False)
 
         elif geo_type == newton.GeoType.SPHERE:
@@ -3114,16 +3116,12 @@ class ViewerBase(ABC):
         so the shader's normal transform stays consistent.
         """
 
-        # normalize
-        if isinstance(geo_scale, list | tuple | np.ndarray):
-            scale_list = [float(v) for v in geo_scale]
-        else:
-            scale_list = [float(geo_scale)]
+        scale = _normalize_geo_scale(geo_scale)
 
         # include geo_src in hash to match model-driven batching
         geo_hash = self._hash_geometry(
             int(geo_type),
-            tuple(scale_list),
+            scale,
             float(thickness),
             bool(is_solid),
             geo_src,
@@ -3157,7 +3155,7 @@ class ViewerBase(ABC):
             self.log_geo(
                 mesh_path,
                 int(geo_type),
-                tuple(scale_list),
+                scale,
                 float(thickness),
                 bool(is_solid),
                 geo_src=geo_src

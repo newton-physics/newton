@@ -9,6 +9,7 @@ the next frames render, and an ffmpeg writer thread takes each buffer once its c
 completed. When the encoder falls
 behind, the viewer is never slowed: a frame that finds no free buffer is skipped, and the next
 captured frame is repeated to cover the skipped interval, so the video keeps its timeline.
+If recording ends before another capture, the last encoded frame fills the remaining interval.
 
 The video runs at a fixed frame rate in simulation time, so it plays back smoothly at the
 simulated speed however fast the window renders, and pauses add no frozen frames. The H.264
@@ -42,13 +43,17 @@ class _FpsOverlay:
         from PIL import ImageFont
 
         size = max(12, round(height / 45))
-        self.font = ImageFont.load_default(size=size)
+        try:
+            self.font = ImageFont.load_default(size=size)
+        except TypeError:
+            # Pillow before 10.1 only provides a fixed-size bitmap default.
+            self.font = ImageFont.load_default()
         self.margin = max(2, size // 3)
         self.label = None
         self.badge = None
 
     def draw(self, frame: np.ndarray, fps: float) -> None:
-        label = f"{fps:.1f} FPS" if fps > 0.0 else "— FPS"
+        label = f"{fps:.1f} FPS" if fps > 0.0 else "- FPS"
         if label != self.label:
             from PIL import Image, ImageDraw
 
@@ -81,7 +86,8 @@ class LiveMp4Recorder:
         self._output_path: Path | None = None
         self._slots: list[_Slot] = []
         self._free: queue.Queue[_Slot] = queue.Queue()
-        self._ready: queue.Queue[_Slot | None] = queue.Queue()
+        self._ready: queue.Queue[_Slot | int] = queue.Queue()
+        self._wrote_frame = threading.Event()
         self._writer: threading.Thread | None = None
         self._shape = (0, 0)
         self._copy_stream: wp.Stream | None = None
@@ -89,6 +95,7 @@ class LiveMp4Recorder:
         self._fps_overlay: _FpsOverlay | None = None
         self._start_time: float | None = None
         self._next_frame = 0
+        self._observed_frames = 0
         self._last_time: float | None = None
         self.dropped = 0
 
@@ -188,10 +195,12 @@ class LiveMp4Recorder:
         self._start_time = None
         self._last_time = None
         self._next_frame = 0
+        self._observed_frames = 0
+        self._wrote_frame.clear()
         self.dropped = 0
         self._writer = threading.Thread(
             target=self._writer_loop,
-            args=(self._proc, self._ready, self._free, self._fps_overlay),
+            args=(self._proc, self._ready, self._free, self._fps_overlay, self._wrote_frame),
             name="optix-mp4-writer",
             daemon=True,
         )
@@ -199,22 +208,42 @@ class LiveMp4Recorder:
         return output_path
 
     @staticmethod
-    def _writer_loop(process, ready, free, overlay):
-        while (slot := ready.get()) is not None:
+    def _writer_loop(process, ready, free, overlay, wrote_frame):
+        last_slot = None
+        last_frame = None
+
+        def write_frames(frame, repeats):
+            if process.poll() is not None:
+                return False
+            try:
+                for _ in range(repeats):
+                    if process.stdin.write(frame) != frame.nbytes:
+                        return False
+                    wrote_frame.set()
+            except (OSError, ValueError):
+                # The encoder exited or the pipe was shut down during close.
+                return False
+            return True
+
+        while not isinstance(item := ready.get(), int):
+            slot = item
             # Keep the wait on the encoder thread so a pending transfer never stalls tracing.
             wp.synchronize_event(slot.copied)
-            if process.poll() is None:
-                try:
-                    pixels = slot.host.numpy()
-                    if overlay is not None:
-                        overlay.draw(pixels, slot.viewer_fps)
-                    frame = memoryview(pixels)
-                    for _ in range(slot.repeats):
-                        process.stdin.write(frame)
-                except (BrokenPipeError, ValueError):
-                    # The encoder exited or the pipe was shut down during close.
-                    pass
-            free.put(slot)
+            pixels = slot.host.numpy()
+            if overlay is not None:
+                overlay.draw(pixels, slot.viewer_fps)
+            frame = memoryview(pixels)
+            if write_frames(frame, slot.repeats):
+                if last_slot is not None:
+                    free.put(last_slot)
+                # Reserve the buffer so a final repeat needs no extra host copy.
+                last_slot, last_frame = slot, frame
+            else:
+                free.put(slot)
+        if item and last_frame is not None:
+            write_frames(last_frame, item)
+        if last_slot is not None:
+            free.put(last_slot)
         # Close inside the writer so a stalled encoder is bounded by stop()'s join timeout.
         try:
             process.stdin.close()
@@ -230,9 +259,10 @@ class LiveMp4Recorder:
             self._start_time = time
         elif time < self._last_time:
             # Simulation time restarted (example reset): continue the video timeline.
-            self._start_time = time - self._next_frame / self._fps
+            self._start_time = time - self._observed_frames / self._fps
         self._last_time = time
         frame = round((time - self._start_time) * self._fps)
+        self._observed_frames = max(self._observed_frames, frame + 1)
         if frame < self._next_frame:
             return
         repeats = frame - self._next_frame + 1
@@ -266,7 +296,7 @@ class LiveMp4Recorder:
             return None
         process = self._proc
         writer = self._writer
-        self._ready.put(None)
+        self._ready.put(self._observed_frames - self._next_frame)
         writer.join(timeout=30.0)
         try:
             if writer.is_alive():
@@ -282,8 +312,17 @@ class LiveMp4Recorder:
         self._free = queue.Queue()
         self._ready = queue.Queue()
         self._copy_stream = None
+        wrote_frame = self._wrote_frame.is_set()
+        self._wrote_frame = threading.Event()
         output_path, self._output_path = self._output_path, None
         if status != 0:
             logger.warning("FFmpeg could not finish the OptiX recording (exit code %s): %s", status, output_path)
+            return None
+        if not wrote_frame:
+            logger.info("No frames were recorded.")
+            try:
+                output_path.unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning("Could not remove the empty OptiX recording: %s", error)
             return None
         return output_path

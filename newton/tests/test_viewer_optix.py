@@ -7,6 +7,7 @@ import unittest
 import weakref
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,13 +18,8 @@ import newton
 import newton.examples
 from newton._src.viewer.optix_recording import LiveMp4Recorder
 from newton._src.viewer.picking import Picking
-from newton.tests.unittest_utils import requires
+from newton.tests.unittest_utils import has_module, requires
 from newton.viewer import ViewerBase, ViewerGL, ViewerOptix
-
-try:
-    import warp_optix
-except ImportError:
-    warp_optix = None
 
 
 class _FakeScene:
@@ -181,7 +177,7 @@ class TestViewerOptix(unittest.TestCase):
             enable_dlss_rr=False,
         )
         try:
-            self.assertEqual(viewer.active_denoiser, "none")
+            self.assertEqual(viewer._api.denoiser, "auto")
             viewer.dlss_quality = "quality"
             self.assertEqual(viewer.dlss_quality, "quality")
             self.assertEqual(viewer._api.dlss_quality, "max_quality")
@@ -233,6 +229,12 @@ class TestViewerOptix(unittest.TestCase):
             expected_colors[cached[-3].numpy() != 0] = viewer._ground_color
             np.testing.assert_allclose(cached[-2].numpy(), expected_colors, atol=1e-6)
             np.testing.assert_allclose(viewer.model_shape_color.numpy(), colors[viewer._slot_to_shape], atol=1e-6)
+            opacities = model.shape_opacity.numpy()
+            opacities[viewer._slot_to_shape[0]] = 0.25
+            model.shape_opacity.assign(opacities)
+            with self.assertRaisesRegex(ValueError, "fully opaque"):
+                viewer.log_state(state)
+            model.shape_opacity.fill_(1.0)
             for visible in (False, True):
                 viewer.set_layer_visible(viewer._active_layer_id, visible)
                 viewer.begin_frame(0.0)
@@ -340,7 +342,7 @@ class TestViewerOptix(unittest.TestCase):
         self.assertEqual(recorder._ready.get_nowait().repeats, 2)
 
     def test_recording_continues_after_simulation_time_restarts(self):
-        """A reset that restarts simulation time continues the video instead of dropping frames."""
+        """Preserve a dropped interval when simulation time restarts."""
         recorder = LiveMp4Recorder()
         recorder._proc = object()
         recorder._shape = (32, 32)
@@ -355,16 +357,17 @@ class TestViewerOptix(unittest.TestCase):
             mock.patch.object(wp, "launch"),
             mock.patch.object(wp, "copy"),
         ):
-            for time in (5.0, 5.0 + 1.0 / 60.0, 0.0, 1.0 / 60.0):
-                recorder._free.put(recorder._slots[0])
+            for index, time in enumerate((5.0, 5.0 + 1.0 / 60.0, 0.0, 1.0 / 60.0)):
+                if index != 1:
+                    recorder._free.put(recorder._slots[index])
                 recorder.capture(ldr, stream, time)
-        repeats = [recorder._ready.get_nowait().repeats for _ in range(4)]
-        self.assertEqual(repeats, [1, 1, 1, 1])
+        repeats = [recorder._ready.get_nowait().repeats for _ in range(3)]
+        self.assertEqual(repeats, [1, 2, 1])
         self.assertEqual(recorder._next_frame, 4)
-        self.assertEqual(recorder.dropped, 0)
+        self.assertEqual(recorder.dropped, 1)
 
     def test_stop_drains_recording_slots_before_releasing_buffers(self):
-        """Closing drains pending copies on the encoder thread before freeing frame buffers."""
+        """Drain pending copies and repeat the final frame for dropped intervals."""
         recorder = LiveMp4Recorder()
         process = mock.Mock()
         process.poll.return_value = None
@@ -382,16 +385,22 @@ class TestViewerOptix(unittest.TestCase):
         ]
         del device, host
         recorder._ready.put(recorder._slots[0])
+        recorder._next_frame = 1
+        recorder._observed_frames = 3
         calls = []
 
         def wait_for_copy(copy_event):
             calls.append(("copy", copy_event, threading.get_ident(), device_ref() is not None, host_ref() is not None))
 
-        process.stdin.write.side_effect = lambda frame: calls.append(("write", frame.tobytes()))
+        def write_frame(frame):
+            calls.append(("write", frame.tobytes()))
+            return frame.nbytes
+
+        process.stdin.write.side_effect = write_frame
         process.stdin.close.side_effect = lambda: calls.append(("close",))
         recorder._writer = threading.Thread(
             target=recorder._writer_loop,
-            args=(process, recorder._ready, recorder._free, None),
+            args=(process, recorder._ready, recorder._free, None, recorder._wrote_frame),
             daemon=True,
         )
         with mock.patch.object(wp, "synchronize_event", side_effect=wait_for_copy):
@@ -399,7 +408,9 @@ class TestViewerOptix(unittest.TestCase):
             worker_id = recorder._writer.ident
             self.assertEqual(recorder.stop(), Path("recording.mp4"))
         self.assertNotEqual(worker_id, threading.get_ident())
-        self.assertEqual(calls, [("copy", event, worker_id, True, True), ("write", bytes([1]) * 12), ("close",)])
+        self.assertEqual(
+            calls, [("copy", event, worker_id, True, True), *([("write", bytes([1]) * 12)] * 3), ("close",)]
+        )
         self.assertFalse(recorder.is_recording)
         self.assertEqual(recorder._slots, [])
 
@@ -489,13 +500,13 @@ class TestViewerOptix(unittest.TestCase):
                 viewer.log_shapes(
                     "/manual/ground",
                     newton.GeoType.PLANE,
-                    (10.0, 6.0),
+                    np.array([10.0, 0.0]),
                     xforms,
                     materials=materials,
                 )
 
             forwarded = log_shapes.call_args.args[6].numpy()[0]
-            np.testing.assert_allclose(forwarded, (0.8, 0.2, 10.0, 6.0))
+            np.testing.assert_allclose(forwarded, (0.8, 0.2, 10.0, 1000.0))
         finally:
             viewer.close()
 
@@ -538,20 +549,46 @@ class TestViewerOptix(unittest.TestCase):
         finally:
             viewer.close()
 
-    @requires("warp_optix")
-    def test_usd_load_syncs_converted_up_axis(self):
-        """Use renderer Y-up after converting the authored USD stage axis."""
-        api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api)
-        backend_type = ViewerOptix.__mro__[1]
+    @requires("warp_optix", "pxr")
+    @unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
+    def test_usd_replacement_rebuilds_headlight_and_can_be_cleared(self):
+        """Replace the OptiX scene without overwriting authored lights."""
+        from pxr import Usd, UsdGeom, UsdLux
+
+        viewer = ViewerOptix(width=32, height=24, headless=True, denoiser="none", headlight_intensity=2.0)
         try:
-            viewer.set_up_axis("Z")
-            viewer.camera.up_axis = newton.Axis.Z
-            with mock.patch.object(backend_type, "load_scene_from_usd", return_value=True):
-                self.assertTrue(viewer.load_scene_from_usd("scene.usd"))
+            viewer.begin_frame(0.0)
+            viewer.end_frame()
+            self.assertEqual(viewer._headlight_index, 0)
+
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "scene.usda"
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                mesh = UsdGeom.Mesh.Define(stage, "/Ground")
+                mesh.CreatePointsAttr([(-1, -1, 0), (1, -1, 0), (0, 1, 0)])
+                mesh.CreateFaceVertexCountsAttr([3])
+                mesh.CreateFaceVertexIndicesAttr([0, 1, 2])
+                light = UsdLux.SphereLight.Define(stage, "/Lamp")
+                light.CreateIntensityAttr(5.0)
+                path.write_text(stage.GetRootLayer().ExportToString(), encoding="utf-8")
+                self.assertTrue(viewer.load_scene_from_usd(str(path), load_usd_lights=True))
 
             self.assertEqual(viewer._up_axis, newton.Axis.Y)
             self.assertEqual(viewer.camera.up_axis, newton.Axis.Y)
+            scene = viewer._api.scene
+            self.assertEqual(len(scene._meshes), 1)
+            self.assertEqual(len(scene._sphere_lights), 1)
+            authored_light = scene._sphere_lights[0]
+            viewer.begin_frame(1.0 / 60.0)
+            viewer.end_frame()
+            self.assertEqual(viewer._headlight_index, 1)
+            self.assertEqual(scene._sphere_lights[0], authored_light)
+
+            viewer.clear()
+            self.assertIsNone(viewer._headlight_index)
+            self.assertEqual(len(scene._meshes), 0)
+            self.assertEqual(len(scene._sphere_lights), 0)
         finally:
             viewer.close()
 
@@ -647,7 +684,7 @@ class TestViewerOptix(unittest.TestCase):
         with self.assertRaises(ValueError):
             ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi(), max_bounces=0)
 
-    @unittest.skipIf(warp_optix is not None, "Exercise the missing-dependency path only without warp_optix")
+    @unittest.skipIf(has_module("warp_optix"), "Exercise the missing-dependency path only without warp_optix")
     def test_missing_backend_error(self):
         """Report how to install the optional backend when it is unavailable."""
         with self.assertRaisesRegex(ImportError, "warp-optix"):

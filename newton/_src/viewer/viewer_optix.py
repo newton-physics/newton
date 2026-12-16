@@ -19,7 +19,7 @@ from .gui.viewer_gui import ViewerGui
 from .kernels import pack_rgb8_frame, update_shape_xforms
 from .optix_recording import LiveMp4Recorder
 from .picking import Picking
-from .viewer import Layer, ViewerBase
+from .viewer import Layer, ViewerBase, _normalize_geo_scale, _plane_dimensions
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,14 @@ def _apply_optix_color_palette(
     ):
         color = palette[indices[index] % len(palette)]
     output[index] = color
+
+
+@wp.kernel
+def _flag_nonopaque_shapes(
+    opacities: wp.array[wp.float32], slot_to_shape: wp.array[wp.int32], flag: wp.array[wp.int32]
+):
+    if opacities[slot_to_shape[wp.tid()]] != 1.0:
+        wp.atomic_or(flag, 0, 1)
 
 
 @wp.kernel
@@ -243,8 +251,8 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             paused: Start with simulation stepping paused.
             fps: Standalone presentation frame rate. Use ``0`` for uncapped
                 rendering.
-            num_frames: Maximum number of rendered frames, or ``None`` to run
-                until the window closes.
+            num_frames: Maximum number of headless viewer-loop frames.
+                Windowed viewers run until the window closes.
             enable_dlss_rr: Enable DLSS Ray Reconstruction when available.
             dlss_quality: DLSS input-resolution/quality mode. Supported values
                 are ``"performance"``, ``"balanced"``, ``"quality"``,
@@ -328,6 +336,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self._optix_palette_color_arrays: dict[str, wp.array[wp.vec3]] = {}
         self._optix_palette_array: wp.array[wp.vec3] | None = None
         self._packed_shape_updates = {}
+        self._nonopaque_shape_flag = None
         self._default_color_palette = self._validate_color_palette(
             self._DEFAULT_COLOR_PALETTE if default_color_palette is None else default_color_palette
         )
@@ -372,12 +381,13 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             raise ValueError("ViewerOptix requires a CUDA device.")
         prefer_dlss = False
         if denoiser is None and _api is None:
-            kwargs["denoiser"] = "none"
+            kwargs["denoiser"] = "auto"
             if enable_dlss_rr:
                 support = dlss_rr_requirements(render_device)
                 prefer_dlss = support["supported"]
-                if not prefer_dlss:
-                    kwargs["denoiser"] = "auto"
+                if prefer_dlss:
+                    kwargs["denoiser"] = "none"
+                else:
                     logger.warning("DLSS Ray Reconstruction unavailable: %s", support["reason"])
         with wp.ScopedDevice(render_device):
             super().__init__(
@@ -403,7 +413,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                 **kwargs,
             )
             try:
-                self.num_frames = num_frames
+                self.num_frames = num_frames if headless else None
                 self.set_ray_budget(max_bounces=int(max_bounces))
                 self.exposure = exposure
                 self.tonemap_contrast = contrast
@@ -592,6 +602,23 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             return True
 
         _, ids, material_ids, indices, defaults, eligible, ground, colors, properties = cached
+        if self.model.shape_opacity is not None:
+            # The packed path skips the per-batch opacity checks in log_instances().
+            # Download one flag instead of copying the model's opacity array.
+            flag = self._nonopaque_shape_flag
+            if flag is None or flag.device != self.device:
+                flag = self._nonopaque_shape_flag = wp.empty(1, dtype=wp.int32, device=self.device)
+            flag.zero_()
+            wp.launch(
+                _flag_nonopaque_shapes,
+                dim=len(ids),
+                inputs=[self.model.shape_opacity, self._slot_to_shape_wp],
+                outputs=[flag],
+                device=self.device,
+                record_tape=False,
+            )
+            if flag.numpy()[0]:
+                raise ValueError("ViewerOptix only supports fully opaque instances.")
         wp.launch(
             update_shape_xforms,
             dim=len(ids),
@@ -958,8 +985,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                     alpha=1.0,
                     scene_depth_texture_unit=texture_unit,
                     viewport_size=(framebuffer_width, framebuffer_height),
-                    camera_near=self.camera.near,
-                    camera_far=self.camera.far,
                 )
                 self._overlay_line_shader.set_world(identity)
                 for batch in line_batches:
@@ -977,8 +1002,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
                     alpha=1.0,
                     scene_depth_texture_unit=texture_unit,
                     viewport_size=(framebuffer_width, framebuffer_height),
-                    camera_near=self.camera.near,
-                    camera_far=self.camera.far,
                 )
                 self._overlay_arrow_shader.set_world(identity)
                 for batch in arrow_batches:
@@ -991,6 +1014,12 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     @override
     def clear_model(self) -> None:
         """Clear the active Newton model and its OptiX scene resources."""
+        if getattr(self, "_initialized", False):
+            _OptixViewerBackend.clear(self)
+        self._clear_newton_scene()
+
+    def _clear_newton_scene(self) -> None:
+        self._headlight_index = None
         owns = self._is_layer_owned_path
         for batches in (getattr(self, "lines", {}), getattr(self, "arrows", {})):
             for name in list(batches):
@@ -1014,8 +1043,6 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             self._material_arrays.clear()
         if self.gui is not None:
             self.gui.clear_example_callbacks()
-        if hasattr(self, "_mesh_ids") and (self._mesh_ids or self._batches):
-            _OptixViewerBackend.clear(self)
         if hasattr(self, "_picking"):
             self._picking = None
         if hasattr(self, "_last_state"):
@@ -1049,9 +1076,9 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     @override
     def set_model(self, model) -> None:
         """Set the active model and synchronize shared UI state."""
-        if getattr(self, "_mesh_ids", None) or getattr(self, "_batches", None):
-            # Replace the previous scene without the model-level cleanup of clear().
-            _OptixViewerBackend.clear(self)
+        if self.model is None and getattr(self, "_initialized", False):
+            # ViewerBase clears a previous Newton model. Also replace standalone geometry.
+            self.clear_model()
         super().set_model(model)
         if model is not None:
             self.camera.up_axis = model.up_axis
@@ -1118,7 +1145,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         self,
         name: str,
         geo_type: int,
-        geo_scale: float | tuple[float, ...],
+        geo_scale: float | tuple[float, ...] | list[float] | np.ndarray,
         xforms: wp.array[wp.transform],
         colors: wp.array[wp.vec3] | None = None,
         materials: wp.array[wp.vec4] | None = None,
@@ -1126,12 +1153,12 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         geo_is_solid: bool = True,
         geo_src: Any = None,
         hidden: bool = False,
+        opacities: wp.array[wp.float32] | None = None,
     ) -> None:
         """Log shapes, adding metric checker materials to plane geometry."""
         if int(geo_type) == int(GeoType.PLANE) and self._ground_checker_size is not None:
-            scale = [float(value) for value in geo_scale] if isinstance(geo_scale, tuple | list) else [float(geo_scale)]
-            width = scale[0] if scale[0] > 0.0 else 1000.0
-            length = scale[1] if len(scale) > 1 and scale[1] > 0.0 else width
+            geo_scale = _normalize_geo_scale(geo_scale)
+            width, length = _plane_dimensions(geo_scale)
             u_subdiv = width / self._ground_checker_size
             v_subdiv = length / self._ground_checker_size
             count = len(xforms)
@@ -1165,6 +1192,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             geo_is_solid,
             geo_src,
             hidden,
+            opacities=opacities,
         )
 
     def _create_palette_metadata(self, shapes) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1382,6 +1410,8 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         loaded = super().load_scene_from_usd(usd_path, **kwargs)
         if not loaded:
             return False
+        if kwargs.get("clear_existing", True):
+            self._clear_newton_scene()
 
         if kwargs.get("convert_up_axis", True):
             up_axis = 1
@@ -1511,14 +1541,14 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         del x, y, scroll_x
         if self.gui is not None:
             self.gui.handle_mouse_scroll(scroll_y, is_ctrl_down=self._is_ctrl_down())
-        else:
+        elif not self.is_rendering_paused():
             super().on_mouse_scroll(0, 0, 0, scroll_y)
             self._copy_backend_camera()
 
     def on_mouse_press(self, x, y, button, modifiers) -> None:
         if self.gui is not None:
             self.gui.handle_mouse_press(x, y, button, self._to_framebuffer_coords, modifiers)
-        else:
+        elif not self.is_rendering_paused():
             super().on_mouse_press(x, y, button, modifiers)
 
     def on_mouse_release(self, x, y, button, modifiers) -> None:
@@ -1530,7 +1560,7 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers) -> None:
         if self.gui is not None:
             self.gui.handle_mouse_drag(x, y, dx, dy, buttons, self._to_framebuffer_coords, modifiers)
-        else:
+        elif not self.is_rendering_paused():
             super().on_mouse_drag(x, y, dx, dy, buttons, modifiers)
             self._copy_backend_camera()
 
@@ -1556,18 +1586,30 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
             if symbol in (key.SPACE, key.PERIOD, key.H, key.F, key.V, key.ESCAPE):
                 self.gui.handle_key_press(symbol, close_fn=self.close, modifiers=modifiers)
                 return
-        elif self._presenter is not None and symbol == self._presenter.pyglet.window.key.PERIOD:
-            # The backend handles Space but not single-step when ImGui is disabled.
-            self._step_requested = True
-            return
+        elif self._presenter is not None:
+            # These Newton shortcuts are also available without ImGui.
+            if symbol == key.PERIOD:
+                self._step_requested = True
+                return
+            if symbol == key.V:
+                if not modifiers & ~(key.MOD_CAPSLOCK | key.MOD_NUMLOCK | key.MOD_SCROLLLOCK):
+                    self.set_rendering_paused(not self.is_rendering_paused())
+                return
         super().on_key_press(symbol, modifiers)
+
+    def on_key_release(self, symbol: int, modifiers: int) -> None:
+        super().on_key_release(symbol, modifiers)
+        if self.gui is not None:
+            self.gui.handle_key_release(symbol)
 
     def _on_resize(self, width: int, height: int) -> None:
         super()._on_resize(width, height)
         if getattr(self, "_recorder", None) is not None and self._recorder.is_recording:
             # The recording size is fixed at start; finalize the clip instead of dropping frames.
             path = self._recorder.stop()
-            logger.warning("Recording stopped because the window was resized. Saved to %s", path)
+            logger.warning("Recording stopped because the window was resized.")
+            if path is not None:
+                logger.info("Recording saved to %s", path)
         if hasattr(self, "camera"):
             self.camera.update_screen_size(width, height)
             self._camera_dirty = True
@@ -1590,7 +1632,8 @@ class ViewerOptix(_OptixViewerBackend, ViewerBase):
         The backend renders instances opaque; per-instance opacity is not
         currently supported. Accept the common viewer argument for opaque scenes.
         """
-        del opacities
+        if opacities is not None and np.any(opacities.numpy() != 1.0):
+            raise ValueError("ViewerOptix only supports fully opaque instances.")
         is_ground = mesh in self._optix_ground_meshes
         count = 0 if xforms is None else len(xforms)
         if colors is not None and not is_ground:

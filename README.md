@@ -70,6 +70,8 @@ Projects opt in by adding the topic; inclusion does not imply endorsement or sup
 
 For examples that use the OptiX viewer, install the `optix` extra alongside
 `examples` with `uv sync --python 3.12 --extra examples --extra optix`.
+The extra installs its dependencies on the platforms listed in the
+[OptiX viewer requirements](docs/guide/visualization.rst#optix-viewer).
 
 Before running the examples below, install Newton with the examples extra:
 
