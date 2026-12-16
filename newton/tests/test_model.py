@@ -3903,6 +3903,27 @@ class TestModelJoints(unittest.TestCase):
                 self.assertFalse(model.joint_enabled.numpy()[grip])
                 np.testing.assert_allclose(model.joint_X_p.numpy()[grip], np.asarray(offset), atol=1e-6)
 
+    def test_collapse_preserves_loop_to_articulation_root(self):
+        """A standalone world joint can support a loop child that only parents articulated joints."""
+        for labels in (["support", "wrist"], ["wrist", "support"]):
+            with self.subTest(labels=labels):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                support, wrist = bodies["support"], bodies["wrist"]
+                link = builder.add_link(label="link", mass=1.0, inertia=inertia)
+                builder.add_joint_fixed(-1, support)
+                builder.add_articulation([builder.add_joint_revolute(support, link)])
+                builder.add_articulation([builder.add_joint_free(wrist)])
+                builder.add_joint_ball(wrist, support)
+
+                builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, [*labels, "link"])
+                np.testing.assert_array_equal(model.joint_parent.numpy(), [-1, support, -1, wrist])
+                np.testing.assert_array_equal(model.joint_child.numpy(), [support, link, wrist, support])
+
     def test_articulation_validation_contiguous(self):
         """Test that articulation requires contiguous joint indices"""
         builder = ModelBuilder()

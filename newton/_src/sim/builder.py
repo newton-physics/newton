@@ -9066,6 +9066,11 @@ class ModelBuilder:
             visited[i] = False
             body_children[i] = []
 
+        # As in orphan-joint validation, a loop can end at an articulation root
+        # that appears only as a parent (e.g. a support fixed to world separately).
+        articulated_bodies = articulated_children | {
+            self.joint_parent[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0
+        }
         joint_data = {}
         deferred_loops = []
         for i in range(self.joint_count):
@@ -9132,11 +9137,7 @@ class ModelBuilder:
 
             # Following a loop before the child's articulation reaches it can displace
             # the tree joint. Resolve both endpoints after the tree has been collapsed.
-            if (
-                self.joint_articulation[i] < 0
-                and child in articulated_children
-                and self.joint_type[i] != JointType.FIXED
-            ):
+            if self.joint_articulation[i] < 0 and child in articulated_bodies and self.joint_type[i] != JointType.FIXED:
                 deferred_loops.append(data)
             else:
                 body_children[parent].append(child)
