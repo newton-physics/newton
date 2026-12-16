@@ -30,6 +30,7 @@ from ...geometry.particle_surface import ParticleSurface
 from ...sim import ModelFlags, StateFlags
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
+from .contact_solver_kernels import cache_contact_row_offsets
 from .density_measurement import (
     critical_offset_values,
     deformed_particle_volumes,
@@ -111,7 +112,7 @@ from .implicit_mpm_solver_kernels import (
     invert_point_particle_indices,
     load_values_by_lattice_key,
     make_cell_color_kernel,
-    make_contact_cell_keys_kernel,
+    make_contact_group_keys_kernel,
     make_discontinuous_color_block_indices_kernel,
     make_dynamic_color_block_indices_kernel,
     make_inverse_rotate_vectors,
@@ -4944,20 +4945,20 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 has_compliance=self._has_compliance,
             )
             contact_temporaries = []
-            contact_cell_offsets = None
-            contact_cell_rows = None
+            contact_group_offsets = None
+            contact_group_rows = None
             if self.gs_colored_contacts:
                 contact_pic = scratch.collision_pic
                 partition = scratch._strain_space_restriction.space_partition
                 cell_count = partition.node_count() // scratch.strain_nodes_per_element
                 node_count = scratch.collider_node_count
-                contact_cell_offsets = fem.borrow_temporary(self.temporary_store, shape=cell_count + 1, dtype=int)
+                contact_group_offsets = fem.borrow_temporary(self.temporary_store, shape=cell_count + 1, dtype=int)
                 keys = fem.borrow_temporary(self.temporary_store, shape=2 * node_count, dtype=int)
-                contact_cell_rows = fem.borrow_temporary(self.temporary_store, shape=2 * node_count, dtype=int)
-                contact_temporaries = [contact_cell_offsets, keys, contact_cell_rows]
-                contact_cell_offsets.zero_()
+                contact_group_rows = fem.borrow_temporary(self.temporary_store, shape=2 * node_count, dtype=int)
+                contact_temporaries.extend((contact_group_offsets, contact_group_rows))
+                contact_group_offsets.zero_()
                 wp.launch(
-                    make_contact_cell_keys_kernel(
+                    make_contact_group_keys_kernel(
                         contact_pic.domain,
                         partition,
                         scratch.strain_nodes_per_element,
@@ -4971,14 +4972,24 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         contact_pic.cell_particle_indices,
                         contact_pic.cell_indices,
                         scratch.collider_matrix.offsets,
+                        scratch.collider_friction,
+                        None,
+                        None,
                         keys,
-                        contact_cell_rows,
-                        contact_cell_offsets,
+                        contact_group_rows,
+                        contact_group_offsets,
                     ],
                     device=self.model.device,
                 )
-                wp.utils.radix_sort_pairs(keys=keys, values=contact_cell_rows, count=node_count)
-                wp.utils.array_scan(contact_cell_offsets, contact_cell_offsets, inclusive=True)
+                wp.utils.radix_sort_pairs(keys=keys, values=contact_group_rows, count=node_count)
+                keys.release()
+                wp.utils.array_scan(contact_group_offsets, contact_group_offsets, inclusive=True)
+                if scratch.velocity_nodes_per_element == 8:
+                    wp.launch(
+                        cache_contact_row_offsets,
+                        dim=cell_count,
+                        inputs=[contact_group_offsets, contact_group_rows, scratch.collider_matrix.offsets],
+                    )
             collision_data = CollisionData(
                 collider_mat=scratch.collider_matrix,
                 transposed_collider_mat=scratch.transposed_collider_matrix,
@@ -4989,8 +5000,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 rigidity_operator=rigidity_operator,
                 collider_impulse=scratch.impulse_field.dof_values,
                 has_colliders=self._mpm_model.collider.collider_mesh.shape[0] > 0,
-                colored_cell_offsets=contact_cell_offsets,
-                colored_cell_rows=contact_cell_rows,
+                contact_group_offsets=contact_group_offsets,
+                contact_group_rows=contact_group_rows,
                 colored_velocity_nodes_per_cell=scratch.velocity_nodes_per_element,
                 collider_environment_offsets=scratch.collider_environment_offsets,
             )

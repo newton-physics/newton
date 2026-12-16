@@ -1,0 +1,1 @@
+Split each grid node's mass between the parallel contact rows of `SolverImplicitMPM` in proportion to their interpolation weights at the node, instead of equally. Contact results may change at finite iteration counts.

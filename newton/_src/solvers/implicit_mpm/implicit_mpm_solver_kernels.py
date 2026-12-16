@@ -1782,26 +1782,31 @@ def integrate_gimp_point_stress(
     return wp.ddot(tau(s), value) * inv_cell_volume
 
 
-def make_contact_cell_keys_kernel(
+def make_contact_group_keys_kernel(
     domain: fem.GeometryDomain, partition: fem.SpacePartition, nodes_per_cell: int, domain_indices: bool
 ):
+    """Group PIC rows by strain cell and wider contact rows by the color of their home cell."""
+
     @fem.cache.dynamic_kernel(suffix=(domain.name, partition.name, nodes_per_cell, domain_indices))
-    def contact_cell_keys(
+    def contact_group_keys(
         domain_arg: domain.ElementIndexArg,
         partition_arg: partition.PartitionArg,
         space_node_indices: wp.array[int],
         evaluation_particles: wp.array[int],
         particle_cells: wp.array[int],
         contact_offsets: wp.array[int],
+        friction: wp.array[float],
+        cell_colors: wp.array[int],
+        row_colors: wp.array[int],
         keys: wp.array[int],
         rows: wp.array[int],
-        cell_offsets: wp.array[int],
+        group_offsets: wp.array[int],
     ):
         i = wp.tid()
-        cell_count = cell_offsets.shape[0] - 1
-        cell = cell_count
+        group_count = group_offsets.shape[0] - 1
+        group = group_count
         node = space_node_indices[i]
-        if node >= 0 and contact_offsets[i] != contact_offsets[i + 1]:
+        if node >= 0 and contact_offsets[i] != contact_offsets[i + 1] and friction[i] >= 0.0:
             particle = evaluation_particles[node]
             domain_cell = particle_cells[particle]
             if domain_cell >= 0:
@@ -1809,11 +1814,19 @@ def make_contact_cell_keys_kernel(
                 if wp.static(domain_indices):
                     geometry_cell = domain.element_index(domain_arg, domain_cell)
                 node_index = partition.partition_node_index(partition_arg, geometry_cell * nodes_per_cell)
-                candidate = wp.where(node_index >= 0, node_index // nodes_per_cell, -1)
-                if candidate >= 0 and candidate < cell_count:
-                    cell = candidate
-                    wp.atomic_add(cell_offsets, cell + 1, 1)
-        keys[i] = cell
+                if node_index >= 0:
+                    cell = node_index // nodes_per_cell
+                    if cell_colors:
+                        if cell < cell_colors.shape[0]:
+                            group = cell_colors[cell]
+                    elif cell < group_count:
+                        group = cell
+        if group < group_count:
+            wp.atomic_add(group_offsets, group + 1, 1)
+        if row_colors:
+            # Keep the original row order for the transpose used in mass splitting.
+            row_colors[i] = group
+        keys[i] = group
         rows[i] = i
 
-    return contact_cell_keys
+    return contact_group_keys
