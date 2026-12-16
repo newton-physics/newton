@@ -43,6 +43,15 @@ Revolute ``mjc:ref`` and ``mjc:springref`` instead follow the PhysicsScene's
 ``mjc:compiler:angle`` setting (degrees by default). The importer converts these
 values to radians or radians/s.
 
+**USD visual materials:** Newton imports material appearance from
+`USD Preview Surface <https://openusd.org/release/spec_usdpreviewsurface.html>`__
+shaders and from ``primvars:displayColor`` / ``primvars:displayOpacity``.
+Proprietary shading systems such as MDL and OmniPBR are not supported, so their
+properties may not survive import. A visible shape with no supported material
+or display color is shown in mid-grey, the USD Preview Surface default
+``diffuseColor``. Author materials with USD Preview Surface to import them
+reliably.
+
 **USD joint direction:** Newton imports ``physics:body0`` as the parent body and
 ``physics:body1`` as the child body. UsdPhysics measures the joint position from
 the ``physics:body0`` joint frame to the ``physics:body1`` joint frame. If
@@ -59,8 +68,8 @@ The importer reverses a swapped D6 joint, or single-axis joints merged into one
 D6 joint, the same way when the joint has no rotational axis, or one rotational
 axis with every translational axis parallel to it. Negating three translational
 axes flips their handedness, so a swapped D6 joint with X, Y, and Z translational
-axes gets a left-handed axis set, which :class:`~newton.solvers.SolverKamino`
-rejects. Newton cannot reverse any other swapped D6 or merged joint. It keeps
+axes gets a left-handed axis set.
+Newton cannot reverse any other swapped D6 or merged joint. It keeps
 the authored axes and emits a :class:`~newton.NewtonWarning`, because
 any limits, drives, or initial state may act in the mirrored direction. Author
 the joint with the rigid body as ``physics:body1`` to avoid this. A swapped spherical joint keeps its axes, so its ``joint_q`` holds the
@@ -112,9 +121,18 @@ The importer uses standard point and material representations:
 
 One import call currently accepts one MPM owner scene. The result's
 ``path_particle_map`` maps every imported Points path to its half-open
-particle range, and ``particle_scene_path`` contains the governing
-``UsdPhysics.Scene`` prim path. Solver configuration remains an explicit
-solver-specific step.
+particle range in the importing builder, and ``particle_scene_path`` contains
+the governing ``UsdPhysics.Scene`` prim path. Solver configuration remains an
+explicit solver-specific step.
+
+Each imported Points prim is also recorded as a
+:ref:`point set <deformable-objects>` labeled with its prim path. Unlike
+``path_particle_map``, point sets follow
+:meth:`~newton.ModelBuilder.add_builder` and
+:meth:`~newton.ModelBuilder.replicate`, so use
+:attr:`~newton.Model.point_set_label` or
+:class:`~newton.selection.DeformablePointSetView` to find a Points prim's
+particles in a composed model.
 
 .. code-block:: python
 
@@ -133,6 +151,46 @@ solver-specific step.
 The authored workflow is demonstrated by
 ``python -m newton.examples mpm_granular --from-usd`` and
 ``newton/examples/assets/mpm_sand.usda``.
+
+.. _mpm-collider-materials:
+
+MPM collider materials
+----------------------
+
+Per-shape MPM contact properties use Newton's existing :ref:`custom_attributes`
+USD framework. Call :meth:`newton.solvers.SolverImplicitMPM.register_custom_attributes`
+before :meth:`newton.ModelBuilder.add_usd`, then author these float properties
+directly on a collider prim carrying ``PhysicsCollisionAPI``:
+
+* ``newton:mpm:collider_margin``: surface offset [m]; negative values (default
+  ``-1``) inherit the rigid shape margin.
+* ``newton:mpm:collider_friction``: Coulomb coefficient; negative values (default
+  ``-1``) inherit rigid friction, including its friction mode. An explicit
+  nonnegative value overrides even a frictionless rigid shape.
+* ``newton:mpm:collider_adhesion``: adhesion [Pa], default ``0``.
+* ``newton:mpm:collider_projection_threshold``: allowed penetration before
+  projection [m]; negative values (default ``-1``) use the solver's voxel-scaled
+  default.
+
+For example, this collider retains its rigid contact settings while giving MPM
+a 3 cm margin and a friction coefficient of 0.4:
+
+.. code-block:: usda
+
+    def Cube "Collider" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    ) {
+        custom float newton:mpm:collider_margin = 0.03
+        custom float newton:mpm:collider_friction = 0.4
+    }
+
+These solver-specific properties need no additional schema package. They are
+scalar shape overrides, not bound-material or face-subset properties. Values
+use SI units, independently of prim scale; the rigid collider importer supports
+meter/kilogram stages. Zero is an explicit value, not a request for the default.
+Builder composition and replication preserve the attributes. Explicit
+:meth:`~newton.solvers.SolverImplicitMPM.setup_collider` arguments take precedence;
+call that method again to apply later changes to model attributes.
 
 Mapping loaded vertices to authored points
 ------------------------------------------
@@ -169,7 +227,7 @@ Deformable Bodies
    compatibility fallbacks for proposal names Newton has already released; using one emits
    a ``DeprecationWarning`` that names its replacement.
 
-   The packaged ``newton-usd-schemas`` 0.6.x dependency registers Newton's extension schemas,
+   The packaged ``newton-usd-schemas`` 0.9.x dependency registers Newton's extension schemas,
    but not these proposed core deformable APIs. Until AOUSD publishes them, the importer
    discovers their applied-schema tokens and attributes directly; no package upgrade is needed
    for this proposal revision.
@@ -207,10 +265,9 @@ That is the full extent of the vendor support -- the resolver does not translate
 OmniPhysics/PhysX applied schemas (such as ``PhysxDeformableSurfaceAPI``), renamed attributes,
 concrete attachment prims, pose purposes, or hierarchy conventions. A native Omni/PhysX
 deformable asset that does not apply the AOUSD simulation APIs is not recognized as a
-deformable and imports as ordinary (static) geometry. One temporary exception: a TetMesh
-material that authors its values only under the vendor namespaces is still read without a
-resolver, with a ``DeprecationWarning``, so existing assets keep their stiffness and density
-during the deprecation window.
+deformable and imports as ordinary (static) geometry. A TetMesh material that authors its
+values only under the vendor namespaces is not read without a resolver; ``add_usd()`` warns
+about it when the material does not apply ``PhysicsVolumeDeformableMaterialAPI``.
 
 Supported subset
 ~~~~~~~~~~~~~~~~
@@ -225,16 +282,10 @@ The first release deliberately supports a narrow, predictable set of inputs:
   Surface and curve physical size comes from simulation-geometry ``physics:thicknesses`` and
   ``physics:thicknesses:elementType``. Surfaces accept ``constant``, ``face``, and ``point``;
   curves accept ``constant``, ``curve``, ``segment``, and ``point``. Newton averages adjacent
-  samples when it needs thickness at another element type and uses the proposal's 1 mm physical
-  default when no valid thickness source is available. Because Newton previously used 2 mm, this
-  fallback emits a migration warning that includes the equivalent stage-unit value and an explicit
-  ``physics:thicknesses`` authoring recipe. The proposal fallback is
-  ``0.001 / metersPerUnit`` in stage units. To preserve Newton's previous 2 mm shell behavior,
-  author ``physics:thicknesses = [0.002 / metersPerUnit]`` with
-  ``physics:thicknesses:elementType = "constant"``. Completely bare cloth could also inherit
-  ``ModelBuilder.default_particle_radius`` previously; it now receives the physical 0.5 mm radius
-  implied by the proposal thickness. Thickness controls density volume, collision radius, and any
-  stiffness derived from the isotropic material.
+  samples when it needs thickness at another element type. When no valid thickness source is
+  available, it uses the proposal's 1 mm physical default (``0.001 / metersPerUnit`` in stage
+  units), and completely bare cloth receives the matching 0.5 mm radius. Thickness controls
+  density volume, collision radius, and any stiffness derived from the isotropic material.
 
   Poisson's ratios in ``(-1, 0.5)`` retain their authored value. Newton approximates ``0.5`` and
   legacy values in ``(0.5, 1)`` as ``0.499`` with a warning; values in the latter interval are a
@@ -261,19 +312,6 @@ The first release deliberately supports a narrow, predictable set of inputs:
     applies ``PhysicsVolumeDeformableMaterialAPI`` receives the proposal's elasticity fallbacks
     even when it authors no values. A TetMesh with no applicable deformable material retains the
     builder's elasticity defaults instead.
-
-  Removed material ``physics:surfaceThickness`` / ``physics:curvesThickness`` attributes remain
-  accepted during a deprecation window and supply only a thickness fallback. Move their values to
-  simulation-geometry ``physics:thicknesses`` and author the corresponding
-  ``physics:thicknesses:elementType``; an authored geometry array takes precedence. In particular,
-  migrate scalar cable ``physics:curvesThickness = d`` to ``physics:thicknesses = [d]`` with
-  ``physics:thicknesses:elementType = "constant"``.
-
-  The earlier unprefixed material stiffness attributes have a separate compatibility path. They
-  retain their former modulus interpretation during the deprecation window; convert them to the
-  appropriate family-prefixed structural stiffnesses. Both migrations emit an actionable
-  ``DeprecationWarning``. The ``newton:curves*Damping`` attributes always use structural units and
-  remain independent per mode, including on a material using deprecated stiffness attributes.
 * Typed simulation-geometry ``physics:masses`` arrays. Every non-empty array must author
   ``physics:masses:elementType``: volume supports ``constant``, ``tetrahedron``, and ``point``;
   surface supports ``constant``, ``face``, and ``point``; curves support ``constant``, ``curve``,
@@ -282,9 +320,7 @@ The first release deliberately supports a narrow, predictable set of inputs:
   Constant and curve totals are distributed by element volume, point values are converted through
   the proposal's volume-weighted relation, and simplex element masses are lumped equally to Newton
   particles. Point conversion preserves the mass authored on points referenced by simulation
-  elements but ignores, with a warning, values on orphan points. It can redistribute the preserved
-  mass relative to Newton's former direct point interpretation, which untyped arrays retain during
-  the deprecation window with a warning.
+  elements but ignores, with a warning, values on orphan points.
 * Simulation points, topology, normals, and rest arrays are read at the USD default time.
 * Cloth and volume ``restShapePoints`` define element rest poses and mass distribution.
   Simulation ``points`` remain the initial pose. Optional ``restTriVertexIndices`` /
@@ -324,8 +360,8 @@ The first release deliberately supports a narrow, predictable set of inputs:
   the prim's linear transform as material directions.
 
   With both rest fields absent, the cable uses its initial geometry as its rest shape,
-  without a rest-shape warning. Welded cables now honor authored initial normals even
-  without rest fields; earlier versions ignored those normals.
+  without a rest-shape warning. Welded cables honor authored initial normals even
+  without rest fields.
 
   Invalid rest arrays warn and use these fallbacks. A wrong array size or shape rejects that
   field for the whole prim. Non-finite points or zero-length rest segments reject only that
@@ -474,8 +510,7 @@ are skipped. For duplicate pairs, the last valid angle wins. Each of these cases
 applies to malformed cloth or TetMesh topology, non-finite or degenerate cloth simulation geometry,
 and invalid ``restBendAnglesDefault`` tokens. Capture these with logging handlers.
 
-Compatibility and deprecation notices remain Python warnings. This includes the migration notice
-when the unauthored flat-bend default replaces non-planar cloth dihedrals.
+Compatibility and deprecation notices are Python warnings instead.
 
 Every imported deformable can be looked up by its prim path in the mapping
 :meth:`~newton.ModelBuilder.add_usd` returns when called with ``return_deformable_results=True``:
@@ -484,8 +519,7 @@ are excluded. Welded curves return empty joint lists; see :ref:`deformable-objec
 ``path_cloth_map`` / ``path_soft_map`` hold each cloth's and soft body's ``[start, end)`` particle and topology
 ranges. Without the flag the return shape carries no deformable entries.
 The corresponding ``path_*_attrs`` entry preserves valid authored ``masses`` and ``thicknesses``
-values with their resolved element type under ``simulation``; a legacy untyped mass entry is also
-marked ``legacy_implicit_type``.
+values with their resolved element type under ``simulation``.
 
 After finalization, use the recorded labels to select deformable objects with
 :class:`~newton.selection.DeformableCurveView`,
@@ -586,9 +620,8 @@ and ``resolved_density``; valid geometry ``masses`` / ``thicknesses`` arrays are
 ``simulation`` with their element type. The volume entry exposes ``resolved_density`` and typed
 masses (a volume material's ``youngsModulus`` / ``poissonsRatio`` are applied to the built soft
 body and not repeated there). Cable material metadata includes structural stiffness and damping.
-Removed thickness names and earlier unprefixed material attributes remain in ``material`` when
-authored during their deprecation windows; a cloth entry also keeps moduli its isotropic membrane
-cannot express. This lets another solver rebuild the supported state without re-parsing the stage.
+A cloth entry also keeps moduli its isotropic membrane cannot express. This lets another solver
+rebuild the supported state without re-parsing the stage.
 A cable entry carries a ``graph_component`` identifier only when the curve was welded into a rod
 graph; curves of one graph share it, and independent or fallback cables have no such key.
 It is also the label of the complete graph in ``ModelBuilder.curve_label``;
@@ -731,6 +764,17 @@ they are loaded. Display/sRGB textures stay display-encoded, as do untagged
 textures, whose ``sourceColorSpace`` is ``auto`` or unset and whose file
 attribute has no color-space metadata or ``auto``.
 
+For a mesh whose transformed UVs use a contiguous span of UDIM tiles in the
+first row (1001 through 1010), Newton packs that span into one horizontal
+base-color texture, shared by meshes using the same UDIM texture and color
+space in a USD import. It composes the atlas mapping with the authored
+``UsdTransform2d`` and preserves the mesh UVs. Each atlas side is limited to
+4096 pixels, and tiles that differ in size from the first loaded tile are
+resampled to its size with a warning. Texture filtering can blend adjacent
+tiles at their edges.
+A mesh that requires another row or a missing tile imports without the texture
+and keeps its material color, or the mid-grey default if it has none.
+
 Gaussian splat spherical-harmonics radiance uses the color space of its
 coefficient attribute only (``radiance:sphericalHarmonicsCoefficients``, or its
 half-precision ``h`` variant), without ``UsdColorSpaceAPI`` inheritance.
@@ -760,56 +804,136 @@ Mass and Inertia Precedence
    :ref:`Mass and Inertia` for general concepts: the programmatic API,
    density-based inference, and finalize-time validation.
 
-For rigid bodies with ``UsdPhysics.MassAPI`` applied, Newton resolves each inertial property
-(mass, inertia, center of mass) independently.  Effective attribute values take precedence;
-``UsdPhysics.RigidBodyAPI.ComputeMassProperties(...)`` provides baseline values for the rest.
+Newton resolves the mass, center of mass, and inertia of every imported rigid body in one
+pass after all colliders are added, with :func:`newton.usd.resolve_mass_properties`.  The
+function takes plain values, so other importers can apply the same rules; see
+:ref:`usd-mass-api` below.
+
 Per the schema's value semantics, an attribute is effective only when its value is usable:
 mass and density must be positive and finite, ``diagonalInertia`` nonzero with finite,
 nonnegative components, ``principalAxes`` nonzero, and ``centerOfMass`` finite.  Explicitly
 authoring a schema fallback value is equivalent to leaving the attribute unauthored.
 
+Each enabled collider contributes mass to its body:
+
+1. Its mass comes from its effective ``physics:mass``, else its effective ``physics:density``,
+   else its body's density, else the density of its bound ``UsdPhysics.MaterialAPI``,
+   else the builder's default shape density.  An authored body mass fixes the total.
+   The body density still affects how that mass is distributed among colliders.
+2. Its inertia is its effective ``newton:inertia``, else its effective
+   ``physics:diagonalInertia`` rotated by ``physics:principalAxes``, in the collider prim's
+   frame, independently of where its mass comes from.
+3. Otherwise its inertia is derived from its geometry and scaled to its mass.
+   Effective ``physics:principalAxes`` rotate this geometric tensor in the prim frame
+   before the center of mass is shifted.  When
+   ``NewtonMassAPI`` is applied to the collider, ``newton:massModel`` controls whether
+   inertia is derived from the full volume (``"solid"``, default) or a thin shell at the
+   surface (``"shell"``).  For shell shapes, ``newton:shellThickness`` sets the wall
+   thickness [m] measured inward from the outer surface; the sentinel ``-inf`` (default)
+   falls back to ``newton:contactMargin``.  An effective collider ``physics:centerOfMass``
+   (in the collider prim's frame, including its scale) moves this mass, and its inertia is
+   expressed about that point.  Without it, the geometric center of mass is used.
+
+Mesh colliders contribute the mass of the authored mesh, not of its collision approximation.
+A body that authors effective mass, inertia, and center of mass does not use its colliders.
+For other bodies, a collider that cannot contribute mass, such as one with zero volume, is
+skipped, with a warning when the body or the collider applies ``UsdPhysics.MassAPI``.
+
+The body's own ``UsdPhysics.MassAPI`` then takes precedence over the collider aggregate:
+
 1. ``newton:inertia`` (from ``NewtonMassAPI``) is a compact 6-element symmetric tensor
    ``[Ixx, Iyy, Izz, Ixy, Ixz, Iyz]`` already in the body frame.  When authored, it
    overrides ``physics:diagonalInertia`` and ``physics:principalAxes``.
-2. Effective ``physics:mass``, ``physics:diagonalInertia``, and ``physics:centerOfMass`` are
-   applied directly when present.  If ``physics:principalAxes`` is not effective, identity
-   rotation is used.
-3. When ``physics:mass`` is effective but inertia is not, the inertia
-   accumulated from collision shapes is scaled by ``authored_mass / accumulated_mass``.
-   Shell colliders (``newton:massModel = "shell"``) contribute shell-derived inertia to the
-   accumulation before this scaling is applied.
-4. For any remaining unresolved properties, Newton falls back to
-   ``UsdPhysics.RigidBodyAPI.ComputeMassProperties(...)``.
-   In this fallback path, collider contributions use a two-level precedence:
+2. The aggregate inertia is scaled by ``authored_mass / collider_mass`` if mass is
+   authored, then shifted to the authored center of mass if present.  With authored mass
+   but no contributing colliders or authored inertia, Newton uses a solid sphere of
+   radius ``0.1 / metersPerUnit`` in stage lengths.
+3. ``physics:diagonalInertia`` replaces the aggregate principal moments and
+   ``physics:principalAxes`` replaces the aggregate axes independently.  If only one is
+   specified, the other comes from the aggregate in OpenUSD's unsorted axis order.
 
-   a. If collider ``UsdPhysics.MassAPI`` has effective ``mass`` and ``diagonalInertia``, those
-      values are converted to unit-density collider mass information.
-   b. Otherwise, Newton derives unit-density collider mass information from collider
-      geometry.  When ``NewtonMassAPI`` is applied to the collider, ``newton:massModel``
-      controls whether inertia is derived from the full volume (``"solid"``, default) or a
-      thin shell at the surface (``"shell"``).  For shell shapes,
-      ``newton:shellThickness`` sets the wall thickness [m] measured inward from the outer
-      surface; the sentinel ``-inf`` (default) falls back to ``newton:contactMargin``.
-
-   A collider is skipped (with warning) only if neither path provides usable collider mass
-   information.
-
-   .. note::
-
-      The callback payload provided by Newton in this path is unit-density collider shape
-      information (volume/COM/inertia basis). Collider density authored via ``UsdPhysics.MassAPI``
-      (for example, ``physics:density``) or via bound ``UsdPhysics.MaterialAPI`` is still applied
-      by USD during ``ComputeMassProperties(...)``. In other words, unit-density callback data does
-      not mean authored densities are ignored.
-
-If resolved mass is non-positive, inverse mass is set to ``0``.
+Authored quantities stay in stage units.  The importer converts the builder's default
+density from SI to stage units by multiplying by ``metersPerUnit**3 / kilogramsPerUnit``.
+For example, on a centimeter/kilogram stage, a cube of side 10 at the default density
+of 1000 kg/m³ weighs 1 kg.  Rigid-body import still expects meter/kilogram stages for
+simulation and warns on non-unit metadata.
 
 .. tip::
 
    For the most predictable results, fully author ``physics:mass``, ``physics:diagonalInertia``,
-   ``physics:principalAxes``, and ``physics:centerOfMass`` on each rigid body.  This avoids any
-   fallback heuristics and is also the fastest import path since ``ComputeMassProperties(...)``
-   can be skipped entirely.
+   ``physics:principalAxes``, and ``physics:centerOfMass`` on each rigid body.  The colliders
+   then do not contribute to the body's mass properties.
+
+.. _usd-mass-differences:
+
+Differences from OpenUSD
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Newton resolves the imported records directly instead of calling
+``UsdPhysics.RigidBodyAPI.ComputeMassProperties`` for every body.
+
+- **Small and invalid values.**  The `OpenUSD mass parser
+  <https://github.com/PixarAnimationStudios/OpenUSD/blob/v26.11/pxr/usd/usdPhysics/rigidBodyAPI.cpp#L253-L302>`_
+  uses an absolute threshold of ``1e-5`` that can discard small inertias
+  (`OpenUSD #4410 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4410>`_).
+  Newton uses the schema's exact zero sentinel so small links retain their inertia.
+  It normalizes finite nonzero principal axes
+  and treats non-finite values and negative moments as unspecified to keep invalid
+  data out of the aggregate.  Negative diagonal components within ``1e-9`` of the
+  largest absolute component are clamped to zero to preserve rank-deficient tensors.
+- **Missing values.**  When mass, diagonal inertia and center of mass are complete,
+  or no collider contributes, missing axes default to identity.  OpenUSD can return
+  uninitialized axes in this case
+  (`OpenUSD #4411 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4411>`_).
+  Newton treats blocked attributes as unspecified
+  to avoid uninitialized reads
+  (`OpenUSD #4155 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4155>`_).
+- **Collider selection.**  Newton uses the parser's enabled colliders so a rejected
+  collider cannot add mass (`OpenUSD #4246 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4246>`_)
+  and instance children contribute even on older releases
+  (`OpenUSD #3845 <https://github.com/PixarAnimationStudios/OpenUSD/issues/3845>`_).
+- **Inherited materials.**  The physics parser can omit materials bound on an ancestor
+  (`OpenUSD #4309 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4309>`_).
+  For colliders with no reported material, Newton resolves the physics binding through
+  UsdShade to obtain the same density as ``ComputeMassProperties``.  Friction and
+  restitution still use the parser's material information.
+- **Defaults and extensions.**  Newton uses the builder's configurable density
+  and assumes meters and kilograms for omitted unit metadata, consistent with
+  rigid-body import.  OpenUSD defaults to centimeters when length metadata is absent.
+  Newton also supports full tensors and shells.  A shell with authored mass but zero
+  volume uses its solid geometry for missing properties.  If a body using mass schemas
+  still has positive mass and zero inertia, a sphere at the default density gives it
+  usable inertia.  Non-positive mass gives zero inverse mass.
+
+.. _usd-mass-api:
+
+Resolving Mass Properties in Other Importers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. experimental::
+
+An importer that reads USD data without :mod:`pxr` can apply the same rules.  It adds the
+colliders with zero density, records each prim's mass schema values in a
+:class:`newton.usd.MassAPIValues`, and calls :func:`newton.usd.resolve_mass_properties`
+once:
+
+.. code-block:: python
+
+    import newton
+    import newton.usd
+
+    builder = newton.ModelBuilder()
+    body = builder.add_body()
+    shape = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+    collider = newton.usd.MassInputCollider.from_shape(
+        builder, shape, label="/Body/Box", density=1000.0, mass_api=newton.usd.MassAPIValues(mass=2.0)
+    )
+    newton.usd.resolve_mass_properties(
+        builder,
+        [newton.usd.MassInputBody(body=body, label="/Body")],
+        [collider],
+        default_density=builder.default_shape_cfg.density,
+    )
 
 .. _schema_resolvers:
 
@@ -1119,7 +1243,7 @@ Custom Attributes from USD
 USD assets can define custom attributes that become part of the model/state/control attributes, see :ref:`custom_attributes` for more information.
 Besides the programmatic way of defining custom attributes through the :meth:`newton.ModelBuilder.add_custom_attribute` method, Newton's USD importer also supports declaring custom attributes from within a USD stage.
 
-Custom values at ``CURVE``, ``SURFACE``, or ``VOLUME`` frequency are not imported
+Custom values at ``CURVE``, ``SURFACE``, ``VOLUME``, or ``POINT_SET`` frequency are not imported
 automatically yet. See :ref:`usd_deformable_custom_values` for a builder
 assignment example after import.
 

@@ -126,6 +126,27 @@ def _target_bounds(model):
     return lo, hi
 
 
+def _scalar_coord_limits(builder, first_coord):
+    """Coordinates from *first_coord* on that map 1:1 to dofs, their dofs, and their limits (infinite if unlimited)."""
+    quat_joints = (newton.JointType.FREE, newton.JointType.BALL, newton.JointType.DISTANCE)
+    coords, dofs, lower, upper = [], [], [], []
+    for joint, joint_type in enumerate(builder.joint_type):
+        if joint_type in quat_joints:
+            continue
+        q_start, qd_start = builder.joint_q_start[joint], builder.joint_qd_start[joint]
+        qd_end = builder.joint_qd_start[joint + 1] if joint + 1 < len(builder.joint_type) else len(builder.joint_qd)
+        for axis in range(qd_end - qd_start):
+            if q_start + axis < first_coord:
+                continue
+            limit_lower = builder.joint_limit_lower[qd_start + axis]
+            limit_upper = builder.joint_limit_upper[qd_start + axis]
+            coords.append(q_start + axis)
+            dofs.append(qd_start + axis)
+            lower.append(limit_lower if limit_lower > -1.0e6 else -np.inf)
+            upper.append(limit_upper if limit_upper < 1.0e6 else np.inf)
+    return np.array(coords, dtype=int), np.array(dofs, dtype=int), np.array(lower), np.array(upper)
+
+
 ROBOT_CONFIGS = {
     "humanoid": {
         "solver": "newton",
@@ -358,8 +379,9 @@ def _setup_allegro(articulation_builder):
 
     # set joint targets and joint drive gains
     for i in range(articulation_builder.joint_dof_count):
-        articulation_builder.joint_target_ke[i] = 150
-        articulation_builder.joint_target_kd[i] = 20
+        articulation_builder.joint_target_ke[i] = 3.0
+        articulation_builder.joint_target_kd[i] = 0.1
+        articulation_builder.joint_effort_limit[i] = 0.5
     if hasattr(articulation_builder, "joint_target_q"):
         articulation_builder.joint_target_q[:] = articulation_builder.joint_q
     else:
@@ -481,9 +503,7 @@ class Example:
         self.solver_observables = None
         sensing_bodies = ROBOT_CONFIGS.get(robot, {}).get("sensing_bodies", None)
         if sensing_bodies is not None:
-            self.sensor_contact = SensorContact(
-                self.model, request_contact_attributes=False, sensing_bodies=sensing_bodies, counterpart_bodies="*"
-            )
+            self.sensor_contact = SensorContact(self.model, sensing_bodies=sensing_bodies, counterpart_bodies="*")
             self.collision_pipeline = newton.CollisionPipeline(
                 self.model, rigid_contact_max=self.solver.get_max_contact_count(), soft_contact_max=0
             )
@@ -522,7 +542,11 @@ class Example:
                 )
             else:
                 self.solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
-            self.state_0, self.state_1 = self.state_1, self.state_0
+            # Graph replay reads state_0, so an odd last substep copies instead of swapping.
+            if substep == self.sim_substeps - 1 and self.sim_substeps % 2 == 1:
+                self.state_0.assign(self.state_1)
+            else:
+                self.state_0, self.state_1 = self.state_1, self.state_0
         if self.sensor_contact is not None:
             self.sensor_contact.update(self.state_0, self.contacts, observables=self.solver_observables)
 
@@ -641,11 +665,16 @@ class Example:
             builder.replicate(articulation_builder, world_count)
         if randomize:
             njoint = len(articulation_builder.joint_q)
-            for i in range(world_count):
-                istart = i * njoint
-                builder.joint_q[istart + root_dofs : istart + njoint] = rng.uniform(
-                    -1.0, 1.0, size=(njoint - root_dofs)
-                ).tolist()
+            joint_q = np.array(builder.joint_q, dtype=np.float64).reshape(world_count, njoint)
+            joint_q[:, root_dofs:] = rng.uniform(-1.0, 1.0, size=(world_count, njoint - root_dofs))
+            # A pose outside the limits, or away from its targets, keeps the drives at their effort limits.
+            coords, dofs, lower, upper = _scalar_coord_limits(articulation_builder, root_dofs)
+            joint_q[:, coords] = np.clip(joint_q[:, coords], lower, upper)
+            builder.joint_q[:] = joint_q.ravel().tolist()
+            target = _target_q(builder)
+            target_q = np.array(target, dtype=np.float64).reshape(world_count, -1)
+            target_q[:, coords if target_q.shape[1] == njoint else dofs] = joint_q[:, coords]
+            target[:] = target_q.ravel().tolist()
         return builder
 
     @staticmethod

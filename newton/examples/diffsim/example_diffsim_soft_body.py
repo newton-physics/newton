@@ -20,6 +20,8 @@ Runs:
 - `python -m newton.examples diffsim_soft_body`
 """
 
+import logging
+
 import numpy as np
 import warp as wp
 import warp.optim
@@ -28,6 +30,8 @@ import newton
 import newton.examples
 from newton.tests.unittest_utils import most
 from newton.utils import bourke_color_map
+
+logger = logging.getLogger(__name__)
 
 
 @wp.kernel
@@ -84,6 +88,7 @@ class Example:
 
         # setup training parameters
         self.train_iter = 0
+        self.rendered_iter = 0
         self.train_rate = 1e7
         self.target = wp.vec3(0.0, -1.0, 1.5)
         self.com = wp.array([wp.vec3(0.0, 0.0, 0.0)], dtype=wp.vec3, requires_grad=True)
@@ -162,7 +167,7 @@ class Example:
         particle_mass = total_mass / num_particles
         particle_density = particle_mass / (cell_size**3)
         if self.verbose:
-            print(f"Particle density: {particle_density}")
+            logger.info("Particle density: %s", particle_density)
 
         # compute Lame parameters
         young_mod = 1.5 * 1e4
@@ -309,18 +314,22 @@ class Example:
         x = self.material_params.numpy().reshape(-1, 2)
         x_grad = self.material_params.grad.numpy().reshape(-1, 2)
 
-        print(f"Train iter: {self.train_iter} Loss: {self.loss.numpy()[0]}")
-
-        print(f"Pos error: {self.pos_error.numpy()[0]}")
-
-        print(
-            f"Max Mu: {np.max(x[:, 0])}, Min Mu: {np.min(x[:, 0])}, "
-            f"Max Lambda: {np.max(x[:, 1])}, Min Lambda: {np.min(x[:, 1])}"
-        )
-
-        print(
-            f"Max Mu Grad: {np.max(x_grad[:, 0])}, Min Mu Grad: {np.min(x_grad[:, 0])}, "
-            f"Max Lambda Grad: {np.max(x_grad[:, 1])}, Min Lambda Grad: {np.min(x_grad[:, 1])}"
+        logger.info(
+            "Train iter: %s Loss: %s\n"
+            "Pos error: %s\n"
+            "Max Mu: %s, Min Mu: %s, Max Lambda: %s, Min Lambda: %s\n"
+            "Max Mu Grad: %s, Min Mu Grad: %s, Max Lambda Grad: %s, Min Lambda Grad: %s",
+            self.train_iter,
+            self.loss.numpy()[0],
+            self.pos_error.numpy()[0],
+            np.max(x[:, 0]),
+            np.min(x[:, 0]),
+            np.max(x[:, 1]),
+            np.min(x[:, 1]),
+            np.max(x_grad[:, 0]),
+            np.min(x_grad[:, 0]),
+            np.max(x_grad[:, 1]),
+            np.min(x_grad[:, 1]),
         )
 
     def test_final(self):
@@ -328,12 +337,16 @@ class Example:
         assert most(np.diff(self.loss_history) < -0.0, min_ratio=0.8)
 
     def render(self):
-        if self.viewer.is_paused():
-            self.viewer.begin_frame(self.viewer.time)
-            self.viewer.end_frame()
-            return
+        # A single step while paused trains an iteration that is not shown yet.
+        stepped = self.train_iter != self.rendered_iter
+        self.rendered_iter = self.train_iter
 
-        if self.frame > 0 and self.train_iter % 10 != 0:
+        if self.viewer.is_paused():
+            if not stepped:
+                self.viewer.begin_frame(self.viewer.time)
+                self.viewer.end_frame()
+                return
+        elif self.frame > 0 and self.train_iter % 10 != 0:
             return
 
         # draw trajectory

@@ -13,12 +13,12 @@ import newton
 from newton._src.solvers.kamino._src.linalg.core import DenseLinearOperatorData, DenseSquareMultiLinearInfo
 from newton._src.solvers.kamino._src.linalg.factorize import rcm_batch
 from newton._src.solvers.kamino._src.linalg.factorize.llt_blocked_rcm_solver import LLTBlockedRCMSolver
-from newton._src.solvers.kamino._src.utils.logger import reset_log_level, set_log_level
-from newton.tests.kamino import setup_tests, test_context
+from newton.tests.kamino import setup_test_output, setup_tests, test_context
 from newton.tests.kamino.utils.extract import get_matrix_block, get_vector_block
 from newton.tests.kamino.utils.make import make_dense_matrix_storage
 from newton.tests.kamino.utils.print import debug_print_error_stats
 from newton.tests.kamino.utils.rand import RandomProblemLLT
+from newton.tests.unittest_utils import NewtonTestCase
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 ###
 
 
-class TestLinAlgLLTBlockedRCMSolver(unittest.TestCase):
+class TestLinAlgLLTBlockedRCMSolver(NewtonTestCase):
     def setUp(self):
         # Configs
         if not test_context.setup_done:
@@ -36,17 +36,7 @@ class TestLinAlgLLTBlockedRCMSolver(unittest.TestCase):
         self.default_device = wp.get_device(test_context.device)
         self.verbose = test_context.verbose  # Set to True for verbose output
 
-        # Set debug-level logging to print verbose test output to console
-        if self.verbose:
-            set_log_level(logging.DEBUG)
-            logger.debug("\n")  # Add newline before test output for better readability
-        else:
-            reset_log_level()
-
-    def tearDown(self):
-        self.default_device = None
-        if self.verbose:
-            reset_log_level()
+        setup_test_output(self, verbose=self.verbose)
 
     def test_00_make_default_solver(self):
         """
@@ -402,6 +392,42 @@ class TestLinAlgLLTBlockedRCMSolver(unittest.TestCase):
         )
         recompute()
         self.assertFalse(np.array_equal(recomputed.numpy(), cached))
+
+    def test_empty_block_is_skipped(self):
+        """Verify a block emptied after a cached ordering leaves the shared scratch buffers untouched."""
+        for device in ("cpu", self.default_device):
+            with self.subTest(device=str(device)):
+                matrix = wp.ones((2, 1), dtype=wp.float32, device=device)
+                dims = wp.array([1, 1], dtype=wp.int32, device=device)
+                offsets = wp.array([0, 1], dtype=wp.int32, device=device)
+                permutation = wp.zeros(2, dtype=wp.int32, device=device)
+
+                # Pad the per-vertex scratch to expose writes past the last block
+                scratch = rcm_batch.allocate_rcm_batch_scratch(3, 2, device)
+                reorder = rcm_batch.create_rcm_batch_launch(
+                    A_flat=matrix,
+                    perm_flat=permutation,
+                    dims=dims,
+                    vio=offsets,
+                    scratch=scratch,
+                    num_blocks=2,
+                    max_dim=1,
+                    use_cuda_graph=False,
+                    reuse_permutation=True,
+                    device=device,
+                )
+                reorder()
+
+                # Empty the second block and check that no traversal buffer is written
+                dims.assign([1, 0])
+                for name in ("degree", "level", "order_buf"):
+                    scratch[name].fill_(-7)
+                head = scratch["head"].numpy().copy()
+                reorder()
+                for name in ("degree", "level", "order_buf"):
+                    np.testing.assert_array_equal(scratch[name].numpy(), -7, err_msg=name)
+                np.testing.assert_array_equal(scratch["head"].numpy(), head)
+                np.testing.assert_array_equal(permutation.numpy(), [0, 0])
 
     def test_solve_with_fewer_threads_than_tile_rows(self):
         """Verify the solve gathers every right-hand-side row."""

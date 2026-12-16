@@ -36,7 +36,7 @@ A typical example for using this module is:
     state_p = model.state()
     data = model.data()
     limits = LimitsKamino(model)
-    contacts = ContactsKamino(model)
+    contacts = ContactsKamino(capacity=[64] * model.size.num_worlds)
     jacobians = DenseSystemJacobians(model, limits, contacts)
 
     # Build the Jacobians for the model and active limits and contacts
@@ -48,7 +48,7 @@ A typical example for using this module is:
     dual.build(model, data, limits, contacts, jacobians)
 
     # Create a forward-dynamics PADMM solver
-    solver = PADMMSolver(model, limits, contacts)
+    solver = PADMMSolver(model, dual)
 
     # Solve the dual forward dynamics problem
     solver.coldstart()
@@ -72,8 +72,6 @@ A typical example for using this module is:
         contacts,
     )
 """
-
-from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any

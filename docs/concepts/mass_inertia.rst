@@ -120,6 +120,9 @@ Special cases:
 - **Hollow shapes** (``ShapeConfig.is_solid=False``) compute shell inertia
   by subtracting the inner volume's contribution from the outer, using
   :attr:`ShapeConfig.margin <newton.ModelBuilder.ShapeConfig.margin>` as shell thickness.
+  Hollow meshes instead extrude each triangle by ``margin`` to both sides of the
+  surface, so their shell is ``2 * margin`` thick. A hollow shape with zero
+  ``margin`` (the default) has zero mass and emits a warning.
 - Cylinder mass properties include the circular side profile selected by
   ``barrel_radius``.
 
@@ -172,8 +175,9 @@ The common pattern across formats is:
 
 For format-specific details, see:
 
-- **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade,
-  ``ComputeMassProperties`` callback, and collider density priority.
+- **USD**: :ref:`usd_parsing` — covers the ``MassAPI`` precedence cascade and
+  collider density priority, and :func:`newton.usd.resolve_mass_properties`, which
+  applies them.
 - **MJCF**: :meth:`~newton.ModelBuilder.add_mjcf` — follows MuJoCo semantics
   where ``<inertial>`` fully overrides geom-derived mass (via
   ``lock_inertia``), and geoms contribute via density when ``<inertial>`` is
@@ -292,8 +296,8 @@ inertia. Validation skipping omits finiteness, symmetry, positive-definiteness,
 mass and inertia bounds, and triangle-inequality checks. The caller is
 responsible for supplying consistent properties supported by the chosen
 solver. ``finalize(skip_all_validations=True)`` also skips this stage.
-Unlike earlier releases, ``skip_all_validations=True`` now also disables mass
-and inertia bounds and balancing. To retain those corrections while skipping
+``skip_all_validations=True`` also disables mass and inertia bounds and
+balancing. To retain those corrections while skipping
 other checks, leave ``skip_all_validations=False`` and
 ``skip_validation_inertia=False`` and enable the individual skip flags for
 the checks you want to omit.
@@ -365,8 +369,9 @@ is positive.  For the full inertia tensor expressions, see
      - Semi-axes.
    * - Mesh
      - Integrated from triangles
-     - Cached on :class:`~newton.Mesh` when available; recomputed from
-       vertices otherwise.  Supports solid and hollow.
+     - Solid: cached on :class:`~newton.Mesh` when available, recomputed
+       from vertices otherwise.  Hollow: always recomputed with the
+       requested shell thickness.
    * - Plane
      - Always 0
      - Regardless of density.
