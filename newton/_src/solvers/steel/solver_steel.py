@@ -13384,7 +13384,6 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._split_tail.first = head
                     self._split_tail.degree = wp.empty(bodies, dtype=int, device=model.device)
                     self._split_tail.before = wp.empty_like(self._propagation_body_qd)
-                compact_points = compact and not self._friction_anchors_enabled
                 variable_colors = 4 if grouped and self._friction_anchors_enabled else 0
                 passes = wide_color_blocks(
                     bodies,
@@ -13419,8 +13418,8 @@ class SolverSteel(SolverBase, CouplingInterface):
                         parallel_pairs=parallel_pairs,
                         grouped=grouped,
                         friction_patches=self._friction_anchors_enabled,
-                        compact_points=compact_points,
-                        point_triples=compact_points and self._friction_every_contact,
+                        compact_pairs=compact and island_start is None,
+                        point_triples=compact and not self._friction_anchors_enabled and self._friction_every_contact,
                     )
                     return kernel, tiles, threads, islands if split is None else split
 
@@ -20182,8 +20181,10 @@ def _colored_prefetch_unit_body(
 """
 
 
-_PROPAGATION_FRICTION_RADIUS_CUDA = """
-    const int parent_idx = propagation_row_parent.data[off];
+def _propagation_friction_radius(parent: str = "propagation_row_parent.data[off]") -> str:
+    """Generate the shared Coulomb radius from a normal row and its patch links."""
+    return f"""
+    const int parent_idx = {parent};
     // A patch's normal rows form a cycle through their parent links and share its load.
     float lambda_n = propagation_impulses.data[world_base + parent_idx];
     for (int patch_row = propagation_row_parent.data[world_base + parent_idx];
@@ -20329,7 +20330,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
                     if (row_type == {contact_type}) {{
                         if (new_impulse < 0.0f) new_impulse = 0.0f;
                     }} else if (row_type == {friction_type}) {{
-                        {_PROPAGATION_FRICTION_RADIUS_CUDA}
+                        {_propagation_friction_radius()}
                         if (slot != parent_idx + 1) {{
                             new_impulse = old_impulse;
                         }} else {{
@@ -20397,7 +20398,7 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
                 if (row_type == {contact_type}) {{
                     if (new_impulse < 0.0f) new_impulse = 0.0f;
                 }} else if (row_type == {friction_type}) {{
-                    {_PROPAGATION_FRICTION_RADIUS_CUDA}
+                    {_propagation_friction_radius()}
                     if (slot != parent_idx + 1) {{
                         new_impulse = old_impulse;
                     }} else {{
@@ -20967,7 +20968,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     blocks_per_world: int = 1,
     grouped: bool = False,
     friction_patches: bool = False,
-    compact_points: bool = False,
+    compact_pairs: bool = False,
     point_triples: bool = False,
     island_tail: bool = False,
     parallel_pairs: bool = False,
@@ -21124,26 +21125,36 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 const int row_type = propagation_row_type.data[off];
     """
     clear_sibling = ""
-    radius = _PROPAGATION_FRICTION_RADIUS_CUDA
-    if point_triples:
-        # Each point has one normal and two tangents. Solve the tangents
-        # together in the second pass through the same row update. Unrolling
-        # exposes both rows' loads without changing Gauss-Seidel order.
+    radius = _propagation_friction_radius()
+    if compact_pairs:
+        # Every point starts with a normal. Only anchors have a tangent pair.
+        # Unroll the two updates together without changing their solve order.
+        anchor = (
+            "true"
+            if point_triples
+            else f"point + 2 < pair_end && propagation_row_type.data[world_base + point + 1] == {friction_type}"
+        )
         row_header = f"""
-            for (int point = start_slot; point < pair_end; point += 3)
-            #pragma unroll
-            for (int tangent = 0; tangent < 2; ++tangent) {{
-                const int slot = point + tangent;
-                const int off = world_base + slot;
-                const int row_type = tangent ? {friction_type} : {contact_type};
+            for (int point = start_slot; point < pair_end;) {{
+                const bool anchor = {anchor};
+                const int normal_slot = point;
+                point += anchor ? 3 : 1;
+                #pragma unroll
+                for (int tangent = 0; tangent < 2; ++tangent) {{
+                    if (tangent && !anchor) continue;
+                    const int slot = normal_slot + tangent;
+                    const int off = world_base + slot;
+                    const int row_type = tangent ? {friction_type} : {contact_type};
         """
+        rest = "}"
         skip_sibling = ""
         clear_sibling = "propagation_impulses.data[off + 1] = 0.0f;"
+        radius = _propagation_friction_radius("slot - 1")
+    if compact_pairs and not friction_patches:
         radius = """
                     const int parent_idx = slot - 1;
                     const float radius = fmaxf(propagation_row_mu.data[off] * propagation_impulses.data[off - 1], 0.f);
         """
-    if compact_points:
         # A point's two tangents follow their sole normal. The first tangent
         # solves both. A stale warm start must still be removed at zero load.
         row_load = f"""
@@ -21292,7 +21303,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                 if (row_type == {contact_type}) {{
                     if (new_impulse < 0.0f) new_impulse = 0.0f;
                 }} else if (row_type == {friction_type}) {{
-                    {_PROPAGATION_FRICTION_RADIUS_CUDA}
+                    {_propagation_friction_radius()}
                     if (slot != parent_idx + 1) {{
                         new_impulse = old_impulse;
                     }} else {{
@@ -21336,7 +21347,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     # longest pairs before assigning a second pair to any block. Retain
     # adjacent loads for the shorter, more uniform point contacts.
     lane_offset = f"t + (tile % {blocks_per_world}) * {B}"
-    if grouped and blocks_per_world > 1 and (friction_patches or compact_points):
+    if grouped and blocks_per_world > 1 and (friction_patches or compact_pairs):
         lane_offset = f"(tile % {blocks_per_world}) + (t / {lanes}) * {blocks_per_world}"
     stage_prologue = ""
     stage_epilogue = ""
@@ -21577,7 +21588,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
             name += "_parallel"
         if friction_patches and blocks_per_world > 1:
             name += "_patches"
-        if compact_points:
+        if compact_pairs:
             name += "_triples" if point_triples else "_points"
     pgs_solve_propagation_colored_block_template.__name__ = name
     pgs_solve_propagation_colored_block_template.__qualname__ = name
@@ -21717,7 +21728,7 @@ def _get_pgs_solve_propagation_contact_kernel(
             if (row_type == {contact_type}) {{
                 if (new_impulse < 0.0f) new_impulse = 0.0f;
             }} else if (row_type == {friction_type}) {{
-                {_PROPAGATION_FRICTION_RADIUS_CUDA}
+                {_propagation_friction_radius()}
                 if (i != parent_idx + 1) {{
                     // The first tangent row solves both tangents of its contact.
                     new_impulse = old_impulse;

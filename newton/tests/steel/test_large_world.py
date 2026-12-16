@@ -1524,10 +1524,14 @@ class TestSteelLargeWorld(unittest.TestCase):
 
         # Delayed friction clears both tangents. A finite gap limit can
         # omit them altogether and must keep the variable row stride.
-        for options in ({"contact_friction_position_iterations": 2}, {"contact_friction_gap_max": -1.0}):
+        for options in (
+            {"anchor_beta": 0.0, "contact_friction_position_iterations": 2},
+            {"anchor_beta": 0.0, "contact_friction_gap_max": -1.0},
+            {"anchor_beta": 0.04, "contact_friction_position_iterations": 2},
+        ):
             with self.subTest(**options):
-                ordered = run(131072, anchor_beta=0.0, **options)
-                compact = run(131072, order="compact", anchor_beta=0.0, **options)
+                ordered = run(131072, **options)
+                compact = run(131072, order="compact", **options)
                 np.testing.assert_array_equal(compact, ordered)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
