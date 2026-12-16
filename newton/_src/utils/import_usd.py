@@ -3020,6 +3020,20 @@ def parse_usd(
             verbose=verbose,
         )
 
+    def set_imported_mimic(joint_path: str, joint_idx: int, leader_idx: int, coeffs: tuple[float, float]) -> None:
+        existing_reference = builder.joint_mimic_joint[joint_idx]
+        if existing_reference >= 0 and mimic_world_root_ids.intersection((joint_idx, existing_reference, leader_idx)):
+            # A merged joint stores one reference and coefficient pair for all its coordinates.
+            if existing_reference != leader_idx:
+                raise ValueError(
+                    f"USD mimic aliases on the same world joint target different reference joints: {joint_path}."
+                )
+            if wp.vec2(*builder.joint_mimic_coeffs[joint_idx]) != wp.vec2(*coeffs):
+                raise ValueError(
+                    f"USD mimic aliases on the same world joint specify different coefficients: {joint_path}."
+                )
+        builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=coeffs)
+
     # Mimic constraints from PhysxMimicJointAPI (run after collapse so joint indices are final).
     # PhysxMimicJointAPI is an instance-applied schema (e.g. PhysxMimicJointAPI:rotZ)
     # that couples a follower joint to a leader (reference) joint with a gearing ratio.
@@ -3064,16 +3078,17 @@ def parse_usd(
             leader_scale = 1.0 if leader_prim.IsA(UsdPhysics.PrismaticJoint) else DegreesToRadian
             coeffs = (-offset * follower_scale, -gearing * follower_scale / leader_scale)
 
-            existing_reference = builder.joint_mimic_joint[joint_idx]
+            # Joint-owned mimic couples coordinates at the same offset in both joints.
             if (
-                existing_reference >= 0
-                and existing_reference != leader_idx
-                and (existing_reference in mimic_world_root_ids or leader_idx in mimic_world_root_ids)
+                (joint_idx in mimic_world_root_ids or leader_idx in mimic_world_root_ids)
+                and joint_path in merged_dof_offset
+                and leader_path in merged_dof_offset
+                and merged_dof_offset[joint_path] != merged_dof_offset[leader_path]
             ):
                 raise ValueError(
-                    f"PhysX mimic instances on the same USD world joint target different reference joints: {joint_path}."
+                    f"PhysX mimic on '{joint_path}' and its reference '{leader_path}' have different coordinate offsets."
                 )
-            builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=coeffs)
+            set_imported_mimic(joint_path, joint_idx, leader_idx, coeffs)
 
             if verbose:
                 logger.info(
@@ -3135,7 +3150,7 @@ def parse_usd(
                 stacklevel=2,
             )
         leader_idx = path_joint_map[leader_path_str]
-        builder.set_joint_mimic(joint=joint_idx, reference_joint=leader_idx, coeffs=(coef0, coef1))
+        set_imported_mimic(joint_path, joint_idx, leader_idx, (coef0, coef1))
 
     # Parse Newton actuator prims from the USD stage.
     from ..actuators.command_interfaces.base import CommandInterfaceBase  # noqa: PLC0415

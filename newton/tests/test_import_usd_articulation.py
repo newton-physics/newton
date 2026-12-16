@@ -644,7 +644,7 @@ def Xform "Root" (
         np.testing.assert_array_equal(model.joint_mimic_joint.numpy()[followers], [-1, -1])
 
     @requires("pxr.Usd")
-    def test_rootless_physx_mimic_aliases_require_one_reference_joint(self):
+    def test_rootless_mimic_aliases_must_agree(self):
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()
@@ -672,9 +672,44 @@ def Xform "Root" (
         self.assertEqual(model.articulation_count, 2)
         self.assertEqual(model.joint_mimic_joint.numpy()[joints["/Rig/FollowerX"]], joints["/Rig/FirstX"])
 
+        follower_x = stage.GetPrimAtPath("/Rig/FollowerX")
         follower_y = stage.GetPrimAtPath("/Rig/FollowerY")
-        follower_y.GetRelationship("physxMimicJoint:rotY:referenceJoint").SetTargets(["/Rig/SecondY"])
-        with self.assertRaisesRegex(ValueError, "PhysX mimic instances.*different reference joints"):
+        reference_x = follower_x.GetRelationship("physxMimicJoint:rotX:referenceJoint")
+        reference_y = follower_y.GetRelationship("physxMimicJoint:rotY:referenceJoint")
+        gearing_y = follower_y.CreateAttribute("physxMimicJoint:rotY:gearing", Sdf.ValueTypeNames.Float)
+        gearing_y.Set(2.0)
+        with self.subTest("different coefficients"), self.assertRaisesRegex(ValueError, "different coefficients"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+        gearing_y.Set(1.0)
+
+        reference_x.SetTargets(["/Rig/FirstY"])
+        reference_y.SetTargets(["/Rig/FirstX"])
+        with self.subTest("crossed axes"), self.assertRaisesRegex(ValueError, "different coordinate offsets"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+        reference_x.SetTargets(["/Rig/FirstX"])
+
+        follower_y.ApplyAPI("NewtonMimicAPI")
+        reference = follower_y.CreateRelationship("newton:mimicJoint")
+        reference.SetTargets(["/Rig/FirstY"])
+        follower_y.CreateAttribute("newton:mimicCoef1", Sdf.ValueTypeNames.Float).Set(-1.0)
+        with self.assertWarnsRegex(newton.NewtonWarning, "follower was merged into a multi-DOF joint"):
+            builder = newton.ModelBuilder()
+            joints = builder.add_usd(stage, load_visual_shapes=False)["path_joint_map"]
+        model = builder.finalize()
+        self.assertEqual(model.articulation_count, 2)
+        self.assertEqual(model.joint_mimic_joint.numpy()[joints["/Rig/FollowerX"]], joints["/Rig/FirstX"])
+
+        reference.SetTargets(["/Rig/SecondY"])
+        with (
+            self.subTest("different references across schemas"),
+            self.assertWarnsRegex(newton.NewtonWarning, "follower was merged into a multi-DOF joint"),
+            self.assertRaisesRegex(ValueError, "different reference joints"),
+        ):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+        follower_y.RemoveAPI("NewtonMimicAPI")
+
+        reference_y.SetTargets(["/Rig/SecondY"])
+        with self.assertRaisesRegex(ValueError, "USD mimic aliases.*different reference joints"):
             newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
 
         # An authored articulation can still contain aliases with different references.
