@@ -169,7 +169,7 @@ def test_mesh_mesh_contained_bvh_contacts(test, device):
 
 
 def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
-    """One-warp mesh-SDF blocks give the same contacts as 128-thread blocks."""
+    """Narrow mesh-SDF blocks give the same contacts as 128-thread blocks."""
     with wp.ScopedDevice(device):
         slab = newton.Mesh.create_box(0.5, 0.5, 0.025, compute_inertia=False)
         box = newton.Mesh.create_box(0.05, 0.05, 0.05)
@@ -185,30 +185,34 @@ def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
                 body = world.add_body(xform=wp.transform(pos, rot))
                 world.add_shape_mesh(body, mesh=box)
             builder.add_world(world)
-        model = builder.finalize()
-        state = model.state()
-        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
-        pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
-        narrow = pipeline.narrow_phase
-        test.assertEqual(narrow.tile_size_mesh_mesh, 32)
-        contacts = pipeline.contacts()
 
-        def collide():
-            pipeline.collide(state, contacts)
-            count = int(contacts.rigid_contact_count.numpy()[0])
-            fields = ("shape0", "shape1", "point0", "point1", "normal", "margin0", "margin1")
-            return count, [getattr(contacts, f"rigid_contact_{f}").numpy()[:count] for f in fields]
+        def compare_blocks(builder, expected_size):
+            model = builder.finalize()
+            state = model.state()
+            newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+            pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+            narrow = pipeline.narrow_phase
+            test.assertEqual(narrow.tile_size_mesh_mesh, expected_size)
+            contacts = pipeline.contacts()
 
-        warp_count, warp_arrays = collide()
-        test.assertGreater(warp_count, 0)
-        # Launch the same kernels with the former 128-thread blocks.
-        wide_block_dim = 128
-        narrow.num_mesh_mesh_blocks //= wide_block_dim // narrow.tile_size_mesh_mesh
-        narrow.tile_size_mesh_mesh = wide_block_dim
-        wide_count, wide_arrays = collide()
-        test.assertEqual(warp_count, wide_count)
-        for warp_values, wide_values in zip(warp_arrays, wide_arrays, strict=True):
-            np.testing.assert_array_equal(warp_values, wide_values)
+            def collide():
+                pipeline.collide(state, contacts)
+                count = int(contacts.rigid_contact_count.numpy()[0])
+                fields = ("shape0", "shape1", "point0", "point1", "normal", "margin0", "margin1")
+                return count, [getattr(contacts, f"rigid_contact_{f}").numpy()[:count] for f in fields]
+
+            warp_count, warp_arrays = collide()
+            test.assertGreater(warp_count, 0)
+            # Launch the same kernels with the former 128-thread blocks.
+            wide_block_dim = 128
+            narrow.num_mesh_mesh_blocks //= wide_block_dim // narrow.tile_size_mesh_mesh
+            narrow.tile_size_mesh_mesh = wide_block_dim
+            wide_count, wide_arrays = collide()
+            test.assertEqual(warp_count, wide_count)
+            for warp_values, wide_values in zip(warp_arrays, wide_arrays, strict=True):
+                np.testing.assert_array_equal(warp_values, wide_values)
+
+        compare_blocks(builder, 32)
 
         # A mesh above the edge limit keeps 128-thread blocks.
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -217,6 +221,17 @@ def test_mesh_mesh_warp_blocks_match_wide_blocks(test, device):
         builder.add_shape_mesh(body, mesh=newton.Mesh.create_sphere(0.05, num_latitudes=32, num_longitudes=32))
         pipeline = newton.CollisionPipeline(builder.finalize())
         test.assertEqual(pipeline.narrow_phase.tile_size_mesh_mesh, 128)
+
+        # A single detailed environment among many small texture meshes.
+        sphere = newton.Mesh.create_sphere(1.0, num_latitudes=80, num_longitudes=64)
+        sphere.build_sdf(max_resolution=32)
+        box.build_sdf(max_resolution=32)
+        builder = newton.ModelBuilder()
+        builder.add_shape_mesh(-1, mesh=sphere)
+        for i in range(16):
+            body = builder.add_body(xform=wp.transform((0.11 * i, 0.0, 1.04), wp.quat_identity()))
+            builder.add_shape_mesh(body, mesh=box)
+        compare_blocks(builder, 64)
 
 
 @wp.kernel(enable_backward=False)

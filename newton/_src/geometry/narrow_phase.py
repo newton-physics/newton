@@ -3307,6 +3307,7 @@ class NarrowPhase:
         contact_writer_supports_speculative: bool = False,
         _group_reduction: GroupReductionConfig | None = None,
         _mesh_sdf_max_edges: int | None = None,
+        _mesh_sdf_mean_edges: float | None = None,
         _mesh_edge_centers: wp.array[wp.vec4] | None = None,
     ) -> None:
         """
@@ -3503,22 +3504,25 @@ class NarrowPhase:
         # Dense mesh queries benefit from wider cooperative result batches;
         # heightfields only use lane zero and retain the leaner launch.
         self.tile_size_mesh_convex = 1 if device_obj.is_cpu else (128 if has_heightfields else 256)
-        # One-warp blocks on CUDA when every mesh-SDF shape has at most
-        # ``MESH_SDF_CUDA_BLOCK_MAX_EDGES`` edges (see
-        # ``MESH_SDF_CUDA_BLOCK_DIM``). ``_mesh_sdf_max_edges`` is the
-        # largest edge count of a routed shape; None (unknown) and
-        # heightfields keep 128-thread blocks. The tile-stack overflow
-        # margin (``STACK_CAPACITY = 2 * MESH_SDF_BLOCK_DIM``) holds for any
-        # block size up to ``MESH_SDF_BLOCK_DIM``. The mesh-mesh launches
-        # scale their block count by ``mesh_mesh_block_scale`` to keep the
-        # thread count.
-        use_warp_mesh_blocks = (
-            device_obj.is_cuda
-            and not has_heightfields
-            and _mesh_sdf_max_edges is not None
-            and _mesh_sdf_max_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES
+        # Keep BVH witness traversal out of the texture kernel. Replay only
+        # blocks that encounter a flat interior sample.
+        split_flat = self.reduce_contacts and self.mesh_sdf_texture_only and device_obj.is_cuda
+        cluster_edges = (
+            split_flat and _mesh_edge_centers is not None and (_mesh_sdf_max_edges or 0) >= MESH_SDF_CLUSTER_MIN_EDGES
         )
-        self.tile_size_mesh_mesh = MESH_SDF_CUDA_BLOCK_DIM if use_warp_mesh_blocks else MESH_SDF_BLOCK_DIM
+        # Keep a fixed thread budget. Small meshes benefit from one warp per
+        # pair. Use two warps when many small meshes share a large texture
+        # environment so a block can cull an entire edge cluster at once.
+        self.tile_size_mesh_mesh = MESH_SDF_BLOCK_DIM
+        if device_obj.is_cuda and not has_heightfields and _mesh_sdf_max_edges is not None:
+            if _mesh_sdf_max_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES:
+                self.tile_size_mesh_mesh = MESH_SDF_CUDA_BLOCK_DIM
+            elif (
+                cluster_edges
+                and _mesh_sdf_mean_edges is not None
+                and _mesh_sdf_mean_edges <= MESH_SDF_CUDA_BLOCK_MAX_EDGES
+            ):
+                self.tile_size_mesh_mesh = 2 * MESH_SDF_CUDA_BLOCK_DIM
         assert self.tile_size_mesh_mesh <= MESH_SDF_BLOCK_DIM, (
             "mesh-SDF tile launches must use block_dim <= MESH_SDF_BLOCK_DIM"
         )
@@ -3641,17 +3645,9 @@ class NarrowPhase:
                 self.mesh_plane_contacts_kernel = create_narrow_phase_process_mesh_plane_contacts_kernel(
                     writer_func,
                 )
-            # Keep the BVH witness traversal out of the ordinary texture kernel.
-            # Replay only blocks that encountered a flat interior sample.
-            split_flat = self.reduce_contacts and self.mesh_sdf_texture_only and device_obj.is_cuda
-
             self._cluster_edges = None
             self._edge_cluster_bounds = None
-            if (
-                split_flat
-                and _mesh_edge_centers is not None
-                and (_mesh_sdf_max_edges or 0) >= MESH_SDF_CLUSTER_MIN_EDGES
-            ):
+            if cluster_edges:
                 self._cluster_edges = _mesh_edge_centers
                 self._edge_cluster_bounds = mesh_edge_cluster_bounds(_mesh_edge_centers)
 
