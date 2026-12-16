@@ -999,17 +999,22 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 vertex_iterations = (
                     particle_vertex_contact_buffer_size + NUM_THREADS_PER_COLLISION_PRIMITIVE - 1
                 ) // NUM_THREADS_PER_COLLISION_PRIMITIVE
-                truncation_records = 4 * (edge_iterations + vertex_iterations)
                 force_records = 2 * edge_iterations + 4 * vertex_iterations
                 if model.shape_count > 0:
                     force_records += 1
                 particle_deterministic_max_records = max(
                     particle_deterministic_max_records,
-                    truncation_records,
                     force_records,
                 )
                 coupling_deterministic_max_records = 2 * edge_iterations + 3 * vertex_iterations
         if model.particle_count > 0:
+            if particle_enable_self_contact:
+                # This isolated kernel only reduces bounded minima. No floating
+                # sums or consumed counters require Warp's recorded reductions.
+                self._set_module_options(
+                    {"deterministic": wp.DeterministicMode.NOT_GUARANTEED, "fast_math": enable_fast_math},
+                    module=apply_planar_truncation_parallel_by_collision.module,
+                )
             self._set_module_options(
                 {
                     "deterministic": effective_deterministic,

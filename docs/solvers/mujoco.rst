@@ -1640,12 +1640,15 @@ that shape's mode does not enable torsional friction. To avoid this, set
 ``use_mujoco_contacts=False``, where a contact has torsional friction only if
 one of its shapes enables it.
 
-With ``use_mujoco_contacts=False``, a contact whose sliding friction is zero,
-and whose enabled torsional and rolling friction are zero too, gets ``condim``
-1 for either cone and every ``solref_mode``. The solver checks the resolved
-coefficients before MuJoCo's minimum of 1e-5 is applied. Any positive
-per-contact friction scale leaves zero sliding friction at zero, and positive
-coefficients retain their friction rows even at or below the minimum.
+With ``use_mujoco_contacts=False``, the solver drops trailing friction rows
+for either cone and every ``solref_mode``. Zero rolling friction reduces
+``condim`` from 6 to 4, zero torsional friction reduces 4 to 3, and zero
+sliding friction reduces 3 to 1. These reductions apply in order, so positive
+rolling friction still requires ``condim`` 6 even without torsion. The solver
+checks the resolved coefficients before applying MuJoCo's minimum of 1e-5.
+Any positive per-contact friction scale leaves zero sliding friction at zero.
+The pyramidal force-space normal gain uses the reduced ``condim``, which can
+change the normal response.
 
 
 Unsupported MuJoCo features
