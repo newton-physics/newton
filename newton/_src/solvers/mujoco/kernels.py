@@ -2045,12 +2045,13 @@ def ball_newton_to_mj_rotation(
     mj_qpos: wp.array2d[wp.float32],
     mj_q_start: int,
     worldid: int,
+    from_mj_qpos: bool,
 ):
     """Rotation from a ball joint's Newton parent-anchor frame into MuJoCo's current child body frame.
 
     Newton's orientation is ``r = q_cj^-1 * q_mj * q_cj``, so ``q_cj * r^-1 = q_mj^-1 * q_cj``.
     """
-    if mj_qpos:
+    if from_mj_qpos:
         q_mj = quat_wxyz_to_xyzw(
             wp.quat(
                 mj_qpos[worldid, mj_q_start + 0],
@@ -2084,6 +2085,8 @@ def apply_mjc_control_func(
     joints_per_world: wp.int32,
     mj_qpos: wp.array2d[wp.float32],
     mj_q_start: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    body_flags: wp.array[wp.int32],
     # outputs
     mj_ctrl: wp.array2d[wp.float32],
     world: int,
@@ -2172,8 +2175,12 @@ def apply_mjc_control_func(
                 assert jnt >= 0
                 template_jnt = jnt % joints_per_world
                 joint_id = world * joints_per_world + template_jnt
+                # Kinematic joints are pushed from joint_q in this step, so they convert with it.
+                from_mj_qpos = False
+                if mj_qpos:
+                    from_mj_qpos = (body_flags[joint_child[joint_id]] & BodyFlags.KINEMATIC) == 0
                 rot = ball_newton_to_mj_rotation(
-                    joint_q, q_base, joint_X_c[joint_id].q, mj_qpos, mj_q_start[template_jnt], world
+                    joint_q, q_base, joint_X_c[joint_id].q, mj_qpos, mj_q_start[template_jnt], world, from_mj_qpos
                 )
                 w_mj = wp.quat_rotate(rot, w_newton)
                 mj_ctrl[world, actuator] = w_mj[axis_idx]
@@ -2203,6 +2210,8 @@ def apply_mjc_control_kernel(
     joints_per_world: wp.int32,
     mj_qpos: wp.array2d[wp.float32],
     mj_q_start: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    body_flags: wp.array[wp.int32],
     # outputs
     mj_ctrl: wp.array2d[wp.float32],
 ):
@@ -2226,6 +2235,8 @@ def apply_mjc_control_kernel(
         joints_per_world,
         mj_qpos,
         mj_q_start,
+        joint_child,
+        body_flags,
         mj_ctrl,
         world,
         actuator,
@@ -2349,9 +2360,13 @@ def apply_mjc_qfrc_func(
     elif jtype == JointType.BALL:
         # Torque uses the same map as the qvel writeback in convert_warp_coords_to_mj_kernel.
         tau = wp.vec3(joint_f[wqd_i + 0], joint_f[wqd_i + 1], joint_f[wqd_i + 2])
-        tau_mj = wp.quat_rotate(
-            ball_newton_to_mj_rotation(joint_q, wq_i, joint_X_c[joint_id].q, mj_qpos, mj_q_start[jntid], worldid), tau
+        from_mj_qpos = False
+        if mj_qpos:
+            from_mj_qpos = True
+        rot = ball_newton_to_mj_rotation(
+            joint_q, wq_i, joint_X_c[joint_id].q, mj_qpos, mj_q_start[jntid], worldid, from_mj_qpos
         )
+        tau_mj = wp.quat_rotate(rot, tau)
         qfrc_applied[worldid, qd_i + 0] = tau_mj[0]
         qfrc_applied[worldid, qd_i + 1] = tau_mj[1]
         qfrc_applied[worldid, qd_i + 2] = tau_mj[2]
@@ -4672,13 +4687,15 @@ def push_inputs_to_mjwarp_kernel(
     body_pos: wp.array2d[wp.vec3],
     push_particles: bool,
     push_kinematic: bool,
+    push_forces: bool,
 ):
     """Push the joint and particle state, control and applied forces to MuJoCo Warp, set the timestep and clear the
     overflow bits.
 
     Without ``push_state`` (``push_particles``) MuJoCo keeps its joint (particle) state; with ``push_kinematic``,
     kinematic joints and pinned particles, which follow the input state, are still pushed. Ball joints convert forces
-    and targets with ``mj_qpos_in`` if given.
+    and targets with ``mj_qpos_in`` if given. Without ``push_forces`` MuJoCo keeps its applied forces, except for
+    ball joints, whose joint forces turn with them.
     """
     worldid, tid = wp.tid()
     if tid == 0:
@@ -4717,7 +4734,12 @@ def push_inputs_to_mjwarp_kernel(
             worldid,
             tid,
         )
-    if apply_control and tid < joints_per_world:
+    # A ball joint's force turns with the joint, so it is converted again even without push_forces.
+    if (
+        apply_control
+        and tid < joints_per_world
+        and (push_forces or joint_type[joints_per_world * worldid + tid] == JointType.BALL)
+    ):
         apply_mjc_qfrc_func(
             joint_f,
             joint_q,
@@ -4736,7 +4758,7 @@ def push_inputs_to_mjwarp_kernel(
             worldid,
             tid,
         )
-    if tid < nbody:
+    if push_forces and tid < nbody:
         apply_mjc_body_f_func(mjc_body_to_newton, body_flags, body_f, xfrc_applied, worldid, tid)
         if has_joint_f:
             apply_mjc_free_joint_f_to_body_f_func(
@@ -4762,6 +4784,8 @@ def push_inputs_to_mjwarp_kernel(
             joints_per_world,
             mj_qpos_in,
             mj_q_start,
+            joint_child,
+            body_flags,
             mj_ctrl,
             worldid,
             tid,
@@ -4783,5 +4807,5 @@ def push_inputs_to_mjwarp_kernel(
                 worldid,
                 tid,
             )
-        if particle_f:
+        if push_forces and particle_f:
             apply_mjc_particle_f_func(particle_f, particle_qvel_adr, qfrc_applied, worldid, tid)

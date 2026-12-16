@@ -199,6 +199,9 @@ class TestMuJoCoSolver(unittest.TestCase):
         contacts = pipeline.contacts() if newton_contacts else None
         state_0, state_1, control = model.state(), model.state(), model.control()
         control.joint_f.fill_(0.3)
+        # Forces written once act on every substep; the states share them.
+        state_0.body_f.fill_(wp.spatial_vector(0.0, 0.0, 2.0, 0.1, 0.0, 0.0))
+        state_1.body_f = state_0.body_f
 
         def frame():
             if pipeline is not None:
@@ -288,6 +291,19 @@ class TestMuJoCoSolver(unittest.TestCase):
         np.testing.assert_array_equal(state_1.particle_q.numpy()[0], state_0.particle_q.numpy()[0])
         # Kinematic joints keep following the input state.
         np.testing.assert_array_equal(state_1.joint_q.numpy()[8:], state_0.joint_q.numpy()[8:])
+        # Steps that skip the force inputs keep MuJoCo's applied forces.
+        solver.step(state_0, state_1, control, None, 0.005)
+        xfrc = solver.mjw_data.xfrc_applied.numpy()
+        state_1.body_f.fill_(wp.spatial_vector(0.0, 0.0, 50.0, 0.0, 0.0, 0.0))
+        solver.step(
+            state_1,
+            state_0,
+            control,
+            None,
+            0.005,
+            state_in_flags=newton.StateFlags.JOINT_Q | newton.StateFlags.JOINT_QD,
+        )
+        np.testing.assert_array_equal(solver.mjw_data.xfrc_applied.numpy(), xfrc)
         # QACC_SMOOTH converts with the input joint state.
         solver = SolverMuJoCo(model, disable_contacts=True, run_qacc_smooth=True)
         observables = solver.observables({SolverMuJoCo.ObservableKind.QACC_SMOOTH})
@@ -2930,6 +2946,12 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         # directions, covers RK4's own weld tuning and independence from REFSAFE.
         cases = [({}, kind, cpu) for kind in ("free", "revolute", "prismatic", "ball", "d6") for cpu in (False, True)]
         cases += [({"integrator": "rk4"}, "free", False), ({"refsafe": False}, "free", False)]
+        # Kinematic roots follow state_in also in steps that skip reading the joint state.
+        cases += [
+            ({"state_in_flags": newton.StateFlags.NONE}, kind, cpu)
+            for kind in ("free", "ball")
+            for cpu in (False, True)
+        ]
         for config, kind, use_mujoco_cpu in cases:
             with self.subTest(config=config, kind=kind, use_mujoco_cpu=use_mujoco_cpu):
                 model, body = self._build_kinematic_root(kind)
@@ -2942,12 +2964,15 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                 tol = 1.0e-5 if config.get("integrator") == "rk4" else 1.0e-6
                 state_0, state_1, control = model.state(), model.state(), model.control()
                 expected_state = model.state()
+                # With skipped inputs, the prescribed motion jumps ahead so MuJoCo can't continue it on its own.
+                jump = 2.0 if "state_in_flags" in config else 1.0
                 for i in range(5):
-                    q, qd = self._prescribed_root_motion(model, kind, i * dt)
+                    q, qd = self._prescribed_root_motion(model, kind, jump * i * dt)
                     state_0.joint_q.assign(q)
                     state_0.joint_qd.assign(qd)
-                    solver.step(state_0, state_1, control, None, dt)
-                    q, _ = self._prescribed_root_motion(model, kind, (i + 1) * dt)
+                    in_flags = config.get("state_in_flags", newton.StateFlags.ALL) if i else newton.StateFlags.ALL
+                    solver.step(state_0, state_1, control, None, dt, state_in_flags=in_flags)
+                    q, _ = self._prescribed_root_motion(model, kind, jump * i * dt + dt)
                     expected_state.joint_q.assign(q)
                     newton.eval_fk(model, expected_state.joint_q, expected_state.joint_qd, expected_state)
                     expected = expected_state.body_q.numpy()[body]

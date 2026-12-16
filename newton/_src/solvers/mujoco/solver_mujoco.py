@@ -527,6 +527,7 @@ _MJW_BATCHED_MODEL_FIELDS = (
 
 _JOINT_STATE_FLAGS = int(StateFlags.JOINT_Q | StateFlags.JOINT_QD)
 _PARTICLE_STATE_FLAGS = int(StateFlags.PARTICLE_Q | StateFlags.PARTICLE_QD)
+_FORCE_FLAGS = int(StateFlags.BODY_F | StateFlags.PARTICLE_F | StateFlags.JOINT_F)
 
 _UPDATE_DATA_INTERVAL_DEPRECATION_MSG = (
     "SolverMuJoCo update_data_interval is deprecated in Newton 1.8 and will be removed; "
@@ -5424,6 +5425,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._initial_model_sync = False
         self._update_data_interval = 1 if update_data_interval is None else update_data_interval
         self._step = 0
+        # Steps that skip the joint state push and pass through only what follows the input state.
+        self._any_kinematic = bool((model.body_flags.numpy() & int(BodyFlags.KINEMATIC)).any())
+        self._any_pinned = bool((self._particle_qpos_adr.numpy() < 0).any())
+        # Ball-joint forces are converted with the joint's orientation, so every step converts them again.
+        self._has_ball = bool((model.joint_type.numpy() == int(JointType.BALL)).any())
+        # The timestep the last push wrote; a push that writes nothing else is skipped while it holds.
+        self._pushed_dt: float | None = None
 
         if self.mjw_model is not None:
             self.mjw_model.opt.run_collision_detection = use_mujoco_contacts
@@ -5615,9 +5623,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 attributes the step reads. Leave one out only if nothing changed
                 it since this solver's previous step wrote it or skipped writing
                 it. Without the joint or particle state, MuJoCo continues from
-                its own. ``use_mujoco_contacts=False`` requires ``BODY_Q``.
-                Kinematic joints, pinned particles, ``body_f``, ``particle_f``
-                and ``control`` are always read.
+                its own; without ``BODY_F``, ``JOINT_F`` and ``PARTICLE_F``, it
+                applies the previous step's forces again. Kinematic joints,
+                pinned particles and the control targets are always read.
+                ``use_mujoco_contacts=False`` requires ``BODY_Q``.
             state_out_flags: :class:`~newton.StateFlags` of the ``state_out``
                 attributes that the caller or the next step reads. The others
                 may keep their previous contents. :func:`newton.eval_fk`
@@ -5631,6 +5640,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         in_flags, out_flags = int(state_in_flags), int(state_out_flags)
         read_joints = bool(in_flags & _JOINT_STATE_FLAGS)
         read_particles = bool(in_flags & _PARTICLE_STATE_FLAGS)
+        read_forces = bool(in_flags & _FORCE_FLAGS)
         # The deprecated update_data_interval pushes nothing between its syncs.
         sync = self._update_data_interval > 0 and self._step % self._update_data_interval == 0
         update_body_state = bool(out_flags & StateFlags.BODY)
@@ -5665,13 +5675,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             raise ValueError("use_speculative_contacts=True requires a finite positive timestep.")
         if self.use_mujoco_cpu:
             mj_qpos = None if read_joints else wp.array(self.mj_data.qpos[None], dtype=wp.float32, device=self.device)
-            self._apply_mjc_control(self.model, state_in, control, self.mj_data, mj_qpos=mj_qpos)
-            if sync:
+            self._apply_mjc_control(
+                self.model, state_in, control, self.mj_data, mj_qpos=mj_qpos, push_forces=read_forces or self._has_ball
+            )
+            if sync and (read_joints or read_particles or self._any_kinematic or self._any_pinned):
                 # XXX updating the mujoco state at every step may introduce numerical instability
                 self._update_mjc_data(
                     self.mj_data, self.model, state_in, push_joints=read_joints, push_particles=read_particles
                 )
-            self._update_kinematic_weld_references()
+            if self._any_kinematic:
+                self._update_kinematic_weld_references()
             self.mj_model.opt.timestep = dt
             needs_body_observables = observables is not None and (
                 observables.is_requested(SolverBase.ObservableKind.BODY_QDD)
@@ -5712,10 +5725,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     dt,
                     push_joints=sync and read_joints,
                     push_particles=sync and read_particles,
-                    push_kinematic=sync,
+                    push_kinematic=sync and (self._any_kinematic or self._any_pinned),
+                    push_forces=read_forces,
                     read_joints=read_joints,
                 )
-                self._update_kinematic_weld_references()
+                if self._any_kinematic:
+                    self._update_kinematic_weld_references()
                 if not self.mjw_model.opt.run_collision_detection:
                     if contacts is None:
                         raise ValueError(
@@ -6458,6 +6473,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         return ~0 if self.use_mujoco_cpu else 0
 
     def _notify_model_changed(self, flags: ModelFlags | int) -> None:
+        # Model updates may rewrite MuJoCo's options, the timestep among them.
+        self._pushed_dt = None
         need_const_fixed = False
         need_const_0 = False
         update_force = bool(flags & (ModelFlags.JOINT_DOF_PROPERTIES | ModelFlags.JOINT_DOF_FORCE_PROPERTIES))
@@ -6485,6 +6502,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Host checks compare against the last published flags; graph replays cannot warn or raise.
             previous_flags = None if self.model.device.is_capturing else self._notify_body_flags.numpy().copy()
             wp.copy(self._notify_body_flags, self.model.body_flags)
+            # A capture can't read the flags, so later steps assume kinematic bodies.
+            self._any_kinematic = previous_flags is None or bool(
+                (self.model.body_flags.numpy() & int(BodyFlags.KINEMATIC)).any()
+            )
             self._update_kinematic_weld_active(previous_flags)
             if self._kinematic_weld_eq is not None:
                 # Constraint regularization treats kinematic roots as locked.
@@ -6772,11 +6793,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         push_joints: bool,
         push_particles: bool,
         push_kinematic: bool,
+        push_forces: bool,
         read_joints: bool,
     ) -> None:
         """Do what ``_apply_mjc_control``, ``_update_mjc_data`` and the per-step resets do, in one launch.
 
-        Sleeping and mocap geoms add launches that read what all threads of the push wrote.
+        Sleeping and mocap geoms add launches that read what all threads of the push wrote. A push with nothing
+        to write only clears the overflow bits.
         """
         model, d = self.model, self.mjw_data
         if not ((control is not None and control.joint_f is not None) or state.body_f is not None):
@@ -6801,10 +6824,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             joint_dof_dim = None
         nparticle = self._particle_qpos_adr.shape[0]
         particle_f = state.particle_f if nparticle else None
+        writes_pose = push_joints or push_particles or push_kinematic
+        writes_forces = push_forces or (self._has_ball and joint_f is not None)
+        if not (writes_pose or writes_forces or (control is not None and nu) or dt != self._pushed_dt):
+            d.overflow.zero_()
+            return
+        self._pushed_dt = dt
         # Sleeping writes the pose into a staging buffer to wake the trees whose pose the push changed.
         qpos = d.qpos
         mocap_root_moved = None
-        if self.enable_sleeping:
+        if self.enable_sleeping and writes_pose:
             qpos = self._sleep_qpos
             if not (push_joints and push_particles):
                 wp.copy(qpos, d.qpos)
@@ -6878,10 +6907,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.body_pos,
                 push_particles,
                 push_kinematic,
+                push_forces,
             ],
             device=model.device,
         )
-        if self.enable_sleeping:
+        if self.enable_sleeping and writes_pose:
             self._apply_sleep_qpos()
             if mocap_root_moved is not None:
                 self._wake_sleeping_worlds(mocap_root_moved)
@@ -6895,8 +6925,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         control: Control | None,
         mj_data: MjWarpData | MjData,
         mj_qpos: wp.array2d[wp.float32] | None = None,
+        push_forces: bool = True,
     ):
-        """Push control and applied forces; with ``mj_qpos``, ball joints convert with MuJoCo's orientation."""
+        """Push control and applied forces; with ``mj_qpos``, ball joints convert with MuJoCo's orientation.
+
+        Without ``push_forces``, MuJoCo keeps its applied forces.
+        """
         # Without applied forces only xfrc_applied is written, to clear the previous step's forces.
         apply_control = (control is not None and control.joint_f is not None) or state.body_f is not None
         if not apply_control:
@@ -6956,83 +6990,89 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         joints_per_world,
                         mj_qpos,
                         self.mj_q_start,
+                        model.joint_child,
+                        model.body_flags,
                     ],
                     outputs=[
                         ctrl,
                     ],
                     device=model.device,
                 )
-            wp.launch(
-                apply_mjc_qfrc_kernel,
-                dim=(nworld, joints_per_world),
-                inputs=[
-                    control.joint_f,
-                    state.joint_q,
-                    model.joint_type,
-                    model.joint_child,
-                    model.body_flags,
-                    model.joint_q_start,
-                    model.joint_qd_start,
-                    model.joint_dof_dim,
-                    model.joint_X_c,
-                    joints_per_world,
-                    self.mj_qd_start,
-                    mj_qpos,
-                    self.mj_q_start,
-                ],
-                outputs=[
-                    qfrc,
-                ],
-                device=model.device,
-            )
+            if push_forces:
+                wp.launch(
+                    apply_mjc_qfrc_kernel,
+                    dim=(nworld, joints_per_world),
+                    inputs=[
+                        control.joint_f,
+                        state.joint_q,
+                        model.joint_type,
+                        model.joint_child,
+                        model.body_flags,
+                        model.joint_q_start,
+                        model.joint_qd_start,
+                        model.joint_dof_dim,
+                        model.joint_X_c,
+                        joints_per_world,
+                        self.mj_qd_start,
+                        mj_qpos,
+                        self.mj_q_start,
+                    ],
+                    outputs=[
+                        qfrc,
+                    ],
+                    device=model.device,
+                )
 
-        # Runs every step, also without body forces: the free-joint kernel below adds to xfrc_applied.
-        nbody = self.mjc_body_to_newton.shape[1]
-        wp.launch(
-            apply_mjc_body_f_kernel,
-            dim=(nworld, nbody),
-            inputs=[
-                self.mjc_body_to_newton,
-                model.body_flags,
-                state.body_f,
-            ],
-            outputs=[
-                xfrc,
-            ],
-            device=model.device,
-        )
-        if control is not None and control.joint_f is not None:
-            # Free/DISTANCE joint forces are applied via xfrc_applied to preserve COM-wrench semantics.
+        if push_forces:
+            # Runs on every step that pushes forces, also without body forces: the free-joint kernel below adds to
+            # xfrc_applied.
             nbody = self.mjc_body_to_newton.shape[1]
             wp.launch(
-                apply_mjc_free_joint_f_to_body_f_kernel,
+                apply_mjc_body_f_kernel,
                 dim=(nworld, nbody),
                 inputs=[
                     self.mjc_body_to_newton,
                     model.body_flags,
-                    self.body_free_qd_start,
-                    control.joint_f,
+                    state.body_f,
                 ],
                 outputs=[
                     xfrc,
                 ],
                 device=model.device,
             )
-        apply_particle_f = state.particle_f is not None and self._particle_qvel_adr.shape[0] > 0
-        if apply_particle_f:
-            wp.launch(
-                apply_mjc_particle_f_kernel,
-                dim=(nworld, self._particle_qvel_adr.shape[0]),
-                inputs=[state.particle_f, self._particle_qvel_adr],
-                outputs=[qfrc],
-                device=model.device,
-            )
+            if control is not None and control.joint_f is not None:
+                # Free/DISTANCE joint forces are applied via xfrc_applied to preserve COM-wrench semantics.
+                nbody = self.mjc_body_to_newton.shape[1]
+                wp.launch(
+                    apply_mjc_free_joint_f_to_body_f_kernel,
+                    dim=(nworld, nbody),
+                    inputs=[
+                        self.mjc_body_to_newton,
+                        model.body_flags,
+                        self.body_free_qd_start,
+                        control.joint_f,
+                    ],
+                    outputs=[
+                        xfrc,
+                    ],
+                    device=model.device,
+                )
+            apply_particle_f = state.particle_f is not None and self._particle_qvel_adr.shape[0] > 0
+            if apply_particle_f:
+                wp.launch(
+                    apply_mjc_particle_f_kernel,
+                    dim=(nworld, self._particle_qvel_adr.shape[0]),
+                    inputs=[state.particle_f, self._particle_qvel_adr],
+                    outputs=[qfrc],
+                    device=model.device,
+                )
         if not is_mjwarp:
-            mj_data.xfrc_applied = xfrc.numpy()
             if apply_control:
                 mj_data.ctrl[:] = ctrl.numpy().flatten()
-            if apply_control or apply_particle_f:
-                mj_data.qfrc_applied[:] = qfrc.numpy()
+            if push_forces:
+                mj_data.xfrc_applied = xfrc.numpy()
+                if apply_control or apply_particle_f:
+                    mj_data.qfrc_applied[:] = qfrc.numpy()
 
     def _update_mjc_data(
         self,
@@ -7161,8 +7201,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._apply_sleep_qpos(world_mask)
 
         if not is_mjwarp:
-            mj_data.qpos[:] = qpos.numpy().flatten()[: len(mj_data.qpos)]
-            mj_data.qvel[:] = qvel.numpy().flatten()[: len(mj_data.qvel)]
+            new_qpos = qpos.numpy().flatten()[: len(mj_data.qpos)]
+            new_qvel = qvel.numpy().flatten()[: len(mj_data.qvel)]
+            if push_joints and push_particles:
+                mj_data.qpos[:] = new_qpos
+                mj_data.qvel[:] = new_qvel
+            else:
+                # Keep MuJoCo's double-precision coordinates where the push wrote nothing.
+                for data, new in ((mj_data.qpos, new_qpos), (mj_data.qvel, new_qvel)):
+                    changed = new != data.astype(np.float32)
+                    data[changed] = new[changed]
 
     def _update_mocap_geom_surfacevel(self, mj_data: MjWarpData | MjData):
         """Give MuJoCo's contacts the twist of the kinematic mocap roots that carry geoms."""
@@ -7409,7 +7457,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 outputs=[state.joint_q, state.joint_qd],
                 device=model.device,
             )
-        else:
+        elif self._any_kinematic:
             # Only kinematic joints, which the next push reads, are written.
             wp.launch(
                 copy_kinematic_joint_state_kernel,
@@ -7426,7 +7474,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 outputs=[state.joint_q, state.joint_qd],
                 device=model.device,
             )
-        if self._particle_qpos_adr.shape[0]:
+        if self._particle_qpos_adr.shape[0] and (write_particles or self._any_pinned):
             wp.launch(
                 convert_mj_particles_to_warp_kernel,
                 dim=(nworld, self._particle_qpos_adr.shape[0]),
