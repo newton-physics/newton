@@ -453,7 +453,7 @@ def inverse_transverse_inertia(
 
 
 @wp.func
-def eval_affine_point_pair(
+def project_affine_point_pair(
     center_a: wp.vec3,
     frame_a: wp.mat33,
     anchor_a: wp.vec3,
@@ -464,24 +464,17 @@ def eval_affine_point_pair(
     local_v: wp.vec3,
     limits: wp.vec2,
     project: bool,
-    stiffness: float,
-    rest_length: float,
 ):
-    """Return the projected B anchor, force, PSD tangent, line direction, and plane normal.
+    """Return the projected B anchor, separation, sliding direction, and plane normal.
 
     Anchors and projection tangents are COM-local (world-space for a world body).
     With project=False, origin is the point anchor. Otherwise use the span of u/v,
     or clamp a rank-one projection to limits. Interior lines have no axial curvature.
     The final vectors are the unit sliding direction for an interior line and the
     unit normal for a plane; both are zero for points and clamped endpoints.
-    Zero-rest-length springs use k I for points, k (I - u u^T) for lines, and
-    k n n^T for planes, allowing a compact cache without a full matrix.
-    This function performs no global writes; the owning joint accumulates its pairs.
     """
     offset = (center_a - center_b) + (frame_a * anchor_a - frame_b * origin)
     separation = offset
-    rest_direction = wp.vec3(1.0, 0.0, 0.0)
-    normal_projector = wp.identity(3, float)
     sliding_direction = wp.vec3(0.0)
     plane_normal = wp.vec3(0.0)
 
@@ -493,7 +486,6 @@ def eval_affine_point_pair(
         normal_sq = wp.length_sq(normal)
         u_sq = wp.length_sq(u)
         v_sq = wp.length_sq(v)
-        anchor_b = origin
         # sin(angle)^2 makes the rank test independent of tangent scale.
         if normal_sq > 1.0e-12 * u_sq * v_sq:
             # Measure the projection in world space to account for affine shear.
@@ -503,8 +495,6 @@ def eval_affine_point_pair(
             anchor_b = origin + s * local_u + t * local_v
             separation = (wp.dot(offset, normal) / normal_sq) * normal
             plane_normal = normal / wp.sqrt(normal_sq)
-            normal_projector = wp.outer(plane_normal, plane_normal)
-            rest_direction = normal
         else:
             # Project onto the longer surviving tangent, or keep the origin if both vanish.
             if v_sq > u_sq:
@@ -518,31 +508,10 @@ def eval_affine_point_pair(
                     separation = offset - t * u
                 else:
                     separation = wp.cross(u, wp.cross(offset, u)) / u_sq
-                    # Sliding along the line has zero curvature. Endpoint clamping keeps the identity.
-                    normal_projector -= wp.outer(u, u) / u_sq
                     sliding_direction = u / wp.sqrt(u_sq)
                 anchor_b = origin + t * local_u
-                if rest_length > 0.0 and wp.length_sq(separation) == 0.0:
-                    rest_direction, _ = orthonormal_basis(wp.normalize(u))
 
-    hessian = stiffness * normal_projector
-    force = -stiffness * separation
-    if rest_length > 0.0:
-        length = wp.length(separation)
-        extension = length - rest_length
-        if length > 0.0:
-            direction = separation / length
-        else:
-            # At coincidence the energy has no unique gradient. Use the primitive's fallback direction.
-            direction = wp.normalize(rest_direction)
-        force = (-stiffness * extension) * direction
-        # The exact axial curvature is k. The transverse curvature k * extension / length
-        # is positive in tension, zero at rest, and negative in compression. PCG uses its PSD part.
-        transverse = float(0.0)
-        if extension > 0.0:
-            transverse = stiffness * (extension / length)
-        hessian = transverse * normal_projector + (stiffness - transverse) * wp.outer(direction, direction)
-    return anchor_b, separation, force, hessian, sliding_direction, plane_normal
+    return anchor_b, separation, sliding_direction, plane_normal
 
 
 @wp.func
@@ -1104,10 +1073,8 @@ def eval_affine_joints_kernel(
         if index < primitive.pair_count:
             anchor_a = primitive.anchors_a[index]
             stiffness = primitive.stiffness_coefficients[index] * stiffness_ratio * inv_dt_sq
-            pair_stiffness = stiffness
             if rho_scale > 0.0:
-                support = rho_scale * primitive.stiffness_coefficients[index] * inv_dt_sq
-                pair_stiffness += support
+                stiffness += rho_scale * primitive.stiffness_coefficients[index] * inv_dt_sq
             if (tangent.direction_mask & (1 << index)) != 0:
                 translation_weight = 0.0
             u = primitive.tangent_u
@@ -1122,7 +1089,7 @@ def eval_affine_joints_kernel(
                 v = wp.transform_vector(joint_X_p[joint], local_v)
                 limits = wp.vec2(-wp.inf, wp.inf)
                 project = wp.length_sq(u) > 0.0 or wp.length_sq(v) > 0.0
-            anchor_b, separation, force, hessian, sliding_direction, plane_normal = eval_affine_point_pair(
+            anchor_b, separation, sliding_direction, plane_normal = project_affine_point_pair(
                 translation_weight * center_a,
                 frame_a,
                 anchor_a,
@@ -1133,9 +1100,8 @@ def eval_affine_joints_kernel(
                 v,
                 limits,
                 project,
-                pair_stiffness,
-                0.0,
             )
+            force = -stiffness * separation
             augmented_multiplier = pair_multipliers[slot]
             if wp.length_sq(plane_normal) > 0.0:
                 augmented_multiplier = wp.dot(augmented_multiplier, plane_normal) * plane_normal
@@ -1145,7 +1111,6 @@ def eval_affine_joints_kernel(
                 )
             if rho_scale > 0.0:
                 force -= augmented_multiplier
-            stiffness = pair_stiffness
             pair_residuals[slot] = separation
         else:
             axis = index - primitive.pair_count
