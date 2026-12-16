@@ -1,1 +1,1 @@
-Preserve non-fixed loop joints attached to world-fixed supports during `ModelBuilder.collapse_fixed_joints()`, regardless of body order.
+Preserve distinct endpoints for non-fixed loop joints in `ModelBuilder.collapse_fixed_joints()` and keep world-fixed supports when required, regardless of body order.

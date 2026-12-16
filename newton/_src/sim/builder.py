@@ -8993,8 +8993,8 @@ class ModelBuilder:
                 the collapse process.
 
         Note:
-            A fixed body is retained when merging it into the world would leave
-            a non-fixed loop-closing joint with the world as its child.
+            A fixed body is retained when merging it would give a non-fixed
+            loop-closing joint identical endpoints or the world as its child.
 
             Deformable labels do not change which fixed joints are collapsed. A curve's
             record describes its surviving segment bodies and joints. It is omitted with
@@ -9073,6 +9073,7 @@ class ModelBuilder:
         }
         joint_data = {}
         deferred_loops = []
+        loop_neighbors: dict[int, set[int]] = {}
         for i in range(self.joint_count):
             joint_lbl = self.joint_label[i]
             parent = self.joint_parent[i]
@@ -9139,6 +9140,8 @@ class ModelBuilder:
             # the tree joint. Resolve both endpoints after the tree has been collapsed.
             if self.joint_articulation[i] < 0 and child in articulated_bodies and self.joint_type[i] != JointType.FIXED:
                 deferred_loops.append(data)
+                loop_neighbors.setdefault(parent, set()).add(child)
+                loop_neighbors.setdefault(child, set()).add(parent)
             else:
                 body_children[parent].append(child)
                 joint_data.setdefault((parent, child), []).append(data)
@@ -9206,20 +9209,24 @@ class ModelBuilder:
             entry_xform = incoming_xform
             entry_last_dynamic_body = last_dynamic_body
             joint = joint_data[(parent_body, child_body)][0]
-            # These constraints still require an actual body frame.
             should_skip_merge = child_body in bodies_requiring_body_frame and last_dynamic_body == -1
+            # Either endpoint can be visited first. Keep the second one if the
+            # other endpoint already belongs to the proposed surviving body.
+            if joint["type"] == JointType.FIXED and child_body in loop_neighbors:
+                should_skip_merge = should_skip_merge or any(
+                    body_merged_parent.get(other, other) == last_dynamic_body for other in loop_neighbors[child_body]
+                )
 
             # Don't merge fixed joints listed in joints_to_keep list
             joint_in_keep_list = joint["label"] in joints_to_keep or joint["original_id"] in joints_to_keep
 
             if should_skip_merge and joint["type"] == JointType.FIXED:
-                # Keep a body frame required by a constraint instead of merging it into world.
                 if verbose:
                     parent_lbl = self.body_label[parent_body] if parent_body > -1 else "world"
                     child_lbl = self.body_label[child_body]
                     logger.info(
-                        "Skipping collapse of fixed joint %s between %s and %s: %s is referenced by a "
-                        "constraint and cannot be merged into world",
+                        "Skipping collapse of fixed joint %s between %s and %s: a constraint requires "
+                        "a separate body frame for %s",
                         joint["label"],
                         parent_lbl,
                         child_lbl,

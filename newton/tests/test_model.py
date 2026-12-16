@@ -3924,6 +3924,33 @@ class TestModelJoints(unittest.TestCase):
                 np.testing.assert_array_equal(model.joint_parent.numpy(), [-1, support, -1, wrist])
                 np.testing.assert_array_equal(model.joint_child.numpy(), [support, link, wrist, support])
 
+    def test_collapse_keeps_loop_endpoints_distinct(self):
+        """Collapse the intermediate link without turning a loop into a self-joint."""
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                base, support, spacer, link = (
+                    builder.add_link(label=label, mass=1.0, inertia=inertia)
+                    for label in ("base", "support", "spacer", "link")
+                )
+                free = builder.add_joint_free(base)
+                hinge = builder.add_joint_revolute(support, link)
+                builder.add_articulation([free, hinge])
+                builder.add_joint_fixed(base, spacer)
+                builder.add_joint_fixed(spacer, support, label="mount")
+                parent, child = (support, base) if reverse else (base, support)
+                builder.add_joint_ball(parent, child, label="loop")
+
+                builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, ["base", "support", "link"])
+                mount = model.joint_label.index("mount")
+                loop = model.joint_label.index("loop")
+                np.testing.assert_array_equal(model.joint_parent.numpy()[[mount, loop]], [base, parent])
+                np.testing.assert_array_equal(model.joint_child.numpy()[[mount, loop]], [support, child])
+
     def test_articulation_validation_contiguous(self):
         """Test that articulation requires contiguous joint indices"""
         builder = ModelBuilder()
