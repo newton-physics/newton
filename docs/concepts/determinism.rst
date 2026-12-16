@@ -80,6 +80,13 @@ Collision pipeline
 contacts into a canonical order after the narrow phase, breaks
 contact-reduction ties with geometry-derived fingerprints, and accumulates
 hydroelastic aggregates in fixed point; see :ref:`Deterministic Contacts`.
+For rigid-soft contacts, the pipeline scans active producers in the order of
+the particle, edge and face pairs. This requires temporary storage per candidate
+pair, even with a smaller output capacity. Variable-length mesh queries are ordered by
+feature type, shape and feature IDs before geometry evaluation. Allocate
+sufficient contact capacity for all candidates. An overflowing mesh buffer
+contains an incomplete set of contacts and cannot guarantee repeatability.
+
 Contact matching (``contact_matching`` other than ``"disabled"``) implies
 ``RUN_TO_RUN``. Deterministic mode disables hydroelastic pre-pruning, so its
 contact set differs from the default. The pipeline does not support
@@ -157,8 +164,12 @@ GPU models); Newton only tests ``RUN_TO_RUN``.
        is deterministic. A Steel entry with ``RUN_TO_RUN`` raises
        :class:`NotImplementedError`; see :doc:`coupling`.
    * - :class:`~solvers.SolverKamino`
-     - No
-     - Converts contacts and reserves constraint rows with atomic counters.
+     - Partial
+     - Set ``SolverKamino.Config.deterministic``. Supports PADMM with dense
+       dynamics and either dense or sparse Jacobians.
+       Assigns contact slots with a per-world prefix sum and uses Warp
+       deterministic mode for the order-dependent atomic kernels. ``RUN_TO_RUN``
+       only; SCC, LOX and sparse dynamics are unsupported. See :ref:`kamino-determinism`.
 
 Planned work on missing solver support and on the cost of the mode is tracked
 in `#5049 <https://github.com/newton-physics/newton/issues/5049>`__.
@@ -197,9 +208,10 @@ and on whether the step runs eagerly or from a captured CUDA graph:
 
 Some combinations currently hit record-buffer limits:
 
-- :class:`~solvers.SolverVBD` with particle self-contact bounds the per-thread
-  records of every kernel in its particle module by the self-contact buffer
-  sizes, so large cloth meshes can run out of memory.
+- :class:`~solvers.SolverVBD` reduces bounded self-contact motion fractions
+  with a direct minimum that needs no record storage. Other particle kernels
+  can still reserve records in proportion to the self-contact buffer sizes,
+  so large cloth meshes can run out of memory.
 - :class:`~solvers.SolverSemiImplicit`'s triangle-particle contact kernel
   launches one thread per triangle-particle pair, so for large meshes its
   worst-case record buffer exceeds Warp's 32-bit array limit during graph

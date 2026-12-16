@@ -1,0 +1,1 @@
+Document that Model and ModelBuilder must stay solver-agnostic.
