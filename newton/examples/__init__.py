@@ -822,42 +822,6 @@ def create_parser():
         help="Maximum render rate in frames per second. Does not change simulation frame timing.",
     )
     parser.add_argument(
-        "--optix-dlss-quality",
-        choices=("performance", "balanced", "quality", "ultra_performance", "native"),
-        default="performance",
-        help="DLSS input-resolution/quality mode used by the OptiX viewer.",
-    )
-    parser.add_argument(
-        "--optix-max-bounces",
-        type=int,
-        default=3,
-        help="Maximum path depth used by the OptiX viewer.",
-    )
-    parser.add_argument(
-        "--optix-direct-light-samples",
-        type=int,
-        default=1,
-        help="Direct-light samples per surface hit in the OptiX viewer.",
-    )
-    parser.add_argument(
-        "--optix-samples-per-frame",
-        type=int,
-        default=1,
-        help="Path-traced samples per frame when OptiX DLSS is disabled.",
-    )
-    parser.add_argument(
-        "--optix-texture-mipmaps",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Generate full texture mip chains in the OptiX viewer.",
-    )
-    parser.add_argument(
-        "--optix-max-instances",
-        type=int,
-        default=16384,
-        help="Maximum scene instances accepted by the OptiX viewer.",
-    )
-    parser.add_argument(
         "--headless",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -1105,16 +1069,7 @@ def init(parser=None):
         )
     elif args.viewer == "optix":
         viewer = newton.viewer.ViewerOptix(
-            device=args.device,
-            headless=args.headless,
-            paused=args.paused,
-            num_frames=args.num_frames if args.headless else None,
-            dlss_quality=args.optix_dlss_quality,
-            max_bounces=args.optix_max_bounces,
-            direct_light_samples=args.optix_direct_light_samples,
-            samples_per_frame=args.optix_samples_per_frame,
-            enable_texture_mipmaps=args.optix_texture_mipmaps,
-            max_instances=args.optix_max_instances,
+            device=args.device, headless=args.headless, paused=args.paused, num_frames=args.num_frames
         )
     elif args.viewer == "usd":
         if args.output_path is None:

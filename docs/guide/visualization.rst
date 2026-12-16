@@ -30,7 +30,7 @@ current viewer session, or a persistent artifact:
       - pyglet, imgui_bundle
     * - :class:`~newton.viewer.ViewerOptix`
       - Interactive path tracing on NVIDIA RTX GPUs
-      - DLSS Ray Reconstruction, frame extraction, and MP4 recording
+      - DLSS Ray Reconstruction; frame capture
       - Warp OptiX (``uv sync --extra optix``)
     * - :class:`~newton.viewer.ViewerRTX`
       - Path-traced visualization on NVIDIA GPUs
@@ -571,21 +571,9 @@ NVIDIA OptiX, with DLSS Ray Reconstruction when it is available on the system. I
 the same Newton model/state logging interface as :class:`~newton.viewer.ViewerGL` and
 supports camera navigation, right-click body picking, pause and single-step controls,
 custom ImGui callbacks, depth-tested debug lines and contact arrows, headless rendering,
-and :meth:`~newton.viewer.ViewerOptix.get_frame`. Plane geometry uses a light neutral
-gray by default. Pass ``ground_color=`` to change it, or ``exposure=``, ``contrast=``,
-and ``saturation=`` to adjust tone mapping without remapping authored material inputs.
-The rendering panel provides procedural-sky time-of-day and intensity controls, plus a
-``Grayscale Sky`` slider that blends from full color at ``0.0`` to grayscale at ``1.0``,
-keeping the brightest RGB component. These controls are also available through ``time_of_day=``,
-``sky_intensity=``, and ``grayscale_sky=``. Automatically
-colored shapes use a saturated rainbow palette without pink. Pass
-``default_color_palette=`` or call
-:meth:`~newton.viewer.ViewerOptix.set_default_color_palette` before or after scene
-setup to replace it. Authored colors and explicit shape colors remain unchanged, except
-an explicit color equal to the automatic color Newton assigns to that shape. Un-authored
-primitive materials use a moderately rough dielectric with a subtle clearcoat; tune
-it with ``default_roughness=``, ``default_ior=``, ``default_specular=``,
-``default_clearcoat=``, and ``default_clearcoat_roughness=``.
+and :meth:`~newton.viewer.ViewerOptix.get_frame`. Shapes keep their model colors; plane
+geometry renders as a neutral checkered ground. The rendering panel selects the
+denoiser, path depth, exposure, and a sky preset.
 
 Install Newton's ``optix`` extra to use the packaged Warp OptiX renderer. Include
 the ``examples`` extra to run examples and enable the Newton GUI:
@@ -600,24 +588,17 @@ Reconstruction uses the driver runtime on supported systems with an NVIDIA R620
 or newer driver. When DLSS is unavailable, the viewer uses automatic denoising
 at full render resolution. The rendering panel displays the active denoiser.
 
-Run any compatible example by selecting the ``optix`` viewer:
+Run an example with the ``optix`` viewer:
 
 .. code-block:: bash
 
     uv run --extra examples --extra optix -m newton.examples basic_shapes --viewer optix
 
-Press **R** to start an MP4 recording, or **Shift+R** to include the current
-viewer FPS in the upper-left corner. Press **T** to save the recording in
-``~/Videos/NewtonRecordings/``. The label shows the measured render rate
-during capture. The recorder targets 60 video frames per simulated second and
-repeats available frames to preserve the timeline when the encoder falls behind.
-Recording uses FFmpeg on PATH or the optional ``imageio-ffmpeg`` package.
-
 Or construct it directly, using your simulation's step size ``sim_dt``:
 
 .. code-block:: python
 
-    viewer = newton.viewer.ViewerOptix(enable_dlss_rr=True)
+    viewer = newton.viewer.ViewerOptix()
     viewer.set_model(model)
     sim_time = 0.0
 
@@ -636,8 +617,9 @@ Or construct it directly, using your simulation's step size ``sim_dt``:
 .. note::
     The OptiX backend uses a single scene layer, and :meth:`~newton.viewer.ViewerOptix.activate`
     raises ``NotImplementedError`` for any named layer, including the first. To render a
-    textured mesh, pass ``texture`` and ``uvs`` to ``log_mesh()``. Instances must be fully
-    opaque. The viewer does not render debug points, image windows, or transform gizmos.
+    textured mesh, pass ``texture`` and ``uvs`` to ``log_mesh()``. Translucent shapes
+    render opaque, with a warning. The viewer does not render debug points, image windows,
+    plots, or transform gizmos.
 
 RTX Viewer
 ~~~~~~~~~~

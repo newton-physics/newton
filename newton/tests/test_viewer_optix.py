@@ -2,10 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import inspect
-import threading
 import unittest
-import weakref
-from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -16,7 +13,6 @@ import warp as wp
 
 import newton
 import newton.examples
-from newton._src.viewer.optix_recording import LiveMp4Recorder
 from newton._src.viewer.picking import Picking
 from newton.tests.test_viewer_get_frame import _is_viewer_gl_unavailable_error
 from newton.tests.unittest_utils import has_module, import_pyglet_window, requires
@@ -203,18 +199,9 @@ class TestViewerOptix(unittest.TestCase):
             headless=True,
             num_frames=9,
             enable_imgui=False,
-            enable_dlss_rr=False,
+            denoiser="optix",
         )
         try:
-            self.assertEqual(viewer._api.denoiser, "auto")
-            viewer.dlss_quality = "quality"
-            self.assertEqual(viewer.dlss_quality, "quality")
-            self.assertEqual(viewer._api.dlss_quality, "max_quality")
-            viewer.dlss_quality = "native"
-            self.assertEqual(viewer.dlss_quality, "native")
-            self.assertEqual(viewer._api.dlss_quality, "dlaa")
-            viewer.dlss_quality = "performance"
-            self.assertEqual(viewer.dlss_quality, "performance")
             self.assertEqual(viewer._api.dlss_quality, "max_perf")
             viewer.set_model(model)
             with self.assertRaisesRegex(NotImplementedError, "single scene layer"):
@@ -255,14 +242,16 @@ class TestViewerOptix(unittest.TestCase):
             np.testing.assert_allclose(packed["world_xforms"].numpy(), expected, atol=1e-6)
             cached = viewer._packed_shape_updates[viewer._active_layer_id]
             expected_colors = colors[viewer._slot_to_shape].copy()
-            expected_colors[cached[-3].numpy() != 0] = viewer._ground_color
+            expected_colors[cached[-3].numpy() != 0] = ViewerOptix._GROUND_COLOR
             np.testing.assert_allclose(cached[-2].numpy(), expected_colors, atol=1e-6)
             np.testing.assert_allclose(viewer.model_shape_color.numpy(), colors[viewer._slot_to_shape], atol=1e-6)
             opacities = model.shape_opacity.numpy()
             opacities[viewer._slot_to_shape[0]] = 0.25
             model.shape_opacity.assign(opacities)
-            with self.assertRaisesRegex(ValueError, "fully opaque"):
+            viewer.model_changed = True
+            with self.assertLogs("newton._src.viewer.viewer_optix", "WARNING") as logs:
                 viewer.log_state(state)
+            self.assertIn("translucent shapes opaque", logs.output[0])
             model.shape_opacity.fill_(1.0)
             for visible in (False, True):
                 viewer.set_layer_visible(viewer._active_layer_id, visible)
@@ -337,122 +326,6 @@ class TestViewerOptix(unittest.TestCase):
             viewer.log_state(state)
             log_lines.assert_called_with("picking_line", None, None, None)
 
-    def test_recording_drops_frames_without_waiting_on_render_thread(self):
-        """The capture path only queues GPU work, even when the writer has not consumed a slot."""
-        recorder = LiveMp4Recorder()
-        recorder._proc = object()
-        recorder._shape = (32, 32)
-        recorder._copy_stream = mock.Mock()
-        recorder._slots = [
-            SimpleNamespace(gpu=object(), host=object(), packed=object(), copied=object()) for _ in range(2)
-        ]
-        for slot in recorder._slots:
-            recorder._free.put(slot)
-        ldr = SimpleNamespace(shape=recorder._shape)
-        stream = mock.Mock()
-        with (
-            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
-            mock.patch.object(wp, "launch"),
-            mock.patch.object(wp, "copy"),
-            mock.patch.object(wp, "synchronize_event") as wait,
-        ):
-            recorder.capture(ldr, stream, 0.0)
-            recorder.capture(ldr, stream, 1.0 / 60.0)
-            recorder.capture(ldr, stream, 2.0 / 60.0)
-        wait.assert_not_called()
-        for slot in recorder._slots:
-            self.assertIs(recorder._ready.get_nowait(), slot)
-        self.assertEqual(recorder.dropped, 1)
-
-        # The next accepted frame covers the dropped interval, so the video keeps its length.
-        recorder._free.put(recorder._slots[0])
-        with (
-            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
-            mock.patch.object(wp, "launch"),
-            mock.patch.object(wp, "copy"),
-        ):
-            recorder.capture(ldr, stream, 3.0 / 60.0)
-        self.assertEqual(recorder._ready.get_nowait().repeats, 2)
-
-    def test_recording_continues_after_simulation_time_restarts(self):
-        """Preserve a dropped interval when simulation time restarts."""
-        recorder = LiveMp4Recorder()
-        recorder._proc = object()
-        recorder._shape = (32, 32)
-        recorder._copy_stream = mock.Mock()
-        recorder._slots = [
-            SimpleNamespace(gpu=object(), host=object(), packed=object(), copied=object()) for _ in range(4)
-        ]
-        ldr = SimpleNamespace(shape=recorder._shape)
-        stream = mock.Mock()
-        with (
-            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
-            mock.patch.object(wp, "launch"),
-            mock.patch.object(wp, "copy"),
-        ):
-            for index, time in enumerate((5.0, 5.0 + 1.0 / 60.0, 0.0, 1.0 / 60.0)):
-                if index != 1:
-                    recorder._free.put(recorder._slots[index])
-                recorder.capture(ldr, stream, time)
-        repeats = [recorder._ready.get_nowait().repeats for _ in range(3)]
-        self.assertEqual(repeats, [1, 2, 1])
-        self.assertEqual(recorder._next_frame, 4)
-        self.assertEqual(recorder.dropped, 1)
-
-    def test_stop_drains_recording_slots_before_releasing_buffers(self):
-        """Drain pending copies and repeat the final frame for dropped intervals."""
-        recorder = LiveMp4Recorder()
-        process = mock.Mock()
-        process.poll.return_value = None
-        process.wait.return_value = 0
-        recorder._proc = process
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        recorder._output_path = output = Path(directory.name) / "recording.mp4"
-        recorder._pending_path = pending = output.with_suffix(".mp4.part")
-        pending.write_bytes(b"clip")
-        device = np.zeros((2, 2, 3), dtype=np.uint8)
-        host = np.ones((2, 2, 3), dtype=np.uint8)
-        device_ref, host_ref = weakref.ref(device), weakref.ref(host)
-        event = object()
-        recorder._slots = [
-            SimpleNamespace(
-                gpu=device, host=SimpleNamespace(numpy=mock.Mock(return_value=host)), copied=event, repeats=1
-            )
-        ]
-        del device, host
-        recorder._ready.put(recorder._slots[0])
-        recorder._next_frame = 1
-        recorder._observed_frames = 3
-        calls = []
-
-        def wait_for_copy(copy_event):
-            calls.append(("copy", copy_event, threading.get_ident(), device_ref() is not None, host_ref() is not None))
-
-        def write_frame(frame):
-            calls.append(("write", frame.tobytes()))
-            return frame.nbytes
-
-        process.stdin.write.side_effect = write_frame
-        process.stdin.close.side_effect = lambda: calls.append(("close",))
-        recorder._writer = threading.Thread(
-            target=recorder._writer_loop,
-            args=(process, recorder._ready, recorder._free, None, recorder._wrote_frame),
-            daemon=True,
-        )
-        with mock.patch.object(wp, "synchronize_event", side_effect=wait_for_copy):
-            recorder._writer.start()
-            worker_id = recorder._writer.ident
-            self.assertEqual(recorder.stop(), output)
-        self.assertEqual(output.read_bytes(), b"clip")
-        self.assertFalse(pending.exists())
-        self.assertNotEqual(worker_id, threading.get_ident())
-        self.assertEqual(
-            calls, [("copy", event, worker_id, True, True), *([("write", bytes([1]) * 12)] * 3), ("close",)]
-        )
-        self.assertFalse(recorder.is_recording)
-        self.assertEqual(recorder._slots, [])
-
     def test_public_viewer_and_example_option(self):
         """Expose ViewerOptix through the public API and example parser."""
         self.assertTrue(issubclass(ViewerOptix, ViewerBase))
@@ -460,24 +333,9 @@ class TestViewerOptix(unittest.TestCase):
         viewer_action = next(action for action in parser._actions if action.dest == "viewer")
         self.assertIn("optix", viewer_action.choices)
         gl_parameters = inspect.signature(ViewerGL).parameters
-        args = parser.parse_args([])
-        self.assertEqual(args.optix_dlss_quality, "performance")
-        self.assertEqual(args.optix_max_bounces, 3)
-        self.assertEqual(args.optix_direct_light_samples, 1)
-        self.assertEqual(args.optix_samples_per_frame, 1)
-        self.assertEqual(args.optix_max_instances, 16384)
-        self.assertEqual(parser.parse_args(["--optix-max-instances", "192001"]).optix_max_instances, 192001)
-        self.assertFalse(args.optix_texture_mipmaps)
-        self.assertTrue(parser.parse_args(["--optix-texture-mipmaps"]).optix_texture_mipmaps)
         optix_parameters = inspect.signature(ViewerOptix).parameters
         self.assertEqual(optix_parameters["width"].default, gl_parameters["width"].default)
         self.assertEqual(optix_parameters["height"].default, gl_parameters["height"].default)
-        self.assertEqual(optix_parameters["max_instances"].default, 16384)
-        self.assertEqual(optix_parameters["dlss_quality"].default, "performance")
-        self.assertEqual(optix_parameters["max_bounces"].default, 3)
-        self.assertEqual(optix_parameters["direct_light_samples"].default, 1)
-        self.assertEqual(optix_parameters["samples_per_frame"].default, 1)
-        self.assertEqual(optix_parameters["ground_checker_size"].default, 1.0)
         # Only the arguments shared with ViewerGL are positional; OptiX options are keyword-only.
         positional = [
             name
@@ -496,9 +354,6 @@ class TestViewerOptix(unittest.TestCase):
             ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi(), denoiser="fast")
         viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi())
         try:
-            with self.assertRaises(NotImplementedError):
-                viewer.set_time_of_day("noon")
-            self.assertEqual(viewer.time_of_day, 12.0)
             with mock.patch.object(viewer, "clear_model") as clear_model:
                 viewer.clear()
             clear_model.assert_called_once_with()
@@ -506,9 +361,8 @@ class TestViewerOptix(unittest.TestCase):
             viewer.close()
 
     def test_ground_checker_subdivisions_use_metric_plane_extents(self):
-        """Size plane checker subdivisions in meters and support disabling them."""
+        """Size plane checker subdivisions in meters."""
         viewer = ViewerOptix.__new__(ViewerOptix)
-        viewer._ground_checker_size = 1.0
         viewer._mesh_ids = {"ground": 0}
         viewer._api = SimpleNamespace(
             scene=SimpleNamespace(
@@ -524,8 +378,6 @@ class TestViewerOptix(unittest.TestCase):
         )
 
         self.assertEqual(viewer._checker_subdivisions_for_mesh("ground"), (10.0, 6.0))
-        viewer._ground_checker_size = None
-        self.assertEqual(viewer._checker_subdivisions_for_mesh("ground"), (0.0, 0.0))
 
     @requires("warp_optix")
     def test_manually_logged_plane_uses_metric_checkers(self):
@@ -582,7 +434,7 @@ class TestViewerOptix(unittest.TestCase):
             self.assertFalse(instance.double_sided)
             self.assertEqual(len(scene.scene._instances), 1)
             np.testing.assert_allclose(scene.scene._meshes[instance.mesh_index].vertices, moved)
-            with self.assertRaisesRegex(ValueError, "opacity"):
+            with self.assertLogs("newton._src.viewer.viewer_optix", "WARNING"):
                 viewer.log_mesh("surface", points, indices, opacity=0.5)
 
             builder = newton.ModelBuilder()
@@ -643,15 +495,14 @@ class TestViewerOptix(unittest.TestCase):
 
     @requires("warp_optix", "pxr")
     @unittest.skipUnless(wp.is_cuda_available(), "Requires CUDA")
-    def test_usd_replacement_rebuilds_headlight_and_can_be_cleared(self):
-        """Replace the OptiX scene without overwriting authored lights."""
+    def test_usd_replacement_can_be_cleared(self):
+        """Replace the OptiX scene with a USD stage, keep its lights, and clear it."""
         from pxr import Usd, UsdGeom, UsdLux
 
-        viewer = ViewerOptix(width=32, height=24, headless=True, denoiser="none", headlight_intensity=2.0)
+        viewer = ViewerOptix(width=32, height=24, headless=True, denoiser="none")
         try:
             viewer.begin_frame(0.0)
             viewer.end_frame()
-            self.assertEqual(viewer._headlight_index, 0)
 
             with TemporaryDirectory() as directory:
                 path = Path(directory) / "scene.usda"
@@ -671,111 +522,32 @@ class TestViewerOptix(unittest.TestCase):
             scene = viewer._api.scene
             self.assertEqual(len(scene._meshes), 1)
             self.assertEqual(len(scene._sphere_lights), 1)
-            authored_light = scene._sphere_lights[0]
             viewer.begin_frame(1.0 / 60.0)
             viewer.end_frame()
-            self.assertEqual(viewer._headlight_index, 1)
-            self.assertEqual(scene._sphere_lights[0], authored_light)
 
             viewer.clear()
-            self.assertIsNone(viewer._headlight_index)
             self.assertEqual(len(scene._meshes), 0)
             self.assertEqual(len(scene._sphere_lights), 0)
         finally:
             viewer.close()
 
     @requires("warp_optix")
-    def test_default_color_palette(self):
-        """Remap automatic colors while preserving explicit and authored colors."""
-        api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api)
-        try:
-            default_colors = np.asarray([ViewerBase._shape_color_map(i) for i in range(3)], dtype=np.float32)
-            explicit_color = np.array((0.21, 0.43, 0.65), dtype=np.float32)
-            default_colors[1] = explicit_color
-            sources = [None, None, SimpleNamespace(color=tuple(default_colors[2]))]
-            viewer.model = SimpleNamespace(_shape_current_sources=lambda: sources)
-            viewer._optix_model_shape_batches["shapes"] = SimpleNamespace(model_shapes=[0, 1, 2])
-
-            mapped = viewer._palette_colors("shapes", wp.array(default_colors, dtype=wp.vec3, device="cpu"))
-            mapped_numpy = mapped.numpy()
-            np.testing.assert_allclose(mapped_numpy[0], ViewerOptix._DEFAULT_COLOR_PALETTE[0])
-            np.testing.assert_allclose(mapped_numpy[1], explicit_color)
-            np.testing.assert_allclose(mapped_numpy[2], default_colors[2])
-
-            viewer.set_default_color_palette(((0.9, 0.3, 0.0),))
-            mapped = viewer._palette_colors("shapes", wp.array(default_colors, dtype=wp.vec3, device="cpu"))
-            np.testing.assert_allclose(mapped.numpy()[0], (0.9, 0.3, 0.0))
-            with self.assertRaises(ValueError):
-                viewer.set_default_color_palette(())
-        finally:
-            viewer.close()
-
-    @requires("warp_optix")
-    def test_time_of_day_updates_sky(self):
-        """Move the procedural sun and reset temporal history when time changes."""
-        api = _FakeOptixApi()
-        viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api)
-        try:
-            self.assertAlmostEqual(viewer.time_of_day, 12.0)
-            self.assertAlmostEqual(viewer.sky_azimuth, 0.0)
-            self.assertAlmostEqual(viewer.sky_intensity, 1.0)
-            self.assertAlmostEqual(viewer.grayscale_sky, 0.0)
-            self.assertIsNotNone(api.sky_parameters)
-            self.assertEqual(api.temporal_reset_count, 0)
-            np.testing.assert_allclose(api.sky_parameters["ground_color"], (0.4, 0.4, 0.4), atol=1.0e-5)
-            self.assertAlmostEqual(api.sky_parameters["sun_glow_intensity"], 1.0)
-            self.assertAlmostEqual(api.sky_parameters["grayscale"], 0.0)
-
-            viewer.time_of_day = 0.0
-            self.assertGreater(api.sky_parameters["sun_disk_intensity"], 0.0)
-            night_peak = max(api.sky_parameters["night_color"])
-            self.assertGreater(night_peak, 0.0)
-            self.assertLess(night_peak, 0.001)
-
-            viewer.grayscale_sky = 0.4
-            self.assertEqual(api.temporal_reset_count, 2)
-            self.assertAlmostEqual(api.sky_parameters["grayscale"], 0.4)
-            viewer.sky_intensity = 1.5
-            self.assertEqual(api.temporal_reset_count, 3)
-            self.assertAlmostEqual(api.sky_parameters["multiplier"], 0.015)
-            viewer.time_of_day = 18.0
-            self.assertEqual(api.temporal_reset_count, 4)
-            np.testing.assert_allclose(api.sky_parameters["sun_direction"], (1.0, 0.0, 0.0), atol=1.0e-6)
-            viewer.sky_azimuth = -90.0
-            self.assertEqual(api.temporal_reset_count, 5)
-            np.testing.assert_allclose(api.sky_parameters["sun_direction"], (0.0, 0.0, 1.0), atol=1.0e-6)
-            with self.assertRaises(ValueError):
-                viewer.time_of_day = 25.0
-            with self.assertRaises(ValueError):
-                viewer.sky_azimuth = 181.0
-            with self.assertRaises(ValueError):
-                viewer.sky_intensity = -1.0
-        finally:
-            with self.assertRaises(ValueError):
-                viewer.grayscale_sky = 1.1
-            viewer.close()
-
-    @requires("warp_optix")
-    def test_headlight_and_bounce_options(self):
-        """Keep the requested bounces and validate the opt-in camera headlight."""
+    def test_sky_and_bounce_options(self):
+        """Apply the noon sky preset and validate the requested path depth."""
         api = _FakeOptixApi()
         viewer = ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=api, max_bounces=5)
         try:
             self.assertEqual(api.max_bounces, 5)
-            self.assertEqual(viewer.headlight_intensity, 0.0)
-            self.assertIsNone(viewer._headlight_index)
-            viewer.headlight_intensity = 2.0
-            self.assertEqual(viewer.headlight_intensity, 2.0)
-            _position, radius, _color, radiance = viewer._headlight_entry()
-            # The light adds the requested irradiance 1 m away: L * pi * r^2 = intensity.
-            self.assertAlmostEqual(radiance * np.pi * radius**2, 2.0, places=5)
-            with self.assertRaises(ValueError):
-                viewer.headlight_intensity = -1.0
+            self.assertIsNotNone(api.sky_parameters)
         finally:
             viewer.close()
-        with self.assertRaises(ValueError):
-            ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi(), max_bounces=0)
+        for max_bounces in (0, 17):
+            with self.assertRaisesRegex(ValueError, "max_bounces"):
+                ViewerOptix(
+                    device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi(), max_bounces=max_bounces
+                )
+        with self.assertRaisesRegex(ValueError, "dlss_quality"):
+            ViewerOptix(device="cpu", headless=True, enable_imgui=False, _api=_FakeOptixApi(), dlss_quality="max")
 
     @unittest.skipIf(has_module("warp_optix"), "Exercise the missing-dependency path only without warp_optix")
     def test_missing_backend_error(self):
@@ -805,17 +577,6 @@ class TestViewerOptix(unittest.TestCase):
             reset_calls = []
             viewer.set_reset_callback(lambda: reset_calls.append(True))
             viewer._reset_callback()
-            self.assertAlmostEqual(viewer.exposure, 0.68)
-            self.assertEqual(viewer._ground_color, (0.7, 0.7, 0.7))
-            self.assertAlmostEqual(viewer._ground_roughness, 0.8)
-            self.assertAlmostEqual(viewer._ground_checker_size, 1.0)
-            self.assertAlmostEqual(viewer._default_roughness, 0.42)
-            self.assertAlmostEqual(viewer._default_ior, 1.46)
-            self.assertAlmostEqual(viewer._default_specular, 0.75)
-            self.assertAlmostEqual(viewer._default_clearcoat, 0.03)
-            self.assertAlmostEqual(viewer._default_clearcoat_roughness, 0.4)
-            self.assertAlmostEqual(viewer.tonemap_saturation, 1.1)
-            self.assertAlmostEqual(viewer.tonemap_contrast, 1.08)
             self.assertEqual(reset_calls, [True])
             self.assertEqual(api.temporal_reset_count, 1)
 
@@ -916,7 +677,7 @@ class TestViewerOptix(unittest.TestCase):
             viewer.begin_frame(0.0)
             viewer.end_frame()
             first_frame = viewer.get_frame().numpy()
-            viewer.exposure *= 0.1
+            viewer.tonemap_exposure *= 0.1
             viewer.begin_frame(1.0 / 60.0)
             window = viewer._presenter.window
             dispatch_events = window.dispatch_events

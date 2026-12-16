@@ -189,7 +189,7 @@ jobs:
           test_args=""
           case "$DEPENDENCY_SET" in
             locked)
-              uv_run="uv run --extra dev --extra torch-cu13 --extra rtx"
+              uv_run="uv run --extra dev --extra torch-cu13 --extra rtx --extra optix"
               ;;
             minimum-deps)
               uv sync --extra dev --extra rtx --resolution lowest-direct
@@ -255,7 +255,7 @@ jobs:
           GPU_ARCH: ${{ steps.gpu-arch.outputs.sm }}
           GPU_DRIVER: ${{ steps.gpu-arch.outputs.driver }}
         run: |
-          uv run --extra dev --extra torch-cu13 --extra rtx python - <<'PY'
+          uv run --extra dev --extra torch-cu13 --extra rtx --extra optix python - <<'PY'
           import os
           from importlib.metadata import version
           from pathlib import Path
