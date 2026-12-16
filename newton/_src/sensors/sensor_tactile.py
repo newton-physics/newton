@@ -21,9 +21,12 @@ from ..geometry.broad_phase_common import check_aabb_overlap
 from ..geometry.flags import ShapeFlags
 from ..geometry.sdf_hydroelastic import cache_shape_texture_sdf_data_kernel
 from ..geometry.sdf_texture import (
+    TextureSDFCellCache,
     TextureSDFData,
     texture_sample_sdf,
+    texture_sdf_cell_cache,
     texture_sdf_segment_bounds,
+    texture_sdf_segment_bounds_cached,
     texture_sdf_segment_monotonicity,
 )
 from ..sim.collide import CollisionPipeline
@@ -41,6 +44,8 @@ _NO_REFERENCE = 2
 _UNRESOLVED = 4
 _GEOMETRIC_MISS = 64
 _DEPTH_LIMIT = 128
+# Internal marker of a taxel left for the search kernel's fallback pass.
+_PENDING = -1
 
 # Interval-search result codes (internal).
 _SEARCH_NONE = 0
@@ -51,6 +56,13 @@ _SEARCH_REVERSE = 8
 _SEARCH_DEPTH_LIMIT = 16
 
 _STACK_SIZE = 32
+# The candidate list holds one taxel in this many, and at least
+# _CANDIDATE_MIN; more candidates are still read, by a slower fallback pass.
+_CANDIDATE_FRACTION = 8
+_CANDIDATE_MIN = 65536
+# Search threads per multiprocessor. The search kernel keeps far fewer
+# resident; a larger grid balances the uneven work per taxel.
+_SEARCH_THREADS_PER_SM = 8192
 # Initial search interval [m] and the most intervals one search may start with.
 # The interval sets work per taxel, not the thinnest feature that is detected.
 _SCAN_STEP = 1.0e-4
@@ -157,7 +169,9 @@ def _make_crossing_search(pressure_func: Any = None, *, reference: bool = False,
         other: int,
         data: Any,
         tolerance: float,
-    ) -> wp.vec3:
+        sensor_cache: TextureSDFCellCache,
+        object_cache: TextureSDFCellCache,
+    ) -> tuple[wp.vec3, TextureSDFCellCache, TextureSDFCellCache]:
         # Bound states: 0=invalid, 1=enclosure, 2=subdivide, 3=outside the skin,
         # 5=pressure excludes a root but a possible skin exit needs subdivision.
         a = origin + inward * lo
@@ -167,41 +181,41 @@ def _make_crossing_search(pressure_func: Any = None, *, reference: bool = False,
             sb = texture_sdf_segment_bounds(sensor_sdf, a, b, wp.vec3(0.0))
         else:
             fixed = wp.vec3(float(inward[0] == 0.0), float(inward[1] == 0.0), float(inward[2] == 0.0))
-            sb = texture_sdf_segment_bounds(sensor_sdf, a, b, fixed)
+            sb, sensor_cache = texture_sdf_segment_bounds_cached(sensor_sdf, a, b, fixed, sensor_cache)
         if sb[2] != 1.0:
-            return sb
+            return sb, sensor_cache, object_cache
         if wp.static(reference):
-            return wp.vec3(-sb[1], -sb[0], 1.0)
+            return wp.vec3(-sb[1], -sb[0], 1.0), sensor_cache, object_cache
         else:
             # Stay on the local skin component: do not cross an exterior gap
             # and accept a deeper, unrelated lobe of the sensor shape.
             exit_depth = wp.min(tolerance * 0.1, 1.0e-7)
             if sb[0] > exit_depth:
-                return wp.vec3(0.0, 0.0, 3.0)
+                return wp.vec3(0.0, 0.0, 3.0), sensor_cache, object_cache
             # Only a structurally constant coordinate may omit its cell guard.
             # Equal rounded endpoints do not prove constancy under rotation.
             q = wp.transform_get_rotation(frame)
             fixed_object = wp.vec3(0.0)
             if q[0] == 0.0 and q[1] == 0.0 and q[2] == 0.0 and wp.abs(q[3]) == 1.0:
                 fixed_object = wp.vec3(float(inward[0] == 0.0), float(inward[1] == 0.0), float(inward[2] == 0.0))
-            ob = texture_sdf_segment_bounds(
-                object_sdf, wp.transform_point(frame, a), wp.transform_point(frame, b), fixed_object
+            ob, object_cache = texture_sdf_segment_bounds_cached(
+                object_sdf, wp.transform_point(frame, a), wp.transform_point(frame, b), fixed_object, object_cache
             )
             if ob[2] != 1.0:
-                return ob
+                return ob, sensor_cache, object_cache
             # Pressure laws are non-increasing in signed distance.
             sl = wp.static(pressure_func)(sb[1], sensor, data)
             su = wp.static(pressure_func)(sb[0], sensor, data)
             ol = wp.static(pressure_func)(ob[1], other, data)
             ou = wp.static(pressure_func)(ob[0], other, data)
             if sl > su or ol > ou:
-                return wp.vec3(0.0, 0.0, 0.0)
+                return wp.vec3(0.0, 0.0, 0.0), sensor_cache, object_cache
             low = sl - ou
             high = su - ol
             padding = 4.0e-7 * wp.max(wp.max(wp.abs(sl), wp.abs(su)), wp.max(wp.abs(ol), wp.abs(ou)))
             if high + padding < 0.0 and sb[1] > exit_depth:
-                return wp.vec3(low - padding, high + padding, 5.0)
-            return wp.vec3(low - padding, high + padding, 1.0)
+                return wp.vec3(low - padding, high + padding, 5.0), sensor_cache, object_cache
+            return wp.vec3(low - padding, high + padding, 1.0), sensor_cache, object_cache
 
     @wp.func
     def search(
@@ -223,6 +237,9 @@ def _make_crossing_search(pressure_func: Any = None, *, reference: bool = False,
         # bracket, the first entry is the depth up to which no balance exists.
         stack = _stack_vec()
         size = int(0)
+        # The cells each shape's enclosure read last; nested intervals mostly reuse them.
+        sensor_cache = texture_sdf_cell_cache()
+        object_cache = texture_sdf_cell_cache()
         lo = start
         hi = wp.min(end, start + step)
         next_interval = hi
@@ -236,7 +253,21 @@ def _make_crossing_search(pressure_func: Any = None, *, reference: bool = False,
                 return wp.vec3(wp.min(lo, wp.min(pending, possible_exit)), hi, wp.static(float(_SEARCH_UNRESOLVED)))
             if pending < 1.0e29 and lo - pending > tolerance:
                 return wp.vec3(wp.min(pending, possible_exit), lo, wp.static(float(_SEARCH_UNRESOLVED)))
-            bound = bounds_at(lo, hi, sensor_sdf, object_sdf, origin, inward, frame, sensor, other, data, tolerance)
+            bound, sensor_cache, object_cache = bounds_at(
+                lo,
+                hi,
+                sensor_sdf,
+                object_sdf,
+                origin,
+                inward,
+                frame,
+                sensor,
+                other,
+                data,
+                tolerance,
+                sensor_cache,
+                object_cache,
+            )
             if bound[2] == 3.0:
                 if pending < 1.0e29:
                     return wp.vec3(wp.min(pending, possible_exit), hi, wp.static(float(_SEARCH_UNRESOLVED)))
@@ -465,9 +496,12 @@ def _counterpart_frames_kernel(
     margin: float,
     out_frames: wp.array2d[wp.transform],
     out_active: wp.array2d[wp.int32],
+    out_candidate_count: wp.array[wp.int32],
 ):
     """Cache sensor-to-counterpart transforms and cull counterparts the skin cannot reach."""
     sensor, k = wp.tid()
+    if sensor == 0 and k == 0:
+        out_candidate_count[0] = 0
     counterpart = counterpart_shapes[sensor, k]
     if counterpart < 0:
         out_active[sensor, k] = 0
@@ -498,6 +532,58 @@ def _counterpart_frames_kernel(
         out_active[sensor, k] = 0
 
 
+@wp.kernel(enable_backward=False)
+def _mark_candidates_kernel(
+    reference: wp.array2d[wp.vec3],
+    reference_valid: wp.array2d[wp.int32],
+    reference_index: wp.array[wp.int32],
+    counterpart_shapes: wp.array2d[wp.int32],
+    frames: wp.array2d[wp.transform],
+    active: wp.array2d[wp.int32],
+    sdfs: wp.array[TextureSDFData],
+    candidate_capacity: int,
+    out_deformation: wp.array2d[wp.float32],
+    out_status: wp.array2d[wp.int32],
+    out_candidates: wp.array[wp.int32],
+    out_candidate_count: wp.array[wp.int32],
+):
+    """Write the readings of taxels no counterpart overlaps and list the others for the search.
+
+    A taxel is searched only where its reference point lies inside some
+    counterpart, the same test the search kernel repeats. Every other taxel
+    reads zero. The list order does not matter: each taxel writes only its own
+    reading. A taxel that does not fit in the list is marked for the search
+    kernel's fallback pass.
+    """
+    s, taxel = wp.tid()
+    ref = reference_index[s]
+    if reference_valid[ref, taxel] != 1:
+        out_deformation[s, taxel] = 0.0
+        out_status[s, taxel] = wp.static(_NO_REFERENCE)
+        return
+    origin = reference[ref, taxel]
+    for k in range(counterpart_shapes.shape[1]):
+        other = counterpart_shapes[s, k]
+        if other < 0:
+            continue
+        if active[s, k] == 0:
+            continue
+        object_sdf = sdfs[other]
+        p_object = wp.transform_point(frames[s, k], origin)
+        if not _inside_box(p_object, object_sdf.sdf_box_lower, object_sdf.sdf_box_upper):
+            continue
+        if texture_sample_sdf(object_sdf, p_object) >= 0.0:
+            continue
+        slot = wp.atomic_add(out_candidate_count, 0, 1)
+        if slot < candidate_capacity:
+            out_candidates[slot] = s * reference_valid.shape[1] + taxel
+        else:
+            out_status[s, taxel] = wp.static(_PENDING)
+        return
+    out_deformation[s, taxel] = 0.0
+    out_status[s, taxel] = 0
+
+
 @functools.cache
 def _make_tactile_kernel(pressure_func: Any) -> Any:
     """Specialize the per-taxel kernel on the collision pipeline's pressure law.
@@ -507,10 +593,11 @@ def _make_tactile_kernel(pressure_func: Any) -> Any:
     """
     search_crossing = _make_crossing_search(pressure_func)
 
-    @wp.kernel(enable_backward=False, module="unique")
-    def tactile_kernel(
+    @wp.func
+    def read_taxel(
+        s: int,
+        taxel: int,
         reference: wp.array2d[wp.vec3],
-        reference_valid: wp.array2d[wp.int32],
         reference_index: wp.array[wp.int32],
         outward: wp.array[wp.vec3],
         sensor_shapes: wp.array[wp.int32],
@@ -526,14 +613,10 @@ def _make_tactile_kernel(pressure_func: Any) -> Any:
         out_deformation: wp.array2d[wp.float32],
         out_status: wp.array2d[wp.int32],
     ):
-        s, taxel = wp.tid()
+        # The reading of a taxel with a valid reference point.
         sensor = sensor_shapes[s]
         sensor_sdf = sdfs[sensor]
         ref = reference_index[s]
-        if reference_valid[ref, taxel] != 1:
-            out_deformation[s, taxel] = 0.0
-            out_status[s, taxel] = wp.static(_NO_REFERENCE)
-            return
         origin = reference[ref, taxel]
         inward = -wp.normalize(outward[taxel])
         best = float(0.0)
@@ -655,6 +738,67 @@ def _make_tactile_kernel(pressure_func: Any) -> Any:
                 status = status | wp.static(_GEOMETRIC_MISS)
         out_status[s, taxel] = status
         out_deformation[s, taxel] = best
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def tactile_kernel(
+        candidates: wp.array[wp.int32],
+        candidate_count: wp.array[wp.int32],
+        threads: int,
+        reference: wp.array2d[wp.vec3],
+        reference_index: wp.array[wp.int32],
+        outward: wp.array[wp.vec3],
+        sensor_shapes: wp.array[wp.int32],
+        counterpart_shapes: wp.array2d[wp.int32],
+        frames: wp.array2d[wp.transform],
+        active: wp.array2d[wp.int32],
+        sdfs: wp.array[TextureSDFData],
+        pressure_data: Any,
+        max_depth: float,
+        intervals: int,
+        iterations: int,
+        tolerance: float,
+        out_deformation: wp.array2d[wp.float32],
+        out_status: wp.array2d[wp.int32],
+    ):
+        # Grid-stride over the listed taxels, then, only if the list overflowed,
+        # over all taxels to read those left pending. One call site keeps the
+        # search inlined once.
+        taxel_count = out_status.shape[1]
+        count = candidate_count[0]
+        listed = wp.min(count, candidates.shape[0])
+        end = listed
+        if count > listed:
+            end = listed + out_status.shape[0] * taxel_count
+        i = wp.tid()
+        while i < end:
+            flat = int(0)
+            if i < listed:
+                flat = candidates[i]
+            else:
+                flat = i - listed
+            s = flat // taxel_count
+            taxel = flat - s * taxel_count
+            if i < listed or out_status[s, taxel] == wp.static(_PENDING):
+                read_taxel(
+                    s,
+                    taxel,
+                    reference,
+                    reference_index,
+                    outward,
+                    sensor_shapes,
+                    counterpart_shapes,
+                    frames,
+                    active,
+                    sdfs,
+                    pressure_data,
+                    max_depth,
+                    intervals,
+                    iterations,
+                    tolerance,
+                    out_deformation,
+                    out_status,
+                )
+            i += threads
 
     return tactile_kernel
 
@@ -985,6 +1129,21 @@ class SensorTactile:
         self.deformation = wp.zeros((self.sensor_count, self.taxel_count), dtype=wp.float32, device=self._device)
         self.status = wp.zeros((self.sensor_count, self.taxel_count), dtype=wp.int32, device=self._device)
 
+        # Taxels a counterpart overlaps, listed for the search. A taxel that does
+        # not fit is still read, by a slower fallback pass.
+        total = self.sensor_count * self.taxel_count
+        capacity = max(1, min(total, max(_CANDIDATE_MIN, -(-total // _CANDIDATE_FRACTION))))
+        # The kernels index taxels and list entries with 32-bit integers.
+        if total + capacity >= 2**31:
+            raise ValueError("SensorTactile supports at most 1.9e9 taxels over all sensors")
+        self._candidates = wp.empty(capacity, dtype=wp.int32, device=self._device)
+        self._candidate_count = wp.zeros(1, dtype=wp.int32, device=self._device)
+        # The search runs on a fixed grid that strides over the listed taxels.
+        if self._device.is_cuda:
+            self._search_threads = min(self._candidates.shape[0], self._device.sm_count * _SEARCH_THREADS_PER_SM)
+        else:
+            self._search_threads = 1
+
         self._pressure_data = hydro.pressure_data
         self._kernel = _make_tactile_kernel(hydro.pressure_func)
 
@@ -1100,15 +1259,33 @@ class SensorTactile:
                 self._shape_sdf,
                 self.max_depth,
             ],
-            outputs=[self._frames, self._active],
+            outputs=[self._frames, self._active, self._candidate_count],
             device=self._device,
         )
         wp.launch(
-            self._kernel,
+            _mark_candidates_kernel,
             dim=(self.sensor_count, self.taxel_count),
             inputs=[
                 self._reference_points,
                 self._reference_valid,
+                self._reference_index,
+                self._counterpart_shapes,
+                self._frames,
+                self._active,
+                self._shape_sdf,
+                self._candidates.shape[0],
+            ],
+            outputs=[self.deformation, self.status, self._candidates, self._candidate_count],
+            device=self._device,
+        )
+        wp.launch(
+            self._kernel,
+            dim=self._search_threads,
+            inputs=[
+                self._candidates,
+                self._candidate_count,
+                self._search_threads,
+                self._reference_points,
                 self._reference_index,
                 self._normals,
                 self._sensing_shapes,

@@ -729,6 +729,44 @@ class TestImportUrdfBasic(unittest.TestCase):
         self.assertAlmostEqual(shape_scale[0], 0.5)  # radius
         self.assertAlmostEqual(shape_scale[1], 1.0)  # half_height (length/2)
 
+    def test_capsule_length_attribute(self):
+        """Capsules use URDF `length` (cylindrical section, excluding caps), falling back to `height`."""
+        urdf_content = """
+<robot name="capsule_length_test" version="1.1">
+    <link name="length_only">
+        <collision>
+            <geometry>
+                <capsule radius="0.05" length="0.25"/>
+            </geometry>
+        </collision>
+    </link>
+    <link name="height_only">
+        <collision>
+            <geometry>
+                <capsule radius="0.05" height="2.0"/>
+            </geometry>
+        </collision>
+    </link>
+    <link name="length_precedence">
+        <collision>
+            <geometry>
+                <capsule radius="0.05" length="0.25" height="2.0"/>
+            </geometry>
+        </collision>
+    </link>
+</robot>
+"""
+        builder = newton.ModelBuilder()
+        builder.add_urdf(urdf_content)
+
+        self.assertEqual(builder.shape_type[0], GeoType.CAPSULE)
+        self.assertAlmostEqual(builder.shape_scale[0][0], 0.05)
+        self.assertAlmostEqual(builder.shape_scale[0][1], 0.125)
+        # height fallback
+        self.assertAlmostEqual(builder.shape_scale[1][1], 1.0)
+        # length takes precedence over height
+        self.assertAlmostEqual(builder.shape_scale[2][1], 0.125)
+
     def test_self_collision_filtering_parameterized(self):
         for self_collisions in [False, True]:
             with self.subTest(enable_self_collisions=self_collisions):

@@ -804,56 +804,136 @@ Mass and Inertia Precedence
    :ref:`Mass and Inertia` for general concepts: the programmatic API,
    density-based inference, and finalize-time validation.
 
-For rigid bodies with ``UsdPhysics.MassAPI`` applied, Newton resolves each inertial property
-(mass, inertia, center of mass) independently.  Effective attribute values take precedence;
-``UsdPhysics.RigidBodyAPI.ComputeMassProperties(...)`` provides baseline values for the rest.
+Newton resolves the mass, center of mass, and inertia of every imported rigid body in one
+pass after all colliders are added, with :func:`newton.usd.resolve_mass_properties`.  The
+function takes plain values, so other importers can apply the same rules; see
+:ref:`usd-mass-api` below.
+
 Per the schema's value semantics, an attribute is effective only when its value is usable:
 mass and density must be positive and finite, ``diagonalInertia`` nonzero with finite,
 nonnegative components, ``principalAxes`` nonzero, and ``centerOfMass`` finite.  Explicitly
 authoring a schema fallback value is equivalent to leaving the attribute unauthored.
 
+Each enabled collider contributes mass to its body:
+
+1. Its mass comes from its effective ``physics:mass``, else its effective ``physics:density``,
+   else its body's density, else the density of its bound ``UsdPhysics.MaterialAPI``,
+   else the builder's default shape density.  An authored body mass fixes the total.
+   The body density still affects how that mass is distributed among colliders.
+2. Its inertia is its effective ``newton:inertia``, else its effective
+   ``physics:diagonalInertia`` rotated by ``physics:principalAxes``, in the collider prim's
+   frame, independently of where its mass comes from.
+3. Otherwise its inertia is derived from its geometry and scaled to its mass.
+   Effective ``physics:principalAxes`` rotate this geometric tensor in the prim frame
+   before the center of mass is shifted.  When
+   ``NewtonMassAPI`` is applied to the collider, ``newton:massModel`` controls whether
+   inertia is derived from the full volume (``"solid"``, default) or a thin shell at the
+   surface (``"shell"``).  For shell shapes, ``newton:shellThickness`` sets the wall
+   thickness [m] measured inward from the outer surface; the sentinel ``-inf`` (default)
+   falls back to ``newton:contactMargin``.  An effective collider ``physics:centerOfMass``
+   (in the collider prim's frame, including its scale) moves this mass, and its inertia is
+   expressed about that point.  Without it, the geometric center of mass is used.
+
+Mesh colliders contribute the mass of the authored mesh, not of its collision approximation.
+A body that authors effective mass, inertia, and center of mass does not use its colliders.
+For other bodies, a collider that cannot contribute mass, such as one with zero volume, is
+skipped, with a warning when the body or the collider applies ``UsdPhysics.MassAPI``.
+
+The body's own ``UsdPhysics.MassAPI`` then takes precedence over the collider aggregate:
+
 1. ``newton:inertia`` (from ``NewtonMassAPI``) is a compact 6-element symmetric tensor
    ``[Ixx, Iyy, Izz, Ixy, Ixz, Iyz]`` already in the body frame.  When authored, it
    overrides ``physics:diagonalInertia`` and ``physics:principalAxes``.
-2. Effective ``physics:mass``, ``physics:diagonalInertia``, and ``physics:centerOfMass`` are
-   applied directly when present.  If ``physics:principalAxes`` is not effective, identity
-   rotation is used.
-3. When ``physics:mass`` is effective but inertia is not, the inertia
-   accumulated from collision shapes is scaled by ``authored_mass / accumulated_mass``.
-   Shell colliders (``newton:massModel = "shell"``) contribute shell-derived inertia to the
-   accumulation before this scaling is applied.
-4. For any remaining unresolved properties, Newton falls back to
-   ``UsdPhysics.RigidBodyAPI.ComputeMassProperties(...)``.
-   In this fallback path, collider contributions use a two-level precedence:
+2. The aggregate inertia is scaled by ``authored_mass / collider_mass`` if mass is
+   authored, then shifted to the authored center of mass if present.  With authored mass
+   but no contributing colliders or authored inertia, Newton uses a solid sphere of
+   radius ``0.1 / metersPerUnit`` in stage lengths.
+3. ``physics:diagonalInertia`` replaces the aggregate principal moments and
+   ``physics:principalAxes`` replaces the aggregate axes independently.  If only one is
+   specified, the other comes from the aggregate in OpenUSD's unsorted axis order.
 
-   a. If collider ``UsdPhysics.MassAPI`` has effective ``mass`` and ``diagonalInertia``, those
-      values are converted to unit-density collider mass information.
-   b. Otherwise, Newton derives unit-density collider mass information from collider
-      geometry.  When ``NewtonMassAPI`` is applied to the collider, ``newton:massModel``
-      controls whether inertia is derived from the full volume (``"solid"``, default) or a
-      thin shell at the surface (``"shell"``).  For shell shapes,
-      ``newton:shellThickness`` sets the wall thickness [m] measured inward from the outer
-      surface; the sentinel ``-inf`` (default) falls back to ``newton:contactMargin``.
-
-   A collider is skipped (with warning) only if neither path provides usable collider mass
-   information.
-
-   .. note::
-
-      The callback payload provided by Newton in this path is unit-density collider shape
-      information (volume/COM/inertia basis). Collider density authored via ``UsdPhysics.MassAPI``
-      (for example, ``physics:density``) or via bound ``UsdPhysics.MaterialAPI`` is still applied
-      by USD during ``ComputeMassProperties(...)``. In other words, unit-density callback data does
-      not mean authored densities are ignored.
-
-If resolved mass is non-positive, inverse mass is set to ``0``.
+Authored quantities stay in stage units.  The importer converts the builder's default
+density from SI to stage units by multiplying by ``metersPerUnit**3 / kilogramsPerUnit``.
+For example, on a centimeter/kilogram stage, a cube of side 10 at the default density
+of 1000 kg/m³ weighs 1 kg.  Rigid-body import still expects meter/kilogram stages for
+simulation and warns on non-unit metadata.
 
 .. tip::
 
    For the most predictable results, fully author ``physics:mass``, ``physics:diagonalInertia``,
-   ``physics:principalAxes``, and ``physics:centerOfMass`` on each rigid body.  This avoids any
-   fallback heuristics and is also the fastest import path since ``ComputeMassProperties(...)``
-   can be skipped entirely.
+   ``physics:principalAxes``, and ``physics:centerOfMass`` on each rigid body.  The colliders
+   then do not contribute to the body's mass properties.
+
+.. _usd-mass-differences:
+
+Differences from OpenUSD
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Newton resolves the imported records directly instead of calling
+``UsdPhysics.RigidBodyAPI.ComputeMassProperties`` for every body.
+
+- **Small and invalid values.**  The `OpenUSD mass parser
+  <https://github.com/PixarAnimationStudios/OpenUSD/blob/v26.11/pxr/usd/usdPhysics/rigidBodyAPI.cpp#L253-L302>`_
+  uses an absolute threshold of ``1e-5`` that can discard small inertias
+  (`OpenUSD #4410 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4410>`_).
+  Newton uses the schema's exact zero sentinel so small links retain their inertia.
+  It normalizes finite nonzero principal axes
+  and treats non-finite values and negative moments as unspecified to keep invalid
+  data out of the aggregate.  Negative diagonal components within ``1e-9`` of the
+  largest absolute component are clamped to zero to preserve rank-deficient tensors.
+- **Missing values.**  When mass, diagonal inertia and center of mass are complete,
+  or no collider contributes, missing axes default to identity.  OpenUSD can return
+  uninitialized axes in this case
+  (`OpenUSD #4411 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4411>`_).
+  Newton treats blocked attributes as unspecified
+  to avoid uninitialized reads
+  (`OpenUSD #4155 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4155>`_).
+- **Collider selection.**  Newton uses the parser's enabled colliders so a rejected
+  collider cannot add mass (`OpenUSD #4246 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4246>`_)
+  and instance children contribute even on older releases
+  (`OpenUSD #3845 <https://github.com/PixarAnimationStudios/OpenUSD/issues/3845>`_).
+- **Inherited materials.**  The physics parser can omit materials bound on an ancestor
+  (`OpenUSD #4309 <https://github.com/PixarAnimationStudios/OpenUSD/issues/4309>`_).
+  For colliders with no reported material, Newton resolves the physics binding through
+  UsdShade to obtain the same density as ``ComputeMassProperties``.  Friction and
+  restitution still use the parser's material information.
+- **Defaults and extensions.**  Newton uses the builder's configurable density
+  and assumes meters and kilograms for omitted unit metadata, consistent with
+  rigid-body import.  OpenUSD defaults to centimeters when length metadata is absent.
+  Newton also supports full tensors and shells.  A shell with authored mass but zero
+  volume uses its solid geometry for missing properties.  If a body using mass schemas
+  still has positive mass and zero inertia, a sphere at the default density gives it
+  usable inertia.  Non-positive mass gives zero inverse mass.
+
+.. _usd-mass-api:
+
+Resolving Mass Properties in Other Importers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. experimental::
+
+An importer that reads USD data without :mod:`pxr` can apply the same rules.  It adds the
+colliders with zero density, records each prim's mass schema values in a
+:class:`newton.usd.MassAPIValues`, and calls :func:`newton.usd.resolve_mass_properties`
+once:
+
+.. code-block:: python
+
+    import newton
+    import newton.usd
+
+    builder = newton.ModelBuilder()
+    body = builder.add_body()
+    shape = builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(density=0.0))
+    collider = newton.usd.MassInputCollider.from_shape(
+        builder, shape, label="/Body/Box", density=1000.0, mass_api=newton.usd.MassAPIValues(mass=2.0)
+    )
+    newton.usd.resolve_mass_properties(
+        builder,
+        [newton.usd.MassInputBody(body=body, label="/Body")],
+        [collider],
+        default_density=builder.default_shape_cfg.density,
+    )
 
 .. _schema_resolvers:
 
