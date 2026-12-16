@@ -52,6 +52,7 @@ class _ProxyEntityMapping:
     destination_local_to_proxy_global: wp.array = field(default=None)
     coupling_forces: wp.array = field(default=None)
     coupling_forces_previous: wp.array = field(default=None)
+    coupling_forces_start: wp.array = field(default=None)
     proxy_qd_before: wp.array = field(default=None)
     mass_scale: float = 1.0
     mode: int = 0
@@ -1080,6 +1081,8 @@ class SolverCoupledProxy(SolverCoupled):
         device = self.model.device
         proxy_count = mapping.proxy_ids_global.shape[0]
         mapping.coupling_forces = wp.zeros(entity_count, dtype=force_dtype, device=device)
+        if self._coupling.correct_source:
+            mapping.coupling_forces_start = wp.empty(proxy_count, dtype=force_dtype, device=device)
         if mapping.proxy_relaxation != 1.0 or int(mapping.proxy_relaxation_mode) == int(_ProxyRelaxationMode.AITKEN):
             mapping.coupling_forces_previous = wp.zeros(proxy_count, dtype=force_dtype, device=device)
         if int(mapping.proxy_relaxation_mode) == int(_ProxyRelaxationMode.AITKEN):
@@ -1366,17 +1369,25 @@ class SolverCoupledProxy(SolverCoupled):
         del state_out
         self._reset_aitken_iteration_state()
         iterations = int(self._coupling.iterations)
-        for k in range(iterations):
-            # Some solvers use state_in arrays as temporary buffers during a
-            # step. Proxy iterations are repeated solves over the same top-level
-            # interval, so relaxation restarts copy the original distributed
-            # input state and only carry harvested feedback buffers forward.
-            if k > 0:
-                self._distribute_state(state_in, dt=dt, iteration_restart=True)
-            self._step_proxy(state_in, control, contacts, dt, iteration_restart=k > 0)
         if self._coupling.correct_source:
-            # Replace the predictor, keeping the destination solve and its feedback.
-            self._step_proxy(state_in, control, contacts, dt, source_only=True)
+            # Relaxation overwrites its own snapshot on every pass. A retry needs
+            # the feedback from before the first pass, even with multiple passes.
+            for proxy in self._proxy_particle_mappings:
+                wp.copy(proxy.coupling_forces_start, proxy.coupling_forces[proxy.proxy_ids_global])
+        try:
+            for k in range(iterations):
+                # Restore inputs used as scratch by sub-solvers, carrying only
+                # harvested feedback forward across relaxation passes.
+                if k > 0:
+                    self._distribute_state(state_in, dt=dt, iteration_restart=True)
+                self._step_proxy(state_in, control, contacts, dt, iteration_restart=k > 0)
+            if self._coupling.correct_source:
+                self._step_proxy(state_in, control, contacts, dt, source_only=True)
+        except Exception:
+            if self._coupling.correct_source:
+                for proxy in self._proxy_particle_mappings:
+                    wp.copy(proxy.coupling_forces[proxy.proxy_ids_global], proxy.coupling_forces_start)
+            raise
 
     def _reset_aitken_iteration_state(self) -> None:
         for proxy in [*self._proxy_mappings, *self._proxy_particle_mappings]:

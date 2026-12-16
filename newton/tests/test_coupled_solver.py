@@ -4509,6 +4509,37 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
         np.testing.assert_allclose(output.particle_qd.numpy()[0], [1.0, 1.3125, 0.0], atol=1.0e-6)
         np.testing.assert_array_equal(state.particle_qd.numpy()[0], np.zeros(3))
 
+    def test_correct_source_retry_preserves_feedback(self):
+        """A failed correction must not change the first predictor on retry."""
+        coupled = SolverCoupledProxy(
+            model=self.model,
+            entries=[
+                SolverCoupled.Entry("src", _ParticleForceRecordingSolver, particles=[0]),
+                SolverCoupled.Entry("dst", _ZeroingProxyParticleHookSolver, particles=[1]),
+            ],
+            coupling=SolverCoupledProxy.Config(
+                proxies=[SolverCoupledProxy.Proxy("src", "dst", particles=[0], proxy_relaxation=0.5)],
+                iterations=2,
+                correct_source=True,
+            ),
+        )
+        source = coupled.solver("src")
+        state, output = self.model.state(), self.model.state()
+        coupled.step(state, output, None, None, dt=0.5)
+        # The first step committed 5.25 N. Fail after two more relaxed updates.
+        step = source.step
+
+        def fail_correction(*args, **kwargs):
+            if len(source.input_particle_f) == 5:
+                raise RuntimeError("source correction failed")
+            step(*args, **kwargs)
+
+        with mock.patch.object(source, "step", side_effect=fail_correction):
+            with self.assertRaisesRegex(RuntimeError, "source correction failed"):
+                coupled.step(state, output, None, None, dt=0.5)
+        coupled.step(state, output, None, None, dt=0.5)
+        np.testing.assert_allclose(source.input_particle_f[-3][0], [0.0, 5.25, 0.0])
+
     def test_correct_source_rejects_unsupported_mappings(self):
         """Only one direction of lagged particle feedback can be replayed."""
         proxy = SolverCoupledProxy.Proxy
