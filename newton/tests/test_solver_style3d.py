@@ -1367,6 +1367,18 @@ def test_soft_contact_linear_system(test, device):
         solver._A_diag.numpy(), solver._A_diag_base.numpy()[:, None, None] * np.eye(3), atol=1e-5
     )
 
+    # With a frozen collider pose, sliding friction and closing damping come from the current body velocity.
+    cloth_solver = newton.solvers.SolverStyle3D(model, config=config)
+    cloth_solver.collision.integrate_with_external_rigid_solver = False
+    contacts.soft_contact_body_vel.zero_()
+    state_in.body_qd.fill_(wp.spatial_vector(1.0, 0.0, 0.2, 0.0, 0.0, 0.0))
+    cloth_solver.step(state_in, state_out, None, contacts, dt)
+    normal = model.soft_contact_ke * (particle_radius + cfg.margin - 0.08)
+    friction = np.sqrt(model.soft_contact_mu * cfg.mu) * normal
+    np.testing.assert_allclose(
+        cloth_solver._rhs.numpy()[0], [friction, 0.0, normal + model.soft_contact_kd * 0.2], atol=5e-5
+    )
+
     body_free_model.soft_contact_ke = model.soft_contact_ke
     body_free_model.soft_contact_kd = model.soft_contact_kd
     body_free_model.soft_contact_mu = model.soft_contact_mu

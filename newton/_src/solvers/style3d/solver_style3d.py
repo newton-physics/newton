@@ -754,6 +754,7 @@ class SolverStyle3D(SolverBase):
                     contacts,
                     state_in.body_q,
                     state_out.body_q,
+                    state_in.body_qd,
                     particle_q,
                     self._rhs[: self._particle_count],
                     self._x_prev[: self._particle_count],
