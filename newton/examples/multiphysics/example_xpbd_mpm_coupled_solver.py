@@ -67,7 +67,7 @@ class Example:
         self.model.soft_contact_kd = 1.0e-2
         self.model.soft_contact_mu = args.xpbd_ground_mu
 
-        mpm_config = SolverImplicitMPM.Config()
+        mpm_config = SolverImplicitMPM.Config(integration_scheme=args.integration_scheme)
         mpm_config.voxel_size = args.voxel_size
         mpm_config.grid_type = "fixed"
         mpm_config.grid_padding = args.grid_padding
@@ -281,6 +281,7 @@ class Example:
     @staticmethod
     def create_parser():
         parser = newton.examples.create_parser()
+        newton.examples.add_mpm_integration_arg(parser)
         newton.examples.add_coupled_view_args(parser)
         parser.add_argument(
             "--proxy-iterations",

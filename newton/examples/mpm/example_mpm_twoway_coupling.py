@@ -122,7 +122,7 @@ class Example:
         self.sand_model = sand_builder.finalize()
 
         # setup mpm solver
-        mpm_options = SolverImplicitMPM.Config()
+        mpm_options = SolverImplicitMPM.Config(integration_scheme=args.integration_scheme)
         mpm_options.voxel_size = voxel_size
         mpm_options.grid_type = "fixed"  # fixed grid so we can graph-capture
         mpm_options.grid_padding = 50
@@ -383,10 +383,15 @@ class Example:
             custom_attributes={"mpm:friction": 0.75},
         )
 
+    @staticmethod
+    def create_parser():
+        parser = newton.examples.create_parser()
+        return newton.examples.add_mpm_integration_arg(parser)
+
 
 if __name__ == "__main__":
     # Parse arguments and initialize viewer
-    viewer, args = newton.examples.init()
+    viewer, args = newton.examples.init(Example.create_parser())
 
     # Create example and run
     newton.examples.run(Example(viewer, args), args)

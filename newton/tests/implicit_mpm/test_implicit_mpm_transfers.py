@@ -40,7 +40,7 @@ def test_massless_particle_advection(test, device):
     flags[2] &= ~int(newton.ParticleFlags.ACTIVE)
     model.particle_flags.assign(flags)
     dt = 1.0 / 128.0
-    for integration in ("pic", "gimp"):
+    for integration in ("pic", "gimp", "cell"):
         with test.subTest(integration=integration):
             config = SolverImplicitMPM.Config(
                 voxel_size=0.1, grid_type="dense", integration_scheme=integration, solver="gs", max_iterations=4

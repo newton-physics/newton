@@ -285,6 +285,28 @@ def integrate_elastic_parameters(
 
 
 @wp.func
+def yield_moment(weights: YieldMomentVec, parameters: YieldParamVec):
+    """Weighted yield parameters, followed by the weight sums that normalize them."""
+    values = YieldMomentVec(1.0)
+    values[:YIELD_PARAM_LENGTH] = parameters
+    return wp.dot(weights, values)
+
+
+@wp.func
+def transformed_yield_weights(value: YieldMomentVec):
+    """Moment weights of a transformed strain mode with test-function value ``value``.
+
+    Shear weights use the magnitude of the mode and viscosity weights its square; the same
+    weights apply to the numerators and the weight sums.
+    """
+    weights = wp.max(value, YieldMomentVec(0.0))
+    weights[2::YIELD_PARAM_LENGTH] = wp.abs(value[2::YIELD_PARAM_LENGTH])
+    viscosity_weights = value[5::YIELD_PARAM_LENGTH]
+    weights[5::YIELD_PARAM_LENGTH] = wp.cw_mul(viscosity_weights, viscosity_weights)
+    return weights
+
+
+@wp.func
 def _yield_moment(
     weights: YieldMomentVec,
     i: int,
@@ -292,9 +314,7 @@ def _yield_moment(
     particle_Jp: wp.array[float],
     dt: float,
 ):
-    parameters = YieldMomentVec(1.0)
-    parameters[:YIELD_PARAM_LENGTH] = get_yield_parameters(i, material_parameters, particle_Jp[i], dt)
-    return wp.dot(weights, parameters)
+    return yield_moment(weights, get_yield_parameters(i, material_parameters, particle_Jp[i], dt))
 
 
 @fem.integrand
@@ -330,12 +350,7 @@ def integrate_transformed_yield_parameters(
     # Discontinuous nodes are numbered by cell, so the local index selects the test node's mode.
     mode = fem.node_index(u, s) % fem.node_count(u, s)
     # Nodal test functions are one at their own node, giving the test component's direction.
-    value = u(fem.at_node(u, s)) * modes(s)[mode]
-    weights = wp.max(value, YieldMomentVec(0.0))
-    # Apply the same shear/viscosity weights to numerators and weight sums.
-    weights[2::YIELD_PARAM_LENGTH] = wp.abs(value[2::YIELD_PARAM_LENGTH])
-    viscosity_weights = value[5::YIELD_PARAM_LENGTH]
-    weights[5::YIELD_PARAM_LENGTH] = wp.cw_mul(viscosity_weights, viscosity_weights)
+    weights = transformed_yield_weights(u(fem.at_node(u, s)) * modes(s)[mode])
     return _yield_moment(weights, s.qp_index, material_parameters, particle_Jp, dt) * inv_cell_volume
 
 
@@ -426,6 +441,55 @@ def prepare_particle_advection(
     grad[i] = grad_prev[i]
 
 
+@wp.func
+def update_particle_history(
+    p: int,
+    dt: float,
+    kinematic_elastic_strain: bool,
+    enable_compliance: bool,
+    material_parameters: MaterialParameters,
+    elastic_strain_prev: wp.mat33,
+    particle_Jp_prev: float,
+    elastic_strain_delta: wp.mat33,
+    plastic_strain_delta: wp.mat33,
+    stress: wp.mat33,
+    velocity_gradient: wp.mat33,
+):
+    """Update the plastic volume ratio, projected stress, and elastic deformation gradient of particle ``p``.
+
+    The quadrature samples the solver fields and accumulates the results. With
+    ``kinematic_elastic_strain``, the elastic strain follows the full velocity gradient
+    increment less the plastic strain increment; otherwise it follows the solved elastic
+    strain increment plus the spin of the velocity gradient.
+    """
+    p_rate = wp.trace(plastic_strain_delta)
+    delta_Jp = wp.exp(
+        p_rate * wp.where(p_rate < 0.0, material_parameters.hardening_rate[p], material_parameters.softening_rate[p])
+    )
+    particle_Jp_new = particle_Jp_prev * wp.clamp(delta_Jp, MIN_JP_DELTA, MAX_JP_DELTA)
+
+    compliance, _poisson, _damping = extract_elastic_parameters(get_elastic_parameters(p, material_parameters))
+    # Without compliance, every particle keeps the rigid elastic strain
+    compliance = wp.where(enable_compliance, compliance, 0.0)
+
+    yield_parameters_vec = get_yield_parameters(p, material_parameters, particle_Jp_new, dt)
+    stress_0 = fem.SymmetricTensorMapper.value_to_dof_3d(stress)
+    particle_stress_new = fem.SymmetricTensorMapper.dof_to_value_3d(project_stress(stress_0, yield_parameters_vec))
+
+    if kinematic_elastic_strain:
+        # The particle's own strain increment, minus the plastic part, including strain the basis cannot represent
+        strain_delta = dt * velocity_gradient - plastic_strain_delta
+    else:
+        # The skew-symmetric part of the velocity gradient is a linearized approximation of the
+        # finite rotation increment, as in the standard deformation gradient update.
+        skew = 0.5 * dt * (velocity_gradient - wp.transpose(velocity_gradient))
+        strain_delta = elastic_strain_delta + skew
+
+    elastic_strain_new = elastic_strain_prev + strain_delta @ elastic_strain_prev
+    elastic_strain_new = project_particle_strain(elastic_strain_new, elastic_strain_prev, compliance)
+    return elastic_strain_new, particle_Jp_new, particle_stress_new
+
+
 @fem.integrand
 def advect_particles(
     s: fem.Sample,
@@ -479,41 +543,19 @@ def update_particle_strains(
     if not particle_receives_grid_update(s.qp_index, particle_flags, particle_density):
         return
 
-    # plastic strain
-    p_strain_delta = plastic_strain_delta(s)
-    p_rate = wp.trace(p_strain_delta)
-
-    delta_Jp = wp.exp(
-        p_rate
-        * wp.where(
-            p_rate < 0.0, material_parameters.hardening_rate[s.qp_index], material_parameters.softening_rate[s.qp_index]
-        )
+    elastic_strain_new, particle_Jp_new, particle_stress_new = update_particle_history(
+        s.qp_index,
+        dt,
+        kinematic_elastic_strain,
+        enable_compliance,
+        material_parameters,
+        elastic_strain_prev[s.qp_index],
+        particle_Jp_prev[s.qp_index],
+        elastic_strain_delta(s),
+        plastic_strain_delta(s),
+        stress(s),
+        fem.grad(grid_vel, s),
     )
-    particle_Jp_new = particle_Jp_prev[s.qp_index] * wp.clamp(delta_Jp, MIN_JP_DELTA, MAX_JP_DELTA)
-
-    elastic_parameters_vec = get_elastic_parameters(s.qp_index, material_parameters)
-    compliance, _poisson, _damping = extract_elastic_parameters(elastic_parameters_vec)
-    # Without compliance, every particle keeps the rigid elastic strain
-    compliance = wp.where(enable_compliance, compliance, 0.0)
-
-    yield_parameters_vec = get_yield_parameters(s.qp_index, material_parameters, particle_Jp_new, dt)
-    stress_0 = fem.SymmetricTensorMapper.value_to_dof_3d(stress(s))
-    particle_stress_new = fem.SymmetricTensorMapper.dof_to_value_3d(project_stress(stress_0, yield_parameters_vec))
-
-    # elastic strain
-    prev_strain = elastic_strain_prev[s.qp_index]
-    vel_grad = fem.grad(grid_vel, s)
-    if kinematic_elastic_strain:
-        # The particle's own strain increment, minus the plastic part, including strain the basis cannot represent
-        strain_delta = dt * vel_grad - p_strain_delta
-    else:
-        skew = 0.5 * dt * (vel_grad - wp.transpose(vel_grad))
-        strain_delta = elastic_strain_delta(s) + skew
-
-    # The skew-symmetric part of the velocity gradient is used as a linearized
-    # approximation of the finite rotation increment (matches standard deformation gradient update).
-    elastic_strain_new = prev_strain + strain_delta @ prev_strain
-    elastic_strain_new = project_particle_strain(elastic_strain_new, prev_strain, compliance)
 
     gimp_weight = s.qp_weight * fem.measure(domain, s) / particle_volume[s.qp_index]
     wp.atomic_add(particle_Jp, s.qp_index, gimp_weight * particle_Jp_new)
@@ -1780,6 +1822,20 @@ def integrate_gimp_point_stress(
         ):
             value = point_stress[p, k]
     return wp.ddot(tau(s), value) * inv_cell_volume
+
+
+@wp.kernel
+def index_strain_cell_colors(
+    color_offsets: wp.array[int],
+    color_blocks: wp.array2d[int],
+    nodes_per_cell: int,
+    cell_colors: wp.array[int],
+):
+    """Invert the strain block ordering, skipping empty blocks in sparse grid capacity."""
+    b = wp.tid()
+    if b < color_offsets[color_offsets.shape[0] - 1] and color_blocks[0, b] < color_blocks[1, b]:
+        cell = color_blocks[0, b] // nodes_per_cell
+        cell_colors[cell] = wp.lower_bound(color_offsets, b + 1) - 1
 
 
 def make_contact_group_keys_kernel(

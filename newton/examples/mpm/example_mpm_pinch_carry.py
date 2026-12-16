@@ -3,9 +3,10 @@
 
 """Grab, lift, carry, and release a procedural soft cube or sphere.
 
-GIMP uses Q1 velocity, P1d strain, and pic27 contacts by default. Two kinematic
-pads close, lift the object 50 mm, carry it 100 mm, then lower it to the ground
-before opening. Test mode checks grip retention and release on the ground.
+The example uses cell integration with Q1 velocity, P0 strain, and pic27 contacts
+by default. Two kinematic pads close, lift the object 50 mm, carry it 100 mm,
+then lower it to the ground before opening. Test mode checks grip retention
+and release on the ground.
 Uses four substeps with up to 50 solver iterations each. No external assets are required.
 
 Run ``--viewer null --num-frames 480 --test`` for the full eight-second
@@ -154,7 +155,7 @@ class Example:
         config.grid_type = "sparse"
         config.grid_padding = 0
         config.max_active_cell_count = args.max_active_cells
-        config.strain_basis = args.strain_basis
+        config.strain_basis = args.strain_basis or ("P0" if args.integration_scheme == "cell" else "P1d")
         config.transfer_scheme = args.transfer_scheme
         config.integration_scheme = args.integration_scheme
         config.max_iterations = args.max_iterations
@@ -379,7 +380,7 @@ class Example:
         parser.add_argument("--no-graph", action="store_true", help="Run substeps without CUDA graph capture.")
         parser.add_argument("--gravity", type=float, default=-9.81, help="Vertical gravity [m/s^2].")
         parser.add_argument("--transfer-scheme", choices=["apic", "pic"], default="apic")
-        parser.add_argument("--integration-scheme", choices=["pic", "gimp"], default="gimp")
+        newton.examples.add_mpm_integration_arg(parser, default="cell")
         parser.add_argument("--pad-lookahead", action="store_true", help="Pose pads at the end of each step.")
         parser.add_argument("--collider-velocity-mode", choices=["forward", "backward"], default="forward")
         parser.add_argument("--pad-adhesion", type=float, default=0.0, help="Pad adhesion [Pa].")
@@ -391,7 +392,7 @@ class Example:
         parser.add_argument("--yield-pressure-ratio", type=float, default=5.0)
         parser.add_argument("--voxel-size", "-dx", type=float, default=0.0, help="0 picks twice the particles spacing.")
         parser.add_argument("--max-active-cells", type=int, default=4096)
-        parser.add_argument("--strain-basis", "-sb", type=str, default="P1d")
+        parser.add_argument("--strain-basis", "-sb", help="Default strain basis is P0 for cell and P1d otherwise.")
         parser.add_argument("--collider-basis", type=str, default="pic27")
         parser.add_argument("--max-iterations", "-it", type=int, default=50)
         parser.add_argument("--tolerance", "-tol", type=float, default=1.0e-5)
