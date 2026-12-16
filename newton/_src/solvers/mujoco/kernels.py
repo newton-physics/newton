@@ -883,12 +883,14 @@ def convert_newton_contacts_to_mjwarp_kernel(
         rolling = wp.max(MJ_MINMU, resolved_friction[2])
         friction = vec5(sliding, sliding, torsional, rolling, rolling)
 
-        # Use the unclamped coefficients to distinguish zero from small positive friction.
-        # A pyramid built from zero friction would reduce the normal gain by mu^2 and leave
-        # the contact sinking at a near-constant speed.
-        if condim > 1 and resolved_friction[0] * friction_scale <= 0.0:
-            if (condim < 4 or resolved_friction[1] <= 0.0) and (condim < 6 or resolved_friction[2] <= 0.0):
-                condim = 1
+        # Drop only trailing rows using the unclamped coefficients. Positive rolling
+        # needs condim 6 even without torsion. The pyramid gain uses the final condim.
+        if condim == 6 and resolved_friction[2] <= 0.0:
+            condim = 4
+        if condim == 4 and resolved_friction[1] <= 0.0:
+            condim = 3
+        if condim == 3 and resolved_friction[0] * friction_scale <= 0.0:
+            condim = 1
         if shape_material_kf and is_elliptic:
             kf1 = shape_material_kf[shape_a]
             kf2 = shape_material_kf[shape_b]
