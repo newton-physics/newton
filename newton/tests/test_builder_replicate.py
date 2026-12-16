@@ -688,7 +688,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         # Copied fixed roots should avoid existing planes but still collide with their own explicitly unfiltered plane.
         source = ModelBuilder()
         root = source.add_link()
-        source.add_joint_fixed(-1, root)
+        source.add_articulation([source.add_joint_fixed(-1, root)])
         source.add_shape_sphere(root, radius=0.1)
         source.add_ground_plane()
         source.shape_collision_filter_pairs.clear()  # Keep this copy's own root and plane colliding.
@@ -731,7 +731,7 @@ class TestModelBuilderReplicate(unittest.TestCase):
         source.end_world()
         source.begin_world()
         root = source.add_link()
-        source.add_joint_revolute(-1, root, collision_filter_parent=True)
+        source.add_articulation([source.add_joint_revolute(-1, root, collision_filter_parent=True)])
         source.add_shape_sphere(root, radius=0.1)
         source.add_shape_sphere(root, radius=0.1, cfg=ModelBuilder.ShapeConfig(collision_filter_parent=False))
         source.end_world()
