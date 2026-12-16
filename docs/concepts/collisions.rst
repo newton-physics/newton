@@ -2789,7 +2789,7 @@ what it costs.
    contact set differs from the non-deterministic default.
 
 Reusing stationary contacts
---------------------------
+---------------------------
 
 For a large scene with many resting objects, try
 ``CollisionPipeline(model, broad_phase="tree", reuse_stationary_contacts=True)``.
