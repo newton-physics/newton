@@ -380,6 +380,15 @@ class TestSolverScheduling(unittest.TestCase):
             np.testing.assert_array_equal(order, np.argsort(expected, kind="stable"))
             np.testing.assert_array_equal(np.diff(offsets), np.bincount(expected, minlength=n + 1))
 
+        # Stop partway down the path. Unmatched neighbors must share the
+        # overflow segment, never a regular color with disjoint endpoints.
+        g.build(*arrays, *outputs, compact=True, max_rounds=40)
+        colors, _, _, offsets, order = [a.numpy() for a in outputs]
+        np.testing.assert_array_equal(colors[:40], ids[:40] % 2)
+        np.testing.assert_array_equal(colors[40:], n)
+        np.testing.assert_array_equal(offsets[-2:], [40, n])
+        np.testing.assert_array_equal(order[40:], ids[40:])
+
         # Both endpoints can contribute different forbidden colors. Check a
         # graph with a read-only endpoint and more than one simultaneous winner.
         rng = np.random.default_rng(7)

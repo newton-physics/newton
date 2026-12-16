@@ -69,12 +69,14 @@ For dense stacks, try the experimental ``propagation_color_order="compact"``
 to move independent pairs into earlier colors. On a single CUDA world
 with grouped free-body contacts, ``propagation_color_order="split"``
 processes nine compact colors in sequence and the remaining pairs in
-parallel. Each body divides its mass among those remaining pairs. Atomic
-velocity updates can change results between runs. Check stack drift and
-settling at your target iteration count. Deterministic solves, articulated
-response, standalone joints, island scheduling, compliance and temporal
-iterations retain compact ordering. Both options use the ordinary contact
-order outside grouped CUDA scheduling.
+parallel. Matching stops after 48 rounds. Pairs still waiting at that
+point join the parallel solve, even if a later round could have placed
+them in an earlier color. Each body divides its mass among the parallel
+pairs touching it. Atomic velocity updates can change results between
+runs. Check stack drift and settling at your target iteration count.
+Deterministic solves, articulated response, standalone joints, island
+scheduling, compliance and temporal iterations retain compact ordering.
+Both options use the ordinary contact order outside grouped CUDA scheduling.
 
 For a large stack of compound bodies, try the experimental
 ``parallel_contact_rows=True`` with ``solve_mode="colored"``,

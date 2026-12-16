@@ -67,7 +67,7 @@ def _match(
     masks: wp.array[int],
     histogram: wp.array[int],
     c: int,
-    cap: int,
+    last_round: bool,
     ids: wp.array[int],
     widths: wp.array[int],
     longest: bool,
@@ -89,7 +89,8 @@ def _match(
         a = left[u]
         b = right[u]
         win = (a < 0 or best[a] == ticket) and (b < 0 or best[b] == ticket)
-        if win or c == cap - 1:
+        if win or last_round:
+            cap = counts.shape[0] - 2
             color = wp.where(win, c, cap)
             if masks:
                 # Only winners access masks. They have disjoint writable endpoints,
@@ -424,7 +425,22 @@ class GridColoring:
         else:
             launch(first)
 
-    def build(self, n, ids, left, right, widths, colors, slots, starts, offsets, ordered_ids, *, compact=False):
+    def build(
+        self,
+        n,
+        ids,
+        left,
+        right,
+        widths,
+        colors,
+        slots,
+        starts,
+        offsets,
+        ordered_ids,
+        *,
+        compact=False,
+        max_rounds=None,
+    ):
         """Pack work and return the row offset for each original item in slots.
 
         Pair grouping consumes the input arrays. It requires IDs below capacity,
@@ -432,7 +448,12 @@ class GridColoring:
         indexes pairs, with members ordered by their original ID within a pair.
         With compact=True, winners reuse the lowest available color among
         the first 31. This can reorder dependent work across rounds.
+        For compact schedules, max_rounds sends unmatched items to the overflow
+        segment. The number of color offsets stays fixed.
         """
+        rounds = self.colors if max_rounds is None else min(self.colors, max_rounds)
+        if max_rounds is not None and (not compact or rounds < 1):
+            raise ValueError("max_rounds requires compact coloring and a positive round limit")
         if self.group_pairs:
             self.groups.zero_()
             self.keys[: self.capacity].fill_(9223372036854775807)
@@ -492,7 +513,7 @@ class GridColoring:
                         self.masks if compact else None,
                         self.histogram if compact else None,
                         c,
-                        self.colors,
+                        c == rounds - 1,
                         ids,
                         widths,
                         self.longest,
@@ -514,17 +535,17 @@ class GridColoring:
         # A small number of colors handles most pair graphs. Skip the remaining
         # launches on device when the queue empties. Outside a Warp capture,
         # capture_if would instead synchronize the host.
-        if self.colors > 16 and self._conditional():
+        if rounds > 16 and self._conditional():
             match_range(0, 16)
             start = 16
-            while start < self.colors:
+            while start < rounds:
                 # Limit unused full-capacity passes on dense graphs without adding
                 # conditional nodes for every round of a high-degree tail.
-                stop = min(2 * start, start + 32, self.colors) if start < 128 else self.colors
+                stop = min(2 * start, start + 32, rounds) if start < 128 else rounds
                 wp.capture_if(self.counts[start : start + 1], on_true=functools.partial(match_range, start, stop))
                 start = stop
         else:
-            match_range(0, self.colors)
+            match_range(0, rounds)
         if compact:
             wp.utils.array_scan(self.histogram, offsets, inclusive=False)
         if not compact or self.wide_tail is not None:
