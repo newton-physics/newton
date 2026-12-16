@@ -1298,6 +1298,23 @@ def test_surface_velocity_leaves_the_normal_response_alone(test, device):
     test.assertAlmostEqual(vx, 0.5, delta=5.0e-3)
 
 
+def test_surface_velocity_normal_target(test, device):
+    """Include the belt's normal motion in the impact speed and the separating velocity."""
+    for articulated, response in ((False, "immediate"), (True, "immediate"), (True, "propagation")):
+        with test.subTest(articulated=articulated, response=response):
+            belt, _, box, step = _surface_belt(
+                device,
+                articulated=articulated,
+                gap=0.005,
+                contact_surface_normal_velocity=True,
+                restitution=0.5,
+                restitution_velocity_threshold=0.1,
+                **_response_options(response),
+            )
+            belt.mesh.velocities.fill_(wp.vec3(0.0, 0.0, 0.5))
+            test.assertAlmostEqual(step(1).body_qd.numpy()[box, 2], 0.75, delta=0.02)
+
+
 def test_surface_velocity_of_a_body_variant_mesh_drives_the_body(test, device):
     """Verify that a free box whose surface-velocity mesh is selected as a body variant after construction drives itself."""
     meshes = [newton.Mesh.create_box(0.1, 0.1, 0.05, compute_inertia=False) for _ in range(2)]
@@ -1340,6 +1357,7 @@ for _fn in (
     test_surface_velocity_anchor_history_follows_a_timestep_change,
     test_surface_velocity_wakes_a_sleeping_box,
     test_surface_velocity_leaves_the_normal_response_alone,
+    test_surface_velocity_normal_target,
     test_surface_velocity_of_a_body_variant_mesh_drives_the_body,
 ):
     add_function_test(TestSteelSurfaceVelocity, _fn.__name__, _fn, devices=cuda_devices)

@@ -2322,6 +2322,7 @@ class SolverSteel(SolverBase, CouplingInterface):
     contact_friction_scale = _ConstructionOption()
     contact_friction_position_iterations = _ConstructionOption()
     contact_friction_gap_max = _FrictionGapOption()
+    contact_surface_normal_velocity = _ConstructionOption()
     contact_shared_anchor = _ConstructionOption()
     contact_friction_shared_anchor = _ConstructionOption()
     contact_torsion_device = _ConstructionOption()
@@ -2548,6 +2549,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         contact_friction_scale: float = 1.0,
         contact_friction_position_iterations: int = -1,
         contact_friction_gap_max: float | None = None,
+        contact_surface_normal_velocity: bool = False,
         contact_shared_anchor: bool = False,
         contact_friction_shared_anchor: bool = False,
         contact_torsion_device: bool = False,
@@ -3003,6 +3005,10 @@ class SolverSteel(SolverBase, CouplingInterface):
                 finite or ``-inf`` value requires a new solver. With patch friction, a contact
                 separated by more than 1% of the smaller body's radius never holds a friction
                 anchor when another contact of its friction region touches, whatever this limit.
+            contact_surface_normal_velocity: Include mesh surface motion in normal contact and
+                restitution targets. Useful when a moving belt crosses triangle seams where
+                the contact normal tilts away from the belt normal. By default only friction
+                rows use surface motion.
             contact_shared_anchor: Apply every contact row at the midpoint of the two witness
                 points instead of at each body's own witness point, as PhysX applies a contact at
                 one point. ``phi`` still comes from the witness points. Friction patch rows keep
@@ -3477,6 +3483,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         if self._contact_friction_position_iterations >= 0 and self._contact_warmstart:
             raise NotImplementedError("contact_friction_position_iterations >= 0 requires contact_warmstart=False")
         self._profile_timer = None
+        self._contact_surface_normal_velocity = bool(contact_surface_normal_velocity)
         self._contact_shared_anchor = bool(contact_shared_anchor)
         self._contact_friction_shared_anchor = bool(contact_friction_shared_anchor)
         self._contact_anchor_args = (int(self._contact_shared_anchor), int(self._contact_friction_shared_anchor))
@@ -12009,6 +12016,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                     state_in.body_q,
                     state_aug._body_v_s,
                     contacts.rigid_contact_surface_velocity,
+                    self._contact_surface_normal_velocity,
                     self._prescribed_articulation,
                     self._articulation_origin,
                     self._shape_mu,
@@ -12168,6 +12176,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         state_in.body_q,
                         state_aug._body_v_s,
                         contacts.rigid_contact_surface_velocity,
+                        self._contact_surface_normal_velocity,
                         self._prescribed_articulation,
                         int(self._has_contact_target_velocity),
                         self._shape_mu,
@@ -13653,6 +13662,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.body_com,
                 state_aug._body_v_s,
                 contacts.rigid_contact_surface_velocity,
+                self._contact_surface_normal_velocity,
                 self._prescribed_articulation,
                 self._articulation_origin,
                 self._shape_mu,

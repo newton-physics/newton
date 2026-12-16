@@ -205,6 +205,15 @@ rows, friction in every sweep and no contact torsion. Set
 ``propagation_same_articulation_rows=True`` for multi-link trees.
 One iteration keeps the ordinary solve. The default is off.
 
+Moving surfaces
+~~~~~~~~~~~~~~~
+
+By default, mesh surface velocities drive friction only. On a conveyor, a
+contact at a triangle edge can have a tilted normal even when the belt is
+flat. Set ``contact_surface_normal_velocity=True`` to measure approach and
+rebound relative to the moving surface along that normal too. This changes
+the velocity targets without moving the collision geometry.
+
 Speculative contacts
 ~~~~~~~~~~~~~~~~~~~~
 
