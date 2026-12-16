@@ -1970,6 +1970,19 @@ def test_affine_world_welds(test, device):
     with test.subTest(case="released root"):
         np.testing.assert_allclose(state.body_qd.numpy()[:, 0], 0.5, atol=0.02)
 
+    with test.subTest(case="kinematic parent"):
+        # The parent's prescribed pose takes precedence over the world weld.
+        model.joint_enabled.fill_(True)
+        flags = model.body_flags.numpy().copy()
+        flags[parent] = int(newton.BodyFlags.KINEMATIC)
+        model.body_flags.assign(flags)
+        poses = state.body_q.numpy().copy()
+        poses[:, 0] = [0.0, 0.5]
+        state.body_q.assign(poses)
+        state.body_qd.zero_()
+        solver.step(state, out, None, None, dt)
+        np.testing.assert_allclose(out.body_q.numpy()[:, 0], [0.0, 0.5], atol=1e-6)
+
 
 def test_affine_joint_updates(test, device):
     """Keep joint mass and anchor data current across steps and CUDA graph replays."""

@@ -101,7 +101,9 @@ coordinates. The solver advances ``body_q`` and ``body_qd``. Call
 controller or diagnostic.
 
 - FIXED joints and D6 joints with no free axes weld two bodies together.
-  Enabled welds to the world also fix their welded descendants.
+  Enabled welds to the world fix dynamic descendants along the weld chain.
+  A kinematic body stops this propagation. Its prescribed motion drives
+  downstream welds, so their children can move relative to the world.
 - BALL joints keep their anchors coincident. REVOLUTE joints additionally
   align their axes while allowing rotation about the hinge.
 - PRISMATIC joints allow translation along their axis. D6 joints support up

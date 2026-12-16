@@ -85,7 +85,8 @@ class SolverStyle3D(SolverBase):
     Affine bodies use one point pair per enabled ball joint and two per revolute joint.
     Each enabled prismatic joint uses four point-segment constraints on two parallel lines.
     Segment bounds follow the model's prismatic limits, including one-sided and unlimited travel.
-    World-fixed chains are inactive; other fixed joints use three non-collinear point pairs.
+    World welds fix dynamic descendants up to the first kinematic body.
+    Other fixed joints use three non-collinear point pairs.
     D6 joints constrain locked translation and rotation independently; zero-DOF D6 joints
     behave as fixed joints. Revolute and D6 coordinate limits and distance-joint
     intervals activate normal-only penalties outside their bounds. Prismatic, revolute, and D6 joints
