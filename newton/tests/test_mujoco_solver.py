@@ -2921,7 +2921,7 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         box = builder.add_body(xform=wp.transform((0.0, 0.0, 0.6), wp.quat_identity()))
         builder.add_shape_box(box, hx=0.1, hy=0.1, hz=0.1)
         model = builder.finalize()
-        solver = SolverMuJoCo(model, enable_sleeping=True, njmax=100, nconmax=20)
+        solver = SolverMuJoCo(model, enable_sleeping=True, njmax=100, nconmax=20, kinematic_root_mode="weld")
 
         state_0, state_1, control = model.state(), model.state(), model.control()
         dt, z = 0.002, 0.45
