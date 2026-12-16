@@ -22,8 +22,6 @@ to the factorization buffer ``L``. They are exposed as read-only properties
 for debugging/introspection.
 """
 
-from __future__ import annotations
-
 import math
 from collections.abc import Callable
 from typing import Any
