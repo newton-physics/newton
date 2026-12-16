@@ -3096,6 +3096,15 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                     self.assertEqual((welded.mj_model.nv, welded.mj_model.neq, welded.mj_model.nmocap), (12, 1, 0))
                 solver = SolverMuJoCo(model, kinematic_root_mode="mocap", **options)
                 self.assertEqual((solver.mj_model.nv, solver.mj_model.neq, solver.mj_model.nmocap), (6, 0, 1))
+        # A massless root is a mocap body in either mode, but "mocap" gives its contacts its velocity, so omitting the
+        # mode warns too, unless contacts are disabled.
+        massless = self._kinematic_platform_builder(platform_density=0.0)[0].finalize()
+        with self.assertWarnsRegex(NewtonDeprecationWarning, r"1 kinematic root\(s\)"):
+            SolverMuJoCo(massless)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", NewtonDeprecationWarning)
+            SolverMuJoCo(massless, kinematic_root_mode="weld")
+            SolverMuJoCo(massless, disable_contacts=True)
         with self.assertRaisesRegex(ValueError, "kinematic_root_mode must be"):
             SolverMuJoCo(model, kinematic_root_mode="armature")
 

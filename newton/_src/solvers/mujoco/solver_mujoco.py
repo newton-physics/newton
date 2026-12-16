@@ -4948,8 +4948,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
                 .. deprecated:: 1.10
                     Omitting the argument is deprecated for a model with kinematic roots that
-                    ``"mocap"`` exports differently: the default will change to ``"mocap"``. Pass
-                    ``"weld"`` to keep their welds.
+                    ``"mocap"`` changes: roots with mass, which it exports without a weld, and, unless
+                    contacts are disabled, massless roots, whose contacts it gives the root's velocity. The
+                    default will change to ``"mocap"``; pass ``"weld"`` to keep the current behavior.
             run_qacc_smooth: If ``False`` (default), MuJoCo Warp starts its Newton solver from the
                 previous step's acceleration and skips the unconstrained acceleration ``qacc_smooth``
                 and the factorization of the inertia matrix, which makes the step faster. Both are
@@ -4971,6 +4972,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             raise ValueError(f"kinematic_root_mode must be 'weld' or 'mocap', got {kinematic_root_mode!r}.")
         self._kinematic_root_mode = kinematic_root_mode or "weld"
         self._kinematic_root_mode_omitted = kinematic_root_mode is None
+        self._mocap_default_welded_roots = 0
+        self._mocap_default_mocap_roots = 0
         if use_speculative_contacts and use_mujoco_contacts:
             raise ValueError("use_speculative_contacts=True requires Newton contacts on the MuJoCo Warp backend.")
         self._use_speculative_contacts = use_speculative_contacts
@@ -5405,6 +5408,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._contact_unlimited_solref = wp.zeros(map_size, dtype=wp.vec2, device=self.device)
             if not use_mujoco_cpu:
                 self._init_hydroelastic_patch_response(map_size)
+        if self._kinematic_root_mode_omitted:
+            # The roots the coming "mocap" default changes: roots with mass that lose their weld and, with contacts,
+            # mocap roots whose contacts it gives the root's velocity.
+            changed = self._mocap_default_welded_roots + (0 if disable_contacts else self._mocap_default_mocap_roots)
+            if changed:
+                warn_deprecation(
+                    f"SolverMuJoCo was created without kinematic_root_mode, which is deprecated in Newton 1.10: the "
+                    f"default will change from 'weld' to 'mocap', which changes {changed} kinematic root(s) in this "
+                    "model. It exports kinematic roots with mass as MuJoCo mocap bodies without welds, and gives the "
+                    "contacts of mocap roots their velocity. Pass kinematic_root_mode='weld' to keep the current "
+                    "behavior, or 'mocap' to adopt the new default."
+                )
         if kinematic_root_mode == "mocap" and not disable_contacts and np.any(self._kinematic_mocap_root_bodies):
             # MuJoCo holds no velocity for a mocap body; contact friction takes it from this twist.
             self._mocap_twist = wp.zeros(
@@ -9303,23 +9318,17 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ):
                     coupled[parent % template_bodies] = True
             mocap_mode_root &= ~coupled
-        if self._kinematic_root_mode == "weld" and mocap_mode_root.any():
-            # The roots "mocap" would export differently: movable roots with mass, which "weld" welds.
-            changed = {
+        if self._kinematic_root_mode == "weld":
+            # Movable kinematic roots: "mocap" exports those with mass without a weld, and gives the contacts of the
+            # massless ones, mocap bodies in either mode, the root's velocity.
+            movable_roots = {
                 int(joint_child[j]) % template_bodies
                 for j in joints_with_bodies
-                if int(joint_parent[j]) == -1
-                and joint_dof_dim[j][0] + joint_dof_dim[j][1] > 0
-                and mocap_mode_root[int(joint_child[j]) % template_bodies]
-                and not body_massless[int(joint_child[j]) % template_bodies]
+                if int(joint_parent[j]) == -1 and joint_dof_dim[j][0] + joint_dof_dim[j][1] > 0
             }
-            if changed:
-                warn_deprecation(
-                    f"SolverMuJoCo holds {len(changed)} kinematic root(s) with welds because kinematic_root_mode was "
-                    "omitted, which is deprecated in Newton 1.10: the default will change to 'mocap'. Pass "
-                    "kinematic_root_mode='weld' to keep the welds, or 'mocap' to export these roots as MuJoCo mocap "
-                    "bodies."
-                )
+            massless = {b for b in movable_roots if body_kinematic[b] and body_massless[b]}
+            self._mocap_default_welded_roots = sum(bool(mocap_mode_root[b]) for b in movable_roots - massless)
+            self._mocap_default_mocap_roots = len(massless)
             mocap_mode_root[:] = False
         kinematic_mocap_root_joints = []
         for j in joints_with_bodies:
