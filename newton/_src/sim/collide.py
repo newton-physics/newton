@@ -3575,15 +3575,19 @@ class CollisionPipeline:
     ):
         """Run the collision pipeline using NarrowPhase.
 
-        Safe to call inside a :class:`wp.Tape` context.  The non-differentiable
-        broad-phase and narrow-phase kernels are launched with tape recording
-        hardcoded ``record_tape=False`` internally.  The differentiable
-        soft-contact generation kernels are recorded on the tape so that
-        gradients flow through ``state.body_q`` and ``state.particle_q``.
-        With ``enable_rigid_soft_full_surface_contact``, the SDF edge and
-        face kernels are differentiable and recorded only when
-        ``requires_grad`` is true; otherwise forward-only variants run with
-        ``record_tape=False``.
+        Safe to call inside a :class:`wp.Tape` context. The tape records
+        particle-shape contact generation so gradients can flow through
+        ``state.body_q`` and ``state.particle_q``.
+
+        With ``enable_rigid_soft_full_surface_contact``, SDF edge and face
+        detection and heightfield face detection run off the tape even
+        when ``requires_grad=True``. Their contact points, barycentric weights
+        and normals are fixed during the backward pass. To differentiate
+        the contact gap, evaluate it on the tape using those fixed values
+        and the live particle positions. Each vertex then contributes its
+        barycentric weight times the contact normal to the gap gradient.
+
+        The rigid broad and narrow phases run off the tape.
         Call :func:`newton.eval_rigid_contact_kinematics` after collision
         detection for differentiable rigid-contact quantities.
 
