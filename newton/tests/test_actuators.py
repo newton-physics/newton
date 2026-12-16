@@ -3488,7 +3488,9 @@ class TestAddActuatorChecks(unittest.TestCase):
             )
 
         out_of_range = newton.ModelBuilder()
-        out_of_range.add_joint_revolute(parent=-1, child=out_of_range.add_link(), axis=newton.Axis.Z)
+        out_of_range.add_articulation(
+            [out_of_range.add_joint_revolute(parent=-1, child=out_of_range.add_link(), axis=newton.Axis.Z)]
+        )
         out_of_range.add_actuator(ActuatorControlPD, index=5, kp=1.0)
         with self.assertRaisesRegex(ValueError, "index 5 is out of range"):
             out_of_range.finalize()

@@ -169,7 +169,7 @@ def test_featherstone_mimic_reduction(test, device):
             builder.set_joint_mimic(joints[1], joints[0], coeffs=(0.1, -0.5))
             builder.set_joint_mimic(joints[2], joints[0], coeffs=(0.0, 2.0))
     builder.joint_armature = np.linspace(0.1, 0.3, builder.joint_dof_count).tolist()
-    model = builder.finalize(device=device)
+    model = builder.finalize(device=device, skip_validation_joints=True)
     state_in, state_out = model.state(), model.state()
     newton.eval_mimic(model, state_in)
     newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
