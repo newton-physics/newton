@@ -4,14 +4,17 @@
 import warp as wp
 
 from ...geometry import ParticleFlags
+from ...geometry.heightfield_recovery import HEIGHTFIELD_RECOVERY_SPEED
+from ...geometry.materials import MaterialPairProperties, material_pair_value
 from ...geometry.sdf_planar_recovery import MeshRecoveryData, active_recovery_contact, recovery_step_depth
+from ...geometry.types import GeoType
 from ...math import (
     vec_abs,
     vec_max,
     vec_min,
     velocity_at_point,
 )
-from ...sim import BodyFlags, JointType, Model, ShapeFrictionMode
+from ...sim import BodyFlags, JointType, ShapeFrictionMode
 from ...sim.articulation import eval_angular_coordinates
 from ...sim.contacts import contact_surface_point, contact_surface_separation
 from ...sim.enums import FRICTION_ROLLING_BIT, FRICTION_SLIDING_BIT, FRICTION_TORSIONAL_BIT
@@ -250,7 +253,7 @@ def solve_particle_shape_contacts(
 
 @wp.kernel
 def solve_particle_particle_contacts(
-    grid: wp.uint64,
+    grid: wp.handle,
     particle_x: wp.array[wp.vec3],
     particle_v: wp.array[wp.vec3],
     particle_invmass: wp.array[float],
@@ -444,8 +447,9 @@ def bending_constraint(
     n2_length = wp.length(n2)
     e_length = wp.length(e)
 
-    # Check for degenerate cases
-    if n1_length < eps or n2_length < eps or e_length < eps:
+    # Compare triangle heights to the shared edge, independently of mesh scale.
+    area_eps = eps * e_length * e_length
+    if n1_length < area_eps or n2_length < area_eps or e_length < eps:
         return
 
     n1_hat = n1 / n1_length
@@ -458,10 +462,13 @@ def bending_constraint(
 
     c = theta - rest_angle
 
-    grad_x1 = -n1_hat * e_length
-    grad_x2 = -n2_hat * e_length
-    grad_x3 = -n1_hat * wp.dot(x1 - x4, e_hat) - n2_hat * wp.dot(x2 - x4, e_hat)
-    grad_x4 = -n1_hat * wp.dot(x3 - x1, e_hat) - n2_hat * wp.dot(x3 - x2, e_hat)
+    # Angle derivatives use inverse-area normals.
+    n1_grad = n1_hat / n1_length
+    n2_grad = n2_hat / n2_length
+    grad_x1 = -n1_grad * e_length
+    grad_x2 = -n2_grad * e_length
+    grad_x3 = -n1_grad * wp.dot(x1 - x4, e_hat) - n2_grad * wp.dot(x2 - x4, e_hat)
+    grad_x4 = -n1_grad * wp.dot(x3 - x1, e_hat) - n2_grad * wp.dot(x3 - x2, e_hat)
 
     denominator = (
         w1 * wp.length_sq(grad_x1)
@@ -644,67 +651,6 @@ def solve_tetrahedra(
             wp.atomic_add(delta, j, w1 * dlambda * grad1)
             wp.atomic_add(delta, k, w2 * dlambda * grad2)
             wp.atomic_add(delta, l, w3 * dlambda * grad3)
-
-    # C_Spherical
-    # r_s = wp.sqrt(wp.dot(f1, f1) + wp.dot(f2, f2) + wp.dot(f3, f3))
-    # r_s_inv = 1.0/r_s
-    # C = r_s - wp.sqrt(3.0)
-    # dCdx = F*wp.transpose(Dm)*r_s_inv
-    # alpha = 1.0
-
-    # C_D
-    # r_s = wp.sqrt(wp.dot(f1, f1) + wp.dot(f2, f2) + wp.dot(f3, f3))
-    # C = r_s*r_s - 3.0
-    # dCdx = F*wp.transpose(Dm)*2.0
-    # alpha = 1.0
-
-    # grad1 = wp.vec3(dCdx[0, 0], dCdx[1, 0], dCdx[2, 0])
-    # grad2 = wp.vec3(dCdx[0, 1], dCdx[1, 1], dCdx[2, 1])
-    # grad3 = wp.vec3(dCdx[0, 2], dCdx[1, 2], dCdx[2, 2])
-    # grad0 = (grad1 + grad2 + grad3) * (0.0 - 1.0)
-
-    # denom = (
-    #     wp.dot(grad0, grad0) * w0 + wp.dot(grad1, grad1) * w1 + wp.dot(grad2, grad2) * w2 + wp.dot(grad3, grad3) * w3
-    # )
-    # multiplier = C / (denom + 1.0 / (k_mu * dt * dt * rest_volume))
-
-    # delta0 = grad0 * multiplier
-    # delta1 = grad1 * multiplier
-    # delta2 = grad2 * multiplier
-    # delta3 = grad3 * multiplier
-
-    # # hydrostatic part
-    # J = wp.determinant(F)
-
-    # C_vol = J - alpha
-    # # dCdx = wp.matrix_from_cols(wp.cross(f2, f3), wp.cross(f3, f1), wp.cross(f1, f2))*wp.transpose(Dm)
-
-    # # grad1 = wp.vec3(dCdx[0,0], dCdx[1,0], dCdx[2,0])
-    # # grad2 = wp.vec3(dCdx[0,1], dCdx[1,1], dCdx[2,1])
-    # # grad3 = wp.vec3(dCdx[0,2], dCdx[1,2], dCdx[2,2])
-    # # grad0 = (grad1 + grad2 + grad3)*(0.0 - 1.0)
-
-    # s = inv_rest_volume / 6.0
-    # grad1 = wp.cross(x20, x30) * s
-    # grad2 = wp.cross(x30, x10) * s
-    # grad3 = wp.cross(x10, x20) * s
-    # grad0 = -(grad1 + grad2 + grad3)
-
-    # denom = (
-    #     wp.dot(grad0, grad0) * w0 + wp.dot(grad1, grad1) * w1 + wp.dot(grad2, grad2) * w2 + wp.dot(grad3, grad3) * w3
-    # )
-    # multiplier = C_vol / (denom + 1.0 / (k_lambda * dt * dt * rest_volume))
-
-    # delta0 += grad0 * multiplier
-    # delta1 += grad1 * multiplier
-    # delta2 += grad2 * multiplier
-    # delta3 += grad3 * multiplier
-
-    # # # apply forces
-    # # wp.atomic_sub(delta, i, delta0 * w0 * relaxation)
-    # # wp.atomic_sub(delta, j, delta1 * w1 * relaxation)
-    # # wp.atomic_sub(delta, k, delta2 * w2 * relaxation)
-    # # wp.atomic_sub(delta, l, delta3 * w3 * relaxation)
 
 
 @wp.kernel
@@ -1039,14 +985,6 @@ def solve_body_joints(
         return
     if type == JointType.FREE or type == JointType.ROD:
         return
-    # if type == JointType.FIXED:
-    #     return
-    # if type == JointType.REVOLUTE:
-    #     return
-    # if type == JointType.PRISMATIC:
-    #     return
-    # if type == JointType.BALL:
-    #     return
 
     # rigid body indices of the child and parent
     id_c = joint_child[tid]
@@ -1091,9 +1029,6 @@ def solve_body_joints(
     lin_delta_c = wp.vec3(0.0)
     ang_delta_c = wp.vec3(0.0)
 
-    rel_pose = wp.transform_inverse(X_wp) * X_wc
-    rel_p = wp.transform_get_translation(rel_pose)
-
     # joint connection points
     x_p = wp.transform_get_translation(X_wp)
     x_c = wp.transform_get_translation(X_wc)
@@ -1105,6 +1040,25 @@ def solve_body_joints(
     target_axis_start = joint_target_q_start[tid]
     lin_axis_count = joint_dof_dim[tid, 0]
     ang_axis_count = joint_dof_dim[tid, 1]
+
+    # turn the frames so a single angular axis is their +X or -X axis: rows along or about other axes couple
+    q_p = wp.transform_get_rotation(X_wp)
+    q_c = wp.transform_get_rotation(X_wc)
+    twist_axis = wp.vec3(1.0, 0.0, 0.0)
+    if ang_axis_count == 1:
+        ang_axis = joint_axis[axis_start + lin_axis_count]
+        twist_axis = wp.vec3(wp.sign(ang_axis[0]), 0.0, 0.0)
+        if ang_axis[1] != 0.0 or ang_axis[2] != 0.0:
+            q_align = wp.quat_between_vectors(twist_axis, ang_axis)
+            q_p = q_p * q_align
+            q_c = q_c * q_align
+            # linear axes are given in the joint frame, and a hinge along a frame axis already has its own linear row
+            if lin_axis_count == 0 and (ang_axis[0] != 0.0 or ang_axis[1] * ang_axis[2] != 0.0):
+                X_wp = wp.transform(x_p, q_p)
+                X_wc = wp.transform(x_c, q_c)
+
+    rel_pose = wp.transform_inverse(X_wp) * X_wc
+    rel_p = wp.transform_get_translation(rel_pose)
 
     world_com_p = wp.transform_point(pose_p, com_p)
     world_com_c = wp.transform_point(pose_c, com_c)
@@ -1402,10 +1356,6 @@ def solve_body_joints(
     elif type == JointType.FIXED or type == JointType.PRISMATIC or type == JointType.REVOLUTE or type == JointType.D6:
         # handle angular constraints
 
-        # local joint rotations
-        q_p = wp.transform_get_rotation(X_wp)
-        q_c = wp.transform_get_rotation(X_wc)
-
         # make quats lie in same hemisphere
         if wp.dot(q_p, q_c) < 0.0:
             q_c *= -1.0
@@ -1474,6 +1424,8 @@ def solve_body_joints(
             axis_idx = axis_start + lin_axis_count
             target_axis_idx = target_axis_start + lin_axis_count
             axis = joint_axis[axis_idx]
+            if ang_axis_count == 1:
+                axis = twist_axis
             lo_temp = axis * joint_limit_lower[axis_idx]
             up_temp = axis * joint_limit_upper[axis_idx]
             axis_limits = wp.spatial_vector(vec_min(lo_temp, up_temp), vec_max(lo_temp, up_temp))
@@ -1528,15 +1480,6 @@ def solve_body_joints(
                 axis_target_vel[i] /= axis_damping[i]
         axis_limits_lower = wp.spatial_top(axis_limits)
         axis_limits_upper = wp.spatial_bottom(axis_limits)
-
-        # if type == JointType.D6:
-        #     wp.printf("axis_target: %f %f %f\t axis_stiffness: %f %f %f\t axis_damping: %f %f %f\t axis_limits_lower: %f %f %f \t axis_limits_upper: %f %f %f\n",
-        #               axis_target[0], axis_target[1], axis_target[2],
-        #               axis_stiffness[0], axis_stiffness[1], axis_stiffness[2],
-        #               axis_damping[0], axis_damping[1], axis_damping[2],
-        #               axis_limits_lower[0], axis_limits_lower[1], axis_limits_lower[2],
-        #               axis_limits_upper[0], axis_limits_upper[1], axis_limits_upper[2])
-        #     # wp.printf("wp.sqrt(1.0-qtwist[0]*qtwist[0]) = %f\n", wp.sqrt(1.0-qtwist[0]*qtwist[0]))
 
         for dim in range(3):
             e = errs[dim]
@@ -1669,10 +1612,8 @@ def solve_joint_mimics(
     offset = coeffs[0]
     multiplier = coeffs[1]
 
-    for component in range(6):
-        if component >= coordinate_count:
-            continue
-
+    # A dynamic bound keeps Warp from unrolling this large body and its adjoint.
+    for component in range(coordinate_count):
         follower_q, follower_parent_gradient, follower_child_gradient = eval_joint_mimic_coordinate(
             follower,
             component,
@@ -1765,89 +1706,6 @@ def solve_joint_mimics(
         if joint_impulse:
             wp.atomic_add(joint_impulse, follower, follower_child_gradient * delta_lambda)
             wp.atomic_add(joint_impulse, reference, impulse_reference_child * delta_lambda)
-
-
-@wp.kernel(module="unique")
-def apply_joint_mimic_deltas(
-    body_q: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-    body_com: wp.array[wp.vec3],
-    body_inv_m: wp.array[float],
-    body_inv_I: wp.array[wp.mat33],
-    deltas: wp.array[wp.spatial_vector],
-    dt: float,
-):
-    """Apply velocity-like mimic corrections to maximal body state in place."""
-    body = wp.tid()
-    inv_m = body_inv_m[body]
-    if inv_m == 0.0:
-        return
-
-    pose = body_q[body]
-    rotation = wp.transform_get_rotation(pose)
-    delta = deltas[body]
-    linear_delta = wp.spatial_top(delta) * inv_m
-    angular_delta = wp.quat_rotate(
-        rotation,
-        body_inv_I[body] * wp.quat_rotate_inv(rotation, wp.spatial_bottom(delta)),
-    )
-
-    rotation_new = wp.normalize(rotation + 0.5 * wp.quat(angular_delta * dt, 0.0) * rotation)
-    com = body_com[body]
-    com_world = wp.transform_get_translation(pose) + wp.quat_rotate(rotation, com)
-    position_new = com_world + linear_delta * dt - wp.quat_rotate(rotation_new, com)
-
-    velocity = body_qd[body]
-    body_q[body] = wp.transform(position_new, rotation_new)
-    body_qd[body] = wp.spatial_vector(
-        wp.spatial_top(velocity) + linear_delta,
-        wp.spatial_bottom(velocity) + angular_delta,
-    )
-
-
-def project_joint_mimics(
-    model: Model,
-    body_q: wp.array[wp.transform],
-    body_qd: wp.array[wp.spatial_vector],
-    body_inv_m: wp.array[float],
-    body_inv_I: wp.array[wp.mat33],
-    deltas: wp.array[wp.spatial_vector],
-    dt: float,
-) -> None:
-    """Perform one maximal-coordinate projection of supported mimic relationships."""
-    deltas.zero_()
-    wp.launch(
-        kernel=solve_joint_mimics,
-        dim=model.joint_count,
-        inputs=[
-            body_q,
-            model.body_com,
-            body_inv_m,
-            body_inv_I,
-            model.joint_type,
-            model.joint_enabled,
-            model.joint_parent,
-            model.joint_child,
-            model.joint_X_p,
-            model.joint_X_c,
-            model.joint_qd_start,
-            model.joint_dof_dim,
-            model.joint_axis,
-            model.joint_mimic_joint,
-            model.joint_mimic_coeffs,
-            1.0,
-            1.0,
-            dt,
-        ],
-        outputs=[deltas, None],
-        device=model.device,
-    )
-    wp.launch(
-        kernel=apply_joint_mimic_deltas,
-        dim=model.body_count,
-        inputs=[body_q, body_qd, model.body_com, body_inv_m, body_inv_I, deltas, dt],
-        device=model.device,
-    )
 
 
 @wp.func
@@ -1968,6 +1826,21 @@ def compute_angular_correction(
 
 
 @wp.func
+def _contact_friction(
+    contact_pairs: wp.array[MaterialPairProperties], tid: int, mu: float, torsional: float, rolling: float
+):
+    static = -1.0
+    if contact_pairs:
+        pair = contact_pairs[tid]
+        mu = material_pair_value(pair.mu, mu)
+        if pair.mu_static >= 0.0:
+            static = wp.max(pair.mu_static, mu)
+        torsional = material_pair_value(pair.mu_torsional, torsional)
+        rolling = material_pair_value(pair.mu_rolling, rolling)
+    return mu, static, torsional, rolling
+
+
+@wp.func
 def _solve_body_contact_positions(
     body_q: wp.array[wp.transform],
     body_qd: wp.array[wp.spatial_vector],
@@ -1976,6 +1849,7 @@ def _solve_body_contact_positions(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
@@ -1991,6 +1865,7 @@ def _solve_body_contact_positions(
     shape_material_mu_torsional: wp.array[float],
     shape_material_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
+    contact_pairs: wp.array[MaterialPairProperties],
     relaxation: float,
     dt: float,
     recovery: MeshRecoveryData,
@@ -2101,9 +1976,11 @@ def _solve_body_contact_positions(
         mu /= float(mat_nonzero)
         mu_torsional /= float(mat_nonzero)
         mu_rolling /= float(mat_nonzero)
+    mu, mu_static, mu_torsional, mu_rolling = _contact_friction(contact_pairs, tid, mu, mu_torsional, mu_rolling)
     friction_mode = contact_friction_mode(shape_material_friction_mode, shape_a, shape_b)
     if (friction_mode & FRICTION_SLIDING_BIT) == 0:
         mu = 0.0
+        mu_static = 0.0
     if (friction_mode & FRICTION_TORSIONAL_BIT) == 0:
         mu_torsional = 0.0
     if (friction_mode & FRICTION_ROLLING_BIT) == 0:
@@ -2116,14 +1993,19 @@ def _solve_body_contact_positions(
     angular_b = wp.cross(r_b, n)
 
     correction = d
-    if recovery_slot >= 0:
+    heightfield = (shape_a >= 0 and shape_type[shape_a] == GeoType.HFIELD) or (
+        shape_b >= 0 and shape_type[shape_b] == GeoType.HFIELD
+    )
+    if recovery_slot >= 0 or heightfield:
         va = wp.vec3(0.0)
         vb = wp.vec3(0.0)
         if body_a >= 0:
             va = velocity_at_point(body_qd[body_a], r_a)
         if body_b >= 0:
             vb = velocity_at_point(body_qd[body_b], r_b)
-        target = recovery_step_depth(recovery.contacts[recovery_slot].thickness, -d)
+        target = wp.min(-d, HEIGHTFIELD_RECOVERY_SPEED * dt)
+        if recovery_slot >= 0:
+            target = recovery_step_depth(recovery.contacts[recovery_slot].thickness, -d)
         correction = wp.max(d, wp.min(0.0, wp.dot(n, vb - va) * dt - target))
         if correction == 0.0:
             return wp.spatial_vector(), wp.spatial_vector(), 0
@@ -2138,7 +2020,7 @@ def _solve_body_contact_positions(
     ang_delta_b = angular_b * lambda_n
 
     # linear friction
-    if mu > 0.0:
+    if mu > 0.0 or mu_static > 0.0:
         # add on displacement from surface offsets, this ensures we include any rotational effects due to thickness from feature
         # need to use the current rotation to account for friction due to angular effects (e.g.: slipping contact)
         bx_a = contact_surface_point(X_wb_a, contact_point0[tid], offset_a)
@@ -2190,7 +2072,8 @@ def _solve_body_contact_positions(
             )
 
             # limit friction based on incremental normal force, good approximation to limiting on total force
-            lambda_fr = wp.max(lambda_fr, -lambda_n * mu)
+            if mu_static < 0.0 or lambda_fr < -lambda_n * mu_static:
+                lambda_fr = wp.max(lambda_fr, -lambda_n * mu)
 
             lin_delta_a -= perp * lambda_fr
             lin_delta_b += perp * lambda_fr
@@ -2241,6 +2124,7 @@ def solve_body_contact_positions(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
@@ -2256,6 +2140,7 @@ def solve_body_contact_positions(
     shape_material_mu_torsional: wp.array[float],
     shape_material_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
+    contact_pairs: wp.array[MaterialPairProperties],
     relaxation: float,
     dt: float,
     recovery: MeshRecoveryData,
@@ -2277,6 +2162,7 @@ def solve_body_contact_positions(
         body_m_inv,
         body_I_inv,
         shape_body,
+        shape_type,
         contact_count,
         contact_point0,
         contact_point1,
@@ -2292,6 +2178,7 @@ def solve_body_contact_positions(
         shape_material_mu_torsional,
         shape_material_mu_rolling,
         shape_material_friction_mode,
+        contact_pairs,
         relaxation,
         dt,
         recovery,
@@ -2326,6 +2213,7 @@ def solve_body_contact_positions_per_contact(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
+    shape_type: wp.array[int],
     contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
@@ -2341,6 +2229,7 @@ def solve_body_contact_positions_per_contact(
     shape_material_mu_torsional: wp.array[float],
     shape_material_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
+    contact_pairs: wp.array[MaterialPairProperties],
     relaxation: float,
     dt: float,
     recovery: MeshRecoveryData,
@@ -2367,6 +2256,7 @@ def solve_body_contact_positions_per_contact(
         body_m_inv,
         body_I_inv,
         shape_body,
+        shape_type,
         contact_count,
         contact_point0,
         contact_point1,
@@ -2382,6 +2272,7 @@ def solve_body_contact_positions_per_contact(
         shape_material_mu_torsional,
         shape_material_mu_rolling,
         shape_material_friction_mode,
+        contact_pairs,
         relaxation,
         dt,
         recovery,

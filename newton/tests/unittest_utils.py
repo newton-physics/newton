@@ -122,24 +122,6 @@ NEWTON_ASSET_DOWNLOAD_OUTPUT_RE = (
 HOST_TRANSFORMS_BIT_EXACT = platform.system() == "Linux" and platform.machine() == "x86_64"
 
 
-_PRE_RELEASE_RANK = {".dev": 0, "a": 1, "b": 2, "rc": 3, None: 4}
-
-
-def _version_key(version: str, *, exact: bool = False) -> tuple[int, ...]:
-    # Thresholds must match exactly: a dropped suffix such as a local label would change their ordering.
-    match = (re.fullmatch if exact else re.match)(r"(\d+)\.(\d+)\.(\d+)(?:(\.dev|a|b|rc)(\d+))?", version)
-    if match is None:
-        raise ValueError(f"Unsupported version: {version!r}")
-    major, minor, patch, pre, pre_number = match.groups()
-    # PEP 440 order: X.devN < XaN < XbN < XrcN < X.
-    return (int(major), int(minor), int(patch), _PRE_RELEASE_RANK[pre], int(pre_number or 0))
-
-
-def warp_version_at_least(version: str) -> bool:
-    """Compare ``wp.__version__`` with ``version`` without the undeclared ``packaging`` dependency."""
-    return _version_key(wp.__version__) >= _version_key(version, exact=True)
-
-
 # default test mode (see get_test_devices())
 #   "basic" - only run on CPU and first GPU device
 #   "unique" - run on CPU and all unique GPU arches
@@ -913,52 +895,6 @@ def add_function_test(cls, name, func, devices=None, check_output=True, requires
             name + "_" + sanitize_identifier(devices),
             create_test_func(func, devices, check_output, **kwargs),
         )
-
-
-def add_kernel_test(cls, kernel, dim, name=None, expect=None, inputs=None, devices=None):
-    def test_func(self, device):
-        args = []
-        if inputs:
-            args.extend(inputs)
-
-        if expect:
-            # allocate outputs to match results
-            result = wp.array(expect, dtype=int, device=device)
-            output = wp.zeros_like(result)
-
-            args.append(output)
-
-        # force load so that we don't generate any log output during launch
-        kernel.module.load(device)
-
-        with CheckOutput(self):
-            wp.launch(kernel, dim=dim, inputs=args, device=device)
-
-        # check output values
-        if expect:
-            assert_array_equal(output, result)
-
-    if name is None:
-        name = kernel.key
-
-    # device is required for kernel tests, so use all devices if none were given
-    if devices is None:
-        devices = get_test_devices()
-
-    # register test func with class for the given devices
-    for d in devices:
-        # use a function to forward the device to the inner test function
-        def test_func_wrapper(test, device=d):
-            test_func(test, device)
-
-        setattr(cls, name + "_" + sanitize_identifier(d), test_func_wrapper)
-
-
-# helper that first calls the test function to generate all kernel permutations
-# so that compilation is done in one-shot instead of per-test
-def add_function_test_register_kernel(cls, name, func, devices=None, **kwargs):
-    func(None, None, **kwargs, register_kernels=True)
-    add_function_test(cls, name, func, devices=devices, **kwargs)
 
 
 def write_junit_results(

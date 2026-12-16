@@ -201,17 +201,9 @@ can inherit ``model.vbd`` settings.
      - Excessive damping can slow settling after a disturbance. Rebuild the
        solver after changes.
 
-Deprecated aliases remain for one release cycle: ``particle_self_contact_radius``
-(legacy radius and margin pair) and ``particle_collision_detection_interval``
-(now the self-contact slot of the collision schedule). New code should not use them. Passing a
-margin without a gap also triggers the legacy meaning of the margin and a
-deprecation warning, so always pass both.
-
 .. _vbd-rigid-compliance:
 
-Rigid constraints use compliant ALM. Initially keep ``rigid_avbd_alpha`` and
-``rigid_avbd_gamma`` at their defaults. Scenes tuned for the removed legacy
-AVBD path need revalidation; the same settings can produce different behavior.
+Rigid constraints use compliant ALM.
 
 Finite stiffness permits some stretch, joint displacement, or contact
 penetration even after convergence. If deformation is larger than expected,
@@ -883,19 +875,9 @@ Work through these steps in order and stop at the first one that fixes it.
    :attr:`k_mu <newton.Model.tet_materials>` for soft bodies. This is the stiffness ratio
    (:ref:`vbd-stiffness-ratio`).
 2. If not fixed, tune the self-contact damping, :attr:`~newton.Model.soft_contact_kd`,
-   and keep ``soft_contact_damping_bidirectional`` at its default ``True``.
-   This damper acts on the rate at which the distance of a contact pair
-   changes. With ``True`` it acts while the pair closes and while it opens, so the rebound
-   is damped too. With ``False`` it acts only while the pair closes and
-   leaves the rebound undamped. With that
-   closing-only damper a stack of thin layers, such as the cards in
-   ``example_cloth_poker_cards``, kept bouncing, and raising
-   :attr:`~newton.Model.soft_contact_kd` made it worse instead of better.
-   Potential artifact of ``True``: the damper also resists separation, so
-   contacts can look viscous. It can delay release, and a large damping
-   coefficient can hold a separating pair for a moment. The effect grows with
-   :attr:`~newton.Model.soft_contact_kd` relative to
-   :attr:`~newton.Model.soft_contact_ke`.
+   which acts on the rate at which the contact distance decreases. If thin layers
+   keep bouncing, as in ``example_cloth_poker_cards``, increasing the damping
+   coefficient can make the bouncing worse.
 3. If it is still not fixed, or there is no contact, increase the elasticity
    damping: bending damping :attr:`edge_kd <newton.Model.edge_bending_properties>` for cloth, tet damping :attr:`k_damp <newton.Model.tet_materials>` for
    soft bodies.

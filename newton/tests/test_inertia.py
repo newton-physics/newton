@@ -53,13 +53,14 @@ class TestInertia(unittest.TestCase):
             density=1000, vertices=vertices, indices=indices, is_solid=True
         )
 
-        self.assertAlmostEqual(mass_0, 1000.0, delta=1e-6)
+        # The tetrahedra are summed in float32, so mass is exact only to float32 resolution.
+        self.assertAlmostEqual(mass_0, 1000.0, delta=1e-3)
         self.assertAlmostEqual(volume_0, 1.0, delta=1e-6)
         assert_np_equal(np.array(com_0), np.array([0.5, 0.5, 0.5]), tol=1e-6)
 
         # Check against analytical inertia (unit cube has half-extents 0.5)
         mass_box, com_box, I_box = compute_inertia_box(1000.0, 0.5, 0.5, 0.5)
-        self.assertAlmostEqual(mass_box, mass_0, delta=1e-6)
+        self.assertAlmostEqual(mass_box, mass_0, delta=1e-3)
         assert_np_equal(np.array(com_box), np.zeros(3), tol=1e-6)
         assert_np_equal(np.array(I_0), np.array(I_box), tol=1e-4)
 
@@ -85,7 +86,7 @@ class TestInertia(unittest.TestCase):
         )
 
         # Inertia values should be the same as before
-        self.assertAlmostEqual(mass_1, mass_0, delta=1e-6)
+        self.assertAlmostEqual(mass_1, mass_0, delta=1e-3)
         self.assertAlmostEqual(volume_1, volume_0, delta=1e-6)
         assert_np_equal(np.array(com_1), np.array([0.5, 0.5, 0.5]), tol=1e-6)
         assert_np_equal(np.array(I_1), np.array(I_0), tol=1e-4)
@@ -467,6 +468,64 @@ class TestInertia(unittest.TestCase):
         assert_np_equal(np.array(I), np.array(I_ref), tol=1e-2)
         assert_np_equal(np.array(I), np.array(I_box), tol=1e-2)
 
+    @staticmethod
+    def _unit_density_body_mass_and_inertia(mesh):
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        builder.add_shape_mesh(body, mesh=mesh, cfg=newton.ModelBuilder.ShapeConfig(density=1.0))
+        model = builder.finalize(device="cpu")
+        return model.body_mass.numpy()[body], np.diag(model.body_inertia.numpy()[body])
+
+    def test_compute_mass_properties_after_vertex_assignment(self):
+        """Assigning vertices keeps the cached mass properties until they are recomputed explicitly."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        mesh.vertices = mesh.vertices * 2.0
+        self.assertAlmostEqual(mesh.mass, 1.0, places=4)
+
+        mesh.compute_mass_properties()
+        # a 2 m cube at unit density weighs 8 kg like a freshly built one
+        mass, inertia = self._unit_density_body_mass_and_inertia(mesh)
+        self.assertAlmostEqual(mass, 8.0, places=4)
+        np.testing.assert_allclose(inertia, [16.0 / 3.0] * 3, rtol=1e-4)
+
+    def test_compute_mass_properties_moves_center_of_mass(self):
+        """Recomputing after translating the vertices moves the center of mass with them."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        offset = np.array([0.3, -0.2, 0.7], dtype=np.float32)
+        mesh.vertices = mesh.vertices + offset
+        np.testing.assert_allclose(np.array(mesh.com), [0.0, 0.0, 0.0], atol=1e-6)
+
+        mesh.compute_mass_properties()
+        np.testing.assert_allclose(np.array(mesh.com), offset, atol=1e-5)
+        self.assertAlmostEqual(mesh.mass, 1.0, places=4)
+
+    def test_compute_mass_properties_after_index_assignment(self):
+        """Recomputing after assigning new indices matches a mesh built from the new geometry."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        mesh.indices = mesh.indices[: len(mesh.indices) // 2]
+        mesh.compute_mass_properties()
+        expected = newton.Mesh(mesh.vertices, mesh.indices)
+        self.assertAlmostEqual(mesh.mass, expected.mass, places=6)
+        np.testing.assert_allclose(np.array(mesh.com), np.array(expected.com), atol=1e-6)
+        np.testing.assert_allclose(np.array(mesh.inertia), np.array(expected.inertia), rtol=1e-6)
+
+    def test_compute_mass_properties_rejects_invalid_connectivity(self):
+        """An in-place edit leaving an out-of-range index is rejected and keeps the cached values."""
+        mesh = newton.Mesh.create_box(0.5, duplicate_vertices=False)
+        mass = mesh.mass
+        mesh.indices[-1] = len(mesh.vertices)
+        with self.assertRaises(ValueError):
+            mesh.compute_mass_properties()
+        self.assertEqual(mesh.mass, mass)
+
+    def test_compute_mass_properties_sets_has_inertia(self):
+        """A mesh created without inertia gets it from compute_mass_properties."""
+        mesh = newton.Mesh.create_box(1.0, duplicate_vertices=False, compute_inertia=False)
+        self.assertFalse(mesh.has_inertia)
+        mesh.compute_mass_properties()
+        self.assertTrue(mesh.has_inertia)
+        self.assertAlmostEqual(mesh.mass, 8.0, places=4)
+
     def test_hollow_mesh_inertia_uses_requested_thickness(self):
         """Verify hollow mesh inertia uses the requested shell thickness and scale, not the cached shell."""
         density = 5.0
@@ -794,6 +853,62 @@ class TestInertia(unittest.TestCase):
         # Check each diagonal with its own element-specific scale
         for i in range(3):
             self.assertAlmostEqual(I_an_np[i, i], I_ref[i, i], delta=tol * abs(I_ref[i, i]))
+
+    def test_mesh_inertia_far_from_origin(self):
+        """Mesh mass properties must not depend on where the vertices sit relative to the mesh origin."""
+        density = 1000.0
+        hx, hy, hz = 0.05, 0.03, 0.02
+        box = newton.Mesh.create_box(hx, hy, hz, compute_inertia=False)
+        vertices = np.array(box.vertices)
+        indices = np.array(box.indices)
+
+        m_ref, _, I_ref = compute_inertia_box(density, hx, hy, hz)
+        I_ref = np.array(I_ref).reshape(3, 3)
+        _, _, I_hollow_ref, vol_hollow_ref = compute_inertia_mesh(
+            density, vertices, indices, is_solid=False, thickness=0.002
+        )
+        I_hollow_ref = np.array(I_hollow_ref).reshape(3, 3)
+
+        offsets = np.array([[1.0, 0.0, 0.0], [5.0, -3.0, 2.0], [20.0, 20.0, 20.0], [-100.0, 50.0, 30.0]])
+        for offset in offsets:
+            with self.subTest(offset=offset):
+                mass, com, inertia, _ = compute_inertia_mesh(density, vertices + offset, indices, is_solid=True)
+                self.assertAlmostEqual(mass, m_ref, delta=1.0e-4 * m_ref)
+                assert_np_equal(np.array(com), offset, tol=1.0e-5 * np.linalg.norm(offset))
+                assert_np_equal(np.array(inertia).reshape(3, 3), I_ref, tol=1.0e-3 * np.max(I_ref))
+
+                _, com, inertia, vol = compute_inertia_mesh(
+                    density, vertices + offset, indices, is_solid=False, thickness=0.002
+                )
+                self.assertAlmostEqual(vol, vol_hollow_ref, delta=1.0e-4 * vol_hollow_ref)
+                assert_np_equal(np.array(com), offset, tol=1.0e-5 * np.linalg.norm(offset))
+                assert_np_equal(np.array(inertia).reshape(3, 3), I_hollow_ref, tol=1.0e-3 * np.max(I_hollow_ref))
+
+        # An unreferenced vertex far away must not shift the reference point and collapse
+        # the integrated geometry.
+        offset = np.array([2.0, 2.0, 2.0])
+        outlier = np.vstack([vertices + offset, [[1.0e8, 1.0e8, 1.0e8]]])
+        mass, com, inertia, _ = compute_inertia_mesh(density, outlier, indices, is_solid=True)
+        self.assertAlmostEqual(mass, m_ref, delta=1.0e-4 * m_ref)
+        assert_np_equal(np.array(com), offset, tol=1.0e-5 * np.linalg.norm(offset))
+        assert_np_equal(np.array(inertia).reshape(3, 3), I_ref, tol=1.0e-3 * np.max(I_ref))
+
+        _, com, inertia, vol = compute_inertia_mesh(density, outlier, indices, is_solid=False, thickness=0.002)
+        self.assertAlmostEqual(vol, vol_hollow_ref, delta=1.0e-4 * vol_hollow_ref)
+        assert_np_equal(np.array(com), offset, tol=1.0e-5 * np.linalg.norm(offset))
+        assert_np_equal(np.array(inertia).reshape(3, 3), I_hollow_ref, tol=1.0e-3 * np.max(I_hollow_ref))
+
+        # A non-watertight mesh has no well-defined volume, but its result must still not
+        # depend on where it sits, including across the point where its bounds reach the origin.
+        open_indices = indices.reshape(-1, 3)[:-2].flatten()
+        corner = -vertices.min(axis=0)
+        m_open, _, I_open, _ = compute_inertia_mesh(density, vertices + corner, open_indices, is_solid=True)
+        I_open = np.array(I_open).reshape(3, 3)
+        for offset in (corner + np.array([0.0, 0.0, 1.0e-6]), corner + np.array([3.0, 0.0, 0.0]), np.zeros(3)):
+            with self.subTest(open_offset=offset):
+                mass, _, inertia, _ = compute_inertia_mesh(density, vertices + offset, open_indices, is_solid=True)
+                self.assertAlmostEqual(mass, m_open, delta=1.0e-4 * abs(m_open))
+                assert_np_equal(np.array(inertia).reshape(3, 3), I_open, tol=1.0e-3 * np.max(np.abs(I_open)))
 
 
 if __name__ == "__main__":

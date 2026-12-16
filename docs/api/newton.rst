@@ -30,6 +30,7 @@ newton
 
    Axis
    BodyFlags
+   CameraLensType
    CollisionPipeline
    CollisionSubstepScheduler
    Contacts
@@ -84,4 +85,4 @@ newton
    * - ``MAXVAL``
      - ``10000000000.0``
    * - ``__version__``
-     - ``1.9.0.dev0``
+     - ``1.10.0.dev0``
