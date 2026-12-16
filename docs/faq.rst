@@ -122,9 +122,9 @@ Which solver should I use?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Start from what you simulate: :ref:`choosing-a-solver` maps common tasks, such
-as robot learning, cloth, sand, closed kinematic loops, and gradients, to
-solvers. Then confirm the choice against the feature tables on the same page,
-including experimental status and determinism. For scenes that need more than
+as robot learning, cloth, sand, closed kinematic loops, and large single
+worlds, to solvers. Then confirm the choice against the feature tables on the
+same page, including experimental status and determinism. For scenes that need more than
 one solver, see :ref:`faq-couple-solvers`.
 
 .. _faq-couple-solvers:
@@ -295,9 +295,9 @@ Objects pass through each other or contacts are missing. What should I check?
 
 Check, in this order:
 
-1. Contacts are generated and passed to the solver. Solvers that use Newton's
-   collision pipeline need ``collide()`` on a state with current ``body_q`` and
-   the resulting contacts passed to ``step()``; see :doc:`concepts/collisions`.
+1. Contacts are generated and reach the solver. Unless the solver owns its
+   collision pipeline, call ``collide()`` on a state with current ``body_q`` and
+   pass the resulting contacts to ``step()``; see :doc:`concepts/collisions`.
 2. The shapes are allowed to collide: see :ref:`Collision Groups` and
    :ref:`Collision Filtering`.
 3. The contact buffers are large enough. ``nconmax`` and ``njmax`` of
@@ -336,8 +336,8 @@ solver:
   define the contact alone. At equal priority, friction and ``condim`` take the
   larger value of the two shapes. ``solref`` and ``solimp`` are averaged when
   both shapes use the standard (time constant, damping ratio) ``solref``
-  format; if either uses the direct (negative) format, the stiffer reference
-  wins. Hydroelastic pressure contacts in force-space mode take their stiffness
+  format; if either uses the direct (negative) format, ``solref`` takes the
+  component-wise minimum. Hydroelastic pressure contacts in force-space mode take their stiffness
   from the pressure law instead (see :ref:`Hydroelastic Contacts`).
   Lowering the smaller friction or stiffening the shape that loses the priority
   comparison has no effect.
@@ -380,10 +380,10 @@ stiffness and damping:
   critical damping; see :ref:`mujoco-make-harder-vs-stable`.
 - :class:`~newton.solvers.SolverSemiImplicit` and
   :class:`~newton.solvers.SolverFeatherstone`: contact damping acts only while
-  the contact closes, so all dissipation happens during compression; increase
+  the contact closes, so normal damping acts only during compression; increase
   ``kd``.
 - :class:`~newton.solvers.SolverVBD`: contact damping also acts only while the
-  contact closes; see :ref:`vbd-rigid-contacts` and :ref:`Tuning VBD`.
+  contact closes; see :ref:`vbd-energy-terms` and :ref:`Tuning VBD`.
 
 A held or resting object slowly creeps or slides. Why?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -500,8 +500,10 @@ Build one environment and replicate it with
 so that each environment is its own world. Worlds do not interact, so keep the
 default zero ``spacing`` and separate them only in the viewer with
 ``set_world_offsets()``: positions far from the origin lose floating-point
-precision. The exception is :class:`~newton.solvers.SolverImplicitMPM`, which
-shares one grid across worlds unless
+precision. Particles are the exception: particle-particle contacts in
+:class:`~newton.solvers.SolverXPBD` and
+:class:`~newton.solvers.SolverSemiImplicit` are not filtered by world, and
+:class:`~newton.solvers.SolverImplicitMPM` shares one grid across worlds unless
 :attr:`~newton.solvers.SolverImplicitMPM.Config.separate_worlds` is set (see
 :ref:`implicit-mpm-worlds`). See :doc:`concepts/worlds` and :ref:`performance-multiple-worlds`.
 
