@@ -114,7 +114,7 @@ class TestMuJoCoQaccSmooth(unittest.TestCase):
         # Kinematic bodies report zero, although MuJoCo's free-joint qacc_smooth is free fall.
         free_dofs = np.concatenate(_dof_ranges(free_model, newton.JointType.FREE))
         flags = free_model.body_flags.numpy()
-        flags[free_model.joint_child.numpy()[free_model.joint_type.numpy() == newton.JointType.FREE]] |= int(
+        flags[free_model.joint_child.numpy()[free_model.joint_type.numpy() == newton.JointType.FREE]] = int(
             newton.BodyFlags.KINEMATIC
         )
         free_model.body_flags.assign(flags)
