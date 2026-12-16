@@ -3877,6 +3877,32 @@ class TestModelJoints(unittest.TestCase):
         self.assertEqual(builder.joint_parent[loop_i], builder.body_label.index("b2"))
         self.assertEqual(builder.joint_child[loop_i], builder.body_label.index("b0"))
 
+    def test_collapse_preserves_world_fixed_loop_child(self):
+        """Keep a loop's fixed support regardless of which articulation is visited first."""
+        for labels in (["bar", "wrist"], ["wrist", "bar"]):
+            with self.subTest(labels=labels):
+                builder = ModelBuilder()
+                inertia = wp.mat33(np.eye(3))
+                bodies = {label: builder.add_link(label=label, mass=1.0, inertia=inertia) for label in labels}
+                bar, wrist = bodies["bar"], bodies["wrist"]
+                hand = builder.add_link(label="hand", mass=1.0, inertia=inertia)
+                builder.add_articulation([builder.add_joint_fixed(-1, bar, label="support")])
+                free = builder.add_joint_free(wrist)
+                offset = wp.transform(wp.vec3(0.0, 0.0, 0.2), wp.quat_identity())
+                fixed = builder.add_joint_fixed(wrist, hand, parent_xform=offset)
+                builder.add_articulation([free, fixed])
+                builder.add_joint_ball(hand, bar, label="grip", enabled=False)
+
+                builder.collapse_fixed_joints()
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(model.body_label, labels)
+                grip = model.joint_label.index("grip")
+                self.assertEqual(model.joint_parent.numpy()[grip], wrist)
+                self.assertEqual(model.joint_child.numpy()[grip], bar)
+                self.assertFalse(model.joint_enabled.numpy()[grip])
+                np.testing.assert_allclose(model.joint_X_p.numpy()[grip], np.asarray(offset), atol=1e-6)
+
     def test_articulation_validation_contiguous(self):
         """Test that articulation requires contiguous joint indices"""
         builder = ModelBuilder()

@@ -8993,6 +8993,9 @@ class ModelBuilder:
                 the collapse process.
 
         Note:
+            A fixed body is retained when merging it into the world would leave
+            a non-fixed loop-closing joint with the world as its child.
+
             Deformable labels do not change which fixed joints are collapsed. A curve's
             record describes its surviving segment bodies and joints. It is omitted with
             a warning only when no segment bodies remain. Pass the relevant fixed joints
@@ -9006,9 +9009,7 @@ class ModelBuilder:
         # A FIXED joint outside every articulation whose child also has an articulated joint closes a loop (for
         # example the weld of a link-break loop). The traversal below either merges across it or drops it, which
         # opens the loop, so warn instead of failing silently.
-        incoming = {}
-        for j in range(self.joint_count):
-            incoming.setdefault(self.joint_child[j], []).append(j)
+        articulated_children = {self.joint_child[j] for j in range(self.joint_count) if self.joint_articulation[j] >= 0}
         # A converted MuJoCo weld keeps its equality row, which SolverMuJoCo enforces and SolverSteel rejects once
         # collapsing drops the joint (target kind 1 is a joint).
         target_kind_attr = self.custom_attributes.get("mujoco:equality_constraint_target_kind")
@@ -9026,7 +9027,7 @@ class ModelBuilder:
             if self.joint_type[j] == JointType.FIXED
             and self.joint_articulation[j] < 0
             and j not in equality_joints
-            and any(k != j and self.joint_articulation[k] >= 0 for k in incoming[self.joint_child[j]])
+            and self.joint_child[j] in articulated_children
         ]
         if loop_welds:
             labels = ", ".join(repr(self.joint_label[j]) for j in loop_welds)
@@ -9066,11 +9067,11 @@ class ModelBuilder:
             body_children[i] = []
 
         joint_data = {}
+        deferred_loops = []
         for i in range(self.joint_count):
             joint_lbl = self.joint_label[i]
             parent = self.joint_parent[i]
             child = self.joint_child[i]
-            body_children[parent].append(child)
 
             q_start = self.joint_q_start[i]
             qd_start = self.joint_qd_start[i]
@@ -9129,14 +9130,24 @@ class ModelBuilder:
                     }
                 )
 
-            joint_data.setdefault((parent, child), []).append(data)
+            # Following a loop before the child's articulation reaches it can displace
+            # the tree joint. Resolve both endpoints after the tree has been collapsed.
+            if (
+                self.joint_articulation[i] < 0
+                and child in articulated_children
+                and self.joint_type[i] != JointType.FIXED
+            ):
+                deferred_loops.append(data)
+            else:
+                body_children[parent].append(child)
+                joint_data.setdefault((parent, child), []).append(data)
 
         # sort body children so we traverse the tree in the same order as the bodies are listed
         for children in body_children.values():
             children.sort(key=lambda x: body_data[x]["original_id"])
 
         # Preserve body frames still required by constraints when collapsing into world.
-        bodies_requiring_body_frame = set()
+        bodies_requiring_body_frame = {joint["child"] for joint in deferred_loops}
         for body1, body2 in zip(
             self._eq_list("equality_constraint_body1"),
             self._eq_list("equality_constraint_body2"),
@@ -9362,6 +9373,15 @@ class ModelBuilder:
                     # The child was reached earlier through a loop-closing path (e.g. an
                     # attachment anchor); this root's joint to it must not be dropped.
                     retain_loop_joints(joint_data[(body_id, child)], child, wp.transform(), body_id)
+
+        for joint in deferred_loops:
+            parent = joint["parent"]
+            retain_loop_joints(
+                [joint],
+                joint["child"],
+                body_merged_transform.get(parent, wp.transform()),
+                body_merged_parent.get(parent, parent),
+            )
 
         # Reindex retained bodies in their original relative order: DFS discovery order
         # would reorder bodies whenever a loop-closing joint (e.g. an attachment anchor)
