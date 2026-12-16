@@ -1,16 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check the single-triangle load path used to compare membrane material models.
-
-Run ``python -m newton.tests.vbd.test_vbd_membrane_plasticity --view`` to
-compare elastic and elastoplastic CUDA trajectories in Newton's OpenGL viewer.
-Use ``--view indentation`` for the multi-triangle film instead.
-"""
+"""Test VBD membrane plasticity under loading, unloading, and state changes."""
 
 import math
-import sys
-import time
 import unittest
 
 import numpy as np
@@ -46,9 +39,9 @@ def _triangle_builder(mass, tri_ke, tri_ka, *, yield_strain=math.inf, bounds=(0.
     return builder, tip, area
 
 
-def test_vbd_elastic_membrane_uniaxial_unload(test, device, *, observe=None, peak_log_strain=0.06):
+def test_vbd_elastic_membrane_uniaxial_unload(test, device):
     """Recover the original length after loading and unloading an elastic triangle."""
-    _uniaxial_unload(test, device, observe=observe, peak_log_strain=peak_log_strain)
+    _uniaxial_unload(test, device)
 
 
 def test_vbd_plastic_membrane_uniaxial_unload(test, device, *, particle_enable_tile_solve=True):
@@ -56,9 +49,8 @@ def test_vbd_plastic_membrane_uniaxial_unload(test, device, *, particle_enable_t
     _uniaxial_unload(test, device, yield_strain=0.02, particle_enable_tile_solve=particle_enable_tile_solve)
 
 
-def _uniaxial_unload(
-    test, device, *, observe=None, peak_log_strain=0.06, yield_strain=math.inf, particle_enable_tile_solve=True
-):
+def _uniaxial_unload(test, device, *, yield_strain=math.inf, particle_enable_tile_solve=True):
+    peak_log_strain = 0.06
     dt = 0.1
     mass = 0.1
     tri_ke = 500.0
@@ -70,8 +62,6 @@ def _uniaxial_unload(
     state, other = model.state(), model.state()
     plastic = math.isfinite(yield_strain)
     identity = (1.0, 0.0, 1.0)
-    if observe is not None:
-        observe(model, state, 0.0)
 
     # With the transverse stretch held at one, the NH axial force is
     # -axial_stiffness * (length - 1) for this unit reference length.
@@ -98,8 +88,6 @@ def _uniaxial_unload(
                     other.vbd.tri_membrane_plastic_metric.numpy()[0], expected, atol=position_atol, rtol=0.0
                 )
             state, other = other, state
-            if observe is not None:
-                observe(model, state, step * dt)
             tip_position = state.particle_q.numpy()[tip]
             np.testing.assert_allclose(tip_position, (target_length, 0.0, 0.0), atol=position_atol, rtol=0.0)
 
@@ -119,8 +107,6 @@ def _uniaxial_unload(
             test.assertAlmostEqual(
                 float(state.particle_q.numpy()[tip, 0]), expected_first_unloaded_length, delta=position_atol
             )
-        if observe is not None:
-            observe(model, state, (step + 3) * dt)
 
     np.testing.assert_allclose(state.particle_q.numpy()[tip], (rest_length, 0.0, 0.0), atol=position_atol, rtol=0.0)
     if plastic:
@@ -186,6 +172,30 @@ def test_vbd_membrane_plasticity_commits_bounded_history(test, device):
             # With unit transverse stretch, the NH energy is proportional to (elastic_stretch - 1)^2.
             elastic_stretch = float(positions[tip, 0]) / math.sqrt(float(metric[0]))
             test.assertLess((elastic_stretch - 1.0) ** 2, (float(positions[tip, 0]) - 1.0) ** 2)
+
+
+def test_vbd_membrane_plasticity_parameter_lifetime(test, device):
+    """Each solver keeps the activation, yield strain, and stretch bounds it was built with."""
+    builder, tip, _ = _triangle_builder(0.0, 1.0, 1.0, bounds=(0.9, 1.1))
+    model = builder.finalize(device=device)
+    elastic = newton.solvers.SolverVBD(model, iterations=1)
+    model.vbd.tri_membrane_yield_strain.fill_(0.02)
+    bounded = newton.solvers.SolverVBD(model, iterations=1)
+    model.vbd.tri_membrane_yield_strain.fill_(0.04)
+    model.vbd.tri_membrane_plastic_stretch_bounds.fill_(wp.vec2(0.9, 1.25))
+    rebuilt = newton.solvers.SolverVBD(model, iterations=1)
+
+    # The smaller load isolates the threshold. The larger one reaches only the original bound.
+    for stretch in (1.08, 1.2):
+        for solver, threshold, limit in ((elastic, math.inf, 1.1), (bounded, 0.02, 1.1), (rebuilt, 0.04, 1.25)):
+            with test.subTest(stretch=stretch, threshold=threshold):
+                state, other = model.state(), model.state()
+                state.particle_q[tip : tip + 1].fill_(wp.vec3(stretch, 0.0, 0.0))
+                solver.step(state, other, None, None, 0.1)
+                expected = min(limit, max(1.0, stretch * math.exp(-threshold)))
+                np.testing.assert_allclose(
+                    other.vbd.tri_membrane_plastic_metric.numpy()[0], (expected**2, 0.0, 1.0), atol=2.0e-6
+                )
 
 
 def test_vbd_membrane_plasticity_invalid_configuration(test, device):
@@ -389,7 +399,7 @@ def test_vbd_membrane_plasticity_noncoaxial_update(test, device):
     np.testing.assert_allclose(state.vbd.tri_membrane_plastic_metric.numpy()[0], packed, atol=2.0e-6, rtol=0.0)
 
 
-def _film_indentation(test, device, *, plastic, observe=None):
+def _film_indentation(test, device, *, plastic):
     size = _FILM_GRID_SIZE
     axis = np.linspace(-0.5 * _FILM_SPAN, 0.5 * _FILM_SPAN, size)
     vertices = [(x, y, 0.0) for y in axis for x in axis]
@@ -461,8 +471,6 @@ def _film_indentation(test, device, *, plastic, observe=None):
     steps = np.arange(1, end + 1)
     fractions = np.clip(np.minimum(steps / ramp, (end_unload - steps) / unload), 0.0, 1.0).astype(np.float32)
     forces = wp.array(fractions[:, None, None] * load, dtype=wp.vec3, ndim=2, device=model.device)
-    if observe is not None:
-        observe(model, state, 0.0)
 
     for step in range(1, end + 1):
         wp.copy(state.particle_f, forces[step - 1])
@@ -476,8 +484,6 @@ def _film_indentation(test, device, *, plastic, observe=None):
             peak_depth = -float(state.particle_q.numpy()[center, 2])
         if step == end - 20 * refinement:
             previous_depth = -float(state.particle_q.numpy()[center, 2])
-        if observe is not None and step % (5 * refinement) == 0:
-            observe(model, state, step * dt)
 
     positions = state.particle_q.numpy()
     depth = -float(positions[center, 2])
@@ -542,6 +548,12 @@ add_function_test(
 )
 add_function_test(
     TestSolverVBDMembranePlasticity,
+    "test_vbd_membrane_plasticity_parameter_lifetime",
+    test_vbd_membrane_plasticity_parameter_lifetime,
+    devices=get_test_devices(),
+)
+add_function_test(
+    TestSolverVBDMembranePlasticity,
     "test_vbd_membrane_plasticity_invalid_configuration",
     test_vbd_membrane_plasticity_invalid_configuration,
     devices=get_test_devices(),
@@ -578,119 +590,5 @@ add_function_test(
 )
 
 
-def _view_cuda_trajectory(*, indentation=False):
-    """Play the elastic and elastoplastic load paths side by side in ViewerGL."""
-    if wp.get_cuda_device_count() == 0:
-        raise SystemExit("--view requires a CUDA device.")
-
-    from newton.viewer import ViewerGL  # noqa: PLC0415
-
-    device = "cuda:0"
-    names = ("Elastic", "Elastoplastic")
-    colors = ((0.15, 0.63, 0.76), (0.91, 0.45, 0.19))
-    tracks = []
-    indices = None
-    film_size = _FILM_GRID_SIZE
-    line = np.arange(film_size)
-    center_row = film_size // 2
-    section_rows = np.array((center_row * film_size + line, line * film_size + center_row))
-    spacing = 0.42 if indentation else 1.60
-    with wp.ScopedDevice(device):
-        for offset, plastic in ((0.0, False), (spacing, True)):
-            frames = []
-
-            def record(model, state, sim_time, frames=frames, offset=offset):
-                nonlocal indices
-                if indices is None:
-                    indices = wp.array(model.tri_indices.numpy().reshape(-1), dtype=wp.int32, device=device)
-                positions = state.particle_q.numpy()
-                positions[:, 0] += offset
-                sections = None
-                if indentation:
-                    center = center_row * (film_size + 1)
-                    measure = -1000.0 * float(positions[center, 2])
-                    points = positions[section_rows]
-                    points[:, :, 2] += 0.001
-                    sections = (
-                        wp.array(points[:, :-1].reshape(-1, 3), dtype=wp.vec3, device=device),
-                        wp.array(points[:, 1:].reshape(-1, 3), dtype=wp.vec3, device=device),
-                    )
-                else:
-                    measure = 100.0 * (float(positions[1, 0] - positions[0, 0]) - 1.0)
-                frames.append((wp.array(positions, dtype=wp.vec3, device=device), measure, sim_time, sections))
-
-            if indentation:
-                _film_indentation(unittest.TestCase(), device, observe=record, plastic=plastic)
-            else:
-                _uniaxial_unload(
-                    unittest.TestCase(),
-                    device,
-                    observe=record,
-                    peak_log_strain=math.log1p(0.30),
-                    yield_strain=0.02 if plastic else math.inf,
-                )
-            tracks.append(frames)
-
-        corners = [0, film_size - 1, film_size**2 - 1, film_size * (film_size - 1)] if indentation else [0, 1, 2]
-        outline = np.array([track[0][0].numpy()[corners] for track in tracks])
-        outline[:, :, 2] += 0.001 if indentation else 0.003  # Lift the outlines clear of the faces.
-        starts = wp.array(outline.reshape(-1, 3), dtype=wp.vec3, device=device)
-        ends = wp.array(np.roll(outline, -1, axis=1).reshape(-1, 3), dtype=wp.vec3, device=device)
-        frame_count = len(tracks[0])
-        sample_ticks = 2 if indentation else 15
-
-        viewer = ViewerGL()
-        try:
-            if indentation:
-                viewer.set_camera(wp.vec3(0.5 * spacing, -0.70, 0.38), pitch=-32.0, yaw=90.0)
-            else:
-                viewer.set_camera(wp.vec3(1.45, 0.45, 3.35), pitch=-89.0, yaw=90.0)
-            frame = 0
-            ticks = 0
-
-            def rewind():
-                nonlocal frame, ticks
-                frame = 0
-                ticks = 0
-
-            def draw_comparison(ui):
-                if indentation:
-                    ui.text(f"Same indentation load | peak {_FILM_PEAK_LOAD:.2f} N")
-                else:
-                    ui.text("Same axial load | white outlines mark the initial shape")
-                for name, color, track in zip(names, colors, tracks, strict=True):
-                    measure = track[frame][1]
-                    value = f"{measure:.2f} mm center depth" if indentation else f"{measure:+.2f}% axial stretch"
-                    ui.text_colored(ui.ImVec4(*color, 1.0), f"{name}   {value}")
-
-            viewer.register_ui_callback(draw_comparison, position="side")
-            viewer.set_reset_callback(rewind)
-            while viewer.is_running():
-                begin = time.monotonic()
-                viewer.begin_frame(tracks[0][frame][2])
-                for name, color, track in zip(names, colors, tracks, strict=True):
-                    points, _, _, sections = track[frame]
-                    viewer.log_mesh(name, points, indices, color=color)
-                    if sections is not None:
-                        viewer.log_lines(f"{name} center sections", *sections, (0.17, 0.22, 0.29))
-                viewer.log_lines("Reference outlines", starts, ends, (0.90, 0.88, 0.78))
-                viewer.end_frame()
-                if viewer.should_step():
-                    # Hold the recovered shape longer before restarting the cycle.
-                    hold_ticks = 60 if frame == frame_count - 1 else sample_ticks
-                    ticks += hold_ticks if viewer.is_paused() else 1
-                    if ticks >= hold_ticks:
-                        frame = (frame + 1) % frame_count
-                        ticks = 0
-                time.sleep(max(0.0, 1.0 / 30.0 - (time.monotonic() - begin)))
-        finally:
-            viewer.close()
-
-
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--view"]:
-        _view_cuda_trajectory()
-    elif sys.argv[1:] == ["--view", "indentation"]:
-        _view_cuda_trajectory(indentation=True)
-    else:
-        unittest.main()
+    unittest.main()

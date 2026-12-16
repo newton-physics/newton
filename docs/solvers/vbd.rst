@@ -248,12 +248,22 @@ author per-edge yield angles in radians, and enable the mode at construction:
     )
     state_in, state_out = model.state(), model.state()
 
-An edge's yield angle limits its elastic angular deviation; zero gives no
-elastic springback, and the default infinity retains elastic behavior. Scale
-angles with the rest mesh's dual widths to model a fixed yield curvature.
-The solver rejects negative and NaN thresholds at construction. If a runtime
-edit sets such a value, the edge retains its plastic offset until a finite,
-nonnegative threshold is restored.
+An edge's yield angle limits its elastic angular deviation. Zero gives no
+elastic springback. Scale angles with the rest mesh's dual widths to model
+a fixed yield curvature.
+
+The solver fixes ``particle_enable_bending_plasticity`` at construction.
+When enabled, it wraps angular differences across the branch cut and reads
+``model.vbd.edge_bending_yield_angle`` at each plastic update, even if all
+angles started at ``+inf``. Edit the existing array with ``assign()`` or
+``fill_()`` between steps. The next step sees the new values without
+``notify_model_changed()`` or CUDA graph recapture.
+
+Setting an angle to ``+inf`` (the default) freezes the edge's plastic offset.
+An existing crease still affects the elastic response. Restoring a finite,
+nonnegative angle allows yielding to resume. The solver rejects negative and
+NaN thresholds at construction. At runtime these values freeze the offset.
+
 After each timestep, excess bending is retained in
 ``state_out.vbd.edge_plastic_angle``. Subsequent steps use the model's original
 ``edge_rest_angle`` plus this state-local offset. The model is never deformed
@@ -381,7 +391,14 @@ threshold is the Euclidean norm of the two principal elastic log strains at
 yield. The default of positive infinity keeps the triangle elastic.
 ``vbd:tri_membrane_plastic_stretch_bounds`` optionally limits the cumulative
 principal plastic stretches. The dimensionless pair must contain unit stretch
-and defaults to ``(0, +inf)``. Rebuild the solver after changing these settings.
+and defaults to ``(0, +inf)``.
+
+The solver reads both arrays at construction. If all yield strains are
+``+inf``, it skips membrane plasticity. Otherwise it keeps private copies
+of the yield strains and stretch bounds. Editing either model array with
+``assign()`` or ``fill_()`` leaves existing solvers unchanged. Construct a
+new solver on the same model to apply edits, including the first finite
+yield strain. If using a CUDA graph, capture the new solver's step again.
 
 VBD freezes the effective reference at the start of each substep. After the
 position solve it projects the trial principal log strains onto the yield

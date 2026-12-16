@@ -104,6 +104,32 @@ def _bending_plasticity_loading(test, device):
             a, b = b, a
 
 
+def _bending_plasticity_parameter_lifetime(test, device):
+    """Read edits to an initially infinite threshold even when replaying the same graph."""
+    builder = _plastic_hinge_builder(yield_angle=math.inf)
+    builder.color(include_bending=True)
+    model = builder.finalize(device=device)
+    solver = SolverVBD(model, iterations=1, particle_enable_bending_plasticity=True)
+    state = model.state()
+    dt = 1.0 / 240.0
+    state.particle_q.assign(_plastic_hinge_points(1.0))
+    solver.step(state, state, None, None, dt)
+    np.testing.assert_array_equal(state.vbd.edge_plastic_angle.numpy(), [0.0])
+    if device.is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            solver.step(state, state, None, None, dt)
+
+    for threshold, angle, expected in ((0.2, 1.0, 0.8), (math.inf, 0.0, 0.8), (0.3, 0.0, 0.3)):
+        with test.subTest(threshold=threshold):
+            model.vbd.edge_bending_yield_angle.assign(np.array([threshold], dtype=np.float32))
+            state.particle_q.assign(_plastic_hinge_points(angle))
+            if device.is_cuda:
+                wp.capture_launch(capture.graph)
+            else:
+                solver.step(state, state, None, None, dt)
+            np.testing.assert_allclose(state.vbd.edge_plastic_angle.numpy(), [expected], atol=1.0e-6)
+
+
 def _bending_plasticity_with_membrane(test, device):
     """Yield independently or together with the same scale-aware hinge guard as elastic bending."""
     for scale, aspect, membrane, bending in (
@@ -341,6 +367,7 @@ class TestSolverVBDBendingPlasticity(unittest.TestCase):
 
 for _plasticity_test in (
     _bending_plasticity_loading,
+    _bending_plasticity_parameter_lifetime,
     _bending_plasticity_with_membrane,
     _bending_plasticity_springback,
     _bending_plasticity_angle_branch,

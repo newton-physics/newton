@@ -567,8 +567,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             particle_enable_bending_plasticity: Enable rate-independent, perfectly plastic
                 dihedral bending. Disabled by default. Register attributes with
                 :meth:`register_custom_attributes` before finalizing the model, then author
-                ``model.vbd.edge_bending_yield_angle`` [rad] per edge. Infinity keeps an edge
-                elastic; zero allows bending without elastic springback. Negative or NaN thresholds
+                ``model.vbd.edge_bending_yield_angle`` [rad] per edge. In-place edits to this
+                array take effect on the next step, including CUDA graph replay. Infinity freezes
+                the current plastic offset. Zero allows bending without elastic springback. Negative or NaN thresholds
                 raise at construction. If written at runtime, they freeze the affected edge's
                 history until a valid threshold is restored. Plastic offsets live
                 in ``state.vbd.edge_plastic_angle`` [rad], leaving ``model.edge_rest_angle``
@@ -2468,8 +2469,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
           - ``vbd:edge_plastic_angle`` [rad] on State, default zero
 
         .. experimental::
-            Membrane plasticity attributes may change. Rebuild the solver after changing the yield
-            thresholds or bounds. The history update does not support differentiation.
+            Membrane plasticity attributes may change. The solver fixes membrane activation,
+            yield strains, and stretch bounds at construction. Rebuild it after editing these
+            model arrays. The history update does not support differentiation.
 
         Attributes are declared in the ``vbd`` namespace so they can be authored
         in scenes. The Dahl attributes are authored in USD as
