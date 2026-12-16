@@ -1007,7 +1007,9 @@ class SolverKamino(SolverBase, CouplingInterface):
 
         self._contact_match_map = None
         if self._contacts_kamino is not None and self._contacts_kamino.data.remap is not None:
-            self._contact_match_map = self._kamino.ContactMatchMap(model.device, model.rigid_contact_max or 0)
+            self._contact_match_map = self._kamino.ContactMatchMap(
+                model.device, self._contacts_kamino.model_max_contacts_host, model.rigid_contact_max or 0
+            )
 
         # Declare an internal reference cache to be able to detect if
         # a Kamino-internal collision detector was used at runtime.
@@ -1279,10 +1281,10 @@ class SolverKamino(SolverBase, CouplingInterface):
         :attr:`Config.use_collision_detector` is enabled, Kamino's internal collision pipeline
         generates contacts on every step and ``contacts`` is not used as input. Otherwise, non-``None``
         contacts (for example, populated by :meth:`~newton.CollisionPipeline.collide`) are
-        converted to Kamino's internal format and used directly. Container contact
-        warm starting uses :attr:`Contacts.rigid_contact_match_index` when the
-        Newton pipeline enables contact matching, and otherwise matches the
-        contacts against the previous step with the same contact matcher.
+        converted to Kamino's internal format and used directly. Positional contact warm starts
+        use :attr:`Contacts.rigid_contact_match_index` when the Newton pipeline enables matching.
+        Otherwise Kamino searches by position.
+        The configured contact warm-start strategy still controls force redistribution.
 
         Args:
             state_in: The input state.
@@ -1371,7 +1373,6 @@ class SolverKamino(SolverBase, CouplingInterface):
                 contacts=self._contacts_kamino,
                 detector=self._detector,
                 dt=dt,
-                contacts_matched=contact_stream != 0,
             )
         except BaseException:
             if self._contact_match_map is not None:

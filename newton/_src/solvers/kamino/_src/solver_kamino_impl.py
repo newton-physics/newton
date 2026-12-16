@@ -157,13 +157,17 @@ class SolverKaminoImpl(SolverBase):
         self._config: SolverKaminoImpl.Config = config
         if config.dynamics_solver == "padmm":
             warmstart_mode = config.padmm.warmstart_mode
+            contact_warmstart_method = config.padmm.contact_warmstart_method
         elif config.dynamics_solver == "scc":
             warmstart_mode = config.scc.warmstart_mode
+            contact_warmstart_method = config.scc.contact_warmstart_method
         elif config.dynamics_solver == "lox":
             warmstart_mode = "containers"
+            contact_warmstart_method = config.lox.contact_warmstart_method
         else:
             raise ValueError(f"Unsupported dynamics solver: {config.dynamics_solver}")
         self._warmstart_mode = WarmStartMode.from_string(warmstart_mode)
+        self._contact_warmstart_method = WarmstarterContacts.Method.from_string(contact_warmstart_method)
         self._rotation_correction: JointCorrectionMode = JointCorrectionMode.from_string(config.rotation_correction)
 
         # ---------------------------------------------------------------------------
@@ -355,9 +359,10 @@ class SolverKaminoImpl(SolverBase):
         self._ws_contacts: WarmstarterContacts | None = None
         if self._warmstart_mode == WarmStartMode.CONTAINERS:
             self._ws_limits = WarmstarterLimits(limits=self._limits)
-            if contacts is not None and contacts.model_max_contacts_host > 0:
-                self._ws_contacts = WarmstarterContacts(contacts, self._model.geoms.wid, self._model.size.num_worlds)
-        self._contacts_matched = False
+            self._ws_contacts = WarmstarterContacts(
+                contacts=contacts,
+                method=self._contact_warmstart_method,
+            )
 
         # Allocate the solution metrics evaluator if enabled
         self._metrics: SolutionMetrics | None = None
@@ -778,7 +783,6 @@ class SolverKaminoImpl(SolverBase):
         contacts: ContactsKamino | None = None,
         detector: CollisionDetector | None = None,
         dt: float | None = None,
-        contacts_matched: bool = False,
     ):
         """
         Progresses the simulation by a single time-step `dt` given the current
@@ -793,12 +797,7 @@ class SolverKaminoImpl(SolverBase):
             detector: An optional collision detector to use for generating contacts at the current state.
                 If `None`, the `contacts` data will be used as the current set of active contacts.
             dt: A uniform time-step to apply uniformly to all worlds of the simulation.
-            contacts_matched: Whether ``contacts.data.matched_slots`` already holds the collision
-                pipeline's matches for this step. Otherwise, contacts are matched against the
-                previous step's contacts before warm starting.
         """
-        self._contacts_matched = contacts_matched
-
         # If specified, configure the internal per-world solver time-step uniformly from the input argument
         if dt is not None:
             self._model.time.set_uniform_timestep(dt)
@@ -812,23 +811,17 @@ class SolverKaminoImpl(SolverBase):
         #  - Optionally calls limit and contact detection to generate unilateral constraints
         #  - Solves the forward dynamics sub-problem to compute constraint reactions
         #  - Integrates the state forward in time
-        try:
-            self._integrator.integrate(
-                forward=self._solve_forward_dynamics,
-                model=self._model,
-                data=self._data,
-                state_in=state_in,
-                state_out=state_out,
-                control=control,
-                limits=self._limits,
-                contacts=contacts,
-                detector=detector,
-            )
-        except BaseException:
-            if self._ws_contacts is not None and not contacts_matched:
-                # Matching may have advanced before the solve cached its reactions.
-                self._ws_contacts.reset_matching()
-            raise
+        self._integrator.integrate(
+            forward=self._solve_forward_dynamics,
+            model=self._model,
+            data=self._data,
+            state_in=state_in,
+            state_out=state_out,
+            control=control,
+            limits=self._limits,
+            contacts=contacts,
+            detector=detector,
+        )
         if self._carry_welded_bodies:
             self._solver_fd.carry_welded_bodies()
 
@@ -1031,7 +1024,6 @@ class SolverKaminoImpl(SolverBase):
         # Reset the warm-starting caches if enabled
         if self._warmstart_mode == WarmStartMode.CONTAINERS:
             self._ws_limits.reset(world_mask=world_mask)
-        if self._ws_contacts is not None:
             self._ws_contacts.reset(world_mask=world_mask)
 
     ###
@@ -1190,8 +1182,7 @@ class SolverKaminoImpl(SolverBase):
         # constraints containers from the current solver data
         if self._warmstart_mode == WarmStartMode.CONTAINERS:
             self._ws_limits.warmstart(self._limits)
-            if self._ws_contacts is not None and contacts is not None:
-                self._ws_contacts.warmstart(contacts, matched=self._contacts_matched)
+            self._ws_contacts.warmstart(self._model, self._data, contacts)
 
         # Solve the forward dynamics sub-problem to compute the total effective
         # body wrenches applied to each body of the system
@@ -1202,8 +1193,7 @@ class SolverKaminoImpl(SolverBase):
         # NOTE: This needs to happen after unpacking the multipliers
         if self._warmstart_mode == WarmStartMode.CONTAINERS:
             self._ws_limits.update(self._limits)
-            if self._ws_contacts is not None and contacts is not None:
-                self._ws_contacts.update(contacts)
+            self._ws_contacts.update(contacts)
 
     def _solve_dual_forward_dynamics(self, contacts: ContactsKamino | None = None):
         """
