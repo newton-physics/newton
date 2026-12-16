@@ -189,6 +189,9 @@ def validate_joint_dof_updates_kernel(
     joint_friction: wp.array[wp.float32],
     joint_friction_load: wp.array[wp.float32],
     joint_dof_type: wp.array[wp.int32],
+    joint_parent: wp.array[wp.int32],
+    joint_child: wp.array[wp.int32],
+    built_is_immovable: wp.array[wp.int32],
     dynamic_cts_offset: wp.array[wp.int32],
     dynamic_cts_axis: wp.array[wp.int32],
     friction_cts_offset: wp.array[wp.int32],
@@ -205,7 +208,15 @@ def validate_joint_dof_updates_kernel(
 ):
     """Find the first structural change to joint degree-of-freedom properties."""
     tid = wp.tid()
+    # Construction culls every row of a joint without a dynamic endpoint, so its
+    # DoF properties cannot require rows. Immovability flips are checked separately.
+    has_dynamic_body = False
     if tid < joint_count:
+        parent = joint_parent[tid]
+        has_dynamic_body = built_is_immovable[joint_child[tid]] == 0 or (
+            parent >= 0 and built_is_immovable[parent] == 0
+        )
+    if has_dynamic_body:
         dof_start = joint_qd_start[tid]
         dof_end = joint_qd_start[tid + 1]
         dynamic_row = dynamic_cts_offset[tid]
@@ -1136,6 +1147,9 @@ def validate_model_structural_updates(
                 model.joint_friction,
                 joints.f_load_j,
                 joints.dof_type,
+                model.joint_parent,
+                model.joint_child,
+                built_is_immovable,
                 joints.dynamic_cts_offset,
                 joints.dynamic_cts_axis,
                 joints.friction_cts_offset,

@@ -730,7 +730,12 @@ class TestSolverKaminoJointFrictionDominantArmature(NewtonTestCase):
 
 
 def _build_loaded_pin(
-    friction: float, friction_load: float, *, radial_force_limit: float = float("inf"), revolute: bool = True
+    friction: float,
+    friction_load: float,
+    *,
+    radial_force_limit: float = float("inf"),
+    revolute: bool = True,
+    kinematic: bool = False,
 ) -> newton.Model:
     """Create a radially loaded horizontal pin, or a slider for joint-type validation."""
     builder = newton.ModelBuilder()
@@ -750,6 +755,7 @@ def _build_loaded_pin(
             _BODY_PRINCIPAL_INERTIA,
         ],
         lock_inertia=True,
+        is_kinematic=kinematic,
     )
     add_joint = builder.add_joint_revolute if revolute else builder.add_joint_prismatic
     joint = add_joint(-1, body, axis=newton.Axis.Y, friction=friction)
@@ -857,6 +863,27 @@ class TestSolverKaminoJointFrictionLoad(NewtonTestCase):
         model.joint_friction_load.assign([0.1])
         with self.assertRaises(RuntimeError):
             solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+
+    def test_mjcf_import_reads_the_friction_load_attributes(self):
+        """Registered attributes are read from MJCF joint elements like other custom attributes."""
+        mjcf = """<mujoco><worldbody><body pos="0 0 1">
+            <joint type="hinge" axis="0 1 0" joint_friction_load="0.2" joint_friction_radial_force_limit="5"/>
+            <geom type="sphere" size="0.1" mass="1"/>
+        </body></worldbody></mujoco>"""
+        builder = newton.ModelBuilder()
+        SolverKamino.register_custom_attributes(builder)
+        builder.add_mjcf(mjcf)
+        model = builder.finalize(device=test_context.device)
+        np.testing.assert_allclose(model.joint_friction_load.numpy(), [0.2])
+        np.testing.assert_allclose(model.joint_friction_radial_force_limit.numpy(), [5.0])
+
+    def test_runtime_update_accepts_friction_on_an_immovable_joint(self):
+        """A joint without a dynamic body has no rows, so friction on it needs no row at runtime either."""
+        for friction, friction_load in ((0.1, 0.0), (0.0, 0.1)):
+            with self.subTest(friction=friction, friction_load=friction_load):
+                model = _build_loaded_pin(friction, friction_load, kinematic=True)
+                solver = SolverKamino(model, make_padmm_dense_config())
+                solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
 
 
 if __name__ == "__main__":

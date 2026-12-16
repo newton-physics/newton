@@ -1723,8 +1723,12 @@ class SolverKamino(SolverBase, CouplingInterface):
         This is a bearing model with a coefficient in meters, separate from
         ``steel:joint_friction_load_coefficient`` of :class:`~newton.solvers.SolverSteel`, which
         follows the PhysX articulation law ``c (|F| + |T|)`` over the full transmitted force and
-        torque; each solver reads only its own attribute. Importers do not read these attributes;
-        assign them on the finalized model. The LOX backend only accepts a zero
+        torque; each solver reads only its own attribute. No USD schema declares these
+        attributes, but when they are registered before import, the USD importer reads authored
+        ``newton:joint_friction_load`` and ``newton:joint_friction_radial_force_limit`` values on
+        revolute joint prims, and the MJCF importer reads ``joint_friction_load`` and
+        ``joint_friction_radial_force_limit`` attributes on ``<joint>`` elements. They can also be
+        assigned on the finalized model. The LOX backend only accepts a zero
         ``joint_friction_load``.
 
         .. experimental::

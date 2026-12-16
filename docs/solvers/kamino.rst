@@ -630,7 +630,10 @@ positive value creates the friction constraint even without
 :attr:`~newton.Model.joint_friction`. PADMM and SCC support it; LOX rejects a
 nonzero value. This bearing model is separate from SolverSteel's
 ``steel:joint_friction_load_coefficient``, and neither solver reads the other's
-attribute.
+attribute. No USD schema declares these attributes, but when they are registered
+before import, the USD importer reads authored ``newton:joint_friction_load`` and
+``newton:joint_friction_radial_force_limit`` values on joint prims, and the MJCF
+importer reads attributes of the same names on ``<joint>`` elements.
 
 The forward-kinematics solver still partitions each joint as entirely passive
 or entirely actuated. Different non-passive target modes are allowed within a
