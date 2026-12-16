@@ -1135,7 +1135,7 @@ add_example_test(
     name="robot.example_robot_anymal_c_walk",
     devices=cuda_test_devices,
     test_options={
-        "requires": ("pxr.Usd", "onnx", "warp_nn", "trimesh", "collada"),
+        "requires": ("pxr.Usd", "git", "onnx", "warp_nn", "trimesh", "collada"),
         "num-frames": 500,
         "solver": "style3d",
     },
@@ -1162,7 +1162,7 @@ add_example_test(
     TestRobotExamples,
     name="robot.example_robot_anymal_d",
     devices=cuda_test_devices,
-    test_options={"requires": ("pxr.Usd",), "num-frames": 100, "world-count": 1, "solver": "style3d"},
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 100, "world-count": 1, "solver": "style3d"},
     use_viewer=True,
     test_suffix="style3d",
 )
@@ -1177,7 +1177,7 @@ add_example_test(
     TestRobotExamples,
     name="robot.example_robot_g1",
     devices=cuda_test_devices,
-    test_options={"requires": ("pxr.Usd",), "num-frames": 500, "world-count": 4, "solver": "style3d"},
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 500, "world-count": 4, "solver": "style3d"},
     use_viewer=True,
     test_suffix="style3d",
 )
@@ -1213,7 +1213,7 @@ add_example_test(
     TestRobotExamples,
     name="robot.example_robot_h1",
     devices=cuda_test_devices,
-    test_options={"requires": ("pxr.Usd",), "num-frames": 500, "world-count": 4, "solver": "style3d"},
+    test_options={"requires": ("pxr.Usd", "git"), "num-frames": 500, "world-count": 4, "solver": "style3d"},
     use_viewer=True,
     test_suffix="style3d",
 )
@@ -1302,7 +1302,7 @@ add_example_test(
     TestRobotExamples,
     name="robot.example_robot_panda_hydro",
     devices=cuda_test_devices,
-    test_options={"requires": ("pxr.Usd", "trimesh", "collada"), "num-frames": 720, "solver": "style3d"},
+    test_options={"requires": ("pxr.Usd", "git", "trimesh", "collada"), "num-frames": 720, "solver": "style3d"},
     use_viewer=True,
     test_suffix="style3d",
 )
@@ -1329,7 +1329,7 @@ add_example_batch(
         {
             "devices": cuda_test_devices,
             "test_options": {
-                "requires": ("onnx", "warp_nn", "pxr.Usd"),
+                "requires": ("onnx", "warp_nn", "pxr.Usd", "git"),
                 "num-frames": 100,
                 "solver": "style3d",
             },
