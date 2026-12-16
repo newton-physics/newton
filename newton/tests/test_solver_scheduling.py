@@ -385,9 +385,11 @@ class TestSolverScheduling(unittest.TestCase):
         n = wp.zeros(1, dtype=int, device=device)
         inputs = [wp.zeros(len(ids), dtype=int, device=device) for _ in range(4)]
         outputs = [wp.zeros(k, dtype=int, device=device) for k in (8, 8, 8, cap + 2, 8)]
+        degree = wp.empty(3, dtype=int, device=device)
         g.build(n, *inputs, *outputs)
         with wp.ScopedCapture(device=device) as capture:
             g.build(n, *inputs, *outputs)
+            g.count_tail_degrees(1, outputs[3], inputs[1], inputs[2], degree)
         for perm in (ids, ids[:0], ids[::2], ids[::-1]):
             n.fill_(len(perm))
             for buf, arr in zip(inputs, (ids, left, right, widths), strict=True):
@@ -400,13 +402,19 @@ class TestSolverScheduling(unittest.TestCase):
             if len(perm) == len(ids):
                 self.assertGreater(offsets[-1], offsets[-2])
             row = 0
+            expected = np.zeros(3, dtype=np.int32)
             seen = set()
             for k in range(len(unique)):
                 self.assertEqual(starts[k], row)
                 pair = pairs[members[order[k]]]
                 self.assertNotIn(pair, seen)
                 seen.add(pair)
+                if k >= offsets[1]:
+                    for body in pair:
+                        if body >= 0:
+                            expected[body] += 1
                 for item in sorted(i for i in perm if pairs[i] == pair):
                     self.assertEqual(slots[item], row)
                     row += widths[item]
             self.assertEqual(seen, set(unique))
+            np.testing.assert_array_equal(degree.numpy(), expected)

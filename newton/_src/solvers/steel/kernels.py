@@ -9093,6 +9093,53 @@ def normalize_propagation_split(body_rows: wp.array[int], split: wp.array3d[floa
         split[body, r, c] = split[body, r, c] / float(rows)
 
 
+@wp.func
+def _split_weight(weight: float, diagonal: float, original: float):
+    # Keep the same spring equilibrium when splitting changes the solver diagonal.
+    return weight * diagonal / (weight * diagonal + (1.0 - weight) * original)
+
+
+@wp.kernel(enable_backward=False)
+def split_contact_tail(
+    first: int,
+    offsets: wp.array[int],
+    starts: wp.array[int],
+    count: wp.array[int],
+    degree: wp.array[int],
+    body_a: wp.array2d[int],
+    body_b: wp.array2d[int],
+    ja: wp.array3d[float],
+    jb: wp.array3d[float],
+    cfm: float,
+    ma: wp.array3d[float],
+    mb: wp.array3d[float],
+    eff: wp.array2d[float],
+    weights: wp.array2d[float],
+):
+    """Split a free body's mass across its tail pairs after applying the physical warm start."""
+    start = offsets[first]
+    if start >= offsets[offsets.shape[0] - 1]:
+        return
+    row = starts[start] + wp.tid()
+    if row >= count[0] or row >= eff.shape[1]:
+        return
+    d = cfm
+    a = body_a[0, row]
+    b = body_b[0, row]
+    if a >= 0:
+        for k in range(6):
+            ma[0, row, k] *= float(degree[a])
+            d += ja[0, row, k] * ma[0, row, k]
+    if b >= 0:
+        for k in range(6):
+            mb[0, row, k] *= float(degree[b])
+            d += jb[0, row, k] * mb[0, row, k]
+    if d > 0.0 and eff[0, row] > 0.0:
+        if weights.shape[1] > 1 and weights[0, row] < 1.0:
+            weights[0, row] = _split_weight(weights[0, row], d, 1.0 / eff[0, row])
+        eff[0, row] = 1.0 / d
+
+
 @wp.kernel
 def compute_propagation_effective_mass_and_rhs(
     propagation_constraint_count: wp.array[int],
@@ -9204,7 +9251,7 @@ def compute_propagation_effective_mass_and_rhs(
     if contact_w < 1.0:
         if row_w < 1.0 and d != d_unsplit:
             # Regularize against the unsplit diagonal so splitting changes the step, not the fixed point.
-            row_w = contact_w * d / (contact_w * d + (1.0 - contact_w) * d_unsplit)
+            row_w = _split_weight(contact_w, d, d_unsplit)
         propagation_row_w[world, i] = row_w
 
 

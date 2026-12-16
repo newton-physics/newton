@@ -1531,6 +1531,49 @@ class TestSteelLargeWorld(unittest.TestCase):
                 np.testing.assert_array_equal(compact, ordered)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
+    def test_split_contact_pairs(self):
+        """Several contacts per box share one mass split on the moving platform."""
+        b = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        for j in range(64):
+            x = float(j * 3)
+            base = b.add_body(xform=wp.transform(wp.vec3(x, 0.0, 0.0), wp.quat_identity()))
+            b.add_shape_box(base, hx=1.0, hy=1.0, hz=0.1)
+            for i in range(16):
+                p = wp.vec3(x + (i % 4 - 1.5) * 0.4, (i // 4 - 1.5) * 0.4, 0.199)
+                b.add_shape_box(b.add_body(xform=wp.transform(p, wp.quat_identity())), hx=0.1, hy=0.1, hz=0.1)
+        m = b.finalize(device="cuda:0")
+        pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768)
+        contacts = pipe.contacts()
+        a, z = m.state(), m.state()
+        pipe.collide(a, contacts)
+        solver = SolverSteel(
+            m,
+            articulated_contact_response="propagation",
+            solve_mode="colored",
+            propagation_color_order="split",
+            deterministic=wp.DeterministicMode.NOT_GUARANTEED,
+            propagation_constraint_max=131072,
+            articulation_constraint_max=32,
+            iterations=16,
+            velocity_iterations=0,
+            contact_hertz=240.0,
+            friction_anchor_beta=0.04,
+        )
+        solver.step(a, z, None, contacts, 1.0 / 120)
+        with wp.ScopedCapture(device=m.device) as capture:
+            solver.step(a, z, None, contacts, 1.0 / 120)
+        wp.capture_launch(capture.graph)
+        solver.check_constraint_capacity()
+        counts = solver._split_tail.degree.numpy().reshape(-1, 17)
+        np.testing.assert_array_equal(counts[:, 0], 7)
+        np.testing.assert_array_equal(counts[:, 1:].sum(axis=1), 7)
+        v = z.body_qd.numpy()[:, :3].reshape(-1, 17, 3)
+        self.assertLess(v[:, 0, 2].max(), 0.0)
+        self.assertGreater(v[:, 1:, 2].min(), 0.0)
+        momentum = v * m.body_mass.numpy().reshape(-1, 17, 1)
+        np.testing.assert_allclose(momentum.sum(axis=1), 0.0, atol=2e-5)
+
+    @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_contact_island_replay(self):
         """An inactive standalone joint changes the schedule but leaves all stack responses identical."""
         b = newton.ModelBuilder()

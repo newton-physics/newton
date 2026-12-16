@@ -248,6 +248,7 @@ from .kernels import (
     solve_compact_diagonal_mass,
     solve_diagonal_mass,
     solve_limit_rows,
+    split_contact_tail,
     stash_body_velocities,
     subtract_arrays,
     sweep_free_velocity_limits,
@@ -2557,7 +2558,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         propagation_same_articulation_rows: bool = False,
         propagation_cached_response: bool = True,
         propagation_cached_response_body_max: int = 8,
-        propagation_color_order: Literal["contact", "longest_first", "compact"] = "contact",
+        propagation_color_order: Literal["contact", "longest_first", "compact", "split"] = "contact",
         deterministic: wp.DeterministicMode | None = None,
         nesterov_momentum: bool = False,
         parallel_contact_rows: bool = False,
@@ -3202,7 +3203,12 @@ class SolverSteel(SolverBase, CouplingInterface):
                 Experimental ``"compact"`` assigns each winning pair the earliest
                 conflict-free color among the first 31, falling back to its original
                 round. This can shorten long sweeps in dense stacks but changes
-                convergence. Outside grouped CUDA scheduling it behaves like ``"contact"``.
+                convergence. Experimental ``"split"`` runs nine compact colors, then solves
+                remaining pairs concurrently with each body's mass divided among its
+                remaining pairs. This can reduce convergence and uses atomic velocity
+                updates. It falls back to compact ordering for deterministic solves,
+                articulated response, local joints, compliance or temporal iterations.
+                Outside grouped CUDA scheduling both behave like ``"contact"``.
                 ``solve_mode="serial"`` ignores it.
             deterministic: Run-to-run determinism of the solve. Pass a :class:`warp.DeterministicMode`, or
                 ``None`` (default) to inherit ``wp.config.deterministic``, which defaults to
@@ -3536,9 +3542,9 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._propagation_cached_response_body_max = int(propagation_cached_response_body_max)
         if self._propagation_cached_response_body_max < 1:
             raise ValueError("propagation_cached_response_body_max must be at least 1")
-        if propagation_color_order not in ("contact", "longest_first", "compact"):
+        if propagation_color_order not in ("contact", "longest_first", "compact", "split"):
             raise ValueError(
-                f"propagation_color_order must be 'contact', 'longest_first' or 'compact', got {propagation_color_order!r}"
+                f"propagation_color_order must be 'contact', 'longest_first', 'compact' or 'split', got {propagation_color_order!r}"
             )
         self._propagation_color_order = propagation_color_order
         self._reduce_contact_patches = bool(reduce_contact_patches)
@@ -9797,6 +9803,30 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._local_joints.prepare(self, state_in, control, dt, reuse_rows)
                 if self._contact_warmstart and self._temporal_steps == 1:
                     self._apply_propagation_warmstart_velocity()
+                if self._split_tail is not None:
+                    wp.launch(
+                        split_contact_tail,
+                        dim=self._propagation_max_constraints,
+                        inputs=[
+                            self._split_tail.first,
+                            self._color_world_offsets,
+                            self._color_world_row_order,
+                            self._propagation_constraint_count,
+                            self._split_tail.degree,
+                            self._propagation_body_a,
+                            self._propagation_body_b,
+                            self._propagation_J_a,
+                            self._propagation_J_b,
+                            self._cfm,
+                        ],
+                        outputs=[
+                            self._propagation_MiJt_a,
+                            self._propagation_MiJt_b,
+                            self._propagation_eff_mass_inv,
+                            self._propagation_row_w,
+                        ],
+                        device=model.device,
+                    )
                 launch = functools.partial(
                     self._launch_propagation_solve,
                     self._rhs,
@@ -11852,7 +11882,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             if self._grid_coloring is not None and self._grid_coloring.group_pairs:
                 # Dense stacks can fill the whole parallel prefix even after
                 # compaction. The adaptive gap gate usually leaves fewer colors.
-                if self._propagation_color_order == "compact":
+                if self._propagation_color_order in ("compact", "split"):
                     self._compact_color_limit = len(self._wide_color_passes) - 1
                 elif reach is not None:
                     self._compact_color_limit = 12
@@ -13167,6 +13197,7 @@ class SolverSteel(SolverBase, CouplingInterface):
         self._grid_coloring = None
         self._compact_color_limit = None
         self._wide_color_passes = ()
+        self._split_tail = None
         self._pgs_solve_propagation_colored_warp_kernel = None
         self._pgs_solve_propagation_colored_block_kernel = None
         if not self._propagation_active:
@@ -13336,7 +13367,23 @@ class SolverSteel(SolverBase, CouplingInterface):
                     head = min(entries - 2, 24 if grouped else max(8, 4 * rows // bodies))
                 # Compaction can place long runs throughout the prefix, including
                 # point contacts on dense mesh pairs.
-                compact = grouped and self._propagation_color_order == "compact"
+                compact = grouped and self._propagation_color_order in ("compact", "split")
+                if (
+                    grouped
+                    and self._propagation_color_order == "split"
+                    and self._free_only_response
+                    and not self._ordered_rows
+                    and not self._contact_compliance
+                    and self._local_joints is None
+                    and self._temporal_steps == 1
+                    and island_start is None
+                ):
+                    # Keep the dense core sequential for stacked contacts.
+                    head = 9
+                    self._split_tail = _SplitTail()
+                    self._split_tail.first = head
+                    self._split_tail.degree = wp.empty(bodies, dtype=int, device=model.device)
+                    self._split_tail.before = wp.empty_like(self._propagation_body_qd)
                 compact_points = compact and not self._friction_anchors_enabled
                 variable_colors = 4 if grouped and self._friction_anchors_enabled else 0
                 passes = wide_color_blocks(
@@ -13347,6 +13394,9 @@ class SolverSteel(SolverBase, CouplingInterface):
                 )
 
                 def make_pass(width):
+                    split = self._split_tail if width == 1 else None
+                    if split is not None:
+                        width = passes[0]
                     islands = self._grid_coloring.islands if width == 1 and island_start is not None else None
                     parallel_pairs = island_start is not None and self._parallel_contact_rows
                     # Cover 24 pairs per block at eight lanes each without crowding out smaller islands.
@@ -13364,6 +13414,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         friction_mode=self._friction_mode,
                         contact_torsion=self._propagation_torsion_rows,
                         blocks_per_world=width,
+                        split_tail=split is not None,
                         island_tail=islands is not None,
                         parallel_pairs=parallel_pairs,
                         grouped=grouped,
@@ -13371,7 +13422,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         compact_points=compact_points,
                         point_triples=compact_points and self._friction_every_contact,
                     )
-                    return kernel, tiles, threads, islands
+                    return kernel, tiles, threads, islands if split is None else split
 
                 self._wide_color_passes = tuple(make_pass(width) for width in passes)
         self._allocate_colored_buffers(model, rows)
@@ -13491,6 +13542,14 @@ class SolverSteel(SolverBase, CouplingInterface):
                     self._color_unit_sorted,
                     compact=self._compact_color_limit is not None,
                 )
+                if self._split_tail is not None:
+                    self._grid_coloring.count_tail_degrees(
+                        self._split_tail.first,
+                        self._color_world_offsets,
+                        self._color_unit_body_a,
+                        self._color_unit_body_b,
+                        self._split_tail.degree,
+                    )
             else:
                 wp.launch_tiled(
                     self._color_prebuild_kernel,
@@ -14621,14 +14680,20 @@ class SolverSteel(SolverBase, CouplingInterface):
             inputs.extend((self._relaxation, int(regularize), int(friction_start_iteration), int(global_iter)))
 
             def launch(entry, color):
-                kernel, tiles, threads, islands = entry
-                schedule = islands if islands is not None else color
+                kernel, tiles, threads, schedule = entry
+                if schedule is None:
+                    schedule = color
+                elif self._split_tail is not None:
+                    wp.copy(schedule.before, self._propagation_body_qd)
                 wp.launch_tiled(
                     kernel, dim=[tiles], inputs=[*inputs, schedule], outputs=outputs, block_dim=threads, device=device
                 )
 
             launch_color_passes(
-                self._wide_color_passes, launch, grid=self._grid_coloring, compact_limit=self._compact_color_limit
+                self._wide_color_passes,
+                launch,
+                grid=self._grid_coloring if self._split_tail is None else None,
+                compact_limit=self._compact_color_limit,
             )
             return
         if self._pgs_solve_propagation_colored_warp_kernel is None:
@@ -20882,6 +20947,13 @@ def _parallel_pair_rows(lanes: int) -> str:
     """
 
 
+@wp.struct
+class _SplitTail:
+    first: int
+    degree: wp.array[int]
+    before: wp.array2d[float]
+
+
 @cache
 def _get_pgs_solve_propagation_colored_block_kernel(
     propagation_max_constraints: int,
@@ -20899,6 +20971,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     point_triples: bool = False,
     island_tail: bool = False,
     parallel_pairs: bool = False,
+    split_tail: bool = False,
 ) -> "wp.Kernel":
     """Build a colored sweep with scalar or cooperative contact units.
 
@@ -21001,17 +21074,33 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         """
     for side in ("a", "b"):
         if grouped:
+            # Split pairs read a common snapshot. Only the velocity change
+            # contributes to free bodies, which have no tree impulse pass.
+            velocity = "schedule.before" if split_tail else "propagation_body_qd"
+            impulse = "0.f" if split_tail else f"propagation_body_impulses.data[b{side} * 6 + k]"
             pair_load += f"""
             const int b{side} = propagation_body_{side}.data[world_base + start_slot];
             alignas(8) float v{side}[6], p{side}[6];
             if (b{side} >= 0) {{
                 #pragma unroll
                 for (int k = 0; k < 6; ++k) {{
-                    v{side}[k] = propagation_body_qd.data[b{side} * 6 + k];
-                    p{side}[k] = propagation_body_impulses.data[b{side} * 6 + k];
+                    v{side}[k] = {velocity}.data[b{side} * 6 + k];
+                    p{side}[k] = {impulse};
                 }}
             }}
             """
+            if split_tail:
+                pair_store += f"""
+            if (b{side} >= 0) {{
+                const float inv = 1.f / schedule.degree.data[b{side}];
+                #pragma unroll
+                for (int k = 0; k < 6; ++k) {{
+                    const int i = b{side} * 6 + k;
+                    atomicAdd(&propagation_body_qd.data[i], (v{side}[k] - schedule.before.data[i]) * inv);
+                }}
+            }}
+                """
+                continue
             pair_store += f"""
             if (b{side} >= 0) {{
                 #pragma unroll
@@ -21284,12 +21373,12 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     const int off_base = world * {NE};
     const int n_units = world_color_offsets.data[off_base + {NE} - 1];
 {stage_prologue}
-    const int first_color = schedule;
+    const int first_color = {"schedule.first" if split_tail else "schedule"};
     int seg_start = world_color_offsets.data[off_base + first_color];
     for (int c = first_color; c < {stop_color} && seg_start < n_units; ++c) {{
-        const int seg_end = world_color_offsets.data[off_base + c + 1];
+        const int seg_end = {"n_units" if split_tail else "world_color_offsets.data[off_base + c + 1]"};
         if (c + 2 < {NE}) {{
-            // The units of one color share no body.
+            // A regular color owns its endpoints. Split pairs merge their changes atomically.
             for (int w = seg_start + {lane_offset}; w < seg_end; w += {B * blocks_per_world // lanes}) {{
                 const int start_slot = world_row_order.data[world_base + w];
 {body}
@@ -21308,7 +21397,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
 #endif
 """
 
-    schedule_type = IslandColors if island_tail else int
+    schedule_type = _SplitTail if split_tail else IslandColors if island_tail else int
     if island_tail:
 
         def solve_jobs(lanes, rows):
@@ -21478,6 +21567,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     )
     if blocks_per_world > 1:
         name += f"_b{blocks_per_world}"
+    if split_tail:
+        name += "_split"
     if island_tail:
         name += "_islands"
     if grouped:

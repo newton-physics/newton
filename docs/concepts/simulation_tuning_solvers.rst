@@ -473,7 +473,15 @@ repository examples spend tuning effort, not a shared solver API.
        ``propagation_color_order="compact"`` fills earlier colors with independent
        pairs to shorten the sweep. Check stack drift at the intended iteration
        count because this can reorder dependent contacts. Other schedules
-       use the default contact order for this setting. Both solve modes of
+       use the default contact order for this setting.
+       For dense free-body stacks, experimental ``propagation_color_order="split"``
+       processes nine compact colors in sequence, then solves all remaining pairs
+       concurrently. Each body divides its mass among those pairs. Check drift and
+       settling at the target iteration count, especially on high stacks. The
+       parallel tail uses atomic velocity updates. Deterministic solves, articulated
+       response, standalone joints, island scheduling, compliance and temporal
+       iterations fall back to compact ordering.
+       Both solve modes of
        ``"propagation"`` solve contact torsion with ``contact_torsion_device=True`` and
        ``velocity_iterations=0``. ``solve_mode="serial"`` rejects contact compliance with
        ``"propagation"``, and ``solve_mode="colored"`` accepts it without contact torsion, which

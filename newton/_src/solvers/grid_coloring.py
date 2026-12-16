@@ -261,6 +261,24 @@ class IslandColors:
 
 
 @wp.kernel
+def _tail_degrees(
+    first: int,
+    offsets: wp.array[int],
+    order: wp.array[int],
+    left: wp.array[int],
+    right: wp.array[int],
+    degree: wp.array[int],
+):
+    i = offsets[first] + wp.tid()
+    if i < offsets[offsets.shape[0] - 1]:
+        j = order[i]
+        if left[j] >= 0:
+            wp.atomic_add(degree, left[j], 1)
+        if right[j] >= 0:
+            wp.atomic_add(degree, right[j], 1)
+
+
+@wp.kernel
 def _join_tail(
     first: int,
     offsets: wp.array[int],
@@ -371,6 +389,18 @@ class GridColoring:
     def _conditional(self):
         device = self.counts.device
         return device.is_cuda and device.captures.get(device.stream) is not None and wp.is_conditional_graph_supported()
+
+    def count_tail_degrees(self, first, offsets, left, right, degree):
+        """Count incident jobs per writable endpoint after the first colors, once per grouped pair."""
+        if self.islands is not None:
+            raise ValueError("Island scheduling reuses the global permutation")
+        degree.zero_()
+        wp.launch(
+            _tail_degrees,
+            dim=self.capacity,
+            inputs=[first, offsets, self.values, left, right, degree],
+            device=self.device,
+        )
 
     def schedule_tail(self, first: int, launch, *, compact: bool = False) -> None:
         """Choose the first single-block color on device during graph replay.
