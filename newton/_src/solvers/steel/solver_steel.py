@@ -20735,7 +20735,55 @@ def _get_pgs_solve_propagation_colored_warp_kernel(
     )
 
 
-def _parallel_pair_rows(lanes: int, pair_projection: str) -> str:
+def _tangent_projection(*, staged: bool = False, parallel: bool = False) -> str:
+    """Project a fixed-normal tangent pair using the sweep's velocity storage."""
+    sibling = "off + 1" if parallel else "world_base + (parent_idx + 2)"
+    source = f"""
+        const int sib_off = {sibling};
+        const float other = propagation_impulses.data[sib_off];
+    """
+    if parallel:
+        # With no normal load, remove both old tangents without fetching
+        # the sibling Jacobian or solving its two-dimensional system.
+        source += """
+        if (radius == 0.f) {
+            new_impulse = 0.f;
+            sib_delta = -other;
+            propagation_impulses.data[sib_off] = 0.f;
+        } else {
+        """
+    source += """
+        float sibling_residual = propagation_rhs.data[sib_off];
+        float cross = 0.0f;
+        for (int k = 0; k < 6; ++k) {
+    """
+    for side in ("a", "b"):
+        body = f"l{side}" if staged else f"b{side}"
+        velocity = f"s_qd[{body} * 6 + k]" if staged else f"v{side}[k]"
+        jacobian = f"j{side}[k]" if parallel else f"propagation_J_{side}.data[off * 6 + k]"
+        source += f"""
+            if ({body} >= 0) sibling_residual += propagation_J_{side}.data[sib_off * 6 + k] * {velocity};
+            if ({body} >= 0) cross += {jacobian} * propagation_MiJt_{side}.data[sib_off * 6 + k];
+        """
+    source += f"""
+        }}
+        const float inv_sib = propagation_eff_mass_inv.data[sib_off];
+        float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross,
+            inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, residual, sibling_residual, old_impulse, other,
+            radius, {"friction_omega" if parallel else "omega"});
+        new_impulse = pair.x;
+        const float trial_sib = pair.y;
+        const float mag = sqrtf(new_impulse * new_impulse + trial_sib * trial_sib);
+        const float scale = mag > radius ? radius / mag : 1.0f;
+        new_impulse *= scale;
+        const float sib_new = trial_sib * scale;
+        {"" if parallel else "const float "}sib_delta = sib_new - other;
+        propagation_impulses.data[sib_off] = sib_new;
+    """
+    return source + ("}" if parallel else "")
+
+
+def _parallel_pair_rows(lanes: int) -> str:
     """Solve a group of rows simultaneously within one ordered body pair.
 
     Colors and successive batches remain Gauss-Seidel. Inside each batch,
@@ -20795,10 +20843,12 @@ def _parallel_pair_rows(lanes: int, pair_projection: str) -> str:
                     lambda_n += propagation_impulses.data[p];
                 const float radius = fmaxf(propagation_row_mu.data[off] * lambda_n, 0.f);
                 const float friction_omega = omega / tangents;
-                {pair_projection}
+                {_tangent_projection(parallel=True)}
                 delta = new_impulse - old_impulse;
                 propagation_impulses.data[off] = new_impulse;
             }}
+            // The whole batch must take the same path through the reductions.
+            if (!__any_sync(mask, delta != 0.f || sib_delta != 0.f)) continue;
             #pragma unroll
             for (int k = 0; k < 6; ++k) {{
                 float qa = ma[k] * delta, qb = mb[k] * delta;
@@ -20879,32 +20929,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     if contact_compliance:
         rhs_term = f"({rhs_term} + compliance_gamma.data[off] * propagation_impulses.data[off])"
 
-    pair_projection = """                        int sib = parent_idx + 2;
-                        const int sib_off = world_base + sib;
-                        const float other = propagation_impulses.data[sib_off];
-                        float sibling_residual = propagation_rhs.data[sib_off];
-                        float cross = 0.0f;
-                        for (int k = 0; k < 6; ++k) {
-                            if (ba >= 0) sibling_residual += propagation_J_a.data[sib_off * 6 + k] * va[k];
-                            if (ba >= 0) cross += propagation_J_a.data[off * 6 + k] * propagation_MiJt_a.data[sib_off * 6 + k];
-                            if (bb >= 0) sibling_residual += propagation_J_b.data[sib_off * 6 + k] * vb[k];
-                            if (bb >= 0) cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
-                        }
-                        const float inv_sib = propagation_eff_mass_inv.data[sib_off];
-                        float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
-                            residual, sibling_residual, old_impulse, other, radius, friction_omega);
-                        new_impulse = pair.x;
-                        const float trial_sib = pair.y;
-                        const float mag = sqrtf(new_impulse * new_impulse + trial_sib * trial_sib);
-                        const float scale = mag > radius ? radius / mag : 1.0f;
-                        new_impulse *= scale;
-                        const float sib_new = trial_sib * scale;
-                        sib_delta = sib_new - other;
-                        propagation_impulses.data[sib_off] = sib_new;
-"""
     global_pair = (
-        "float sib_delta; const float friction_omega = omega;\n"
-        + pair_projection
+        _tangent_projection()
         + """
                         if (ba >= 0) {
                             for (int k = 0; k < 6; ++k) {
@@ -20920,28 +20946,9 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                         }
 """
     )
-    staged_pair = """                        int sib = parent_idx + 2;
-                        const int sib_off = world_base + sib;
-                        const float other = propagation_impulses.data[sib_off];
-                        float sibling_residual = propagation_rhs.data[sib_off];
-                        float cross = 0.0f;
-                        for (int k = 0; k < 6; ++k) {
-                            if (la >= 0) sibling_residual += propagation_J_a.data[sib_off * 6 + k] * s_qd[la * 6 + k];
-                            if (la >= 0) cross += propagation_J_a.data[off * 6 + k] * propagation_MiJt_a.data[sib_off * 6 + k];
-                            if (lb >= 0) sibling_residual += propagation_J_b.data[sib_off * 6 + k] * s_qd[lb * 6 + k];
-                            if (lb >= 0) cross += propagation_J_b.data[off * 6 + k] * propagation_MiJt_b.data[sib_off * 6 + k];
-                        }
-                        const float inv_sib = propagation_eff_mass_inv.data[sib_off];
-                        float2 pair = friction_pair_candidate(eff_inv > 0.0f ? 1.0f / eff_inv : 0.0f, cross, inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f,
-                            residual, sibling_residual, old_impulse, other, radius, omega);
-                        new_impulse = pair.x;
-                        const float trial_sib = pair.y;
-                        const float mag = sqrtf(new_impulse * new_impulse + trial_sib * trial_sib);
-                        const float scale = mag > radius ? radius / mag : 1.0f;
-                        new_impulse *= scale;
-                        const float sib_new = trial_sib * scale;
-                        const float sib_delta = sib_new - other;
-                        propagation_impulses.data[sib_off] = sib_new;
+    staged_pair = (
+        _tangent_projection(staged=True)
+        + """
                         // The sibling shares this unit's bodies.
                         if (la >= 0) {
                             const float2* M2 = (const float2*)(propagation_MiJt_a.data + (size_t)sib_off * 6);
@@ -20970,6 +20977,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
                             }
                         }
 """
+    )
     if friction_mode != "fixed_normal":
         global_pair = _colored_coupled_row_loop(apply=True, global_twists=True)
         staged_pair = _colored_coupled_row_loop(apply=True)
@@ -21116,7 +21124,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         # the entire color behind a single thread on a complex support.
         unit_rows = f"""
             if (pair_end - start_slot >= 64) {{
-                {_parallel_pair_rows(lanes, pair_projection)}
+                {_parallel_pair_rows(lanes)}
             }} else {{
                 if (t % {lanes}) continue;
                 {unit_rows}
@@ -21303,7 +21311,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
             large = end - world_row_order.data[w] >= 16;
         }
 """
-            parallel = solve_jobs(8, pair_load + _parallel_pair_rows(8, pair_projection) + pair_store)
+            parallel = solve_jobs(8, pair_load + _parallel_pair_rows(8) + pair_store)
             jobs = f"if (large) {{{parallel}}} else {{{jobs}}}"
 
         snippet = f"""
