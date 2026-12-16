@@ -1077,8 +1077,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         A positive value reserves persistent sparse-grid capacity and bounds
         active subsets of dense and fixed grids.
         ``-1`` retains per-step sparse-grid allocation and uses exact active
-        counts elsewhere. Call :meth:`check_sparse_grid_rebuild_status` after
-        graph replay to detect sparse-grid overflow.
+        counts elsewhere. Size this for the union of active cells across all
+        worlds. GIMP and cell integration can activate up to eight cells per
+        particle. If a dense or fixed partition overflows, Warp reports a
+        diagnostic and particles in omitted cells may stop advancing.
+        :meth:`check_sparse_grid_rebuild_status` detects sparse-grid overflow
+        only. Call it after graph replay when using a rebuildable sparse grid.
         """
         max_leaf_node_count: int = -1
         """Maximum NanoVDB leaf-node count across all worlds.
@@ -1146,8 +1150,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         """Build the elasticity system for compliant particles (``mpm:young_modulus`` below 1e12 Pa).
 
         The system is assembled only in steps where an active particle is
-        compliant, also within a captured CUDA graph. Set to ``False`` to treat
-        every particle as rigid and not reserve the elasticity system's memory.
+        compliant, except for captured cell integration. In that case the
+        graph assembles the system and clears it if all active particles
+        are rigid. Set to ``False`` to treat every particle as rigid and
+        skip reserving the elasticity system's memory.
         With ``False``, ``mpm:young_modulus`` and ``mpm:poisson_ratio`` are
         ignored, even if they change at runtime.
         """
@@ -4446,14 +4452,33 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self, scratch: ImplicitMPMScratchpad, pic: fem.PicQuadrature, contact_nodes: wp.array
     ):
         """Map grid velocities to particle contacts with the same overlap quadrature as advection."""
+        matrix = scratch.collider_matrix
+        wps.bsr_set_zero(matrix, rows_of_blocks=scratch.collider_node_count, cols_of_blocks=scratch.velocity_node_count)
+        if self._mpm_model.collider.collider_mesh.shape[0] == 0:
+            return
+
         trial = scratch.fraction_trial
         space = trial.space
         partition = trial.space_partition
         domain = pic.domain
         nodes = space.topology.MAX_NODES_PER_ELEMENT
 
+        @fem.cache.dynamic_kernel(suffix=trial.name)
+        def count_contact_entries(
+            contact_nodes: wp.array[int], cells: wp.array2d[fem.ElementIndex], offsets: wp.array[int]
+        ):
+            p = wp.tid()
+            row = contact_nodes[p]
+            if row < 0:
+                return
+            count = int(0)
+            for slot in range(cells.shape[1]):
+                if cells[p, slot] != fem.NULL_ELEMENT_INDEX:
+                    count += wp.static(nodes)
+            offsets[row + 1] = count
+
         @fem.cache.dynamic_kernel(suffix=(trial.name, domain.name))
-        def gimp_contact_triplets(
+        def fill_contact_rows(
             geo: domain.ElementArg,
             domain_index: domain.ElementIndexArg,
             field: trial.EvalArg,
@@ -4462,40 +4487,44 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             cells: wp.array2d[fem.ElementIndex],
             coords: wp.array2d[fem.Coords],
             fractions: wp.array2d[float],
-            rows: wp.array[int],
+            offsets: wp.array[int],
             columns: wp.array[int],
             values: wp.array[float],
         ):
-            p, slot, local = wp.tid()
-            index = (p * cells.shape[1] + slot) * wp.static(nodes) + local
-            rows[index] = -1
-            columns[index] = -1
-            values[index] = 0.0
+            p, local = wp.tid()
             row = contact_nodes[p]
-            cell = cells[p, slot]
-            if cell == fem.NULL_ELEMENT_INDEX or row < 0:
+            if row < 0:
                 return
-            element = domain.element_index(domain_index, cell)
-            node = trial.space.topology.element_node_index(geo, field.topo_arg, element, local)
-            col = partition.partition_node_index(partition_arg, node)
-            if col == fem.NULL_NODE_INDEX:
-                return
-            weight = trial.space.basis.element_inner_weight(
-                geo, field.topo_arg, field.basis_arg, element, coords[p, slot], local, p
-            )
-            rows[index] = row
-            columns[index] = col
-            values[index] = fractions[p, slot] * weight
+            index = offsets[row] + local
+            for slot in range(cells.shape[1]):
+                cell = cells[p, slot]
+                if cell == fem.NULL_ELEMENT_INDEX:
+                    continue
+                element = domain.element_index(domain_index, cell)
+                node = trial.space.topology.element_node_index(geo, field.topo_arg, element, local)
+                col = partition.partition_node_index(partition_arg, node)
+                columns[index] = col
+                values[index] = 0.0
+                if col != fem.NULL_NODE_INDEX:
+                    weight = trial.space.basis.element_inner_weight(
+                        geo, field.topo_arg, field.basis_arg, element, coords[p, slot], local, p
+                    )
+                    values[index] = fractions[p, slot] * weight
+                index += wp.static(nodes)
 
         device = self.model.device
         cells = scratch.particle_cells
-        count = cells.size * nodes
-        rows = fem.borrow_temporary(self.temporary_store, shape=count, dtype=int, device=device)
-        columns = fem.borrow_temporary(self.temporary_store, shape=count, dtype=int, device=device)
-        values = fem.borrow_temporary(self.temporary_store, shape=count, dtype=float, device=device)
+        # Each active contact has a unique row. Pack just its nonempty overlaps
+        # into the matrix, then merge shared grid nodes before forming the diagonal.
+        offsets = matrix.offsets[: matrix.nrow + 1]
+        wp.launch(count_contact_entries, dim=cells.shape[0], inputs=[contact_nodes, cells, offsets], device=device)
+        wp.utils.array_scan(offsets, offsets, inclusive=True)
+        # Replays can activate new contacts, so only eager steps can read back the exact count.
+        capacity = min(cells.shape[0], matrix.nrow) * cells.shape[1] * nodes
+        matrix.notify_nnz_changed(nnz=capacity if device.is_capturing else None)
         wp.launch(
-            gimp_contact_triplets,
-            dim=(*cells.shape, nodes),
+            fill_contact_rows,
+            dim=(cells.shape[0], nodes),
             inputs=[
                 domain.element_arg_value(device),
                 domain.element_index_arg_value(device),
@@ -4505,17 +4534,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 cells,
                 pic.particle_coords,
                 pic.particle_fraction,
+                offsets,
             ],
-            outputs=[rows, columns, values],
+            outputs=[matrix.columns, matrix.values],
             device=device,
         )
-        # Merge nodes shared by multiple overlaps before taking the contact diagonal or transpose.
-        matrix = scratch.collider_matrix
-        wps.bsr_set_zero(matrix, rows_of_blocks=scratch.collider_node_count, cols_of_blocks=scratch.velocity_node_count)
-        wps.bsr_set_from_triplets(matrix, rows, columns, values, prune_numerical_zeros=True)
-        rows.release()
-        columns.release()
-        values.release()
+        wps.bsr_compress(matrix, inplace=True)
 
     def _use_local_contact_construction(self, scratch: ImplicitMPMScratchpad) -> bool:
         """Prefer row compression for validated CUDA contact-map layouts."""

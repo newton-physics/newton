@@ -199,7 +199,9 @@ def test_cell_quadrature_weights(test, device):
     above = base.copy()
     above[:, 1] = face + offset
     scattered = rng.uniform(0.0, res * voxel_size, size=(64, 3))
-    positions = wp.array(np.concatenate([below, above, scattered]), dtype=wp.vec3, device=device)
+    # One quarter of the distance from the first cell center to its +x neighbor.
+    probe = voxel_size * np.array([[0.75, 0.5, 0.5]])
+    positions = wp.array(np.concatenate([below, above, scattered, probe]), dtype=wp.vec3, device=device)
 
     with wp.ScopedDevice(device):
         # PicQuadrature launches some of its binning kernels on the current device
@@ -212,6 +214,8 @@ def test_cell_quadrature_weights(test, device):
         point_coords = cell_quadrature.point_coords.numpy().copy()
         cell_quadrature.release()
 
+    probe_weights = {q: w for q, w in zip(index[-1], weight[-1], strict=True) if w > 0.0}
+    test.assertEqual(probe_weights, {0: 0.75, res**2: 0.25})
     test.assertTrue(np.all(weight >= 0.0))
     np.testing.assert_allclose(weight.sum(axis=1), 1.0, atol=1.0e-5)
     test.assertTrue(np.all(index[weight > 0.0] >= 0))

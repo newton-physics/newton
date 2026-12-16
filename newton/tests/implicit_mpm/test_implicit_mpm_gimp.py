@@ -124,6 +124,15 @@ def test_gimp_particle_contact_weights(test, device):
             indices = scratch.impulse_field.space_partition.space_node_indices().numpy()
             valid = (indices >= 0) & (np.linalg.norm(scratch.collider_normal_field.dof_values.numpy(), axis=1) > 0.0)
             particles = solver._scratchpad.contact_pic.cell_particle_indices.numpy()[indices[valid]]
+            if basis == "pic":
+                np.testing.assert_array_equal(np.sort(particles), [0, 1, 2])
+            else:
+                # The cap retains either particle in the shared cell and the only one in the next.
+                test.assertEqual(len(particles), 2)
+                test.assertIn(2, particles)
+                test.assertIn(np.min(particles), (0, 1))
+            # The first contact spans two cells and each other contact spans one.
+            test.assertLessEqual(scratch.collider_matrix.values.size, 4 * 8)
             expected = np.zeros(len(indices))
             # The first domain spans [0.7, 1.1]. The mean of the hat centered at 1
             # is 0.875 even though its value at the particle center is 0.9.
