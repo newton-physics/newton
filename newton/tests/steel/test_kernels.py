@@ -19,6 +19,7 @@ from newton._src.solvers.steel._testing import kernel_overrides
 from newton._src.solvers.steel.solver_steel import (
     _DENSE_META_MAX_PARENT,
     _estimate_cholesky_shared_memory,
+    _estimate_trisolve_shared_memory,
     _get_pgs_solve_mf_gs_kernel,
     _select_hinv_jt_chunk_size,
     _SteelExecutionPlan,
@@ -719,7 +720,12 @@ class TestSteelLaunchConfig(unittest.TestCase):
 
     def test_hinv_execution_plan_falls_back_or_rejects_safely(self):
         """Fall back to the row-parallel H^-1 J^T for oversized groups and reject forced invalid tiles."""
-        plan_args = {"max_shared_memory": 101376, "cholesky_kernel": "auto", "small_dof_threshold": 12}
+        plan_args = {
+            "max_shared_memory": 101376,
+            "cholesky_kernel": "auto",
+            "trisolve_kernel": "auto",
+            "small_dof_threshold": 12,
+        }
         fallback = _SteelExecutionPlan.build(
             [160], max_constraints=384, hinv_jt_kernel="auto", tile_threads=64, **plan_args
         )
@@ -739,6 +745,7 @@ class TestSteelLaunchConfig(unittest.TestCase):
             max_constraints=0,
             max_shared_memory=101376,
             cholesky_kernel="auto",
+            trisolve_kernel="auto",
             hinv_jt_kernel="auto",
             small_dof_threshold=12,
             tile_threads=64,
@@ -751,10 +758,34 @@ class TestSteelLaunchConfig(unittest.TestCase):
                 max_constraints=0,
                 max_shared_memory=101376,
                 cholesky_kernel="tiled",
+                trisolve_kernel="auto",
                 hinv_jt_kernel="auto",
                 small_dof_threshold=12,
                 tile_threads=64,
             )
+
+    def test_trisolve_execution_plan_respects_shared_memory(self):
+        """Fall back to the per-articulation solve for oversized auto tiles and reject forced invalid launches."""
+        # 99 KiB per block holds the tiled solve of 157 DOFs but not 158.
+        self.assertLessEqual(_estimate_trisolve_shared_memory(157, tile_threads=64), 101376)
+        self.assertEqual(_estimate_trisolve_shared_memory(158, tile_threads=64), 102032)
+        plan_args = {
+            "max_constraints": 0,
+            "max_shared_memory": 101376,
+            "cholesky_kernel": "auto",
+            "hinv_jt_kernel": "auto",
+            "small_dof_threshold": 12,
+            "tile_threads": 64,
+        }
+        automatic = _SteelExecutionPlan.build([8, 23, 157, 158], trisolve_kernel="auto", **plan_args)
+        self.assertFalse(automatic.use_tiled_trisolve(8))
+        self.assertTrue(automatic.use_tiled_trisolve(23))
+        self.assertTrue(automatic.use_tiled_trisolve(157))
+        self.assertFalse(automatic.use_tiled_trisolve(158))
+        loop = _SteelExecutionPlan.build([158], trisolve_kernel="loop", **plan_args)
+        self.assertFalse(loop.use_tiled_trisolve(158))
+        with self.assertRaisesRegex(ValueError, "trisolve_kernel='tiled'.*102032.*101376"):
+            _SteelExecutionPlan.build([158], trisolve_kernel="tiled", **plan_args)
 
     def test_mfgs_metadata_storage_respects_resource_budget(self):
         """Keep the dense row metadata resident only when its working set fits."""
