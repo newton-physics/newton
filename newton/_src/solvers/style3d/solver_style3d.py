@@ -893,7 +893,8 @@ class SolverStyle3D(SolverBase):
                 device=self.device,
             )
 
-            if self._affine_body is not None and rho_scale > 0.0:
+            # Multipliers are reset at each timestep. Only update them for a subsequent solve.
+            if self._affine_body is not None and rho_scale > 0.0 and _iter + 1 < self.config.iterations:
                 self._affine_body.update_orthogonality_multipliers(affine_x, dt, rho_scale)
                 self._affine_body.eval_joints(
                     affine_x,

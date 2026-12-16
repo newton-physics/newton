@@ -2339,8 +2339,11 @@ def test_affine_augmented_lagrangian_multipliers(test, device):
     rhs.zero_()
     diagonal.zero_()
     affine.eval_orthogonality(x, rhs, diagonal, 1.0, 0.01, rho_scale=1.0)
-    test.assertGreater(np.linalg.norm(rhs.numpy() - force_before), 0.0)
-    test.assertGreater(np.linalg.norm(affine._orthogonality_multipliers.numpy()), 0.0)
+    # The stretched column gains a restoring force of -rho * 0.1,
+    # with rho = trace(I) / (6 dt^2) for unit AL scale.
+    expected = np.zeros_like(force_before)
+    expected[1, 0] = -0.1 * 0.5 / 0.01**2
+    np.testing.assert_allclose(rhs.numpy() - force_before, expected, rtol=2e-6, atol=2e-5)
 
     affine.begin_augmented_lagrangian()
     rhs.zero_()
@@ -2351,9 +2354,10 @@ def test_affine_augmented_lagrangian_multipliers(test, device):
     rhs.zero_()
     diagonal.zero_()
     affine.eval_joints(x, x, rhs, diagonal, 1.0, 1.0, rho_scale=1.0)
-    force_after = rhs.numpy()
-    test.assertGreater(np.linalg.norm(force_after - force_before), 0.0)
-    test.assertGreater(np.linalg.norm(affine._joint_pair_multipliers.numpy()), 0.0)
+    # The BALL anchor is displaced by +0.1 m with unit mass and dt = 1 s.
+    expected.fill(0.0)
+    expected[0, 0] = -0.1
+    np.testing.assert_allclose(rhs.numpy() - force_before, expected, atol=1e-6)
 
     affine.begin_augmented_lagrangian()
     rhs.zero_()
@@ -2427,37 +2431,28 @@ def test_affine_augmented_lagrangian_multipliers(test, device):
     limit_affine.update_joint_multipliers(1.0, rho_scale=1.0)
     test.assertGreater(float(np.abs(limit_affine._joint_limit_multipliers.numpy()).max()), 0.0)
 
-    solver = newton.solvers.SolverStyle3D(
-        model,
-        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
-        config=newton.solvers.SolverStyle3D.Config(
-            iterations=1,
-            linear_iterations=2,
-            augmented_lagrangian_rho_scale=1.0,
-            affine_rigidity_ratio=1.0,
-            joint_stiffness_ratio=1.0,
-        ),
-    )
+    # Displace the BALL joint from the world anchor. In units of m/dt^2,
+    # the inertial and penalty weights are both one. With rho = 1, the
+    # first solve gives x1 = x0 / 3 and the next uses lambda = x1.
     state_in, state_out = model.state(), model.state()
-    contacts = newton.CollisionPipeline(model).contacts()
-    solver.step(state_in, state_out, model.control(), contacts, 0.01)
-    test.assertTrue(np.isfinite(state_out.body_q.numpy()).all())
-    test.assertTrue(np.isfinite(state_out.body_qd.numpy()).all())
-
-    penalty_only_solver = newton.solvers.SolverStyle3D(
-        model,
-        dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
-        config=newton.solvers.SolverStyle3D.Config(
-            augmented_lagrangian_rho_scale=0.0,
-            affine_rigidity_ratio=1.0,
-            joint_stiffness_ratio=1.0,
-            iterations=1,
-            linear_iterations=2,
-        ),
-    )
-    penalty_only_solver.step(state_in, state_out, model.control(), contacts, 0.01)
-    test.assertEqual(float(np.abs(penalty_only_solver._affine_body._orthogonality_multipliers.numpy()).max()), 0.0)
-    test.assertEqual(float(np.abs(penalty_only_solver._affine_body._joint_pair_multipliers.numpy()).max()), 0.0)
+    x0 = 0.09
+    state_in.body_q.fill_(wp.transform((x0, 0.0, 0.0), wp.quat_identity()))
+    dt = 0.01
+    for rho, expected_x in ((0.0, x0 / 2.0), (1.0, (x0 - x0 / 3.0) / 3.0)):
+        with test.subTest(rho=rho):
+            solver = newton.solvers.SolverStyle3D(
+                model,
+                dynamics=newton.solvers.SolverStyle3D.Dynamics.AFFINE_BODY,
+                config=newton.solvers.SolverStyle3D.Config(
+                    iterations=2, linear_iterations=2, augmented_lagrangian_rho_scale=rho, joint_stiffness_ratio=1.0
+                ),
+            )
+            solver.step(state_in, state_out, None, None, dt)
+            test.assertAlmostEqual(float(state_out.body_q.numpy()[body, 0]), expected_x, delta=1e-6)
+            test.assertAlmostEqual(float(state_out.body_qd.numpy()[body, 0]), (expected_x - x0) / dt, delta=1e-5)
+            if rho == 0.0:
+                np.testing.assert_array_equal(solver._affine_body._orthogonality_multipliers.numpy(), 0.0)
+                np.testing.assert_array_equal(solver._affine_body._joint_pair_multipliers.numpy(), 0.0)
 
 
 def test_affine_joint_drives(test, device):
