@@ -208,6 +208,13 @@ One iteration keeps the ordinary solve. The default is off.
 Speculative contacts
 ~~~~~~~~~~~~~~~~~~~~
 
+To detect approaching bodies earlier, set ``speculative_contact_gap_max`` on
+the :ref:`collision pipeline <speculative-contacts>` and pass the time until
+the next collision update as ``dt`` to ``collide()``. The cap applies only to
+the velocity-derived gap. Larger authored gaps still apply. Steel then
+filters the reported contacts with ``contact_gap_gate``. A small fixed gate
+can discard contacts needed to stop fast bodies before impact.
+
 For large piles of free bodies with point friction (``friction_anchor_beta=0.0``),
 ``contact_gap_gate="adaptive"`` can reduce work when collision detection reports
 many separated pairs. Each step Steel estimates surface travel from current
