@@ -4720,6 +4720,10 @@ class SolverSteel(SolverBase, CouplingInterface):
     ) -> None:
         """Clear solver-owned state of the selected worlds.
 
+        When Steel owns the collision pipeline, reset also clears contact matching
+        for the selected worlds. For an external pipeline, call
+        :meth:`~newton.CollisionPipeline.reset_contact_matching` with the same mask.
+
         The simulation state is not modified. For the selected worlds this clears the
         capacity status in :attr:`constraint_overflow`, discards the warm-start impulses
         and the friction-patch anchors, requests a mass-matrix refresh on the next step and,
@@ -4773,6 +4777,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._device_torsion.clear_status()
         self._unnotified_rigid_body_velocity_limit.zero_()
         world_mask = self._normalize_reset_world_mask(world_mask)
+        if self._collision_pipeline is not None:
+            self._collision_pipeline.reset_contact_matching(world_mask)
         if self._sleeping is not None:
             if world_mask is None:
                 self._sleeping.wake()

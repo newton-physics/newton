@@ -204,7 +204,8 @@ def test_default_and_explicit_disabled_match(test, device):
 
 def test_owned_pipeline(test, device):
     """Detect once per outer step and preserve the external pipeline's trajectory."""
-    model, pipeline, _, states, control = _scene(device, stack=True)
+    model, _, _, states, control = _scene(device, stack=True)
+    pipeline = newton.CollisionPipeline(model, rigid_contact_max=64, contact_matching="latest")
     other = [model.state(), model.state()]
     owned = SolverSteel(model, collision_pipeline=pipeline, substeps=2)
     external = SolverSteel(model, substeps=2)
@@ -228,11 +229,18 @@ def test_owned_pipeline(test, device):
         test.assertGreater(int(owned.contacts.rigid_contact_count.numpy()[0]), 0)
         np.testing.assert_array_equal(other[0].body_q.numpy(), states[0].body_q.numpy())
         np.testing.assert_array_equal(other[0].body_qd.numpy(), states[0].body_qd.numpy())
+        n = int(owned.contacts.rigid_contact_count.numpy()[0])
+        test.assertTrue(np.any(owned.contacts.rigid_contact_match_index.numpy()[:n] >= 0))
+        owned.reset(other[0])
+        owned.step(*other, control, None, DT)
+        n = int(owned.contacts.rigid_contact_count.numpy()[0])
+        test.assertGreater(n, 0)
+        np.testing.assert_array_equal(owned.contacts.rigid_contact_match_index.numpy()[:n], -1)
         owned.set_collision_frequency(
             collision_frequency_type={SolverBase.CollisionSlot.RIGID: SolverBase.CollisionFrequencyType.NONE}
         )
         owned.step(*other, control, None, DT)
-        test.assertEqual(collide.call_count, 6)
+        test.assertEqual(collide.call_count, 7)
 
 
 def test_stack_wakes_together(test, device):

@@ -129,9 +129,21 @@ Internal substeps
 
 With ``substeps=4``, one call to ``step(..., dt)`` advances four times by
 ``dt / 4``. Each substep runs the requested number of iterations. Use
-distinct input and output states, and call ``collide(..., dt=dt)`` once
-before the step. External forces and controls remain constant. Reported
-forces are those of the final substep. The default is one substep.
+distinct input and output states. External forces and controls remain
+constant. Reported forces are those of the final substep. The default is
+one substep.
+
+With an external collision pipeline, call ``collide(..., dt=dt)`` once
+before each step. When resetting a scene, call
+:meth:`CollisionPipeline.reset_contact_matching` with the same world mask
+as :meth:`~newton.solvers.SolverSteel.reset`.
+
+To let Steel manage collision detection, construct it with
+``collision_pipeline=pipeline`` and pass ``contacts=None`` to ``step``.
+By default, Steel detects contacts once before the first substep and
+resets matching when you reset the solver. Read the resulting contacts
+from ``solver.contacts``. Setting the rigid collision frequency to ``NONE``
+leaves that buffer under your control. Fill or clear it before stepping.
 
 When all contacts use propagation, Steel can keep the row slots, graph
 colors, body maps and joint sharing counts for the duration of the
@@ -406,6 +418,12 @@ publishes the new pose. The reinserted tree starts a fresh mass update
 interval, just as it would on its first step. Other articulations retain
 their history and refresh schedule, even in the same world. Inactive slots
 retain their allocated storage. Connect and mimic constraints are excluded.
+
+With ``enable_sleeping=True``, Steel normally checks linear and angular
+speeds to decide whether a body is quiet. A positive ``sleep_motion_threshold``
+instead limits the root-mean-square displacement of each dynamic body's
+material from its pose at the start of the quiet interval, in metres.
+This can help stacks settle despite small velocity oscillations.
 
 With experimental sleeping enabled, attaching a local joint wakes both
 endpoint islands before the dynamics solve. Enabled local joints keep
