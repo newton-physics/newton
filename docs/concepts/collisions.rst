@@ -771,14 +771,17 @@ Broad Phase and Shape Compatibility
      - All-pairs AABB broad phase. O(N²), suited to small worlds (<100 shapes per world).
    * - **SAP**
      - Sweep-and-prune AABB broad phase. O(N log N), better for larger scenes with spatial coherence.
+   * - **TREE**
+     - Bounding volume hierarchy rebuilt on every collision update. Can speed up broad-phase queries
+       in worlds with thousands of shapes, such as piles. Experimental.
    * - **EXPLICIT**
      - Uses precomputed shape pairs (default). Combines static pair efficiency with advanced contact algorithms.
 
 :meth:`ModelBuilder.finalize` computes :attr:`Model.shape_contact_pair_count`
 without enumerating pairs. The explicit pair array,
 :attr:`Model.shape_contact_pairs`, is constructed and cached on first
-access, normally when creating an explicit collision pipeline. SAP and NxN do
-not request this array. Hydroelastic setup uses the pipeline's explicit pairs
+access, normally when creating an explicit collision pipeline. SAP, tree, and
+NxN do not request this array. Hydroelastic setup uses the pipeline's explicit pairs
 when supplied; otherwise, it constructs only the hydroelastic subset of the
 pairs SAP and NxN can emit.
 Default pairs and counts use the collision topology captured during finalization;
@@ -796,10 +799,11 @@ capture to initialize its storage.
 
 Explicit construction uses bounded temporary buffers and reuses equivalent
 worlds. Its final storage still scales with the number of compatible pairs,
-which can be quadratic in shapes per world. For large scenes, SAP avoids that
-array; its runtime candidate buffer is controlled separately by
-``CollisionPipeline(shape_pairs_max=...)``. Choose that capacity to accommodate
-the scene's overlapping candidates.
+which can be quadratic in shapes per world. SAP and the implicit tree avoid
+that array. Their separate runtime candidate buffer defaults to the worst-case
+pair count, with eight bytes per candidate. For large scenes, pass a
+workload-specific ``shape_pairs_max`` to ``CollisionPipeline`` and choose a capacity
+that covers the largest expected number of overlapping candidates.
 
 Explicit broad-phase setup warns when the configured list contains more than
 100 million pairs and the busiest world contributes at least 20,000 pairs,
@@ -830,6 +834,9 @@ consider SAP for large worlds.
 
     # SAP for larger scenes
     pipeline = CollisionPipeline(model, broad_phase="sap")
+
+    # Tree for large worlds. This tiny example uses the default pair capacity.
+    pipeline = CollisionPipeline(model, broad_phase="tree")
 
     contacts = pipeline.contacts()
     pipeline.collide(state, contacts)
@@ -1037,6 +1044,35 @@ often be improved by attaching a precomputed SDF to the mesh (``mesh.build_sdf(.
    extraction from the grid. For soft contacts, the collision pipeline automatically
    samples the heightfield signed distance and normal.
 
+   Each cell triangle is extruded 1 m downward into a prism for GJK/MPR. Contacts on a
+   prism's extruded side or bottom faces are dropped, because those faces lie inside the
+   terrain and would push a sunken shape sideways. A convex shape is treated as buried when
+   its interior point lies below the surface, and its highest point lies below the terrain
+   height sampled either over the interior point or over the highest point itself. A buried
+   shape gets no prism contacts. Instead, each triangle under it yields one contact along a
+   shared escape direction, whose depth is the distance the shape must travel along that
+   direction to clear the triangle. The escape direction is the mean normal of the faces
+   under the shape when its smallest dot product with any face normal exceeds the
+   smallest dot product for the heightfield's local +Z. This worst-face comparison
+   must hold both under the shape and over its bounded sweep, which must stay on the
+   grid. Each rectangle may cover at most 64 cells; larger footprints or sweeps use
+   +Z. When a planar slope passes these checks, recovery follows the face normal
+   and reports the exact depth. Otherwise, for example in a narrow valley, it uses
+   +Z, along which the shape always leaves the terrain. Outside the grid footprint,
+   recovery pushes along +Z, and only when
+   the shape intersects the top triangle, since the terrain has no side walls there. The
+   heightfield's broad-phase bounds extend 2 m below its lowest sample, so shapes buried
+   deeper than that receive no heightfield contacts.
+   :class:`~newton.solvers.SolverXPBD`, :class:`~newton.solvers.SolverKamino`, and
+   :class:`~newton.solvers.SolverMuJoCo` with ``use_mujoco_contacts=False`` limit each
+   heightfield contact's penetration recovery target to 1 m/s. Kamino also respects
+   a smaller configured ``contact_recovery_speed`` in SCC and PADMM. MuJoCo reduces
+   the contact stiffness when needed to bound recovery relative to its damping;
+   its native collision path retains MuJoCo's contact settings. These are contact
+   targets rather than bounds on body speed. In XPBD, corrections from several
+   contacts can add up beyond the target when ``rigid_contact_con_weighting`` is
+   disabled.
+
 .. note::
    **SDF** in this table refers to shapes with precomputed SDF data. There is no
    ``GeoType.SDF`` enum value; this row is a conceptual collision mode for shapes
@@ -1120,6 +1156,10 @@ Two approaches available:
 
 2. **SDF-based** (recommended): Uses precomputed signed distance fields for fast queries.
    For mesh shapes, call ``mesh.build_sdf(...)`` once and reuse the mesh.
+
+For discrete BVH queries between closed, unit-scale meshes, Newton first
+checks their oriented bounds with the contact gap and margins. This can skip
+pairs whose world-space boxes overlap while their oriented boxes are separated.
 
 When a rounded, closed mesh probe straddles a thin wall, Newton can publish a
 single contact on the shorter exit path. Both shapes need texture SDFs and
@@ -1776,6 +1816,13 @@ it must be non-negative and finite. ``0.0`` does not enlarge authored gaps.
 Speculation changes when a contact is retained, not its geometry: contact points remain
 at their current separation rather than a predicted impact pose. Mesh and SDF contact
 reduction preserves representative close-clearance and early-impact candidates.
+
+For two closed, unit-scale meshes using BVH distance queries and moving
+without rotation, Newton can also check the swept bounds in one mesh's frame.
+If the meshes start separated along a box axis, the triangle BVH can rule out
+a hit even when the swept boxes overlap. These checks include the authored gap
+and contact margins and use the same constant-velocity prediction horizon as
+speculative contacts.
 
 .. note::
 
@@ -2634,30 +2681,43 @@ See :doc:`custom_attributes` and :doc:`usd_parsing` for details.
 Deterministic Contact Ordering
 ------------------------------
 
-GPU thread scheduling is non-deterministic, so the order in which contacts are
-written to the output buffer can vary between runs.  Pass
-``deterministic=wp.DeterministicMode.RUN_TO_RUN`` to :class:`~newton.CollisionPipeline`
-(or :class:`~newton.geometry.NarrowPhase`) to guarantee a reproducible order of rigid contacts.
-Soft (particle-shape) contacts are not sorted, so their order can still vary. Omitting
-``deterministic`` inherits ``wp.config.deterministic``, and passing a ``bool`` is deprecated:
+GPU threads can write the same contacts in a different order on each run.
+This can change the order in which a solver sums their forces. To order both
+rigid and rigid-soft contacts, enable ``RUN_TO_RUN`` on
+:class:`~newton.CollisionPipeline`. Omitting ``deterministic`` inherits
+``wp.config.deterministic``.
 
 .. code-block:: python
 
     pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
 
-This enables two mechanisms:
+For **rigid-soft contacts**, the pipeline scans the active particle, edge and
+face candidates in a fixed order. This requires storage per candidate even
+when ``soft_contact_max`` is small. Mesh queries can produce multiple contacts
+per candidate, so the pipeline sorts their records by feature type, shape and
+feature IDs before evaluating geometry. Size ``soft_contact_max`` to hold all
+contacts. If mesh contacts overflow the buffer, the retained subset can vary
+between runs.
+
+To use the rigid-soft scan inside ``wp.capture_if()`` or ``wp.capture_while()``,
+allocate the contact buffer with ``pipeline.contacts()`` before capture and
+use Warp 1.20 or later. Warp 1.19 allocates temporary scan storage inside the
+call, which conditional CUDA graph bodies do not support.
+
+The standalone :class:`~newton.geometry.NarrowPhase` handles only rigid
+contacts. Both it and the pipeline use two mechanisms for **rigid contacts**.
 
 1. **Fingerprint tiebreaking** — each contact carries a geometry-derived
    fingerprint (triangle/edge index) that is used as a deterministic tiebreaker
    in the ``atomic_max`` contact reduction, so the reduction winner is
    independent of thread scheduling.
-2. **Radix sort** — after the narrow phase, all contact arrays are reordered by
+2. **Radix sort** — after the narrow phase, rigid contact arrays are reordered by
    a 64-bit key encoding ``(shape_a, shape_b, sub_key)`` via a radix sort +
    gather pass.
 
-The overhead is small: fingerprint storage per contact, modified packing in
-the reduction, and one radix sort + gather pass per frame.  The sort is
-fully CUDA-graph-capturable.
+Rigid contact ordering requires fingerprint storage per contact, modified
+packing in the reduction, and a radix sort and gather pass per frame.
+The sort supports CUDA graph capture.
 
 The reduction packs a 22-bit score, the 22-bit fingerprint and a 20-bit contact
 buffer index into one 64-bit value.  A contact buffer of more than 1,048,575
@@ -3035,6 +3095,12 @@ All broad phase classes expose a ``launch`` method that writes candidate pairs
    * - :class:`~geometry.BroadPhaseExplicit`
      - Tests precomputed ``shape_pairs`` against AABBs. No constructor arguments.
 
+The experimental ``"tree"`` pipeline mode rebuilds a bounding volume hierarchy on every collision update.
+
+With speculative contacts enabled, the implicit tree can report more candidate
+pairs than SAP. SAP limits the displacement projected onto its sort axis, while
+the tree uses the full swept AABB to find candidates.
+
 When :class:`~CollisionPipeline` uses the ``"explicit"`` broad-phase mode, the
 explicit pair array is fixed for the lifetime of the pipeline. Its initial pair
 count and shape types determine internal buffer sizes and narrow-phase
@@ -3067,14 +3133,6 @@ Caller-owned arrays can use the full public :attr:`~newton.Mesh.edges` set and
 zero endpoint-ownership codes, but reproducing the pipeline's simplified edges
 and ownership requires internal data without a stable public accessor. Use
 :class:`~newton.CollisionPipeline` for model collision detection.
-
-.. deprecated:: 1.8
-
-   The ``Model.mesh_edge_indices``, ``Model.mesh_edge_centers``,
-   ``Model.mesh_edge_halves``, and ``Model.shape_edge_range`` aliases expose
-   internal collision acceleration data. They remain readable and writable with
-   :class:`~newton.NewtonDeprecationWarning` through Newton 1.8 and
-   will be removed in 1.9. Use :class:`~newton.CollisionPipeline` instead.
 
 .. code-block:: python
 
@@ -3165,7 +3223,7 @@ See Also
 - :meth:`~CollisionPipeline.contacts` - Create a compatible contacts buffer
 - :meth:`~CollisionPipeline.collide` - Run collision detection
 - :class:`~CollisionPipeline` - Collision pipeline with configurable broad phase
-- ``broad_phase`` - Broad phase algorithm: ``"nxn"``, ``"sap"``, or ``"explicit"``
+- ``broad_phase`` - Broad phase algorithm: ``"nxn"``, ``"sap"``, ``"tree"``, or ``"explicit"``
 - :class:`~Contacts` - Contact data container
 - :class:`~GeoType` - Shape geometry types
 - :class:`~ModelBuilder.ShapeConfig` - Shape configuration options
@@ -3174,7 +3232,8 @@ See Also
 - :meth:`~Mesh.build_sdf` - Precompute SDF for a mesh
 - :meth:`~ModelBuilder.approximate_meshes` - Replace mesh collision shapes with simpler geometry
 - :meth:`~ModelBuilder.replicate` - Stamp out multi-world copies of a template builder
-- :class:`~geometry.BroadPhaseAllPairs`, :class:`~geometry.BroadPhaseSAP`, :class:`~geometry.BroadPhaseExplicit` - Broad phase implementations
+- :class:`~geometry.BroadPhaseAllPairs`, :class:`~geometry.BroadPhaseSAP`,
+  :class:`~geometry.BroadPhaseExplicit` - Broad phase implementations
 - :class:`~geometry.NarrowPhase` - Narrow phase contact generation
 
 **Model attributes:**

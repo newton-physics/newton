@@ -275,6 +275,7 @@ class TestSteelBodyPairReductionConformance(unittest.TestCase):
                         solve_mode=mode,
                         articulated_contact_response=response,
                         row_watermark=True,
+                        enable_joint_limits=False,
                         **kwargs,
                     )
                     solver._rigid_body_angular_damping.zero_()

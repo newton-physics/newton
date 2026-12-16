@@ -5792,11 +5792,64 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
         model = builder.finalize()
         newton.CollisionPipeline(model)
 
-        baseline_solver = SolverMuJoCo(model, use_mujoco_contacts=True)
         solver = SolverMuJoCo(model, use_mujoco_contacts=False)
 
+        from mujoco_warp._src.io import _default_njmax
+
+        # One sphere per world needs fewer rows than MuJoCo Warp's default, so the
+        # global contact capacity of all 64 worlds must not leak into njmax.
         self.assertGreaterEqual(solver.mjw_data.naconmax, model.rigid_contact_max)
-        self.assertEqual(solver.mjw_data.njmax, baseline_solver.mjw_data.njmax)
+        self.assertEqual(solver.mjw_data.njmax, _default_njmax(solver.mj_model, solver.mj_data))
+
+    def test_mujoco_contact_constraints_follow_nconmax(self):
+        """Size default constraint rows from nconmax when MuJoCo finds the contacts."""
+        builder = newton.ModelBuilder()
+        for box_index in range(5):
+            body = builder.add_body(xform=wp.transform(wp.vec3(0.4 * box_index, 0.0, 0.04), wp.quat_identity()))
+            builder.add_shape_box(body, hx=0.03, hy=0.03, hz=0.03)
+        builder.add_ground_plane()
+        model = builder.finalize()
+
+        # Condim 3 with a pyramidal cone gives 4 rows per contact.
+        for nconmax in (None, 96):
+            with self.subTest(nconmax=nconmax):
+                solver = SolverMuJoCo(model, use_mujoco_contacts=True, nconmax=nconmax)
+                self.assertGreaterEqual(solver.mjw_data.njmax, solver.mjw_data.naconmax * 4)
+
+        # Boxes that start in contact must not count their initial contact rows
+        # twice: nefc already holds them, so only the non-contact rows are added.
+        resting = newton.ModelBuilder()
+        for box_index in range(5):
+            body = resting.add_body(xform=wp.transform(wp.vec3(0.4 * box_index, 0.0, 0.0295), wp.quat_identity()))
+            resting.add_shape_box(body, hx=0.03, hy=0.03, hz=0.03)
+        resting.add_ground_plane()
+        resting_model = resting.finalize()
+        solver = SolverMuJoCo(resting_model, use_mujoco_contacts=True, nconmax=96)
+        self.assertGreater(solver.mj_data.ncon, 0)
+        from mujoco_warp._src.io import _default_njmax
+
+        non_contact_rows = solver.mj_data.ne + solver.mj_data.nf + solver.mj_data.nl
+        self.assertEqual(
+            solver.mjw_data.njmax,
+            max(_default_njmax(solver.mj_model, solver.mj_data), non_contact_rows + 96 * 4),
+        )
+
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True, nconmax=96, njmax=300)
+        self.assertEqual(solver.mjw_data.njmax, 300)
+
+        # Five resting boxes make 20 contacts and 80 rows, more than MuJoCo Warp's
+        # default of 64 rows for this scene.
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True)
+        state_0, state_1, control = model.state(), model.state(), model.control()
+        # Each step clears the overflow flag, so collect it after every step.
+        overflow = 0
+        for _ in range(60):
+            solver.step(state_0, state_1, control, None, 0.002)
+            state_0, state_1 = state_1, state_0
+            overflow |= int(solver.mjw_data.overflow.numpy()[0])
+
+        self.assertEqual(overflow, 0)
+        self.assertGreater(int(np.max(solver.mjw_data.nefc.numpy())), 64)
 
     def test_sphere_rolls_without_slip_with_newton_contacts(self):
         radius = 0.1
@@ -8563,7 +8616,7 @@ class TestMuJoCoAttributes(unittest.TestCase):
             cfg = newton.ModelBuilder.ShapeConfig(friction_mode=friction_mode, mu_torsional=0.02)
             builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
         model = builder.finalize()
-        solver = SolverMuJoCo(model, use_mujoco_contacts=False)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False, cone="elliptic")
         geoms = np.argsort(solver.mjc_geom_to_newton_shape.numpy()[0])
         np.testing.assert_array_equal(solver.mjw_model.geom_condim.numpy()[geoms], [3, 6, 6])
         np.testing.assert_allclose(solver.mjw_model.geom_friction.numpy()[0, geoms, 1], [0.03, 1.0e-5, 0.02])
@@ -8571,6 +8624,7 @@ class TestMuJoCoAttributes(unittest.TestCase):
 
         # Runtime coefficient updates keep the torsional coefficient out
         model.shape_material_mu_torsional.fill_(0.04)
+        model.shape_material_mu_rolling.assign([0.0, 0.001, 0.0])
         solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
         np.testing.assert_allclose(solver.mjw_model.geom_friction.numpy()[0, geoms, 1], [0.04, 1.0e-5, 0.04])
 
@@ -8581,13 +8635,11 @@ class TestMuJoCoAttributes(unittest.TestCase):
         pipeline.collide(state, contacts)
         solver._convert_contacts_to_mjwarp(model, state, contacts)
         self.assertEqual(int(solver.mjw_data.nacon.numpy()[0]), 2)
-        torsional = {}
-        for geom, friction in zip(
-            solver.mjw_data.contact.geom.numpy()[:2], solver.mjw_data.contact.friction.numpy()[:2], strict=True
-        ):
-            torsional[int(geom.max())] = friction[2]
-        self.assertAlmostEqual(torsional[int(geoms[1])], 1.0e-5, places=8)
-        self.assertAlmostEqual(torsional[int(geoms[2])], 0.04, places=6)
+        contact = solver.mjw_data.contact
+        by_geom = {int(geom.max()): i for i, geom in enumerate(contact.geom.numpy()[:2])}
+        sphere_contacts = [by_geom[int(geom)] for geom in geoms[1:]]
+        np.testing.assert_array_equal(contact.dim.numpy()[sphere_contacts], [6, 4])
+        np.testing.assert_allclose(contact.friction.numpy()[sphere_contacts, 2], [MJ_MINMU, 0.04])
 
         # The deprecated condim copy reads 6 and leaves the mode of unedited shapes
         with self.assertWarns(NewtonDeprecationWarning):
@@ -9463,6 +9515,8 @@ class TestMuJoCoOptions(unittest.TestCase):
             solver.step(state_in, state_out, None, None, 1.0e-3, observables=observables)
             results[disable_sensors] = [getattr(observables, observable_flag).numpy()]
             self.assertTrue(solver.mjw_model.opt.run_rne_postconstraint)
+            solver.step(state_out, state_in, None, None, 1.0e-3)
+            self.assertFalse(solver.mjw_model.opt.run_rne_postconstraint)
 
         for result, reference in zip(results[True], results[False], strict=True):
             self.assertGreater(np.linalg.norm(reference), 0.1)
@@ -10692,6 +10746,103 @@ class TestMuJoCoArticulationConversion(unittest.TestCase):
                     model.joint_effort_limit.zero_()
                     SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
 
+    @requires(*MUJOCO_MODULES)
+    def test_ball_joint_effort_limit_runtime_update(self):
+        """Verify ball-joint actuator force ranges follow joint_effort_limit after notify_model_changed()."""
+        dt = 0.002
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                # The ball DOFs start at DOF 1 in every world, with distinct limits per axis and world.
+                template = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                base = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                slide = template.add_joint_prismatic(-1, base, axis=(1.0, 0.0, 0.0))
+                tip = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                ball = template.add_joint_ball(base, tip, actuator_mode=newton.JointTargetMode.VELOCITY)
+                template.add_articulation([slide, ball])
+                world_count = 1 if use_mujoco_cpu else 2
+                builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+                builder.replicate(template, world_count)
+                model = builder.finalize()
+                model.joint_target_kd.fill_(10.0)
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu, disable_contacts=True)
+
+                def check(model, solver, world_count, use_mujoco_cpu, limits):
+                    limits = np.array(limits[:world_count], dtype=np.float32)
+                    model.joint_effort_limit.assign(np.hstack([np.full((world_count, 1), 1.0e6), limits]).ravel())
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                    if use_mujoco_cpu:
+                        forcerange = solver.mj_model.actuator_forcerange[None]
+                    else:
+                        forcerange = solver.mjw_model.actuator_forcerange.numpy().reshape(world_count, -1, 2)
+                    np.testing.assert_allclose(forcerange[..., 1], limits, rtol=1.0e-6)
+                    np.testing.assert_allclose(forcerange[..., 0], -limits, rtol=1.0e-6)
+                    state_in, state_out = model.state(), model.state()
+                    newton.eval_fk(model, state_in.joint_q, state_in.joint_qd, state_in)
+                    control = model.control()
+                    control.joint_target_qd.fill_(1.0)
+                    solver.step(state_in, state_out, control, None, dt)
+                    qd = state_out.joint_qd.numpy().reshape(world_count, 4)[:, 1:]
+                    np.testing.assert_allclose(qd, limits * dt, rtol=1.0e-3, atol=1.0e-8)
+
+                check(model, solver, world_count, use_mujoco_cpu, [[1.0, 2.0, 3.0], [4.0, 0.5, 2.0]])
+                check(model, solver, world_count, use_mujoco_cpu, [[2.0, 1.0, 0.5], [1.0, 3.0, 5.0]])
+                # A zero limit clamps the torque to [0, 0] instead of keeping the previous range.
+                check(model, solver, world_count, use_mujoco_cpu, [[0.0, 1.0, 0.0], [3.0, 0.0, 0.0]])
+                check(model, solver, world_count, use_mujoco_cpu, [[1.0, 0.0, 2.0], [0.0, 2.0, 1.0]])
+
+    @requires(*MUJOCO_MODULES)
+    def test_ball_joint_effort_limit_keeps_authored_force_range(self):
+        """Verify authored MJCF force ranges, and actuators MuJoCo does not force-limit, keep their range."""
+        mjcf = """<mujoco>
+            <worldbody>
+                <body name="a"><joint name="a" type="ball"/><geom type="sphere" size="0.1" mass="1"/></body>
+                <body name="b"><joint name="b" type="ball"/><geom type="sphere" size="0.1" mass="1"/></body>
+            </worldbody>
+            <actuator>
+                <position joint="a" kp="10" forcerange="-2 2"/>
+                <velocity joint="a" kv="1"/>
+                <position joint="b" kp="10"/>
+                <velocity joint="b" kv="1" forcelimited="false"/>
+            </actuator>
+        </mujoco>"""
+        builder = newton.ModelBuilder()
+        builder.add_mjcf(mjcf)
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, disable_contacts=True)
+        model.joint_effort_limit.fill_(5.0)
+        solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+        # Each ball axis has a position then a velocity actuator. Only a's velocity and b's position
+        # actuators follow the new limit; b's velocity actuator keeps the default 1e6 limit.
+        expected = [[-2.0, 2.0], [-5.0, 5.0]] * 3 + [[-5.0, 5.0], [-1.0e6, 1.0e6]] * 3
+        np.testing.assert_allclose(solver.mjw_model.actuator_forcerange.numpy()[0], expected)
+
+    @requires(*MUJOCO_MODULES)
+    def test_ball_joint_effort_limit_follows_authored_force_range_per_world(self):
+        """Verify each world keeps its own authored ball force range and follows the effort limit otherwise."""
+        mjcf = """<mujoco>
+            <worldbody>
+                <body name="a"><joint name="a" type="ball"/><geom type="sphere" size="0.1" mass="1"/></body>
+            </worldbody>
+            <actuator>
+                <position joint="a" kp="10" {forcerange}/>
+            </actuator>
+        </mujoco>"""
+        for authored_world in (0, 1):
+            with self.subTest(authored_world=authored_world):
+                builder = newton.ModelBuilder()
+                for world in range(2):
+                    builder.begin_world()
+                    builder.add_mjcf(mjcf.format(forcerange='forcerange="-2 2"' if world == authored_world else ""))
+                    builder.end_world()
+                model = builder.finalize()
+                solver = SolverMuJoCo(model, disable_contacts=True)
+                model.joint_effort_limit.fill_(5.0)
+                solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_FORCE_PROPERTIES)
+                forcerange = solver.mjw_model.actuator_forcerange.numpy()
+                # The authoring world keeps [-2, 2]; the other world follows the effort limit.
+                np.testing.assert_allclose(forcerange[authored_world], [[-2.0, 2.0]] * 3)
+                np.testing.assert_allclose(forcerange[1 - authored_world], [[-5.0, 5.0]] * 3)
+
 
 class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
     """Declared notify flags of the model attributes SolverMuJoCo consumes."""
@@ -10780,9 +10931,9 @@ class TestMuJoCoSolverNotifyFlags(unittest.TestCase):
             "attachment_particle_body_damping",
             "attachment_particle_body_enabled",
             "tendon_guide_mu",
-            "tendon_segment_compliance",
-            "tendon_segment_damping",
-            "tendon_segment_rest_length",
+            "tendon_compliance",
+            "tendon_damping",
+            "tendon_segment_material_length",
         }
     )
 
@@ -15504,7 +15655,7 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
         self.assertAlmostEqual(float(actual_solref[0]), expected_ref, delta=abs(expected_ref) * rel_tol)
         self.assertAlmostEqual(float(actual_solref[1]), expected_damp, delta=abs(expected_damp) * rel_tol)
 
-    def test_force_space_zero_friction_pyramid_is_frictionless(self):
+    def test_force_space_zero_friction_pyramid_rows(self):
         """Drop zero-friction rows while retaining positive coefficients at MuJoCo's floor."""
         ke, kd, mass = 1.0e4, 100.0, 5.0
         for mu, torsional, rolling, condim, scale, expected_dim in (
@@ -15514,6 +15665,9 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
             (0.0, 0.0, 0.0, 6, None, 1),
             (0.0, MJ_MINMU, 0.0, 4, None, 4),
             (0.0, 0.0, MJ_MINMU, 6, None, 6),
+            (1.0, 0.0, 0.0, 4, None, 3),
+            (1.0, 0.0, 0.0, 6, None, 3),
+            (0.5, MJ_MINMU, 0.0, 6, None, 4),
         ):
             with self.subTest(mu=mu, torsional=torsional, rolling=rolling, condim=condim, scale=scale):
                 model, _ = self._build_box_on_plane(mass=mass, ke=ke, kd=kd)
@@ -15538,7 +15692,8 @@ class TestMuJoCoSolverForceSpaceContactSolref(unittest.TestCase):
                 nacon = int(solver.mjw_data.nacon.numpy()[0])
                 self.assertGreater(nacon, 0)
                 np.testing.assert_array_equal(solver.mjw_data.contact.dim.numpy()[:nacon], expected_dim)
-                if expected_dim == 1:
+                # At mu = impratio = 1, a condim-3 pyramid has the same normal gain as condim 1.
+                if expected_dim == 1 or (expected_dim == 3 and mu == 1.0):
                     expected = self._expected_force_space_solref(solver, 0, ke=ke, kd=kd)
                     np.testing.assert_allclose(solver.mjw_data.contact.solref.numpy()[0], expected, rtol=1.0e-4)
 

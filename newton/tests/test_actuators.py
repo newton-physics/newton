@@ -4722,6 +4722,7 @@ class TestActuatorStep(unittest.TestCase):
         response = JointSpaceResponse(model)
         actuator = Actuator(
             indices=wp.array([6], dtype=wp.uint32, device=device),
+            pos_indices=wp.array([7], dtype=wp.uint32, device=device),
             control=ActuatorControlPD(
                 kp=wp.array([500.0], dtype=float, device=device), kd=wp.array([5.0], dtype=float, device=device)
             ),

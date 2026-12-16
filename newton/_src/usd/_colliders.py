@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import warp as wp
 
 from ..core import quat_between_axes
@@ -20,9 +21,11 @@ from ..core.types import Axis
 from ..exceptions import NewtonWarning
 from ..geometry import ShapeFlags
 from ..sim.builder import ModelBuilder
+from ..solvers.mujoco.constants import SOLREF_MODE_RAW
 from . import utils as usd
+from ._body_mass import MassInputCollider, _quat_matrix
 from ._collision_filters import _collect_filtered_pairs
-from ._mass_properties import _is_enabled_collider
+from ._mass_properties import _is_enabled_collider, _read_mass_api
 from ._resolution_policy import (
     _resolve_physics_material,
     _resolve_shape_contact,
@@ -39,7 +42,6 @@ if TYPE_CHECKING:
     from pxr import Usd, UsdGeom, UsdPhysics
 
     from ..sim.enums import ShapeFrictionMode
-    from ._mass_properties import _UsdMassProperties
     from ._resolution_policy import _PhysicsMaterial
     from ._visuals import _UsdVisuals
     from .schema_resolver import SchemaResolverManager
@@ -77,7 +79,7 @@ def _parse_colliders(
     ret_dict: dict[Any, Any],
     R: SchemaResolverManager,
     visuals: _UsdVisuals,
-    mass_properties: _UsdMassProperties,
+    collider_masses: list[MassInputCollider],
     material_specs: dict[str, _PhysicsMaterial],
     default_shape_density: float,
     path_body_map: dict[str, int],
@@ -103,7 +105,7 @@ def _parse_colliders(
     _UNMATERIALED_VISUAL_COLOR: tuple[float, float, float],
 ) -> None:
     """Add colliders in descriptor order using the importer's shared maps and helpers."""
-    from pxr import UsdPhysics
+    from pxr import UsdPhysics, UsdShade
 
     def _get_physics_material(material_path: str) -> _PhysicsMaterial:
         """Resolve and cache bound materials outside the selected import range."""
@@ -157,6 +159,11 @@ def _parse_colliders(
     # their authored topology as a visual shape. See the approximation pass below.
     approximated_viewport_shapes: set[int] = set()
 
+    # Native shape descriptors can omit inherited materials (OpenUSD #4309).
+    # Keep the prim and mass record index for one batched binding lookup below.
+    missing_material_prims: list[Usd.Prim] = []
+    missing_material_indices: list[int] = []
+    body_rotations = None
     for key, value in ret_dict.items():
         if key in {
             UsdPhysics.ObjectType.CubeShape,
@@ -247,7 +254,14 @@ def _parse_colliders(
                             verbose=verbose,
                         )
                         mesh_properties["approximation"] = usd.get_attribute(prim, "physics:approximation", None)
-                    contact = _resolve_shape_contact(prim, R, material, builder.default_shape_cfg, verbose=verbose)
+                    contact = _resolve_shape_contact(
+                        prim,
+                        R,
+                        material,
+                        builder.default_shape_cfg,
+                        verbose=verbose,
+                        raw_solref=shape_custom_attrs.get("mujoco:solref_mode") == SOLREF_MODE_RAW,
+                    )
                     friction_mode = _resolve_shape_friction_mode(
                         prim, R, material, builder.default_shape_cfg, contact, shape_custom_attrs, verbose=verbose
                     )
@@ -269,15 +283,6 @@ def _parse_colliders(
                         instance_properties[cache_key] = (path, collider_properties)
                 collider_is_enabled = collider_properties.enabled
 
-                # Non-MassAPI body mass accumulation in ModelBuilder uses shape cfg density.
-                # Use per-shape physics material density when present; otherwise use default density.
-                if not collider_is_enabled:
-                    # Retain the disabled shape, but exclude it from builder mass aggregation.
-                    shape_density = 0.0
-                elif has_shape_material:
-                    shape_density = material.density
-                else:
-                    shape_density = default_shape_density
                 local_xform = wp.transform(shape_spec.localPos, usd.value_to_warp(shape_spec.localRot))
                 if body_id == -1:
                     shape_xform = incoming_world_xform * local_xform
@@ -332,15 +337,6 @@ def _parse_colliders(
                 if shape_already_added:
                     builder.shape_collision_group[path_shape_map[path]] = collision_group
                     imported_rigid_collider_groups[path] = collision_groups
-                    mass_properties.record_collider(
-                        path,
-                        prim,
-                        shape_spec,
-                        key,
-                        density=shape_density,
-                        is_solid=shape_is_solid,
-                        thickness=inertia_margin,
-                    )
                     if verbose:
                         logger.info("Shape at %s already added; skipping duplicate geometry.", path)
                     continue
@@ -353,7 +349,8 @@ def _parse_colliders(
                         friction_mode=collider_properties.friction_mode,
                         margin=inertia_margin,
                         gap=gap_val,
-                        density=shape_density,
+                        # Body mass is resolved after all colliders are added; see _body_mass.
+                        density=0.0,
                         collision_group=collision_group,
                         is_visible=collider_is_visible,
                         has_shape_collision=collider_is_enabled,
@@ -529,18 +526,52 @@ def _parse_colliders(
                 if shell_thickness_val is not None and math.isfinite(float(shell_thickness_val)) and shape_id >= 0:
                     builder.shape_margin[shape_id] = margin_val
 
-                mass_properties.record_collider(
-                    path,
-                    prim,
-                    shape_spec,
-                    key,
-                    density=shape_density,
-                    is_solid=shape_is_solid,
-                    thickness=inertia_margin,
-                    mesh_source=mesh if key == UsdPhysics.ObjectType.MeshShape else None,
-                )
+                if collider_is_enabled and body_id >= 0:
+                    # Only an authored center needs signed world scale. A collider on the body
+                    # prim shares the body's MassAPI, which is applied once to the aggregate.
+                    mass_api = None if path == body_path else _read_mass_api(prim)
+                    prim_scale = (1.0, 1.0, 1.0)
+                    if (
+                        mass_api is not None
+                        and mass_api.center_of_mass is not None
+                        and all(map(math.isfinite, mass_api.center_of_mass))
+                    ):
+                        if body_rotations is None:
+                            paths, descs = ret_dict[UsdPhysics.ObjectType.RigidBody]
+                            body_rotations = {str(p): d.rotation for p, d in zip(paths, descs, strict=False)}
+                        prim_scale = _collider_prim_scale(
+                            xform_cache.GetLocalToWorldTransform(prim),
+                            body_rotations.get(body_path),
+                            shape_spec.localRot,
+                        )
+                    if not has_shape_material:
+                        missing_material_prims.append(prim)
+                        missing_material_indices.append(len(collider_masses))
+                    # Captured before mesh approximation replaces the shape source.
+                    collider_masses.append(
+                        MassInputCollider.from_shape(
+                            builder,
+                            shape_id,
+                            label=path,
+                            density=material.density if has_shape_material else default_shape_density,
+                            thickness=inertia_margin,
+                            mass_api=mass_api,
+                            prim_xform=local_xform if mass_api is not None else None,
+                            prim_scale=prim_scale,
+                        )
+                    )
 
                 _collect_filtered_pairs(prim, authored_filtered_path_pairs)
+
+    # Match ComputeMassProperties for density while leaving contact properties as parsed.
+    # UsdShade resolves ancestor and collection bindings and their relative strengths.
+    if missing_material_prims:
+        materials, _ = UsdShade.MaterialBindingAPI.ComputeBoundMaterials(missing_material_prims, "physics")
+        for index, bound in zip(missing_material_indices, materials, strict=True):
+            if bound and bound.GetPrim().HasAPI(UsdPhysics.MaterialAPI):
+                density = _get_physics_material(str(bound.GetPath())).density
+                if density != default_shape_density:
+                    collider_masses[index] = replace(collider_masses[index], density=density)
 
     # All visual and collider meshes are known. Share each atlas before approximation copies visual meshes.
     visuals.resolve_udim_textures(builder)
@@ -583,3 +614,23 @@ def _physx_convex_decomposition_kwargs(prim: Usd.Prim, resolver: SchemaResolverM
         return ()
     # CoACD enforces the hull-count limit only when merging is enabled.
     return (("max_convex_hull", max_hulls), ("merge", True))
+
+
+def _gf_quat_matrix(quat) -> np.ndarray:
+    """Return the rotation matrix of a ``Gf`` quaternion."""
+    return _quat_matrix((*quat.GetImaginary(), quat.GetReal()))
+
+
+def _collider_prim_scale(collider_world, body_rotation, local_rotation) -> tuple[float, float, float]:
+    """Return the signed scale of a collider prim frame relative to its unscaled body frame.
+
+    The body frame of an imported body is unscaled, so the collider prim frame carries the
+    body's scale as well as its own. The signs match ``local_rotation``, so reflections of
+    the collider or inherited from the body keep an authored center of mass in place.
+    """
+    # Gf matrices transform row vectors; transpose to the column-vector convention.
+    linear = np.array(collider_world, dtype=np.float64)[:3, :3].T
+    if body_rotation is not None:
+        linear = _gf_quat_matrix(body_rotation).T @ linear
+    relative = _gf_quat_matrix(local_rotation).T @ linear
+    return tuple(float(v) for v in np.diag(relative))

@@ -529,6 +529,8 @@ class Model:
         "camera_clipping_range": AttributeSpec(AttributeFrequency.CAMERA),
         "camera_pixel_aspect_ratio": AttributeSpec(AttributeFrequency.CAMERA),
         "tendon_label": AttributeSpec(AttributeFrequency.TENDON),
+        "tendon_compliance": AttributeSpec(AttributeFrequency.TENDON, notify_flags=ModelFlags.TENDON_PROPERTIES),
+        "tendon_damping": AttributeSpec(AttributeFrequency.TENDON, notify_flags=ModelFlags.TENDON_PROPERTIES),
         "tendon_world": AttributeSpec(AttributeFrequency.TENDON, references=AttributeFrequency.WORLD),
         "tendon_start": AttributeSpec(
             AttributeFrequency.TENDON, references=AttributeFrequency.TENDON_GUIDE, compaction_policy="start"
@@ -545,13 +547,7 @@ class Model:
         "tendon_guide_flags": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_offset": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
         "tendon_guide_axis": AttributeSpec(AttributeFrequency.TENDON_GUIDE),
-        "tendon_segment_compliance": AttributeSpec(
-            AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
-        ),
-        "tendon_segment_damping": AttributeSpec(
-            AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
-        ),
-        "tendon_segment_rest_length": AttributeSpec(
+        "tendon_segment_material_length": AttributeSpec(
             AttributeFrequency.TENDON_SEGMENT, notify_flags=ModelFlags.TENDON_PROPERTIES
         ),
         "tendon_segment_attachment_l_local": AttributeSpec(AttributeFrequency.TENDON_SEGMENT),
@@ -1410,6 +1406,10 @@ class Model:
         """Tendon names, shape (tendon_count,)."""
         self.tendon_world: wp.array[int] | None = None
         """Owning world for each tendon; -1 denotes the global world."""
+        self.tendon_compliance: wp.array[wp.float32] | None = None
+        """Axial strain per unit tension [1/N], shape (tendon_count,). Zero requests an inextensible tendon."""
+        self.tendon_damping: wp.array[wp.float32] | None = None
+        """Axial force per unit strain rate [N·s], shape (tendon_count,). Must be zero where tendon compliance is zero."""
         self.tendon_guide_count: int = 0
         """Total number of tendon guides (waypoints) across all tendons."""
         self.tendon_segment_count: int = 0
@@ -1436,12 +1436,11 @@ class Model:
         """Local-frame offset of the cable plane center on each body [m], shape [tendon_guide_count], vec3."""
         self.tendon_guide_axis: wp.array[wp.vec3] | None = None
         """Local-frame normal of the cable plane on each body [dimensionless], shape [tendon_guide_count], vec3."""
-        self.tendon_segment_compliance: wp.array[wp.float32] | None = None
-        """Compliance [m/N] for each tendon segment, shape [tendon_segment_count], float."""
-        self.tendon_segment_damping: wp.array[wp.float32] | None = None
-        """Damping [N·s/m] for each tendon segment, shape [tendon_segment_count], float."""
-        self.tendon_segment_rest_length: wp.array[wp.float32] | None = None
-        """Initial rest length [m] for each tendon segment, shape [tendon_segment_count], float."""
+        self.tendon_segment_material_length: wp.array[wp.float32] | None = None
+        """Authored unstretched length [m] of each incoming tendon segment, shape [tendon_segment_count], float.
+
+        A negative value requests automatic measurement from the initial pose.
+        """
 
         self.attachment_particle_body_body: wp.array[wp.int32] | None = None
         """Rigid body indices, shape [attachment_particle_body_count], int."""
@@ -1466,8 +1465,10 @@ class Model:
         """Triangle element activations, shape [tri_count], float."""
         self.tri_materials: wp.array2d[wp.float32] | None = None
         """Triangle element materials, shape [tri_count, 5], float.
-        Components: [0] k_mu [Pa], [1] k_lambda [Pa], [2] k_damp [Pa·s], [3] k_drag [Pa·s], [4] k_lift [Pa].
-        Stored per-element; kernels multiply by rest area internally."""
+        Components: [0] k_mu [N/m], [1] k_lambda [N/m], [2] k_damp [N·s/m], [3] k_drag [kg/m³], [4] k_lift [kg/m³].
+        Stored per-element; kernels multiply by rest area internally, so ``k_mu`` and ``k_lambda`` are
+        a modulus [Pa] times the shell thickness [m]. Contrast :attr:`tet_materials`, which is
+        integrated over volume and stays in [Pa]."""
         self.tri_areas: wp.array[wp.float32] | None = None
         """Triangle element rest areas [m²], shape [tri_count], float."""
         self.tri_color: wp.array[wp.vec3] | None = None
@@ -2913,7 +2914,7 @@ class Model:
             s.joint_qd = wp.clone(self.joint_qd, requires_grad=requires_grad)
 
         if self.tendon_count:
-            s.tendon_segment_rest_length = wp.clone(self.tendon_segment_rest_length)
+            s.tendon_segment_material_length = wp.clone(self.tendon_segment_material_length)
             s.tendon_segment_attachment_l_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_segment_attachment_r_local = wp.zeros(self.tendon_segment_count, dtype=wp.vec3, device=self.device)
             s.tendon_guide_active = wp.ones(self.tendon_guide_count, dtype=wp.bool, device=self.device)

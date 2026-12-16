@@ -1039,6 +1039,10 @@ class HydroelasticSDF:
 
         # Poll infrequently to avoid per-step host sync overhead while still surfacing
         # dropped-contact conditions outside stdout-captured environments.
+        # The poll reads device memory, which a CUDA graph capture does not allow.
+        # Captured passes are not counted; the next eager poll reads their counters.
+        if wp.get_device(self.device).is_capturing:
+            return
         self._launch_counter += 1
         if self._launch_counter % self._host_warning_poll_interval == 0:
             hashtable_failures = int(self.contact_reduction.reducer.ht_insert_failures.numpy()[0])
