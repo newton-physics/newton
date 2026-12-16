@@ -56,6 +56,7 @@ def sync_proxy_states_kernel(
 def sync_proxy_particles_kernel(
     src_particle_q: wp.array[wp.vec3],
     src_particle_qd: wp.array[wp.vec3],
+    pose_indices: wp.array[int],
     source_local_to_proxy_local: wp.array[int],
     dst_particle_q: wp.array[wp.vec3],
     dst_particle_qd: wp.array[wp.vec3],
@@ -65,7 +66,10 @@ def sync_proxy_particles_kernel(
     proxy_local_id = source_local_to_proxy_local[source_local_id]
 
     if proxy_local_id >= 0:
-        dst_particle_q[proxy_local_id] = src_particle_q[source_local_id]
+        pose_id = source_local_id
+        if pose_indices:
+            pose_id = pose_indices[source_local_id]
+        dst_particle_q[proxy_local_id] = src_particle_q[pose_id]
         dst_particle_qd[proxy_local_id] = src_particle_qd[source_local_id]
 
 

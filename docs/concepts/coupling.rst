@@ -231,6 +231,30 @@ estimates feedback from proxy momentum change. The fallback is convenient for
 simple particle proxy cases, but contact-rich or solver-private interactions are
 usually better served by a custom harvest hook.
 
+For an impact, a single lagged pass can move the destination while the source
+continues into contact. The larger overlap on the next step can cause a second
+impulse and increase kinetic energy. To apply the latest feedback to the
+source within the same step, enable source correction:
+
+.. code-block:: python
+
+   coupling = SolverCoupledProxy.Config(
+       proxies=[SolverCoupledProxy.Proxy(source="particles", destination="box", particles=[0])],
+       iterations=1,
+       correct_source=True,
+   )
+
+With ``correct_source=True``, the coupler restores the source's step input
+after the final pass and solves it again with the latest relaxed feedback.
+The corrected state replaces the predictor. With ``iterations=N``, the source
+runs N + 1 times and the destination runs N times over the same interval.
+All mappings must use lagged particle proxies in the same direction. Body
+and joint proxies do not support this option. The source
+must support iteration restarts, including any solver-private history.
+The destination keeps its last prediction, so this option does not guarantee
+convergence or energy conservation for general interactions. The default
+is ``False``, which leaves the final feedback for the next step.
+
 Proxy-local collision detection is optional. A proxy can provide a
 ``collision_pipeline`` factory that receives the destination ``ModelView``. If
 the factory returns a pipeline, the coupler owns a persistent contact buffer and

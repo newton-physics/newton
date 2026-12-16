@@ -947,9 +947,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 free_root_joints=None if index_lists is None else index_lists.free_root_joints,
             )
 
-        restarts = self._iteration_restarts_possible()
         for entry in self._entries.values():
-            entry.solver.coupling_notify_iteration_restarts(restarts)
+            entry.solver.coupling_notify_iteration_restarts(self._iteration_restarts_possible(entry.name))
 
         self._after_entries_constructed()
 
@@ -1057,9 +1056,9 @@ class SolverCoupled(SolverBase, CouplingInterface):
         if not cfg.shapes:
             visible_bodies.update(int(i) for i in cfg.bodies)
         visible.update(self._entry_visible_shapes(cfg, visible_bodies))
-        if not visible:
-            return
 
+        # Compact views retain shape IDs. An empty visible set must hide all
+        # shapes, or a missing body remapped to -1 can look like a static collider.
         collision_mask = int(ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES | ShapeFlags.HYDROELASTIC)
         hidden = [shape for shape in range(model.shape_count) if shape not in visible]
         shape_flags = view._cow_array("shape_flags")
@@ -2692,8 +2691,8 @@ class SolverCoupled(SolverBase, CouplingInterface):
     def _after_entries_constructed(self) -> None:
         """Hook called after sub-solvers are constructed and before state allocation."""
 
-    def _iteration_restarts_possible(self) -> bool:
-        """Return whether :meth:`step` may re-solve an entry within one step."""
+    def _iteration_restarts_possible(self, entry_name: str) -> bool:
+        """Return whether :meth:`step` may re-solve this entry within one step."""
         return False
 
     def _after_entry_states_created(self) -> None:
@@ -3258,9 +3257,14 @@ class SolverCoupled(SolverBase, CouplingInterface):
     ) -> None:
         """Copy ``state_in`` into each sub-solver's ``state_0``."""
         for entry in self._entries.values():
-            flags = self._input_state_copy_flags(state_in, entry.state_0)
-            flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
-            self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=iteration_restart)
+            self._distribute_entry_state(entry, state_in, dt=dt, iteration_restart=iteration_restart)
+
+    def _distribute_entry_state(
+        self, entry: SolverEntry, state_in: State, *, dt: float, iteration_restart: bool
+    ) -> None:
+        flags = self._input_state_copy_flags(state_in, entry.state_0)
+        flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
+        self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=iteration_restart)
 
     def _reconcile_state(self, state_out: State) -> None:
         """Merge owned sub-solver state into ``state_out``."""

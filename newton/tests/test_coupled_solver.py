@@ -4202,6 +4202,50 @@ class TestSolverCoupledBodyProxyInertia(unittest.TestCase):
         np.testing.assert_allclose(src_solver.input_body_f[1][0], expected, atol=1.0e-6)
 
 
+def test_particle_proxy_impact(test, device):
+    """Apply a head-on impact to both endpoints in the same step with one destination solve."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    particle = builder.add_particle((-0.125, 0.0, 0.0), (1.0, 0.0, 0.0), mass=1.0, radius=0.02)
+    body = builder.add_body()
+    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    model = builder.finalize(device=device)
+    mass = float(model.body_mass.numpy()[body])
+    for source, local in ((SolverSemiImplicit, True), (SolverSemiImplicit, False), (SolverXPBD, True)):
+        with test.subTest(source=source.__name__, local=local):
+            proxy = SolverCoupledProxy.Proxy(
+                source="particle",
+                destination="box",
+                particles=[particle],
+                collision_pipeline=newton.CollisionPipeline if local else None,
+            )
+            coupled = SolverCoupledProxy(
+                model,
+                entries=[
+                    SolverCoupled.Entry("particle", source, particles=[particle]),
+                    SolverCoupled.Entry("box", SolverXPBD, bodies=[body], joints=[0]),
+                ],
+                coupling=SolverCoupledProxy.Config(proxies=[proxy], correct_source=True),
+            )
+            pipeline = None if local else newton.CollisionPipeline(model)
+            contacts = None if local else pipeline.contacts()
+            state, output, control = model.state(), model.state(), model.control()
+            for step in range(10):
+                state.clear_forces()
+                if pipeline is not None:
+                    pipeline.collide(state, contacts)
+                coupled.step(state, output, control, contacts, 0.001)
+                state, output = output, state
+                u = float(state.particle_qd.numpy()[particle, 0])
+                v = float(state.body_qd.numpy()[body, 0])
+                test.assertAlmostEqual(u + mass * v, 1.0, delta=1.0e-4)
+                test.assertLessEqual(0.5 * (u * u + mass * v * v), 0.5001)
+                if step < 5:
+                    test.assertAlmostEqual(v, 0.0, delta=1.0e-4)
+            test.assertGreater(v, 0.05)
+            test.assertGreater(v, u)
+            test.assertGreater(float(state.body_q.numpy()[body, 0] - state.particle_q.numpy()[particle, 0]), 0.12)
+
+
 class TestSolverCoupledParticleProxy(unittest.TestCase):
     """Particle proxy mappings keep proxy particles dynamic in the destination view."""
 
@@ -4445,6 +4489,43 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
         np.testing.assert_allclose(src_view.particle_inv_mass.numpy(), [0.25, 0.0])
         np.testing.assert_allclose(dst_view.particle_mass.numpy(), [2.0, 2.0])
         np.testing.assert_allclose(dst_view.particle_inv_mass.numpy(), [0.5, 0.5])
+
+    def test_correct_source_uses_final_relaxed_force(self):
+        """Restore the original input and apply external and relaxed forces once."""
+        proxy = SolverCoupledProxy.Proxy(source="src", destination="dst", particles=[0], proxy_relaxation=0.5)
+        coupled = SolverCoupledProxy(
+            model=self.model,
+            entries=[
+                SolverCoupled.Entry("src", SolverSemiImplicit, particles=[0], substeps=2),
+                SolverCoupled.Entry("dst", _ZeroingProxyParticleHookSolver, particles=[1]),
+            ],
+            coupling=SolverCoupledProxy.Config(proxies=[proxy], iterations=2, correct_source=True),
+        )
+        state, output = self.model.state(), self.model.state()
+        state.particle_f.assign([[4.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        coupled.step(state, output, None, None, dt=0.5)
+        # Two relaxed updates towards 7 N yield 3.5 N, then 5.25 N.
+        self.assertEqual(coupled.solver("dst").harvest_calls, 2)
+        np.testing.assert_allclose(output.particle_qd.numpy()[0], [1.0, 1.3125, 0.0], atol=1.0e-6)
+        np.testing.assert_array_equal(state.particle_qd.numpy()[0], np.zeros(3))
+
+    def test_correct_source_rejects_unsupported_mappings(self):
+        """Only one direction of lagged particle feedback can be replayed."""
+        proxy = SolverCoupledProxy.Proxy
+        for mappings in (
+            [proxy("src", "dst", particles=[0], mode="staggered")],
+            [proxy("src", "dst", bodies=[0])],
+            [proxy("src", "dst", particles=[0]), proxy("dst", "src", particles=[1])],
+        ):
+            with self.subTest(mappings=mappings), self.assertRaisesRegex(ValueError, "correct_source"):
+                SolverCoupledProxy(
+                    model=self.model,
+                    entries=[
+                        SolverCoupled.Entry("src", SolverSemiImplicit, particles=[0]),
+                        SolverCoupled.Entry("dst", _ProxyParticleKickSolver, particles=[1]),
+                    ],
+                    coupling=SolverCoupledProxy.Config(proxies=mappings, correct_source=True),
+                )
 
     def test_particle_proxy_feedback_is_applied_on_next_step(self):
         _ParticleForceRecordingSolver.instances.clear()
@@ -4716,6 +4797,11 @@ class TestSolverCoupledParticleProxy(unittest.TestCase):
         solver.step(state_0, state_1, control=None, contacts=contacts, dt=1.0 / 60.0)
 
         np.testing.assert_allclose(state_1.particle_q.numpy(), q_before, atol=1.0e-6)
+
+
+add_function_test(
+    TestSolverCoupledParticleProxy, "test_particle_proxy_impact", test_particle_proxy_impact, devices=get_test_devices()
+)
 
 
 class TestSolverCoupledVBDColoring(unittest.TestCase):
