@@ -1,12 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device allocation of prebuilt template instances between simulation steps."""
+"""Device allocation of prebuilt template instances between simulation steps.
+
+.. experimental::
+"""
 
 import numpy as np
 import warp as wp
 
 from ..geometry.utils import _scan_scratch_size, scan_with_total
+
+__all__ = ["SlotHandle", "SlotPool", "TemplatePool", "acquire", "acquire_many", "is_live", "release"]
 
 
 @wp.struct
