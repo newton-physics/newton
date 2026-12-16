@@ -1047,6 +1047,7 @@ class TestUSDDeformableAttachments(unittest.TestCase):
         stage = _deformable_stage()
         robot = UsdGeom.Xform.Define(stage, "/World/Robot")
         UsdPhysics.ArticulationRootAPI.Apply(robot.GetPrim())
+        robot.GetPrim().AddAppliedSchema("NewtonArticulationRootAPI")
         robot.GetPrim().CreateAttribute("newton:selfCollisionEnabled", Sdf.ValueTypeNames.Bool).Set(False)
 
         bodies = []

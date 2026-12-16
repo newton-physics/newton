@@ -107,6 +107,7 @@ def test_usd_sdf_mesh_attributes(test, device):
         _add_rigid_body(stage, "/World/Body1")
         m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
         p1 = m1.GetPrim()
+        p1.AddAppliedSchema("NewtonSDFCollisionAPI")
         p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(128)
         p1.CreateAttribute("newton:sdfNarrowBandInner", Sdf.ValueTypeNames.Float, custom=True).Set(-0.02)
         p1.CreateAttribute("newton:sdfNarrowBandOuter", Sdf.ValueTypeNames.Float, custom=True).Set(0.02)
@@ -185,6 +186,7 @@ def test_usd_sdf_padding(test, device):
         _add_rigid_body(stage, "/World/Body1")
         m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
         p1 = m1.GetPrim()
+        p1.AddAppliedSchema("NewtonSDFCollisionAPI")
         p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(64)
         p1.CreateAttribute("newton:sdfPadding", Sdf.ValueTypeNames.Float, custom=True).Set(0.05)
 
@@ -246,6 +248,7 @@ def test_usd_sdf_mesh_uses_simplified_collision_edges(test, device):
         UsdPhysics.Scene.Define(stage, "/PhysicsScene")
         _add_rigid_body(stage, "/World/Body1")
         m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
+        m1.GetPrim().AddAppliedSchema("NewtonSDFCollisionAPI")
         m1.GetPrim().CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(64)
         stage.Save()
 
@@ -354,6 +357,7 @@ class TestSDFUSDParsing(NewtonTestCase):
             _add_rigid_body(stage, "/World/Body1")
             m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
             p1 = m1.GetPrim()
+            p1.AddAppliedSchema("NewtonSDFCollisionAPI")
             p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(128)
             p1.CreateAttribute("newton:hydroelasticStiffness", Sdf.ValueTypeNames.Float, custom=True).Set(1e7)
             p1.CreateAttribute("newton:hydroelasticEnabled", Sdf.ValueTypeNames.Bool, custom=True).Set(False)
@@ -428,8 +432,8 @@ class TestSDFUSDParsing(NewtonTestCase):
             self.assertAlmostEqual(builder.shape_sdf_padding[s1], 0.03, places=5)
             self.assertAlmostEqual(builder.shape_gap[s1], 0.07, places=5)
 
-    def test_usd_mesh_invalid_sdf_max_resolution_warns_and_clears(self):
-        """An sdfMaxResolution not divisible by 8 must warn and fall back to default rather than aborting the import."""
+    def test_usd_mesh_invalid_sdf_max_resolution_warns_and_uses_schema_default(self):
+        """Warn and use the schema default when sdfMaxResolution is not divisible by 8."""
         from pxr import Sdf, Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -440,6 +444,7 @@ class TestSDFUSDParsing(NewtonTestCase):
             _add_rigid_body(stage, "/World/Body1")
             m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
             p1 = m1.GetPrim()
+            p1.AddAppliedSchema("NewtonSDFCollisionAPI")
             p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(63)
 
             stage.Save()
@@ -449,8 +454,7 @@ class TestSDFUSDParsing(NewtonTestCase):
                 result = builder.add_usd(str(usd_path))
             self.assertEqual(warning.filename, newton.ModelBuilder.add_usd.__code__.co_filename)
             s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
-            # Invalid resolution should be dropped — builder default (None) wins.
-            self.assertIsNone(builder.shape_sdf_max_resolution[s1])
+            self.assertEqual(builder.shape_sdf_max_resolution[s1], 64)
 
     def test_usd_mesh_invalid_sdf_texture_format_warns_and_clears(self):
         """An unknown sdfTextureFormat must warn and fall back to default rather than aborting the import."""
@@ -464,6 +468,7 @@ class TestSDFUSDParsing(NewtonTestCase):
             _add_rigid_body(stage, "/World/Body1")
             m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
             p1 = m1.GetPrim()
+            p1.AddAppliedSchema("NewtonSDFCollisionAPI")
             p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(64)
             p1.CreateAttribute("newton:sdfTextureFormat", Sdf.ValueTypeNames.Token, custom=True).Set("bogus")
 
@@ -488,6 +493,7 @@ class TestSDFUSDParsing(NewtonTestCase):
             _add_rigid_body(stage, "/World/Body1")
             m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
             p1 = m1.GetPrim()
+            p1.AddAppliedSchema("NewtonSDFCollisionAPI")
             p1.CreateAttribute("newton:sdfMaxResolution", Sdf.ValueTypeNames.Int, custom=True).Set(64)
             p1.CreateAttribute("newton:sdfTargetVoxelSize", Sdf.ValueTypeNames.Float, custom=True).Set(0.01)
 
@@ -674,6 +680,7 @@ class TestSDFUSDParsing(NewtonTestCase):
             p1 = sphere.GetPrim()
             # kh is just a material parameter. Without hydroelasticEnabled=true,
             # the importer must not flip hydro on.
+            p1.AddAppliedSchema("NewtonSDFCollisionAPI")
             p1.CreateAttribute("newton:hydroelasticStiffness", Sdf.ValueTypeNames.Float, custom=True).Set(1e7)
 
             stage.Save()
@@ -685,8 +692,8 @@ class TestSDFUSDParsing(NewtonTestCase):
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
     def test_usd_hydroelastic_mesh_without_sdf_config_warns_and_disables(self):
-        """Hydroelastic mesh without SDF resolution or voxel size warns and falls back to plain mesh collider."""
-        from pxr import Sdf, Usd, UsdPhysics
+        """Disable builder-default hydroelasticity on a mesh with no SDF source."""
+        from pxr import Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
             usd_path = Path(tmpdir) / "test_hydro_mesh_invalid.usda"
@@ -694,44 +701,50 @@ class TestSDFUSDParsing(NewtonTestCase):
             UsdPhysics.Scene.Define(stage, "/PhysicsScene")
 
             _add_rigid_body(stage, "/World/Body1")
-            m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
-            p1 = m1.GetPrim()
-            # hydroelasticEnabled=true opts into hydro explicitly, but the API is
-            # not applied so the importer does not fill in a default
-            # sdfMaxResolution. Importer should warn and disable hydro on this shape.
-            p1.CreateAttribute("newton:hydroelasticEnabled", Sdf.ValueTypeNames.Bool, custom=True).Set(True)
+            _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
 
             stage.Save()
 
             builder = newton.ModelBuilder()
+            builder.default_shape_cfg.is_hydroelastic = True
             with self.assertWarnsRegex(UserWarning, "hydroelastic mesh requires") as warning:
                 result = builder.add_usd(str(usd_path))
             self.assertEqual(warning.filename, newton.ModelBuilder.add_usd.__code__.co_filename)
             s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
             self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
 
-    def test_usd_hydroelastic_mesh_with_kh_without_sdf_config_warns_and_disables(self):
-        """Authoring newton:hydroelasticStiffness must not bypass the hydroelastic-mesh SDF-source check."""
+    def test_usd_hydroelastic_mesh_uses_schema_default_resolution(self):
+        """Use the SDF schema's default resolution for hydroelastic meshes, with or without stiffness."""
         from pxr import Sdf, Usd, UsdPhysics
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            usd_path = Path(tmpdir) / "test_hydro_mesh_kh_invalid.usda"
+            usd_path = Path(tmpdir) / "test_hydro_mesh_default_sdf.usda"
             stage = Usd.Stage.CreateNew(str(usd_path))
             UsdPhysics.Scene.Define(stage, "/PhysicsScene")
 
             _add_rigid_body(stage, "/World/Body1")
             m1 = _add_collision_mesh(stage, "/World/Body1/CollisionMesh")
             p1 = m1.GetPrim()
+            p1.AddAppliedSchema("NewtonSDFCollisionAPI")
             p1.CreateAttribute("newton:hydroelasticEnabled", Sdf.ValueTypeNames.Bool, custom=True).Set(True)
-            p1.CreateAttribute("newton:hydroelasticStiffness", Sdf.ValueTypeNames.Float, custom=True).Set(1e7)
+
+            _add_rigid_body(stage, "/World/Body2")
+            p2 = _add_collision_mesh(stage, "/World/Body2/CollisionMesh").GetPrim()
+            p2.AddAppliedSchema("NewtonSDFCollisionAPI")
+            p2.CreateAttribute("newton:hydroelasticEnabled", Sdf.ValueTypeNames.Bool, custom=True).Set(True)
+            p2.CreateAttribute("newton:hydroelasticStiffness", Sdf.ValueTypeNames.Float, custom=True).Set(1e7)
 
             stage.Save()
 
             builder = newton.ModelBuilder()
-            with self.assertWarnsRegex(UserWarning, "hydroelastic mesh requires"):
-                result = builder.add_usd(str(usd_path))
+            result = builder.add_usd(str(usd_path))
             s1 = result["path_shape_map"]["/World/Body1/CollisionMesh"]
-            self.assertFalse(builder.shape_flags[s1] & newton.ShapeFlags.HYDROELASTIC)
+            s2 = result["path_shape_map"]["/World/Body2/CollisionMesh"]
+            for shape in (s1, s2):
+                self.assertTrue(builder.shape_flags[shape] & newton.ShapeFlags.HYDROELASTIC)
+                self.assertEqual(builder.shape_sdf_max_resolution[shape], 64)
+            self.assertEqual(builder.shape_material_kh[s1], builder.default_shape_cfg.kh)
+            self.assertEqual(builder.shape_material_kh[s2], 1e7)
 
 
 cuda_devices = get_selected_cuda_test_devices()

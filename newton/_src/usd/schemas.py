@@ -367,8 +367,8 @@ class SchemaResolverNewton(SchemaResolver):
             return attrs
         for specs in self.mapping.values():
             for spec in specs.values():
-                if spec.owning_schema and not usd.has_applied_api_schema(prim, spec.owning_schema):
-                    attrs.pop(spec.name, None)
+                if spec.name in attrs and not self._has_owning_schema(prim, spec):
+                    del attrs[spec.name]
         return attrs
 
 

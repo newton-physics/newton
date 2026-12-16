@@ -104,6 +104,20 @@ class SchemaResolver:
                 else:
                     names.add(spec.name)
         self._solver_attributes = frozenset(names)
+        self._reported_missing_schemas: set[tuple[str, str]] = set()
+
+    def _has_owning_schema(self, prim: Usd.Prim, spec: SchemaAttribute) -> bool:
+        schema = spec.owning_schema
+        if schema is None or usd.has_applied_api_schema(prim, schema):
+            return True
+
+        key = (spec.name, schema)
+        if key not in self._reported_missing_schemas:
+            attr = prim.GetAttribute(spec.name)
+            if attr and attr.HasAuthoredValue():
+                self._reported_missing_schemas.add(key)
+                logger.warning("Ignoring USD attribute '%s' because %s is not applied to the prim.", spec.name, schema)
+        return False
 
     def get_value(self, prim: Usd.Prim, prim_type: PrimType, key: str) -> Any | None:
         """Get an authored value for a resolver key.
@@ -120,7 +134,7 @@ class SchemaResolver:
             return None
         spec = self.mapping.get(prim_type, {}).get(key)
         if spec is not None:
-            if spec.owning_schema is not None and not usd.has_applied_api_schema(prim, spec.owning_schema):
+            if not self._has_owning_schema(prim, spec):
                 return None
             if spec.usd_value_getter is not None:
                 v = spec.usd_value_getter(prim)

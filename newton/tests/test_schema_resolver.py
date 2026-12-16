@@ -128,10 +128,18 @@ class TestSchemaResolver(unittest.TestCase):
         self.assertEqual(resolver.collect_prim_attrs(None), {})
         for prim, prim_type, key, name, value_type, value, schema in cases:
             with self.subTest(key=key):
+                with self.assertNoLogs("newton", level="WARNING"):
+                    self.assertIsNone(resolver.get_value(prim, prim_type, key))
                 prim.CreateAttribute(name, value_type).Set(value)
-                self.assertIsNone(resolver.get_value(prim, prim_type, key))
-                self.assertNotIn(name, resolver.collect_prim_attrs(prim))
-                self.assertEqual(manager.get_value(prim, prim_type, key, default="fallback"), "fallback")
+                other_prim = stage.DefinePrim(f"{prim.GetPath()}Other", prim.GetTypeName())
+                other_prim.CreateAttribute(name, value_type).Set(value)
+                with self.assertLogs("newton", level="WARNING") as logs:
+                    self.assertIsNone(resolver.get_value(prim, prim_type, key))
+                    self.assertNotIn(name, resolver.collect_prim_attrs(prim))
+                    self.assertEqual(manager.get_value(other_prim, prim_type, key, default="fallback"), "fallback")
+                self.assertEqual(len(logs.records), 1)
+                self.assertIn(name, logs.records[0].getMessage())
+                self.assertIn(schema, logs.records[0].getMessage())
                 prim.AddAppliedSchema(schema)
                 if isinstance(value, float):
                     self.assertAlmostEqual(manager.get_value(prim, prim_type, key), value)
