@@ -767,10 +767,15 @@ def test_dynamics_with_empty_ranges(test, device):
         for mode in (dynamics.DEFORMABLE, dynamics.AFFINE_BODY, dynamics.ALL, dynamics.NONE):
             with test.subTest(scene=scene, dynamics=mode.name):
                 solver = solver_type(model, dynamics=mode, config=solver_type.Config(iterations=2, linear_iterations=4))
+                if scene == "rigid" and mode & dynamics.AFFINE_BODY:
+                    test.assertEqual(solver._pd_off_diag.nz_ell.shape, (0, 4 * model.body_count))
+                    np.testing.assert_array_equal(solver._pd_off_diag.num_nz.numpy(), 0)
                 state_out.assign(state_in)
                 if scene == "cloth":
+                    state_out.particle_q.fill_(wp.vec3(3.0))
                     state_out.particle_qd.fill_(wp.vec3(7.0))
                 elif scene == "rigid":
+                    state_out.body_q.fill_(wp.transform((3.0, 3.0, 3.0), wp.quat_identity()))
                     state_out.body_qd.fill_(wp.spatial_vector(7.0))
                 contacts = newton.Contacts(2, 0 if scene == "cloth" else 3, device=device)
                 observables = solver.observables({solver.ObservableKind.CONTACT_F}, contacts=contacts)
@@ -790,7 +795,7 @@ def test_dynamics_with_empty_ranges(test, device):
                     expected_vz = gravity * dt if advance else 7.0
                 else:
                     continue
-                np.testing.assert_allclose(z, 1.0 + (gravity * dt**2 if advance else 0.0), atol=1e-6)
+                np.testing.assert_allclose(z, 1.0 + gravity * dt**2 if advance else 3.0, atol=1e-6)
                 np.testing.assert_allclose(vz, expected_vz, atol=1e-5)
 
 

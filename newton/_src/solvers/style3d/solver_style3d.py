@@ -37,7 +37,7 @@ from .kernels import (
     prepare_jacobi_preconditioner_kernel,
     update_velocity_kernel,
 )
-from .linear_solver import PcgSolver, SparseMatrixELL
+from .linear_solver import NonZeroEntry, PcgSolver, SparseMatrixELL
 
 AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
@@ -577,7 +577,6 @@ class SolverStyle3D(SolverBase):
 
         # Fixed PD matrix
         self._pd_off_diag = SparseMatrixELL()
-        self._pd_diag = wp.zeros(self._dof_block_count, dtype=float, device=self.device)
         self._precompute(model)
 
         # Non-linear equation variables
@@ -1075,7 +1074,14 @@ class SolverStyle3D(SolverBase):
 
     def _precompute(self, model: Model):
         with wp.ScopedTimer("SolverStyle3D::precompute()"):
-            if self._particle_count > 0 and (
+            if self._particle_count == 0:
+                # Affine couplings are matrix-free. PCG only needs zero counts for these rows.
+                self._pd_diag = wp.zeros(self._dof_block_count, dtype=float, device=self.device)
+                self._pd_off_diag.num_nz = wp.zeros(self._dof_block_count, dtype=int, device=self.device)
+                self._pd_off_diag.nz_ell = wp.empty((0, self._dof_block_count), dtype=NonZeroEntry, device=self.device)
+                return
+
+            if (
                 not hasattr(model, "style3d")
                 or not hasattr(model.style3d, "tri_aniso_ke")
                 or not hasattr(model.style3d, "edge_rest_area")
@@ -1086,31 +1092,28 @@ class SolverStyle3D(SolverBase):
                     "Call SolverStyle3D.register_custom_attributes() before building the model."
                 )
 
-            if self._particle_count > 0:
-                tri_indices = model.tri_indices.numpy()
-                tri_poses = model.tri_poses.numpy().tolist()
-                tri_areas = model.tri_areas.numpy().tolist()
-                edge_indices = model.edge_indices.numpy()
-                edge_bending_properties = model.edge_bending_properties.numpy().tolist()
-                tri_aniso_ke = model.style3d.tri_aniso_ke.numpy().tolist()
-                edge_rest_area = model.style3d.edge_rest_area.numpy().tolist()
-                edge_bending_cot = model.style3d.edge_bending_cot.numpy().tolist()
+            tri_indices = model.tri_indices.numpy()
+            tri_poses = model.tri_poses.numpy().tolist()
+            tri_areas = model.tri_areas.numpy().tolist()
+            edge_indices = model.edge_indices.numpy()
+            edge_bending_properties = model.edge_bending_properties.numpy().tolist()
+            tri_aniso_ke = model.style3d.tri_aniso_ke.numpy().tolist()
+            edge_rest_area = model.style3d.edge_rest_area.numpy().tolist()
+            edge_bending_cot = model.style3d.edge_bending_cot.numpy().tolist()
 
             def assemble(max_neighbors):
                 """Assemble from scratch so failed attempts never contribute partial entries."""
                 matrix = PDMatrixBuilder(self._dof_block_count, max_neighbor=max_neighbors)
-                if self._particle_count > 0:
-                    matrix.add_stretch_constraints(tri_indices, tri_poses, tri_aniso_ke, tri_areas)
-                    matrix.add_bend_constraints(edge_indices, edge_bending_properties, edge_rest_area, edge_bending_cot)
+                matrix.add_stretch_constraints(tri_indices, tri_poses, tri_aniso_ke, tri_areas)
+                matrix.add_bend_constraints(edge_indices, edge_bending_properties, edge_rest_area, edge_bending_cot)
                 return matrix
 
             try:
                 pd_matrix_builder = assemble(32)
             except ValueError:
                 # Only overflowing meshes pay for counting stretch and bending connections.
-                if self._particle_count > 0:
-                    max_neighbors = _compute_max_neighbors(self._dof_block_count, tri_indices, edge_indices)
-                    pd_matrix_builder = assemble(max_neighbors)
+                max_neighbors = _compute_max_neighbors(self._dof_block_count, tri_indices, edge_indices)
+                pd_matrix_builder = assemble(max_neighbors)
             self._pd_diag, self._pd_off_diag.num_nz, self._pd_off_diag.nz_ell = pd_matrix_builder.finalize(self.device)
 
     def _to_internal_state(self, state: State, dt: float):
