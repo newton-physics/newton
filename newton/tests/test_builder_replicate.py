@@ -1770,8 +1770,9 @@ class TestModelBuilderReplicateLabelPrefixes(unittest.TestCase):
                     dtype=wp.int32,
                     frequency=Model.AttributeFrequency.SHAPE,
                     namespace="mujoco",
+                    references="shape",
                     default=-1,
-                    values={s0: 7, 1: -1},
+                    values={s0: s0, 1: -1},
                 )
             )
             src.add_custom_values(
