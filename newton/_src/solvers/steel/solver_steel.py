@@ -255,6 +255,7 @@ from .kernels import (
     trisolve_loop,
     update_body_qd_from_featherstone,
     update_qdd_from_velocity,
+    warmstart_free_pairs,
     warp_momentum,
     zero_unattached_parent_wrenches,
 )
@@ -13454,6 +13455,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         friction_mode=self._friction_mode,
                         contact_torsion=self._propagation_torsion_rows,
                         blocks_per_world=width,
+                        free_pairs=self._split_tail is not None and self._friction_anchors_enabled,
                         split_tail=split is not None,
                         island_tail=islands is not None,
                         parallel_pairs=parallel_pairs,
@@ -14374,31 +14376,29 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _apply_propagation_warmstart_velocity(self) -> None:
         """Install the velocity of the seeded propagation impulses into the twists and ``v_out``."""
         self._snapshot_propagation_cache_twists()
-        # Ordered rows sum each body's seeded impulses in row order; the default scatters them atomically.
-        if self._ordered_rows:
-            kernel, dim = accumulate_propagation_warmstart_body_impulses_ordered, (self._world_count, 6)
+        bodies = [self._propagation_constraint_count, self._propagation_body_a, self._propagation_body_b]
+        response = [self._propagation_MiJt_a, self._propagation_MiJt_b, self._propagation_impulses]
+        # Anchor patches share tangents. With point friction, long mesh pairs benefit
+        # from keeping the individual rows parallel during the warm start.
+        if self._split_tail is not None and self._friction_anchors_enabled:
+            kernel, dim = warmstart_free_pairs, (self._grid_coloring.capacity, 6)
+            inputs = [*bodies, *response, self._color_world_offsets, self._color_world_row_order]
+            outputs = [self._propagation_body_qd]
         else:
-            kernel, dim = (
-                accumulate_propagation_warmstart_body_impulses,
-                self._world_count * self._propagation_max_constraints,
-            )
-        wp.launch(
-            kernel,
-            dim=dim,
-            inputs=[
-                self._propagation_constraint_count,
-                self._propagation_body_a,
-                self._propagation_body_b,
+            if self._ordered_rows:
+                kernel, dim = accumulate_propagation_warmstart_body_impulses_ordered, (self._world_count, 6)
+            else:
+                kernel = accumulate_propagation_warmstart_body_impulses
+                dim = self._world_count * self._propagation_max_constraints
+            inputs = [
+                *bodies,
                 self._propagation_J_a,
                 self._propagation_J_b,
-                self._propagation_MiJt_a,
-                self._propagation_MiJt_b,
-                self._propagation_impulses,
+                *response,
                 self._propagation_max_constraints,
-            ],
-            outputs=[self._propagation_body_qd, self._propagation_body_impulses],
-            device=self.model.device,
-        )
+            ]
+            outputs = [self._propagation_body_qd, self._propagation_body_impulses]
+        wp.launch(kernel, dim=dim, inputs=inputs, outputs=outputs, device=self.model.device)
         # Compact temporal sweeps already have the free twists in place. Publish them
         # once per sweep for integration after the contact and joint updates.
         self._propagation_propagate_impulses(flush_free=self._temporal_steps == 1 or not self._propagation_only_sizes)
@@ -21013,6 +21013,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
     point_triples: bool = False,
     island_tail: bool = False,
     parallel_pairs: bool = False,
+    free_pairs: bool = False,
     split_tail: bool = False,
 ) -> "wp.Kernel":
     """Build a colored sweep with scalar or cooperative contact units.
@@ -21119,7 +21120,7 @@ def _get_pgs_solve_propagation_colored_block_kernel(
             # Split pairs read a common snapshot. Only the velocity change
             # contributes to free bodies, which have no tree impulse pass.
             velocity = "schedule.before" if split_tail else "propagation_body_qd"
-            impulse = "0.f" if split_tail else f"propagation_body_impulses.data[b{side} * 6 + k]"
+            impulse = "0.f" if free_pairs or split_tail else f"propagation_body_impulses.data[b{side} * 6 + k]"
             pair_load += f"""
             const int b{side} = propagation_body_{side}.data[world_base + start_slot];
             alignas(8) float v{side}[6], p{side}[6];
@@ -21143,12 +21144,13 @@ def _get_pgs_solve_propagation_colored_block_kernel(
             }}
                 """
                 continue
+            store_impulse = "" if free_pairs else f"propagation_body_impulses.data[b{side} * 6 + k] = p{side}[k];"
             pair_store += f"""
             if (b{side} >= 0) {{
                 #pragma unroll
                 for (int k = 0; k < 6; ++k) {{
                     propagation_body_qd.data[b{side} * 6 + k] = v{side}[k];
-                    propagation_body_impulses.data[b{side} * 6 + k] = p{side}[k];
+                    {store_impulse}
                 }}
             }}
             """
@@ -21621,6 +21623,8 @@ def _get_pgs_solve_propagation_colored_block_kernel(
         name += f"_b{blocks_per_world}"
     if split_tail:
         name += "_split"
+    elif free_pairs:
+        name += "_free"
     if island_tail:
         name += "_islands"
     if grouped:

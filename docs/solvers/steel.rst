@@ -52,7 +52,8 @@ A world with at least 64 free bodies can keep their velocities outside the
 dense response. The propagation solver projects rigid-body speed limits
 per body in world axes, including for rotated free roots. These limits
 use no slots in ``free_body_constraint_max`` on this path. Wide colors
-use multiple CUDA blocks in large worlds. A serial tail handles excess colors.
+use multiple CUDA blocks in large worlds. By default a single block
+processes the remaining colors in sequence.
 For very large single worlds, deterministic parallel matching distributes
 coloring across the GPU. In dense scenes with fixed-normal friction and
 no torsion, a thread can solve all contacts of an ordered body pair in
@@ -63,6 +64,17 @@ two colors run across the grid. The remaining pairs form independent
 contact islands. Each island visits its colors in order within one block.
 The islands apply only during a contact sweep. Tree propagation and joint
 updates can couple them again before the next sweep.
+
+For dense stacks, try the experimental ``propagation_color_order="compact"``
+to move independent pairs into earlier colors. On a single CUDA world
+with grouped free-body contacts, ``propagation_color_order="split"``
+processes nine compact colors in sequence and the remaining pairs in
+parallel. Each body divides its mass among those remaining pairs. Atomic
+velocity updates can change results between runs. Check stack drift and
+settling at your target iteration count. Deterministic solves, articulated
+response, standalone joints, island scheduling, compliance and temporal
+iterations retain compact ordering. Both options use the ordinary contact
+order outside grouped CUDA scheduling.
 
 For a large stack of compound bodies, try the experimental
 ``parallel_contact_rows=True`` with ``solve_mode="colored"``,

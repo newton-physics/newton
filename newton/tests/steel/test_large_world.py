@@ -1546,7 +1546,7 @@ class TestSteelLargeWorld(unittest.TestCase):
                 p = wp.vec3(x + (i % 4 - 1.5) * 0.4, (i // 4 - 1.5) * 0.4, 0.199)
                 b.add_shape_box(b.add_body(xform=wp.transform(p, wp.quat_identity())), hx=0.1, hy=0.1, hz=0.1)
         m = b.finalize(device="cuda:0")
-        pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768)
+        pipe = newton.CollisionPipeline(m, broad_phase="sap", rigid_contact_max=32768, contact_matching="sticky")
         contacts = pipe.contacts()
         a, z = m.state(), m.state()
         pipe.collide(a, contacts)
@@ -1561,9 +1561,11 @@ class TestSteelLargeWorld(unittest.TestCase):
             iterations=16,
             velocity_iterations=0,
             contact_hertz=240.0,
+            contact_warmstart=True,
             friction_anchor_beta=0.04,
         )
         solver.step(a, z, None, contacts, 1.0 / 120)
+        pipe.collide(a, contacts)
         with wp.ScopedCapture(device=m.device) as capture:
             solver.step(a, z, None, contacts, 1.0 / 120)
         wp.capture_launch(capture.graph)
@@ -1576,6 +1578,16 @@ class TestSteelLargeWorld(unittest.TestCase):
         self.assertGreater(v[:, 1:, 2].min(), 0.0)
         momentum = v * m.body_mass.numpy().reshape(-1, 17, 1)
         np.testing.assert_allclose(momentum.sum(axis=1), 0.0, atol=2e-5)
+        # Starting from rest, the full impulse (including the warm start) accounts for each body's momentum.
+        n = int(solver._propagation_constraint_count.numpy()[0])
+        impulses = solver._propagation_impulses.numpy()[0, :n, None]
+        expected = np.zeros((m.body_count, 3))
+        for bodies, jacobian in (
+            (solver._propagation_body_a, solver._propagation_J_a),
+            (solver._propagation_body_b, solver._propagation_J_b),
+        ):
+            np.add.at(expected, bodies.numpy()[0, :n], impulses * jacobian.numpy()[0, :n, :3])
+        np.testing.assert_allclose(momentum.reshape(-1, 3), expected, atol=2e-5)
 
     @unittest.skipUnless(wp.get_cuda_device_count(), "Requires CUDA")
     def test_contact_island_replay(self):
