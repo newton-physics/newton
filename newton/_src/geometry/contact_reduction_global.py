@@ -97,6 +97,7 @@ from .support_function import (
     create_triangle_prism_penetration_refiner,
     extract_shape_data,
     support_map_accelerated,
+    triangle_contains_projection,
     triangle_seam_normal,
     triangle_smooth_edges,
     triangle_witness_tolerance,
@@ -3264,12 +3265,14 @@ def mesh_triangle_contacts_to_reducer_kernel(
 
             on_seam, face = triangle_seam_normal(shape_data_a, closest - pos_a, contact_normal, pos_b - pos_a)
             if on_seam:
-                # The face supports the sphere unless the sphere reaches deeper below it.
-                face_distance = wp.dot(pos_b - closest, face) - sphere_radius
-                if face_distance < contact_distance - triangle_witness_tolerance(closest - pos_a):
+                # Only the triangle under the center owns a sphere's face
+                # contact. Depth alone cannot detect a small overhang.
+                if not triangle_contains_projection(
+                    shape_data_a, pos_b - pos_a, triangle_witness_tolerance(closest - pos_a)
+                ):
                     continue
                 contact_normal = face
-                contact_distance = face_distance
+                contact_distance = wp.dot(pos_b - closest, face) - sphere_radius
                 contact_position = pos_b - (sphere_radius + 0.5 * contact_distance) * contact_normal
             if contact_distance < gap_sum + margin_offset_a + margin_offset_b:
                 contact_data = ContactData()

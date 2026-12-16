@@ -209,8 +209,8 @@ def _create_triangle_seam_contact(support_map_b: Any):
         penetration direction. Such a contact takes the face normal, measured
         from B's witness. The face also supports B's deepest point when that
         point lies over the triangle, and the contact then moves there.
-        Otherwise the leaning normal is an artifact of the triangle's boundary
-        and the contact is rejected.
+        If the deepest point overhangs the mesh, a penetrating witness on
+        the front side can still be supported by this finite triangle.
         """
         interior_b = wp.quat_rotate(relative_orientation_b, geom_b.center) + relative_position_b
         on_seam, face = triangle_seam_normal(geom_a, point_a, normal, interior_b)
@@ -235,9 +235,12 @@ def _create_triangle_seam_contact(support_map_b: Any):
                 geom_a, geom_b, relative_orientation_b, relative_position_b, data_provider, tolerance
             ):
                 return True, deepest - deepest_depth * face, deepest, face, deepest_depth
-            return False, point_a, point_b, normal, signed_distance
-        # Preserve the finite triangle's original contact at an overhang.
-        if not triangle_contains_projection(geom_a, point_b, tolerance):
+            # The convex witness can lie over the triangle even when its
+            # support point does not. Only project a front-side penetration:
+            # a lateral exit through a crease must not become a face contact.
+            if wp.dot(normal, face) <= 0.0 or not triangle_contains_projection(geom_a, point_b, tolerance):
+                return False, point_a, point_b, normal, signed_distance
+        elif not triangle_contains_projection(geom_a, point_b, tolerance):
             return True, point_a, point_b, normal, signed_distance
         depth = wp.dot(face, point_b)
         return True, point_b - depth * face, point_b, face, depth

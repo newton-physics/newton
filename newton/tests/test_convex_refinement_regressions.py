@@ -995,14 +995,46 @@ def _boundary_contacts(builder, device):
 
 
 def test_refinement_boundary_separated_box(test, device):
-    """Keep a tilted box clear when it crosses the plane outside the deck."""
+    """Distinguish a tilted box clear of the deck from one crossing its subdivided edge."""
     builder = newton.ModelBuilder()
     cfg = builder.ShapeConfig(gap=0.001, margin=0.0)
     vertices = [(x, y, 0) for x in (0, 0.02, 1) for y in (-1, 1)]
     deck = newton.Mesh(vertices, [0, 2, 3, 0, 3, 1, 2, 4, 5, 2, 5, 3], compute_inertia=False)
     builder.add_shape_mesh(-1, mesh=deck, cfg=cfg)
     pose = wp.transform((-0.10, 0, 0.04), (0, 0.38268343, 0, 0.92387953))
-    builder.add_shape_box(builder.add_body(xform=pose), hx=0.30, hy=0.05, hz=0.01, cfg=cfg)
+    body = builder.add_body(xform=pose)
+    builder.add_shape_box(body, hx=0.30, hy=0.05, hz=0.01, cfg=cfg)
+    model = builder.finalize(device)
+    pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+    contacts, state = pipeline.contacts(), model.state()
+    pipeline.collide(state, contacts)
+    test.assertEqual(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+    # The box cuts the deck at x=0.12, but its lowest corner overhangs x=0.
+    pose = wp.transform((0.12, 0.0, 0.001), wp.quat_rpy(0.0, -0.13, 0.0))
+    state.body_q.assign(wp.array([pose], dtype=wp.transform, device=device))
+    pipeline.collide(state, contacts)
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    test.assertGreater(count, 0)
+    points = contacts.rigid_contact_point0.numpy()[:count]
+    test.assertTrue(np.all((points[:, 0] >= -1e-5) & (points[:, 0] <= 1.0 + 1e-5)))
+    np.testing.assert_allclose(points[:, 2], 0.0, atol=1e-5)
+    test.assertGreater(float(contacts.rigid_contact_normal.numpy()[:count, 2].min()), 0.99)
+    local = contacts.rigid_contact_point1.numpy()[:count]
+    np.testing.assert_allclose(local[:, 2], -0.01, atol=1e-5)
+    test.assertTrue(any(wp.transform_point(pose, wp.vec3(p))[2] < 0.0 for p in local))
+
+
+def test_refinement_boundary_sphere_corner(test, device):
+    """Reject a sphere clear of the square even when its bottom lies below the plane."""
+    builder = newton.ModelBuilder()
+    cfg = builder.ShapeConfig(gap=0.0, margin=0.0)
+    vertices = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+    mesh = newton.Mesh(vertices, [0, 1, 2, 0, 2, 3], compute_inertia=False)
+    builder.add_shape_mesh(-1, mesh=mesh, cfg=cfg)
+    # The center is 1 mm beyond the edge, giving 3 microns of radial clearance.
+    body = builder.add_body(xform=wp.transform((1.001, 0.998, 0.099998), wp.quat_identity()))
+    builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
     _, count = _boundary_contacts(builder, device)
     test.assertEqual(count, 0)
 
@@ -1040,6 +1072,7 @@ class TestConvexRefinementRegressions(unittest.TestCase):
 
 for function in (
     test_refinement_boundary_separated_box,
+    test_refinement_boundary_sphere_corner,
     test_refinement_boundary_cylinder_corner,
     test_refinement_boundary_ellipsoid_cylinder,
     test_refinement_signed_separation,
