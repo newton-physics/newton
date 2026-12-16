@@ -123,6 +123,7 @@ from .implicit_mpm_solver_kernels import (
     mat31,
     mat66,
     node_color,
+    prepare_particle_advection,
     record_volume_rebuild_status,
     reset_mpm_collider_history,
     reset_mpm_grid_warmstart,
@@ -5053,7 +5054,6 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         scratch.particle_cells,
                         mpm_model.material_particle_flags,
                         mpm_model.particle_density,
-                        True,
                         previous,
                         values,
                     ],
@@ -5087,28 +5087,27 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         # (A)PIC advection
         with self._timer("Advection"):
-            for previous, values in (
-                (state_in.particle_qd, state_out.particle_qd),
-                (state_in.mpm.particle_qd_grad, state_out.mpm.particle_qd_grad),
-            ):
-                wp.launch(
-                    reset_particle_values,
-                    dim=model.particle_count,
-                    inputs=[
-                        scratch.particle_cells,
-                        mpm_model.particle_flags,
-                        mpm_model.particle_density,
-                        False,
-                        previous,
-                        values,
-                    ],
-                )
-            state_out.particle_q.assign(state_in.particle_q)
+            wp.launch(
+                prepare_particle_advection,
+                dim=model.particle_count,
+                inputs=[
+                    scratch.particle_cells,
+                    mpm_model.particle_flags,
+                    mpm_model.particle_density,
+                    dt,
+                    model.particle_max_velocity,
+                    state_in.particle_q,
+                    state_in.particle_qd,
+                    state_in.mpm.particle_qd_grad,
+                ],
+                outputs=[state_out.particle_q, state_out.particle_qd, state_out.mpm.particle_qd_grad],
+            )
 
             fem.interpolate(
                 advect_particles,
                 at=pic,
                 values={
+                    "particle_density": mpm_model.particle_density,
                     "particle_flags": mpm_model.particle_flags,
                     "particle_volume": mpm_model.particle_volume,
                     "pos": state_out.particle_q,

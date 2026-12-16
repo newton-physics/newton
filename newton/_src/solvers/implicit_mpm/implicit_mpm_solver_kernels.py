@@ -202,8 +202,14 @@ def free_velocity(
 ):
     i = wp.tid()
 
-    pmass = node_particle_mass[i]
-    inv_particle_mass = 1.0 / (pmass + drag)
+    mass = node_particle_mass[i] + drag
+    # A sparse partition can contain empty nodes. With zero drag their
+    # diagonal mass has zero pseudoinverse and they carry no momentum.
+    if mass == 0.0:
+        inv_mass_matrix[i] = 0.0
+        velocity_avg[i] = wp.vec3(0.0)
+        return
+    inv_particle_mass = 1.0 / mass
 
     vel = velocity_int[i] * inv_particle_mass
     inv_mass_matrix[i] = inv_particle_mass
@@ -360,39 +366,8 @@ def average_elastic_parameters(
     elastic_parameters_avg[i] = elastic_parameters_int[i] / wp.max(pvol, EPSILON)
 
 
-@fem.integrand
-def advect_particles(
-    s: fem.Sample,
-    domain: fem.Domain,
-    grid_vel: fem.Field,
-    dt: float,
-    max_vel: float,
-    particle_flags: wp.array[wp.int32],
-    particle_volume: wp.array[float],
-    pos: wp.array[wp.vec3],
-    vel: wp.array[wp.vec3],
-    vel_grad: wp.array[wp.mat33],
-):
-    if ~particle_flags[s.qp_index] & newton.ParticleFlags.ACTIVE:
-        return
-
-    p_vel = grid_vel(s)
-    vel_n_sq = wp.length_sq(p_vel)
-
-    p_vel_cfl = wp.where(vel_n_sq > max_vel * max_vel, p_vel * max_vel / wp.sqrt(vel_n_sq), p_vel)
-
-    p_vel_grad = fem.grad(grid_vel, s)
-
-    delta_pos = dt * p_vel_cfl
-
-    gimp_weight = s.qp_weight * fem.measure(domain, s) / particle_volume[s.qp_index]
-    wp.atomic_add(pos, s.qp_index, gimp_weight * delta_pos)
-    wp.atomic_add(vel, s.qp_index, gimp_weight * p_vel_cfl)
-    wp.atomic_add(vel_grad, s.qp_index, gimp_weight * p_vel_grad)
-
-
 @wp.func
-def particle_receives_strain_update(
+def particle_receives_grid_update(
     i: int,
     particle_flags: wp.array[wp.int32],
     particle_density: wp.array[float],
@@ -407,6 +382,76 @@ def particle_is_binned(i: int, particle_cells: wp.array2d[int]):
         if particle_cells[i, k] != fem.NULL_ELEMENT_INDEX:
             return True
     return False
+
+
+@wp.func
+def limit_particle_velocity(v: wp.vec3, max_vel: float):
+    speed_sq = wp.length_sq(v)
+    if speed_sq > max_vel * max_vel:
+        return v * max_vel / wp.sqrt(speed_sq)
+    return v
+
+
+@wp.kernel
+def prepare_particle_advection(
+    particle_cells: wp.array2d[int],
+    particle_flags: wp.array[wp.int32],
+    particle_density: wp.array[float],
+    dt: float,
+    max_vel: float,
+    pos_prev: wp.array[wp.vec3],
+    vel_prev: wp.array[wp.vec3],
+    grad_prev: wp.array[wp.mat33],
+    pos: wp.array[wp.vec3],
+    vel: wp.array[wp.vec3],
+    grad: wp.array[wp.mat33],
+):
+    """Advance prescribed motion once per particle and clear the dynamic (A)PIC accumulators."""
+    i = wp.tid()
+    x = pos_prev[i]
+    if particle_is_binned(i, particle_cells) and (particle_flags[i] & newton.ParticleFlags.ACTIVE) != 0:
+        if particle_density[i] != 0.0:
+            pos[i] = x
+            vel[i] = wp.vec3(0.0)
+            grad[i] = wp.mat33(0.0)
+            return
+        # The grid approximates this boundary velocity with a large finite mass.
+        # Sampling it back would let neighboring particles change the prescription.
+        v = limit_particle_velocity(vel_prev[i], max_vel)
+        pos[i] = x + dt * v
+        vel[i] = v
+    else:
+        pos[i] = x
+        vel[i] = vel_prev[i]
+    grad[i] = grad_prev[i]
+
+
+@fem.integrand
+def advect_particles(
+    s: fem.Sample,
+    domain: fem.Domain,
+    grid_vel: fem.Field,
+    dt: float,
+    max_vel: float,
+    particle_flags: wp.array[wp.int32],
+    particle_density: wp.array[float],
+    particle_volume: wp.array[float],
+    pos: wp.array[wp.vec3],
+    vel: wp.array[wp.vec3],
+    vel_grad: wp.array[wp.mat33],
+):
+    if not particle_receives_grid_update(s.qp_index, particle_flags, particle_density):
+        return
+
+    p_vel_cfl = limit_particle_velocity(grid_vel(s), max_vel)
+    p_vel_grad = fem.grad(grid_vel, s)
+
+    delta_pos = dt * p_vel_cfl
+
+    gimp_weight = s.qp_weight * fem.measure(domain, s) / particle_volume[s.qp_index]
+    wp.atomic_add(pos, s.qp_index, gimp_weight * delta_pos)
+    wp.atomic_add(vel, s.qp_index, gimp_weight * p_vel_cfl)
+    wp.atomic_add(vel_grad, s.qp_index, gimp_weight * p_vel_grad)
 
 
 @fem.integrand
@@ -431,7 +476,7 @@ def update_particle_strains(
     particle_stress: wp.array[wp.mat33],
 ):
     # Skipped particles keep the values copied by `reset_particle_values`
-    if not particle_receives_strain_update(s.qp_index, particle_flags, particle_density):
+    if not particle_receives_grid_update(s.qp_index, particle_flags, particle_density):
         return
 
     # plastic strain
@@ -1593,29 +1638,21 @@ def reset_particle_values(
     particle_cells: wp.array2d[int],
     particle_flags: wp.array[wp.int32],
     particle_density: wp.array[float],
-    keep_massless: bool,
     previous_values: wp.array[Any],
     values: wp.array[Any],
 ):
     """Zero the particle values that quadrature points accumulate into, and carry over the others.
 
-    Particles without a cell (e.g. outside the active cells of a rebuildable sparse grid
-    or outside a fixed grid) and inactive particles have no quadrature point accumulating
-    into them, so they keep their previous values. With ``keep_massless``, so do the massless
-    particles that ``update_particle_strains`` skips.
+    Unbinned, inactive and massless particles keep their previous strain and stress.
     """
     p = wp.tid()
-    reset = particle_is_binned(p, particle_cells) and (particle_flags[p] & newton.ParticleFlags.ACTIVE) != 0
-    if keep_massless:
-        reset = reset and particle_receives_strain_update(p, particle_flags, particle_density)
-    if reset:
+    if particle_is_binned(p, particle_cells) and particle_receives_grid_update(p, particle_flags, particle_density):
         values[p] = values.dtype(0.0)
     else:
         values[p] = previous_values[p]
 
 
 wp.overload(reset_particle_values, {"previous_values": wp.array[float], "values": wp.array[float]})
-wp.overload(reset_particle_values, {"previous_values": wp.array[wp.vec3], "values": wp.array[wp.vec3]})
 wp.overload(reset_particle_values, {"previous_values": wp.array[wp.mat33], "values": wp.array[wp.mat33]})
 
 
