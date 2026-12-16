@@ -9271,9 +9271,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 bodies = np.asarray(bodies, dtype=np.int64).ravel()
                 coupled[bodies[bodies >= 0] % template_bodies] = True
 
+            def valid(indices, count):
+                # The export warns about and skips invalid references.
+                indices = np.asarray(indices, dtype=np.int64).ravel()
+                return indices[(indices >= 0) & (indices < count)]
+
             def couple_joints(joints):
-                joints = np.asarray(joints, dtype=np.int64).ravel()
-                couple(joint_child[joints[joints >= 0]])
+                couple(joint_child[valid(joints, len(joint_child))])
 
             couple(joint_parent[joints_loop])
             couple(joint_child[joints_loop])
@@ -9291,15 +9295,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             for name in ("tendon_wrap_shape", "tendon_wrap_sidesite"):
                 wrap_shape = get_custom_attribute(name)
                 if wrap_shape is not None:
-                    couple(shape_body[wrap_shape[wrap_shape >= 0]])
+                    couple(shape_body[valid(wrap_shape, len(shape_body))])
             trnid, trntype = get_custom_attribute("actuator_trnid"), get_custom_attribute("actuator_trntype")
             if trnid is not None and trntype is not None:
                 # A site actuator measured against a second site couples the bodies of both.
                 relative = np.isin(trntype, (int(self.TrnType.SITE), int(self.TrnType.SLIDERCRANK))) & (
                     trnid[:, 1] >= 0
                 )
-                sites = trnid[relative].ravel()
-                couple(shape_body[sites[sites >= 0]])
+                couple(shape_body[valid(trnid[relative], len(shape_body))])
                 if relative.any():
                     # USD rows name their site by label instead.
                     labels = getattr(mujoco_attrs, "actuator_target_label", None) or ()

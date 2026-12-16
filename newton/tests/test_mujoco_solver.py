@@ -3223,6 +3223,13 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
                 for name in ("nv", "neq", "ntendon", "nu"):
                     self.assertEqual(getattr(solver.mj_model, name), getattr(weld.mj_model, name))
 
+        # The export skips an invalid tendon reference, so it couples nothing.
+        model = fixed_tendon().finalize()
+        model.mujoco.tendon_joint.fill_(model.joint_count)
+        with self.assertWarnsRegex(NewtonWarning, "invalid joint index"):
+            solver = SolverMuJoCo(model, disable_contacts=True, kinematic_root_mode="mocap")
+        self.assertEqual(solver.mj_model.nmocap, 1)
+
         # MuJoCo's model structure is shared by all worlds, so a root dynamic in one of them keeps its DOFs.
         template, platform, _ = self._kinematic_platform_builder()
         builder = newton.ModelBuilder()
