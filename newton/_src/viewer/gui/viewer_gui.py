@@ -797,10 +797,6 @@ class ViewerGui:
             self._viewer._display_options_user["_paused"] = self._viewer._paused
         elif symbol == pyglet.window.key.PERIOD and getattr(self._viewer, "_paused", False):
             self._viewer._step_requested = True
-        elif symbol == pyglet.window.key.V:
-            key = pyglet.window.key
-            if not modifiers & ~(key.MOD_CAPSLOCK | key.MOD_NUMLOCK | key.MOD_SCROLLLOCK):
-                self._viewer.set_rendering_paused(not self._viewer.is_rendering_paused())
         elif symbol == pyglet.window.key.H:
             self.show_ui = not self.show_ui
             self._viewer._display_options_user["show_ui"] = self.show_ui
@@ -1339,7 +1335,7 @@ class ViewerGui:
             imgui.separator()
             header_flags = 0
 
-            changed, paused = imgui.checkbox("Pause Rendering (V)", viewer.is_rendering_paused())
+            changed, paused = imgui.checkbox("Pause Rendering", viewer.is_rendering_paused())
             if changed:
                 viewer.set_rendering_paused(paused)
             if paused:

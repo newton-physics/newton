@@ -30,7 +30,7 @@ current viewer session, or a persistent artifact:
       - pyglet, imgui_bundle
     * - :class:`~newton.viewer.ViewerOptix`
       - Interactive path tracing on NVIDIA RTX GPUs
-      - DLSS Ray Reconstruction; frame capture
+      - DLSS Ray Reconstruction, frame capture, and MP4 recording
       - Warp OptiX (``uv sync --extra optix``)
     * - :class:`~newton.viewer.ViewerRTX`
       - Path-traced visualization on NVIDIA GPUs
@@ -109,7 +109,7 @@ All viewer backends inherit from :class:`~newton.viewer.ViewerBase` and share a 
 
 **Rendering pause (GL, RTX, and OptiX):**
 
-Press ``V``, click **Pause Rendering**, or call ``viewer.set_rendering_paused(True)``, to
+Click **Pause Rendering**, or call ``viewer.set_rendering_paused(True)``, to
 freeze the last displayed image while simulation may continue. UI controls,
 plots, window resize, and close events remain active. Camera navigation and
 scene picking/gizmos are disabled while the image is frozen. The ordinary
@@ -332,8 +332,6 @@ Viewer controls:
       - Toggle the workspace log console
     * - ``SPACE``
       - Pause or continue the simulation
-    * - ``V``
-      - Pause or resume rendering; the simulation keeps running
     * - ``.``
       - Step the simulation by one frame while paused
     * - ``ESC``
@@ -593,6 +591,12 @@ Run an example with the ``optix`` viewer:
 .. code-block:: bash
 
     uv run --extra examples --extra optix -m newton.examples basic_shapes --viewer optix
+
+Press **R** to start an MP4 recording, or **Shift+R** to include the current
+viewer FPS in the upper-left corner. Press **T** to save the recording in
+``~/Videos/NewtonRecordings/``. The recorder targets 60 video frames per simulated
+second and repeats available frames to preserve the timeline when the encoder falls
+behind. Recording uses FFmpeg on PATH or the optional ``imageio-ffmpeg`` package.
 
 Or construct it directly, using your simulation's step size ``sim_dt``:
 

@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import inspect
+import threading
 import unittest
+import weakref
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,6 +16,7 @@ import warp as wp
 
 import newton
 import newton.examples
+from newton._src.viewer.optix_recording import LiveMp4Recorder
 from newton._src.viewer.picking import Picking
 from newton.tests.test_viewer_get_frame import _is_viewer_gl_unavailable_error
 from newton.tests.unittest_utils import has_module, import_pyglet_window, requires
@@ -325,6 +329,122 @@ class TestViewerOptix(unittest.TestCase):
             viewer._picking.release()
             viewer.log_state(state)
             log_lines.assert_called_with("picking_line", None, None, None)
+
+    def test_recording_drops_frames_without_waiting_on_render_thread(self):
+        """The capture path only queues GPU work, even when the writer has not consumed a slot."""
+        recorder = LiveMp4Recorder()
+        recorder._proc = object()
+        recorder._shape = (32, 32)
+        recorder._copy_stream = mock.Mock()
+        recorder._slots = [
+            SimpleNamespace(gpu=object(), host=object(), packed=object(), copied=object()) for _ in range(2)
+        ]
+        for slot in recorder._slots:
+            recorder._free.put(slot)
+        ldr = SimpleNamespace(shape=recorder._shape)
+        stream = mock.Mock()
+        with (
+            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
+            mock.patch.object(wp, "launch"),
+            mock.patch.object(wp, "copy"),
+            mock.patch.object(wp, "synchronize_event") as wait,
+        ):
+            recorder.capture(ldr, stream, 0.0)
+            recorder.capture(ldr, stream, 1.0 / 60.0)
+            recorder.capture(ldr, stream, 2.0 / 60.0)
+        wait.assert_not_called()
+        for slot in recorder._slots:
+            self.assertIs(recorder._ready.get_nowait(), slot)
+        self.assertEqual(recorder.dropped, 1)
+
+        # The next accepted frame covers the dropped interval, so the video keeps its length.
+        recorder._free.put(recorder._slots[0])
+        with (
+            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
+            mock.patch.object(wp, "launch"),
+            mock.patch.object(wp, "copy"),
+        ):
+            recorder.capture(ldr, stream, 3.0 / 60.0)
+        self.assertEqual(recorder._ready.get_nowait().repeats, 2)
+
+    def test_recording_continues_after_simulation_time_restarts(self):
+        """Preserve a dropped interval when simulation time restarts."""
+        recorder = LiveMp4Recorder()
+        recorder._proc = object()
+        recorder._shape = (32, 32)
+        recorder._copy_stream = mock.Mock()
+        recorder._slots = [
+            SimpleNamespace(gpu=object(), host=object(), packed=object(), copied=object()) for _ in range(4)
+        ]
+        ldr = SimpleNamespace(shape=recorder._shape)
+        stream = mock.Mock()
+        with (
+            mock.patch.object(wp, "ScopedStream", return_value=nullcontext()),
+            mock.patch.object(wp, "launch"),
+            mock.patch.object(wp, "copy"),
+        ):
+            for index, time in enumerate((5.0, 5.0 + 1.0 / 60.0, 0.0, 1.0 / 60.0)):
+                if index != 1:
+                    recorder._free.put(recorder._slots[index])
+                recorder.capture(ldr, stream, time)
+        repeats = [recorder._ready.get_nowait().repeats for _ in range(3)]
+        self.assertEqual(repeats, [1, 2, 1])
+        self.assertEqual(recorder._next_frame, 4)
+        self.assertEqual(recorder.dropped, 1)
+
+    def test_stop_drains_recording_slots_before_releasing_buffers(self):
+        """Drain pending copies and repeat the final frame for dropped intervals."""
+        recorder = LiveMp4Recorder()
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        recorder._proc = process
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        recorder._output_path = output = Path(directory.name) / "recording.mp4"
+        recorder._pending_path = pending = output.with_suffix(".mp4.part")
+        pending.write_bytes(b"clip")
+        device = np.zeros((2, 2, 3), dtype=np.uint8)
+        host = np.ones((2, 2, 3), dtype=np.uint8)
+        device_ref, host_ref = weakref.ref(device), weakref.ref(host)
+        event = object()
+        recorder._slots = [
+            SimpleNamespace(
+                gpu=device, host=SimpleNamespace(numpy=mock.Mock(return_value=host)), copied=event, repeats=1
+            )
+        ]
+        del device, host
+        recorder._ready.put(recorder._slots[0])
+        recorder._next_frame = 1
+        recorder._observed_frames = 3
+        calls = []
+
+        def wait_for_copy(copy_event):
+            calls.append(("copy", copy_event, threading.get_ident(), device_ref() is not None, host_ref() is not None))
+
+        def write_frame(frame):
+            calls.append(("write", frame.tobytes()))
+            return frame.nbytes
+
+        process.stdin.write.side_effect = write_frame
+        process.stdin.close.side_effect = lambda: calls.append(("close",))
+        recorder._writer = threading.Thread(
+            target=recorder._writer_loop,
+            args=(process, recorder._ready, recorder._free, None, recorder._wrote_frame),
+            daemon=True,
+        )
+        with mock.patch.object(wp, "synchronize_event", side_effect=wait_for_copy):
+            recorder._writer.start()
+            worker_id = recorder._writer.ident
+            self.assertEqual(recorder.stop(), output)
+        self.assertEqual(output.read_bytes(), b"clip")
+        self.assertFalse(pending.exists())
+        self.assertNotEqual(worker_id, threading.get_ident())
+        self.assertEqual(
+            calls, [("copy", event, worker_id, True, True), *([("write", bytes([1]) * 12)] * 3), ("close",)]
+        )
+        self.assertFalse(recorder.is_recording)
+        self.assertEqual(recorder._slots, [])
 
     def test_public_viewer_and_example_option(self):
         """Expose ViewerOptix through the public API and example parser."""
@@ -679,7 +799,7 @@ class TestViewerOptix(unittest.TestCase):
 
             def dispatch_pause():
                 dispatch_events()
-                viewer.on_key_press(key.V, 0)
+                viewer.set_rendering_paused(True)
 
             with mock.patch.object(window, "dispatch_events", dispatch_pause):
                 viewer.end_frame()
