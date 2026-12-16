@@ -595,6 +595,7 @@ def mask_passive_spring_stiffness(
 @wp.kernel
 def compute_effective_joint_armature(
     joint_armature: wp.array[float],
+    actuator_armature: wp.array[float],
     kinematic_dof_mask: wp.array[wp.int32],
     # outputs
     armature_effective: wp.array[float],
@@ -605,6 +606,8 @@ def compute_effective_joint_armature(
         armature_effective[dof] = 1.0e10
     else:
         armature_effective[dof] = joint_armature[dof]
+        if actuator_armature:
+            armature_effective[dof] += actuator_armature[dof]
 
 
 @wp.kernel

@@ -78,6 +78,60 @@ def test_actuator_armature_in_coupled_chain(test, device):
             np.testing.assert_allclose(model.joint_target_kd.numpy()[::2], _native_kv(xml)[0], rtol=1e-5)
 
 
+def test_actuator_armature_in_motion(test, device):
+    """Use the same reflected inertia in the drive gain and the implicit velocity solve."""
+    for drive in (
+        '<position joint="j" kp="100" dampratio="1" armature="3"/>',
+        '<position joint="j" kp="25" kv="10" gear="-2" armature="0.75"/>',
+        '<position joint="j" kp="100" kv="40"/><motor joint="j" gear="-2" armature="0.75"/>',
+    ):
+        with test.subTest(drive=drive):
+            xml = f"""<mujoco><worldbody><body name="slider"><joint name="j" type="slide" axis="1 0 0"/>
+            <geom type="sphere" size="0.1" mass="1"/></body></worldbody><actuator>{drive}</actuator></mujoco>"""
+            model = _model(xml, device, worlds=2)
+            solver = SolverSteel(model, update_mass_matrix_interval=10)
+            np.testing.assert_array_equal(model.joint_armature.numpy(), 0.0)
+            np.testing.assert_allclose(model.joint_target_kd.numpy(), 40.0, rtol=1e-6)
+            state, out = model.state(), model.state()
+            state.joint_q.fill_(0.1)
+            control = model.control()
+            dt = 0.01
+            for extra in (0.0, 1.0):
+                if extra:
+                    model.joint_armature.fill_(extra)
+                    solver.notify_model_changed(newton.ModelFlags.JOINT_DOF_INERTIAL_PROPERTIES)
+                solver.step(state, out, control, None, dt)
+                # 1 kg slider, 3 kg reflected armature, k = 100 N/m, d = 40 N s/m.
+                expected = -dt * 10.0 / (1.0 + 3.0 + extra + dt * 40.0 + dt * dt * 100.0)
+                np.testing.assert_allclose(out.joint_qd.numpy(), expected, rtol=1e-5)
+
+
+def test_reflected_armature_with_joint_equalities(test, device):
+    """Keep the solve and its mimic plan equivalent for joint and geared motor armature."""
+    children = "".join(
+        f'<body><joint name="f{i}" type="slide" axis="1 0 0"/><geom type="sphere" size=".01" mass="1"/></body>'
+        for i in range(3)
+    )
+    equalities = "".join(f'<joint joint1="f{i}" joint2="leader"/>' for i in range(3))
+
+    def rates(joint_armature, motor_armature):
+        xml = f"""<mujoco><worldbody><body>
+        <joint name="leader" type="slide" axis="1 0 0" armature="{joint_armature}"/>
+        <geom type="sphere" size=".01" mass=".002"/>{children}</body></worldbody>
+        <equality>{equalities}</equality>
+        <actuator><motor joint="leader" gear="2" armature="{motor_armature}"/></actuator></mujoco>"""
+        model = _model(xml, device)
+        solver = SolverSteel(model)
+        control, out = model.control(), model.state()
+        control.joint_f.assign(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+        solver.step(model.state(), out, control, None, 0.01)
+        return out.joint_qd.numpy()
+
+    expected = rates(50.0, 0.0)
+    test.assertGreater(float(expected[0]), 0.0)
+    np.testing.assert_allclose(rates(0.0, 12.5), expected, rtol=1.0e-5, atol=1.0e-8)
+
+
 def test_shared_target_damping_is_independent_of_solver_order(test, device):
     """Resolve actuator armature and duplicate position drives identically in either construction order."""
     from newton.solvers import SolverMuJoCo  # noqa: PLC0415
@@ -209,6 +263,8 @@ for _name, _func in (
     ),
     ("test_resolved_drive_steps_like_explicit_damping", test_resolved_drive_steps_like_explicit_damping),
     ("test_kinematic_root_is_held_fixed", test_kinematic_root_is_held_fixed),
+    ("test_reflected_armature_with_joint_equalities", test_reflected_armature_with_joint_equalities),
+    ("test_actuator_armature_in_motion", test_actuator_armature_in_motion),
     ("test_actuator_armature_in_coupled_chain", test_actuator_armature_in_coupled_chain),
     (
         "test_shared_target_damping_is_independent_of_solver_order",
