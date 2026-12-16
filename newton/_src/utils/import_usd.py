@@ -2179,7 +2179,6 @@ def parse_usd(
     # Plan grouping before emitting the joints because each articulation needs a contiguous range.
     authored_joint_paths: set[str] = set()
     authored_body_paths: set[str] = set()
-    valid_articulation_entries = []
     for path, desc in articulation_entries:
         if not desc.isValid or any(re.match(pattern, str(path)) for pattern in ignore_paths):
             continue
@@ -2187,7 +2186,6 @@ def parse_usd(
         if bodies:
             authored_joint_paths.update(map(str, desc.articulatedJoints))
             authored_body_paths.update(bodies)
-            valid_articulation_entries.append((str(path), desc))
 
     has_orphan_world_joints = any(
         joint_path not in authored_joint_paths and world_joint_child(joint_path) is not None
@@ -2211,70 +2209,72 @@ def parse_usd(
             if other not in authored_body_paths and other not in world_children:
                 world_root_groups.pop(body, None)
 
-    root_representative = {path: group[0] for group in world_root_groups.values() for path in group}
-    mimic_components = _UnionFind()
-    orphan_mimic_components = _UnionFind()
-    authored_joint_owner: dict[str, str] = {}
+    # Fixed joints cannot be mimic endpoints and may disappear during collapse.
+    root_representative = {
+        path: group[0]
+        for group in world_root_groups.values()
+        for path in group
+        if joint_descriptions[path].type != UsdPhysics.ObjectType.FixedJoint
+    }
+    orphan_mimic_components = _UnionFind(root_representative.values())
+    authored_mimic_roots: dict[str, set[str]] = {}
     if root_representative:
-        for owner, desc in valid_articulation_entries:
-            for joint in desc.articulatedJoints:
-                joint_path = str(joint)
-                if (
-                    not joint_descriptions[joint_path].excludeFromArticulation
-                    and joint_path not in mjc_equality_connect_or_weld_paths
-                    and not ignore_joint(joint_path)
-                ):
-                    authored_joint_owner[joint_path] = owner
-        for follower in itertools.chain(root_representative, authored_joint_owner):
+        authored_mimic_paths = {
+            joint_path
+            for joint_path in authored_joint_paths
+            if joint_descriptions[joint_path].type != UsdPhysics.ObjectType.FixedJoint
+            and not joint_descriptions[joint_path].excludeFromArticulation
+            and joint_path not in mjc_equality_connect_or_weld_paths
+            and not ignore_joint(joint_path)
+        }
+        for follower in itertools.chain(root_representative, authored_mimic_paths):
+            follower_root = root_representative.get(follower)
             for leader in active_mimic_targets(follower):
-                if follower in root_representative and leader in root_representative:
-                    orphan_mimic_components.union(root_representative[follower], root_representative[leader])
-                if (follower in root_representative and leader in authored_joint_owner) or (
-                    leader in root_representative
-                ):
-                    mimic_components.union(
-                        root_representative.get(follower, follower), root_representative.get(leader, leader)
-                    )
-    root_groups_by_component: dict[str, list[list[str]]] = {}
-    for group in world_root_groups.values():
-        if group[0] in mimic_components.parent:
-            root_groups_by_component.setdefault(mimic_components.find(group[0]), []).append(group)
-
-    authored_joints_by_component: dict[str, list[str]] = {}
-    for joint_path in authored_joint_owner:
-        if joint_path in mimic_components.parent:
-            authored_joints_by_component.setdefault(mimic_components.find(joint_path), []).append(joint_path)
+                leader_root = root_representative.get(leader)
+                if follower_root is not None and leader_root is not None:
+                    orphan_mimic_components.union(follower_root, leader_root)
+                elif follower_root is not None and leader in authored_mimic_paths:
+                    authored_mimic_roots.setdefault(leader, set()).add(follower_root)
+                elif leader_root is not None and follower in authored_mimic_paths:
+                    authored_mimic_roots.setdefault(follower, set()).add(leader_root)
     mimic_world_root_ids: set[int] = set()
 
     def import_mimic_world_roots(articulation_joint_indices: list[int]) -> list[int]:
         """Emit rootless world joints coupled to this authored component next to its joints."""
-        if not authored_joints_by_component:
+        if not authored_mimic_roots:
             return []
         indices = set(articulation_joint_indices)
+        # An overridden or skipped joint contributes no authored attachment.
+        components = {
+            orphan_mimic_components.find(root)
+            for path, roots in authored_mimic_roots.items()
+            if path_joint_map.get(path) in indices
+            for root in roots
+        }
+        if not components:
+            return []
         imported: list[int] = []
-        for component, authored_paths in authored_joints_by_component.items():
-            if len({authored_joint_owner[path] for path in authored_paths}) != 1 or not any(
-                path_joint_map.get(path) in indices for path in authored_paths
+        for child_path, group in world_root_groups.items():
+            representative = group[0]
+            if (
+                representative not in root_representative
+                or orphan_mimic_components.find(representative) not in components
+                or representative in processed_joints
             ):
                 continue
-            for group in root_groups_by_component[component]:
-                if group[0] in processed_joints:
-                    continue
-                child_path = world_joint_child(group[0])
-                assert child_path is not None
-                body_desc = body_specs.get(child_path)
-                if child_path in path_body_map or body_desc is None:
-                    continue
-                parse_body(
-                    body_desc,
-                    stage.GetPrimAtPath(child_path),
-                    incoming_xform=incoming_world_xform,
-                    add_body_to_builder=True,
-                )
-                del body_specs[child_path]
-                if (joint_id := parse_orphan_joint(group)) is not None:
-                    processed_joints.update(group)
-                    imported.append(joint_id)
+            body_desc = body_specs.get(child_path)
+            if child_path in path_body_map or body_desc is None:
+                continue
+            parse_body(
+                body_desc,
+                stage.GetPrimAtPath(child_path),
+                incoming_xform=incoming_world_xform,
+                add_body_to_builder=True,
+            )
+            del body_specs[child_path]
+            if (joint_id := parse_orphan_joint(group)) is not None:
+                processed_joints.update(group)
+                imported.append(joint_id)
         mimic_world_root_ids.update(imported)
         return imported
 
